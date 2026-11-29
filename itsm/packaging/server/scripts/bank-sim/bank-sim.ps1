@@ -299,7 +299,10 @@ function Stop-Sampler($Sampler) {
 $WideSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4', 'S-1-5-32-546', 'S-1-5-7', 'S-1-5-2')
 function Get-WideAces([string]$Path, [switch]$WriteOnly) {
     $bad = @()
-    $acl = Get-Acl -LiteralPath $Path
+    # The data folder belongs to a running PostgreSQL: an entry listed a moment ago can be gone when its ACL is read
+    # (a checkpoint removes old pg_subtrans and pg_wal segments; run 46179256443 failed twice on pg_subtrans\0000).
+    # An entry that no longer exists grants nobody anything, so it is skipped; any other error still fails the check.
+    try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { if (Test-Path -LiteralPath $Path) { throw }; return $bad }
     foreach ($ace in $acl.Access) {
         if ($ace.AccessControlType -ne 'Allow') { continue }
         $sid = try { $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { [string]$ace.IdentityReference }
