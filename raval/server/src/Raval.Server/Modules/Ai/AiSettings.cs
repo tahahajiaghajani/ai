@@ -14,7 +14,7 @@ namespace Raval.Modules.Ai;
 public sealed class AiSettings : IValidatedSettings
 {
     /// <summary>Checked when an administrator saves the section (stored values are filtered again at launch).</summary>
-    public void Validate() => LlamaServerArgs.Validate(ExtraArgs, "extraArgs");
+    public Dictionary<string, string[]> Validate() => LlamaServerArgs.Errors(ExtraArgs, "extraArgs");
 
     /// <summary>Master switch: off = every feature takes its non-AI path.</summary>
     public bool Enabled { get; set; } = true;
@@ -226,14 +226,19 @@ public static class LlamaServerArgs
         return (allowed, rejected);
     }
 
+    /// <summary>Arguments outside the allow-list as validation errors (field → Persian message); empty when all are allowed.</summary>
+    public static Dictionary<string, string[]> Errors(IEnumerable<string?>? args, string field)
+    {
+        var (_, rejected) = Split(args);
+        return rejected.Count == 0 ? [] : new Dictionary<string, string[]>
+        {
+            [field] = [$"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند."],
+        };
+    }
+
     /// <summary>Refuses arguments outside the allow-list (settings and model entries, on save).</summary>
     public static void Validate(IEnumerable<string?>? args, string field)
     {
-        var (_, rejected) = Split(args);
-        if (rejected.Count == 0) return;
-        throw ApiException.Validation(new Dictionary<string, string[]>
-        {
-            [field] = [$"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند."],
-        });
+        if (Errors(args, field) is { Count: > 0 } errors) throw ApiException.Validation(errors);
     }
 }

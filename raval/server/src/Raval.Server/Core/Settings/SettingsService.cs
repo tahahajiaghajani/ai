@@ -21,12 +21,6 @@ public sealed class SettingsSectionAttribute(string key, Perm manage) : Attribut
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class SecretAttribute : Attribute;
 
-/// <summary>A section that checks what the browser sends before it is saved (throws <c>ApiException.Validation</c>);
-/// stored values are loaded unchecked.</summary>
-public interface IValidatedSettings
-{
-    void Validate();
-}
 
 /// <summary>
 /// Runtime settings: one jsonb row per section in core.settings; defaults are the record's initial values.
@@ -86,7 +80,6 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     {
         var current = await (dynamic)typeof(SettingsService).GetMethod(nameof(Get))!.MakeGenericMethod(t).Invoke(this, [ct])!;
         var incoming = body.Deserialize(t, Json.Options) ?? throw ApiException.BadRequest("تنظیمات خالی است.");
-        if (incoming is IValidatedSettings validated) validated.Validate();
         foreach (var p in SecretProps(t))
             if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue((object)current));
         if (incoming is IValidatedSettings v && v.Validate() is { Count: > 0 } errors) throw ApiException.Validation(errors);
