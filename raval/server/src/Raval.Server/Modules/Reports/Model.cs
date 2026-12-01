@@ -106,7 +106,12 @@ public sealed class DatasetDef
     public Guid? WorkspaceId { get; init; }
     public Guid? FormId { get; init; }
     public int FormVersion { get; init; }
+    /// <summary>Fields RQL names otherwise (field key → RQL name): a form's record columns are <c>$createdAt</c>, <c>$createdBy</c> …
+    /// as in the records list, so the same RQL text filters both.</summary>
+    public IReadOnlyDictionary<string, string> RqlNames { get; init; } = NoRqlNames;
     public required Func<ScopeContext, DatasetDef, CancellationToken, Task<Scope>> ScopeOf { get; init; }
+
+    public static readonly IReadOnlyDictionary<string, string> NoRqlNames = new Dictionary<string, string>();
 
     private Dictionary<string, FieldDef>? _byKey;
     public FieldDef? Field(string? key)
@@ -127,7 +132,7 @@ public sealed class DatasetDef
             Key = Key, Label = Label, Noun = Noun, Description = Description, Synonyms = Synonyms, Group = Group, From = From,
             Fields = Fields.Where(f => !hidden.Contains(f.Key)).ToList(),
             DefaultTime = Keep(DefaultTime), MeField = Keep(MeField), UnitField = Keep(UnitField), DefaultMeasureField = Keep(DefaultMeasureField),
-            SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, ScopeOf = ScopeOf,
+            SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, RqlNames = RqlNames, ScopeOf = ScopeOf,
         };
     }
 }

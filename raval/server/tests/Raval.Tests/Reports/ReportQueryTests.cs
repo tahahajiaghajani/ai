@@ -46,6 +46,32 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         r.Rows.Where(x => x["isOther"] is null).ToDictionary(x => x["d0"]?.ToString() ?? "", x => N(x[m]));
 
     [DbFact]
+    public async Task ReportRqlNamesTheRecordColumnsAsTheRecordsListDoes()
+    {
+        var admin = await fx.Client("rpt_admin");
+        var spec = new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } } };
+        async Task<int> Count(string rql) => (int)N((await admin.PostJson("/api/reports/query", new { spec, rql }))["result"]!["totals"]!["m0"]);
+        var byClerk = S.Records.Count(x => x.CreatedBy == S.Clerk1);
+
+        // the records list's text works on the form's dataset: $createdBy, $number, $status, $title, $updatedBy, $createdAt
+        Assert.Equal(byClerk, await Count("$createdBy = «علی رضایی»"));
+        Assert.Equal(1, await Count("$number = «L-0005»"));
+        Assert.Equal(S.Records.Count, await Count("$status = «ثبت‌شده» AND $title IS EMPTY AND $updatedBy IS EMPTY"));
+        Assert.Equal(byClerk, await Count("ثبت‌کننده = «علی رضایی»")); // the label names the same column
+        var monthly = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "createdAt", bucket = "jalali_month" } }, measures = new[] { new { agg = "count" } } };
+        var sorted = await admin.PostJson("/api/reports/query", new { spec = monthly, rql = "$createdBy = «علی رضایی» ORDER BY $createdAt DESC" });
+        Assert.Equal("createdAt", sorted["spec"]!["sort"]![0]!["by"]!.ToString());
+        Assert.DoesNotContain("$", sorted["spec"]!["filters"]!.ToJsonString());
+
+        // the input is told the same names
+        var keys = (await admin.GetJson($"/api/query/rql/fields?datasetKey={ReportSeed.Dataset}")).AsArray().Select(f => f!["key"]!.ToString()).ToList();
+        Assert.Contains("$createdBy", keys);
+        Assert.Contains("$createdAt", keys);
+        Assert.DoesNotContain("createdBy", keys);
+        Assert.Contains("amount", keys);
+    }
+
+    [DbFact]
     public async Task CountsAndSumsMatchTheRecords()
     {
         var r = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "branch"));
