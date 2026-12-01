@@ -43,6 +43,8 @@ public sealed class ProcessTestApp : IAsyncLifetime
     public IServiceProvider Services => App.Services;
     public RavalOptions Options { get; private set; } = null!;
     public ProcessClock Clock => Services.GetRequiredService<ProcessClock>();
+    /// <summary>Live pushes sent to people (the real SignalR hub, recorded).</summary>
+    public RecordingHubLifetimeManager Live => Services.GetRequiredService<RecordingHubLifetimeManager>();
 
     public async Task InitializeAsync()
     {
@@ -66,6 +68,8 @@ public sealed class ProcessTestApp : IAsyncLifetime
             s.RemoveAll<IFormRecords>();
             s.AddSingleton<IFormRecords>(Forms);
             s.AddHttpClient(ExternalConnectors.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => new FakeHttpHandler(Http));
+            s.AddSingleton<RecordingHubLifetimeManager>();
+            s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
         await App.StartAsync();
         // only this fixture runs engine jobs (deterministic timers)
@@ -418,6 +422,30 @@ public sealed class FakeFormRecords : IFormRecords
     public IReadOnlyList<FormField> Fields(JsonObject schema) =>
         (schema["components"] as JsonArray ?? []).Select(c => new FormField(c!["key"]!.GetValue<string>(), c["label"]?.GetValue<string>() ?? "", c["type"]?.GetValue<string>() ?? "text",
             c["sensitive"]?.GetValue<bool>() == true, false, [])).ToList();
+}
+
+/// <summary>SignalR's own lifetime manager that also records which person got which live event type.</summary>
+public sealed class RecordingHubLifetimeManager(Microsoft.Extensions.Logging.ILogger<Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>> log)
+    : Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>(log)
+{
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Group, string Type)> _sent = new();
+
+    /// <summary>How many events of a type a person (group "u:{id}") got so far.</summary>
+    public int Count(Guid user, string type) => _sent.Count(x => x.Group == "u:" + user && x.Type == type);
+
+    public override Task SendGroupsAsync(IReadOnlyList<string> groupNames, string methodName, object?[] args, CancellationToken cancellationToken = default)
+    {
+        foreach (var g in groupNames) _sent.Enqueue((g, TypeOf(args)));
+        return base.SendGroupsAsync(groupNames, methodName, args, cancellationToken);
+    }
+
+    public override Task SendGroupAsync(string groupName, string methodName, object?[] args, CancellationToken cancellationToken = default)
+    {
+        _sent.Enqueue((groupName, TypeOf(args)));
+        return base.SendGroupAsync(groupName, methodName, args, cancellationToken);
+    }
+
+    private static string TypeOf(object?[] args) => args.FirstOrDefault() is { } a ? a.GetType().GetProperty("type")?.GetValue(a) as string ?? "" : "";
 }
 
 /// <summary>Canned HTTP responses for connector tests.</summary>

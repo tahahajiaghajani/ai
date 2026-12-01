@@ -50,6 +50,22 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task CommentsAndFilesRefreshTheOpenPagesOfTheCase()
+    {
+        var holder = await app.CreateUser(Uniq("lv_holder"));
+        var init = await app.CreateUser(Uniq("lv_init"));
+        var watcher = await app.CreateUser(Uniq("lv_cc"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s1", B.UserTask(holder))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}"""));
+        var r = await app.Start(p, init);
+        var t = await app.OneTask(r.InstanceId);
+        await app.Engine(e => e.Cc(Ctx(holder), t.Id, new CcInput([watcher], null), default));
+        var before = (holder: app.Live.Count(holder, "kartable.changed"), watcher: app.Live.Count(watcher, "kartable.changed"));
+        await app.Engine(e => e.Comment(Ctx(init), r.InstanceId, null, "فیش حقوقی را هم پیوست کردم.", default));
+        Assert.True(app.Live.Count(holder, "kartable.changed") > before.holder); // the assignee's open task page refreshes
+        Assert.True(app.Live.Count(watcher, "kartable.changed") > before.watcher); // so does the case page of everyone in the case
+    }
+
+    [DbFact]
     public async Task CcOnlyFromOpenTasks()
     {
         var a = await app.CreateUser(Uniq("cco_a"));

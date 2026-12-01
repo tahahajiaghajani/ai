@@ -331,8 +331,23 @@ public sealed partial class ProcessEngine
                 throw ApiException.NotFound("کار پیدا نشد.");
             await run.AddComment(instanceId, taskId, me, body);
             await run.Participant(instanceId, me, "commenter");
+            await AffectCase(run, instanceId, ct);
             return true;
         }, ct);
+    }
+
+    /// <summary>A comment or file changes the case pages of everyone in the case: its participants and the holders of its
+    /// open tasks get the live refresh (their open task and case pages reload).</summary>
+    private static async Task AffectCase(EngineRun run, Guid instanceId, CancellationToken ct)
+    {
+        foreach (var u in await run.C.QueryAsync<Guid>(run.Tx.Cmd("""
+            select u from (
+              select user_id from bpm.participants where instance_id = @instanceId
+              union select assignee_id from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting') and assignee_id is not null
+              union select unnest(candidate_users) from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting')
+            ) x(u) limit 1000
+            """, new { instanceId }, ct)))
+            run.Affected.Add(u);
     }
 
     public async Task<int> Attach(UserContext who, Guid instanceId, Guid? taskId, Guid[] blobIds, CancellationToken ct)
@@ -351,6 +366,7 @@ public sealed partial class ProcessEngine
                     insert into bpm.attachments (id, instance_id, task_id, blob_id, name, uploaded_by, created_at) values (@id, @instanceId, @taskId, @blob, @name, @me, @now)
                     """, new { id = Guid.CreateVersion7(), instanceId, taskId, blob = b.Id, name = b.FileName, me, now = run.Now }, ct));
             await run.Participant(instanceId, me, "commenter");
+            await AffectCase(run, instanceId, ct);
             return blobs.Count;
         }, ct);
     }
