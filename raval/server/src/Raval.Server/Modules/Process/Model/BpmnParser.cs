@@ -44,6 +44,25 @@ public static class BpmnParser
         return XDocument.Load(r, LoadOptions.None);
     }
 
+    /// <summary>
+    /// The diagram for people who may see a process but not design it (case pages, published versions): shapes, names,
+    /// ids and layout stay; what configures execution goes — extension elements (raval:config with connector URLs,
+    /// headers, bodies and SOAP envelopes, AI prompts), other engines' attributes, scripts and expressions.
+    /// </summary>
+    public static string ForViewer(string? xml)
+    {
+        if (string.IsNullOrWhiteSpace(xml)) return "";
+        XDocument doc;
+        try { doc = Load(xml); }
+        catch (XmlException) { return ""; }
+        string[] logic = ["extensionElements", "script", "conditionExpression", "completionCondition", "loopCardinality"];
+        doc.Descendants().Where(e => e.Name.Namespace == Bpmn && logic.Contains(e.Name.LocalName) || e.Name.Namespace == Raval || e.Name.Namespace == Camunda)
+            .ToList().Remove();
+        foreach (var el in doc.Descendants())
+            el.Attributes().Where(a => !a.IsNamespaceDeclaration && (a.Name.Namespace == Raval || a.Name.Namespace == Camunda)).ToList().Remove();
+        return (doc.Declaration is { } d ? d + "\n" : "") + doc.Root!.ToString(SaveOptions.DisableFormatting);
+    }
+
     public static ParseResult Parse(string? xml)
     {
         var issues = new List<LintIssue>();

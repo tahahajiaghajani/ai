@@ -121,13 +121,15 @@ public static class ProcessEndpoints
             return Results.Ok(new { version = r.Version, warnings = r.Warnings });
         });
 
-        g.MapGet("/{id:guid}/versions/{version:int}", async (Guid id, int version, UserContext who, ProcessDefinitions defs, Db db, CancellationToken ct) =>
+        g.MapGet("/{id:guid}/versions/{version:int}", async (Guid id, int version, UserContext who, ProcessDefinitions defs, AccessService access, Db db, CancellationToken ct) =>
         {
-            await defs.Visible(who, id, Perm.BrowseStructure, ct);
+            var p = await defs.Visible(who, id, Perm.BrowseStructure, ct);
             var row = await db.Row("""
                 select v.id, v.version, v.bpmn_xml as xml, v.published_at, v.note, u.display_name as published_by_name
                 from bpm.process_versions v left join iam.users u on u.id = v.published_by where v.process_id = @id and v.version = @version
                 """, new { id, version }, ct) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
+            // connector settings (URLs, headers, envelopes), scripts and conditions are for designers only
+            row["xml"] = await ProcessQueries.XmlFor(who, access, p, row["id"]!.GetValue<Guid>(), row["xml"]?.GetValue<string>() ?? "", ct);
             return Results.Ok(row);
         });
 

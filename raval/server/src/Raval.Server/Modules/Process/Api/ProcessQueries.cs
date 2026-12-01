@@ -543,10 +543,19 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             """, new { instanceId }, ct);
 
     // ====================================================================================== instance detail
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string> ViewerXmlCache = new();
+
+    /// <summary>A published version's XML as a person sees it: the whole model for designers, the bare diagram for everyone else.</summary>
+    public static async Task<string> XmlFor(UserContext who, AccessService access, ProcessRow p, Guid versionId, string xml, CancellationToken ct) =>
+        who.IsSystem || await access.Has(who, p.SecurableId, Perm.DesignProcess, ct)
+            ? xml
+            : ViewerXmlCache.GetOrAdd(versionId, _ => BpmnParser.ForViewer(xml)); // published versions never change
+
     public async Task<object> InstanceDetail(UserContext who, Guid id, CancellationToken ct)
     {
         var (inst, p, rights) = await Instance(who, id, ct);
         var version = await db.One<(int Version, string Xml)>("select version, bpmn_xml from bpm.process_versions where id = @v", new { v = inst.VersionId }, ct);
+        version.Xml = await XmlFor(who, access, p, inst.VersionId, version.Xml, ct);
         var activity = (await db.Query<(string NodeId, bool Ended, string? Outcome)>("""
             select node_id, ended_at is not null, outcome from bpm.activity_log where instance_id = @id
             """, new { id }, ct)).ToList();

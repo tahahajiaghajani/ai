@@ -117,6 +117,44 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task OnlyDesignersReadTheExecutionSettingsOfAPublishedModel()
+    {
+        var clerkName = Uniq("xml_clerk");
+        var clerk = await app.CreateUser(clerkName);
+        var designerName = Uniq("xml_designer");
+        await app.CreateUser(designerName, admin: true);
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Service("lookup", new { connector = new { type = "http", url = "https://esb.bank/customers",
+                headers = new Dictionary<string, string> { ["Authorization"] = "Basic ZXNidXNlcjpTM2NyM3RQYXNz" } } }, "استعلام مشتری")}}
+            {{B.Script("calc", "vars.apiKey = 'K-9f8e7d';")}}
+            {{B.Xor("gw", "f_gw_small")}}{{B.User("big", B.UserTask(clerk))}}{{B.User("small", B.UserTask(clerk))}}{{B.End()}}
+            {{B.Flows("start", "lookup", "calc", "gw")}}{{B.Flow("gw", "big", "amount > 987654321")}}{{B.Flow("gw", "small", id: "f_gw_small")}}
+            {{B.Flows("big", "end")}}{{B.Flows("small", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, clerk, new { amount = 5 });
+        string[] secrets = ["ZXNidXNlcjpTM2NyM3RQYXNz", "esb.bank", "K-9f8e7d", "987654321"];
+
+        // the initiator's case page and a starter's version view: the diagram without its settings
+        var clerkC = await app.Login(clerkName);
+        var caseXml = (await clerkC.GetJson($"/api/instances/{r.InstanceId}"))["xml"]!.GetValue<string>();
+        var versionXml = (await clerkC.GetJson($"/api/processes/{p.Id}/versions/1"))["xml"]!.GetValue<string>();
+        foreach (var x in new[] { caseXml, versionXml })
+        {
+            foreach (var s in secrets) Assert.DoesNotContain(s, x);
+            Assert.Contains("id=\"lookup\"", x);
+            Assert.Contains("استعلام مشتری", x);
+            Assert.Contains("f_gw_small", x);
+        }
+        // designers get the model as published
+        var designer = await app.Login(designerName);
+        var full = (await designer.GetJson($"/api/processes/{p.Id}/versions/1"))["xml"]!.GetValue<string>();
+        foreach (var s in secrets) Assert.Contains(s, full);
+        Assert.Contains("ZXNidXNlcjpTM2NyM3RQYXNz", (await designer.GetJson($"/api/instances/{r.InstanceId}"))["xml"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task CaseListsAreSecurityTrimmed()
     {
         var aName = Uniq("trim_a");
