@@ -96,11 +96,11 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
                 : [];
             var counter = new RunQueue.Counter();
             var (history, historyRuns, more) = await History(tx, cursor, rules.Where(r => TriggerTypes.FromHistory(r.Def.Type)).ToList(), s, counter, ct);
-            var (comments, commentRuns) = await Comments(tx, cursor, rules.Where(r => r.Def.Type == TriggerTypes.Commented).ToList(), s, counter, ct);
+            var (comments, commentRuns, moreComments) = await Comments(tx, cursor, rules.Where(r => r.Def.Type == TriggerTypes.Commented).ToList(), s, counter, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update auto.cursor set history_id = @HistoryId, gap_at = @GapAt, gap_xmax = @GapXmax, comments_since = @CommentsSince, updated_at = now() where id = 1
                 """, cursor, ct));
-            return new DispatchResult(history, comments, historyRuns + commentRuns, more);
+            return new DispatchResult(history, comments, historyRuns + commentRuns, more || moreComments);
         }, ct);
         if (result.Runs > 0) log.LogDebug("automation: {Runs} runs queued from {History} history rows and {Comments} comments", result.Runs, result.History, result.Comments);
         return result;
@@ -191,7 +191,7 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
 
     // ------------------------------------------------------------------------------------------ comments
 
-    private async Task<(int Rows, int Runs)> Comments(NpgsqlTransaction tx, CursorRow cursor, List<RuleRef> rules, AutomationSettings s,
+    private async Task<(int Rows, int Runs, bool More)> Comments(NpgsqlTransaction tx, CursorRow cursor, List<RuleRef> rules, AutomationSettings s,
         RunQueue.Counter counter, CancellationToken ct)
     {
         var c = tx.Connection!;
@@ -199,7 +199,7 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
         if (rules.Count == 0)
         {
             cursor.CommentsSince = now;
-            return (0, 0);
+            return (0, 0, false);
         }
         var rows = (await c.QueryAsync<CommentRow>(tx.Cmd("""
             select c.id, c.record_id, c.author_id, c.created_at, r.form_id, f.workspace_id, r.status as record_status,
@@ -231,7 +231,7 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
                 new { ids = rows.Select(r => r.Id).ToArray() }, ct));
         var floor = now - CommentWindow;
         if (rows.Count < Batch && floor > cursor.CommentsSince) cursor.CommentsSince = floor;
-        return (rows.Count, created);
+        return (rows.Count, created, rows.Count == Batch);
     }
 
     /// <summary>The smallest version-7 uuid of a moment (uuid order = time order: the first 48 bits are Unix milliseconds).</summary>

@@ -288,8 +288,10 @@ public sealed class RuleRunner(
                 await tx.RollbackAsync(CancellationToken.None);
             }
         }
-        result["wouldRun"] = triggerMatched != false && result["conditionMet"]?.GetValue<bool>() == true;
-        result["error"] = failure is null ? null : "با این خطا هیچ تغییری ذخیره نمی‌شد: " + failure;
+        // drafts are left alone by real runs
+        result["wouldRun"] = row.Status != "draft" && triggerMatched != false && result["conditionMet"]?.GetValue<bool>() == true;
+        result["error"] = failure is not null ? "با این خطا هیچ تغییری ذخیره نمی‌شد: " + failure
+            : row.Status == "draft" ? "رکورد پیش‌نویس است؛ قاعده‌ها فقط روی رکوردهای ثبت‌شده اجرا می‌شوند." : null;
         result["actions"] = x.Ordered();
         return result;
     }

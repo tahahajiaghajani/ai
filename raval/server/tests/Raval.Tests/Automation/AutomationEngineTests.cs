@@ -171,7 +171,11 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
             workspaceId = w.Workspace, formId = form, name = "سررسید گذشته",
             trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
             condition = J("""{"all":[{"field":"due","op":"lt","value":"1404/01/01"},{"field":"status","op":"ne","value":"rejected"}]}"""),
-            actions = new object[] { new { type = "setField", field = "note", mode = "value", value = "سررسید گذشته است" } },
+            actions = new object[]
+            {
+                new { type = "setField", field = "note", mode = "value", value = "سررسید گذشته است" },
+                new { type = "setField", field = "$status", value = "archived" },
+            },
         });
         var next = await app.Database.Db.Scalar<DateTime>("select next_run_at from auto.rules where id = @rule", new { rule });
         Assert.True(next > DateTime.UtcNow);
@@ -185,7 +189,9 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Equal(0, await app.Schedule()); // the occurrence is done
         await app.RunJobs();
         Assert.Equal("سررسید گذشته است", Str((await app.Record(overdue))["note"]));
+        Assert.Equal("archived", (await app.RecordMeta(overdue)).Status);
         Assert.Null((await app.Record(future))["note"]);
+        Assert.Equal("submitted", (await app.RecordMeta(future)).Status);
         Assert.Null((await app.Record(closed))["note"]);
         var after = await app.Database.Db.Scalar<DateTime>("select next_run_at from auto.rules where id = @rule", new { rule });
         Assert.True(after > DateTime.UtcNow && after < DateTime.UtcNow.AddDays(1.01));

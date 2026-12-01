@@ -303,6 +303,7 @@ public class AutomationSecurityTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Contains("گیرنده", await Fail(Rule(new { type = "notify", title = "بی‌گیرنده" })));
         Assert.Contains("حساس", await Fail(Rule(new { type = "comment", body = "x" }, J("""{"field":"nationalCode","op":"notEmpty"}"""))));
         Assert.Contains("شناخته نیست", await Fail(Rule(new { type = "comment", body = "x" }, J("""{"field":"amount","op":"bigger","value":1}"""))));
+        Assert.Contains("شرط درست نیست", await Fail(Rule(new { type = "comment", body = "x" }, J("""{"field":5,"op":"eq","value":1}"""))));
         Assert.Contains("ساعت", await Fail(Rule(new { type = "comment", body = "x" }, trigger: new { type = "schedule", schedule = new { frequency = "daily", time = "25:99" } })));
         Assert.Contains("نظر تازه", await Fail(Rule(new { type = "comment", body = "{{$comment}}" })));
         Assert.Contains("اقدام", await Fail(new { workspaceId = w.Workspace, formId = form, name = "بی‌اقدام", trigger = new { type = "record.created" }, actions = Array.Empty<object>() }));

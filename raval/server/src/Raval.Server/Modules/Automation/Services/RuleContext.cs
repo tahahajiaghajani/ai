@@ -119,7 +119,8 @@ public sealed partial class RuleContext
         if (o["any"] is JsonArray any) return new JsonObject { ["any"] = new JsonArray(any.Select(Hide).ToArray()) };
         if (o.ContainsKey("not")) return new JsonObject { ["not"] = Hide(o["not"]) };
         var name = Js.Str(o, "field") ?? "";
-        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..] : name;
+        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
+            : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
         return Field(key) is { } f && Invisible(f) ? False.DeepClone() : o.DeepClone();
     }
 

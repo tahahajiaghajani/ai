@@ -226,12 +226,15 @@ public sealed partial class RuleValidator(
             if (name.StartsWith("changed.", StringComparison.Ordinal)) { var k = name["changed.".Length..]; return history && (k == "$status" || c.Exists(k)); }
             return c.Exists(name);
         }
-        var errors = Condition.Validate(condition, Known);
+        List<string> errors;
+        try { errors = Condition.Validate(condition, Known); }
+        catch (Exception e) when (e is InvalidOperationException or FormatException) { errors = ["شرط درست نیست (نام فیلد و عملگر باید متن باشند)."]; }
         foreach (var err in errors) c.E.Add("condition", err);
         if (errors.Count == 0)
             foreach (var name in Fields(condition).Distinct())
             {
-                var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..] : name;
+                var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
+                    : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
                 if (c.Field(key) is not { } f) continue;
                 if (c.SensitiveForAuthor(f)) c.E.Add("condition", $"شرط از فیلد حساس «{f.Label}» استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
                 if (c.HiddenForAuthor(f)) c.E.Add("condition", $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در شرط به کار نمی‌رود.");
