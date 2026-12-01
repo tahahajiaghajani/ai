@@ -23,7 +23,9 @@ internal static class TokenEstimator
 
 /// <summary>
 /// Hides reasoning blocks (&lt;think&gt;…&lt;/think&gt;) of "thinking" models from the visible answer, also when a tag
-/// is split across streamed chunks, and drops the blank lines models put after such a block.
+/// is split across streamed chunks, and drops the blank lines models put after such a block. A closing tag before any
+/// visible text is dropped too: when the chat template opens (or, with thinking off, opens and closes) the block in
+/// the prompt, the answer can start with a lone "&lt;/think&gt;" (seen with Qwen3 on llama.cpp).
 /// </summary>
 internal sealed class ThinkFilter
 {
@@ -42,6 +44,24 @@ internal sealed class ThinkFilter
         var i = 0;
         while (i < s.Length)
         {
+            if (!_inside && !_started && string.IsNullOrWhiteSpace(output.ToString()))
+            {
+                // nothing visible yet: a closing tag here ends reasoning whose opening tag was in the prompt
+                var j = i;
+                while (j < s.Length && char.IsWhiteSpace(s[j])) j++;
+                var n = Math.Min(Close.Length, s.Length - j);
+                if (n > 0 && string.CompareOrdinal(s, j, Close, 0, n) == 0)
+                {
+                    if (n < Close.Length)
+                    {
+                        _pending.Append(s, i, s.Length - i); // maybe the start of "</think>": wait for the next chunk
+                        break;
+                    }
+                    output.Clear();
+                    i = j + Close.Length;
+                    continue;
+                }
+            }
             if (!_inside)
             {
                 var open = s.IndexOf(Open, i, StringComparison.Ordinal);
@@ -94,9 +114,13 @@ internal sealed class ThinkFilter
         return 0;
     }
 
-    /// <summary>Removes reasoning blocks from a complete text.</summary>
+    /// <summary>Removes reasoning blocks from a complete text, including reasoning whose opening tag was in the prompt
+    /// (text up to a "&lt;/think&gt;" that no "&lt;think&gt;" precedes).</summary>
     public static string Strip(string text)
     {
+        var close = text.IndexOf(Close, StringComparison.Ordinal);
+        var open = text.IndexOf(Open, StringComparison.Ordinal);
+        if (close >= 0 && (open < 0 || close < open)) text = text[(close + Close.Length)..];
         var f = new ThinkFilter();
         return f.Push(text) + f.Flush();
     }
