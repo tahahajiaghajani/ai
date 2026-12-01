@@ -1,0 +1,745 @@
+using Raval.Core.Ai;
+using Raval.Core.Resources;
+
+namespace Raval.Modules.Ai.Scheduling;
+
+/// <summary>Runs a dispatched batch on a target (one call for chat/rerank, one or more merged calls for embeddings).</summary>
+internal interface IWorkExecutor
+{
+    Task<ExecResult> Execute(SchedTarget target, IReadOnlyList<WorkItem> batch, CancellationToken ct);
+}
+
+internal enum ExecStatus { Ok, Fallback, Retry, Failed, Cancelled }
+
+/// <summary>Ok: results delivered. Fallback: the provider failed — try the next one. Retry: the provider is overloaded —
+/// queue again on the same target. Failed: a final error for the caller. Cancelled: the batch token fired.</summary>
+internal sealed record ExecResult(ExecStatus Status, Exception? Error = null, ExecSample? Sample = null)
+{
+    public static ExecResult Ok(ExecSample? sample = null) => new(ExecStatus.Ok, null, sample);
+    public static ExecResult Fallback(Exception error) => new(ExecStatus.Fallback, error);
+    public static ExecResult Retry(Exception error) => new(ExecStatus.Retry, error);
+    public static ExecResult Failed(Exception error) => new(ExecStatus.Failed, error);
+    public static readonly ExecResult Cancelled = new(ExecStatus.Cancelled);
+}
+
+internal sealed record SchedulerPolicy
+{
+    public int ReservedInteractiveSlots { get; init; } = 1;
+    public int PerUserConcurrency { get; init; } = 2;
+    /// <summary>Calls of one system feature running at once (0 = no limit; classes and admission still apply).</summary>
+    public int SystemConcurrency { get; init; }
+    public int MaxQueue { get; init; } = 200;
+    public int MaxQueuePerUser { get; init; } = 20;
+    public int MaxInteractiveWaitSeconds { get; init; } = 120;
+    public int AgingSeconds { get; init; } = 60;
+    /// <summary>Token credit per deficit round-robin turn.</summary>
+    public long Quantum { get; init; } = 2048;
+    public int EmbedBatchSize { get; init; } = 32;
+    public bool Adaptive { get; init; } = true;
+    public AimdPolicy Aimd { get; init; } = new();
+    public int MaxAttempts { get; init; } = 6;
+
+    /// <summary>Once bulk work was admitted it keeps running this long (our own inference keeps the CPU busy, so
+    /// the "idle machine" test would otherwise stop it after every call).</summary>
+    public static readonly TimeSpan BulkLatch = TimeSpan.FromSeconds(60);
+
+    public static SchedulerPolicy From(AiSettings s) => new()
+    {
+        ReservedInteractiveSlots = Math.Max(0, s.ReservedInteractiveSlots),
+        PerUserConcurrency = Math.Max(1, s.PerUserConcurrency),
+        MaxQueue = Math.Max(1, s.MaxQueue),
+        MaxQueuePerUser = Math.Max(1, s.MaxQueuePerUser),
+        MaxInteractiveWaitSeconds = Math.Max(0, s.MaxInteractiveWaitSeconds),
+        AgingSeconds = Math.Max(1, s.AgingSeconds),
+        EmbedBatchSize = Math.Clamp(s.EmbedBatchSize, 1, 512),
+        Adaptive = s.AdaptiveConcurrency,
+        Aimd = new AimdPolicy(Math.Max(100, s.TargetFirstTokenMs), Math.Max(0, s.MinTokensPerSecond)),
+    };
+}
+
+public sealed record TargetSnapshot(
+    string Id, string ProviderId, string Provider, string Role, string? Model, string State, string? Message,
+    int Capacity, int Limit, int Reserved, int Running, int[] RunningByClass, int[] Waiting,
+    double AvgServiceSeconds, long Completed, long Failed, bool External, int Group);
+
+public sealed record ItemSnapshot(
+    long Id, string Target, string State, AiPriority Priority, string Feature, Guid? UserId, WorkKind Kind,
+    double WaitSeconds, double? RunSeconds, int Position, int Eta, string? QueueState, int Attempts);
+
+public sealed record SchedulerSnapshot(
+    Pressure Pressure, bool BulkAllowed, int Waiting, int Running, int[] WaitingByClass, int[] RunningByClass,
+    IReadOnlyList<TargetSnapshot> Targets, IReadOnlyList<ItemSnapshot> Items);
+
+/// <summary>
+/// The AI scheduler. Every call waits in the queue of its target (a provider's model with its own slots) and is
+/// dispatched when a slot is free:
+/// <list type="bullet">
+/// <item>priority classes Interactive &gt; Standard &gt; Background &gt; Bulk with aging — each class adds
+/// <c>AgingSeconds</c> to its virtual start time, so a long wait eventually outranks a fresh call of a higher class;</item>
+/// <item>deficit round-robin fair share between people inside a class (token-weighted), a per-person running limit;</item>
+/// <item>slots reserved for Interactive (at least one when the model has two or more);</item>
+/// <item>admission from memory pressure (High: Background waits; Critical: only Interactive; Bulk only when the
+/// governor allows bulk work), an adaptive concurrency limit (AIMD) below the configured slots;</item>
+/// <item>a bounded queue (busy with Retry-After), deadlines, cancellation that removes a waiting call or aborts a
+/// running one, fallback to the next provider, merged embedding batches, and queue position/ETA pushed to waiters.</item>
+/// </list>
+/// All state is guarded by one lock; executors run outside it.
+/// </summary>
+internal sealed class AiScheduler : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly List<SchedTarget> _targets = [];
+    private readonly Dictionary<string, SchedTarget> _byId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _runningByFlow = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _waitingByFlow = new(StringComparer.Ordinal);
+    private readonly Dictionary<long, WorkItem> _items = new();
+    private readonly IWorkExecutor _executor;
+    private readonly IAiResources _resources;
+    private readonly AiMetrics _metrics;
+    private readonly TimeProvider _time;
+    private readonly ILogger _log;
+    private SchedulerPolicy _policy = new();
+    private DateTimeOffset _bulkLatchUntil = DateTimeOffset.MinValue;
+    private int _waiting;
+    private long _seq;
+    private bool _disposed;
+
+    public AiScheduler(IWorkExecutor executor, IAiResources resources, AiMetrics metrics, TimeProvider time, ILogger<AiScheduler> log)
+    {
+        _executor = executor;
+        _resources = resources;
+        _metrics = metrics;
+        _time = time;
+        _log = log;
+    }
+
+    public SchedulerPolicy Policy
+    {
+        get { lock (_gate) return _policy; }
+        set { lock (_gate) _policy = value; }
+    }
+
+    public int Waiting { get { lock (_gate) return _waiting; } }
+    public int Running { get { lock (_gate) return _targets.Sum(t => t.Running); } }
+
+    /// <summary>Calls of a person running or waiting right now.</summary>
+    public (int Running, int Waiting) FlowCounts(string flow)
+    {
+        lock (_gate) return (_runningByFlow.GetValueOrDefault(flow), _waitingByFlow.GetValueOrDefault(flow));
+    }
+
+    public SchedTarget? Target(string id)
+    {
+        lock (_gate) return _byId.GetValueOrDefault(id);
+    }
+
+    public IReadOnlyList<SchedTarget> Targets()
+    {
+        lock (_gate) return [.. _targets];
+    }
+
+    // ------------------------------------------------------------------------------------------------ targets
+
+    /// <summary>Adds, updates and removes targets; calls waiting on a removed target move to their next candidate.</summary>
+    public void SetTargets(IEnumerable<TargetSpec> specs)
+    {
+        var finished = new List<WorkItem>();
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var wanted = specs.GroupBy(s => s.Id).Select(g => g.Last()).ToDictionary(s => s.Id, StringComparer.Ordinal);
+            foreach (var spec in wanted.Values)
+            {
+                if (_byId.TryGetValue(spec.Id, out var t)) t.Update(spec);
+                else
+                {
+                    t = new SchedTarget(spec);
+                    _byId[spec.Id] = t;
+                    _targets.Add(t);
+                }
+            }
+            foreach (var t in _targets.Where(t => !wanted.ContainsKey(t.Id)).ToList())
+            {
+                t.Removed = true;
+                _targets.Remove(t);
+                _byId.Remove(t.Id);
+                Drain(t, now, finished, "سرویس مدل حذف یا غیرفعال شد.");
+            }
+            _targets.Sort((a, b) => a.Spec.Group != b.Spec.Group ? a.Spec.Group.CompareTo(b.Spec.Group) : string.CompareOrdinal(a.Id, b.Id));
+        }
+        Notify(finished);
+        Pump();
+    }
+
+    // ------------------------------------------------------------------------------------------------ enqueue
+
+    /// <summary>Queues a call. Throws <see cref="AiUnavailableException"/> when no candidate can serve it and
+    /// <see cref="AiBusyException"/> when the queue is full or an interactive call would wait too long.</summary>
+    public void Enqueue(WorkItem item)
+    {
+        item.CallerToken.ThrowIfCancellationRequested();
+        Action? wake = null;
+        lock (_gate)
+        {
+            if (_disposed) throw new AiUnavailableException("سرویس هوش مصنوعی در حال توقف است.");
+            var p = _policy;
+            var now = _time.GetUtcNow();
+            var (target, unavailable) = Choose(item);
+            if (target is null) throw new AiUnavailableException(unavailable ?? "مدلی برای این کار در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.");
+            if (_waiting >= p.MaxQueue)
+                throw Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+            if (!item.IsSystem && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
+                throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
+            if (item.Priority == AiPriority.Interactive && p.MaxInteractiveWaitSeconds > 0)
+            {
+                var eta = EstimateIfAdded(target, item);
+                if (eta > p.MaxInteractiveWaitSeconds)
+                    throw Busy(target, item, "هوش مصنوعی اکنون بسیار شلوغ است؛ چند دقیقهٔ دیگر دوباره تلاش کنید.", eta);
+            }
+            item.EnqueuedAt = now;
+            item.Target = target;
+            item.State = WorkState.Waiting;
+            AddWaiting(target, item, front: false);
+            _items[item.Id] = item;
+            if (target.Availability().State == TargetState.Unloaded) wake = target.Spec.Wake;
+        }
+        // outside the lock: the callback may run at once when the token is already cancelled
+        item.CancelRegistration = item.Token.Register(static s => { var (sch, it) = ((AiScheduler, WorkItem))s!; sch.OnCancelled(it); }, (this, item));
+        if (item.Timeout > TimeSpan.Zero && item.Timeout != System.Threading.Timeout.InfiniteTimeSpan)
+            item.Deadline = _time.CreateTimer(static s =>
+            {
+                var it = (WorkItem)s!;
+                it.TimedOut = true;
+                try { it.RunCts.Cancel(); } catch (ObjectDisposedException) { }
+            }, item, item.Timeout, System.Threading.Timeout.InfiniteTimeSpan);
+        try { wake?.Invoke(); } catch (Exception e) { _log.LogWarning(e, "AI target wake-up failed"); }
+        Pump();
+    }
+
+    private AiBusyException Busy(SchedTarget target, WorkItem item, string message, int? eta = null)
+    {
+        var wait = eta ?? EstimateIfAdded(target, item);
+        var retry = Math.Clamp(wait, 3, 600);
+        return new AiBusyException(retry, message) { Extra = new { retryAfter = retry, eta = wait } };
+    }
+
+    /// <summary>The usable candidate with the least load inside the most preferred provider group.</summary>
+    private (SchedTarget? Target, string? Unavailable) Choose(WorkItem item)
+    {
+        SchedTarget? best = null;
+        var bestGroup = int.MaxValue;
+        double bestLoad = double.MaxValue;
+        string? unavailable = null;
+        foreach (var (id, group) in item.Candidates)
+        {
+            if (item.Tried.Contains(id) || !_byId.TryGetValue(id, out var t) || t.Removed) continue;
+            if (best is not null && group > bestGroup) break;
+            var a = t.Availability();
+            if (a.State == TargetState.Unavailable)
+            {
+                unavailable ??= a.Message;
+                continue;
+            }
+            var limit = Math.Max(1, t.Limiter.Limit);
+            var load = (t.Waiting + t.Running) / (double)limit + (a.State == TargetState.Ready ? 0 : 1 + a.EtaSeconds / t.ServiceEstimate(item.Kind));
+            if (best is null || load < bestLoad)
+            {
+                best = t;
+                bestGroup = group;
+                bestLoad = load;
+            }
+        }
+        return (best, unavailable);
+    }
+
+    private void AddWaiting(SchedTarget t, WorkItem item, bool front)
+    {
+        t.Queues[item.Class].Add(item, front);
+        _waiting++;
+        _waitingByFlow[item.Flow] = _waitingByFlow.GetValueOrDefault(item.Flow) + 1;
+    }
+
+    private void RemoveWaiting(SchedTarget t, WorkItem item)
+    {
+        if (!t.Queues[item.Class].Remove(item)) return;
+        TookWaiting(item);
+    }
+
+    private void TookWaiting(WorkItem item)
+    {
+        _waiting--;
+        Dec(_waitingByFlow, item.Flow);
+    }
+
+    private static void Dec(Dictionary<string, int> d, string key)
+    {
+        var n = d.GetValueOrDefault(key) - 1;
+        if (n <= 0) d.Remove(key); else d[key] = n;
+    }
+
+    // ------------------------------------------------------------------------------------------------ dispatch
+
+    /// <summary>Dispatches every call that may start now and refreshes the queue position of the others.</summary>
+    public void Pump()
+    {
+        var start = new List<(SchedTarget Target, List<WorkItem> Batch, int RunningAtStart)>();
+        var wakes = new List<Action>();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var now = _time.GetUtcNow();
+            var pressure = _resources.Pressure;
+            var bulk = _resources.BulkMayRun;
+            foreach (var t in _targets)
+            {
+                if (t.Waiting == 0) continue;
+                var a = t.Availability();
+                if (a.State == TargetState.Unloaded && t.Spec.Wake is { } w) wakes.Add(w);
+                if (a.State != TargetState.Ready) continue;
+                var limit = a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit;
+                while (t.Running < limit)
+                {
+                    var leader = Pick(t, limit, now, pressure, bulk, null, rider: false);
+                    if (leader is null) break;
+                    var batch = new List<WorkItem> { leader };
+                    if (leader is EmbedWork first && t.Spec.BatchSize > 1)
+                    {
+                        var texts = first.Texts.Count;
+                        var max = Math.Min(t.Spec.BatchSize, _policy.EmbedBatchSize);
+                        while (texts < max)
+                        {
+                            var room = max - texts;
+                            var rider = Pick(t, limit, now, pressure, bulk,
+                                i => i is EmbedWork e && e.Texts.Count <= room && (leader.Class > 1 || i.Class <= 1), rider: true);
+                            if (rider is null) break;
+                            batch.Add(rider);
+                            texts += ((EmbedWork)rider).Texts.Count;
+                        }
+                    }
+                    MarkRunning(t, batch, now, bulk);
+                    start.Add((t, batch, t.Running));
+                }
+            }
+            PushStatuses(now, pressure, bulk);
+        }
+        foreach (var w in wakes.Distinct())
+            try { w(); } catch (Exception e) { _log.LogWarning(e, "AI target wake-up failed"); }
+        foreach (var (t, batch, running) in start)
+            _ = Task.Run(() => RunBatch(t, batch, running));
+    }
+
+    private bool Admits(int cls, Pressure pressure, bool bulk, DateTimeOffset now) =>
+        cls == (int)AiPriority.Bulk
+            ? pressure == Pressure.Normal && (bulk || now < _bulkLatchUntil)
+            : Admission.Allows((AiPriority)cls, pressure, bulk);
+
+    private bool FlowEligible(string flow)
+    {
+        var running = _runningByFlow.GetValueOrDefault(flow);
+        if (flow.StartsWith("s:", StringComparison.Ordinal)) return _policy.SystemConcurrency <= 0 || running < _policy.SystemConcurrency;
+        return running < _policy.PerUserConcurrency;
+    }
+
+    internal int Reserved(int limit) => limit >= 2 ? Math.Min(_policy.ReservedInteractiveSlots, limit - 1) : 0;
+
+    /// <summary>The next call for a free slot: the class whose oldest eligible call has the earliest aged start
+    /// time (ties go to the higher class), then deficit round-robin between people inside that class.</summary>
+    private WorkItem? Pick(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
+    {
+        var p = _policy;
+        var nonInteractiveOk = rider || t.Running - t.RunningByClass[0] < limit - Reserved(limit);
+        ClassQueue? best = null;
+        var bestKey = DateTimeOffset.MaxValue;
+        for (var c = 0; c < 4; c++)
+        {
+            var q = t.Queues[c];
+            if (q.Count == 0 || !Admits(c, pressure, bulk, now)) continue;
+            if (c > 0 && !nonInteractiveOk) continue;
+            var oldest = q.OldestEligible(FlowEligible, filter);
+            if (oldest is null) continue;
+            var key = oldest.Value + TimeSpan.FromSeconds((double)c * p.AgingSeconds);
+            if (key < bestKey)
+            {
+                best = q;
+                bestKey = key;
+            }
+        }
+        return best?.Pick(FlowEligible, p.Quantum, filter);
+    }
+
+    private void MarkRunning(SchedTarget t, List<WorkItem> batch, DateTimeOffset now, bool bulk)
+    {
+        t.Running++;
+        t.RunningByClass[batch[0].Class]++;
+        foreach (var item in batch)
+        {
+            TookWaiting(item);
+            _runningByFlow[item.Flow] = _runningByFlow.GetValueOrDefault(item.Flow) + 1;
+            item.State = WorkState.Running;
+            item.StartedAt = now;
+            item.StartSeq = ++_seq;
+            item.Attempts++;
+            _metrics.Waited(item.Class, now - item.EnqueuedAt);
+            if (item.Priority == AiPriority.Bulk && (bulk || (now < _bulkLatchUntil && _resources.ActiveRequests <= 2)))
+                _bulkLatchUntil = now + SchedulerPolicy.BulkLatch;
+            item.Push(new AiQueueStatus("running", 0, 0));
+        }
+    }
+
+    private async Task RunBatch(SchedTarget t, List<WorkItem> batch, int runningAtStart)
+    {
+        var token = new BatchToken(batch);
+        ExecResult r;
+        try { r = await _executor.Execute(t, batch, token.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.Token.IsCancellationRequested) { r = ExecResult.Cancelled; }
+        catch (Exception e)
+        {
+            _log.LogWarning(e, "AI executor failed on {Target}", t.Id);
+            r = ExecResult.Failed(e);
+        }
+        finally { token.Dispose(); }
+        Completed(t, batch, r, runningAtStart);
+    }
+
+    /// <summary>One token for a batch: cancelled only when every merged call was cancelled.</summary>
+    private sealed class BatchToken : IDisposable
+    {
+        private readonly CancellationTokenSource? _cts;
+        private readonly List<CancellationTokenRegistration> _regs = [];
+        private int _remaining;
+
+        public BatchToken(List<WorkItem> batch)
+        {
+            if (batch.Count == 1)
+            {
+                Token = batch[0].Token;
+                return;
+            }
+            _cts = new CancellationTokenSource();
+            _remaining = batch.Count;
+            Token = _cts.Token;
+            foreach (var i in batch)
+                _regs.Add(i.Token.Register(() =>
+                {
+                    if (Interlocked.Decrement(ref _remaining) == 0)
+                        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+                }));
+        }
+
+        public CancellationToken Token { get; }
+
+        public void Dispose()
+        {
+            foreach (var r in _regs) r.Unregister();
+            _cts?.Dispose();
+        }
+    }
+
+    private void Completed(SchedTarget t, List<WorkItem> batch, ExecResult r, int runningAtStart)
+    {
+        var finished = new List<WorkItem>();
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            t.Running = Math.Max(0, t.Running - 1);
+            t.RunningByClass[batch[0].Class] = Math.Max(0, t.RunningByClass[batch[0].Class] - 1);
+            foreach (var item in batch) Dec(_runningByFlow, item.Flow);
+            switch (r.Status)
+            {
+                case ExecStatus.Ok:
+                    t.Completed++;
+                    if (batch[0].StartedAt is { } s0) t.ObserveService((now - s0).TotalSeconds);
+                    if (r.Sample is { } sample && t.Spec.Adaptive && _policy.Adaptive)
+                        t.Limiter.OnSample(sample, runningAtStart, t.Waiting > 0, now, _policy.Aimd);
+                    foreach (var item in batch)
+                    {
+                        if (item.HasResult) Finish(item, WorkOutcome.Ok, null, now, finished);
+                        else if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
+                        else Finish(item, WorkOutcome.Error, new AiUnavailableException("پاسخ مدل ناقص بود."), now, finished);
+                    }
+                    break;
+                case ExecStatus.Retry:
+                    t.Limiter.OnOverload(now, _policy.Aimd);
+                    foreach (var item in batch) Requeue(item, t, now, finished, r.Error);
+                    break;
+                case ExecStatus.Fallback:
+                    t.Failed++;
+                    foreach (var item in batch) Requeue(item, null, now, finished, r.Error);
+                    break;
+                case ExecStatus.Failed:
+                    t.Failed++;
+                    foreach (var item in batch)
+                        if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
+                        else Finish(item, WorkOutcome.Error, AsCallerError(r.Error), now, finished);
+                    break;
+                default:
+                    foreach (var item in batch) FinishCancelled(item, now, finished);
+                    break;
+            }
+        }
+        Notify(finished);
+        Pump();
+    }
+
+    /// <summary>Back into a queue: the same target (provider overloaded) or the next candidate (provider failed).</summary>
+    private void Requeue(WorkItem item, SchedTarget? same, DateTimeOffset now, List<WorkItem> finished, Exception? error)
+    {
+        if (item.Token.IsCancellationRequested)
+        {
+            FinishCancelled(item, now, finished);
+            return;
+        }
+        if (item.Attempts >= _policy.MaxAttempts)
+        {
+            Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+            return;
+        }
+        SchedTarget? next = null;
+        if (same is not null && !same.Removed && same.Availability().State != TargetState.Unavailable) next = same;
+        else
+        {
+            if (item.Target is { } failed) item.Tried.Add(failed.Id);
+            next = Choose(item).Target;
+        }
+        if (next is null)
+        {
+            Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+            return;
+        }
+        item.Target = next;
+        item.State = WorkState.Waiting;
+        item.StartedAt = null;
+        AddWaiting(next, item, front: true);
+    }
+
+    private static Exception AsCallerError(Exception? error) => error switch
+    {
+        Core.Http.ApiException a => a,
+        OperationCanceledException o => o,
+        null => new AiUnavailableException("هیچ‌یک از سرویس‌های مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."),
+        _ => new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."),
+    };
+
+    private void Finish(WorkItem item, WorkOutcome outcome, Exception? error, DateTimeOffset now, List<WorkItem> finished)
+    {
+        if (item.State == WorkState.Finished) return;
+        if (item.State == WorkState.Waiting && item.Target is { } t) RemoveWaiting(t, item);
+        item.State = WorkState.Finished;
+        item.Outcome = outcome;
+        item.FinishedAt = now;
+        item.Error = error?.Message;
+        _items.Remove(item.Id);
+        item.Deadline?.Dispose();
+        item.CancelRegistration.Unregister();
+        if (error is not null) item.SetFailed(error);
+        finished.Add(item);
+    }
+
+    private void FinishCancelled(WorkItem item, DateTimeOffset now, List<WorkItem> finished)
+    {
+        if (item.TimedOut)
+        {
+            var started = item.StartedAt is not null || item.Attempts > 0;
+            Finish(item, WorkOutcome.Timeout, new AiBusyException(30, started
+                ? "پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید."
+                : "زمان انتظار در صف هوش مصنوعی تمام شد؛ کمی بعد دوباره تلاش کنید.") { Extra = new { retryAfter = 30, reason = "timeout" } }, now, finished);
+        }
+        else if (item.AdminCancelled) Finish(item, WorkOutcome.Error, new AiUnavailableException("مدیر سامانه این درخواست را لغو کرد."), now, finished);
+        else if (item.ShuttingDown) Finish(item, WorkOutcome.Error, new AiUnavailableException("سرویس هوش مصنوعی در حال توقف است."), now, finished);
+        else Finish(item, WorkOutcome.Cancelled, new OperationCanceledException("درخواست لغو شد.", item.CallerToken), now, finished);
+    }
+
+    private void OnCancelled(WorkItem item)
+    {
+        var finished = new List<WorkItem>();
+        lock (_gate)
+        {
+            // a running call ends through its executor (the token aborts the HTTP request)
+            if (item.State is WorkState.Waiting or WorkState.New) FinishCancelled(item, _time.GetUtcNow(), finished);
+        }
+        if (finished.Count == 0) return;
+        Notify(finished);
+        Pump();
+    }
+
+    /// <summary>Administrator: cancel a waiting or running call.</summary>
+    public bool Cancel(long id)
+    {
+        WorkItem? item;
+        lock (_gate) item = _items.GetValueOrDefault(id);
+        if (item is null) return false;
+        item.AdminCancelled = true;
+        try { item.RunCts.Cancel(); } catch (ObjectDisposedException) { }
+        return true;
+    }
+
+    private void Notify(List<WorkItem> finished)
+    {
+        foreach (var item in finished)
+        {
+            _metrics.Finished(item);
+            try { item.OnFinished?.Invoke(item); } catch (Exception e) { _log.LogWarning(e, "AI usage callback failed"); }
+            item.RunCts.Dispose();
+        }
+    }
+
+    /// <summary>Every second: drain targets that became unavailable, wake lazily loaded models, recover the
+    /// adaptive limit of idle targets, refresh positions and ETAs.</summary>
+    public void Tick()
+    {
+        var finished = new List<WorkItem>();
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            foreach (var t in _targets)
+            {
+                if (t.Running == 0 && t.Limiter.Limit < t.Limiter.Capacity) t.Limiter.Reset();
+                if (t.Waiting == 0) continue;
+                var a = t.Availability();
+                if (a.State == TargetState.Unavailable) Drain(t, now, finished, a.Message);
+            }
+        }
+        Notify(finished);
+        Pump();
+    }
+
+    private void Drain(SchedTarget t, DateTimeOffset now, List<WorkItem> finished, string? message)
+    {
+        foreach (var q in t.Queues)
+            foreach (var item in q.Items.ToList())
+            {
+                RemoveWaiting(t, item);
+                item.Tried.Add(t.Id);
+                var next = item.Token.IsCancellationRequested ? null : Choose(item).Target;
+                if (next is null)
+                {
+                    if (item.Token.IsCancellationRequested) FinishCancelled(item, now, finished);
+                    else Finish(item, WorkOutcome.Error, new AiUnavailableException(message ?? "سرویس مدل در دسترس نیست."), now, finished);
+                    continue;
+                }
+                item.Target = next;
+                AddWaiting(next, item, front: true);
+            }
+    }
+
+    // ------------------------------------------------------------------------------------------------ positions
+
+    private void PushStatuses(DateTimeOffset now, Pressure pressure, bool bulk)
+    {
+        foreach (var t in _targets)
+        {
+            if (t.Waiting == 0) continue;
+            var a = t.Availability();
+            foreach (var q in t.Queues)
+                foreach (var item in q.Items)
+                    item.Push(Status(t, a, item, now, pressure, bulk));
+        }
+    }
+
+    private AiQueueStatus Status(SchedTarget t, TargetAvailability a, WorkItem item, DateTimeOffset now, Pressure pressure, bool bulk)
+    {
+        var ahead = 0;
+        for (var c = 0; c < item.Class; c++) ahead += t.Queues[c].Count;
+        ahead += t.Queues[item.Class].EstimateAhead(item);
+        var position = ahead + 1;
+        var eta = Eta(t, position, item.Kind);
+        if (!Admits(item.Class, pressure, bulk, now)) return new AiQueueStatus("paused", position, eta);
+        if (a.State is TargetState.Loading or TargetState.Unloaded) return new AiQueueStatus("loading", position, eta + Math.Max(1, a.EtaSeconds));
+        return new AiQueueStatus("queued", position, eta);
+    }
+
+    private static int Eta(SchedTarget t, int position, WorkKind kind)
+    {
+        var limit = Math.Max(1, t.Limiter.Limit);
+        var free = Math.Max(0, limit - t.Running);
+        if (position <= free) return 0;
+        var waves = Math.Ceiling((position - free) / (double)limit);
+        return (int)Math.Ceiling(waves * t.ServiceEstimate(kind));
+    }
+
+    /// <summary>Estimated seconds until a new call of this class would start (it joins the end of its flow).</summary>
+    private int EstimateIfAdded(SchedTarget t, WorkItem item)
+    {
+        var ahead = 0;
+        for (var c = 0; c < item.Class; c++) ahead += t.Queues[c].Count;
+        var q = t.Queues[item.Class];
+        var k = q.Flows.FirstOrDefault(f => f.Key == item.Flow)?.Items.Count ?? 0;
+        ahead += k;
+        foreach (var f in q.Flows)
+            if (f.Key != item.Flow) ahead += Math.Min(f.Items.Count, k + 1);
+        var a = t.Availability();
+        var eta = Eta(t, ahead + 1, item.Kind);
+        return a.State == TargetState.Ready ? eta : eta + Math.Max(1, a.EtaSeconds);
+    }
+
+    // ------------------------------------------------------------------------------------------------ snapshot
+
+    public SchedulerSnapshot Snapshot()
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var pressure = _resources.Pressure;
+            var bulk = _resources.BulkMayRun;
+            var targets = new List<TargetSnapshot>();
+            var items = new List<ItemSnapshot>();
+            var waitingByClass = new int[4];
+            var runningByClass = new int[4];
+            foreach (var t in _targets)
+            {
+                var a = t.Availability();
+                var limit = t.Limiter.Limit;
+                targets.Add(new TargetSnapshot(t.Id, t.Spec.ProviderId, t.Spec.ProviderName, t.Spec.Role, t.Spec.Model,
+                    a.State.ToString().ToLowerInvariant(), a.Message, t.Limiter.Capacity, limit, Reserved(limit), t.Running,
+                    [.. t.RunningByClass], [.. t.Queues.Select(q => q.Count)], Math.Round(t.AvgServiceSeconds, 2), t.Completed, t.Failed,
+                    t.Spec.External, t.Spec.Group));
+                for (var c = 0; c < 4; c++)
+                {
+                    waitingByClass[c] += t.Queues[c].Count;
+                    runningByClass[c] += t.RunningByClass[c];
+                }
+                foreach (var q in t.Queues)
+                    foreach (var item in q.Items)
+                    {
+                        var s = Status(t, a, item, now, pressure, bulk);
+                        items.Add(new ItemSnapshot(item.Id, t.Id, "waiting", item.Priority, item.Caller.Feature, item.Caller.UserId, item.Kind,
+                            Math.Round((now - item.EnqueuedAt).TotalSeconds, 1), null, s.Position, s.EstimatedWaitSeconds, s.State, item.Attempts));
+                    }
+            }
+            foreach (var item in _items.Values.Where(i => i.State == WorkState.Running))
+                items.Add(new ItemSnapshot(item.Id, item.Target?.Id ?? "", "running", item.Priority, item.Caller.Feature, item.Caller.UserId, item.Kind,
+                    Math.Round(item.QueueTime.TotalSeconds, 1), Math.Round((now - (item.StartedAt ?? now)).TotalSeconds, 1), 0, 0, "running", item.Attempts));
+            var bulkAllowed = pressure == Pressure.Normal && (bulk || now < _bulkLatchUntil);
+            return new SchedulerSnapshot(pressure, bulkAllowed, _waiting, _targets.Sum(t => t.Running), waitingByClass, runningByClass,
+                targets, items.OrderBy(i => i.State == "running" ? 0 : 1).ThenBy(i => i.Position).ThenBy(i => i.Id).ToList());
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ shutdown
+
+    public void Dispose()
+    {
+        var finished = new List<WorkItem>();
+        List<WorkItem> running;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            var now = _time.GetUtcNow();
+            foreach (var t in _targets)
+                foreach (var q in t.Queues)
+                    foreach (var item in q.Items.ToList())
+                    {
+                        item.ShuttingDown = true;
+                        Finish(item, WorkOutcome.Error, new AiUnavailableException("سرویس هوش مصنوعی در حال توقف است."), now, finished);
+                    }
+            running = _items.Values.Where(i => i.State == WorkState.Running).ToList();
+        }
+        Notify(finished);
+        foreach (var item in running)
+        {
+            item.ShuttingDown = true;
+            try { item.RunCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+}

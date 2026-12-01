@@ -1,0 +1,201 @@
+using System.Text;
+using Raval.Core.Ai;
+using Raval.Modules.Ai.Providers;
+using Raval.Modules.Ai.Runtime;
+using Raval.Modules.Ai.Scheduling;
+
+namespace Raval.Modules.Ai;
+
+/// <summary>
+/// Runs what the scheduler dispatched: chat completions streamed into the caller's channel (reasoning hidden,
+/// first-token time measured, usage taken from the server or estimated), merged embedding batches (identical texts
+/// sent once, results split back per caller) and rerank calls. Provider faults trip the target's circuit breaker
+/// and ask the scheduler for the next provider — unless a person already saw part of the answer.
+/// </summary>
+internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, AiSettingsCache settings, TimeProvider time, ILogger<AiExecutor> log) : IWorkExecutor
+{
+    public async Task<ExecResult> Execute(SchedTarget target, IReadOnlyList<WorkItem> batch, CancellationToken ct)
+    {
+        var conn = router.Connection(target.Id);
+        if (conn is null) return ExecResult.Fallback(new AiUnavailableException("سرویس مدل در دسترس نیست."));
+        if (conn.Managed) runtime.Begin(conn.Role);
+        try
+        {
+            return batch[0] switch
+            {
+                ChatWork chat => await Chat(conn, chat, ct),
+                EmbedWork => await Embed(conn, batch.Cast<EmbedWork>().ToList(), ct),
+                RerankWork rerank => await Rerank(conn, rerank, ct),
+                _ => ExecResult.Failed(new InvalidOperationException("unknown work")),
+            };
+        }
+        finally
+        {
+            if (conn.Managed) runtime.End(conn.Role);
+        }
+    }
+
+    private bool Redact(TargetConnection conn) =>
+        settings.Current.SensitiveData switch
+        {
+            "redact_all" => true,
+            "none" => false,
+            _ => conn.External,
+        };
+
+    private ExecResult OnError(ProviderException e, TargetConnection conn, IReadOnlyList<WorkItem> batch, bool visibleTextSent)
+    {
+        if (e.IsProviderFault) conn.Breaker.Failure(e.Message);
+        log.LogWarning("AI provider {Provider} ({Target}) failed: {Kind} {Message}", conn.ProviderName, conn.TargetId, e.Kind, e.Message);
+        foreach (var item in batch) item.Error = e.Message;
+        if (e.Kind == ProviderErrorKind.ContextLength)
+            return ExecResult.Failed(new AiUnavailableException("متن درخواست برای حافظهٔ متنی مدل بیش از حد طولانی است؛ آن را کوتاه‌تر کنید."));
+        if (e.Kind == ProviderErrorKind.BadRequest)
+            return ExecResult.Failed(new AiUnavailableException("مدل این درخواست را نپذیرفت."));
+        if (visibleTextSent)
+            return ExecResult.Failed(new AiUnavailableException("ارتباط با مدل در میانهٔ پاسخ قطع شد؛ دوباره تلاش کنید."));
+        if (e.Kind == ProviderErrorKind.RateLimited)
+            return ExecResult.Retry(new AiBusyException(10, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+        return ExecResult.Fallback(new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."));
+    }
+
+    // ------------------------------------------------------------------------------------------------ chat
+
+    private async Task<ExecResult> Chat(TargetConnection conn, ChatWork item, CancellationToken ct)
+    {
+        var s = settings.Current;
+        item.Provider = conn.ProviderName;
+        item.Model = conn.Model;
+        var request = item.Request;
+        var messages = Redact(conn) ? Redactor.Redact(request.Messages) : request.Messages.ToList();
+        var maxTokens = Math.Max(16, request.MaxTokens);
+        if (conn.ContextTokens > 0)
+        {
+            // keep prompt + answer inside the slot's context: shorter answer first, then a shorter prompt
+            var room = conn.ContextTokens - 32;
+            var prompt = TokenEstimator.Estimate(messages);
+            if (prompt + maxTokens > room)
+            {
+                maxTokens = Math.Max(Math.Min(maxTokens, 256), room - prompt);
+                if (prompt + maxTokens > room) messages = ContextFitter.Fit(messages, Math.Max(64, room - maxTokens));
+            }
+        }
+        var call = new ChatCall(conn.Model, messages, request.Temperature, maxTokens, request.JsonSchema, request.Stop);
+        var started = time.GetTimestamp();
+        TimeSpan? first = null;
+        var think = new ThinkFilter();
+        var text = new StringBuilder();
+        int tokensIn = 0, tokensOut = 0;
+        try
+        {
+            await foreach (var ev in conn.Client.ChatStream(call, conn.Caps, TimeSpan.FromSeconds(Math.Max(10, s.StallTimeoutSeconds)), ct))
+            {
+                switch (ev)
+                {
+                    case TextEvent t:
+                        first ??= time.GetElapsedTime(started);
+                        if (t.Reasoning) break;
+                        var visible = think.Push(t.Text);
+                        if (visible.Length == 0) break;
+                        text.Append(visible);
+                        item.EmitText(visible);
+                        break;
+                    case UsageEvent u:
+                        tokensIn = u.PromptTokens;
+                        tokensOut = u.CompletionTokens;
+                        break;
+                }
+            }
+            var rest = think.Flush();
+            if (rest.Length > 0)
+            {
+                text.Append(rest);
+                item.EmitText(rest);
+            }
+        }
+        catch (ProviderException e) when (!ct.IsCancellationRequested)
+        {
+            return OnError(e, conn, [item], item.Visible && item.EmittedText);
+        }
+        conn.Breaker.Success();
+        var total = time.GetElapsedTime(started);
+        var content = text.ToString();
+        item.TokensIn = tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
+        item.TokensOut = tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(content);
+        item.FirstToken = first ?? total;
+        var queue = (item.StartedAt ?? time.GetUtcNow()) - item.EnqueuedAt;
+        item.Complete(new ChatResult(content, item.TokensIn, item.TokensOut, conn.Model, conn.ProviderName, queue, total));
+        return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, item.TokensIn, item.TokensOut));
+    }
+
+    // ------------------------------------------------------------------------------------------------ embeddings
+
+    private async Task<ExecResult> Embed(TargetConnection conn, List<EmbedWork> batch, CancellationToken ct)
+    {
+        var redact = Redact(conn);
+        var limit = conn.ContextTokens > 0 ? conn.ContextTokens - 8 : 0;
+        // one request for the whole batch; a text several callers sent goes once
+        var unique = new List<string>();
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var item in batch)
+            foreach (var text in item.Texts)
+                if (!index.ContainsKey(text))
+                {
+                    index[text] = unique.Count;
+                    unique.Add(Prepare(text, redact, limit));
+                }
+        var started = time.GetTimestamp();
+        float[][] vectors;
+        int tokens;
+        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct); }
+        catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, batch, false); }
+        conn.Breaker.Success();
+        var dims = vectors[0].Length;
+        if (vectors.Any(v => v.Length != dims))
+            return ExecResult.Fallback(new AiUnavailableException("اندازهٔ بردارهای سرویس embedding یکسان نیست."));
+        router.LearnDims(conn.Model, dims);
+        var total = time.GetElapsedTime(started);
+        var perToken = tokens > 0 ? tokens / (double)Math.Max(1, unique.Sum(TokenEstimator.Estimate)) : 1;
+        foreach (var item in batch)
+        {
+            item.Provider = conn.ProviderName;
+            item.Model = conn.Model;
+            item.TokensIn = (int)Math.Ceiling(item.Texts.Sum(TokenEstimator.Estimate) * perToken);
+            item.FirstToken = total;
+            item.Result.TrySetResult(item.Texts.Select(t => vectors[index[t]]).ToArray());
+        }
+        return ExecResult.Ok(new ExecSample(total, total, Math.Max(tokens, 1), 0));
+    }
+
+    /// <summary>Masks identifiers for external providers and cuts a text longer than the model's input window.</summary>
+    private static string Prepare(string text, bool redact, int limitTokens)
+    {
+        var s = redact ? Redactor.Redact(text) : text;
+        if (limitTokens <= 0) return s;
+        var estimate = TokenEstimator.Estimate(s);
+        if (estimate <= limitTokens) return s;
+        return s[..Math.Max(1, (int)(s.Length * (limitTokens / (double)estimate) * 0.95))];
+    }
+
+    // ------------------------------------------------------------------------------------------------ rerank
+
+    private async Task<ExecResult> Rerank(TargetConnection conn, RerankWork item, CancellationToken ct)
+    {
+        var redact = Redact(conn);
+        var limit = conn.ContextTokens > 0 ? conn.ContextTokens - 8 : 0;
+        var query = Prepare(item.Query, redact, limit / 4);
+        var docs = item.Documents.Select(d => Prepare(d, redact, limit > 0 ? Math.Max(32, limit - TokenEstimator.Estimate(query) - 8) : 0)).ToList();
+        var started = time.GetTimestamp();
+        double[] scores;
+        try { scores = await conn.Client.Rerank(conn.Model, query, docs, conn.Caps, ct); }
+        catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, [item], false); }
+        conn.Breaker.Success();
+        var total = time.GetElapsedTime(started);
+        item.Provider = conn.ProviderName;
+        item.Model = conn.Model;
+        item.TokensIn = TokenEstimator.Estimate(query) * docs.Count + docs.Sum(TokenEstimator.Estimate);
+        item.FirstToken = total;
+        item.Result.TrySetResult(scores);
+        return ExecResult.Ok(new ExecSample(total, total, item.TokensIn, 0));
+    }
+}
