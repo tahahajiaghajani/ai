@@ -315,6 +315,23 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task APersonsQueueLimitCountsWhatTheyAskNotTheSystemWorkUnderTheirName()
+    {
+        _s.Policy = _s.Policy with { MaxQueuePerUser = 2 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        // the summaries of five documents they uploaded wait under their name: none is refused for their limit …
+        for (var i = 0; i < 5; i++) _s.Enqueue(Chat(1, AiPriority.Background));
+        // … and they do not use up the room for the person's own questions
+        _s.Enqueue(Chat(1));
+        _s.Enqueue(Chat(1, AiPriority.Standard));
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(1)));
+        Assert.Equal(7, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task CancellingAWaitingCallRemovesIt()
     {
         Targets(Target(capacity: 1));

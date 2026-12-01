@@ -233,8 +233,9 @@ internal sealed class AiGateway(
 
     private void Finished(WorkItem item)
     {
-        // whatever the outcome: a stopped or timed-out answer used the model too (the executor counts what it consumed)
-        if (item.Caller.UserId is { } user) quota.Add(user, item.TokensIn + item.TokensOut);
+        // whatever the outcome: a stopped or timed-out answer used the model too (the executor counts what it consumed);
+        // system work under a person's name (Background, Bulk) is recorded with their id but not charged to them
+        if (AiQuota.Counts(item.Caller) && item.Caller.UserId is { } user) quota.Add(user, item.TokensIn + item.TokensOut);
         usage.Record(new UsageRow(
             (item.FinishedAt ?? time.GetUtcNow()).UtcDateTime, item.Caller.UserId, item.Caller.Feature, item.Provider, item.Model,
             Priority(item.Priority), Capability(item),

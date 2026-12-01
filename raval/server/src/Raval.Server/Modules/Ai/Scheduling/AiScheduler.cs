@@ -95,6 +95,7 @@ internal sealed class AiScheduler : IDisposable
     private readonly Dictionary<string, SchedTarget> _byId = new(StringComparer.Ordinal);
     /// <summary>Running calls of each flow (person or system feature), per priority class.</summary>
     private readonly Dictionary<string, int[]> _runningByFlow = new(StringComparer.Ordinal);
+    /// <summary>Waiting calls a person asked for (<see cref="WorkItem.Personal"/>): their queue limit.</summary>
     private readonly Dictionary<string, int> _waitingByFlow = new(StringComparer.Ordinal);
     private readonly Dictionary<long, WorkItem> _items = new();
     private readonly IWorkExecutor _executor;
@@ -126,7 +127,7 @@ internal sealed class AiScheduler : IDisposable
     public int Waiting { get { lock (_gate) return _waiting; } }
     public int Running { get { lock (_gate) return _targets.Sum(t => t.Running); } }
 
-    /// <summary>Calls of a person running or waiting right now.</summary>
+    /// <summary>Calls of a person running right now, and the calls they asked for waiting (system work under their name is not counted).</summary>
     public (int Running, int Waiting) FlowCounts(string flow)
     {
         lock (_gate) return (_runningByFlow.TryGetValue(flow, out var r) ? r.Sum() : 0, _waitingByFlow.GetValueOrDefault(flow));
@@ -193,7 +194,7 @@ internal sealed class AiScheduler : IDisposable
             if (target is null) throw new AiUnavailableException(unavailable ?? "مدلی برای این کار در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.");
             if (_waiting >= p.MaxQueue)
                 throw Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
-            if (!item.IsSystem && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
+            if (item.Personal && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
                 throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
             // the preferred model starts loading now, also when this call goes to another model or is refused below:
             // nothing else wakes a model no call waits for, so a slow loader would otherwise never load
@@ -277,7 +278,7 @@ internal sealed class AiScheduler : IDisposable
     {
         t.Queues[item.Class].Add(item, front);
         _waiting++;
-        _waitingByFlow[item.Flow] = _waitingByFlow.GetValueOrDefault(item.Flow) + 1;
+        if (item.Personal) _waitingByFlow[item.Flow] = _waitingByFlow.GetValueOrDefault(item.Flow) + 1;
     }
 
     private void RemoveWaiting(SchedTarget t, WorkItem item)
@@ -289,7 +290,7 @@ internal sealed class AiScheduler : IDisposable
     private void TookWaiting(WorkItem item)
     {
         _waiting--;
-        Dec(_waitingByFlow, item.Flow);
+        if (item.Personal) Dec(_waitingByFlow, item.Flow);
     }
 
     private static void Dec(Dictionary<string, int> d, string key)

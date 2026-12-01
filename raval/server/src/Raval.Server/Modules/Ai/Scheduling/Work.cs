@@ -41,6 +41,9 @@ internal abstract class WorkItem
     /// <summary>Fair-share key: one flow per person; system work (no person) per feature.</summary>
     public string Flow { get; }
     public bool IsSystem => Caller.UserId is null;
+    /// <summary>A call the person asked for (Interactive, Standard): counts against their queue limit. Background and
+    /// Bulk work under their name (their documents' embeddings and summaries, their cases' AI tasks) is system work.</summary>
+    public bool Personal => !IsSystem && Caller.Priority <= AiPriority.Standard;
     /// <summary>Estimated tokens: the deficit round-robin charges this, so heavy calls get fewer turns.</summary>
     public long Cost { get; }
     public TimeSpan Timeout { get; }

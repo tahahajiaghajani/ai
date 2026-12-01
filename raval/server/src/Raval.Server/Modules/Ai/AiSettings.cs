@@ -31,7 +31,7 @@ public sealed class AiSettings : IValidatedSettings
     public int PerUserConcurrency { get; set; } = 2;
     /// <summary>Calls waiting in the queue in total; beyond it new calls are refused with "busy".</summary>
     public int MaxQueue { get; set; } = 200;
-    /// <summary>Calls of one person waiting in the queue.</summary>
+    /// <summary>Calls one person asked for (Interactive, Standard) waiting in the queue.</summary>
     public int MaxQueuePerUser { get; set; } = 20;
     /// <summary>An interactive call whose estimated wait is longer is refused at once (the person gets the non-AI path).</summary>
     public int MaxInteractiveWaitSeconds { get; set; } = 120;
@@ -47,7 +47,9 @@ public sealed class AiSettings : IValidatedSettings
     public int EmbedBatchSize { get; set; } = 32;
 
     // ---------------------------------------------------------------------------------------- quotas
-    /// <summary>Tokens (in + out) one person may use per Tehran day; 0 = unlimited. System work is not counted.</summary>
+    /// <summary>Tokens (in + out) one person may use per Tehran day; 0 = unlimited. Only what a person asks for counts
+    /// (Interactive, Standard): system work — Background and Bulk calls such as their documents' embeddings and summaries
+    /// or their cases' AI tasks — is not counted, though ai.usage keeps their id for reports.</summary>
     public long DailyTokenQuota { get; set; } = 300_000;
 
     // ---------------------------------------------------------------------------------------- timeouts (queue + answer)

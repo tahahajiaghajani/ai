@@ -71,7 +71,9 @@ internal sealed class AiUsageRecorder(Db db, ILogger<AiUsageRecorder> log) : Bac
 
 /// <summary>
 /// Daily token quota per person (Tehran day, <see cref="AiSettings.DailyTokenQuota"/>): today's total is read once
-/// from ai.usage, then kept in memory as calls finish. System work (no person) is not counted.
+/// from ai.usage, then kept in memory as calls finish. Only what a person asks for counts (Interactive and Standard
+/// calls): Background and Bulk work is system work — embeddings and summaries of the documents they upload, AI tasks of
+/// the cases they start — which runs under their name for reports and fair share but is never charged to them.
 /// </summary>
 internal sealed class AiQuota(Db db, TimeProvider time)
 {
@@ -80,6 +82,9 @@ internal sealed class AiQuota(Db db, TimeProvider time)
 
     private DateOnly Today() => DateOnly.FromDateTime(Jalali.ToTehran(time.GetUtcNow().UtcDateTime));
 
+    /// <summary>Whether a call counts against a person's quota (their own Interactive or Standard call).</summary>
+    public static bool Counts(AiCaller caller) => caller.UserId is not null && caller.Priority <= AiPriority.Standard;
+
     public async Task<long> Used(Guid userId, CancellationToken ct = default)
     {
         var today = Today();
@@ -87,7 +92,7 @@ internal sealed class AiQuota(Db db, TimeProvider time)
         var start = Jalali.FromTehran(today.ToDateTime(TimeOnly.MinValue));
         var tokens = await db.Scalar<long>("""
             select coalesce(sum(coalesce(tokens_in, 0) + coalesce(tokens_out, 0)), 0)::bigint from ai.usage
-            where user_id = @userId and at >= @start
+            where user_id = @userId and at >= @start and priority in ('interactive', 'standard')
             """, new { userId, start }, ct);
         var entry = _used.AddOrUpdate(userId, new Day(today, tokens), (_, old) => old.Date == today ? old with { Tokens = Math.Max(old.Tokens, tokens) } : new Day(today, tokens));
         return entry.Tokens;
@@ -103,7 +108,7 @@ internal sealed class AiQuota(Db db, TimeProvider time)
     /// <summary>Refuses a person's call when today's tokens reached the quota (busy until Tehran midnight).</summary>
     public async Task Check(AiCaller caller, AiSettings s, CancellationToken ct = default)
     {
-        if (caller.UserId is not { } user || s.DailyTokenQuota <= 0) return;
+        if (!Counts(caller) || caller.UserId is not { } user || s.DailyTokenQuota <= 0) return;
         var used = await Used(user, ct);
         if (used < s.DailyTokenQuota) return;
         var now = Jalali.ToTehran(time.GetUtcNow().UtcDateTime);

@@ -355,6 +355,40 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task BackgroundWorkUnderAPersonsNameIsNotChargedToTheirQuota()
+    {
+        await Reset();
+        await app.Provider("llm-sysquota", embed: "embed-model");
+        await app.Settings(s => s.DailyTokenQuota = 15);
+        var user = Guid.CreateVersion7();
+        var quota = app.Services.GetRequiredService<AiQuota>();
+        // what runs for their uploads and the cases they started: summaries, embeddings, process AI tasks
+        async Task SystemWork(string text)
+        {
+            await app.Ai.Chat(Ask("خلاصهٔ " + text), new AiCaller(user, "docs.summary", AiPriority.Background));
+            await app.Ai.Embed(["متن " + text], new AiCaller(user, "docs.embed", AiPriority.Background));
+            await app.Ai.Embed(["بخش " + text], new AiCaller(user, "docs.embed", AiPriority.Bulk));
+            await app.Ai.Chat(Ask("بررسی " + text), new AiCaller(user, "process.ai_task", AiPriority.Background));
+        }
+        await SystemWork("سند نخست");
+        Assert.Equal(0, await quota.Used(user));
+        // their own question is theirs
+        await app.Ai.Chat(Ask("یک دو سه چهار"), new AiCaller(user, "assistant"));
+        await Wait.Until(() => quota.Used(user).Result >= 15, what: "tokens counted");
+        var mine = await quota.Used(user);
+        await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("باز هم"), new AiCaller(user, "assistant")));
+        // with their quota used up their documents are still indexed and summarised, their cases still get AI tasks done
+        await SystemWork("سند دوم");
+        Assert.Equal(mine, await quota.Used(user));
+        // a restarted server reads the day's total from ai.usage: the rows of system work (kept under their name for
+        // reports) do not count either
+        await app.FlushUsage();
+        quota.Reset();
+        Assert.Equal(mine, await quota.Used(user));
+        Assert.True(await app.Database.Db.Scalar<long>("select count(*) from ai.usage where user_id = @user and priority in ('background', 'bulk') and status = 'ok'", new { user }) >= 8);
+    }
+
+    [DbFact]
     public async Task RerankScoresDocuments()
     {
         await Reset();
