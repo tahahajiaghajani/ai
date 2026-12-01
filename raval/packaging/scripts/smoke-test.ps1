@@ -8,7 +8,8 @@
 #      moves HTTP to another port with `raval setup`
 #   2. the same installer again: an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data
 #   3. uninstall: services and firewall rule removed, the data folder kept
-#   4. install again on the kept data (the administrator signs in as before), then uninstall with /PURGE=1
+#   4. install again without parameters: the kept data folder is found (the administrator signs in as before), then
+#      uninstall with /PURGE=1
 # Installer, setup, server and PostgreSQL logs are copied to -Logs (uploaded by the workflow).
 param(
     [Parameter(Mandatory)][string]$Installer,
@@ -311,10 +312,13 @@ try {
     if ((Get-ItemProperty -Path "HKLM:\$($edition.registryKey)" -ErrorAction SilentlyContinue).DataDir -ne $DataDir) { Fail 'the data folder is no longer recorded in the registry' }
 
     # ----- 4. install again on the kept data, then remove everything -------------------------------------------------
-    Write-Step '4. install again on the kept data'
-    Invoke-Installer @("/DATADIR=`"$DataDir`"", "/HOST=$HostName")
+    # no /DATADIR: the installer finds the kept folder through the registry (its own previous data went with the
+    # uninstallation), as an administrator who reinstalls without parameters or clicks through the wizard
+    Write-Step '4. install again on the kept data (no parameters)'
+    Invoke-Installer @()
     Assert-Services 'running'
-    if ([int](Get-Config).server.httpsPort -ne $https) { Fail 'the reinstallation did not keep the HTTPS port of raval.json' }
+    if (Test-Path (Join-Path ([string]$edition.dataDir) ([string]$edition.configFile))) { Fail "the reinstallation set up a new installation in $($edition.dataDir) instead of using $DataDir" }
+    if ([int](Get-Config).server.httpsPort -ne $https -or [int](Get-Config).server.httpPort -ne $http) { Fail 'the reinstallation did not keep the ports of raval.json' }
     $script:base = "https://$($HostName):$https"
     $s = Assert-SignIn
     if (-not (@(Invoke-Api GET '/api/workspaces' $null $s) | Where-Object { $_.key -eq 'smoke' })) { Fail 'the reinstallation does not see the kept data' }

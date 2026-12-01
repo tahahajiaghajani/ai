@@ -139,6 +139,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
                 WinAcl.LockFolder(_dataDir, log);
             if (o.NoService && !WinAcl.Has(_dataDir, WinMachine.CurrentUserSid(), FileSystemRights.FullControl, inherited: true))
                 WinAcl.Grant(_dataDir, log, (WinMachine.CurrentUserSid(), "(OI)(CI)F"));
+            // recorded at once, not only when setup succeeds: the uninstaller (and `uninstall --purge`) and the next
+            // installer run find the folder this installation uses even after a setup that failed later on
+            WinMachine.WriteRegistry(_names, new Dictionary<string, string> { ["InstallDir"] = _installDir, ["DataDir"] = _dataDir });
         }
         File.WriteAllText(Path.Combine(_dataDir, _names.DataMarker),
             "Raval data folder: database, attachments, backups, logs and keys. `raval uninstall --purge` deletes it.\r\n");

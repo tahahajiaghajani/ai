@@ -372,7 +372,9 @@ procedure InitializeWizard;
 begin
   DataDirPage := CreateInputDirPage(wpSelectComponents, CustomMessage('DataTitle'), CustomMessage('DataDesc'), CustomMessage('DataSub'), False, '');
   DataDirPage.Add('');
-  DataDirPage.Values[0] := ParamValue('DATADIR', GetPreviousData('DataDir', ExpandConstant('{commonappdata}\{#AppName}')));
+  // raval setup's record first: it names the folder after an uninstallation that kept the data (Setup's own previous
+  // data went with its uninstall key) and after `raval setup --data-dir` moved the installation
+  DataDirPage.Values[0] := ParamValue('DATADIR', InstalledValue('DataDir', GetPreviousData('DataDir', ExpandConstant('{commonappdata}\{#AppName}'))));
 
   ServerPage := CreateInputQueryPage(DataDirPage.ID, CustomMessage('ServerTitle'), CustomMessage('ServerDesc'), CustomMessage('ServerSub'));
   ServerPage.Add(CustomMessage('HostPrompt'), False);
@@ -627,6 +629,19 @@ begin
     Result := 0;
 end;
 
+// a value this installer's RegisterPreviousData stored in its uninstall key, which is still there at usUninstall
+// (GetPreviousData belongs to Setup)
+function PreviousSetupValue(const Name: String): String;
+var
+  V: String;
+begin
+  V := '';
+  if RegQueryStringValue(HKLM, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1'), 'Inno Setup CodeFile: ' + Name, V) then
+    Result := Trim(V)
+  else
+    Result := '';
+end;
+
 // before the files are removed: services, firewall rule, PATH; the data folder only when asked (/PURGE=1 when silent)
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
@@ -636,8 +651,10 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
-  Data := '';
-  if not RegQueryStringValue(HKLM, '{#RegistryKey}', 'DataDir', Data) or (Data = '') then
+  // raval setup records the folder as soon as it has prepared it; a setup that failed before still had the folder
+  // the wizard chose (Setup's previous data)
+  Data := InstalledValue('DataDir', PreviousSetupValue('DataDir'));
+  if Data = '' then
     Data := ExpandConstant('{commonappdata}\{#AppName}');
   if UninstallSilent then
     Purge := ParamValue('PURGE', '0') = '1'

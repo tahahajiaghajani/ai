@@ -164,4 +164,16 @@ public partial class EditionTests
         foreach (var value in ConfigMerge.InstallerValues(new RavalOptions()).Keys)
             Assert.Contains($"InstalledValue('{value}'", init);
     }
+
+    [Fact]
+    public void Installer_and_uninstaller_find_the_data_folder_of_the_installation()
+    {
+        var iss = Iss();
+        // after an uninstallation that kept the data, Setup's previous data went with its uninstall key: raval setup's
+        // record names the folder, else a reinstallation silently started a new, empty one in C:\ProgramData\Raval
+        Assert.Contains("ParamValue('DATADIR', InstalledValue('DataDir',", CodeBlock(iss, "procedure InitializeWizard;"));
+        // raval setup records it before anything can fail; a setup that failed even earlier had the wizard's folder
+        Assert.Contains("InstalledValue('DataDir', PreviousSetupValue('DataDir'))", CodeBlock(iss, "procedure CurUninstallStepChanged("));
+        Assert.Contains("'Inno Setup CodeFile: '", CodeBlock(iss, "function PreviousSetupValue("));
+    }
 }
