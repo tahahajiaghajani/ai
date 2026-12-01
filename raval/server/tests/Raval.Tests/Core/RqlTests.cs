@@ -139,6 +139,28 @@ public class RqlTests(TestDb db) : IClassFixture<TestDb>
         Assert.Equal(c["formatKeys"]!.GetValue<string>(), Rql.Format(c["formatCondition"], sort, fields, new RqlFormatOptions { UseKeys = true }));
     }
 
+    /// <summary>Texts of ConditionBuilder conditions read back as the same condition: stars of the value itself, user.id.</summary>
+    [Theory]
+    [InlineData("""{"field":"fullName","op":"contains","value":"*VIP"}""")]
+    [InlineData("""{"field":"fullName","op":"startsWith","value":"*"}""")]
+    [InlineData("""{"field":"fullName","op":"endsWith","value":"x*"}""")]
+    [InlineData("""{"field":"fullName","op":"startsWith","value":"**a\\*"}""")]
+    [InlineData("""{"field":"fullName","op":"ncontains","value":"*"}""")]
+    [InlineData("""{"field":"fullName","op":"contains","ref":"user.id"}""")]
+    [InlineData("""{"field":"dueDate","op":"gte","value":"1753-02-16"}""")]
+    public void TextsOfConditionBuilderConditionsReadBack(string json)
+    {
+        var fields = Fields("loan");
+        var condition = JsonNode.Parse(json);
+        foreach (var options in new[] { new RqlFormatOptions(), new RqlFormatOptions { Persian = true } })
+        {
+            var text = Rql.Format(condition, null, fields, options);
+            var back = Rql.Parse(text, fields, new RqlOptions { NowUtc = Now });
+            Assert.True(back.Ok, $"«{text}»: {string.Join(" | ", back.Errors.Select(e => e.Message))}");
+            Assert.Equal(Canon(condition), Canon(back.Condition));
+        }
+    }
+
     [Fact]
     public void PersianAndEnglishAcceptanceQueriesGiveTheSameCondition()
     {

@@ -231,6 +231,9 @@ interface Tok {
   amount?: number;
   unit?: string;
   message?: string;
+  /** str: the first / last character is an escaped star (\*), no wildcard of ~ */
+  literalLead?: boolean;
+  literalTrail?: boolean;
 }
 
 function tok(kind: TK, s: string, start: number, end: number): Tok {
@@ -302,15 +305,24 @@ function spacedList(s: string, open: number): boolean {
   return false;
 }
 
+/** «…» as written; "…" with \" \\ and \* (a star that is no wildcard of ~) escaped. */
 function quoted(s: string, start: number, close: string): Tok {
   let out = "";
+  const escapedStars: number[] = [];
   let j = start + 1;
   while (j < s.length) {
     const ch = s[j];
-    if (close === '"' && ch === "\\" && j + 1 < s.length && (s[j + 1] === '"' || s[j + 1] === "\\")) { out += s[j + 1]; j += 2; continue; }
+    if (close === '"' && ch === "\\" && j + 1 < s.length && (s[j + 1] === '"' || s[j + 1] === "\\" || s[j + 1] === "*")) {
+      if (s[j + 1] === "*") escapedStars.push(out.length);
+      out += s[j + 1];
+      j += 2;
+      continue;
+    }
     if (ch === close) {
       const t = tok("str", s, start, j + 1);
       t.value = out;
+      t.literalLead = escapedStars.includes(0);
+      t.literalTrail = out.length > 0 && escapedStars.includes(out.length - 1);
       return t;
     }
     out += ch;
@@ -581,6 +593,9 @@ interface Val {
   name?: string;
   arg?: number | null;
   bool?: boolean;
+  /** str: the first / last character is an escaped star (no wildcard of ~) */
+  literalLead?: boolean;
+  literalTrail?: boolean;
 }
 
 class Parser {
@@ -788,7 +803,7 @@ class Parser {
     switch (t.kind) {
       case "str":
         this.p++;
-        return { kind: "str", start: t.start, end: t.end, raw: t.raw, text: t.value, quoted: true };
+        return { kind: "str", start: t.start, end: t.end, raw: t.raw, text: t.value, quoted: true, literalLead: t.literalLead, literalTrail: t.literalTrail };
       case "num":
         this.p++;
         return { kind: "num", start: t.start, end: t.end, raw: t.raw, text: t.value };
@@ -999,9 +1014,10 @@ class Parser {
         const s = v.kind === "str" || v.kind === "num" || v.kind === "date" ? v.text : null;
         if (s === null) return this.err(M.badValue(label, v.raw), v.start, v.end);
         if (like) {
-          const lead = s.startsWith("*");
+          // a star at the start or the end is a wildcard (starts / ends with), unless written \* in "…"
+          const lead = s.startsWith("*") && !v.literalLead;
           let core = lead ? s.slice(1) : s;
-          const trail = core.endsWith("*");
+          const trail = core.endsWith("*") && !v.literalTrail;
           if (trail) core = core.slice(0, -1);
           if (core.trim().length === 0) return this.err(M.emptyText, v.start, v.end);
           const kind = lead && !trail ? "endsWith" : !lead && trail ? "startsWith" : "contains";
@@ -1316,6 +1332,19 @@ export function quote(s: string): string {
   return s.includes("«") || s.includes("»") ? '"' + s.split("\\").join("\\\\").split('"').join('\\"') + '"' : "«" + s + "»";
 }
 
+/** The text of ~ (contains, or starts / ends with when wildLead / wildTrail): a star at the value's own start or end is
+ * written \* in "…", so it reads back as a star, not as a wildcard. */
+function like(value: string, wildLead: boolean, wildTrail: boolean): string {
+  if (!value.startsWith("*") && !value.endsWith("*")) return quote((wildLead ? "*" : "") + value + (wildTrail ? "*" : ""));
+  let out = '"' + (wildLead ? "*" : "");
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === "\\" || ch === '"' || (ch === "*" && (i === 0 || i === value.length - 1))) out += "\\";
+    out += ch;
+  }
+  return out + (wildTrail ? "*" : "") + '"';
+}
+
 function bareSafe(s: string): boolean {
   if (s.length === 0 || !isIdentStart(s[0]) || Array.from(s.slice(1)).some((c) => !isIdentPart(c)) || s.endsWith(ZWNJ)) return false;
   if (s.startsWith("user.") || s.startsWith("env.")) return false;
@@ -1326,13 +1355,18 @@ function bareSafe(s: string): boolean {
 /** A field name as RQL writes it: bare when it reads back as one name, else «quoted». */
 export const writeName = (s: string) => (bareSafe(s) ? s : quote(s));
 
+/** A date-only value (ISO or Jalali) written as a day (writtenDay). */
 function dayText(s: string): string | null {
   const m = DAY_RX.exec(latin(s).trim());
   if (!m) return null;
   const day = validDate(+m[1], +m[2], +m[3]);
-  if (!day) return null;
+  return day ? writtenDay(day) : null;
+}
+
+/** A day as RQL reads it back: Jalali in the years 1200–1600, else ISO (Gregorian 1700–2999). */
+function writtenDay(day: Day): string {
   const j = toJalali(day);
-  return `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}`;
+  return j.y >= 1200 && j.y <= 1600 ? `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}` : iso(day);
 }
 
 /** An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped), as that day. */
@@ -1341,9 +1375,7 @@ function midnightDay(s: string): string | null {
   if (at === null) return null;
   const ms = Date.parse(at);
   const day = fromMs(ms + tehranOffset(ms) * 60000);
-  if (dayStart(day) !== at) return null;
-  const j = toJalali(day);
-  return `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}`;
+  return dayStart(day) === at ? writtenDay(day) : null;
 }
 
 class Formatter {
@@ -1387,7 +1419,8 @@ class Formatter {
     const fam = f ? family(f.type) : "";
     const name = this.fieldName(key);
     if (typeof o.ref === "string") {
-      const refText = o.ref === "user.id" && (op === "contains" || op === "ncontains") ? "currentUser()" : o.ref;
+      // «~ currentUser()» only where the parser reads it back as user.id: a field of several users
+      const refText = o.ref === "user.id" && (op === "contains" || op === "ncontains") && fam === "users" ? "currentUser()" : o.ref;
       return `${name} ${symbol(op)} ${refText}`;
     }
     const value = o.value;
@@ -1409,8 +1442,8 @@ class Formatter {
         const items = Array.isArray(value) ? value : [];
         return `${name} ${this.kw("BETWEEN", "بین")} ${this.value(f, fam, items[0] ?? null, "between")} ${this.kw("AND", "و")} ${this.value(f, fam, items[1] ?? null, "between")}`;
       }
-      case "startsWith": return `${name} ~ ${quote(str(value) + "*")}`;
-      case "endsWith": return `${name} ~ ${quote("*" + str(value))}`;
+      case "startsWith": return `${name} ~ ${like(str(value), false, true)}`;
+      case "endsWith": return `${name} ~ ${like(str(value), true, false)}`;
     }
     if ((op === "eq" || op === "ne") && isBlank(value)) return name + (op === "eq" ? this.kw(" IS EMPTY", " خالی است") : this.kw(" IS NOT EMPTY", " خالی نیست"));
     if (["contains", "ncontains", "eq", "ne", "gt", "gte", "lt", "lte"].includes(op)) return `${name} ${symbol(op)} ${this.value(f, fam, value, op)}`;
@@ -1446,7 +1479,7 @@ class Formatter {
       case "unit":
         return quote(this.opt.nameOf?.(fam === "users" ? "user" : fam, s) ?? s);
       case "text":
-        return quote(s);
+        return op === "contains" || op === "ncontains" ? like(s, false, false) : quote(s);
       default:
         if (typeof v === "boolean") return s;
         if (typeof v === "number") return numberString(v);
@@ -1473,10 +1506,13 @@ function symbol(op: string): string {
   }
 }
 
+/** A rolling window of days as a relative date (-7d; weeks when the days need more than five digits). */
 function relative(value: unknown): string {
   const n = num(value) ?? 0;
   if (n === 0) return "now()";
-  return (n > 0 ? "-" : "+") + numberString(Math.abs(n)) + "d";
+  const days = Math.abs(n);
+  const text = days > 99999 && days % 7 === 0 ? numberString(days / 7) + "w" : numberString(days) + "d";
+  return (n > 0 ? "-" : "+") + text;
 }
 
 function optionLabel(f: RqlField, value: string): string | null {

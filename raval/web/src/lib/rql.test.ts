@@ -81,6 +81,27 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
   }
 });
 
+describe("texts of ConditionBuilder conditions read back as the same condition", () => {
+  const conditions: Condition[] = [
+    { field: "fullName", op: "contains", value: "*VIP" },
+    { field: "fullName", op: "startsWith", value: "*" },
+    { field: "fullName", op: "endsWith", value: "x*" },
+    { field: "fullName", op: "startsWith", value: "**a\\*" },
+    { field: "fullName", op: "ncontains", value: "*" },
+    { field: "fullName", op: "contains", ref: "user.id" } as Condition,
+    { field: "dueDate", op: "gte", value: "1753-02-16" },
+  ];
+  for (const condition of conditions)
+    it(JSON.stringify(condition), () => {
+      for (const options of [{}, { persian: true }]) {
+        const text = format(condition, null, loan, options);
+        const back = parse(text, loan, { now });
+        expect(back.errors).toEqual([]);
+        expect(back.condition).toEqual(condition);
+      }
+    });
+});
+
 // The browser's evaluator (lib/conditions.ts) selects the same records as the server for the compiled conditions, where
 // it knows the references used (it reads user.id, user.username, user.orgUnitId, user.groups, user.attributes.* and env.now).
 describe("compiled conditions in the browser evaluator", () => {

@@ -377,6 +377,8 @@ public static class Rql
         public char Unit;
         /// <summary>Bad: the error message.</summary>
         public string Message = "";
+        /// <summary>Str: the first / last character is an escaped star (\*), no wildcard of ~.</summary>
+        public bool LiteralLead, LiteralTrail;
     }
 
     private static List<Tok> Lex(string s)
@@ -456,18 +458,28 @@ public static class Rql
 
     private static Tok Bad(string s, int start, int end, string message) => new() { Kind = TK.Bad, Start = start, End = end, Raw = s[start..end], Message = message };
 
+    /// <summary>«…» as written; "…" with \" \\ and \* (a star that is no wildcard of ~) escaped.</summary>
     private static Tok Quoted(string s, int start, char close)
     {
         var sb = new StringBuilder();
+        var escapedStars = new List<int>();
         var j = start + 1;
         while (j < s.Length)
         {
             var ch = s[j];
-            if (close == '"' && ch == '\\' && j + 1 < s.Length && s[j + 1] is '"' or '\\') { sb.Append(s[j + 1]); j += 2; continue; }
+            if (close == '"' && ch == '\\' && j + 1 < s.Length && s[j + 1] is '"' or '\\' or '*')
+            {
+                if (s[j + 1] == '*') escapedStars.Add(sb.Length);
+                sb.Append(s[j + 1]);
+                j += 2;
+                continue;
+            }
             if (ch == close)
             {
                 var t = Simple(TK.Str, s, start, j + 1);
                 t.Value = sb.ToString();
+                t.LiteralLead = escapedStars.Contains(0);
+                t.LiteralTrail = sb.Length > 0 && escapedStars.Contains(sb.Length - 1);
                 return t;
             }
             sb.Append(ch);
@@ -812,6 +824,8 @@ public static class Rql
         public string Name = "";
         public int? Arg;
         public bool Bool;
+        /// <summary>Str: the first / last character is an escaped star (no wildcard of ~).</summary>
+        public bool LiteralLead, LiteralTrail;
     }
 
     private sealed class Parser(string text, IReadOnlyList<RqlField> fields, RqlOptions opt)
@@ -1039,7 +1053,10 @@ public static class Rql
             {
                 case TK.Str:
                     _p++;
-                    return new Val { Kind = VK.Str, Start = t.Start, End = t.End, Raw = t.Raw, Text = t.Value, Quoted = true };
+                    return new Val
+                    {
+                        Kind = VK.Str, Start = t.Start, End = t.End, Raw = t.Raw, Text = t.Value, Quoted = true, LiteralLead = t.LiteralLead, LiteralTrail = t.LiteralTrail,
+                    };
                 case TK.Num:
                     _p++;
                     return new Val { Kind = VK.Num, Start = t.Start, End = t.End, Raw = t.Raw, Text = t.Value };
@@ -1309,9 +1326,10 @@ public static class Rql
                     if (s is null) return Err(M.BadValue(label, v.Raw), v.Start, v.End);
                     if (like)
                     {
-                        var lead = s.StartsWith('*');
+                        // a star at the start or the end is a wildcard (starts / ends with), unless written \* in "…"
+                        var lead = s.StartsWith('*') && !v.LiteralLead;
                         var core = lead ? s[1..] : s;
-                        var trail = core.EndsWith('*');
+                        var trail = core.EndsWith('*') && !v.LiteralTrail;
                         if (trail) core = core[..^1];
                         if (core.Trim().Length == 0) return Err(M.EmptyText, v.Start, v.End);
                         var kind = lead && !trail ? "endsWith" : !lead && trail ? "startsWith" : "contains";
@@ -1665,6 +1683,23 @@ public static class Rql
         public static string Quote(string s) =>
             s.Contains('«') || s.Contains('»') ? "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "«" + s + "»";
 
+        /// <summary>The text of ~ (contains, or starts / ends with when <paramref name="wildLead"/> / <paramref name="wildTrail"/>):
+        /// a star at the value's own start or end is written \* in "…", so it reads back as a star, not as a wildcard.</summary>
+        private static string Like(string value, bool wildLead, bool wildTrail)
+        {
+            if (!value.StartsWith('*') && !value.EndsWith('*')) return Quote((wildLead ? "*" : "") + value + (wildTrail ? "*" : ""));
+            var sb = new StringBuilder("\"");
+            if (wildLead) sb.Append('*');
+            for (var i = 0; i < value.Length; i++)
+            {
+                var ch = value[i];
+                if (ch is '\\' or '"' || ch == '*' && (i == 0 || i == value.Length - 1)) sb.Append('\\');
+                sb.Append(ch);
+            }
+            if (wildTrail) sb.Append('*');
+            return sb.Append('"').ToString();
+        }
+
         private static string? Text(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
         private string Leaf(JsonObject o)
@@ -1676,7 +1711,8 @@ public static class Rql
             var name = FieldName(key);
             if (Text(o["ref"]) is { } path)
             {
-                var refText = path == "user.id" && op is "contains" or "ncontains" ? "currentUser()" : path;
+                // «~ currentUser()» only where the parser reads it back as user.id: a field of several users
+                var refText = path == "user.id" && op is "contains" or "ncontains" && fam == "users" ? "currentUser()" : path;
                 return $"{name} {Symbol(op)} {refText}";
             }
             var value = o["value"];
@@ -1703,8 +1739,8 @@ public static class Rql
                     var b = items is { Count: > 1 } ? items[1] : null;
                     return $"{name} {Kw("BETWEEN", "بین")} {Value(f, fam, a, "between")} {Kw("AND", "و")} {Value(f, fam, b, "between")}";
                 }
-                case "startsWith": return $"{name} ~ {Quote(ConditionEvaluator.Str(value) + "*")}";
-                case "endsWith": return $"{name} ~ {Quote("*" + ConditionEvaluator.Str(value))}";
+                case "startsWith": return $"{name} ~ {Like(ConditionEvaluator.Str(value), false, true)}";
+                case "endsWith": return $"{name} ~ {Like(ConditionEvaluator.Str(value), true, false)}";
                 case "eq" or "ne" when ConditionEvaluator.IsBlank(value):
                     return name + (op == "eq" ? Kw(" IS EMPTY", " خالی است") : Kw(" IS NOT EMPTY", " خالی نیست"));
                 case "contains" or "ncontains" or "eq" or "ne" or "gt" or "gte" or "lt" or "lte":
@@ -1719,11 +1755,14 @@ public static class Rql
             "eq" => "=", "ne" => "!=", "gt" => ">", "gte" => ">=", "lt" => "<", "lte" => "<=", "contains" => "~", "ncontains" => "!~", _ => op,
         };
 
+        /// <summary>A rolling window of days as a relative date (-7d; weeks when the days need more than five digits).</summary>
         private static string Relative(JsonNode? value)
         {
             var n = ConditionEvaluator.Num(value) ?? 0;
             if (n == 0) return "now()";
-            return (n > 0 ? "-" : "+") + NumberString(Math.Abs(n)) + "d";
+            var days = Math.Abs(n);
+            var text = days > 99999 && days % 7 == 0 ? NumberString(days / 7) + "w" : NumberString(days) + "d";
+            return (n > 0 ? "-" : "+") + text;
         }
 
         private string Value(RqlField? f, string fam, JsonNode? v, string op)
@@ -1755,7 +1794,7 @@ public static class Rql
                 case "unit":
                     return Quote(opt.NameOf?.Invoke(fam is "users" ? "user" : fam, s) ?? s);
                 case "text":
-                    return Quote(s);
+                    return op is "contains" or "ncontains" ? Like(s, false, false) : Quote(s);
                 default:
                     if (!isString && v is JsonValue jv && jv.GetValueKind() is JsonValueKind.True or JsonValueKind.False) return s;
                     if (!isString && ConditionEvaluator.Num(v) is { } x) return NumberString(x);
@@ -1773,20 +1812,25 @@ public static class Rql
             return options.First(o => o.Value == option.Value || KeyNorm(o.Label) == nk) == option ? option.Label : null;
         }
 
-        /// <summary>A date-only value (ISO or Jalali) written as a Jalali day.</summary>
+        /// <summary>A date-only value (ISO or Jalali) written as a day (<see cref="WrittenDay"/>).</summary>
         private static string? DayText(string s)
         {
             var m = DayRx.Match(Latin(s).Trim());
             if (!m.Success) return null;
             int y = int.Parse(m.Groups[1].Value), mo = int.Parse(m.Groups[2].Value), d = int.Parse(m.Groups[3].Value);
             var day = ValidDate(y, mo, d);
-            if (day is null) return null;
-            var (jy, jm, jd) = ToJalali(day.Value);
-            return $"{jy:0000}/{jm:00}/{jd:00}";
+            return day is null ? null : WrittenDay(day.Value);
+        }
+
+        /// <summary>A day as RQL reads it back: Jalali in the years 1200–1600, else ISO (Gregorian 1700–2999).</summary>
+        private static string WrittenDay(Day day)
+        {
+            var (jy, jm, jd) = ToJalali(day);
+            return jy is >= 1200 and <= 1600 ? $"{jy:0000}/{jm:00}/{jd:00}" : day.Iso;
         }
 
         /// <summary>An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped),
-        /// written as that Jalali day.</summary>
+        /// written as that day.</summary>
         private static string? MidnightDay(string s)
         {
             var (_, instant) = DateText(s);
@@ -1795,8 +1839,7 @@ public static class Rql
             var local = Jalali.ToTehran(utc);
             var day = new Day(local.Year, local.Month, local.Day);
             if (day.Start != instant) return null;
-            var (jy, jm, jd) = ToJalali(day);
-            return $"{jy:0000}/{jm:00}/{jd:00}";
+            return WrittenDay(day);
         }
     }
 }

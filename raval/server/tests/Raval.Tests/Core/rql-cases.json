@@ -1571,6 +1571,68 @@
       "formatFa": "«زمان امضا» >= 1250/01/01 و «زمان امضا» < 1250/01/02"
     },
     {
+      "name": "~ user.id on a text field reads back as user.id, ~ currentUser() on a field of several users",
+      "text": "fullName ~ user.id OR reviewers ~ currentUser() OR reviewers !~ user.id",
+      "condition": {
+        "any": [
+          {"field": "fullName", "op": "contains", "ref": "user.id"},
+          {"field": "reviewers", "op": "contains", "ref": "user.id"},
+          {"field": "reviewers", "op": "ncontains", "ref": "user.id"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ user.id OR بررسی‌کنندگان ~ currentUser() OR بررسی‌کنندگان !~ currentUser()",
+      "formatFa": "«نام و نام خانوادگی» ~ user.id یا بررسی‌کنندگان ~ currentUser() یا بررسی‌کنندگان !~ currentUser()"
+    },
+    {
+      "name": "a star written \\* in \"…\" is a star, not a wildcard of ~",
+      "text": "fullName ~ \"\\*VIP\" OR fullName ~ \"x\\**\" OR fullName ~ \"*x\\*\" OR fullName ~ \"\\*\"",
+      "condition": {
+        "any": [
+          {"field": "fullName", "op": "contains", "value": "*VIP"},
+          {"field": "fullName", "op": "startsWith", "value": "x*"},
+          {"field": "fullName", "op": "endsWith", "value": "x*"},
+          {"field": "fullName", "op": "contains", "value": "*"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ \"\\*VIP\" OR «نام و نام خانوادگی» ~ \"x\\**\" OR «نام و نام خانوادگی» ~ \"*x\\*\" OR «نام و نام خانوادگی» ~ \"\\*\"",
+      "formatFa": "«نام و نام خانوادگی» ~ \"\\*VIP\" یا «نام و نام خانوادگی» ~ \"x\\**\" یا «نام و نام خانوادگی» ~ \"*x\\*\" یا «نام و نام خانوادگی» ~ \"\\*\"",
+      "matches": []
+    },
+    {
+      "name": "format: stars of ConditionBuilder texts read back as the same condition",
+      "format": "«نام و نام خانوادگی» ~ \"\\*VIP\" AND «نام و نام خانوادگی» ~ \"\\**\" AND NOT «نام و نام خانوادگی» ~ \"*x\\*\" AND «نام و نام خانوادگی» !~ \"a\\\"b\\*\"",
+      "formatFa": "«نام و نام خانوادگی» ~ \"\\*VIP\" و «نام و نام خانوادگی» ~ \"\\**\" و نه «نام و نام خانوادگی» ~ \"*x\\*\" و «نام و نام خانوادگی» !~ \"a\\\"b\\*\"",
+      "formatCondition": {
+        "all": [
+          {"field": "fullName", "op": "contains", "value": "*VIP"},
+          {"field": "fullName", "op": "startsWith", "value": "*"},
+          {"not": {"field": "fullName", "op": "endsWith", "value": "x*"}},
+          {"field": "fullName", "op": "ncontains", "value": "a\"b*"}
+        ]
+      },
+      "formatKeys": "fullName ~ \"\\*VIP\" AND fullName ~ \"\\**\" AND NOT fullName ~ \"*x\\*\" AND fullName !~ \"a\\\"b\\*\""
+    },
+    {
+      "name": "days outside the Jalali years 1200–1600 are written as ISO days; long rolling windows in weeks",
+      "text": "dueDate >= -99999d AND dueDate <= today(99999) AND signedAt >= -99999w",
+      "condition": {
+        "all": [
+          {"field": "dueDate", "op": "gte", "value": "1753-02-16"},
+          {"field": "dueDate", "op": "lte", "value": "2300-09-15"},
+          {"field": "signedAt", "op": "withinLastDays", "value": 699993}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= 1753-02-16 AND سررسید <= 2300-09-15 AND «زمان امضا» >= -99999w",
+      "formatFa": "سررسید >= 1753-02-16 و سررسید <= 2300-09-15 و «زمان امضا» >= -99999w",
+      "matches": [0, 1, 3]
+    },
+    {
       "name": "error: relative dates and date functions beyond the years dates may name",
       "text": "dueDate >= startOfYear(-1500) OR dueDate = endOfYear(8000) OR signedAt >= startOfMonth(99999) OR dueDate < -1500y OR signedAt >= -20000m",
       "condition": null,
