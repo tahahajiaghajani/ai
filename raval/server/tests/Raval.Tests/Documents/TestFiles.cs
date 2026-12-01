@@ -11,8 +11,10 @@ using W = DocumentFormat.OpenXml.Wordprocessing;
 namespace Raval.Tests.Documents;
 
 /// <summary>A line of a test PDF: glyphs drawn left to right from (X, Y) — Persian lines are given in visual order,
-/// the way Word and most PDF producers write them.</summary>
-public sealed record PdfLine(double X, double Y, string Visual, double Size = 12);
+/// the way Word and most PDF producers write them. <paramref name="Chromium"/>: as Chromium (Skia) prints, a
+/// zero-width non-joiner is a space glyph without advance at the x of the next letter, and a combining mark a glyph
+/// without width a little inside the next letter.</summary>
+public sealed record PdfLine(double X, double Y, string Visual, double Size = 12, bool Chromium = false);
 
 /// <summary>Builds test files in memory: PDF (hand-written, a TrueType font with a ToUnicode map so any Unicode text
 /// can be drawn without a font file), DOCX, XLSX, PPTX and ZIP.</summary>
@@ -51,6 +53,9 @@ public static class TestFiles
         if (chars.Count > 220) throw new ArgumentException("too many distinct characters for a one-byte test font");
         var code = new Dictionary<char, int> { [' '] = 0x20 };
         for (var i = 0; i < chars.Count; i++) code[chars[i]] = 0x21 + i;
+        var chromium = pages.Any(p => p.Any(l => l.Chromium));
+        static bool Mark(char ch) => char.GetUnicodeCategory(ch) == UnicodeCategory.NonSpacingMark;
+        int Width(int c) => c == 0x20 ? 250 : chromium && code.FirstOrDefault(x => x.Value == c).Key is var ch && ch != default && Mark(ch) ? 0 : 500;
 
         var cmap = new StringBuilder();
         cmap.Append("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
@@ -65,7 +70,7 @@ public static class TestFiles
         var pagesObj = Add("");       // 2
         var cmapObj = Add(Stream(cmap.ToString()));
         var descriptor = Add("<< /Type /FontDescriptor /FontName /RavalTest /Flags 32 /FontBBox [0 -250 1000 850] /ItalicAngle 0 /Ascent 850 /Descent -250 /CapHeight 700 /StemV 80 >>");
-        var widths = string.Join(" ", Enumerable.Range(0x20, 224).Select(i => i == 0x20 ? "250" : "500"));
+        var widths = string.Join(" ", Enumerable.Range(0x20, 224).Select(i => Width(i).ToString(CultureInfo.InvariantCulture)));
         var font = Add($"<< /Type /Font /Subtype /TrueType /BaseFont /RavalTest /FirstChar 32 /LastChar 255 /Widths [{widths}] /ToUnicode {cmapObj} 0 R /FontDescriptor {descriptor} 0 R >>");
         var kids = new List<int>();
         foreach (var page in pages)
@@ -73,6 +78,15 @@ public static class TestFiles
             var content = new StringBuilder();
             foreach (var l in page)
             {
+                if (l.Chromium)
+                {
+                    // TJ numbers move the pen back (positive) or on (negative) by thousandths of the font size
+                    content.Append(CultureInfo.InvariantCulture, $"BT /F1 {l.Size} Tf {l.X} {l.Y} Td [<");
+                    foreach (var ch in l.Visual)
+                        content.Append(ch == '‌' ? "20> 250 <" : Mark(ch) ? $">-100 <{code[ch]:X2}> 100 <" : code[ch].ToString("X2"));
+                    content.Append(">] TJ ET\n");
+                    continue;
+                }
                 content.Append(CultureInfo.InvariantCulture, $"BT /F1 {l.Size} Tf {l.X} {l.Y} Td <");
                 foreach (var ch in l.Visual) content.Append(code[ch].ToString("X2"));
                 content.Append("> Tj ET\n");

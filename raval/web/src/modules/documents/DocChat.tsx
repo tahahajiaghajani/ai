@@ -101,8 +101,8 @@ function Bubble({ m, onOpen }: { m: ChatMessage; onOpen: (c: Citation) => void }
   return (
     <div style={{ alignSelf: "stretch", background: "#fff", border: "1px solid #eef0f3", borderRadius: 10, padding: "10px 14px" }}>
       {m.mode === "search" && <Tag color="orange" style={{ marginBottom: 6 }}>حالت جست‌وجو (بدون مدل)</Tag>}
-      {m.mode === "error" ? <Typography.Text type="danger">{m.content}</Typography.Text>
-        : m.mode === "not_found" ? <Typography.Text type="secondary">{m.content}</Typography.Text>
+      {m.mode === "error" && !m.contentHidden ? <Typography.Text type="danger">{m.content}</Typography.Text>
+        : m.mode === "not_found" || m.contentHidden ? <Typography.Text type="secondary">{m.content}</Typography.Text>
           : m.mode === "search" ? <Typography.Text type="secondary">{m.content.split("\n")[0]}</Typography.Text>
             : <AnswerText text={m.content} citations={m.citations} onOpen={onOpen} />}
       <CitationList citations={m.citations ?? []} onOpen={onOpen} />

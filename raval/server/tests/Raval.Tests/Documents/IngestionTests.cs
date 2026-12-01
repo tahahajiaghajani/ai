@@ -92,4 +92,38 @@ public class IngestionTests(TestApp app) : IClassFixture<TestApp>
             await c.ExecuteAsync("update core.jobs set status = 'cancelled' where kind = 'docs.embed' and status = 'queued' and priority < 0");
         }
     }
+
+    [DbFact]
+    public async Task AVersionWhoseFileIsGoneFailsAtOnceAndNoSummaryWaitsForIt()
+    {
+        var (admin, _, lib) = await Setup("gone");
+        var doc = await UploadId(admin, lib, "یادداشت.txt", "متن یکتای آزمون فایل گم‌شده " + Guid.NewGuid());
+        await WaitJobs(app);
+        Guid version;
+        await using (var c = await app.Database.Db.OpenAsync())
+        {
+            version = await c.ExecuteScalarAsync<Guid>("select current_version_id from docs.documents where id = @doc", new { doc });
+            // the stored file's folder is missing (a restore without the blobs folder): DirectoryNotFoundException
+            await c.ExecuteAsync("update core.blobs set storage_path = 'zz/zz/missing' where id = (select blob_id from docs.document_versions where id = @version)", new { version });
+        }
+        await admin.PostJson($"/api/documents/{doc}/reindex", new { });
+        await WaitJobs(app); // a retried ingest job fails WaitJobs
+        Assert.Equal("failed", (await admin.GetJson($"/api/documents/{doc}"))["indexStatus"]!.GetValue<string>());
+
+        // a version left «indexing» by a job that died does not keep a summary job polling every 30 seconds for ever
+        await using (var c = await app.Database.Db.OpenAsync())
+        {
+            await c.ExecuteAsync("update docs.document_versions set index_status = 'indexing' where id = @version", new { version });
+            await admin.PostJson($"/api/documents/{doc}/summarize", new { });
+            string? status = null;
+            for (var i = 0; i < 150 && status != "done"; i++)
+            {
+                await Task.Delay(100);
+                status = await c.ExecuteScalarAsync<string?>("""
+                    select status from core.jobs where kind = 'docs.summarize' and payload->>'documentId' = @doc order by created_at desc limit 1
+                    """, new { doc = doc.ToString() });
+            }
+            Assert.Equal("done", status);
+        }
+    }
 }

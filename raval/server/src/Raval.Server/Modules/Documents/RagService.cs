@@ -76,9 +76,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
             if (!lib.Parsed.AiEnabled) throw ApiException.BadRequest("پرسش از اسناد این کتابخانه خاموش است.", "ai_disabled");
         }
 
-        var history = conv is null ? [] : (await db.Query<(string Role, string Content)>("""
-            select role, content from (select role, content, created_at from docs.messages where conversation_id = @id order by created_at desc limit 6) m order by created_at
-            """, new { id = conv.Id }, ct)).ToList();
+        var history = conv is null ? [] : await History(who, conv.Id, ct);
         var retrievalQuery = question;
         if (QueryText.Terms(question).Count < 3 && history.LastOrDefault(h => h.Role == "user") is { Content: { } prev })
             retrievalQuery = prev + " " + question; // a follow-up («و تبصره‌اش؟») keeps the topic of the previous question
@@ -254,15 +252,19 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         return messages;
     }
 
-    private static string SearchAnswer(List<Source> sources)
+    private static string SearchAnswer(List<Source> sources) =>
+        SearchAnswer(sources.Select(x => (x.N, (string?)x.P.DisplayTitle, x.P.Page, x.P.Heading, (string?)x.P.Snippet)));
+
+    /// <summary>The answer of search mode: the passages' excerpts, numbered as their citations.</summary>
+    private static string SearchAnswer(IEnumerable<(int N, string? Title, int? Page, string? Heading, string? Snippet)> passages)
     {
         var sb = new StringBuilder("مدل پاسخ‌گو اکنون در دسترس نیست؛ مرتبط‌ترین بخش‌های اسناد:\n");
-        foreach (var (n, p) in sources)
+        foreach (var (n, title, page, heading, snippet) in passages)
         {
-            sb.Append("\n[").Append(n).Append("] «").Append(p.DisplayTitle).Append('»');
-            if (p.Page is { } page) sb.Append(" — صفحهٔ ").Append(DocText.Fa(page));
-            if (!string.IsNullOrEmpty(p.Heading)) sb.Append(" — ").Append(p.Heading);
-            sb.Append('\n').Append(p.Snippet).Append('\n');
+            sb.Append("\n[").Append(n).Append("] «").Append(title).Append('»');
+            if (page is { } pg) sb.Append(" — صفحهٔ ").Append(DocText.Fa(pg));
+            if (!string.IsNullOrEmpty(heading)) sb.Append(" — ").Append(heading);
+            sb.Append('\n').Append(snippet).Append('\n');
         }
         return sb.ToString().TrimEnd();
     }
@@ -337,33 +339,77 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
             order by c.updated_at desc limit 100
             """, new { uid = who.Require().Id, doc = documentId?.ToString() }, ct);
 
-    /// <summary>A conversation with its messages; citations of documents the person can no longer read are removed.</summary>
+    /// <summary>A conversation with its messages as the person may read them now (<see cref="TrimMessages"/>).</summary>
     public async Task<JsonObject> Conversation(UserContext who, Guid id, CancellationToken ct = default)
     {
         var conv = await db.Row("select id, title, scope, created_at, updated_at from docs.conversations where id = @id and user_id = @uid and deleted_at is null",
             new { id, uid = who.Require().Id }, ct) ?? throw ApiException.NotFound("گفت‌وگو پیدا نشد.");
         var messages = await db.Rows("""
-            select id, role, content, citations, mode, model, feedback, feedback_note, created_at
+            select id, role, content, citations, mode, model, feedback, feedback_note, created_at, passages
             from docs.messages where conversation_id = @id order by created_at, id
             """, new { id }, ct);
-        var docIds = messages.SelectMany(m => (m["citations"] as JsonArray ?? []).Select(c => c?["documentId"]?.GetValue<string>()))
-            .Where(x => x is not null && Guid.TryParse(x, out _)).Select(x => Guid.Parse(x!)).Distinct().ToList();
-        var visible = await docAccess.VisibleDocuments(who, docIds, ct);
-        foreach (var m in messages)
-        {
-            if (m["citations"] is not JsonArray cites) continue;
-            var kept = new JsonArray();
-            var hidden = 0;
-            foreach (var c in cites)
-            {
-                if (c?["documentId"]?.GetValue<string>() is { } s && Guid.TryParse(s, out var g) && visible.Contains(g)) kept.Add(c.DeepClone());
-                else hidden++;
-            }
-            m["citations"] = kept;
-            if (hidden > 0) m["hiddenCitations"] = hidden;
-        }
+        await TrimMessages(who, messages, ct);
         conv["messages"] = new JsonArray(messages.Select(x => (JsonNode)x).ToArray());
         return conv;
+    }
+
+    /// <summary>The last messages of a conversation for a follow-up question, trimmed like the conversation itself: the
+    /// model never gets back what the person can no longer read.</summary>
+    private async Task<List<(string Role, string Content)>> History(UserContext who, Guid conversationId, CancellationToken ct)
+    {
+        var rows = await db.Rows("""
+            select role, content, citations, mode, passages from (
+              select role, content, citations, mode, passages, created_at, id from docs.messages where conversation_id = @conversationId
+              order by created_at desc, id desc limit 6) m
+            order by created_at, id
+            """, new { conversationId }, ct);
+        await TrimMessages(who, rows, ct);
+        return rows.Select(r => (r["role"]?.GetValue<string>() ?? "user", r["content"]?.GetValue<string>() ?? "")).ToList();
+    }
+
+    public const string HiddenAnswer = "این پاسخ از سندی گرفته شده است که اکنون به آن دسترسی ندارید؛ متن آن نمایش داده نمی‌شود.";
+
+    /// <summary>
+    /// Stored answers as the person may read them now. Citations of documents they can no longer read are removed
+    /// (hiddenCitations); a search-mode answer, which is those passages' excerpts, is rebuilt from the citations left;
+    /// the text of any other answer that drew on such a document (its retrieved passages, kept for the AI audit) is
+    /// withheld (contentHidden). The passages themselves are never returned.
+    /// </summary>
+    private async Task TrimMessages(UserContext who, List<JsonObject> messages, CancellationToken ct)
+    {
+        static IEnumerable<Guid> Docs(JsonNode? list) => (list as JsonArray ?? []).Select(x => x?["documentId"]?.GetValue<string>())
+            .Where(x => Guid.TryParse(x, out _)).Select(x => Guid.Parse(x!));
+        static int? Int(JsonNode? n) => n is JsonValue v && v.TryGetValue<int>(out var i) ? i : null;
+        var visible = await docAccess.VisibleDocuments(who, messages.SelectMany(m => Docs(m["citations"]).Concat(Docs(m["passages"]))).Distinct().ToList(), ct);
+        foreach (var m in messages)
+        {
+            var drewOnHidden = Docs(m["citations"]).Concat(Docs(m["passages"])).Any(d => !visible.Contains(d));
+            m.Remove("passages");
+            if (m["citations"] is JsonArray cites)
+            {
+                var kept = new JsonArray();
+                var hidden = 0;
+                foreach (var c in cites)
+                {
+                    if (c?["documentId"]?.GetValue<string>() is { } s && Guid.TryParse(s, out var g) && visible.Contains(g)) kept.Add(c.DeepClone());
+                    else hidden++;
+                }
+                m["citations"] = kept;
+                if (hidden > 0) m["hiddenCitations"] = hidden;
+            }
+            if (!drewOnHidden) continue;
+            switch (m["mode"]?.GetValue<string>())
+            {
+                case "search":
+                    m["content"] = SearchAnswer((m["citations"] as JsonArray ?? []).Select(c => (
+                        Int(c?["n"]) ?? 0, c?["title"]?.GetValue<string>(), Int(c?["page"]), c?["heading"]?.GetValue<string>(), c?["snippet"]?.GetValue<string>())));
+                    break;
+                case "ai" or "error" or "cancelled":
+                    m["content"] = HiddenAnswer;
+                    m["contentHidden"] = true;
+                    break;
+            }
+        }
     }
 
     public async Task Rename(UserContext who, Guid id, string title, CancellationToken ct = default)

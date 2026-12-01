@@ -24,7 +24,8 @@ public sealed record UploadItem(string Name, string Outcome, Guid? DocumentId = 
 
 public sealed record DocumentUpdate(string? Name, string? Title, JsonObject? Metadata, List<string>? Tags);
 public sealed record MoveRequest(Guid? FolderId);
-public sealed record CommentRequest(string? Comment);
+/// <summary>Submit / approve / reject: a comment and the version the person reviewed (the current one when they acted).</summary>
+public sealed record CommentRequest(string? Comment, Guid? VersionId = null);
 public sealed record ListQuery(Guid? FolderId, bool Recursive = false, string? Q = null, string? Tags = null, string? Status = null, string? Filter = null,
     string? Sort = null, bool Desc = false, int Page = 1, int PageSize = 50);
 
@@ -48,9 +49,16 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     /// <summary>Loads a document the person can see (404 otherwise, so existence is not revealed) and the version they see.</summary>
     public async Task<(DocumentRow Doc, LibraryRow Lib, Guid Visible)> LoadVisible(UserContext who, Guid id, CancellationToken ct = default)
     {
-        var (d, lib) = await Load(id, ct: ct);
-        var v = await docAccess.VisibleVersion(who, id, lib, ct: ct) ?? throw ApiException.NotFound("سند پیدا نشد.");
+        var (d, lib, v, _) = await LoadView(who, id, ct);
         return (d, lib, v);
+    }
+
+    /// <summary><see cref="LoadVisible"/> and whether the person sees drafts (<see cref="DocAccess.Visibility"/>).</summary>
+    public async Task<(DocumentRow Doc, LibraryRow Lib, Guid Visible, bool Drafts)> LoadView(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        var (d, lib) = await Load(id, ct: ct);
+        var v = await docAccess.Visibility(who, id, lib, ct: ct) ?? throw ApiException.NotFound("سند پیدا نشد.");
+        return (d, lib, v.Version, v.Drafts);
     }
 
     // ------------------------------------------------------------------------------------------ upload
@@ -127,18 +135,21 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var ext = Path.GetExtension(name).ToLowerInvariant();
         if (lib.Parsed.AllowedExtensions.Count > 0 && !lib.Parsed.AllowedExtensions.Contains(ext))
             throw ApiException.BadRequest($"بارگذاری فایل «{ext}» در این کتابخانه مجاز نیست.", "type_not_allowed");
+        // whether a name is taken in a folder is told only to people who may add there (or replace a document they
+        // see): otherwise a zip upload would probe the names inside folders the person cannot open
+        var mayAdd = await access.Has(who, await docAccess.FolderSecurable(folderId, lib, ct), Perm.AddItems, ct);
         var existing = await db.One<DocumentRow>("""
             select * from docs.documents where library_id = @lib and folder_id is not distinct from @folderId and lower(name) = lower(@name) and deleted_at is null
             """, new { lib = lib.Id, folderId, name }, ct);
+        var visible = existing is not null && await docAccess.VisibleVersion(who, existing.Id, lib, ct: ct) is not null;
+        if (!mayAdd && !(o.Replace && visible)) throw ApiException.Forbidden("برای بارگذاری در اینجا دسترسی «افزودن» لازم است.");
         if (existing is not null)
         {
             if (!o.Replace) throw ApiException.Conflict($"سندی با نام «{name}» در این پوشه هست؛ برای نسخهٔ جدید «جایگزینی» را بزنید.", "exists");
-            if (await docAccess.VisibleVersion(who, existing.Id, lib, ct: ct) is null) throw ApiException.Conflict($"نام «{name}» در این پوشه استفاده شده است.", "exists");
+            if (!visible) throw ApiException.Conflict($"نام «{name}» در این پوشه استفاده شده است.", "exists");
             var v = await AddVersion(who, existing.Id, blob, o.Comment, o.Publish, null, false, ct);
             return new UploadItem(name, "versioned", existing.Id, v.Label, v.Status);
         }
-        var folderSec = await docAccess.FolderSecurable(folderId, lib, ct);
-        await access.Demand(who, folderSec, Perm.AddItems, ct, "برای بارگذاری در اینجا دسترسی «افزودن» لازم است.");
         var metadata = ValidateMetadata(lib.Parsed, o.Metadata, requireAll: false);
         var tags = CleanTags(o.Tags);
         var s = lib.Parsed;
@@ -151,6 +162,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                if (folderId is { } target) await LibraryService.LockLiveFolder(tx, target, ct);
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into docs.documents (id, library_id, folder_id, name, title, extension, current_version_id, published_version_id, version_label, status,
                       metadata, tags, scope_securable_id, content_type, size, index_status, created_by, updated_by)
@@ -272,9 +284,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
 
     public async Task<List<JsonObject>> Versions(UserContext who, Guid documentId, CancellationToken ct = default)
     {
-        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, _, drafts) = await LoadView(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.ViewVersions, ct, "دسترسی «مشاهدهٔ نسخه‌ها» را ندارید.");
-        var drafts = visible == doc.CurrentVersionId;
         return await db.Rows("""
             select v.id, v.major, v.minor, v.label, v.size, v.comment, v.file_name, v.content_type, v.status, v.approved_at, v.approval_comment,
                    v.index_status, v.index_error, v.pages, v.created_at, v.created_by, u.display_name as created_by_name, a.display_name as approved_by_name,
@@ -291,14 +302,14 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     /// not see drafts only get published versions.</summary>
     public async Task<(DocumentRow Doc, LibraryRow Lib, VersionRow Version)> OpenVersion(UserContext who, Guid documentId, Guid? versionId, CancellationToken ct = default)
     {
-        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, visible, drafts) = await LoadView(who, documentId, ct);
         var vid = versionId ?? visible;
         var v = await db.One<VersionRow>("select * from docs.document_versions where id = @vid and document_id = @documentId", new { vid, documentId }, ct)
                 ?? throw ApiException.NotFound("نسخه پیدا نشد.");
         if (vid != visible)
         {
+            if (!drafts && v.Status != DocStatus.Published) throw ApiException.NotFound("نسخه پیدا نشد.");
             await docAccess.Demand(who, doc, lib, Perm.ViewVersions, ct, "دسترسی «مشاهدهٔ نسخه‌ها» را ندارید.");
-            if (visible != doc.CurrentVersionId && v.Status != DocStatus.Published) throw ApiException.NotFound("نسخه پیدا نشد.");
         }
         return (doc, lib, v);
     }
@@ -372,15 +383,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     // ------------------------------------------------------------------------------------------ content approval
 
     /// <summary>Publish the current draft: a minor version becomes the next major; with content approval it waits for
-    /// an approver, otherwise readers see it at once.</summary>
-    public async Task Submit(UserContext who, Guid documentId, string? comment, CancellationToken ct = default)
+    /// an approver, otherwise readers see it at once. <paramref name="versionId"/> is the version the person looked at:
+    /// a newer one saved meanwhile is not published in its place.</summary>
+    public async Task Submit(UserContext who, Guid documentId, Guid? versionId, string? comment, CancellationToken ct = default)
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct);
+        var reviewed = ReviewedVersion(versionId);
         var s = lib.Parsed;
         await db.Tx(async (c, tx) =>
         {
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
+            SameVersion(d, reviewed);
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, s, who, ct);
             if (d.Status is DocStatus.Published or DocStatus.Pending) throw ApiException.BadRequest(d.Status == DocStatus.Pending ? "سند در انتظار تأیید است." : "سند منتشر شده است.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
@@ -398,14 +412,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         }, ct);
     }
 
-    public async Task Approve(UserContext who, Guid documentId, bool approve, string? comment, CancellationToken ct = default)
+    /// <summary>Approves (publishes) or rejects the pending version <paramref name="versionId"/>, the one the approver
+    /// reviewed: if another version became current meanwhile, nothing is decided (409).</summary>
+    public async Task Approve(UserContext who, Guid documentId, bool approve, Guid? versionId, string? comment, CancellationToken ct = default)
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.ApproveItems, ct, "دسترسی «تأیید محتوا» را ندارید.");
+        var reviewed = ReviewedVersion(versionId);
         if (!approve && string.IsNullOrWhiteSpace(comment)) throw ApiException.Validation(new Dictionary<string, string[]> { ["comment"] = ["دلیل رد را بنویسید."] });
         await db.Tx(async (c, tx) =>
         {
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
+            SameVersion(d, reviewed);
             if (d.Status != DocStatus.Pending) throw ApiException.BadRequest("این سند در انتظار تأیید نیست.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
             if (cur.CreatedBy == who.User?.Id && (await settings.Get<SecuritySettings>(ct)).MakerChecker)
@@ -426,6 +444,16 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             await audit.Write(who, approve ? "documents.approved" : "documents.rejected", "document", documentId.ToString(),
                 new { version = cur.Label, comment }, lib.WorkspaceId, tx, ct);
         }, ct);
+    }
+
+    private static Guid ReviewedVersion(Guid? versionId) =>
+        versionId ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["versionId"] = ["نسخه‌ای را که بررسی کردید مشخص کنید."] });
+
+    /// <summary>Inside the locked transaction: the version acted on is still the current one.</summary>
+    private static void SameVersion(DocumentRow d, Guid reviewed)
+    {
+        if (d.CurrentVersionId != reviewed)
+            throw ApiException.Conflict("پس از باز کردن شما نسخهٔ تازه‌ای از این سند ثبت شده است؛ نسخهٔ تازه را ببینید و دوباره تصمیم بگیرید.", "version_changed");
     }
 
     // ------------------------------------------------------------------------------------------ metadata, move, delete
@@ -456,7 +484,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                     """, new
                 {
                     name, setTitle = input.Title is not null, title = string.IsNullOrWhiteSpace(input.Title) ? null : input.Title.Trim(),
-                    metadata = new Jsonb(metadata), tags, by = who.User?.Id, documentId,
+                    metadata = new Jsonb(metadata), tags, by = who.User?.Id, documentId, // Jsonb(null) is SQL null: the metadata stay
                 }, ct));
                 if (name is not null && d.SecurableId is { } s) await securables.Rename(tx, s, name, ct);
                 await audit.Write(who, "documents.updated", "document", documentId.ToString(),
@@ -481,6 +509,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                if (folderId is { } into) await LibraryService.LockLiveFolder(tx, into, ct);
                 var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
                 await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
                 await c.ExecuteAsync(tx.Cmd("""
@@ -710,22 +739,34 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                    d.index_status, d.checked_out_by, co.display_name as checked_out_by_name, d.checked_out_at, d.created_at, d.created_by,
                    cu.display_name as created_by_name, d.updated_at, d.updated_by, uu.display_name as updated_by_name, d.securable_id,
                    (d.securable_id is not null and ds.acl_id = ds.id) as unique_permissions,
-                   vis.vid as visible_version_id, vv.label as visible_label, vv.status as visible_status, (vis.vid = d.current_version_id) as sees_current
+                   vis.vid as visible_version_id, vv.label as visible_label, vv.status as visible_status, (vis.vid = d.current_version_id) as sees_current,
+                   vv.size as visible_size, vv.content_type as visible_content_type, vv.index_status as visible_index_status,
+                   vv.created_at as visible_created_at, vv.created_by as visible_created_by, vu.display_name as visible_created_by_name
             from docs.documents d {scope.Joins}
-            left join docs.document_versions vv on vv.id = vis.vid
+            left join docs.document_versions vv on vv.id = vis.vid left join iam.users vu on vu.id = vv.created_by
             left join iam.users co on co.id = d.checked_out_by left join iam.users cu on cu.id = d.created_by left join iam.users uu on uu.id = d.updated_by
             where {sqlWhere}
             order by {order}, d.id
             limit @limit offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from docs.documents d {scope.Joins} where {sqlWhere}", args, ct);
-        // readers who see the published version get its label and status
+        // readers who see the published version get its label, status, file and author's time (not the draft's)
+        string[] versionFields = ["visibleSize", "visibleContentType", "visibleIndexStatus", "visibleCreatedAt", "visibleCreatedBy", "visibleCreatedByName"];
         foreach (var it in items)
+        {
             if (it["seesCurrent"]?.GetValue<bool>() == false)
             {
                 it["versionLabel"] = it["visibleLabel"]?.DeepClone();
                 it["status"] = it["visibleStatus"]?.DeepClone();
+                it["size"] = it["visibleSize"]?.DeepClone();
+                it["contentType"] = it["visibleContentType"]?.DeepClone();
+                it["indexStatus"] = it["visibleIndexStatus"]?.DeepClone();
+                it["updatedAt"] = it["visibleCreatedAt"]?.DeepClone();
+                it["updatedBy"] = it["visibleCreatedBy"]?.DeepClone();
+                it["updatedByName"] = it["visibleCreatedByName"]?.DeepClone();
             }
+            foreach (var k in versionFields) it.Remove(k);
+        }
         return new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize);
     }
 
@@ -735,9 +776,10 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var scope = await docAccess.Scope(who, [lib], ct: ct);
         var r = await db.Row($"""
             select count(*) as documents, count(*) filter (where d.status = 'pending_approval' and vis.vid = d.current_version_id) as pending,
-                   count(*) filter (where d.index_status in ('pending','indexing')) as indexing, count(*) filter (where d.index_status = 'failed') as failed,
-                   coalesce(sum(d.size), 0) as size
-            from docs.documents d {scope.Joins} where d.library_id = @lib and {scope.Where}
+                   count(*) filter (where vv.index_status in ('pending','indexing')) as indexing, count(*) filter (where vv.index_status = 'failed') as failed,
+                   coalesce(sum(vv.size), 0) as size
+            from docs.documents d {scope.Joins} left join docs.document_versions vv on vv.id = vis.vid
+            where d.library_id = @lib and {scope.Where}
             """, scope.Args(new { lib = lib.Id }), ct);
         return r ?? new JsonObject();
     }

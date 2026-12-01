@@ -35,7 +35,8 @@ public static class Uploads
             var fileName = cd.FileNameStar.HasValue ? cd.FileNameStar.Value : cd.FileName.HasValue ? HeaderUtilities.RemoveQuotes(cd.FileName).Value : null;
             if (!string.IsNullOrEmpty(fileName))
             {
-                files.Add(await blobs.Save(section.Body, fileName, section.ContentType, userId, ct));
+                // the type comes from the extension, never from the client (a «.txt» that says text/javascript)
+                files.Add(await blobs.Save(section.Body, fileName, null, userId, ct));
                 continue;
             }
             var name = HeaderUtilities.RemoveQuotes(cd.Name).Value;

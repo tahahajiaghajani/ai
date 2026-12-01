@@ -5,6 +5,7 @@ using Raval.Core.Ai;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
@@ -41,6 +42,27 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
     }
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        try { return await Index(job, ct); }
+        catch (Exception e) when (e is not OperationCanceledException && job.Attempt >= job.MaxAttempts)
+        {
+            // the last attempt failed (database, disk): the version is marked failed instead of staying «indexing» for
+            // ever (a summary job would wait for it); the job itself is recorded as dead with the error
+            log.LogWarning(e, "indexing of version {Version} failed for good", job.Get<Guid>("versionId"));
+            await MarkFailed(job.Get<Guid>("versionId"), "نمایه‌سازی این نسخه پس از چند بار تلاش انجام نشد؛ «نمایه‌سازی دوباره» را بزنید.");
+            throw;
+        }
+    }
+
+    private async Task MarkFailed(Guid versionId, string error)
+    {
+        await db.Exec("update docs.document_versions set index_status = 'failed', index_error = @error, indexed_at = now() where id = @versionId and index_status in ('pending','indexing')",
+            new { versionId, error }, CancellationToken.None);
+        await db.Exec("update docs.documents set index_status = 'failed', index_error = @error where current_version_id = @versionId and index_status in ('pending','indexing')",
+            new { versionId, error }, CancellationToken.None);
+    }
+
+    private async Task<JobOutcome> Index(JobContext job, CancellationToken ct)
     {
         var versionId = job.Get<Guid>("versionId");
         var bulk = job.Get("bulk", false);
@@ -102,9 +124,12 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
                 await Changed(job, t, "failed");
                 return JobOutcome.Done(new JsonObject { ["failed"] = e.Message });
             }
-            catch (FileNotFoundException)
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
             {
+                // the stored file (or its folder) is gone: no retry brings it back
+                await Clear(versionId, ct);
                 await SetStatus(t, "failed", "فایل این نسخه در مخزن پیدا نشد.", ct);
+                await Changed(job, t, "failed");
                 return JobOutcome.Done(new JsonObject { ["failed"] = "blob file missing" });
             }
             if (x.SkipReason is not null)
@@ -271,7 +296,14 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
         var vid = d.PublishedVersionId ?? d.CurrentVersionId;
         if (vid is null || (!force && d.SummaryVersionId == vid)) return JobOutcome.Done();
         var state = await db.Scalar<string>("select index_status from docs.document_versions where id = @vid", new { vid }, ct);
-        if (state is "pending" or "indexing") return JobOutcome.Continue(TimeSpan.FromSeconds(30));
+        if (state is "pending" or "indexing")
+        {
+            // wait for the text, but only while the version's indexing is queued or running: a version left
+            // «indexing» by a dead job would otherwise keep this job polling for ever
+            var indexing = await db.Scalar<bool>("select exists(select 1 from core.jobs where dedupe_key = @key and status in ('queued','running'))",
+                new { key = DocumentService.IngestKind + ":" + vid }, ct);
+            return indexing ? JobOutcome.Continue(TimeSpan.FromSeconds(30)) : JobOutcome.Done(new JsonObject { ["skipped"] = "version not indexed" });
+        }
         var chunks = (await db.Query<(string? Heading, string Content)>("select heading, content from docs.chunks where version_id = @vid order by ord", new { vid }, ct)).ToList();
         if (chunks.Count == 0) return JobOutcome.Done(new JsonObject { ["skipped"] = "no text" });
         var text = new StringBuilder();
@@ -319,11 +351,18 @@ public sealed class RecyclePurgeJob(Db db, SettingsService settings, AuditServic
         if (days <= 0) return JobOutcome.Done(new JsonObject { ["skipped"] = "kept forever" });
         var cutoff = DateTime.UtcNow.AddDays(-days);
         var batches = (await db.Query<Guid>("select distinct delete_batch from docs.folders where deleted_at < @cutoff and delete_batch is not null", new { cutoff }, ct)).ToList();
-        foreach (var b in batches) await db.Tx(async (_, tx) => await LibraryService.PurgeBatch(tx, b, ct), ct);
+        var kept = new List<Guid>();
+        foreach (var b in batches)
+        {
+            // a deleted tree that still holds something live is left for a person to sort out (PurgeBatch says what)
+            try { await db.Tx(async (_, tx) => await LibraryService.PurgeBatch(tx, b, ct), ct); }
+            catch (ApiException e) when (e.Status == 409) { kept.Add(b); }
+        }
         var docs = (await db.Query<Guid>("select id from docs.documents where deleted_at < @cutoff", new { cutoff }, ct)).ToArray();
         foreach (var part in docs.Chunk(200)) await db.Tx(async (_, tx) => await LibraryService.PurgeDocuments(tx, part, ct), ct);
-        if (batches.Count + docs.Length > 0)
-            await audit.Write(UserContext.System(), "documents.recycle_purged", "library", null, new { folders = batches.Count, documents = docs.Length, days }, ct: ct);
-        return JobOutcome.Done(new JsonObject { ["folders"] = batches.Count, ["documents"] = docs.Length });
+        var purged = batches.Count - kept.Count;
+        if (purged + docs.Length > 0 || kept.Count > 0)
+            await audit.Write(UserContext.System(), "documents.recycle_purged", "library", null, new { folders = purged, documents = docs.Length, days, kept }, ct: ct);
+        return JobOutcome.Done(new JsonObject { ["folders"] = purged, ["documents"] = docs.Length, ["kept"] = kept.Count });
     }
 }

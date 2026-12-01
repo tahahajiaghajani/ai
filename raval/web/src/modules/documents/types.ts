@@ -76,6 +76,8 @@ export interface DocItem {
   updatedByName?: string | null;
   uniquePermissions?: boolean;
   seesCurrent?: boolean;
+  /** the version the person sees (what submit / approve / reject name) */
+  visibleVersionId?: string;
   securableId?: string | null;
 }
 
@@ -112,6 +114,8 @@ export interface DocDetail extends DocItem {
   permissions: string[];
   effectiveSecurableId: string;
   preview: "pdf" | "image" | "text" | "content";
+  /** the original file (PDF, image) is shown only with «خروجی و چاپ»: the extracted text instead */
+  previewRestricted?: boolean;
 }
 
 export interface VersionRow extends VersionInfo {
@@ -156,6 +160,8 @@ export interface ChatMessage {
   feedback?: number | null;
   createdAt?: string;
   hiddenCitations?: number;
+  /** the answer drew on a document the person can no longer read: its text is withheld */
+  contentHidden?: boolean;
 }
 
 export interface Conversation {

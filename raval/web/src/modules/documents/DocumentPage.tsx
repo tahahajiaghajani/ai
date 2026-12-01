@@ -16,7 +16,8 @@ import { faNum } from "@/lib/persian";
 import { CheckoutTag, IndexTag, StatusTag } from "./bits";
 import { DocChat, useRagStatus } from "./DocChat";
 import { MetadataEditor } from "./MetadataEditor";
-import { commentAction, label, VersionDialog } from "./LibraryPage";
+import { commentAction } from "./commentAction";
+import { label, VersionDialog } from "./LibraryPage";
 import { can, fileSize, type Conversation, type DocDetail, type VersionRow } from "./types";
 
 function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: string; page?: string | null }) {
@@ -45,10 +46,13 @@ function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: string;
   if (content.isLoading) return <Spin />;
   const chunks = content.data?.chunks ?? [];
   if (chunks.length === 0)
-    return <Empty description={content.data?.indexStatus === "indexed" ? "متنی در این فایل پیدا نشد" : "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن آن پس از نمایه‌سازی اینجا نمایش داده می‌شود."} />;
+    return <Empty description={doc.previewRestricted ? "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد و متنی از این فایل استخراج نشده است."
+      : content.data?.indexStatus === "indexed" ? "متنی در این فایل پیدا نشد" : "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن آن پس از نمایه‌سازی اینجا نمایش داده می‌شود."} />;
   return (
     <div style={{ background: "#fff", padding: 16, border: "1px solid #eef0f3", borderRadius: 6, maxHeight: "78vh", overflow: "auto" }}>
-      <Typography.Text type="secondary">متن استخراج‌شده از فایل (برای خواندن؛ قالب اصلی را با «دریافت فایل» ببینید)</Typography.Text>
+      <Typography.Text type="secondary">
+        {doc.previewRestricted ? "متن استخراج‌شده از فایل (نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد)" : "متن استخراج‌شده از فایل (برای خواندن؛ قالب اصلی را با «دریافت فایل» ببینید)"}
+      </Typography.Text>
       {chunks.map((c) => (
         <div key={c.ord} style={{ marginTop: 12 }}>
           {(c.heading || c.page) && (
@@ -270,7 +274,7 @@ export function DocumentPage() {
     if (mine) menu.push({ key: "checkin", label: "ثبت و باز کردن قفل", onClick: () => setDialog("checkin") });
     if (!d.checkedOutBy || mine) menu.push({ key: "version", label: "بارگذاری نسخهٔ جدید", onClick: () => setDialog("version") });
     if (d.status === "draft" || d.status === "rejected")
-      menu.push({ key: "submit", label: settings.contentApproval ? "ارسال برای تأیید" : "انتشار نسخهٔ اصلی", onClick: () => commentAction(settings.contentApproval ? "ارسال برای تأیید" : "انتشار نسخهٔ اصلی", `/documents/${d.id}/submit`, refresh) });
+      menu.push({ key: "submit", label: settings.contentApproval ? "ارسال برای تأیید" : "انتشار نسخهٔ اصلی", onClick: () => commentAction(settings.contentApproval ? "ارسال برای تأیید" : "انتشار نسخهٔ اصلی", `/documents/${d.id}/submit`, refresh, { versionId: d.visibleVersionId }) });
     menu.push({ key: "reindex", label: "نمایه‌سازی دوباره", onClick: () => run(() => api.post(`/documents/${d.id}/reindex`), "در صف نمایه‌سازی قرار گرفت") });
   }
   if (d.checkedOutBy && (mine || can(p, "approve") || can(p, "manage_lists")))
@@ -309,8 +313,8 @@ export function DocumentPage() {
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="این نسخه در انتظار تأیید است و خوانندگان هنوز نسخهٔ منتشرشدهٔ پیشین را می‌بینند."
           action={can(p, "approve") && (
             <Space>
-              <Button size="small" type="primary" onClick={() => commentAction("تأیید و انتشار سند", `/documents/${d.id}/approve`, refresh)}>تأیید</Button>
-              <Button size="small" danger onClick={() => commentAction("رد سند", `/documents/${d.id}/reject`, refresh, true)}>رد</Button>
+              <Button size="small" type="primary" onClick={() => commentAction("تأیید و انتشار سند", `/documents/${d.id}/approve`, refresh, { versionId: d.visibleVersionId })}>تأیید</Button>
+              <Button size="small" danger onClick={() => commentAction("رد سند", `/documents/${d.id}/reject`, refresh, { required: true, versionId: d.visibleVersionId })}>رد</Button>
             </Space>
           )} />
       )}

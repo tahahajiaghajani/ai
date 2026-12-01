@@ -39,6 +39,9 @@ internal static class LibraryEndpoints
                     select d.library_id, count(*) from docs.documents d {scope.Joins} where d.library_id = any(@ids) and {scope.Where} group by d.library_id
                     """, scope.Args(new { ids = visible.Select(l => l.Id).ToArray() }), ct)).ToDictionary(x => x.LibraryId, x => x.N);
                 foreach (var x in list) x["documents"] = counts.GetValueOrDefault(x["id"]!.GetValue<Guid>());
+                var workspaces = await Workspaces(who, access, db, visible.Select(l => l.WorkspaceId), ct);
+                foreach (var (x, l) in list.Zip(visible))
+                    if (workspaces.TryGetValue(l.WorkspaceId, out var w)) x["workspace"] = w.DeepClone();
             }
             return Results.Ok(list);
         });
@@ -52,7 +55,7 @@ internal static class LibraryEndpoints
             var p = await access.Effective(who, l.SecurableId, ct);
             if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) throw ApiException.NotFound("کتابخانه پیدا نشد.");
             var json = LibraryJson(l, p);
-            json["workspace"] = await db.Row("select id, name, key from core.workspaces where id = @id", new { id = l.WorkspaceId }, ct);
+            json["workspace"] = (await Workspaces(who, access, db, [l.WorkspaceId], ct)).GetValueOrDefault(l.WorkspaceId);
             json["uniquePermissions"] = await access.Securable(l.SecurableId, ct) is { Inherits: false };
             json["stats"] = await documents.Stats(who, l, ct);
             return Results.Ok(json);
@@ -108,6 +111,20 @@ internal static class LibraryEndpoints
             await libraries.Purge(who, id, req, ct);
             return Results.Ok(new { ok = true });
         });
+    }
+
+    /// <summary>Of the given workspaces, those the person may browse ({id, name, key}): a library shared with someone on
+    /// its own names no workspace they cannot open.</summary>
+    private static async Task<Dictionary<Guid, JsonObject>> Workspaces(UserContext who, AccessService access, Db db, IEnumerable<Guid> ids, CancellationToken ct)
+    {
+        var result = new Dictionary<Guid, JsonObject>();
+        foreach (var w in await db.Rows("select id, name, key, securable_id from core.workspaces where id = any(@ids)", new { ids = ids.Distinct().ToArray() }, ct))
+        {
+            if (!await access.Has(who, w["securableId"]!.GetValue<Guid>(), Perm.BrowseStructure, ct)) continue;
+            w.Remove("securableId");
+            result[w["id"]!.GetValue<Guid>()] = w;
+        }
+        return result;
     }
 
     private static JsonObject LibraryJson(LibraryRow l, Perm p) => new()
@@ -253,50 +270,57 @@ internal static class DocumentEndpoints
 
         g.MapPost("/{id:guid}/submit", async (Guid id, CommentRequest req, UserContext who, DocumentService documents, CancellationToken ct) =>
         {
-            await documents.Submit(who, id, req.Comment, ct);
+            await documents.Submit(who, id, req.VersionId, req.Comment, ct);
             return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/approve", async (Guid id, CommentRequest req, UserContext who, DocumentService documents, CancellationToken ct) =>
         {
-            await documents.Approve(who, id, true, req.Comment, ct);
+            await documents.Approve(who, id, true, req.VersionId, req.Comment, ct);
             return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/reject", async (Guid id, CommentRequest req, UserContext who, DocumentService documents, CancellationToken ct) =>
         {
-            await documents.Approve(who, id, false, req.Comment, ct);
+            await documents.Approve(who, id, false, req.VersionId, req.Comment, ct);
             return Results.Ok(new { ok = true });
         });
 
-        // inline view in the browser: PDF, images and text (other types: GET content for the extracted text)
-        g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, BlobStore blobs, CancellationToken ct) =>
+        // inline view in the browser: PDF, images and text (other types: GET content for the extracted text). The browser
+        // can save and print an original file it shows, so PDF and images need «خروجی و چاپ» like a download (text is
+        // what «content» shows anyway); every view of a file is audited (once, not per range request of the PDF viewer).
+        g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
+            BlobStore blobs, AuditService audit, CancellationToken ct) =>
         {
-            var (_, _, v) = await documents.OpenVersion(who, id, versionId, ct);
+            var (d, lib, v) = await documents.OpenVersion(who, id, versionId, ct);
             var blob = await blobs.Get(v.BlobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             var name = v.FileName ?? blob.FileName;
             var ext = Path.GetExtension(name).ToLowerInvariant();
+            var kind = PreviewKind(ext);
+            if (kind == "content" || (kind == "text" && blob.Size > 5 * 1024 * 1024))
+                throw new ApiException(415, "no_preview", "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن استخراج‌شده را ببینید یا فایل را دریافت کنید.");
+            if (kind is "pdf" or "image")
+                await docAccess.Demand(who, d, lib, Perm.ExportData, ct, "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد؛ متن استخراج‌شده را ببینید.");
+            var range = http.Request.Headers.Range.ToString();
+            if (range.Length == 0 || range.StartsWith("bytes=0-", StringComparison.OrdinalIgnoreCase))
+                await audit.Write(who, "documents.previewed", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
             var h = http.Response.Headers;
             h.XFrameOptions = "SAMEORIGIN";
             h.CacheControl = "private, no-store";
             SetDisposition(http, "inline", name);
-            if (ext == ".pdf")
+            if (kind == "pdf")
             {
                 h.ContentSecurityPolicy = "frame-ancestors 'self'";
                 return Results.File(blobs.Open(blob), "application/pdf", enableRangeProcessing: true);
             }
-            if (TextExtractor.IsImage(ext) && ext is not (".tif" or ".tiff" or ".heic"))
+            if (kind == "image")
             {
                 h.ContentSecurityPolicy = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox";
                 return Results.File(blobs.Open(blob), BlobStore.Mime(ext), enableRangeProcessing: true);
             }
-            if (TextExtractor.TextExtensions.Contains(ext) && blob.Size <= 5 * 1024 * 1024)
-            {
-                h.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'self'; sandbox";
-                var text = TextExtractor.Decode(await blobs.ReadAll(blob.Id, ct));
-                return Results.Text(text, "text/plain; charset=utf-8");
-            }
-            throw new ApiException(415, "no_preview", "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن استخراج‌شده را ببینید یا فایل را دریافت کنید.");
+            h.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'self'; sandbox";
+            var text = TextExtractor.Decode(await blobs.ReadAll(blob.Id, ct));
+            return Results.Text(text, "text/plain; charset=utf-8");
         });
 
         g.MapGet("/{id:guid}/download", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
@@ -307,7 +331,8 @@ internal static class DocumentEndpoints
             var blob = await blobs.Get(v.BlobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             await audit.Write(who, "documents.downloaded", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
             http.Response.Headers.CacheControl = "private, no-store";
-            return Results.File(blobs.Open(blob), blob.ContentType, d.Name, enableRangeProcessing: true);
+            // the type of the file's extension (files given through /api/files keep the type their uploader claimed)
+            return Results.File(blobs.Open(blob), BlobStore.Mime(Path.GetExtension(v.FileName ?? blob.FileName).ToLowerInvariant()), d.Name, enableRangeProcessing: true);
         });
 
         // extracted text by chunk (headings and pages) for formats the browser cannot show
@@ -373,7 +398,7 @@ internal static class DocumentEndpoints
         json["visibleVersionId"] = visible;
         json["seesCurrent"] = seesCurrent;
         var version = await db.Row("""
-            select v.id, v.label, v.status, v.file_name, v.content_type, v.size, v.comment, v.created_at, u.display_name as created_by_name,
+            select v.id, v.label, v.status, v.file_name, v.content_type, v.size, v.comment, v.created_at, v.created_by, u.display_name as created_by_name,
                    v.index_status, v.index_error, v.pages, v.approval_comment, v.approved_at, a.display_name as approved_by_name,
                    (select count(*) from docs.chunks c where c.version_id = v.id) as chunks,
                    (select count(*) from docs.chunks c where c.version_id = v.id and c.embedding is not null) as embedded
@@ -383,11 +408,16 @@ internal static class DocumentEndpoints
         json["version"] = version;
         if (!seesCurrent)
         {
-            // readers see the published version: its label, status and index state
+            // readers see the published version: its label, status, index state, file and author's time (not the draft's)
             json["versionLabel"] = version?["label"]?.DeepClone();
             json["status"] = version?["status"]?.DeepClone();
             json["indexStatus"] = version?["indexStatus"]?.DeepClone();
             json["indexError"] = version?["indexError"]?.DeepClone();
+            json["size"] = version?["size"]?.DeepClone();
+            json["contentType"] = version?["contentType"]?.DeepClone();
+            json["updatedAt"] = version?["createdAt"]?.DeepClone();
+            json["updatedBy"] = version?["createdBy"]?.DeepClone();
+            json["updatedByName"] = version?["createdByName"]?.DeepClone();
             json.Remove("currentVersionId");
         }
         if (d.SummaryVersionId != visible) { json["summary"] = null; json["summaryAt"] = null; }
@@ -400,14 +430,25 @@ internal static class DocumentEndpoints
                 select f2.id, f2.name from docs.folders f join docs.folders f2 on f2.id = any(f.path) where f.id = @fid order by array_length(f2.path, 1)
                 """, new { fid }, ct)).Select(x => (JsonNode)x).ToArray())
             : new JsonArray();
-        json["permissions"] = new JsonArray((await docAccess.Codes(who, d, lib, ct)).Select(c => (JsonNode?)c).ToArray());
+        var codes = await docAccess.Codes(who, d, lib, ct);
+        json["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
         json["effectiveSecurableId"] = DocAccess.EffectiveSecurable(d, lib);
         json["uniquePermissions"] = d.SecurableId is { } s && await access.Securable(s, ct) is { Inherits: false };
-        var ext = (d.Extension ?? "").ToLowerInvariant();
-        json["preview"] = ext == ".pdf" ? "pdf" : TextExtractor.IsImage(ext) && ext is not (".tif" or ".tiff" or ".heic") ? "image"
-            : TextExtractor.TextExtensions.Contains(ext) ? "text" : "content";
+        var preview = PreviewKind((d.Extension ?? "").ToLowerInvariant());
+        if (preview is "pdf" or "image" && !codes.Contains("export"))
+        {
+            // the original file only with «خروجی و چاپ» (see preview): the extracted text instead
+            preview = "content";
+            json["previewRestricted"] = true;
+        }
+        json["preview"] = preview;
         return json;
     }
+
+    /// <summary>How the browser shows a file: pdf, image, text, or content (the extracted text).</summary>
+    private static string PreviewKind(string ext) =>
+        ext == ".pdf" ? "pdf" : TextExtractor.IsImage(ext) && ext is not (".tif" or ".tiff" or ".heic") ? "image"
+        : TextExtractor.TextExtensions.Contains(ext) ? "text" : "content";
 }
 
 internal static class RagEndpoints

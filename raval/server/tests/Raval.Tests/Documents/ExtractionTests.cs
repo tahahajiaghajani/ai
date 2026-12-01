@@ -32,6 +32,45 @@ public class ExtractionTests
     }
 
     [Fact]
+    public void ZeroWidthNonJoinersPrintedByChromiumKeepTheirWords()
+    {
+        // Chromium (Skia) prints «‌» as a space glyph without advance at the x of the next letter: neither a sort tie nor
+        // that space may split the word one letter off («کوتا همدت», «م یشود»); a mark inside its letter is no gap either
+        string[] logical =
+        [
+            "ماده ۱ - نرخ سود سپرده کوتاه‌مدت عادی پنج درصد در سال تعیین می‌شود.",
+            "ماده ۲ - نرخ سود سپرده سرمایه‌گذاری یک‌ساله بیست و دو درصد است.",
+            "تبصره - پرداخت سود به‌صورت ماهانه و به حساب مشتری انجام می‌شود.",
+            "ماده ۳ - این بخشنامه از ابتدای فروردین‌ماه لازم‌الاجرا است و به همهٔ شعب ابلاغ می‌شود.",
+        ];
+        var lines = new List<PdfLine> { new(300, 780, TestFiles.Visual("بخشنامهٔ نرخ سود سپرده‌ها"), 18, Chromium: true) };
+        lines.AddRange(logical.Select((t, i) => new PdfLine(80, 740 - i * 22, TestFiles.Visual(t), Chromium: true)));
+        var x = Extract(TestFiles.Pdf(lines), "rates.pdf");
+        var text = AllText(x);
+        Assert.Contains(x.Blocks, b => b.Kind == BlockKind.Heading && b.Text == "بخشنامه نرخ سود سپرده‌ها");
+        foreach (var t in logical) Assert.Contains(t.Replace("ٔ", ""), text);
+
+        // words written with «‌» are found typed either way
+        var index = DocText.IndexNormalize(text);
+        Assert.Contains(DocText.IndexNormalize("سرمایه گذاری یک ساله"), index);
+        Assert.Contains(DocText.IndexNormalize("لازم الاجرا"), index);
+    }
+
+    [Fact]
+    public void AGlyphFarOffThePageDoesNotSizeTheWork()
+    {
+        // a crafted page draws one glyph at x = 40 000 000: column detection must not allocate and scan by that span
+        var lines = Enumerable.Range(0, 8).Select(i => new PdfLine(80, 760 - i * 18, TestFiles.Visual($"سطر شماره {i} از متن آزمایشی صفحه"))).ToList();
+        lines.Add(new PdfLine(40_000_000, 500, "x"));
+        var pdf = TestFiles.Pdf(lines);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var text = AllText(Extract(pdf, "far.pdf"));
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Contains("سطر شماره 3 از متن آزمایشی صفحه", text);
+        Assert.True(allocated < 64L * 1024 * 1024, $"allocated {allocated / 1024 / 1024} MB");
+    }
+
+    [Fact]
     public void PresentationFormsAndMixedRunsAreNormalised()
     {
         // presentation-form glyphs (ﻡ ﺍ ﺩ ﻩ) as many PDFs carry them, digits glued to a word, a Latin term inside Persian
