@@ -397,6 +397,8 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             };
             parts.Add(text);
         }
+        // the RQL text as written (it is parsed for each person who runs the report)
+        if (spec.Rql?.Trim() is { Length: > 0 } rql) parts.Add("جستجو: " + (rql.Length > 200 ? rql[..200] + "…" : rql));
         if (spec.Limit is { } n && spec.Dimensions.Count > 0)
             parts.Add($"{Periods.Fa(n)} مورد {(spec.Sort.FirstOrDefault()?.Dir == "asc" ? "آخر" : "اول")}");
         if (spec.Compare is not null) parts.Add(spec.Compare == "previous_year" ? "در مقایسه با سال قبل" : "در مقایسه با دورهٔ قبل");

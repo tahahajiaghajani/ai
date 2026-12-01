@@ -145,6 +145,39 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task RqlTextIsKeptWithAReportAndParsedForWhoeverRunsIt()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        const string rql = "«نوع وام» = «مسکن» AND «مبلغ وام» >= 100000000";
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } }, rql };
+        int Expected(Func<SeedRecord, bool> who) => S.Records.Count(x => !x.Shared && x.LoanType == "home" && x.Amount >= 100_000_000 && who(x));
+
+        // the builder's run: narrowed, and the text comes back as written (not merged into the filters)
+        var adHoc = await analyst.PostJson("/api/reports/query", new { spec });
+        Assert.Equal(Expected(_ => true), (int)N(adHoc["result"]!["totals"]!["m0"]));
+        Assert.Equal(rql, adHoc["spec"]!["rql"]!.ToString());
+        Assert.Null(adHoc["spec"]!["filters"]);
+        Assert.Contains("جستجو: " + rql, adHoc["understood"]!.ToString());
+
+        // saved with the report, and run by the Tehran reader within their own rows (RQL narrows, never widens)
+        var id = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌های مسکن بالای ۱۰۰ میلیون", spec }))["id"]!.ToString();
+        Assert.Equal(rql, (await analyst.GetJson($"/api/reports/{id}"))["spec"]!["rql"]!.ToString());
+        var reader = await fx.Client("rpt_tehran");
+        var run = await reader.PostJson($"/api/reports/{id}/run", new { });
+        Assert.Equal(Expected(x => x.Branch == "tehran"), (int)N(run["result"]!["totals"]!["m0"]));
+        using (var wb = new XLWorkbook(await (await analyst.GetAsync($"/api/reports/{id}/export")).Content.ReadAsStreamAsync()))
+            Assert.Contains(wb.Worksheets.First().RowsUsed(), r => r.Cell(1).GetString() == "جمع کل" && r.Cell(2).GetString() == Expected(_ => true).ToString());
+
+        // a wrong text is not saved
+        var bad = await analyst.PostAsJsonAsync("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "x", spec = new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } }, rql = "مبلع > 5" },
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        Assert.NotNull(JsonNode.Parse(await bad.Content.ReadAsStringAsync())!["errors"]!["rql"]);
+    }
+
+    [DbFact]
     public async Task SavedReportsAreSecurablesUnderTheWorkspace()
     {
         var analyst = await fx.App.Login("rpt_analyst");

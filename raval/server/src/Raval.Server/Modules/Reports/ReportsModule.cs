@@ -117,13 +117,14 @@ public sealed class ReportsModule : IModule
         {
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
-            var (ds, _) = await engine.Resolve(sc, spec.Dataset, ct);
+            var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
             var result = await engine.Run(sc, spec, ct);
             var facts = Narrative.Facts(result, spec);
             var s = await settings.Get<ReportSettings>(ct);
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, req.Polish == false ? null : "بازنویسی با هوش مصنوعی در دسترس نیست."));
-            if (UsesSensitive(ds, spec))
+            // the RQL text's conditions count too (on a sensitive field, nothing of the report goes to the model)
+            if (UsesSensitive(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct)))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, "گزارش فیلد محرمانه دارد؛ متن با هوش مصنوعی بازنویسی نشد."));
             return Results.Ok(await Narrative.Polish(ai, new AiCaller(who.User?.Id, "reports.narrative", AiPriority.Standard), req.Title ?? NlService.Describe(ds, spec), facts, ct));
         });

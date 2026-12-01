@@ -177,13 +177,15 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         return title;
     }
 
-    /// <summary>The spec must compile for its author (dataset visible, fields valid).</summary>
+    /// <summary>The spec must compile for its author (dataset visible, fields valid, its RQL text right); the RQL text is
+    /// kept as written and parsed again on every run.</summary>
     private async Task<QuerySpec> CheckSpec(UserContext who, JsonNode? specNode, CancellationToken ct)
     {
         var spec = QuerySpec.From(specNode) ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["spec"] = ["تعریف گزارش لازم است."] });
+        if (spec.Rql is { } rql) spec.Rql = string.IsNullOrWhiteSpace(rql) ? null : rql.Trim();
         var sc = engine.Context(who);
         var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-        QueryCompiler.Validate(ds, spec, scope, int.MaxValue);
+        QueryCompiler.Validate(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct), scope, int.MaxValue);
         return spec;
     }
 

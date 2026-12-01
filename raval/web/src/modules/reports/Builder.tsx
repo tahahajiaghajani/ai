@@ -4,6 +4,7 @@ import { DeleteOutlined, PlayCircleOutlined, PlusOutlined } from "@ant-design/ic
 import { useQueries } from "@tanstack/react-query";
 import { ConditionBuilder, type FieldDef } from "@/components/ConditionBuilder";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
+import { RqlInput } from "@/components/RqlInput";
 import { reportsApi, type Catalog, type DatasetInfo, type FieldInfo, type QuerySpec } from "./api";
 import { AGG_NAMES, BUCKET_NAMES, CHART_NAMES, PRESETS } from "./format";
 
@@ -131,6 +132,13 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
 
       <Divider titlePlacement="start" plain>فیلترها</Divider>
       <ConditionBuilder fields={conditionFields(ds, lookups)} value={s.filters ?? null} onChange={(c) => set({ filters: c })} />
+      {s.dataset && (
+        <div style={{ marginTop: 8 }}>
+          <Typography.Text type="secondary">جستجوی پیشرفته (RQL)</Typography.Text>
+          <RqlInput key={s.dataset} value={s.rql ?? ""} source={{ datasetKey: s.dataset }} style={{ width: "100%" }}
+            onChange={(text) => set({ rql: text })} onSubmit={(text) => onRun({ ...s, rql: text.trim() || null })} />
+        </div>
+      )}
 
       <Divider titlePlacement="start" plain>بازهٔ زمانی و مقایسه</Divider>
       <Space wrap>
@@ -171,7 +179,7 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
       </Space>
 
       <div style={{ marginTop: 16 }}>
-        <Button type="primary" icon={<PlayCircleOutlined />} loading={running} disabled={!s.dataset} onClick={() => onRun(s)}>اجرای گزارش</Button>
+        <Button type="primary" icon={<PlayCircleOutlined />} loading={running} disabled={!s.dataset} onClick={() => onRun({ ...s, rql: s.rql?.trim() || null })}>اجرای گزارش</Button>
       </div>
     </Card>
   );

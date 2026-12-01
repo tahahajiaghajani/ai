@@ -29,6 +29,9 @@ public sealed class QuerySpec
     public bool Others { get; set; }
     /// <summary>Preferred chart type (the advisor's choice otherwise).</summary>
     public string? Chart { get; set; }
+    /// <summary>RQL text kept with the spec (the report builder's «جستجوی پیشرفته»): every run parses it for the person who
+    /// runs it and ANDs it to the filters (its ORDER BY becomes the sort), inside the dataset's row scope.</summary>
+    public string? Rql { get; set; }
 
     public QuerySpec Clone() => JsonSerializer.Deserialize<QuerySpec>(JsonSerializer.Serialize(this, Json.Options), Json.Options)!;
     public JsonNode ToJson() => JsonSerializer.SerializeToNode(this, Json.Options)!;
