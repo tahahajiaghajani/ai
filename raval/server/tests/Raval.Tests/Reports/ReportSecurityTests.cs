@@ -398,4 +398,69 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         var plain = (await fx.Run(S.Admin, perRecord)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
         Assert.Equal(new Dictionary<string, decimal> { ["C-1"] = 1, ["C-2"] = 0, ["C-3"] = 0 }, plain);
     }
+
+    private async Task<JsonObject> RunSchedule(string scheduleId)
+    {
+        using var scope = fx.App.Services.CreateScope();
+        var outcome = await scope.ServiceProvider.GetRequiredService<ScheduleRunJob>().Handle(new Raval.Core.Jobs.JobContext
+        {
+            Id = Guid.NewGuid(), Kind = ScheduleRunJob.KindName, Lane = Raval.Core.Jobs.Lanes.Reports, Payload = new JsonObject { ["scheduleId"] = scheduleId },
+            Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+        return outcome.Result!.AsObject();
+    }
+
+    private Task<long> Deliveries(Guid user) =>
+        Db.Scalar<long>("select count(*) from core.notifications where user_id = @user and kind = 'report.scheduled'", new { user });
+
+    [DbFact]
+    public async Task ScheduledDeliveriesAreExportsAndNeedTheExportRight()
+    {
+        // view-only people («مشاهده بدون دریافت و خروجی»): one on the report and its data, one only on the data
+        var viewOnly = await fx.App.CreateUser("rpt_viewonly", orgUnitId: S.UnitTehran);
+        var noDataExport = await fx.App.CreateUser("rpt_noexport", orgUnitId: S.UnitTehran);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values
+              (gen_random_uuid(), @ws, 'user', @viewOnly, @vo), (gen_random_uuid(), @form, 'user', @viewOnly, @vo),
+              (gen_random_uuid(), @ws, 'user', @noDataExport, @read), (gen_random_uuid(), @form, 'user', @noDataExport, @vo)
+            """, new { ws = S.WorkspaceSec, form = S.FormSec, viewOnly, noDataExport, vo = BuiltinLevels.ViewOnly.Id, read = BuiltinLevels.ReadLevel.Id });
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        var report = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها برای ارسال",
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } },
+        }))["id"]!.ToString();
+        // interactively, neither may export
+        var vo = await fx.Client("rpt_viewonly");
+        Assert.Equal(HttpStatusCode.Forbidden, (await vo.GetAsync($"/api/reports/{report}/export")).StatusCode);
+        var nde = await fx.Client("rpt_noexport");
+        Assert.Equal(HttpStatusCode.Forbidden, (await nde.GetAsync($"/api/reports/{report}/export")).StatusCode);
+
+        var recipients = new object[] { new { type = "user", id = S.TehranReader }, new { type = "user", id = viewOnly }, new { type = "user", id = noDataExport } };
+        var schedule = (await analyst.PostJson($"/api/reports/{report}/schedules", new { schedule = new { every = "day", at = "07:30" }, recipients }))["id"]!.ToString();
+        var result = await RunSchedule(schedule);
+        Assert.Equal(1, result["sent"]!.GetValue<int>());
+        Assert.Equal(2, result["skipped"]!.GetValue<int>());
+        Assert.Equal(1, await Deliveries(S.TehranReader));
+        Assert.Equal(0, await Deliveries(viewOnly));
+        Assert.Equal(0, await Deliveries(noDataExport));
+        // every delivered file is an audited export
+        Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'report.exported' and object_id = @report and actor_id = @user",
+            new { report, user = S.TehranReader }));
+
+        // dashboards alike: the export right on the dashboard, and only sheets whose data may be exported
+        var dashboard = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد ارسالی", layout = new object[] { new { type = "report", reportId = report, span = 24 } },
+        }))["id"]!.ToString();
+        var dschedule = (await analyst.PostJson($"/api/dashboards/{dashboard}/schedules", new { schedule = new { every = "day", at = "07:30" }, recipients }))["id"]!.ToString();
+        var dresult = await RunSchedule(dschedule);
+        Assert.Equal(1, dresult["sent"]!.GetValue<int>());
+        Assert.Equal(2, dresult["skipped"]!.GetValue<int>());
+        Assert.Equal(0, await Deliveries(viewOnly));
+        Assert.Equal(0, await Deliveries(noDataExport));
+        Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'dashboard.exported' and object_id = @dashboard and actor_id = @user",
+            new { dashboard, user = S.TehranReader }));
+    }
 }
