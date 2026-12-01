@@ -226,4 +226,36 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         rows = (await Data(admin, formId, rid))["payees"]!.AsArray();
         Assert.DoesNotContain("••", rows.ToJsonString());
     }
+
+    private static long Total(JsonNode list) => list["total"]!.GetValue<long>();
+
+    [DbFact]
+    public async Task SensitiveGridCellsCannotBeProbedByFilters()
+    {
+        var admin = await Admin();
+        var (reader, readerId) = await User("probe_reader");
+        var ws = await FormsKit.Workspace(admin, "probe");
+        var formId = await FormsKit.Form(admin, ws, "payees-p", """
+            {"components":[{"type":"grid","key":"payees","label":"ذی‌نفعان","components":[
+              {"type":"text","key":"name","label":"نام"},{"type":"sheba","key":"sheba","label":"شبا","sensitive":true}]}]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), readerId, BuiltinLevels.ReadLevel.Id);
+        var rid = Guid.Parse((await FormsKit.Create(admin, formId, new { payees = new[] { new { name = "علی", sheba = "IR530170000000111111111111" } } }))["id"]!.GetValue<string>());
+        await using var c = await app.Database.Db.OpenAsync();
+        // the text that text conditions on a grid read: its rows as JSON
+        var text = (await c.ExecuteScalarAsync<string>("select array(select x::text from jsonb_array_elements(data->'payees') x)::text from forms.records where id = @rid", new { rid }))!;
+        var row = (await c.ExecuteScalarAsync<string>("select (data->'payees'->0)::text from forms.records where id = @rid", new { rid }))!;
+        var at = text.IndexOf("IR53", StringComparison.Ordinal);
+        Assert.True(at > 0);
+
+        JsonObject Cond(string op, string value) => new() { ["field"] = "payees", ["op"] = op, ["value"] = value };
+        var probes = new[] { Cond("startsWith", text[..(at + 6)]), Cond("endsWith", text[(at + 20)..]), Cond("contains", row) };
+        foreach (var probe in probes)
+        {
+            Assert.Equal(1, Total(await FormsKit.List(admin, formId, new { filter = probe })));   // ViewSensitive: the whole row
+            Assert.Equal(0, Total(await FormsKit.List(reader, formId, new { filter = probe })));  // without it: no probing
+        }
+        // the visible cells still filter
+        Assert.Equal(1, Total(await FormsKit.List(reader, formId, new { filter = Cond("startsWith", text[..text.IndexOf("علی", StringComparison.Ordinal)]) })));
+    }
 }

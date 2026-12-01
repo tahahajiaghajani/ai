@@ -132,13 +132,25 @@ public sealed class RecordSecurity(Db db, AccessService access)
 
     // ------------------------------------------------------------------ field resolution (conditions, sorting)
 
-    /// <summary>SQL of a field or system column for conditions; null when unknown or (for people without ViewSensitive) sensitive.</summary>
+    /// <summary>SQL of a field or system column for conditions; null when unknown or (for people without ViewSensitive) sensitive.
+    /// A grid's rows are read without their sensitive cells then (text operators would otherwise probe them).</summary>
     public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive)
     {
         if (SystemFields.ByKey.TryGetValue(name, out var s)) return (s.Sql, s.Kind);
         var f = schema.Field(name);
         if (f is null || (f.Sensitive && !allowSensitive)) return null;
+        if (!allowSensitive && f.Type == "grid" && f.Components?.Where(c => c.Sensitive).Select(c => c.Key).ToList() is { Count: > 0 } secret)
+            return (GridRows(f, "r.data", secret), FieldKind.TextArray);
         return FieldSql(f, "r.data");
+    }
+
+    /// <summary>A grid's rows as JSON text (as <see cref="FieldSql"/> reads them) with the given cells removed.</summary>
+    private static string GridRows(FieldDef grid, string col, IEnumerable<string> without)
+    {
+        var k = Lit(grid.Key);
+        var keys = "array[" + string.Join(", ", without.Select(Lit)) + "]::text[]";
+        return $"array(select case when jsonb_typeof(x) = 'object' then (x - {keys})::text else x::text end " +
+               $"from jsonb_array_elements(case when jsonb_typeof({col}->{k}) = 'array' then {col}->{k} else '[]'::jsonb end) x)";
     }
 
     /// <summary>A field key as an SQL string literal (keys are identifiers once linted; drafts are not, so always quote).</summary>
