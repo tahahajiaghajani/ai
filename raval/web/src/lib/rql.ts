@@ -147,6 +147,9 @@ const FUNCTIONS: Record<string, string> = {
 
 const NO_ARG_FUNCTIONS = new Set(["currentUser", "myGroups", "myUnit", "myUnitTree", "now"]);
 
+/** Functions that give a day (for date and date-time fields). */
+const DAY_FUNCTIONS = new Set(["today", "startOfWeek", "endOfWeek", "startOfMonth", "endOfMonth", "startOfYear", "endOfYear"]);
+
 const REFS = new Set([
   "user.id", "user.username", "user.title", "user.employeeNo", "user.managerId", "user.orgUnitId", "user.orgUnitPath", "user.groups",
   "user.roles", "env.now", "env.today", "env.hour", "env.weekday", "env.ip",
@@ -172,6 +175,7 @@ const M = {
   badNumber: (t: string) => `عدد «${clip(t)}» درست نیست.`,
   longNumber: (t: string) => `عدد «${clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).`,
   badDate: (t: string) => `تاریخ «${clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.`,
+  farDate: (t: string) => `تاریخ «${clip(t)}» بیش از حد دور است.`,
   needField: (t: string) => `اینجا نام فیلد لازم است، نه «${clip(t)}».`,
   unknownField: (t: string) => `فیلد «${clip(t)}» شناخته نیست.`,
   unknownFieldHint: (t: string, hint: string) => `فیلد «${clip(t)}» شناخته نیست؛ منظورتان «${hint}» است؟`,
@@ -398,6 +402,14 @@ function jalaliLeap(y: number): boolean {
 
 const jalaliMonthDays = (y: number, m: number) => (m <= 6 ? 31 : m <= 11 ? 30 : jalaliLeap(y) ? 30 : 29);
 
+/** A computed day (relative dates, date functions) stays within the years written dates may name: Gregorian 1700–2999
+ * (Jalali 1200–1600 lies inside them); null outside them. */
+const bounded = (d: Day): Day | null => (d.y >= 1700 && d.y <= 2999 ? d : null);
+
+/** A Jalali day, its day of month clamped to the month's length; null outside the years dates may name. */
+const jalaliDay = (y: number, m: number, d: number): Day | null =>
+  y < 1000 || y > 3000 ? null : bounded(fromJalali(y, m, Math.min(d, jalaliMonthDays(y, m))));
+
 function addMonths(y: number, m: number, add: number): [number, number] {
   const total = y * 12 + (m - 1) + add;
   const ny = Math.floor(total / 12);
@@ -435,7 +447,7 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
   m = ZONED_RX.exec(s);
   if (m) {
     const y = +m[1], mo = +m[2], d = +m[3], hh = +m[4], mm = +m[5], ss = m[6] ? +m[6] : 0;
-    if (y < 1700 || mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate() || hh > 23 || mm > 59 || ss > 59)
+    if (y < 1700 || y > 2999 || mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate() || hh > 23 || mm > 59 || ss > 59)
       return { day: null, instant: null };
     const zone = m[7];
     let offset = 0;
@@ -1044,26 +1056,27 @@ class Parser {
     return instant(Math.floor(ms / 1000) * 1000);
   }
 
-  private relDay(v: Val): Day {
-    if (v.unit === "d") return addDays(this.today, v.amount!);
-    if (v.unit === "w") return addDays(this.today, v.amount! * 7);
+  /** A relative date (-7d, -3m …): null when it falls outside the years dates may name. */
+  private relDay(v: Val): Day | null {
+    if (v.unit === "d") return bounded(addDays(this.today, v.amount!));
+    if (v.unit === "w") return bounded(addDays(this.today, v.amount! * 7));
     const j = toJalali(this.today);
     const [ny, nm] = addMonths(j.y, j.m, v.unit === "m" ? v.amount! : v.amount! * 12);
-    return fromJalali(ny, nm, Math.min(j.d, jalaliMonthDays(ny, nm)));
+    return jalaliDay(ny, nm, j.d);
   }
 
+  /** The day of a date function: null when it falls outside the years dates may name. */
   private functionDay(v: Val): Day | null {
     const n = v.arg ?? 0;
     const j = toJalali(this.today);
     switch (v.name) {
-      case "today": return addDays(this.today, n);
-      case "startOfWeek": return addDays(this.today, -daysSinceSaturday(this.today) + 7 * n);
-      case "endOfWeek": return addDays(this.today, -daysSinceSaturday(this.today) + 7 * n + 6);
-      case "startOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return fromJalali(ny, nm, 1); }
-      case "endOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return fromJalali(ny, nm, jalaliMonthDays(ny, nm)); }
-      case "startOfYear": return fromJalali(j.y + n, 1, 1);
-      case "endOfYear": return fromJalali(j.y + n, 12, jalaliMonthDays(j.y + n, 12));
-      default: return null;
+      case "today": return bounded(addDays(this.today, n));
+      case "startOfWeek": return bounded(addDays(this.today, -daysSinceSaturday(this.today) + 7 * n));
+      case "endOfWeek": return bounded(addDays(this.today, -daysSinceSaturday(this.today) + 7 * n + 6));
+      case "startOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return jalaliDay(ny, nm, 1); }
+      case "endOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return jalaliDay(ny, nm, 31); }
+      case "startOfYear": return jalaliDay(j.y + n, 1, 1);
+      default: return jalaliDay(j.y + n, 12, 30); // endOfYear
     }
   }
 
@@ -1071,12 +1084,21 @@ class Parser {
   private dateValue(f: RqlField, v: Val): { day: Day | null; instant: string | null; ok: boolean } {
     switch (v.kind) {
       case "date": return { day: v.day!, instant: null, ok: true };
-      case "rel": return { day: this.relDay(v), instant: null, ok: true };
+      case "rel": {
+        const rd = this.relDay(v);
+        if (rd) return { day: rd, instant: null, ok: true };
+        this.error(M.farDate(v.raw), v.start, v.end);
+        return { day: null, instant: null, ok: false };
+      }
       case "func": {
         if (v.name === "now") return { day: null, instant: this.nowInstant(), ok: true };
+        if (!DAY_FUNCTIONS.has(v.name!)) {
+          this.error(M.functionNotFor(v.name!, f.label), v.start, v.end);
+          return { day: null, instant: null, ok: false };
+        }
         const fd = this.functionDay(v);
         if (fd) return { day: fd, instant: null, ok: true };
-        this.error(M.functionNotFor(v.name!, f.label), v.start, v.end);
+        this.error(M.farDate(v.raw), v.start, v.end);
         return { day: null, instant: null, ok: false };
       }
       case "str":

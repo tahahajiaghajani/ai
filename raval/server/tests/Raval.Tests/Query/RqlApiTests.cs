@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Ai;
 using Raval.Core.Access;
 using Raval.Modules.Reports;
+using Raval.Tests.Core;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
@@ -97,6 +98,26 @@ public class RqlApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(17, position["start"]!.GetValue<int>());
         Assert.Equal(21, position["end"]!.GetValue<int>());
         Assert.Equal(400, await s.Admin.GetAsync($"/api/forms/{s.FormId}/export?rql={Uri.EscapeDataString("amount >")}").Status());
+    }
+
+    /// <summary>Numbers and dates beyond what RQL reads are a Persian 400 at the value on every endpoint, never a 500.</summary>
+    [DbTheory]
+    [InlineData("amount = 79228162514264337593543950336", "عدد «79228162514264337593543950336» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).")]
+    [InlineData("سررسید >= startOfYear(-1500)", "تاریخ «startOfYear(-1500)» بیش از حد دور است.")]
+    [InlineData("سررسید < -20000m", "تاریخ «-20000m» بیش از حد دور است.")]
+    public async Task OutOfRangeValuesAreAPersian400(string rql, string message)
+    {
+        var s = await Init();
+        var list = await s.Admin.PostAsJsonAsync($"/api/forms/{s.FormId}/records/query", new { rql });
+        Assert.Equal(400, (int)list.StatusCode);
+        Assert.Equal(message, (await FormsKit.ErrorBody(list))["errors"]!["rql"]![0]!.GetValue<string>());
+        Assert.Equal(400, await s.Admin.GetAsync($"/api/forms/{s.FormId}/export?rql={Uri.EscapeDataString(rql)}").Status());
+        var parsed = await s.Admin.PostJson("/api/query/rql/parse", new { text = rql, formId = s.FormId });
+        Assert.Equal(message, parsed["errors"]![0]!["message"]!.GetValue<string>());
+        app.Services.GetRequiredService<Catalog>().Invalidate();
+        var spec = new { dataset = "form:rqloan", measures = new[] { new { agg = "count" } } };
+        var report = await s.Admin.PostAsJsonAsync("/api/reports/query", new { spec, rql = rql.Replace("سررسید", "dueDate") });
+        Assert.Equal(400, (int)report.StatusCode);
     }
 
     [DbFact]

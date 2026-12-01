@@ -1514,6 +1514,26 @@
       "errors": [{"message": "تاریخ «1503/12/30» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.", "start": 10, "end": 20}]
     },
     {
+      "name": "error: relative dates and date functions beyond the years dates may name",
+      "text": "dueDate >= startOfYear(-1500) OR dueDate = endOfYear(8000) OR signedAt >= startOfMonth(99999) OR dueDate < -1500y OR signedAt >= -20000m",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "تاریخ «startOfYear(-1500)» بیش از حد دور است.", "start": 11, "end": 29},
+        {"message": "تاریخ «endOfYear(8000)» بیش از حد دور است.", "start": 43, "end": 58},
+        {"message": "تاریخ «startOfMonth(99999)» بیش از حد دور است.", "start": 74, "end": 93},
+        {"message": "تاریخ «-1500y» بیش از حد دور است.", "start": 107, "end": 113},
+        {"message": "تاریخ «-20000m» بیش از حد دور است.", "start": 129, "end": 136}
+      ]
+    },
+    {
+      "name": "error: a zoned instant beyond the years dates may name",
+      "text": "signedAt >= \"9999-12-31T23:59:59-23:59\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«زمان امضا» تاریخ است و «9999-12-31T23:59:59-23:59» تاریخ نیست؛ مثل 1404/07/15 بنویسید.", "start": 12, "end": 39}]
+    },
+    {
       "name": "error: a number beyond a decimal",
       "text": "amount = 79228162514264337593543950336",
       "condition": null,

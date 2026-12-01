@@ -277,6 +277,9 @@ public static class Rql
 
     private static readonly HashSet<string> NoArgFunctions = ["currentUser", "myGroups", "myUnit", "myUnitTree", "now"];
 
+    /// <summary>Functions that give a day (for date and date-time fields).</summary>
+    private static readonly HashSet<string> DayFunctions = ["today", "startOfWeek", "endOfWeek", "startOfMonth", "endOfMonth", "startOfYear", "endOfYear"];
+
     private static readonly HashSet<string> Refs =
     [
         "user.id", "user.username", "user.title", "user.employeeNo", "user.managerId", "user.orgUnitId", "user.orgUnitPath", "user.groups",
@@ -305,6 +308,7 @@ public static class Rql
         public static string BadNumber(string t) => $"عدد «{Clip(t)}» درست نیست.";
         public static string LongNumber(string t) => $"عدد «{Clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).";
         public static string BadDate(string t) => $"تاریخ «{Clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.";
+        public static string FarDate(string t) => $"تاریخ «{Clip(t)}» بیش از حد دور است.";
         public static string NeedField(string t) => $"اینجا نام فیلد لازم است، نه «{Clip(t)}».";
         public static string UnknownField(string t) => $"فیلد «{Clip(t)}» شناخته نیست.";
         public static string UnknownFieldHint(string t, string hint) => $"فیلد «{Clip(t)}» شناخته نیست؛ منظورتان «{hint}» است؟";
@@ -605,6 +609,13 @@ public static class Rql
 
     private static int JalaliMonthDays(int y, int m) => m <= 6 ? 31 : m <= 11 ? 30 : JalaliLeap(y) ? 30 : 29;
 
+    /// <summary>A computed day (relative dates, date functions) stays within the years written dates may name: Gregorian
+    /// 1700–2999 (Jalali 1200–1600 lies inside them); null outside them.</summary>
+    private static Day? Bounded(Day d) => d.Y is >= 1700 and <= 2999 ? d : null;
+
+    /// <summary>A Jalali day, its day of month clamped to the month's length; null outside the years dates may name.</summary>
+    private static Day? JalaliDay(int y, int m, int d) => y is < 1000 or > 3000 ? null : Bounded(FromJalali(y, m, Math.Min(d, JalaliMonthDays(y, m))));
+
     private static (int Y, int M) AddMonths(int y, int m, int add)
     {
         var total = y * 12 + (m - 1) + add;
@@ -647,7 +658,7 @@ public static class Rql
         {
             int y = int.Parse(m.Groups[1].Value), mo = int.Parse(m.Groups[2].Value), d = int.Parse(m.Groups[3].Value);
             int hh = int.Parse(m.Groups[4].Value), mm = int.Parse(m.Groups[5].Value), ss = m.Groups[6].Success ? int.Parse(m.Groups[6].Value) : 0;
-            if (y < 1700 || mo is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo) || hh > 23 || mm > 59 || ss > 59) return (null, null);
+            if (y is < 1700 or > 2999 || mo is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo) || hh > 23 || mm > 59 || ss > 59) return (null, null);
             var zone = m.Groups[7].Value;
             var offset = 0;
             if (zone != "Z")
@@ -1349,35 +1360,36 @@ public static class Rql
 
         private string Now => Instant(new DateTime(opt.NowUtc.Ticks - opt.NowUtc.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc));
 
-        private Day RelDay(Val v)
+        /// <summary>A relative date (-7d, -3m …): null when it falls outside the years dates may name.</summary>
+        private Day? RelDay(Val v)
         {
             switch (v.Unit)
             {
-                case 'd': return _today.Add(v.Amount);
-                case 'w': return _today.Add(v.Amount * 7);
+                case 'd': return Bounded(_today.Add(v.Amount));
+                case 'w': return Bounded(_today.Add(v.Amount * 7));
                 default:
                 {
                     var (y, m, d) = ToJalali(_today);
                     var (ny, nm) = AddMonths(y, m, v.Unit == 'm' ? v.Amount : v.Amount * 12);
-                    return FromJalali(ny, nm, Math.Min(d, JalaliMonthDays(ny, nm)));
+                    return JalaliDay(ny, nm, d);
                 }
             }
         }
 
+        /// <summary>The day of a date function: null when it falls outside the years dates may name.</summary>
         private Day? FunctionDay(Val v)
         {
             var n = v.Arg ?? 0;
             var (y, m, _) = ToJalali(_today);
             switch (v.Name)
             {
-                case "today": return _today.Add(n);
-                case "startOfWeek": return _today.Add(-_today.DaysSinceSaturday + 7 * n);
-                case "endOfWeek": return _today.Add(-_today.DaysSinceSaturday + 7 * n + 6);
-                case "startOfMonth": { var (ny, nm) = AddMonths(y, m, n); return FromJalali(ny, nm, 1); }
-                case "endOfMonth": { var (ny, nm) = AddMonths(y, m, n); return FromJalali(ny, nm, JalaliMonthDays(ny, nm)); }
-                case "startOfYear": return FromJalali(y + n, 1, 1);
-                case "endOfYear": return FromJalali(y + n, 12, JalaliMonthDays(y + n, 12));
-                default: return null;
+                case "today": return Bounded(_today.Add(n));
+                case "startOfWeek": return Bounded(_today.Add(-_today.DaysSinceSaturday + 7 * n));
+                case "endOfWeek": return Bounded(_today.Add(-_today.DaysSinceSaturday + 7 * n + 6));
+                case "startOfMonth": { var (ny, nm) = AddMonths(y, m, n); return JalaliDay(ny, nm, 1); }
+                case "endOfMonth": { var (ny, nm) = AddMonths(y, m, n); return JalaliDay(ny, nm, 31); }
+                case "startOfYear": return JalaliDay(y + n, 1, 1);
+                default: return JalaliDay(y + n, 12, 30); // endOfYear
             }
         }
 
@@ -1387,11 +1399,19 @@ public static class Rql
             switch (v.Kind)
             {
                 case VK.Date: return (v.Day, null, true);
-                case VK.Rel: return (RelDay(v), null, true);
+                case VK.Rel:
+                    if (RelDay(v) is { } rd) return (rd, null, true);
+                    Error(M.FarDate(v.Raw), v.Start, v.End);
+                    return (null, null, false);
                 case VK.Func:
                     if (v.Name == "now") return (null, Now, true);
+                    if (!DayFunctions.Contains(v.Name))
+                    {
+                        Error(M.FunctionNotFor(v.Name, f.Label), v.Start, v.End);
+                        return (null, null, false);
+                    }
                     if (FunctionDay(v) is { } fd) return (fd, null, true);
-                    Error(M.FunctionNotFor(v.Name, f.Label), v.Start, v.End);
+                    Error(M.FarDate(v.Raw), v.Start, v.End);
                     return (null, null, false);
                 case VK.Str when v.Quoted:
                 {
