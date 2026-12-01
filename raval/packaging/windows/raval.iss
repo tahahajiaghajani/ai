@@ -9,12 +9,15 @@
 ; changes only what a parameter, or the wizard page, gives):
 ;   Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log"
 ;     /DIR="C:\Program Files\Raval"           program folder
-;     /DATADIR="D:\RavalData"                 data folder (default C:\ProgramData\Raval)
-;     /HOST=raval.bank.local                  host name (default: this computer's DNS name)
-;     /HTTPSPORT=443 /HTTPPORT=80 /PGPORT=5432  "auto" (default): the previous ports, else the first free of
+;     /DATADIR="D:\RavalData"                 data folder (default: the installation's, else C:\ProgramData\Raval)
+;     /HOST=raval.bank.local                  host name (default: the installation's, else this computer's DNS name)
+;     /HTTPSPORT=443 /HTTPPORT=80 /PGPORT=5432  "auto" (default): the installation's ports, else the first free of
 ;                                             443, 8443, 9443 ... / 80, 8080, 8081 ... / 5432, 5433 ...; 0 turns HTTP(S) off
-;     /AIPROFILE=auto|laptop|server|off       hardware and AI profile (default auto)
-;     /CERT="C:\certs\raval.pfx" /CERTPASSWORD=...   the bank's certificate (default: a self-signed one)
+;     /AIPROFILE=auto|laptop|server|off       hardware and AI profile (default: the installation's, else auto)
+;     /CERT="C:\certs\raval.pfx"              the bank's certificate (default: a self-signed one); its password comes
+;                                             from the environment variable RAVAL_SETUP_CERT_PASSWORD of the elevated
+;                                             prompt that starts Setup - never from the command line, which Setup
+;                                             writes to its log (/CERTPASSWORD= is refused)
 ;     /COMPONENTS="core,ai,ai\cpu,ai\gpu,models"     default: everything ("models" when a models folder is beside the installer)
 ; Uninstallation: "C:\Program Files\Raval\unins000.exe" /VERYSILENT [/PURGE=1 also deletes the data folder]
 ; Exit codes: 0 done; 1-8 Inno Setup's own; 10 the files were installed but `raval setup` failed (the reason is in
@@ -209,6 +212,8 @@ en.DataDirRoot=The data folder cannot be the root of a drive: use a folder such 
 fa.DataDirRoot=پوشهٔ داده‌ها نمی‌تواند ریشهٔ یک درایو باشد؛ پوشه‌ای مانند D:\RavalData انتخاب کنید.
 en.CertNotFound=The certificate file was not found: %1
 fa.CertNotFound=فایل گواهی پیدا نشد: %1
+en.CertPasswordParam=/CERTPASSWORD is not accepted: Setup writes its whole command line to its log (%1), so the password would stay in that file. Delete that log, put the password in the environment variable RAVAL_SETUP_CERT_PASSWORD of the elevated prompt instead, and run Setup again without /CERTPASSWORD.
+fa.CertPasswordParam=پارامتر /CERTPASSWORD پذیرفته نمی‌شود: نصب‌کننده کل خط فرمان را در گزارش خود (%1) می‌نویسد و گذرواژه در آن فایل می‌ماند. آن گزارش را حذف کنید، گذرواژه را در متغیر محیطی RAVAL_SETUP_CERT_PASSWORD همان خط فرمانِ اجراشده با دسترسی مدیر بگذارید و نصب را بدون /CERTPASSWORD دوباره اجرا کنید.
 en.PurgeQuestion=Also delete all of Raval's data (database, attachments, backups and keys in %1)?%n%nChoose "No" to keep the data for a later installation.
 fa.PurgeQuestion=آیا همهٔ داده‌های روال (پایگاه داده، پیوست‌ها، نسخه‌های پشتیبان و کلیدها در %1) نیز حذف شود؟%n%nبرای نگه داشتن داده‌ها برای نصب بعدی، «خیر» را انتخاب کنید.
 en.UninstallFailed=Removing Raval's services did not finish (code %1). Details: %2
@@ -368,6 +373,19 @@ begin
   end;
 end;
 
+// before anything is installed
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  // Setup writes its command line to its log (SetupLogging, /LOG): a password given there stays in that file
+  if ParamValue('CERTPASSWORD', '') <> '' then
+  begin
+    Log('refused: /CERTPASSWORD on the command line');
+    SuppressibleMsgBox(FmtMessage(CustomMessage('CertPasswordParam'), [ExpandConstant('{log}')]), mbCriticalError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
 procedure InitializeWizard;
 begin
   DataDirPage := CreateInputDirPage(wpSelectComponents, CustomMessage('DataTitle'), CustomMessage('DataDesc'), CustomMessage('DataSub'), False, '');
@@ -395,7 +413,8 @@ begin
   CertPage.Add(CustomMessage('CertFilePrompt'), False);
   CertPage.Add(CustomMessage('CertPasswordPrompt'), True);
   CertPage.Values[0] := ParamValue('CERT', '');
-  CertPage.Values[1] := ParamValue('CERTPASSWORD', '');
+  // typed here, or RAVAL_SETUP_CERT_PASSWORD in Setup's environment (raval.exe inherits it): never a parameter
+  CertPage.Values[1] := '';
 
   AiPage := CreateInputOptionPage(CertPage.ID, CustomMessage('AiTitle'), CustomMessage('AiDesc'), CustomMessage('AiSub'), True, False);
   AiPage.Add(CustomMessage('AiAuto'));
@@ -565,7 +584,9 @@ begin
   if CertFile <> '' then
   begin
     Params := Params + ' --cert "' + CertFile + '"';
-    SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', CertPage.Values[1]);
+    // typed on the page; otherwise raval.exe inherits RAVAL_SETUP_CERT_PASSWORD from Setup's own environment
+    if CertPage.Values[1] <> '' then
+      SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', CertPage.Values[1]);
   end;
 
   WizardForm.StatusLabel.Caption := CustomMessage('Configuring');
@@ -583,7 +604,8 @@ begin
     LastError := GetExceptionMessage;
     ResultCode := -1;
   end;
-  SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', '');
+  if CertPage.Values[1] <> '' then
+    SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', '');
   WizardForm.ProgressGauge.Style := npbstNormal;
 
   if ResultCode <> 0 then

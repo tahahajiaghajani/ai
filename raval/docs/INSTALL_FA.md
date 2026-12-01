@@ -58,9 +58,11 @@
 برای نصب با ابزارهای توزیع نرم‌افزار (SCCM، Intune، اسکریپت) از پارامترهای زیر استفاده کنید. همهٔ پارامترها اختیاری‌اند. در به‌روزرسانی و نصب دوباره روی داده‌های نگه‌داشته، مقدارهای فعلی نصب (`raval.json`) حفظ می‌شوند و فقط پارامتری که داده شود آن‌ها را عوض می‌کند.
 
 ```bat
+set RAVAL_SETUP_CERT_PASSWORD=...
 Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log" ^
   /DATADIR="D:\RavalData" /HOST=raval.bank.local /HTTPSPORT=443 /HTTPPORT=80 /PGPORT=auto ^
-  /AIPROFILE=auto /CERT="C:\certs\raval.pfx" /CERTPASSWORD="..."
+  /AIPROFILE=auto /CERT="C:\certs\raval.pfx"
+set RAVAL_SETUP_CERT_PASSWORD=
 ```
 
 | پارامتر | معنا | پیش‌فرض |
@@ -70,13 +72,13 @@ Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-in
 | `/HOST=...` | نام میزبان | نام فعلی؛ در نصب نخست نام DNS همین رایانه |
 | `/HTTPSPORT=` `/HTTPPORT=` `/PGPORT=` | درگاه‌ها؛ `auto` یا عدد؛ `0` برای خاموش کردن HTTP/HTTPS | `auto` |
 | `/AIPROFILE=auto\|laptop\|server\|off` | نمایهٔ سخت‌افزار و هوش مصنوعی | `auto` |
-| `/CERT="..."` و `/CERTPASSWORD=...` | گواهی PFX بانک | گواهی خودامضا |
+| `/CERT="..."` | گواهی PFX بانک (گذرواژه‌اش در متغیر محیطی `RAVAL_SETUP_CERT_PASSWORD`) | گواهی خودامضا |
 | `/COMPONENTS="core,ai,ai\cpu,ai\gpu,models"` | اجزای نصب | همه |
 | `/LOG="..."` | گزارش کامل نصب‌کننده | پوشهٔ TEMP |
 
 **کدهای خروج:** `0` موفق؛ `1` تا `8` کدهای خود Inno Setup (مثلاً `5` لغو)؛ `10` یعنی فایل‌ها نصب شدند ولی `raval setup` ناموفق بود (علت در `<data>\logs\setup.log` و `<data>\logs\setup-error.txt`).
 
-> گذرواژهٔ گواهی در خط فرمان برای مدیران همان رایانه قابل‌مشاهده است. راه امن‌تر: پس از نصب، گواهی را با `raval setup --cert ...` و متغیر محیطی `RAVAL_SETUP_CERT_PASSWORD` نصب کنید (بخش ۵).
+> گذرواژهٔ گواهی هرگز در خط فرمان نصب‌کننده داده نمی‌شود، چون نصب‌کننده کل خط فرمانش را در گزارش خود (`/LOG` یا پوشهٔ TEMP) می‌نویسد؛ نصب‌کننده پارامتر `/CERTPASSWORD` را نمی‌پذیرد. گذرواژه را در متغیر محیطی `RAVAL_SETUP_CERT_PASSWORD` همان خط فرمانِ اجراشده با دسترسی مدیر بگذارید که نصب‌کننده را اجرا می‌کند (اگر نصب‌کننده خودش دسترسی مدیر بگیرد، این متغیر به آن نمی‌رسد) و پس از نصب پاکش کنید. راه دیگر: پس از نصب، گواهی را با `raval setup --cert ...` نصب کنید (بخش ۵).
 
 بدون نصب‌کننده هم می‌توان پیکربندی را مستقیم اجرا کرد (همهٔ گزینه‌ها: `raval help setup`):
 

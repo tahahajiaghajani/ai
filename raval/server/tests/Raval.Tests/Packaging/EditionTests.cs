@@ -166,6 +166,21 @@ public partial class EditionTests
     }
 
     [Fact]
+    public void The_certificate_password_never_comes_from_Setups_command_line()
+    {
+        var iss = Iss();
+        // Setup logs its whole command line ("Setup command line: ...", SetupLogging=yes): /CERTPASSWORD= is refused
+        // before anything is installed, and the password reaches raval.exe only through the environment
+        Assert.Contains("SetupLogging=yes", iss);
+        var init = CodeBlock(iss, "function InitializeSetup: Boolean;");
+        Assert.Contains("ParamValue('CERTPASSWORD', '') <> ''", init);
+        Assert.Contains("Result := False", init);
+        Assert.Single(Regex.Matches(iss, @"ParamValue\('CERTPASSWORD'"));
+        Assert.DoesNotContain("/CERTPASSWORD=...", iss);
+        Assert.Contains("SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', CertPage.Values[1])", CodeBlock(iss, "procedure RunRavalSetup;"));
+    }
+
+    [Fact]
     public void Installer_and_uninstaller_find_the_data_folder_of_the_installation()
     {
         var iss = Iss();
