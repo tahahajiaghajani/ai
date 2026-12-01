@@ -62,9 +62,9 @@ public static class PasswordHasher
         return $"pbkdf2$sha512${Iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
     }
 
-    public static bool Verify(string password, string? stored)
+    public static bool Verify(string? password, string? stored)
     {
-        if (string.IsNullOrEmpty(stored)) return false;
+        if (password is null || string.IsNullOrEmpty(stored)) return false;
         var parts = stored.Split('$');
         if (parts.Length != 5 || parts[0] != "pbkdf2" || parts[1] != "sha512") return false;
         var iter = int.Parse(parts[2]);

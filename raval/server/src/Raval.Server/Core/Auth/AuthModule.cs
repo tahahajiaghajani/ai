@@ -11,10 +11,13 @@ using Raval.Core.Settings;
 
 namespace Raval.Core.Auth;
 
-public sealed record LoginRequest(string Username, string Password, string? MfaCode);
-public sealed record ChangePasswordRequest(string Current, string New);
-public sealed record MfaCodeRequest(string Code);
-public sealed record FirstAdminRequest(string Token, string Username, string DisplayName, string Password, string? OrgName);
+public sealed record LoginRequest(string? Username, string? Password, string? MfaCode);
+public sealed record ChangePasswordRequest(string? Current, string? New);
+public sealed record MfaCodeRequest(string? Code);
+/// <param name="Password">The account's password (local accounts); <paramref name="Current"/> is its older name.</param>
+/// <param name="Code">A current code of the authenticator app.</param>
+public sealed record MfaDisableRequest(string? Password, string? Current, string? Code);
+public sealed record FirstAdminRequest(string? Token, string? Username, string? DisplayName, string? Password, string? OrgName);
 
 public sealed class AuthModule : IModule
 {
@@ -35,9 +38,9 @@ public sealed class AuthModule : IModule
         g.MapGet("/me", Me).RequireAuthorization();
         g.MapPost("/change-password", ChangePassword).RequireAuthorization();
         g.MapPost("/mfa/setup", MfaSetup).RequireAuthorization();
-        g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization();
+        g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("login");
-        g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization();
+        g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization().RequireRateLimiting("login");
         g.MapGet("/sessions", async (UserContext who, Db db) =>
             Results.Ok(await db.Rows("""
                 select id, created_at, last_seen_at, ip, user_agent, (id = @sid) as current
@@ -168,6 +171,8 @@ public sealed class AuthModule : IModule
         var u = who.Require();
         var row = await db.One<(string? Hash, string Source)>("select password_hash, source from iam.users where id = @id", new { id = u.Id }, ct);
         if (row.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های دامنه در Active Directory تغییر می‌کند.");
+        if (string.IsNullOrEmpty(req.Current)) throw ApiException.Validation(new Dictionary<string, string[]> { ["current"] = ["گذرواژهٔ فعلی را وارد کنید."] });
+        if (string.IsNullOrEmpty(req.New)) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = ["گذرواژهٔ جدید را وارد کنید."] });
         if (!PasswordHasher.Verify(req.Current, row.Hash)) throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
         var s = await settings.Get<SecuritySettings>(ct);
         var errors = PasswordPolicy.Check(req.New, s, u.Username);
@@ -181,22 +186,49 @@ public sealed class AuthModule : IModule
         return Results.Ok(new { ok = true });
     }
 
+    private static ApiException AlreadyEnrolled() => ApiException.Conflict("ورود دومرحله‌ای از پیش فعال است؛ برای ورود، کد برنامهٔ احراز هویت را وارد کنید.", "mfa_enabled");
+
+    /// <summary>
+    /// A wrong password or code checked inside a session counts like a failed sign-in and is audited; at the lockout
+    /// threshold the account locks and every session of it ends, so a stolen session cannot keep guessing.
+    /// </summary>
+    private static async Task FailedCheck(UserContext who, string reason, Db db, SettingsService settings, SessionStore sessions, AuditService audit, CancellationToken ct)
+    {
+        var u = who.Require();
+        var locked = await CountFailure(db, await settings.Get<SecuritySettings>(ct), u.Id, ct);
+        await audit.Write(who, "auth.check_failed", "user", u.Id.ToString(), new { reason, ip = who.Ip }, ct: ct);
+        if (!locked) return;
+        await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip }, ct: ct);
+        await sessions.RevokeAll(u.Id, ct: ct);
+        throw Locked();
+    }
+
     private static async Task<IResult> MfaSetup(UserContext who, Db db, SecretProtector protector, SettingsService settings, CancellationToken ct)
     {
         var u = who.Require();
+        // an enrolled person's secret is never replaced (nor shown) by a session, finished or not
+        if (await db.Scalar<bool>("select mfa_enabled from iam.users where id = @id", new { id = u.Id }, ct)) throw AlreadyEnrolled();
         var secret = Totp.NewSecret();
         await db.Exec("update iam.users set mfa_secret = @s where id = @id and not mfa_enabled", new { id = u.Id, s = protector.Protect(secret) }, ct);
         var org = (await settings.Get<GeneralSettings>(ct)).OrgNameEn ?? AppInfo.NameEn;
         return Results.Ok(new { secret, uri = Totp.ProvisioningUri(secret, u.Username, $"{AppInfo.NameEn} ({org})") });
     }
 
-    private static async Task<IResult> MfaEnable(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions, AuditService audit, CancellationToken ct)
+    /// <summary>Enrolment only (an enrolled person proves the code through /mfa/verify, whose wrong codes lock the account).</summary>
+    private static async Task<IResult> MfaEnable(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions, SettingsService settings,
+        AuditService audit, CancellationToken ct)
     {
         var u = who.Require();
-        var stored = await db.Scalar<string>("select mfa_secret from iam.users where id = @id", new { id = u.Id }, ct)
-            ?? throw ApiException.BadRequest("ابتدا کد QR را دریافت کنید.");
-        if (!Totp.Verify(protector.Unprotect(stored), req.Code, DateTime.UtcNow)) throw ApiException.BadRequest("کد درست نیست.", "bad_code");
-        await db.Exec("update iam.users set mfa_enabled = true where id = @id", new { id = u.Id }, ct);
+        var row = await db.One<(string? Secret, bool Enabled, DateTime? LockedUntil)>("select mfa_secret, mfa_enabled, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
+        if (row.Enabled) throw AlreadyEnrolled();
+        if (row.Secret is null) throw ApiException.BadRequest("ابتدا کد QR را دریافت کنید.");
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        if (!Totp.Verify(protector.Unprotect(row.Secret), req.Code, DateTime.UtcNow))
+        {
+            await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
+            throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        }
+        await db.Exec("update iam.users set mfa_enabled = true, failed_logins = 0 where id = @id and not mfa_enabled", new { id = u.Id }, ct);
         await sessions.MarkMfaPassed(u.SessionId, ct);
         await audit.Write(who, "auth.mfa_enabled", "user", u.Id.ToString(), ct: ct);
         return Results.Ok(new { ok = true });
@@ -223,14 +255,38 @@ public sealed class AuthModule : IModule
         return Results.Ok(new { ok = true });
     }
 
-    private static async Task<IResult> MfaDisable(ChangePasswordRequest req, UserContext who, Db db, SettingsService settings, AuditService audit, CancellationToken ct)
+    /// <summary>
+    /// Switching two-step sign-in off: only from a session that passed it, with a current code, and for a local account
+    /// its password as well (a directory account has none here). Wrong answers count toward the lockout.
+    /// </summary>
+    private static async Task<IResult> MfaDisable(MfaDisableRequest req, UserContext who, Db db, SettingsService settings, SecretProtector protector,
+        SessionStore sessions, AuditService audit, CancellationToken ct)
     {
         var u = who.Require();
+        if (!u.MfaPassed) throw ApiException.Forbidden("ابتدا ورود دومرحله‌ای را کامل کنید.");
         var s = await settings.Get<SecuritySettings>(ct);
         if (s.MfaRequired == "all" || (s.MfaRequired == "admins" && u.IsSystemAdmin)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.");
-        var hash = await db.Scalar<string>("select password_hash from iam.users where id = @id", new { id = u.Id }, ct);
-        if (hash is not null && !PasswordHasher.Verify(req.Current, hash)) throw ApiException.BadRequest("گذرواژه درست نیست.");
-        await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null where id = @id", new { id = u.Id }, ct);
+        var row = await db.One<(string? Hash, string Source, string? Secret, bool Enabled, DateTime? LockedUntil)>(
+            "select password_hash, source, mfa_secret, mfa_enabled, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
+        if (!row.Enabled || row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        if (row.Source == "local")
+        {
+            var password = req.Password ?? req.Current;
+            if (string.IsNullOrEmpty(password)) throw ApiException.BadRequest("گذرواژهٔ حساب را وارد کنید.", "password_required");
+            if (!PasswordHasher.Verify(password, row.Hash))
+            {
+                await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+                throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
+            }
+        }
+        if (string.IsNullOrWhiteSpace(req.Code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.", "code_required");
+        if (!Totp.Verify(protector.Unprotect(row.Secret), req.Code, DateTime.UtcNow))
+        {
+            await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
+            throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        }
+        await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null, failed_logins = 0 where id = @id", new { id = u.Id }, ct);
         await audit.Write(who, "auth.mfa_disabled", "user", u.Id.ToString(), ct: ct);
         return Results.Ok(new { ok = true });
     }
@@ -295,7 +351,8 @@ public sealed class AuthModule : IModule
         var s = await settings.Get<SecuritySettings>(ct);
         var errors = PasswordPolicy.Check(req.Password, s, req.Username);
         if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName)) errors.Add("نام کاربری و نام نمایشی لازم است.");
-        if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
+        if (errors.Count > 0 || req.Username is null || req.DisplayName is null || req.Password is null)
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
