@@ -329,6 +329,46 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task LookupOptionsDoNotProbeSensitiveFieldsOfTheSource()
+    {
+        var admin = await Admin();
+        var (designer, designerId) = await User("lookup_designer");
+        var ws = await FormsKit.Workspace(admin, "lookups-s");
+        var customers = await FormsKit.Form(admin, ws, "customers-s", """
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"nationalCode","key":"nationalCode","label":"کد ملی","sensitive":true}]}
+            """);
+        await FormsKit.Create(admin, customers, new { name = "علی", nationalCode = "0012345679" });
+        await FormsKit.Create(admin, customers, new { name = "رضا", nationalCode = "0499370899" });
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, customers), designerId, BuiltinLevels.ReadLevel.Id);
+        // the designer's own form, whose draft points a select at the customers, filtered by their national code
+        var mine = await FormsKit.Form(admin, ws, "probe-s", """{"components":[{"type":"text","key":"t","label":"t"}]}""");
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, mine), designerId, BuiltinLevels.Design.Id);
+        var draft = JsonNode.Parse("""
+            {"components":[
+              {"type":"select","key":"probe","label":"کاوش","optionsSource":{"formKey":"customers-s","valueField":"$id","labelField":"name",
+                 "filter":{"field":"nationalCode","op":"startsWith","value":"0012"}}},
+              {"type":"text","key":"code","label":"کد"},
+              {"type":"select","key":"exact","label":"دقیق","optionsSource":{"formKey":"customers-s","valueField":"$id","labelField":"name",
+                 "dependsOn":{"field":"code","targetField":"nationalCode"}}}
+            ]}
+            """);
+        var rev = (await designer.GetJson($"/api/forms/{mine}"))["draftRev"]!.GetValue<int>();
+        await designer.PutJson($"/api/forms/{mine}", new { schema = draft, rev });
+        string[] Labels(JsonNode list) => list.AsArray().Select(o => o!["label"]!.GetValue<string>()).ToArray();
+
+        // the person with ViewSensitive gets the filtered options; the designer without it gets nothing out of the sensitive field
+        Assert.Equal(["علی"], Labels(await admin.GetJson($"/api/forms/{mine}/options/probe?version=draft")));
+        Assert.Empty(Labels(await designer.GetJson($"/api/forms/{mine}/options/probe?version=draft")));
+        Assert.Equal(["رضا"], Labels(await admin.GetJson($"/api/forms/{mine}/options/exact?version=draft&depends=0499370899")));
+        Assert.Equal(404, await designer.GetAsync($"/api/forms/{mine}/options/exact?version=draft&depends=0499370899").Status());
+
+        // and such a source does not pass the linter
+        var publish = await admin.PostAsJsonAsync($"/api/forms/{mine}/publish", new { });
+        Assert.Equal(422, (int)publish.StatusCode);
+        Assert.Contains("حساس", await publish.Content.ReadAsStringAsync());
+    }
+
+    [DbFact]
     public async Task ImportDryRunsTakeNoNumbers()
     {
         var admin = await Admin();

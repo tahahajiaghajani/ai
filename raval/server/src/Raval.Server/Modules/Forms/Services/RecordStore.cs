@@ -489,16 +489,23 @@ public sealed class RecordStore(
         var form = await forms.GetByKey(src.FormKey, ct);
         if (form?.CurrentVersion is null) return null;
         var schema = (await forms.Current(form, ct)).Parsed;
+        // the source's fields the reader may not probe: its sensitive fields (without ViewSensitive there) and the fields
+        // hidden from them — neither the filter nor the cascade may read them (the designer of another form picks both)
+        var canSensitive = reader is null || reader.IsSystem || (await access.Effective(reader, form.SecurableId, ct)).Has(Perm.ViewSensitive);
+        var hidden = reader is null ? [] : (await security.FieldAccess(reader, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        bool Readable(FieldDef f) => (!f.Sensitive || canSensitive) && !hidden.Contains(f.Key);
         string? Text(string key) => key switch
         {
             "$number" => "r.number",
             "$title" => "r.title",
             "$id" => "r.id::text",
-            _ => schema.Field(key) is { } f ? (f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})") : null,
+            _ => schema.Field(key) is { } f && Readable(f)
+                ? (f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})")
+                : null,
         };
         var valueSql = Text(src.ValueField);
         var labelField = schema.Field(src.LabelField);
-        if (valueSql is null || (src.LabelField is { Length: > 0 } lf && lf[0] != '$' && labelField is null)) return null;
+        if (valueSql is null || (src.LabelField is { Length: > 0 } lf && lf[0] != '$' && (labelField is null || !Readable(labelField)))) return null;
         if (schema.Field(src.ValueField)?.Sensitive == true || labelField?.Sensitive == true) return null;
         var labelSql = src.LabelField switch
         {
@@ -514,7 +521,8 @@ public sealed class RecordStore(
         var ctx = new ConditionContext { UserId = reader?.User?.Id ?? Guid.Empty };
         if (reader?.User is { } u) ctx = (await access.Principals(u.Id, ct)).Context(reader.Ip);
         if (src.Filter is not null && !Condition.IsEmpty(src.Filter))
-            where.Add(new ConditionSql(f => RecordSecurity.Resolve(schema, f, allowSensitive: true), ctx, args, "sf").Compile(RecordSecurity.NormalizeCondition(src.Filter, schema)));
+            where.Add(new ConditionSql(f => hidden.Contains(f) ? null : RecordSecurity.Resolve(schema, f, allowSensitive: canSensitive), ctx, args, "sf")
+                .Compile(RecordSecurity.NormalizeCondition(src.Filter, schema)));
         if (src.DependsOnTarget is { Length: > 0 } target)
         {
             if (string.IsNullOrWhiteSpace(dependsValue)) return [];
