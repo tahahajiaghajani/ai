@@ -315,7 +315,7 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
         Assert.Single(await app.Incidents(r.InstanceId));
         Task<JsonObject> Loop() => app.Database.Db.Scalar<string>("select loop::text from bpm.tokens where instance_id = @id and node_id = 'vote' and loop->>'child' is null",
-            new { id = r.InstanceId }).ContinueWith(x => JsonNode.Parse(x.Result)!.AsObject());
+            new { id = r.InstanceId }).ContinueWith(x => JsonNode.Parse(x.Result ?? "{}")!.AsObject());
         Assert.Equal(0, (await Loop())["completed"]!.GetValue<int>()); // nothing counted while the step failed
         var admin = ProcessTestApp.Ctx(await app.AdminId());
         await app.Engine(e => e.SetVariables(admin, r.InstanceId, new JsonObject { ["requiredApprovals"] = 3 }, null, default));

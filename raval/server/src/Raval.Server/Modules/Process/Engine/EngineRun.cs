@@ -531,14 +531,33 @@ public sealed partial class EngineRun
     private async Task EventGateway(InstanceState inst, TokenRow t, FlowNode node)
     {
         await Wait(inst, t, "event");
-        foreach (var fid in node.Outgoing)
+        await ArmEventGateway(inst, t, node, inst.Model, migrating: false);
+    }
+
+    /// <summary>Subscribes to the events behind an event-based gateway. After a migration the gateway's messages and
+    /// signals are subscribed again from the target version, and timers still behind it keep their due time.</summary>
+    internal async Task ArmEventGateway(InstanceState inst, TokenRow t, FlowNode gateway, ProcessModel model, bool migrating)
+    {
+        var targets = gateway.Outgoing.Select(f => model.Node(model.Flow(f).Target)).ToList();
+        var keep = new HashSet<string>();
+        if (migrating)
         {
-            var target = inst.Model.Node(inst.Model.Flow(fid).Target);
+            var timerTargets = targets.Where(x => x.Type != NT.ReceiveTask && x.Event?.Kind == EventKinds.Timer).Select(x => x.Id).ToArray();
+            var gone = (await C.QueryAsync<Guid?>(Tx.Cmd("""
+                update bpm.timers set status = 'cancelled' where token_id = @id and status = 'waiting' and kind = 'event' and not (node_id = any(@timerTargets)) returning job_id
+                """, new { id = t.Id, timerTargets }, Ct))).Where(j => j is not null).Select(j => j!.Value).ToArray();
+            if (gone.Length > 0)
+                await C.ExecuteAsync(Tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where id = any(@gone) and status = 'queued'", new { gone }, Ct));
+            keep = (await C.QueryAsync<string>(Tx.Cmd("select node_id from bpm.timers where token_id = @id and status = 'waiting' and kind = 'event'", new { id = t.Id }, Ct))).ToHashSet();
+            await C.ExecuteAsync(Tx.Cmd("delete from bpm.subscriptions where token_id = @id", new { id = t.Id }, Ct));
+        }
+        foreach (var target in targets)
+        {
             if (target.Type == NT.ReceiveTask)
                 await Subscribe(inst, t, target.Id, "message", target.MessageName ?? "", CorrelationKey(inst, t, target));
             else switch (target.Event?.Kind)
             {
-                case EventKinds.Timer: await CreateTimer(inst, t, target, "event"); break;
+                case EventKinds.Timer: if (!keep.Contains(target.Id)) await CreateTimer(inst, t, target, "event"); break;
                 case EventKinds.Message: await Subscribe(inst, t, target.Id, "message", target.Event.MessageName ?? "", CorrelationKey(inst, t, target)); break;
                 case EventKinds.Signal: await Subscribe(inst, t, target.Id, "signal", target.Event.SignalName ?? "", null); break;
             }
@@ -605,9 +624,10 @@ public sealed partial class EngineRun
         Leave(inst, t);
     }
 
-    private async Task ArmBoundaries(InstanceState inst, TokenRow t, FlowNode node)
+    /// <summary>Arms the boundary events of an activity (of <paramref name="model"/> when a migration re-arms them on the target version).</summary>
+    internal async Task ArmBoundaries(InstanceState inst, TokenRow t, FlowNode node, ProcessModel? model = null)
     {
-        foreach (var b in inst.Model.BoundariesOf(node.Id))
+        foreach (var b in (model ?? inst.Model).BoundariesOf(node.Id))
             switch (b.Event?.Kind)
             {
                 case EventKinds.Timer: await CreateTimer(inst, t, b, "boundary"); break;
