@@ -281,6 +281,26 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (!(await Global(who, ct)).Has(required)) throw ApiException.Forbidden();
     }
 
+    /// <summary>
+    /// The global rights a principal set can come to exercise, for privilege containment ("nobody resets, enables or
+    /// edits an account that holds more than they do"): every allow on the system root that names the set and has not
+    /// expired, whatever the account's status, the assignment's condition or start date, and before denies. A
+    /// disabled, conditional or future administrator is protected like an active one.
+    /// </summary>
+    public async Task<Perm> PotentialGlobal(PrincipalSet p, CancellationToken ct = default)
+    {
+        if (p.IsSystemAdmin) return Perms.AllGlobal;
+        var root = await Securable(WellKnown.SystemSecurable, ct) ?? throw ApiException.NotFound();
+        var now = DateTime.UtcNow;
+        var allow = Perm.None;
+        foreach (var a in await Acl(root.AclId, ct))
+            if (a.Effect == "allow" && (a.ValidTo is not { } to || to > now) && PrincipalMatches(a, p)) allow |= (Perm)a.Permissions;
+        return allow & (Perm)Perms.GlobalMask;
+    }
+
+    /// <inheritdoc cref="PotentialGlobal(PrincipalSet, CancellationToken)"/>
+    public async Task<Perm> PotentialGlobal(Guid userId, CancellationToken ct = default) => await PotentialGlobal(await Principals(userId, ct), ct);
+
     /// <summary>Of <paramref name="ids"/>, those the person holds <paramref name="required"/> on (in memory, cached ACLs).</summary>
     public async Task<HashSet<Guid>> Filter(UserContext who, IEnumerable<Guid> ids, Perm required, CancellationToken ct = default)
     {

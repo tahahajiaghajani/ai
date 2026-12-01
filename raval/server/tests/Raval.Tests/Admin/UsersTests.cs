@@ -132,6 +132,48 @@ public class UsersTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     [DbFact]
+    public async Task ContainmentProtectsDisabledConditionalAndFutureAdministrators()
+    {
+        // M manages users and resets passwords, nothing more
+        var desk = Guid.CreateVersion7();
+        await app.Db.Exec("insert into iam.permission_levels (id, code, name, permissions, scope, sort) values (@desk, 'cc_users_desk', 'میز کاربران', @p, 'global', 900)",
+            new { desk, p = (long)(Perm.ManageUsers | Perm.ResetPasswords | Perm.ViewDirectory) });
+        var mId = await app.User("cc_manager");
+        async Task Grant(Guid user, Guid level, string? condition = null, string? from = null) =>
+            await app.Db.Exec($"""
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, condition, valid_from)
+                values (gen_random_uuid(), @root, 'user', @user, @level, @condition::jsonb, {from ?? "null"})
+                """, new { root = WellKnown.SystemSecurable, user, level, condition });
+        await Grant(mId, desk);
+
+        // security administrators: one on leave (disabled), one only from the security office's address, one from tomorrow
+        var onLeave = await app.User("cc_sec_leave", levels: [BuiltinLevels.SecurityAdmin]);
+        await app.Db.Exec("update iam.users set status = 'disabled' where id = @onLeave", new { onLeave });
+        var officeOnly = await app.User("cc_sec_office");
+        await Grant(officeOnly, BuiltinLevels.SecurityAdmin.Id, """{"field":"env.ip","op":"eq","value":"203.0.113.9"}""");
+        var tomorrow = await app.User("cc_sec_later");
+        await Grant(tomorrow, BuiltinLevels.SecurityAdmin.Id, from: "now() + interval '1 day'");
+        var ordinary = await app.User("cc_plain_leave");
+        await app.Db.Exec("update iam.users set status = 'disabled' where id = @ordinary", new { ordinary });
+        app.Get<AccessService>().InvalidatePrincipals();
+        app.Get<AccessService>().InvalidateSecurables();
+        var m = await app.Login("cc_manager");
+
+        foreach (var target in new[] { onLeave, officeOnly, tomorrow })
+        {
+            Assert.Equal(403, await m.Status(HttpMethod.Post, $"/api/admin/users/{target}/reset-password", new { password = "Known-Pass-12345", mustChange = false }));
+            Assert.Equal(403, await m.Status(HttpMethod.Post, $"/api/admin/users/{target}/enable", new { }));
+            Assert.Equal(403, await m.Status(HttpMethod.Post, $"/api/admin/users/{target}/disable", new { }));
+            Assert.Equal(403, await m.Status(HttpMethod.Put, $"/api/admin/users/{target}/attributes", new { attributes = new { branch_code = "1" } }));
+            Assert.Equal(403, await m.Status(HttpMethod.Delete, $"/api/admin/users/{target}"));
+        }
+        Assert.Equal("disabled", await app.Db.Scalar<string>("select status from iam.users where id = @onLeave", new { onLeave }));
+        // an ordinary account on leave is still the manager's to handle
+        Assert.Equal(200, await m.Status(HttpMethod.Post, $"/api/admin/users/{ordinary}/enable", new { }));
+        Assert.Equal(200, await m.Status(HttpMethod.Post, $"/api/admin/users/{ordinary}/reset-password", new { }));
+    }
+
+    [DbFact]
     public async Task ImportPreviewCommitAndExport()
     {
         await app.User("imp_admin", admin: true);

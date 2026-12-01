@@ -44,17 +44,20 @@ public static class AdminGuard
 
     /// <summary>
     /// Privilege containment: nobody resets, disables, edits or acts as a person who holds global permissions they
-    /// do not hold themselves (a help-desk operator cannot take over a security administrator's account).
+    /// do not hold themselves (a help-desk operator cannot take over a security administrator's account). The
+    /// target's rights are counted whatever the account's status and the grants' conditions or start dates
+    /// (<see cref="AccessService.PotentialGlobal(Guid, CancellationToken)"/>): a disabled administrator is not fair game.
     /// </summary>
     public static async Task DemandContains(this AccessService access, UserContext who, Guid targetUserId, CancellationToken ct)
     {
         if (who.IsSystem) return;
         var me = who.Require();
+        if (targetUserId == me.Id) return;
         var target = await access.Principals(targetUserId, ct);
         if (target.IsSystemAdmin && !me.IsSystemAdmin)
             throw ApiException.Forbidden("این کار روی حساب مدیر سامانه فقط از مدیر سامانه برمی‌آید.");
         var mine = await access.Global(who, ct);
-        var theirs = await access.EffectiveFor(targetUserId, WellKnown.SystemSecurable, null, ct) & (Perm)Perms.GlobalMask;
+        var theirs = await access.PotentialGlobal(target, ct);
         if ((theirs & ~mine) != Perm.None)
             throw ApiException.Forbidden("این کاربر دسترسی‌های سامانه‌ای بیشتری از شما دارد؛ این کار را مدیری با همان سطح انجام دهد.");
     }
