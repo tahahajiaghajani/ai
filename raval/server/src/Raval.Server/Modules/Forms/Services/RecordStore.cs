@@ -661,6 +661,13 @@ public sealed class RecordStore(
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
         await db.Tx(async (c, tx) =>
         {
+            // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared)
+            if (row.Status != "draft" && await forms.Version(form.Id, row.FormVersion, ct, tx) is { } version)
+            {
+                var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+                await CheckUnique(tx, form.Id, row.Id, version.Parsed, row.Data, errors, ct);
+                if (errors.Count > 0) throw ApiException.Validation(errors, "رکورد بازگردانده نشد: مقدار یکتای آن در این فاصله دوباره ثبت شده است.");
+            }
             var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = null, updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
                 new { recordId, by = who.Id }, ct));
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_history (record_id, version, action, changes, changed_by) values (@recordId, @v, 'restore', '{}'::jsonb, @by)",

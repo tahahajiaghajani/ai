@@ -55,13 +55,13 @@ public static class FormEndpoints
             Results.Ok((await forms.Visible(who, workspaceId, q, kind, published == true, ct)).Select(x => FormStore.Summary(x.Form, x.Perms))));
 
         // «فرم‌های من»: forms the person may submit, their drafts and latest submissions
-        g.MapGet("/mine", async (UserContext who, FormStore forms, Db db, CancellationToken ct) =>
+        g.MapGet("/mine", async (UserContext who, FormStore forms, RecordSecurity security, Db db, CancellationToken ct) =>
         {
             who.Require();
             var visible = await forms.Visible(who, null, null, null, false, ct);
             var submit = visible.Where(x => x.Form.CurrentVersion is not null && x.Perms.Has(Perm.AddItems)
                                             && (x.Form.LiveSettings.ItemEdit != "none" || x.Perms.Has(Perm.ManageLists))).ToList();
-            var allowed = visible.Select(x => x.Form.Id).ToHashSet();
+            var allowed = visible.ToDictionary(x => x.Form.Id, x => x.Form);
             var mine = await db.Rows("""
                 select r.id, r.form_id, f.key as form_key, f.title as form_title, f.kind as form_kind, r.number, r.title, r.status,
                        r.created_at, r.updated_at, r.submitted_at
@@ -69,7 +69,17 @@ public static class FormEndpoints
                 where r.owner_id = @me and r.deleted_at is null
                 order by r.updated_at desc limit 200
                 """, new { me = who.Id }, ct);
-            mine = mine.Where(r => Guid.TryParse(J.Text(r["formId"]), out var fid) && allowed.Contains(fid)).ToList();
+            // owning a record is not reading it: unique permissions, deny assignments or a revoked right may hide it now
+            var readable = new HashSet<Guid>();
+            foreach (var g in mine.GroupBy(r => Guid.TryParse(J.Text(r["formId"]), out var fid) ? fid : Guid.Empty))
+            {
+                if (!allowed.TryGetValue(g.Key, out var form)) continue;
+                var args = new DynamicParameters();
+                args.Add("ids", g.Select(r => Guid.Parse(J.Text(r["id"])!)).ToArray());
+                var pred = await security.Predicate(who, form, (await forms.Current(form, ct)).Parsed, Perm.ViewItems, args, ct);
+                readable.UnionWith(await db.Query<Guid>($"select r.id from forms.records r {RecordSecurity.Join} where r.id = any(@ids) and {pred}", args, ct));
+            }
+            mine = mine.Where(r => Guid.TryParse(J.Text(r["id"]), out var id) && readable.Contains(id)).ToList();
             return Results.Ok(new
             {
                 forms = submit.Select(x => FormStore.Summary(x.Form, x.Perms)),

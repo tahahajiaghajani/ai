@@ -474,6 +474,42 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task RestoringARecordKeepsUniqueValuesUnique()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "restore-u");
+        var formId = await FormsKit.Form(admin, ws, "codes-u", """{"components":[{"type":"nationalCode","key":"code","label":"کد ملی","unique":true}]}""");
+        var a = (await FormsKit.Create(admin, formId, new { code = "0499370899" }))["id"]!.GetValue<string>();
+        Assert.True((await admin.DeleteAsync($"/api/forms/{formId}/records/{a}")).IsSuccessStatusCode);
+        await FormsKit.Create(admin, formId, new { code = "0499370899" });   // the value is free while A is in the recycle bin
+        var restore = await admin.PostAsJsonAsync($"/api/forms/{formId}/records/{a}/restore", new { });
+        Assert.Equal(422, (int)restore.StatusCode);
+        Assert.Contains("تکراری", await restore.Content.ReadAsStringAsync());
+        Assert.Equal(1, Total(await FormsKit.List(admin, formId)));
+        Assert.Equal(1, Total(await FormsKit.List(admin, formId, new { deleted = true })));
+    }
+
+    [DbFact]
+    public async Task MyFormsListsOnlyRecordsThePersonMayRead()
+    {
+        var admin = await Admin();
+        var (person, personId) = await User("mine_person");
+        var ws = await FormsKit.Workspace(admin, "mine-t");
+        var formId = await FormsKit.Form(admin, ws, "requests-m", """{"components":[{"type":"text","key":"subject","label":"موضوع"}]}""");
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), personId, BuiltinLevels.Submit.Id);
+        var kept = (await FormsKit.Create(person, formId, new { subject = "عادی" }))["id"]!.GetValue<string>();
+        var moved = (await FormsKit.Create(person, formId, new { subject = "در بررسی" }))["id"]!.GetValue<string>();
+        // the second record moves to an investigation: unique permissions without its owner
+        var sid = (await admin.PostJson($"/api/forms/{formId}/records/{moved}/securable", new { }))["securableId"]!.GetValue<string>();
+        await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = false });
+        Assert.Equal(404, await person.GetAsync($"/api/forms/{formId}/records/{moved}").Status());
+
+        var recent = (await person.GetJson("/api/forms/mine"))["recent"]!.AsArray().Select(r => r!["id"]!.GetValue<string>()).ToList();
+        Assert.Contains(kept, recent);
+        Assert.DoesNotContain(moved, recent);
+    }
+
+    [DbFact]
     public async Task ImportDryRunsTakeNoNumbers()
     {
         var admin = await Admin();
