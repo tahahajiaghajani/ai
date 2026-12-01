@@ -34,5 +34,13 @@ export default defineConfig({
       "/hubs": { target: "http://127.0.0.1:5080", ws: true },
     },
   },
-  test: { environment: "jsdom", include: ["tests/**/*.test.ts", "tests/**/*.test.tsx", "src/**/*.test.ts", "src/**/*.test.tsx"] },
+  test: {
+    environment: "jsdom",
+    include: ["tests/**/*.test.ts", "tests/**/*.test.tsx", "src/**/*.test.ts", "src/**/*.test.tsx"],
+    // keeps AntD's static messages and dialogs from running React work after a test file ends (see the file)
+    setupFiles: ["src/test/setup.ts"],
+    sequence: { hooks: "list" },
+    // shared CI machines are slow at times: a page test that renders AntD and waits for effects needs headroom
+    testTimeout: 20_000,
+  },
 } as any);

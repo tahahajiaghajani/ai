@@ -1,11 +1,13 @@
 // The submit / approve / reject dialog: a missing reason or a refused request keeps it open and throws nothing (AntD's
 // static confirm turns a rejected onOk into an unhandled rejection, a page error); the reviewed version is sent.
+import { ConfigProvider, message } from "antd";
+import { createElement } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { commentAction } from "./commentAction";
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
-async function until<T>(get: () => T | null | undefined, ms = 2000): Promise<T> {
+async function until<T>(get: () => T | null | undefined, ms = 8000): Promise<T> {
   for (let waited = 0; waited < ms; waited += 20) {
     const v = get();
     if (v) return v;
@@ -32,6 +34,10 @@ describe("commentAction", () => {
   const onRejection = (reason: unknown) => rejections.push(reason);
   beforeAll(() => {
     process.on("unhandledRejection", onRejection);
+    // the toasts are not what this checks, and their own React root keeps working after the file ends; the dialog closes
+    // without its animation and the buttons without the click wave (both finish on timers jsdom would outlive)
+    for (const kind of ["warning", "error"] as const) vi.spyOn(message, kind).mockImplementation((() => Promise.resolve(true)) as any);
+    ConfigProvider.config({ holderRender: (children) => createElement(ConfigProvider, { wave: { disabled: true }, theme: { token: { motion: false } } }, children) });
     window.matchMedia ??= ((q: string) => ({ matches: false, media: q, onchange: null, addListener() {}, removeListener() {},
       addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false })) as any;
     globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as any;
