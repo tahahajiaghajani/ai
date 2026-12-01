@@ -28,7 +28,7 @@ describe("case numbers in Persian text", () => {
     const bdi = page.div.querySelector("bdi")!;
     expect(bdi.getAttribute("dir")).toBe("ltr");
     expect(bdi.textContent).toBe("1405-00001");
-    expect(ltrText("1405-00001")).toBe("⁦1405-00001⁩");
+    expect(ltrText("1405-00001")).toBe(String.fromCharCode(0x2066) + "1405-00001" + String.fromCharCode(0x2069));
     await page.unmount();
   });
 

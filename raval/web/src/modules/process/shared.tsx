@@ -55,8 +55,10 @@ export function CaseNumber({ value, fallback = "—" }: { value?: string | null;
   return <bdi dir="ltr" className="num">{value}</bdi>;
 }
 
-/** The same isolation for plain-text strings (titles, toasts): LRI … PDI around the code. */
-export const ltrText = (value?: string | null) => (value ? `⁦${value}⁩` : "");
+/** The same isolation for plain-text strings (titles, toasts): LRI (U+2066) … PDI (U+2069) around the code. */
+const LRI = String.fromCharCode(0x2066);
+const PDI = String.fromCharCode(0x2069);
+export const ltrText = (value?: string | null) => (value ? LRI + value + PDI : "");
 
 /** The engine's own outcome keys (default outcomes of tasks, returns, corrections, answers), for rows without a label. */
 export const OUTCOME_LABEL: Record<string, string> = {
