@@ -288,9 +288,26 @@ public sealed class RecordSecurity(Db db, AccessService access)
     /// <summary>A value in the shape <see cref="Mask"/> gives (no real value starts with the mask's dots).</summary>
     public static bool LooksMasked(JsonNode? v) => v is JsonValue && J.Text(v) is { } s && s.StartsWith("••••", StringComparison.Ordinal);
 
+    /// <summary>The definition a field of a record is masked by: the field of the record's version when that is sensitive,
+    /// else the current version's when it made the field sensitive since (null when neither is).</summary>
+    public static FieldDef? SensitiveDef(FieldDef? own, FieldDef? current) =>
+        own?.Sensitive == true ? own : current?.Sensitive == true ? current : null;
+
+    /// <summary>The sensitive cells of a grid of a record: those of the grid in the record's version and those the current
+    /// version made sensitive since (cell key → the definition its mask follows).</summary>
+    public static Dictionary<string, FieldDef> SensitiveCells(FieldDef? own, FieldDef? current)
+    {
+        var cells = new Dictionary<string, FieldDef>(StringComparer.Ordinal);
+        foreach (var grid in new[] { own, current })
+            if (grid?.Type == "grid")
+                foreach (var c in grid.Components ?? [])
+                    if (c.Sensitive) cells.TryAdd(c.Key, c);
+        return cells;
+    }
+
     /// <summary>
-    /// Data as this reader may see it: fields hidden for the person removed, sensitive fields (of the record's version or
-    /// of the current one) masked without ViewSensitive. Returns the masked keys.
+    /// Data as this reader may see it: fields hidden for the person removed, sensitive fields and grid cells (of the
+    /// record's version or of the current one) masked without ViewSensitive. Returns the masked keys.
     /// </summary>
     public static JsonObject ForReader(JsonObject data, ParsedSchema schema, ParsedSchema? current, bool canViewSensitive,
         IReadOnlyDictionary<string, string> fieldAccess, List<string> masked)
@@ -302,20 +319,19 @@ public sealed class RecordSecurity(Db db, AccessService access)
         {
             var f = schema.Field(key);
             var cf = current?.Field(key);
-            var sensitive = f?.Sensitive == true ? f : cf?.Sensitive == true ? cf : null;
+            var sensitive = SensitiveDef(f, cf);
             if (sensitive is not null && !FormValidator.Empty(o[key]))
             {
                 o[key] = Mask(sensitive, o[key]);
                 masked.Add(key);
                 continue;
             }
-            var grid = f?.Type == "grid" ? f : cf?.Type == "grid" ? cf : null;
-            if (grid?.Components is { } cols && cols.Any(c => c.Sensitive) && o[key] is JsonArray rows)
+            if (o[key] is JsonArray rows && SensitiveCells(f, cf) is { Count: > 0 } cells)
             {
                 var any = false;
                 foreach (var row in rows.OfType<JsonObject>())
-                    foreach (var c in cols.Where(c => c.Sensitive))
-                        if (!FormValidator.Empty(row[c.Key])) { row[c.Key] = Mask(c, row[c.Key]); any = true; }
+                    foreach (var (cell, c) in cells)
+                        if (!FormValidator.Empty(row[cell])) { row[cell] = Mask(c, row[cell]); any = true; }
                 if (any) masked.Add(key);
             }
         }

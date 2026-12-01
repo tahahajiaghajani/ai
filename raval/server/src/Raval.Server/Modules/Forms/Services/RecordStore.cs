@@ -181,9 +181,10 @@ public sealed class RecordStore(
         {
             if (!data.TryGetPropertyValue(f.Key, out var incoming) || FieldTypes.Computed.Contains(f.Type)) continue;
             if (f.Type == "hidden" && !trusted) continue;
-            if (!canViewSensitive && f.Sensitive)
+            // sensitive in the record's version or made so by the current one: the person saw it masked (ForReader)
+            if (!canViewSensitive && RecordSecurity.SensitiveDef(f, current.Field(f.Key)) is { } secret)
             {
-                if (existing is not null && RecordSecurity.IsMaskOf(f, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
+                if (existing is not null && RecordSecurity.IsMaskOf(secret, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
                 // a mask that is not this record's (stale page, another record) is never stored as the value
                 if (RecordSecurity.LooksMasked(incoming)) { errors.TryAdd(f.Key, [$"«{f.Label}» را دوباره وارد کنید."]); continue; }
             }
@@ -191,7 +192,7 @@ public sealed class RecordStore(
             if (f.Type == "grid")
             {
                 // hidden cells and masked sensitive cells keep the stored values of their own rows
-                var (rows, gridError) = GridCells.Merge(f, value, baseData[f.Key], protectHidden: !trusted, protectSensitive: !canViewSensitive);
+                var (rows, gridError) = GridCells.Merge(f, value, baseData[f.Key], protectHidden: !trusted, protectSensitive: !canViewSensitive, current.Field(f.Key));
                 if (gridError is not null) { errors.TryAdd(f.Key, [gridError]); continue; }
                 value = rows;
             }
@@ -226,7 +227,7 @@ public sealed class RecordStore(
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
         // a check does not answer for sensitive values the person may not read (no silent oracle on them)
         if (errors.Count == 0 && status != "draft")
-            await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive);
+            await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive, current);
         if (errors.Count > 0) throw ApiException.Validation(errors);
 
         // ---- number, title, search
@@ -340,10 +341,11 @@ public sealed class RecordStore(
         _ => J.Text(v),
     };
 
+    /// <param name="skipSensitive">no answer for fields sensitive in the record's version or in <paramref name="current"/></param>
     private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
-        Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false)
+        Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false, ParsedSchema? current = null)
     {
-        foreach (var f in schema.Fields.Where(f => f.Unique && !(skipSensitive && f.Sensitive)))
+        foreach (var f in schema.Fields.Where(f => f.Unique && !(skipSensitive && RecordSecurity.SensitiveDef(f, current?.Field(f.Key)) is not null)))
         {
             var text = KeyText(f, data[f.Key]);
             if (string.IsNullOrWhiteSpace(text)) continue;
