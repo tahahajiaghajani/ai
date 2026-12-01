@@ -279,14 +279,16 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         public JsonObject? Attributes { get; set; }
     }
 
-    /// <summary>The global rights the profile change brings along (or removes) must be the actor's own (<see cref="AdminGuard.DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>).
+    /// <summary>The global rights the profile change brings along (or removes) must be the actor's own; on their own
+    /// profile every right on every securable (<see cref="AdminGuard.DemandGrantable(AccessService, UserContext, IReadOnlyCollection{AccessService.Carried}, bool, CancellationToken)"/>).
     /// A new person (<paramref name="id"/> null) starts from an empty profile.</summary>
     internal async Task DemandProfileGrantable(UserContext who, Guid? id, UserProfile p, Guid? managerId, Guid? orgUnitId, JsonObject attrs, CancellationToken ct)
     {
         if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
         var before = id is { } uid ? await access.Principals(uid, ct) : new PrincipalSet();
         var after = await access.WithProfile(before, p.Username, p.Title, p.EmployeeNo, managerId, orgUnitId, attrs, ct);
-        await access.DemandGrantable(who, await access.GlobalChangedByProfile(before, after, ct), ct);
+        var self = id is { } target && target == who.User?.Id;
+        await access.DemandGrantable(who, await access.ChangedByProfile(before, after, everywhere: self, ct), self, ct);
     }
 
     private Task<CurrentRow?> Current(Guid id, CancellationToken ct) => db.One<CurrentRow>("""

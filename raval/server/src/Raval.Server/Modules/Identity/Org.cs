@@ -124,10 +124,12 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (unit.ParentId is null) throw ApiException.BadRequest("ریشهٔ سازمان جابه‌جا نمی‌شود.");
         var parent = await Unit(input.ParentId, ct);
         if (parent.Path.Contains(id)) throw ApiException.BadRequest($"«{parent.Name}» زیرمجموعهٔ «{unit.Name}» است؛ واحد را نمی‌توان زیر زیرمجموعهٔ خودش برد.");
-        // the subtree's people gain what the new parents grant "with sub-units" and lose what the old ones did
+        // the subtree's people (the actor among them when their unit is in it) gain what the new parents grant "with
+        // sub-units" and lose what the old ones did
         var oldParents = unit.Path.Where(u => u != id).ToHashSet();
         var newParents = parent.Path.ToHashSet();
-        await access.DemandGrantable(who, await access.GlobalCarriedToSubUnits(oldParents.Union(newParents).Except(oldParents.Intersect(newParents)), ct), ct);
+        var self = await access.ActorIn(who, "org_unit", id, ct);
+        await access.DemandGrantable(who, await access.CarriedToSubUnits(oldParents.Union(newParents).Except(oldParents.Intersect(newParents)), everywhere: self, ct), self, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.org_units set parent_id = @p, sort = coalesce(@s, sort), updated_at = now() where id = @id",
@@ -232,7 +234,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
 
     public async Task DeleteRole(UserContext who, Guid id, CancellationToken ct)
     {
-        await access.DemandGrantable(who, "role", id, ct);
+        await access.DemandGrantable(who, "role", id, ct, self: await access.ActorIn(who, "role", id, ct));
         await db.Tx(async (c, tx) =>
         {
             var role = await c.QueryFirstOrDefaultAsync<(string Code, string Name)>(tx.Cmd("select code, name from iam.roles where id = @id for update", new { id }, ct));
@@ -266,7 +268,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
     {
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
         if (validTo is { } v && v <= DateTime.UtcNow) throw ApiException.BadRequest("تاریخ پایان گذشته است.");
-        await access.DemandGrantable(who, "role", input.RoleId, ct);
+        await access.DemandGrantable(who, "role", input.RoleId, ct, self: input.UserId == who.User?.Id);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
@@ -290,14 +292,17 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         return id;
     }
 
-    private async Task<Guid> HoldingRole(Guid holdingId, CancellationToken ct) =>
-        await db.Scalar<Guid?>("select role_id from iam.user_roles where id = @holdingId", new { holdingId }, ct) ?? throw ApiException.NotFound();
+    private async Task<(Guid RoleId, Guid UserId)> Holding(Guid holdingId, CancellationToken ct)
+    {
+        var h = await db.One<(Guid RoleId, Guid UserId)>("select role_id, user_id from iam.user_roles where id = @holdingId", new { holdingId }, ct);
+        return h.RoleId == Guid.Empty ? throw ApiException.NotFound() : h;
+    }
 
     public async Task UpdateHolder(UserContext who, Guid id, HolderUpdateInput input, CancellationToken ct)
     {
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
-        var roleId = await HoldingRole(id, ct);
-        await access.DemandGrantable(who, "role", roleId, ct);
+        var (roleId, holderId) = await Holding(id, ct);
+        await access.DemandGrantable(who, "role", roleId, ct, self: holderId == who.User?.Id);
         Guid userId = default;
         await db.Tx(async (c, tx) =>
         {
@@ -313,7 +318,8 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
 
     public async Task RemoveHolder(UserContext who, Guid id, CancellationToken ct)
     {
-        await access.DemandGrantable(who, "role", await HoldingRole(id, ct), ct);
+        var (roleId, holderId) = await Holding(id, ct);
+        await access.DemandGrantable(who, "role", roleId, ct, self: holderId == who.User?.Id);
         Guid userId = default;
         await db.Tx(async (c, tx) =>
         {

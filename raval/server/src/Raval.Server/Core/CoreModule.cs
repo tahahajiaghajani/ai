@@ -128,6 +128,14 @@ public sealed class CoreModule : IModule
             var onRoot = cur.Scope == "global" || await db.Scalar<bool>(
                 "select exists(select 1 from iam.role_assignments where permission_level_id = @id and securable_id = @root)", new { id, root = WellKnown.SystemSecurable }, ct);
             if (onRoot) await GuardLevelRights(who, access, perms | (Perm)cur.Permissions, ct);
+            // … and on every other securable it is assigned on, the rule of granting or revoking there: only whoever manages
+            // that securable's permissions changes what the level gives on it (a security administrator holds no business rights)
+            if (perms != (Perm)cur.Permissions && !(who.IsSystem || who.User?.IsSystemAdmin == true))
+                foreach (var sid in await db.Query<Guid>("select distinct securable_id from iam.role_assignments where permission_level_id = @id and securable_id <> @root",
+                             new { id, root = WellKnown.SystemSecurable }, ct))
+                    if (!Securables.CanManageAcl(await access.Effective(who, sid, ct), sid))
+                        throw ApiException.Forbidden($"این سطح روی «{(await access.Securable(sid, ct))?.Title ?? "موردی"}» به کار رفته است و مدیریت دسترسی‌های آن با شما نیست؛ " +
+                                                     "تغییرش با مدیر دسترسی‌های همان مورد یا مدیر سامانه است.");
             await db.Exec("update iam.permission_levels set name = @Name, description = @Description, permissions = @p where id = @id and not is_builtin",
                 new { id, input.Name, input.Description, p = (long)perms }, ct);
             access.InvalidateAcl();

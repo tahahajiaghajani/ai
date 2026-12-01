@@ -317,6 +317,8 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             var d = r.Data;
             var errors = new List<string>();
             CurrentUser? cur = r.Action == "update" ? current[lookup.Users[d.Username!].Id] : null;
+            // the importing person's own row: nothing they do not hold already, on any securable (as on the user and group pages)
+            var self = cur is not null && cur.Id == who.User?.Id;
             if (cur is not null)
                 try { await access.DemandContains(who, cur.Id, ct); }
                 catch (ApiException e) { errors.Add(e.Message); }
@@ -326,6 +328,9 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 if (!manageGroups && !owned.Contains(gid)) errors.Add($"افزودن به گروه «{g}» دسترسی مدیریت گروه‌ها یا مالکیت آن گروه را می‌خواهد.");
                 if (!carried.TryGetValue(gid, out var c)) carried[gid] = c = await access.GlobalCarriedBy("group", gid, ct);
                 if ((c & ~global) != Perm.None) errors.Add($"گروه «{g}» دسترسی‌هایی سامانه‌ای می‌دهد که خودتان ندارید.");
+                else if (self)
+                    try { await access.DemandGrantable(who, "group", gid, ct, self: true); }
+                    catch (ApiException e) { errors.Add(e.Message); }
             }
             // the unit, title and attributes the row leaves: unit grants, dynamic groups and conditions
             UserService.Validate(new UserInput
@@ -339,6 +344,9 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 d.EmployeeNo is null && cur is not null ? cur.EmployeeNo : p.EmployeeNo, manager, UnitOf(d, lookup) ?? cur?.OrgUnitId, AttributesAfter(d, p, cur), ct);
             if (((await access.GlobalChangedByProfile(before, after, ct)) & ~global) != Perm.None)
                 errors.Add("واحد، سمت یا ویژگی‌های این سطر دسترسی‌هایی سامانه‌ای می‌دهد که خودتان ندارید.");
+            else if (self)
+                try { await access.DemandGrantable(who, await access.ChangedByProfile(before, after, everywhere: true, ct), self: true, ct); }
+                catch (ApiException e) { errors.Add(e.Message); }
             if (errors.Count > 0) results[i] = r with { Action = "error", Errors = [.. r.Errors, .. errors] };
         }
     }
