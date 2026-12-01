@@ -269,34 +269,41 @@ internal static class DocumentEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        // inline view in the browser: PDF, images and text (other types: GET content for the extracted text)
-        g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, BlobStore blobs, CancellationToken ct) =>
+        // inline view in the browser: PDF, images and text (other types: GET content for the extracted text). The browser
+        // can save and print an original file it shows, so PDF and images need «خروجی و چاپ» like a download (text is
+        // what «content» shows anyway); every view of a file is audited (once, not per range request of the PDF viewer).
+        g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
+            BlobStore blobs, AuditService audit, CancellationToken ct) =>
         {
-            var (_, _, v) = await documents.OpenVersion(who, id, versionId, ct);
+            var (d, lib, v) = await documents.OpenVersion(who, id, versionId, ct);
             var blob = await blobs.Get(v.BlobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             var name = v.FileName ?? blob.FileName;
             var ext = Path.GetExtension(name).ToLowerInvariant();
+            var kind = PreviewKind(ext);
+            if (kind == "content" || (kind == "text" && blob.Size > 5 * 1024 * 1024))
+                throw new ApiException(415, "no_preview", "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن استخراج‌شده را ببینید یا فایل را دریافت کنید.");
+            if (kind is "pdf" or "image")
+                await docAccess.Demand(who, d, lib, Perm.ExportData, ct, "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد؛ متن استخراج‌شده را ببینید.");
+            var range = http.Request.Headers.Range.ToString();
+            if (range.Length == 0 || range.StartsWith("bytes=0-", StringComparison.OrdinalIgnoreCase))
+                await audit.Write(who, "documents.previewed", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
             var h = http.Response.Headers;
             h.XFrameOptions = "SAMEORIGIN";
             h.CacheControl = "private, no-store";
             SetDisposition(http, "inline", name);
-            if (ext == ".pdf")
+            if (kind == "pdf")
             {
                 h.ContentSecurityPolicy = "frame-ancestors 'self'";
                 return Results.File(blobs.Open(blob), "application/pdf", enableRangeProcessing: true);
             }
-            if (TextExtractor.IsImage(ext) && ext is not (".tif" or ".tiff" or ".heic"))
+            if (kind == "image")
             {
                 h.ContentSecurityPolicy = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox";
                 return Results.File(blobs.Open(blob), BlobStore.Mime(ext), enableRangeProcessing: true);
             }
-            if (TextExtractor.TextExtensions.Contains(ext) && blob.Size <= 5 * 1024 * 1024)
-            {
-                h.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'self'; sandbox";
-                var text = TextExtractor.Decode(await blobs.ReadAll(blob.Id, ct));
-                return Results.Text(text, "text/plain; charset=utf-8");
-            }
-            throw new ApiException(415, "no_preview", "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن استخراج‌شده را ببینید یا فایل را دریافت کنید.");
+            h.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'self'; sandbox";
+            var text = TextExtractor.Decode(await blobs.ReadAll(blob.Id, ct));
+            return Results.Text(text, "text/plain; charset=utf-8");
         });
 
         g.MapGet("/{id:guid}/download", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
@@ -400,14 +407,25 @@ internal static class DocumentEndpoints
                 select f2.id, f2.name from docs.folders f join docs.folders f2 on f2.id = any(f.path) where f.id = @fid order by array_length(f2.path, 1)
                 """, new { fid }, ct)).Select(x => (JsonNode)x).ToArray())
             : new JsonArray();
-        json["permissions"] = new JsonArray((await docAccess.Codes(who, d, lib, ct)).Select(c => (JsonNode?)c).ToArray());
+        var codes = await docAccess.Codes(who, d, lib, ct);
+        json["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
         json["effectiveSecurableId"] = DocAccess.EffectiveSecurable(d, lib);
         json["uniquePermissions"] = d.SecurableId is { } s && await access.Securable(s, ct) is { Inherits: false };
-        var ext = (d.Extension ?? "").ToLowerInvariant();
-        json["preview"] = ext == ".pdf" ? "pdf" : TextExtractor.IsImage(ext) && ext is not (".tif" or ".tiff" or ".heic") ? "image"
-            : TextExtractor.TextExtensions.Contains(ext) ? "text" : "content";
+        var preview = PreviewKind((d.Extension ?? "").ToLowerInvariant());
+        if (preview is "pdf" or "image" && !codes.Contains("export"))
+        {
+            // the original file only with «خروجی و چاپ» (see preview): the extracted text instead
+            preview = "content";
+            json["previewRestricted"] = true;
+        }
+        json["preview"] = preview;
         return json;
     }
+
+    /// <summary>How the browser shows a file: pdf, image, text, or content (the extracted text).</summary>
+    private static string PreviewKind(string ext) =>
+        ext == ".pdf" ? "pdf" : TextExtractor.IsImage(ext) && ext is not (".tif" or ".tiff" or ".heic") ? "image"
+        : TextExtractor.TextExtensions.Contains(ext) ? "text" : "content";
 }
 
 internal static class RagEndpoints

@@ -45,10 +45,13 @@ function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: string;
   if (content.isLoading) return <Spin />;
   const chunks = content.data?.chunks ?? [];
   if (chunks.length === 0)
-    return <Empty description={content.data?.indexStatus === "indexed" ? "متنی در این فایل پیدا نشد" : "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن آن پس از نمایه‌سازی اینجا نمایش داده می‌شود."} />;
+    return <Empty description={doc.previewRestricted ? "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد و متنی از این فایل استخراج نشده است."
+      : content.data?.indexStatus === "indexed" ? "متنی در این فایل پیدا نشد" : "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن آن پس از نمایه‌سازی اینجا نمایش داده می‌شود."} />;
   return (
     <div style={{ background: "#fff", padding: 16, border: "1px solid #eef0f3", borderRadius: 6, maxHeight: "78vh", overflow: "auto" }}>
-      <Typography.Text type="secondary">متن استخراج‌شده از فایل (برای خواندن؛ قالب اصلی را با «دریافت فایل» ببینید)</Typography.Text>
+      <Typography.Text type="secondary">
+        {doc.previewRestricted ? "متن استخراج‌شده از فایل (نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد)" : "متن استخراج‌شده از فایل (برای خواندن؛ قالب اصلی را با «دریافت فایل» ببینید)"}
+      </Typography.Text>
       {chunks.map((c) => (
         <div key={c.ord} style={{ marginTop: 12 }}>
           {(c.heading || c.page) && (

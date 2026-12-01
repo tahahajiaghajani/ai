@@ -221,14 +221,28 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         var pdf = TestFiles.Pdf(TestFiles.RtlPage("دستورالعمل افتتاح حساب جاری", "ارائهٔ کارت ملی الزامی است"));
         var doc = (await Upload(admin, lib, "دستورالعمل.pdf", pdf))["documentId"].G();
 
-        var p = await viewer.GetAsync($"/api/documents/{doc}/preview");
+        var p = await reader.GetAsync($"/api/documents/{doc}/preview");
         Assert.Equal(200, (int)p.StatusCode);
         Assert.Equal("application/pdf", p.Content.Headers.ContentType!.MediaType);
         Assert.Equal("SAMEORIGIN", p.Headers.GetValues("X-Frame-Options").Single());
         Assert.Contains("frame-ancestors 'self'", p.Headers.GetValues("Content-Security-Policy").Single());
         Assert.Equal("inline", p.Content.Headers.ContentDisposition!.DispositionType);
+        Assert.Equal("pdf", (await reader.GetJson($"/api/documents/{doc}"))["preview"].S());
+        // «فقط مشاهده» (no «خروجی و چاپ»): the original file is neither downloaded nor shown (the browser's viewer saves
+        // and prints it); the page shows the extracted text instead
+        Assert.Equal(403, (int)(await viewer.GetAsync($"/api/documents/{doc}/preview")).StatusCode);
         Assert.Equal(403, (int)(await viewer.GetAsync($"/api/documents/{doc}/download")).StatusCode);
+        var viewerDoc = await viewer.GetJson($"/api/documents/{doc}");
+        Assert.Equal("content", viewerDoc["preview"].S());
+        Assert.True(viewerDoc["previewRestricted"]!.GetValue<bool>());
         Assert.Equal(404, (int)(await outsider.GetAsync($"/api/documents/{doc}/preview")).StatusCode);
+        // showing the original file is audited like a download (the viewer's follow-up range requests are not)
+        var range = new HttpRequestMessage(HttpMethod.Get, $"/api/documents/{doc}/preview");
+        range.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(100, 200);
+        Assert.Equal(206, (int)(await reader.SendAsync(range)).StatusCode);
+        await using (var c = await app.Database.Db.OpenAsync())
+            Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from core.audit_log where action = 'documents.previewed' and object_id = @id and actor_id = @readerId",
+                new { id = doc.ToString(), readerId }));
 
         var dl = await reader.GetAsync($"/api/documents/{doc}/download");
         Assert.Equal(200, (int)dl.StatusCode);
@@ -247,10 +261,14 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(403, (int)(await outsider.GetAsync($"/api/files/{blob}")).StatusCode);
 
         await WaitJobs(app);
-        var content = await reader.GetJson($"/api/documents/{doc}/content");
+        var content = await viewer.GetJson($"/api/documents/{doc}/content");
         Assert.Equal("indexed", content["indexStatus"].S());
         Assert.Contains("ارائهٔ کارت ملی الزامی است".Replace("ٔ", ""), string.Join(" ", content["chunks"]!.AsArray().Select(x => x!["content"].S())));
         Assert.Equal(1, content["chunks"]![0]!["page"]!.GetValue<int>());
+        // a text file is shown as text (what «content» shows too), so viewing it needs no export right
+        var txt = await UploadId(admin, lib, "یادداشت.txt", "یادداشت داخلی برای کارکنان شعبه");
+        Assert.Equal("text", (await viewer.GetJson($"/api/documents/{txt}"))["preview"].S());
+        Assert.Contains("یادداشت داخلی", await (await viewer.GetAsync($"/api/documents/{txt}/preview")).Content.ReadAsStringAsync());
 
         // an image is stored and previewable but skipped by indexing (OCR later)
         var img = (await Upload(admin, lib, "scan.png", [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))["documentId"].G();

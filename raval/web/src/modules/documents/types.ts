@@ -112,6 +112,8 @@ export interface DocDetail extends DocItem {
   permissions: string[];
   effectiveSecurableId: string;
   preview: "pdf" | "image" | "text" | "content";
+  /** the original file (PDF, image) is shown only with «خروجی و چاپ»: the extracted text instead */
+  previewRestricted?: boolean;
 }
 
 export interface VersionRow extends VersionInfo {
