@@ -54,6 +54,8 @@ export function RqlInput({ value, onChange, onSubmit, fields: given, source, pla
   const [cursor, setCursor] = useState(0);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
+  // the person moved through the suggestions with the arrow keys (Enter then takes the highlighted one)
+  const [picked, setPicked] = useState(false);
   const [serverErrors, setServerErrors] = useState<RqlError[] | null>(null);
   const [checking, setChecking] = useState(false);
   const [asking, setAsking] = useState(false);
@@ -90,7 +92,7 @@ export function RqlInput({ value, onChange, onSubmit, fields: given, source, pla
     return list.slice(0, 30);
   }, [hint.items, directory.data]);
 
-  useEffect(() => setActive(0), [items.length, hint.from]);
+  useEffect(() => { setActive(0); setPicked(false); }, [items.length, hint.from]);
   useEffect(() => setServerErrors(null), [value]);
 
   // grow with the text
@@ -154,9 +156,11 @@ export function RqlInput({ value, onChange, onSubmit, fields: given, source, pla
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (open && items.length > 0) {
-      if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => (a + 1) % items.length); return; }
-      if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => (a - 1 + items.length) % items.length); return; }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && hint.items.length + (directory.data?.length ?? 0) > 0 && hint.typed.length > 0)) {
+      if (e.key === "ArrowDown") { e.preventDefault(); setPicked(true); setActive((a) => (a + 1) % items.length); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); setPicked(true); setActive((a) => (a - 1 + items.length) % items.length); return; }
+      // Tab takes the highlighted suggestion. Enter takes it only when it was picked with the arrows, or when it completes
+      // a word of a text that cannot run as it is; a text that parses runs as typed («… IS EMPTY», «… >= -7d», «… DESC»).
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && (picked || (hint.typed.length > 0 && !local.ok)))) {
         e.preventDefault();
         insert(items[active]);
         return;

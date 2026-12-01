@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Ai;
 using Raval.Core.Access;
 using Raval.Modules.Reports;
+using Raval.Tests.Core;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
@@ -97,6 +98,26 @@ public class RqlApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(17, position["start"]!.GetValue<int>());
         Assert.Equal(21, position["end"]!.GetValue<int>());
         Assert.Equal(400, await s.Admin.GetAsync($"/api/forms/{s.FormId}/export?rql={Uri.EscapeDataString("amount >")}").Status());
+    }
+
+    /// <summary>Numbers and dates beyond what RQL reads are a Persian 400 at the value on every endpoint, never a 500.</summary>
+    [DbTheory]
+    [InlineData("amount = 79228162514264337593543950336", "عدد «79228162514264337593543950336» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).")]
+    [InlineData("سررسید >= startOfYear(-1500)", "تاریخ «startOfYear(-1500)» بیش از حد دور است.")]
+    [InlineData("سررسید < -20000m", "تاریخ «-20000m» بیش از حد دور است.")]
+    public async Task OutOfRangeValuesAreAPersian400(string rql, string message)
+    {
+        var s = await Init();
+        var list = await s.Admin.PostAsJsonAsync($"/api/forms/{s.FormId}/records/query", new { rql });
+        Assert.Equal(400, (int)list.StatusCode);
+        Assert.Equal(message, (await FormsKit.ErrorBody(list))["errors"]!["rql"]![0]!.GetValue<string>());
+        Assert.Equal(400, await s.Admin.GetAsync($"/api/forms/{s.FormId}/export?rql={Uri.EscapeDataString(rql)}").Status());
+        var parsed = await s.Admin.PostJson("/api/query/rql/parse", new { text = rql, formId = s.FormId });
+        Assert.Equal(message, parsed["errors"]![0]!["message"]!.GetValue<string>());
+        app.Services.GetRequiredService<Catalog>().Invalidate();
+        var spec = new { dataset = "form:rqloan", measures = new[] { new { agg = "count" } } };
+        var report = await s.Admin.PostAsJsonAsync("/api/reports/query", new { spec, rql = rql.Replace("سررسید", "dueDate") });
+        Assert.Equal(400, (int)report.StatusCode);
     }
 
     [DbFact]
@@ -219,6 +240,32 @@ public class RqlApiTests(TestApp app) : IClassFixture<TestApp>
             Assert.NotEmpty(wrong["errors"]!.AsArray());
         }
         finally { app.Ai.Responder = null; }
+    }
+
+    /// <summary>The retry's parser messages never name a sensitive field: no «did you mean «درآمد»», no «not allowed for you»
+    /// — for a clerk who may not search it and for an administrator who may (it is never described to the model).</summary>
+    [DbFact]
+    public async Task TheTranslationRetryNeverNamesASensitiveField()
+    {
+        var s = await Init();
+        foreach (var (client, first) in new[] { (s.Clerk, "incom > 5"), (s.Clerk, "income > 5"), (s.Admin, "incom > 5"), (s.Admin, "rsk = «x»") })
+        {
+            app.Ai.Requests.Clear();
+            var answers = new Queue<string>([$$"""{"rql": "{{first}}"}""", """{"rql": "amount > 5"}"""]);
+            app.Ai.Responder = _ => answers.Dequeue();
+            try
+            {
+                var r = await client.PostJson("/api/query/rql/translate", new { question = "درآمد بیشتر از ۵", formId = s.FormId });
+                Assert.Equal("amount > 5", r["rql"]!.GetValue<string>());
+                Assert.Equal(2, app.Ai.Requests.Count);
+                var retry = app.Ai.Requests[1].Messages[^1].Content;
+                Assert.DoesNotContain("درآمد", retry);
+                Assert.DoesNotContain("ریسک", retry);
+                Assert.DoesNotContain("مجاز نیست", retry);
+                Assert.Contains("شناخته نیست", retry);
+            }
+            finally { app.Ai.Responder = null; }
+        }
     }
 
     [DbFact]

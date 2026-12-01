@@ -193,7 +193,8 @@ export function RecordsPage() {
         {advanced
           ? <RqlInput style={{ width: 460 }} value={rql} onChange={setRql} source={{ formId: id }}
               onSubmit={(text, r) => { setRqlRun(text.trim() ? { text, condition: r.condition } : null); setPage(1); }} />
-          : <Input.Search allowClear placeholder="جستجو در متن و شماره" style={{ width: 240 }} onSearch={(v) => { setQ(v.trim()); setPage(1); }} />}
+          // the box comes back (after «پیشرفته» is turned off) with the search that still narrows the list
+          : <Input.Search allowClear placeholder="جستجو در متن و شماره" style={{ width: 240 }} defaultValue={q} onSearch={(v) => { setQ(v.trim()); setPage(1); }} />}
         <Tooltip title="جستجوی پیشرفته با RQL (زبان پرس‌وجو)">
           <Button type={advanced ? "primary" : "default"} ghost={advanced} onClick={() => { setAdvanced(!advanced); setPage(1); }}>پیشرفته</Button>
         </Tooltip>

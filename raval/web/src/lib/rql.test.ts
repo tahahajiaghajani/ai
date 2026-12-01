@@ -9,6 +9,8 @@ import { format, parse, scan, suggest, type RqlField, type RqlSort } from "./rql
 
 interface Case {
   name: string;
+  /** its own now (e.g. in a summer of daylight saving), else the file's */
+  now?: string;
   fields?: string;
   text?: string;
   condition?: Condition | null;
@@ -23,6 +25,8 @@ interface Case {
   parity?: boolean;
   formatCondition?: Condition;
   formatSort?: RqlSort[];
+  /** the name of its own record set (recordSets), else the file's records */
+  records?: string;
 }
 
 // the test file's own location when it is a file: URL, else the project folder vitest runs in (raval/web)
@@ -33,11 +37,13 @@ const file = JSON.parse(readFileSync(where, "utf8")) as {
   context: { userId: string; username: string; orgUnitId: string; groups: string[]; attributes: Record<string, unknown> };
   fieldSets: Record<string, RqlField[]>;
   records: Record<string, any>[];
+  recordSets: Record<string, Record<string, any>[]>;
   cases: Case[];
 };
 
 const now = new Date(file.now);
 const fieldsOf = (c: Case) => file.fieldSets[c.fields ?? "loan"];
+const nowOf = (c: Case) => (c.now ? new Date(c.now) : now);
 const loan = file.fieldSets.loan;
 
 describe("RQL cases shared with the server (rql-cases.json)", () => {
@@ -46,7 +52,7 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
   for (const c of file.cases.filter((x) => x.text !== undefined)) {
     it(c.name, () => {
       const fields = fieldsOf(c);
-      const r = parse(c.text!, fields, { now });
+      const r = parse(c.text!, fields, { now: nowOf(c) });
       expect(r.condition).toEqual(c.condition);
       expect(r.sort).toEqual(c.sort);
       expect(r.errors).toEqual(c.errors);
@@ -60,7 +66,7 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
       // the text of a condition reads back as the same condition and sort
       for (const options of [{}, { persian: true }, { useKeys: true }]) {
         const text = format(r.condition, r.sort, fields, options);
-        const back = parse(text, fields, { now });
+        const back = parse(text, fields, { now: nowOf(c) });
         expect(back.errors).toEqual([]);
         expect(back.condition).toEqual(r.condition);
         expect(back.sort).toEqual(r.sort);
@@ -78,6 +84,44 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
   }
 });
 
+describe("a long text of misspelt names on a large form", () => {
+  it("stops after 20 errors and stays cheap to parse, scan and suggest on every key", () => {
+    const fields: RqlField[] = Array.from({ length: 400 }, (_, i) => ({ key: `field_${String(i).padStart(3, "0")}`, label: `برچسب نسبتاً بلند فیلد شمارهٔ ${String(i).padStart(3, "0")}`, type: "text" }));
+    let text = "";
+    while (text.length < 3950) text += "برچسب_نسبتا_بلندی_که_نیست = 1 AND ";
+    text = text.slice(0, 3990).replace(/[ AND]+$/, "");
+    parse(text, fields); // the field names are compared once per field list
+    const started = performance.now();
+    const r = parse(text, fields);
+    scan(text, fields);
+    suggest(text, text.length, fields);
+    expect(r.errors.length).toBe(20);
+    expect(r.errors[0].message).toBe("فیلد «برچسب_نسبتا_بلندی_که_نیست» شناخته نیست.");
+    expect(performance.now() - started).toBeLessThan(400); // over a second each before; a few ms on a quiet machine
+  });
+});
+
+describe("texts of ConditionBuilder conditions read back as the same condition", () => {
+  const conditions: Condition[] = [
+    { field: "fullName", op: "contains", value: "*VIP" },
+    { field: "fullName", op: "startsWith", value: "*" },
+    { field: "fullName", op: "endsWith", value: "x*" },
+    { field: "fullName", op: "startsWith", value: "**a\\*" },
+    { field: "fullName", op: "ncontains", value: "*" },
+    { field: "fullName", op: "contains", ref: "user.id" } as Condition,
+    { field: "dueDate", op: "gte", value: "1753-02-16" },
+  ];
+  for (const condition of conditions)
+    it(JSON.stringify(condition), () => {
+      for (const options of [{}, { persian: true }]) {
+        const text = format(condition, null, loan, options);
+        const back = parse(text, loan, { now });
+        expect(back.errors).toEqual([]);
+        expect(back.condition).toEqual(condition);
+      }
+    });
+});
+
 // The browser's evaluator (lib/conditions.ts) selects the same records as the server for the compiled conditions, where
 // it knows the references used (it reads user.id, user.username, user.orgUnitId, user.groups, user.attributes.* and env.now).
 describe("compiled conditions in the browser evaluator", () => {
@@ -93,10 +137,11 @@ describe("compiled conditions in the browser evaluator", () => {
     return v;
   };
   for (const c of file.cases.filter((x) => x.matches !== undefined)) {
-    const condition = parse(c.text!, loan, { now }).condition;
+    const condition = parse(c.text!, loan, { now: nowOf(c) }).condition;
     if (!refs(condition).every(known)) continue;
     it(c.name, () => {
-      const got = file.records.map((r, i) => (evaluate(condition, (k) => value(r, k), ctx) ? i : -1)).filter((i) => i >= 0);
+      const records = c.records ? file.recordSets[c.records] : file.records;
+      const got = records.map((r, i) => (evaluate(condition, (k) => value(r, k), { ...ctx, now: nowOf(c) }) ? i : -1)).filter((i) => i >= 0);
       expect(got).toEqual(c.matches);
     });
   }
@@ -156,6 +201,28 @@ describe("editor support", () => {
     expect(suggest("dueDate >= ", 11, loan).items.map((x) => x.insert)).toContain("startOfMonth()");
     expect(suggest("branch = \"thr\" ", 15, loan).items.map((x) => x.insert)).toEqual(["AND", "OR", "ORDER BY"]);
     expect(suggest("ORDER BY ", 9, loan).items.map((x) => x.detail)).not.toContain("tags");
+  });
+
+  it("completes keywords of several words from where they start, and drops what is typed in full", () => {
+    const is = suggest("fullName IS ", 12, loan);
+    expect([is.from, is.items.map((x) => x.insert)]).toEqual([9, ["IS EMPTY", "IS NOT EMPTY"]]);
+    const isNot = suggest("fullName IS NOT ", 16, loan);
+    expect([isNot.from, isNot.items.map((x) => x.insert)]).toEqual([9, ["IS NOT EMPTY"]]);
+    expect(suggest("fullName IS EMPTY", 17, loan).items).toEqual([]);
+    const fa = suggest("مبلغ > 5 و شعبه خالی ", 21, loan);
+    expect([fa.from, fa.items.map((x) => x.insert)]).toEqual([16, ["خالی است"]]);
+    expect(suggest("fullName خالی ن", 15, loan).items.map((x) => x.insert)).toEqual(["خالی نیست"]);
+    const order = suggest("amount > 5 ORDER B", 18, loan);
+    expect([order.from, order.items.map((x) => x.insert)]).toEqual([11, ["ORDER BY"]]);
+    const faOrder = suggest("مبلغ > 5 مرتب بر ", 17, loan);
+    expect([faOrder.from, faOrder.items.map((x) => x.insert)]).toEqual([9, ["مرتب بر اساس"]]);
+    expect(suggest("ORDER ", 6, loan).items.map((x) => x.insert)).toEqual(["ORDER BY"]);
+    // a relative date keeps its sign
+    const rel = suggest("dueDate >= -7", 13, loan);
+    expect(rel.from).toBe(11);
+    expect(rel.items.map((x) => x.insert)).toEqual(["-7d"]);
+    expect(suggest("dueDate >= -7d", 14, loan).items).toEqual([]);
+    expect(suggest("amount > 5 ORDER BY amount DESC", 31, loan).items).toEqual([]);
   });
 
   it("handles labels of several words written without quotes", () => {

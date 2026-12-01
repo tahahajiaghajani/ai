@@ -6,10 +6,11 @@
 //   amount > 500000000 AND status IN ("ثبت‌شده", "در حال بررسی") ORDER BY amount DESC
 //
 // Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (UTC+03:30). Guide: docs/RQL_FA.md.
+// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (Asia/Tehran: +03:30, +04:30 in the
+// summers of daylight saving before 1401). Guide: docs/RQL_FA.md.
 import type { Condition } from "./conditions";
 import { normalize } from "./persian";
-import { toGregorian, toJalaali } from "./jalali";
+import { fromTehran, tehranOffset, toGregorian, toJalaali } from "./jalali";
 
 export interface RqlOption { value: string; label: string }
 
@@ -49,7 +50,7 @@ export interface RqlFormatOptions {
 
 export const MAX_LENGTH = 4000;
 const MAX_DEPTH = 16;
-const TEHRAN_MINUTES = 210;
+const MAX_ERRORS = 20;
 const ZWNJ = String.fromCharCode(0x200c);
 const HAMZA_ABOVE = String.fromCharCode(0x0654);
 
@@ -97,9 +98,21 @@ const PART = /[\p{L}\p{Nd}\p{M}_.]/u;
 const isIdentStart = (c: string) => LETTER.test(c) || c === "_" || c === "$";
 const isIdentPart = (c: string) => PART.test(c) || c === ZWNJ;
 
-/** Comparison form of names and keywords: normalize(), hamza above dropped, spaces collapsed. */
+/** The text without the spaces isSpace knows at either end (JavaScript's trim() and .NET's Trim disagree on U+FEFF and
+ * U+0085; both parsers trim alike). */
+function trimSpace(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isSpace(s[start])) start++;
+  while (end > start && isSpace(s[end - 1])) end--;
+  return s.slice(start, end);
+}
+
+/** Comparison form of names and keywords: normalize(), hamza above dropped, spaces collapsed. Letters are lower-cased one
+ * by one, as .NET does (no final sigma), and İ (U+0130) is i, where toLowerCase gives i + U+0307. */
 export function keyNorm(s: string | null | undefined): string {
-  const n = normalize(s ?? "").split(HAMZA_ABOVE).join("");
+  const lower = Array.from(s ?? "", (ch) => (ch === "İ" ? "i" : ch.toLowerCase())).join("");
+  const n = normalize(lower).split(HAMZA_ABOVE).join("");
   let out = "";
   let space = false;
   for (const ch of n) {
@@ -147,6 +160,9 @@ const FUNCTIONS: Record<string, string> = {
 
 const NO_ARG_FUNCTIONS = new Set(["currentUser", "myGroups", "myUnit", "myUnitTree", "now"]);
 
+/** Functions that give a day (for date and date-time fields). */
+const DAY_FUNCTIONS = new Set(["today", "startOfWeek", "endOfWeek", "startOfMonth", "endOfMonth", "startOfYear", "endOfYear"]);
+
 const REFS = new Set([
   "user.id", "user.username", "user.title", "user.employeeNo", "user.managerId", "user.orgUnitId", "user.orgUnitPath", "user.groups",
   "user.roles", "env.now", "env.today", "env.hour", "env.weekday", "env.ip",
@@ -170,7 +186,11 @@ const M = {
   emptyText: "متن جستجو خالی است.",
   badChar: (c: string) => `نویسهٔ «${c}» اینجا معنا ندارد.`,
   badNumber: (t: string) => `عدد «${clip(t)}» درست نیست.`,
+  listZero: (t: string) =>
+    `عدد «${clip(t)}» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.`,
+  longNumber: (t: string) => `عدد «${clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).`,
   badDate: (t: string) => `تاریخ «${clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.`,
+  farDate: (t: string) => `تاریخ «${clip(t)}» بیش از حد دور است.`,
   needField: (t: string) => `اینجا نام فیلد لازم است، نه «${clip(t)}».`,
   unknownField: (t: string) => `فیلد «${clip(t)}» شناخته نیست.`,
   unknownFieldHint: (t: string, hint: string) => `فیلد «${clip(t)}» شناخته نیست؛ منظورتان «${hint}» است؟`,
@@ -224,6 +244,9 @@ interface Tok {
   amount?: number;
   unit?: string;
   message?: string;
+  /** str: the first / last character is an escaped star (\*), no wildcard of ~ */
+  literalLead?: boolean;
+  literalTrail?: boolean;
 }
 
 function tok(kind: TK, s: string, start: number, end: number): Tok {
@@ -238,18 +261,31 @@ function lex(s: string): Tok[] {
   const list: Tok[] = [];
   const n = s.length;
   let i = 0;
+  // inside the parentheses of IN ( … ) (inList = their depth) ',' between digits groups thousands only when the list
+  // separates its values with «, » or «،»; in «(100,200,300)» it separates the values
+  let inList = 0;
+  let listGroups = true;
   while (i < n) {
     const c = s[i];
     if (isSpace(c)) { i++; continue; }
     let t: Tok;
-    if (c === "(") t = tok("lparen", s, i, i + 1);
-    else if (c === ")") t = tok("rparen", s, i, i + 1);
-    else if (c === "," || c === "،") t = tok("comma", s, i, i + 1);
+    if (c === "(") {
+      t = tok("lparen", s, i, i + 1);
+      const prev = list[list.length - 1];
+      if (inList > 0) inList++;
+      else if (prev?.kind === "ident" && ["in", "در"].includes(prev.words[prev.words.length - 1])) {
+        inList = 1;
+        listGroups = spacedList(s, i);
+      }
+    } else if (c === ")") {
+      t = tok("rparen", s, i, i + 1);
+      if (inList > 0) inList--;
+    } else if (c === "," || c === "،") t = tok("comma", s, i, i + 1);
     else if (c === '"') t = quoted(s, i, '"');
     else if (c === "«") t = quoted(s, i, "»");
     else if ("=!<>~".includes(c)) t = operator(s, i);
-    else if ((c === "-" || c === "+") && i + 1 < n && digitOf(s[i + 1]) >= 0) t = signed(s, i);
-    else if (digitOf(c) >= 0) t = dateToken(s, i) ?? numberToken(s, i, i, false);
+    else if ((c === "-" || c === "+") && i + 1 < n && digitOf(s[i + 1]) >= 0) t = signed(s, i, inList === 0 || listGroups);
+    else if (digitOf(c) >= 0) t = dateToken(s, i) ?? numberToken(s, i, i, false, inList === 0 || listGroups);
     else if (isIdentStart(c)) {
       let j = i + 1;
       while (j < n && isIdentPart(s[j])) j++;
@@ -265,15 +301,41 @@ function lex(s: string): Tok[] {
   return list;
 }
 
+/** Whether the value list opening at `open` separates its values with «, » or «،» (outside quotes). */
+function spacedList(s: string, open: number): boolean {
+  let depth = 0;
+  for (let j = open; j < s.length; j++) {
+    const c = s[j];
+    if (c === '"' || c === "«") {
+      const close = c === '"' ? '"' : "»";
+      for (j++; j < s.length && s[j] !== close; j++) if (close === '"' && s[j] === "\\") j++;
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return false;
+    else if (depth === 1 && (c === "،" || (c === "," && j + 1 < s.length && isSpace(s[j + 1])))) return true;
+  }
+  return false;
+}
+
+/** «…» as written; "…" with \" \\ and \* (a star that is no wildcard of ~) escaped. */
 function quoted(s: string, start: number, close: string): Tok {
   let out = "";
+  const escapedStars: number[] = [];
   let j = start + 1;
   while (j < s.length) {
     const ch = s[j];
-    if (close === '"' && ch === "\\" && j + 1 < s.length && (s[j + 1] === '"' || s[j + 1] === "\\")) { out += s[j + 1]; j += 2; continue; }
+    if (close === '"' && ch === "\\" && j + 1 < s.length && (s[j + 1] === '"' || s[j + 1] === "\\" || s[j + 1] === "*")) {
+      if (s[j + 1] === "*") escapedStars.push(out.length);
+      out += s[j + 1];
+      j += 2;
+      continue;
+    }
     if (ch === close) {
       const t = tok("str", s, start, j + 1);
       t.value = out;
+      t.literalLead = escapedStars.includes(0);
+      t.literalTrail = out.length > 0 && escapedStars.includes(out.length - 1);
       return t;
     }
     out += ch;
@@ -295,7 +357,7 @@ function operator(s: string, i: number): Tok {
   return t;
 }
 
-function signed(s: string, i: number): Tok {
+function signed(s: string, i: number, commaGroups: boolean): Tok {
   let j = i + 1;
   while (j < s.length && digitOf(s[j]) >= 0) j++;
   if (j < s.length && "dwmyDWMY".includes(s[j]) && (j + 1 >= s.length || !isIdentPart(s[j + 1]))) {
@@ -307,16 +369,17 @@ function signed(s: string, i: number): Tok {
     t.value = (s[i] === "-" ? "-" : "+") + String(Math.abs(t.amount)) + t.unit;
     return t;
   }
-  return numberToken(s, i, i + 1, s[i] === "-");
+  return numberToken(s, i, i + 1, s[i] === "-", commaGroups);
 }
 
-function numberToken(s: string, start: number, first: number, negative: boolean): Tok {
+/** A number; ',' groups thousands only outside value lists (commaGroups), '٬' everywhere. */
+function numberToken(s: string, start: number, first: number, negative: boolean, commaGroups: boolean): Tok {
   const n = s.length;
   let k = first;
   let digits = "";
   while (k < n && digitOf(s[k]) >= 0) digits += String(digitOf(s[k++]));
   if (k - first <= 3)
-    while (k + 3 < n && (s[k] === "," || s[k] === "٬") && digitOf(s[k + 1]) >= 0 && digitOf(s[k + 2]) >= 0 && digitOf(s[k + 3]) >= 0
+    while (k + 3 < n && (s[k] === "٬" || (commaGroups && s[k] === ",")) && digitOf(s[k + 1]) >= 0 && digitOf(s[k + 2]) >= 0 && digitOf(s[k + 3]) >= 0
       && (k + 4 >= n || digitOf(s[k + 4]) < 0)) {
       for (let x = 1; x <= 3; x++) digits += String(digitOf(s[k + x]));
       k += 4;
@@ -368,7 +431,7 @@ function dateToken(s: string, i: number): Tok | null {
   return t;
 }
 
-// ================================================================== calendar (Tehran = UTC+03:30, as lib/jalali.ts)
+// ================================================================== calendar (Tehran time as lib/jalali.ts and the server's Jalali)
 
 const pad = (n: number, w = 2) => String(n).padStart(w, "0");
 const dayMs = (d: Day) => Date.UTC(d.y, d.m - 1, d.d);
@@ -376,8 +439,13 @@ const fromMs = (ms: number): Day => { const t = new Date(ms); return { y: t.getU
 const addDays = (d: Day, days: number) => fromMs(dayMs(d) + days * 86400000);
 const iso = (d: Day) => `${pad(d.y, 4)}-${pad(d.m)}-${pad(d.d)}`;
 const instant = (ms: number) => new Date(ms).toISOString().slice(0, 19) + "Z";
+/** A written instant within the years dates may name, in UTC (as the formatter writes it back), else null. */
+const boundedInstant = (ms: number): string | null => {
+  const y = new Date(ms).getUTCFullYear();
+  return y >= 1700 && y <= 2999 ? instant(ms) : null;
+};
 /** Tehran midnight of a day as a UTC instant. */
-const dayStart = (d: Day) => instant(dayMs(d) - TEHRAN_MINUTES * 60000);
+const dayStart = (d: Day) => instant(fromTehran(dayMs(d)));
 const daysSinceSaturday = (d: Day) => (new Date(dayMs(d)).getUTCDay() + 1) % 7;
 
 function fromJalali(y: number, m: number, d: number): Day {
@@ -397,6 +465,14 @@ function jalaliLeap(y: number): boolean {
 
 const jalaliMonthDays = (y: number, m: number) => (m <= 6 ? 31 : m <= 11 ? 30 : jalaliLeap(y) ? 30 : 29);
 
+/** A computed day (relative dates, date functions) stays within the years written dates may name: Gregorian 1700–2999
+ * (Jalali 1200–1600 lies inside them); null outside them. */
+const bounded = (d: Day): Day | null => (d.y >= 1700 && d.y <= 2999 ? d : null);
+
+/** A Jalali day, its day of month clamped to the month's length; null outside the years dates may name. */
+const jalaliDay = (y: number, m: number, d: number): Day | null =>
+  y < 1000 || y > 3000 ? null : bounded(fromJalali(y, m, Math.min(d, jalaliMonthDays(y, m))));
+
 function addMonths(y: number, m: number, add: number): [number, number] {
   const total = y * 12 + (m - 1) + add;
   const ny = Math.floor(total / 12);
@@ -412,7 +488,7 @@ function validDate(y: number, m: number, d: number): Day | null {
 }
 
 function todayOf(now: Date): Day {
-  return fromMs(now.getTime() + TEHRAN_MINUTES * 60000);
+  return fromMs(now.getTime() + tehranOffset(now.getTime()) * 60000);
 }
 
 const DAY_RX = /^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})$/;
@@ -421,7 +497,7 @@ const ZONED_RX = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2})(?::([0
 
 /** Quoted dates: a day (Jalali or ISO), a Tehran wall-clock time (1404/07/15 10:30) or an ISO instant with a zone. */
 function dateText(text: string): { day: Day | null; instant: string | null } {
-  const s = latin(text).trim();
+  const s = trimSpace(latin(text));
   let m = DAY_RX.exec(s);
   if (m) return { day: validDate(+m[1], +m[2], +m[3]), instant: null };
   m = LOCAL_RX.exec(s);
@@ -429,12 +505,12 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
     const d = validDate(+m[1], +m[2], +m[3]);
     const hh = +m[4], mm = +m[5], ss = m[6] ? +m[6] : 0;
     if (!d || hh > 23 || mm > 59 || ss > 59) return { day: null, instant: null };
-    return { day: null, instant: instant(dayMs(d) + ((hh * 60 + mm - TEHRAN_MINUTES) * 60 + ss) * 1000) };
+    return { day: null, instant: boundedInstant(fromTehran(dayMs(d) + ((hh * 60 + mm) * 60 + ss) * 1000)) };
   }
   m = ZONED_RX.exec(s);
   if (m) {
     const y = +m[1], mo = +m[2], d = +m[3], hh = +m[4], mm = +m[5], ss = m[6] ? +m[6] : 0;
-    if (y < 1700 || mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate() || hh > 23 || mm > 59 || ss > 59)
+    if (y < 1700 || y > 2999 || mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate() || hh > 23 || mm > 59 || ss > 59)
       return { day: null, instant: null };
     const zone = m[7];
     let offset = 0;
@@ -442,22 +518,60 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
       const z = zone.replace(":", "");
       offset = (parseInt(z.slice(1, 3), 10) * 60 + parseInt(z.slice(3, 5), 10)) * (z[0] === "-" ? -1 : 1);
     }
-    return { day: null, instant: instant(Date.UTC(y, mo - 1, d, hh, mm, ss) - offset * 60000) };
+    return { day: null, instant: boundedInstant(Date.UTC(y, mo - 1, d, hh, mm, ss) - offset * 60000) };
   }
   return { day: null, instant: null };
 }
 
 /** Numbers written as text: Persian digits, thousands separators, the Persian decimal separator. */
+/** A written number whose whole part has more than one digit and starts with 0 (000, 050). */
+function leadingZero(raw: string): boolean {
+  const s = latin(raw).replace(/^[-+]+/, "");
+  const point = s.search(/[.٫]/);
+  const whole = point < 0 ? s : s.slice(0, point);
+  return whole.length > 1 && whole[0] === "0";
+}
+
 function numberText(text: string): string | null {
-  const s = latin(text).trim().split(",").join("").split("٬").join("").split("٫").join(".");
+  const s = trimSpace(latin(text)).split(",").join("").split("٬").join("").split("٫").join(".");
   return /^-?[0-9]+(\.[0-9]+)?$/.test(s) ? s : null;
 }
 
-const numberNode = (canonical: string) => Number(canonical) || 0;
+/** The largest numbers both parsers read exactly: at most 15 significant digits (what a JavaScript number keeps) and at most
+ * 28 digits before or after the point (what the server's decimal holds). */
+const MAX_SIGNIFICANT_DIGITS = 15;
+const MAX_NUMBER_DIGITS = 28;
 
+/** A canonical number (-?digits(.digits)?) as a number; null when it has too many digits. */
+function numberNode(canonical: string): number | null {
+  const s = canonicalNumber(canonical);
+  const [whole, fraction = ""] = s.replace(/^-/, "").split(".");
+  const significant = (whole + fraction).replace(/^0+/, "").replace(/0+$/, "");
+  if (whole.replace(/^0+/, "").length > MAX_NUMBER_DIGITS || fraction.length > MAX_NUMBER_DIGITS || significant.length > MAX_SIGNIFICANT_DIGITS) return null;
+  return Number(s);
+}
+
+/** A canonical number without leading zeros, trailing zeros after the point or a negative zero (00120.50 → 120.5). */
+function canonicalNumber(canonical: string): string {
+  const negative = canonical.startsWith("-");
+  const [w, f = ""] = (negative ? canonical.slice(1) : canonical).split(".");
+  const whole = w.replace(/^0+/, "");
+  const fraction = f.replace(/0+$/, "");
+  const text = (whole.length === 0 ? "0" : whole) + (fraction.length > 0 ? "." + fraction : "");
+  return negative && text !== "0" ? "-" + text : text;
+}
+
+/** A number in plain decimal notation (never 1e-7 or 1e+21, which the parser does not read). */
 function numberString(n: number): string {
   const s = String(n);
-  return s === "-0" ? "0" : s;
+  if (s === "-0") return "0";
+  const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+  if (!m) return s;
+  const digits = m[2] + (m[3] ?? "");
+  const point = parseInt(m[4], 10) + 1; // where the decimal point falls in the digits
+  if (point <= 0) return m[1] + "0." + "0".repeat(-point) + digits;
+  if (point >= digits.length) return m[1] + digits + "0".repeat(point - digits.length);
+  return m[1] + digits.slice(0, point) + "." + digits.slice(point);
 }
 
 // ================================================================== condition nodes
@@ -497,6 +611,9 @@ interface Val {
   name?: string;
   arg?: number | null;
   bool?: boolean;
+  /** str: the first / last character is an escaped star (no wildcard of ~) */
+  literalLead?: boolean;
+  literalTrail?: boolean;
 }
 
 class Parser {
@@ -538,7 +655,12 @@ class Parser {
 
   // ---------------------------------------------------------------- errors
 
-  private error(message: string, start: number, end: number) { this.errors.push({ message, start, end }); }
+  /** Records an error; after MAX_ERRORS the text is read no further (a long text of misspelt names stays cheap). */
+  private error(message: string, start: number, end: number) {
+    if (this.errors.length >= MAX_ERRORS) { this.fatal = true; return; }
+    this.errors.push({ message, start, end });
+    if (this.errors.length >= MAX_ERRORS) this.fatal = true;
+  }
 
   private fail(message: string, start: number, end: number) {
     this.error(message, start, end);
@@ -704,7 +826,7 @@ class Parser {
     switch (t.kind) {
       case "str":
         this.p++;
-        return { kind: "str", start: t.start, end: t.end, raw: t.raw, text: t.value, quoted: true };
+        return { kind: "str", start: t.start, end: t.end, raw: t.raw, text: t.value, quoted: true, literalLead: t.literalLead, literalTrail: t.literalTrail };
       case "num":
         this.p++;
         return { kind: "num", start: t.start, end: t.end, raw: t.raw, text: t.value };
@@ -865,15 +987,21 @@ class Parser {
     return [first, this.resolve(name, first)];
   }
 
+  /** The field a misspelt name is closest to — among the fields the person may search on, so that a hidden or sensitive
+   * field is never named. */
   private hint(nk: string): string | null {
+    const { labels, keys } = namesOf(this.fields);
+    const max = nk.length <= 4 ? 1 : 2;
     let best: RqlField | null = null;
     let bestDistance = Number.MAX_SAFE_INTEGER;
-    for (const f of this.fields)
-      for (const candidate of [keyNorm(f.label), keyNorm(f.key)]) {
+    for (let i = 0; i < this.fields.length; i++) {
+      if (!filterable(this.fields[i])) continue;
+      for (const candidate of [labels[i], keys[i]]) {
+        if (Math.abs(candidate.length - nk.length) > max) continue; // further than max whatever the letters
         const d = distance(nk, candidate);
-        if (d < bestDistance) { bestDistance = d; best = f; }
+        if (d < bestDistance) { bestDistance = d; best = this.fields[i]; }
       }
-    const max = nk.length <= 4 ? 1 : 2;
+    }
     return best && bestDistance <= max ? best.label : null;
   }
 
@@ -904,6 +1032,10 @@ class Parser {
       if (op === "!=") return bare(f.key, "notEmpty");
       return opError();
     }
+    // a quoted text of spaces only is no value: = « » is IS EMPTY for fields of text, options, people, groups and units
+    // (never an option or a name to look up)
+    if (v.kind === "str" && v.quoted && (op === "=" || op === "!=") && !["number", "date", "datetime", "bool"].includes(fam) && trimSpace(v.text).length === 0)
+      return bare(f.key, op === "=" ? "empty" : "notEmpty");
     if (v.kind === "ref") return refLeaf(f.key, jop, v.text);
     if (v.kind === "func" && v.name === "") return {};
     if (v.kind === "func" && !["date", "datetime", "user", "users", "group", "unit"].includes(fam))
@@ -915,17 +1047,19 @@ class Parser {
         const s = v.kind === "str" || v.kind === "num" || v.kind === "date" ? v.text : null;
         if (s === null) return this.err(M.badValue(label, v.raw), v.start, v.end);
         if (like) {
-          const lead = s.startsWith("*");
+          // a star at the start or the end is a wildcard (starts / ends with), unless written \* in "…"
+          const lead = s.startsWith("*") && !v.literalLead;
           let core = lead ? s.slice(1) : s;
-          const trail = core.endsWith("*");
+          const trail = core.endsWith("*") && !v.literalTrail;
           if (trail) core = core.slice(0, -1);
-          if (core.trim().length === 0) return this.err(M.emptyText, v.start, v.end);
+          if (trimSpace(core).length === 0) return this.err(M.emptyText, v.start, v.end);
           const kind = lead && !trail ? "endsWith" : !lead && trail ? "startsWith" : "contains";
           if (kind === "contains") return leaf(f.key, jop, core);
           const l = leaf(f.key, kind, core);
           return op === "~" ? l : notOf(l);
         }
-        if (s.length === 0) {
+        // a text of spaces only is no value: = « » is IS EMPTY (the way SQL reads a blank value), never a literal
+        if (trimSpace(s).length === 0) {
           if (op === "=") return bare(f.key, "empty");
           if (op === "!=") return bare(f.key, "notEmpty");
           return this.err(M.emptyText, v.start, v.end);
@@ -935,7 +1069,8 @@ class Parser {
       case "number": {
         const canonical = v.kind === "num" ? v.text : v.kind === "str" ? numberText(v.text) : null;
         if (canonical === null) return this.err(M.notNumber(label, v.kind === "str" ? v.text : v.raw), v.start, v.end);
-        return leaf(f.key, jop, numberNode(canonical));
+        const number = numberNode(canonical);
+        return number !== null ? leaf(f.key, jop, number) : this.err(M.longNumber(v.kind === "str" ? v.text : v.raw), v.start, v.end);
       }
       case "choice":
       case "multi": {
@@ -995,7 +1130,7 @@ class Parser {
   }
 
   private principal(kind: string, v: Val): string {
-    const text = v.text.trim();
+    const text = trimSpace(v.text);
     if (GUID.test(text)) return text.toLowerCase();
     this.names.push({ kind, text, start: v.start, end: v.end });
     if (!this.opt.resolveName) return text;
@@ -1012,26 +1147,27 @@ class Parser {
     return instant(Math.floor(ms / 1000) * 1000);
   }
 
-  private relDay(v: Val): Day {
-    if (v.unit === "d") return addDays(this.today, v.amount!);
-    if (v.unit === "w") return addDays(this.today, v.amount! * 7);
+  /** A relative date (-7d, -3m …): null when it falls outside the years dates may name. */
+  private relDay(v: Val): Day | null {
+    if (v.unit === "d") return bounded(addDays(this.today, v.amount!));
+    if (v.unit === "w") return bounded(addDays(this.today, v.amount! * 7));
     const j = toJalali(this.today);
     const [ny, nm] = addMonths(j.y, j.m, v.unit === "m" ? v.amount! : v.amount! * 12);
-    return fromJalali(ny, nm, Math.min(j.d, jalaliMonthDays(ny, nm)));
+    return jalaliDay(ny, nm, j.d);
   }
 
+  /** The day of a date function: null when it falls outside the years dates may name. */
   private functionDay(v: Val): Day | null {
     const n = v.arg ?? 0;
     const j = toJalali(this.today);
     switch (v.name) {
-      case "today": return addDays(this.today, n);
-      case "startOfWeek": return addDays(this.today, -daysSinceSaturday(this.today) + 7 * n);
-      case "endOfWeek": return addDays(this.today, -daysSinceSaturday(this.today) + 7 * n + 6);
-      case "startOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return fromJalali(ny, nm, 1); }
-      case "endOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return fromJalali(ny, nm, jalaliMonthDays(ny, nm)); }
-      case "startOfYear": return fromJalali(j.y + n, 1, 1);
-      case "endOfYear": return fromJalali(j.y + n, 12, jalaliMonthDays(j.y + n, 12));
-      default: return null;
+      case "today": return bounded(addDays(this.today, n));
+      case "startOfWeek": return bounded(addDays(this.today, -daysSinceSaturday(this.today) + 7 * n));
+      case "endOfWeek": return bounded(addDays(this.today, -daysSinceSaturday(this.today) + 7 * n + 6));
+      case "startOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return jalaliDay(ny, nm, 1); }
+      case "endOfMonth": { const [ny, nm] = addMonths(j.y, j.m, n); return jalaliDay(ny, nm, 31); }
+      case "startOfYear": return jalaliDay(j.y + n, 1, 1);
+      default: return jalaliDay(j.y + n, 12, 30); // endOfYear
     }
   }
 
@@ -1039,12 +1175,21 @@ class Parser {
   private dateValue(f: RqlField, v: Val): { day: Day | null; instant: string | null; ok: boolean } {
     switch (v.kind) {
       case "date": return { day: v.day!, instant: null, ok: true };
-      case "rel": return { day: this.relDay(v), instant: null, ok: true };
+      case "rel": {
+        const rd = this.relDay(v);
+        if (rd) return { day: rd, instant: null, ok: true };
+        this.error(M.farDate(v.raw), v.start, v.end);
+        return { day: null, instant: null, ok: false };
+      }
       case "func": {
         if (v.name === "now") return { day: null, instant: this.nowInstant(), ok: true };
+        if (!DAY_FUNCTIONS.has(v.name!)) {
+          this.error(M.functionNotFor(v.name!, f.label), v.start, v.end);
+          return { day: null, instant: null, ok: false };
+        }
         const fd = this.functionDay(v);
         if (fd) return { day: fd, instant: null, ok: true };
-        this.error(M.functionNotFor(v.name!, f.label), v.start, v.end);
+        this.error(M.farDate(v.raw), v.start, v.end);
         return { day: null, instant: null, ok: false };
       }
       case "str":
@@ -1093,6 +1238,8 @@ class Parser {
     const values: unknown[] = [];
     const others: Node[] = [];
     for (const v of items) {
+      // «IN (1,500,000)» reads as 1, 500 and 000: a number item with a leading zero is no amount anybody writes
+      if (fam === "number" && v.kind === "num" && leadingZero(v.raw)) { this.error(M.listZero(v.raw), v.start, v.end); continue; }
       const l = this.compare(f, ft, "=", shown, opTok, v);
       if (mergeable && Object.keys(l).length === 3 && l.op === "eq" && "value" in l) values.push(l.value);
       else others.push(l);
@@ -1128,8 +1275,10 @@ class Parser {
   private rangeNumber(f: RqlField, v: Val): number | null {
     if (v.kind === "func") { this.error(M.functionNotFor(v.name!, f.label), v.start, v.end); return null; }
     const canonical = v.kind === "num" ? v.text : v.kind === "str" ? numberText(v.text) : null;
-    if (canonical !== null) return numberNode(canonical);
-    this.error(M.notNumber(f.label, v.kind === "str" ? v.text : v.raw), v.start, v.end);
+    if (canonical === null) { this.error(M.notNumber(f.label, v.kind === "str" ? v.text : v.raw), v.start, v.end); return null; }
+    const number = numberNode(canonical);
+    if (number !== null) return number;
+    this.error(M.longNumber(v.kind === "str" ? v.text : v.raw), v.start, v.end);
     return null;
   }
 
@@ -1176,19 +1325,35 @@ function distance(a: string, b: string): number {
   return prev[b.length];
 }
 
-const beginsLabel = (fields: RqlField[], nk: string) => fields.some((f) => keyNorm(f.label).startsWith(nk + " "));
+/** The compared forms (keyNorm) of the labels and keys of a field list, once per list: the editor parses, scans and
+ * suggests on every key press, and a long text names many fields. */
+interface FieldNames { labels: string[]; keys: string[] }
+
+const NAMES = new WeakMap<RqlField[], FieldNames>();
+
+function namesOf(fields: RqlField[]): FieldNames {
+  let names = NAMES.get(fields);
+  if (!names || names.labels.length !== fields.length) {
+    names = { labels: fields.map((f) => keyNorm(f.label)), keys: fields.map((f) => keyNorm(f.key)) };
+    NAMES.set(fields, names);
+  }
+  return names;
+}
+
+const beginsLabel = (fields: RqlField[], nk: string) => namesOf(fields).labels.some((l) => l.startsWith(nk + " "));
 
 /** A field by key, else by label (own fields before system $fields), else by key ignoring case. */
 export function resolveField(fields: RqlField[], name: string): { field: RqlField | null; ambiguous: boolean } {
   for (const f of fields) if (f.key === name) return { field: f, ambiguous: false };
   const nk = keyNorm(name);
-  const byLabel = fields.filter((f) => keyNorm(f.label) === nk);
+  const { labels, keys } = namesOf(fields);
+  const byLabel = fields.filter((_, i) => labels[i] === nk);
   const own = byLabel.filter((f) => !f.key.startsWith("$"));
   if (own.length > 1) return { field: null, ambiguous: true };
   if (own.length === 1) return { field: own[0], ambiguous: false };
   if (byLabel.length > 0) return { field: byLabel[0], ambiguous: false };
-  for (const f of fields) if (keyNorm(f.key) === nk) return { field: f, ambiguous: false };
-  return { field: null, ambiguous: false };
+  const i = keys.indexOf(nk);
+  return { field: i >= 0 ? fields[i] : null, ambiguous: false };
 }
 
 export function parse(text: string | null | undefined, fields: RqlField[], options: RqlOptions = {}): RqlResult {
@@ -1201,7 +1366,7 @@ const str = (v: unknown): string =>
   v === null || v === undefined ? "" : typeof v === "string" ? v : typeof v === "object" ? JSON.stringify(v) : String(v);
 
 const isBlank = (v: unknown) =>
-  v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0)
+  v === null || v === undefined || (typeof v === "string" && trimSpace(v) === "") || (Array.isArray(v) && v.length === 0)
   || (typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length === 0);
 
 function num(v: unknown): number | null {
@@ -1217,6 +1382,19 @@ export function quote(s: string): string {
   return s.includes("«") || s.includes("»") ? '"' + s.split("\\").join("\\\\").split('"').join('\\"') + '"' : "«" + s + "»";
 }
 
+/** The text of ~ (contains, or starts / ends with when wildLead / wildTrail): a star at the value's own start or end is
+ * written \* in "…", so it reads back as a star, not as a wildcard. */
+function like(value: string, wildLead: boolean, wildTrail: boolean): string {
+  if (!value.startsWith("*") && !value.endsWith("*")) return quote((wildLead ? "*" : "") + value + (wildTrail ? "*" : ""));
+  let out = '"' + (wildLead ? "*" : "");
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === "\\" || ch === '"' || (ch === "*" && (i === 0 || i === value.length - 1))) out += "\\";
+    out += ch;
+  }
+  return out + (wildTrail ? "*" : "") + '"';
+}
+
 function bareSafe(s: string): boolean {
   if (s.length === 0 || !isIdentStart(s[0]) || Array.from(s.slice(1)).some((c) => !isIdentPart(c)) || s.endsWith(ZWNJ)) return false;
   if (s.startsWith("user.") || s.startsWith("env.")) return false;
@@ -1227,22 +1405,28 @@ function bareSafe(s: string): boolean {
 /** A field name as RQL writes it: bare when it reads back as one name, else «quoted». */
 export const writeName = (s: string) => (bareSafe(s) ? s : quote(s));
 
+/** A date-only value (ISO or Jalali) written as a day (writtenDay). */
 function dayText(s: string): string | null {
-  const m = DAY_RX.exec(latin(s).trim());
+  const m = DAY_RX.exec(trimSpace(latin(s)));
   if (!m) return null;
   const day = validDate(+m[1], +m[2], +m[3]);
-  if (!day) return null;
-  const j = toJalali(day);
-  return `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}`;
+  return day ? writtenDay(day) : null;
 }
 
+/** A day as RQL reads it back: Jalali in the years 1200–1600, else ISO (Gregorian 1700–2999). */
+function writtenDay(day: Day): string {
+  const j = toJalali(day);
+  return j.y >= 1200 && j.y <= 1600 ? `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}` : iso(day);
+}
+
+/** An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped), as that day. */
 function midnightDay(s: string): string | null {
-  const { instant: at } = dateText(s);
+  // the parser's own instants as they are (the start of 1700-01-01 in Tehran is in 1699), others through dateText
+  const at = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/.test(s) ? s : dateText(s).instant;
   if (at === null) return null;
-  const local = Date.parse(at) + TEHRAN_MINUTES * 60000;
-  if (local % 86400000 !== 0) return null;
-  const j = toJalali(fromMs(local));
-  return `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}`;
+  const ms = Date.parse(at);
+  const day = fromMs(ms + tehranOffset(ms) * 60000);
+  return dayStart(day) === at ? writtenDay(day) : null;
 }
 
 class Formatter {
@@ -1286,7 +1470,8 @@ class Formatter {
     const fam = f ? family(f.type) : "";
     const name = this.fieldName(key);
     if (typeof o.ref === "string") {
-      const refText = o.ref === "user.id" && (op === "contains" || op === "ncontains") ? "currentUser()" : o.ref;
+      // «~ currentUser()» only where the parser reads it back as user.id: a field of several users
+      const refText = o.ref === "user.id" && (op === "contains" || op === "ncontains") && fam === "users" ? "currentUser()" : o.ref;
       return `${name} ${symbol(op)} ${refText}`;
     }
     const value = o.value;
@@ -1308,8 +1493,8 @@ class Formatter {
         const items = Array.isArray(value) ? value : [];
         return `${name} ${this.kw("BETWEEN", "بین")} ${this.value(f, fam, items[0] ?? null, "between")} ${this.kw("AND", "و")} ${this.value(f, fam, items[1] ?? null, "between")}`;
       }
-      case "startsWith": return `${name} ~ ${quote(str(value) + "*")}`;
-      case "endsWith": return `${name} ~ ${quote("*" + str(value))}`;
+      case "startsWith": return `${name} ~ ${like(str(value), false, true)}`;
+      case "endsWith": return `${name} ~ ${like(str(value), true, false)}`;
     }
     if ((op === "eq" || op === "ne") && isBlank(value)) return name + (op === "eq" ? this.kw(" IS EMPTY", " خالی است") : this.kw(" IS NOT EMPTY", " خالی نیست"));
     if (["contains", "ncontains", "eq", "ne", "gt", "gte", "lt", "lte"].includes(op)) return `${name} ${symbol(op)} ${this.value(f, fam, value, op)}`;
@@ -1323,7 +1508,7 @@ class Formatter {
       case "number": {
         if (typeof v === "number") return numberString(v);
         const t = numberText(s);
-        return t !== null ? numberString(Number(t)) : quote(s);
+        return t !== null ? canonicalNumber(t) : quote(s);
       }
       case "bool":
         return s === "true" || s === "false" ? s : quote(s);
@@ -1345,7 +1530,7 @@ class Formatter {
       case "unit":
         return quote(this.opt.nameOf?.(fam === "users" ? "user" : fam, s) ?? s);
       case "text":
-        return quote(s);
+        return op === "contains" || op === "ncontains" ? like(s, false, false) : quote(s);
       default:
         if (typeof v === "boolean") return s;
         if (typeof v === "number") return numberString(v);
@@ -1372,10 +1557,13 @@ function symbol(op: string): string {
   }
 }
 
+/** A rolling window of days as a relative date (-7d; weeks when the days need more than five digits). */
 function relative(value: unknown): string {
   const n = num(value) ?? 0;
   if (n === 0) return "now()";
-  return (n > 0 ? "-" : "+") + numberString(Math.abs(n)) + "d";
+  const days = Math.abs(n);
+  const text = days > 99999 && days % 7 === 0 ? numberString(days / 7) + "w" : numberString(days) + "d";
+  return (n > 0 ? "-" : "+") + text;
 }
 
 function optionLabel(f: RqlField, value: string): string | null {
@@ -1418,6 +1606,8 @@ export interface RqlState {
   fieldStart: number | null;
   /** the text uses Persian keywords */
   persian: boolean;
+  /** where a keyword of several words still being typed at the end of the text starts (IS NOT …, خالی …, ORDER …) */
+  partialStart: number | null;
   tokens: RqlToken[];
 }
 
@@ -1434,7 +1624,16 @@ export function scan(text: string, fields: RqlField[]): RqlState {
   let persian = false;
   let list = 0; // 1: after IN, 2: inside IN ( … )
   let between = 0; // 1: the first value of BETWEEN, 2: waiting for its AND
+  let partial: number | null = null; // start of the first word of an unfinished keyword of several words
   let p = 0;
+  // the words up to the end of the text begin one of the phrases without finishing it (ORDER, مرتب بر …): their token count
+  const unfinished = (alternatives: Phrases): number => {
+    const words: string[] = [];
+    let k = p;
+    for (; toks[k].kind === "ident"; k++) words.push(...toks[k].words);
+    if (k === p || toks[k].kind !== "end") return 0;
+    return alternatives.some((phrase) => phrase.length > words.length && words.every((w, i) => phrase[i] === w)) ? k - p : 0;
+  };
   const at = (alternatives: Phrases): number => {
     for (const phrase of alternatives) {
       let t = p;
@@ -1452,7 +1651,8 @@ export function scan(text: string, fields: RqlField[]): RqlState {
     }
     return 0;
   };
-  const mark = (kind: RqlTokenKind, count = 1) => {
+  const mark = (kind: RqlTokenKind, count = 1, unfinishedKeyword = false) => {
+    partial = unfinishedKeyword ? partial ?? toks[p].start : null;
     for (let i = 0; i < count; i++) tokens.push({ kind, start: toks[p + i].start, end: toks[p + i].end });
     p += count;
   };
@@ -1469,6 +1669,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
     if (expect === "field" || expect === "sort") {
       if (expect === "field" && (n = at(NOT)) > 0) { mark("keyword", n); continue; }
       if ((n = at(ORDER_BY)) > 0) { mark("keyword", n); expect = "sort"; continue; }
+      if (expect === "field" && tokens.length === 0 && (n = unfinished(ORDER_BY)) > 0) { mark("keyword", n, true); continue; }
       if (expect === "field" && t.kind === "lparen") { mark("paren"); continue; }
       if (t.kind === "ident" || t.kind === "str") {
         const name = t.kind === "str" ? t.value : t.raw;
@@ -1494,7 +1695,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
       if ((n = at(IS_NOT_EMPTY)) > 0 || (n = at(IS_EMPTY)) > 0) { mark("keyword", n); expect = "connector"; continue; }
       if ((n = at(BETWEEN)) > 0) { mark("keyword", n); expect = "value"; between = 1; continue; }
       // the first word of a longer operator being typed: IS, NOT, خالی
-      if (t.kind === "ident" && ["is", "not", "نه", "خالی"].includes(t.words[0])) { mark("keyword"); continue; }
+      if (t.kind === "ident" && ["is", "not", "نه", "خالی"].includes(t.words[0])) { mark("keyword", 1, true); continue; }
       mark("error");
     } else if (expect === "value") {
       if (list === 1 && t.kind === "lparen") { mark("paren"); list = 2; continue; }
@@ -1517,6 +1718,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
       if (between === 2 && (n = at(AND)) > 0) { mark("keyword", n); between = 0; expect = "value"; continue; }
       if ((n = at(AND)) > 0 || (n = at(OR)) > 0) { mark("keyword", n); expect = "field"; continue; }
       if ((n = at(ORDER_BY)) > 0) { mark("keyword", n); expect = "sort"; continue; }
+      if ((n = unfinished(ORDER_BY)) > 0) { mark("keyword", n, true); continue; }
       if (t.kind === "rparen") { mark("paren"); continue; }
       mark("error");
     } else {
@@ -1525,7 +1727,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
       mark("error");
     }
   }
-  return { expect, field, fieldStart, persian, tokens };
+  return { expect, field, fieldStart, persian, partialStart: partial, tokens };
 }
 
 export interface RqlSuggestion {
@@ -1571,33 +1773,52 @@ export function suggest(text: string, cursor: number, fields: RqlField[]): { fro
   const guillemet = before.lastIndexOf("«");
   if (guillemet >= 0 && before.indexOf("»", guillemet) < 0) from = guillemet;
   else if ((before.match(/"/g) ?? []).length % 2 === 1) from = before.lastIndexOf('"');
-  else while (from > 0 && (isIdentPart(text[from - 1]) || text[from - 1] === "$")) from--;
-  const state = scan(text.slice(0, from), fields);
+  else {
+    while (from > 0 && (isIdentPart(text[from - 1]) || text[from - 1] === "$")) from--;
+    // a sign before digits belongs to the number or relative date (-7d), as the lexer reads it
+    if (from > 0 && from < cursor && (text[from - 1] === "-" || text[from - 1] === "+") && digitOf(text[from]) >= 0) from--;
+  }
+  let state = scan(text.slice(0, from), fields);
+  // a keyword of several words being typed (IS NOT EM…, خالی ن…, ORDER B…): its suggestions replace the whole phrase
+  if (state.partialStart !== null) {
+    from = state.partialStart;
+    state = scan(text.slice(0, from), fields);
+  }
   const typed = keyNorm(text.slice(from, cursor).replace(/^[«"]/, ""));
-  const kw = (en: string) => (state.persian ? FA_KEYWORDS[en] ?? en : en);
   const fits = (s: string) => typed.length === 0 || keyNorm(s).includes(typed);
+  // keywords: English or Persian, as the text so far (or the word being typed) is written
+  const kwFits = (en: string) => fits(en) || (FA_KEYWORDS[en] !== undefined && fits(FA_KEYWORDS[en]));
+  const kw = (en: string) => {
+    const fa = FA_KEYWORDS[en];
+    return fa !== undefined && (state.persian || (typed.length > 0 && !fits(en) && fits(fa))) ? fa : en;
+  };
   const items: RqlSuggestion[] = [];
+  const names = namesOf(fields);
   // a label being typed in several words (تاریخ ث…): complete the whole label from where it started
   if ((state.expect === "operator" || state.expect === "direction") && !state.field && state.fieldStart !== null) {
     const typedLabel = keyNorm(text.slice(state.fieldStart, cursor));
-    for (const f of fields)
-      if (filterable(f) && family(f.type) !== "none" && keyNorm(f.label).startsWith(typedLabel))
+    fields.forEach((f, i) => {
+      if (filterable(f) && family(f.type) !== "none" && names.labels[i].startsWith(typedLabel))
         items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
+    });
     if (items.length > 0) return { from: state.fieldStart, to: cursor, typed: typedLabel, items, state };
   }
   switch (state.expect) {
     case "field":
     case "sort":
-      for (const f of fields) {
-        if (!filterable(f) || family(f.type) === "none" || (state.expect === "sort" && !sortable(f))) continue;
-        if (fits(f.label) || fits(f.key)) items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
-      }
-      if (state.expect === "field" && typed.length > 0 && fits(kw("NOT"))) items.push({ label: kw("NOT"), insert: kw("NOT"), kind: "keyword" });
+      fields.forEach((f, i) => {
+        if (!filterable(f) || family(f.type) === "none" || (state.expect === "sort" && !sortable(f))) return;
+        if (typed.length === 0 || names.labels[i].includes(typed) || names.keys[i].includes(typed))
+          items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
+      });
+      if (state.expect === "field" && typed.length > 0 && kwFits("NOT")) items.push({ label: kw("NOT"), insert: kw("NOT"), kind: "keyword" });
+      if (state.expect === "field" && state.tokens.length === 0 && typed.length > 0 && kwFits("ORDER BY"))
+        items.push({ label: kw("ORDER BY"), insert: kw("ORDER BY"), kind: "keyword" });
       break;
     case "operator":
       for (const op of OPS_BY_FAMILY[family(state.field?.type)] ?? OPS_BY_FAMILY.text) {
         const word = /^[A-Z]/.test(op) ? kw(op) : op;
-        if (fits(word)) items.push({ label: word, insert: word, kind: "operator" });
+        if (/^[A-Z]/.test(op) ? kwFits(op) : fits(op)) items.push({ label: word, insert: word, kind: "operator" });
       }
       break;
     case "value": {
@@ -1618,11 +1839,12 @@ export function suggest(text: string, cursor: number, fields: RqlField[]): { fro
       break;
     }
     case "connector":
-      for (const k of ["AND", "OR", "ORDER BY"]) if (fits(kw(k))) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
+      for (const k of ["AND", "OR", "ORDER BY"]) if (kwFits(k)) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
       break;
     case "direction":
-      for (const k of ["DESC", "ASC"]) if (fits(kw(k))) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
+      for (const k of ["DESC", "ASC"]) if (kwFits(k)) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
       break;
   }
-  return { from, to: cursor, typed, items, state };
+  // what is typed already in full (IS EMPTY, DESC, -7d) is no suggestion
+  return { from, to: cursor, typed, items: items.filter((s) => keyNorm(s.insert) !== typed), state };
 }

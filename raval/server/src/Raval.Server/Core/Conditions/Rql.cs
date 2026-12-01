@@ -73,7 +73,8 @@ public sealed class RqlFormatOptions
 /// </code>
 /// No new evaluator: the compiled condition runs through <see cref="ConditionEvaluator"/> and <see cref="ConditionSql"/>.
 /// Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (UTC+03:30).
+/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (<see cref="Jalali"/>: Asia/Tehran, +03:30
+/// and +04:30 in the summers of daylight saving before 1401).
 /// web/src/lib/rql.ts is the same parser, compiler and formatter; both pass tests/Raval.Tests/Core/rql-cases.json.
 /// Guide: docs/RQL_FA.md.
 /// </summary>
@@ -81,7 +82,7 @@ public static class Rql
 {
     public const int MaxLength = 4000;
     private const int MaxDepth = 16;
-    private const int TehranMinutes = 210;
+    private const int MaxErrors = 20;
 
     public static RqlResult Parse(string? text, IReadOnlyList<RqlField> fields, RqlOptions? options = null) =>
         new Parser(text ?? "", fields, options ?? new RqlOptions()).Run();
@@ -217,10 +218,32 @@ public static class Rql
     private static bool IsIdentStart(char c) => char.IsLetter(c) || c == '_' || c == '$';
     private static bool IsIdentPart(char c) => char.IsLetter(c) || char.IsDigit(c) || IsMark(c) || c == '_' || c == '.' || c == Zwnj;
 
-    /// <summary>Comparison form of names and keywords: PersianText.Normalize, hamza above dropped, spaces collapsed.</summary>
+    /// <summary>The text without the spaces <see cref="IsSpace"/> knows at either end (string.Trim and JavaScript's trim()
+    /// disagree on U+FEFF and U+0085; both parsers trim alike).</summary>
+    private static string TrimSpace(string s)
+    {
+        int start = 0, end = s.Length;
+        while (start < end && IsSpace(s[start])) start++;
+        while (end > start && IsSpace(s[end - 1])) end--;
+        return s[start..end];
+    }
+
+    /// <summary>A value the formatter writes as IS EMPTY: missing, null, an empty list or object, or text of spaces only.</summary>
+    private static bool Blank(JsonNode? n) => n switch
+    {
+        null => true,
+        JsonArray a => a.Count == 0,
+        JsonObject o => o.Count == 0,
+        JsonValue v when v.GetValueKind() == JsonValueKind.String => TrimSpace(v.GetValue<string>()).Length == 0,
+        JsonValue v => v.GetValueKind() == JsonValueKind.Null,
+        _ => false,
+    };
+
+    /// <summary>Comparison form of names and keywords: PersianText.Normalize, hamza above dropped, spaces collapsed. İ (U+0130)
+    /// is i first, where .NET keeps it and JavaScript's toLowerCase gives i + U+0307.</summary>
     public static string KeyNorm(string? s)
     {
-        var n = PersianText.Normalize(s).Replace(HamzaAbove, "");
+        var n = PersianText.Normalize(s?.Replace('İ', 'i')).Replace(HamzaAbove, "");
         var sb = new StringBuilder(n.Length);
         var space = false;
         foreach (var ch in n)
@@ -277,6 +300,9 @@ public static class Rql
 
     private static readonly HashSet<string> NoArgFunctions = ["currentUser", "myGroups", "myUnit", "myUnitTree", "now"];
 
+    /// <summary>Functions that give a day (for date and date-time fields).</summary>
+    private static readonly HashSet<string> DayFunctions = ["today", "startOfWeek", "endOfWeek", "startOfMonth", "endOfMonth", "startOfYear", "endOfYear"];
+
     private static readonly HashSet<string> Refs =
     [
         "user.id", "user.username", "user.title", "user.employeeNo", "user.managerId", "user.orgUnitId", "user.orgUnitPath", "user.groups",
@@ -303,7 +329,11 @@ public static class Rql
         public const string NoDirectory = "برای نوشتن نام افراد، گروه‌ها و واحدها دسترسی «مشاهدهٔ کاربران» لازم است.";
         public static string BadChar(string c) => $"نویسهٔ «{c}» اینجا معنا ندارد.";
         public static string BadNumber(string t) => $"عدد «{Clip(t)}» درست نیست.";
+        public static string ListZero(string t) =>
+            $"عدد «{Clip(t)}» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.";
+        public static string LongNumber(string t) => $"عدد «{Clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).";
         public static string BadDate(string t) => $"تاریخ «{Clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.";
+        public static string FarDate(string t) => $"تاریخ «{Clip(t)}» بیش از حد دور است.";
         public static string NeedField(string t) => $"اینجا نام فیلد لازم است، نه «{Clip(t)}».";
         public static string UnknownField(string t) => $"فیلد «{Clip(t)}» شناخته نیست.";
         public static string UnknownFieldHint(string t, string hint) => $"فیلد «{Clip(t)}» شناخته نیست؛ منظورتان «{hint}» است؟";
@@ -370,6 +400,8 @@ public static class Rql
         public char Unit;
         /// <summary>Bad: the error message.</summary>
         public string Message = "";
+        /// <summary>Str: the first / last character is an escaped star (\*), no wildcard of ~.</summary>
+        public bool LiteralLead, LiteralTrail;
     }
 
     private static List<Tok> Lex(string s)
@@ -377,19 +409,36 @@ public static class Rql
         var list = new List<Tok>();
         var i = 0;
         var n = s.Length;
+        // inside the parentheses of IN ( … ) (inList = their depth) ',' between digits groups thousands only when the list
+        // separates its values with «, » or «،»; in «(100,200,300)» it separates the values
+        var inList = 0;
+        var listGroups = true;
         while (i < n)
         {
             var c = s[i];
             if (IsSpace(c)) { i++; continue; }
             Tok t;
-            if (c == '(') t = Simple(TK.LParen, s, i, i + 1);
-            else if (c == ')') t = Simple(TK.RParen, s, i, i + 1);
+            if (c == '(')
+            {
+                t = Simple(TK.LParen, s, i, i + 1);
+                if (inList > 0) inList++;
+                else if (list.Count > 0 && list[^1] is { Kind: TK.Ident, Words: [.., "in" or "در"] })
+                {
+                    inList = 1;
+                    listGroups = SpacedList(s, i);
+                }
+            }
+            else if (c == ')')
+            {
+                t = Simple(TK.RParen, s, i, i + 1);
+                if (inList > 0) inList--;
+            }
             else if (c is ',' or '،') t = Simple(TK.Comma, s, i, i + 1);
             else if (c == '"') t = Quoted(s, i, '"');
             else if (c == '«') t = Quoted(s, i, '»');
             else if (c is '=' or '!' or '<' or '>' or '~') t = Operator(s, i);
-            else if (c is '-' or '+' && i + 1 < n && DigitOf(s[i + 1]) >= 0) t = Signed(s, i);
-            else if (DigitOf(c) >= 0) t = DateToken(s, i) ?? NumberToken(s, i, i, false);
+            else if (c is '-' or '+' && i + 1 < n && DigitOf(s[i + 1]) >= 0) t = Signed(s, i, inList == 0 || listGroups);
+            else if (DigitOf(c) >= 0) t = DateToken(s, i) ?? NumberToken(s, i, i, false, inList == 0 || listGroups);
             else if (IsIdentStart(c))
             {
                 var j = i + 1;
@@ -407,22 +456,53 @@ public static class Rql
         return list;
     }
 
+    /// <summary>Whether the value list opening at <paramref name="open"/> separates its values with «, » or «،» (outside quotes).</summary>
+    private static bool SpacedList(string s, int open)
+    {
+        var depth = 0;
+        for (var j = open; j < s.Length; j++)
+        {
+            var c = s[j];
+            if (c is '"' or '«')
+            {
+                var close = c == '"' ? '"' : '»';
+                for (j++; j < s.Length && s[j] != close; j++)
+                    if (close == '"' && s[j] == '\\') j++;
+                continue;
+            }
+            if (c == '(') depth++;
+            else if (c == ')' && --depth == 0) return false;
+            else if (depth == 1 && (c == '،' || c == ',' && j + 1 < s.Length && IsSpace(s[j + 1]))) return true;
+        }
+        return false;
+    }
+
     private static Tok Simple(TK kind, string s, int start, int end) => new() { Kind = kind, Start = start, End = end, Raw = s[start..end] };
 
     private static Tok Bad(string s, int start, int end, string message) => new() { Kind = TK.Bad, Start = start, End = end, Raw = s[start..end], Message = message };
 
+    /// <summary>«…» as written; "…" with \" \\ and \* (a star that is no wildcard of ~) escaped.</summary>
     private static Tok Quoted(string s, int start, char close)
     {
         var sb = new StringBuilder();
+        var escapedStars = new List<int>();
         var j = start + 1;
         while (j < s.Length)
         {
             var ch = s[j];
-            if (close == '"' && ch == '\\' && j + 1 < s.Length && s[j + 1] is '"' or '\\') { sb.Append(s[j + 1]); j += 2; continue; }
+            if (close == '"' && ch == '\\' && j + 1 < s.Length && s[j + 1] is '"' or '\\' or '*')
+            {
+                if (s[j + 1] == '*') escapedStars.Add(sb.Length);
+                sb.Append(s[j + 1]);
+                j += 2;
+                continue;
+            }
             if (ch == close)
             {
                 var t = Simple(TK.Str, s, start, j + 1);
                 t.Value = sb.ToString();
+                t.LiteralLead = escapedStars.Contains(0);
+                t.LiteralTrail = sb.Length > 0 && escapedStars.Contains(sb.Length - 1);
                 return t;
             }
             sb.Append(ch);
@@ -446,7 +526,7 @@ public static class Rql
         return one;
     }
 
-    private static Tok Signed(string s, int i)
+    private static Tok Signed(string s, int i, bool commaGroups)
     {
         var j = i + 1;
         while (j < s.Length && DigitOf(s[j]) >= 0) j++;
@@ -460,17 +540,18 @@ public static class Rql
             t.Value = (s[i] == '-' ? "-" : "+") + t.Amount.ToString(CultureInfo.InvariantCulture).TrimStart('-') + t.Unit;
             return t;
         }
-        return NumberToken(s, i, i + 1, s[i] == '-');
+        return NumberToken(s, i, i + 1, s[i] == '-', commaGroups);
     }
 
-    private static Tok NumberToken(string s, int start, int first, bool negative)
+    /// <summary>A number; ',' groups thousands only outside value lists (<paramref name="commaGroups"/>), '٬' everywhere.</summary>
+    private static Tok NumberToken(string s, int start, int first, bool negative, bool commaGroups)
     {
         var n = s.Length;
         var k = first;
         var digits = new StringBuilder();
         while (k < n && DigitOf(s[k]) >= 0) digits.Append((char)('0' + DigitOf(s[k++])));
         if (k - first <= 3)
-            while (k + 3 < n && s[k] is ',' or '٬' && DigitOf(s[k + 1]) >= 0 && DigitOf(s[k + 2]) >= 0 && DigitOf(s[k + 3]) >= 0
+            while (k + 3 < n && (s[k] == '٬' || commaGroups && s[k] == ',') && DigitOf(s[k + 1]) >= 0 && DigitOf(s[k + 2]) >= 0 && DigitOf(s[k + 3]) >= 0
                    && (k + 4 >= n || DigitOf(s[k + 4]) < 0))
             {
                 for (var x = 1; x <= 3; x++) digits.Append((char)('0' + DigitOf(s[k + x])));
@@ -539,29 +620,77 @@ public static class Rql
         return null;
     }
 
-    // ================================================================== calendar (Tehran = UTC+03:30, as web/src/lib/jalali.ts)
+    // ================================================================== calendar (Tehran time as Jalali and web/src/lib/jalali.ts)
 
     private readonly record struct Day(int Y, int M, int D)
     {
         public DateTime Date => new(Y, M, D, 0, 0, 0, DateTimeKind.Utc);
         public Day Add(int days) { var x = Date.AddDays(days); return new Day(x.Year, x.Month, x.Day); }
         public string Iso => $"{Y:0000}-{M:00}-{D:00}";
-        /// <summary>Tehran midnight of this day as a UTC instant.</summary>
-        public string Start => Instant(Date.AddMinutes(-TehranMinutes));
+        /// <summary>Tehran midnight of this day as a UTC instant (01:00 on a day whose midnight the clocks skipped).</summary>
+        public string Start => Instant(Jalali.FromTehran(Date));
         public int DaysSinceSaturday => ((int)Date.DayOfWeek + 1) % 7;
     }
 
-    private static readonly PersianCalendar Persian = new();
+    // The Jalali calendar of web/src/lib/jalali.ts and SQL core.g2j (the 33-year arithmetic cycle), so that both parsers and
+    // the database read every year alike (.NET's PersianCalendar differs from it in 1502–1503 and 1535–1536).
 
-    private static Day FromJalali(int y, int m, int d)
+    private static readonly int[] GregorianMonthStarts = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+    private static Day FromJalali(int jy, int jm, int jd)
     {
-        var x = Persian.ToDateTime(y, m, d, 0, 0, 0, 0);
-        return new Day(x.Year, x.Month, x.Day);
+        jy += 1595;
+        var days = -355668 + 365 * jy + jy / 33 * 8 + (jy % 33 + 3) / 4 + jd + (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
+        var gy = 400 * (days / 146097);
+        days %= 146097;
+        if (days > 36524)
+        {
+            gy += 100 * (--days / 36524);
+            days %= 36524;
+            if (days >= 365) days++;
+        }
+        gy += 4 * (days / 1461);
+        days %= 1461;
+        if (days > 365)
+        {
+            gy += (days - 1) / 365;
+            days = (days - 1) % 365;
+        }
+        var gd = days + 1;
+        var leap = gy % 4 == 0 && gy % 100 != 0 || gy % 400 == 0;
+        var gm = 1;
+        for (; gm <= 12 && gd > GregorianMonthDays(gm, leap); gm++) gd -= GregorianMonthDays(gm, leap);
+        return new Day(gy, gm, gd);
     }
 
-    private static (int Y, int M, int D) ToJalali(Day day) => (Persian.GetYear(day.Date), Persian.GetMonth(day.Date), Persian.GetDayOfMonth(day.Date));
+    private static int GregorianMonthDays(int m, bool leap) => m == 2 ? (leap ? 29 : 28) : m is 4 or 6 or 9 or 11 ? 30 : 31;
 
-    private static int JalaliMonthDays(int y, int m) => m <= 6 ? 31 : m <= 11 ? 30 : Persian.IsLeapYear(y) ? 30 : 29;
+    private static (int Y, int M, int D) ToJalali(Day day)
+    {
+        var gy2 = day.M > 2 ? day.Y + 1 : day.Y;
+        var days = 355666 + 365 * day.Y + (gy2 + 3) / 4 - (gy2 + 99) / 100 + (gy2 + 399) / 400 + day.D + GregorianMonthStarts[day.M - 1];
+        var jy = -1595 + 33 * (days / 12053);
+        days %= 12053;
+        jy += 4 * (days / 1461);
+        days %= 1461;
+        if (days > 365)
+        {
+            jy += (days - 1) / 365;
+            days = (days - 1) % 365;
+        }
+        return days < 186 ? (jy, 1 + days / 31, 1 + days % 31) : (jy, 7 + (days - 186) / 30, 1 + (days - 186) % 30);
+    }
+
+    private static bool JalaliLeap(int y) => ToJalali(FromJalali(y, 12, 30)) == (y, 12, 30);
+
+    private static int JalaliMonthDays(int y, int m) => m <= 6 ? 31 : m <= 11 ? 30 : JalaliLeap(y) ? 30 : 29;
+
+    /// <summary>A computed day (relative dates, date functions) stays within the years written dates may name: Gregorian
+    /// 1700–2999 (Jalali 1200–1600 lies inside them); null outside them.</summary>
+    private static Day? Bounded(Day d) => d.Y is >= 1700 and <= 2999 ? d : null;
+
+    /// <summary>A Jalali day, its day of month clamped to the month's length; null outside the years dates may name.</summary>
+    private static Day? JalaliDay(int y, int m, int d) => y is < 1000 or > 3000 ? null : Bounded(FromJalali(y, m, Math.Min(d, JalaliMonthDays(y, m))));
 
     private static (int Y, int M) AddMonths(int y, int m, int add)
     {
@@ -572,9 +701,14 @@ public static class Rql
 
     private static string Instant(DateTime utc) => utc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
+    private static readonly Regex CanonicalInstantRx = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", RegexOptions.CultureInvariant);
+
+    /// <summary>A written instant within the years dates may name, in UTC (as the formatter writes it back), else null.</summary>
+    private static string? BoundedInstant(DateTime utc) => utc.Year is >= 1700 and <= 2999 ? Instant(utc) : null;
+
     private static Day TodayOf(DateTime nowUtc)
     {
-        var t = DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc).AddMinutes(TehranMinutes);
+        var t = Jalali.ToTehran(nowUtc);
         return new Day(t.Year, t.Month, t.Day);
     }
 
@@ -585,7 +719,7 @@ public static class Rql
     /// <summary>Quoted dates: a day (Jalali or ISO), a Tehran wall-clock time (1404/07/15 10:30) or an ISO instant with a zone.</summary>
     private static (Day? Day, string? Instant) DateText(string text)
     {
-        var s = Latin(text).Trim();
+        var s = TrimSpace(Latin(text));
         var m = DayRx.Match(s);
         if (m.Success)
         {
@@ -598,14 +732,14 @@ public static class Rql
             var d = ValidDate(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value));
             int hh = int.Parse(m.Groups[4].Value), mm = int.Parse(m.Groups[5].Value), ss = m.Groups[6].Success ? int.Parse(m.Groups[6].Value) : 0;
             if (d is null || hh > 23 || mm > 59 || ss > 59) return (null, null);
-            return (null, Instant(d.Value.Date.AddHours(hh).AddMinutes(mm - TehranMinutes).AddSeconds(ss)));
+            return (null, BoundedInstant(Jalali.FromTehran(d.Value.Date.AddHours(hh).AddMinutes(mm).AddSeconds(ss))));
         }
         m = ZonedRx.Match(s);
         if (m.Success)
         {
             int y = int.Parse(m.Groups[1].Value), mo = int.Parse(m.Groups[2].Value), d = int.Parse(m.Groups[3].Value);
             int hh = int.Parse(m.Groups[4].Value), mm = int.Parse(m.Groups[5].Value), ss = m.Groups[6].Success ? int.Parse(m.Groups[6].Value) : 0;
-            if (y < 1700 || mo is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo) || hh > 23 || mm > 59 || ss > 59) return (null, null);
+            if (y is < 1700 or > 2999 || mo is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo) || hh > 23 || mm > 59 || ss > 59) return (null, null);
             var zone = m.Groups[7].Value;
             var offset = 0;
             if (zone != "Z")
@@ -613,24 +747,58 @@ public static class Rql
                 var z = zone.Replace(":", "");
                 offset = (int.Parse(z.Substring(1, 2)) * 60 + int.Parse(z.Substring(3, 2))) * (z[0] == '-' ? -1 : 1);
             }
-            return (null, Instant(new DateTime(y, mo, d, hh, mm, ss, DateTimeKind.Utc).AddMinutes(-offset)));
+            return (null, BoundedInstant(new DateTime(y, mo, d, hh, mm, ss, DateTimeKind.Utc).AddMinutes(-offset)));
         }
         return (null, null);
+    }
+
+    /// <summary>A written number whose whole part has more than one digit and starts with 0 (000, 050).</summary>
+    private static bool LeadingZero(string raw)
+    {
+        var s = Latin(raw).TrimStart('-', '+');
+        var point = s.IndexOfAny(['.', '٫']);
+        var whole = point < 0 ? s : s[..point];
+        return whole.Length > 1 && whole[0] == '0';
     }
 
     /// <summary>Numbers written as text: Persian digits, thousands separators, the Persian decimal separator.</summary>
     private static string? NumberText(string text)
     {
-        var s = Latin(text).Trim().Replace(",", "").Replace("٬", "").Replace("٫", ".");
+        var s = TrimSpace(Latin(text)).Replace(",", "").Replace("٬", "").Replace("٫", ".");
         return Regex.IsMatch(s, "^-?[0-9]+(\\.[0-9]+)?$", RegexOptions.CultureInvariant) ? s : null;
     }
 
-    private static JsonNode NumberNode(string canonical)
+    /// <summary>
+    /// The largest numbers both parsers read exactly: at most 15 significant digits (what a JavaScript number keeps) and at
+    /// most 28 digits before or after the point (what a decimal holds).
+    /// </summary>
+    private const int MaxSignificantDigits = 15;
+    private const int MaxNumberDigits = 28;
+
+    /// <summary>A canonical number (-?digits(.digits)?) as JSON: a long or a decimal; null when it has too many digits.</summary>
+    private static JsonNode? NumberNode(string canonical)
     {
-        var s = canonical;
-        if (s.Contains('.')) s = s.TrimEnd('0').TrimEnd('.');
-        if (!s.Contains('.') && long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l)) return JsonValue.Create(l);
+        var s = CanonicalNumber(canonical);
+        var unsigned = s.TrimStart('-');
+        var point = unsigned.IndexOf('.');
+        var whole = point < 0 ? unsigned : unsigned[..point];
+        var fraction = point < 0 ? "" : unsigned[(point + 1)..];
+        var significant = (whole + fraction).TrimStart('0').TrimEnd('0');
+        if (whole.TrimStart('0').Length > MaxNumberDigits || fraction.Length > MaxNumberDigits || significant.Length > MaxSignificantDigits) return null;
+        if (point < 0 && long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l)) return JsonValue.Create(l);
         return JsonValue.Create(decimal.Parse(s, NumberStyles.Number, CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>A canonical number without leading zeros, trailing zeros after the point or a negative zero (00120.50 → 120.5).</summary>
+    private static string CanonicalNumber(string canonical)
+    {
+        var negative = canonical.StartsWith('-');
+        var s = negative ? canonical[1..] : canonical;
+        var point = s.IndexOf('.');
+        var whole = (point < 0 ? s : s[..point]).TrimStart('0');
+        var fraction = point < 0 ? "" : s[(point + 1)..].TrimEnd('0');
+        var text = (whole.Length == 0 ? "0" : whole) + (fraction.Length > 0 ? "." + fraction : "");
+        return negative && text != "0" ? "-" + text : text;
     }
 
     private static string NumberString(decimal d)
@@ -684,11 +852,16 @@ public static class Rql
         public string Name = "";
         public int? Arg;
         public bool Bool;
+        /// <summary>Str: the first / last character is an escaped star (no wildcard of ~).</summary>
+        public bool LiteralLead, LiteralTrail;
     }
 
     private sealed class Parser(string text, IReadOnlyList<RqlField> fields, RqlOptions opt)
     {
         private readonly List<Tok> _t = text.Length > MaxLength ? [] : Lex(text);
+        // the compared forms of the labels and keys, once per parse (a long text names many fields)
+        private readonly string[] _labels = [.. fields.Select(f => KeyNorm(f.Label))];
+        private readonly string[] _keys = [.. fields.Select(f => KeyNorm(f.Key))];
         private readonly List<RqlError> _errors = [];
         private readonly List<RqlName> _names = [];
         private readonly Day _today = TodayOf(opt.NowUtc);
@@ -723,7 +896,13 @@ public static class Rql
 
         // ---------------------------------------------------------------- errors
 
-        private void Error(string message, int start, int end) => _errors.Add(new RqlError(message, start, end));
+        /// <summary>Records an error; after <see cref="MaxErrors"/> the text is read no further (a long text of misspelt names stays cheap).</summary>
+        private void Error(string message, int start, int end)
+        {
+            if (_errors.Count >= MaxErrors) { _fatal = true; return; }
+            _errors.Add(new RqlError(message, start, end));
+            if (_errors.Count >= MaxErrors) _fatal = true;
+        }
 
         private void Fail(string message, int start, int end)
         {
@@ -911,7 +1090,10 @@ public static class Rql
             {
                 case TK.Str:
                     _p++;
-                    return new Val { Kind = VK.Str, Start = t.Start, End = t.End, Raw = t.Raw, Text = t.Value, Quoted = true };
+                    return new Val
+                    {
+                        Kind = VK.Str, Start = t.Start, End = t.End, Raw = t.Raw, Text = t.Value, Quoted = true, LiteralLead = t.LiteralLead, LiteralTrail = t.LiteralTrail,
+                    };
                 case TK.Num:
                     _p++;
                     return new Val { Kind = VK.Num, Start = t.Start, End = t.End, Raw = t.Raw, Text = t.Value };
@@ -1044,13 +1226,13 @@ public static class Rql
         {
             foreach (var f in fields) if (f.Key == name) return (f, false);
             var nk = KeyNorm(name);
-            var byLabel = fields.Where(f => KeyNorm(f.Label) == nk).ToList();
+            var byLabel = fields.Where((_, i) => _labels[i] == nk).ToList();
             var own = byLabel.Where(f => !f.Key.StartsWith('$')).ToList();
             if (own.Count > 1) return (null, true);
             if (own.Count == 1) return (own[0], false);
             if (byLabel.Count > 0) return (byLabel[0], false);
-            foreach (var f in fields) if (KeyNorm(f.Key) == nk) return (f, false);
-            return (null, false);
+            var i = Array.IndexOf(_keys, nk);
+            return (i >= 0 ? fields[i] : null, false);
         }
 
         private RqlField? Resolve(string name, Tok at)
@@ -1062,7 +1244,7 @@ public static class Rql
             return null;
         }
 
-        private bool BeginsLabel(string nk) => fields.Any(f => KeyNorm(f.Label).StartsWith(nk + " ", StringComparison.Ordinal));
+        private bool BeginsLabel(string nk) => _labels.Any(l => l.StartsWith(nk + " ", StringComparison.Ordinal));
 
         /// <summary>
         /// The field at a field position (its first token already taken): a key or a label — also a label of several words
@@ -1098,17 +1280,23 @@ public static class Rql
             return (first, Resolve(name, first));
         }
 
+        /// <summary>The field a misspelt name is closest to — among the fields the person may search on, so that a hidden or
+        /// sensitive field is never named.</summary>
         private string? Hint(string name, string nk)
         {
+            var max = nk.Length <= 4 ? 1 : 2;
             RqlField? best = null;
             var bestDistance = int.MaxValue;
-            foreach (var f in fields)
-                foreach (var candidate in new[] { KeyNorm(f.Label), KeyNorm(f.Key) })
+            for (var i = 0; i < fields.Count; i++)
+            {
+                if (!fields[i].Filterable) continue;
+                foreach (var candidate in new[] { _labels[i], _keys[i] })
                 {
+                    if (Math.Abs(candidate.Length - nk.Length) > max) continue; // further than max whatever the letters
                     var d = Distance(nk, candidate);
-                    if (d < bestDistance) { bestDistance = d; best = f; }
+                    if (d < bestDistance) { bestDistance = d; best = fields[i]; }
                 }
-            var max = nk.Length <= 4 ? 1 : 2;
+            }
             return best is not null && bestDistance <= max ? best.Label : null;
         }
 
@@ -1167,6 +1355,10 @@ public static class Rql
                 if (op == "!=") return Bare(f.Key, "notEmpty");
                 return OpError();
             }
+            // a quoted text of spaces only is no value: = « » is IS EMPTY for fields of text, options, people, groups and units
+            // (never an option or a name to look up)
+            if (v.Kind == VK.Str && v.Quoted && op is "=" or "!=" && fam is not ("number" or "date" or "datetime" or "bool") && TrimSpace(v.Text).Length == 0)
+                return Bare(f.Key, op == "=" ? "empty" : "notEmpty");
             if (v.Kind == VK.Ref) return RefLeaf(f.Key, jop, v.Text);
             if (v.Kind == VK.Func && v.Name == "") return new JsonObject();
             if (v.Kind == VK.Func && fam is not ("date" or "datetime" or "user" or "users" or "group" or "unit"))
@@ -1181,17 +1373,19 @@ public static class Rql
                     if (s is null) return Err(M.BadValue(label, v.Raw), v.Start, v.End);
                     if (like)
                     {
-                        var lead = s.StartsWith('*');
+                        // a star at the start or the end is a wildcard (starts / ends with), unless written \* in "…"
+                        var lead = s.StartsWith('*') && !v.LiteralLead;
                         var core = lead ? s[1..] : s;
-                        var trail = core.EndsWith('*');
+                        var trail = core.EndsWith('*') && !v.LiteralTrail;
                         if (trail) core = core[..^1];
-                        if (core.Trim().Length == 0) return Err(M.EmptyText, v.Start, v.End);
+                        if (TrimSpace(core).Length == 0) return Err(M.EmptyText, v.Start, v.End);
                         var kind = lead && !trail ? "endsWith" : !lead && trail ? "startsWith" : "contains";
                         if (kind == "contains") return Leaf(f.Key, jop, core);
                         var leaf = Leaf(f.Key, kind, core);
                         return op == "~" ? leaf : NotOf(leaf);
                     }
-                    if (s.Length == 0)
+                    // a text of spaces only is no value: = « » is IS EMPTY (the way SQL reads a blank value), never a literal
+                    if (TrimSpace(s).Length == 0)
                     {
                         if (op == "=") return Bare(f.Key, "empty");
                         if (op == "!=") return Bare(f.Key, "notEmpty");
@@ -1203,7 +1397,7 @@ public static class Rql
                 {
                     var canonical = v.Kind == VK.Num ? v.Text : v.Kind == VK.Str ? NumberText(v.Text) : null;
                     if (canonical is null) return Err(M.NotNumber(label, v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
-                    return Leaf(f.Key, jop, NumberNode(canonical));
+                    return NumberNode(canonical) is { } number ? Leaf(f.Key, jop, number) : Err(M.LongNumber(v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
                 }
                 case "choice":
                 case "multi":
@@ -1268,7 +1462,7 @@ public static class Rql
 
         private string Principal(string kind, Val v)
         {
-            var text = v.Text.Trim();
+            var text = TrimSpace(v.Text);
             if (GuidRx.IsMatch(text)) return text.ToLowerInvariant();
             _names.Add(new RqlName(kind, text, v.Start, v.End));
             if (opt.ResolveName is null) return text;
@@ -1282,35 +1476,36 @@ public static class Rql
 
         private string Now => Instant(new DateTime(opt.NowUtc.Ticks - opt.NowUtc.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc));
 
-        private Day RelDay(Val v)
+        /// <summary>A relative date (-7d, -3m …): null when it falls outside the years dates may name.</summary>
+        private Day? RelDay(Val v)
         {
             switch (v.Unit)
             {
-                case 'd': return _today.Add(v.Amount);
-                case 'w': return _today.Add(v.Amount * 7);
+                case 'd': return Bounded(_today.Add(v.Amount));
+                case 'w': return Bounded(_today.Add(v.Amount * 7));
                 default:
                 {
                     var (y, m, d) = ToJalali(_today);
                     var (ny, nm) = AddMonths(y, m, v.Unit == 'm' ? v.Amount : v.Amount * 12);
-                    return FromJalali(ny, nm, Math.Min(d, JalaliMonthDays(ny, nm)));
+                    return JalaliDay(ny, nm, d);
                 }
             }
         }
 
+        /// <summary>The day of a date function: null when it falls outside the years dates may name.</summary>
         private Day? FunctionDay(Val v)
         {
             var n = v.Arg ?? 0;
             var (y, m, _) = ToJalali(_today);
             switch (v.Name)
             {
-                case "today": return _today.Add(n);
-                case "startOfWeek": return _today.Add(-_today.DaysSinceSaturday + 7 * n);
-                case "endOfWeek": return _today.Add(-_today.DaysSinceSaturday + 7 * n + 6);
-                case "startOfMonth": { var (ny, nm) = AddMonths(y, m, n); return FromJalali(ny, nm, 1); }
-                case "endOfMonth": { var (ny, nm) = AddMonths(y, m, n); return FromJalali(ny, nm, JalaliMonthDays(ny, nm)); }
-                case "startOfYear": return FromJalali(y + n, 1, 1);
-                case "endOfYear": return FromJalali(y + n, 12, JalaliMonthDays(y + n, 12));
-                default: return null;
+                case "today": return Bounded(_today.Add(n));
+                case "startOfWeek": return Bounded(_today.Add(-_today.DaysSinceSaturday + 7 * n));
+                case "endOfWeek": return Bounded(_today.Add(-_today.DaysSinceSaturday + 7 * n + 6));
+                case "startOfMonth": { var (ny, nm) = AddMonths(y, m, n); return JalaliDay(ny, nm, 1); }
+                case "endOfMonth": { var (ny, nm) = AddMonths(y, m, n); return JalaliDay(ny, nm, 31); }
+                case "startOfYear": return JalaliDay(y + n, 1, 1);
+                default: return JalaliDay(y + n, 12, 30); // endOfYear
             }
         }
 
@@ -1320,11 +1515,19 @@ public static class Rql
             switch (v.Kind)
             {
                 case VK.Date: return (v.Day, null, true);
-                case VK.Rel: return (RelDay(v), null, true);
+                case VK.Rel:
+                    if (RelDay(v) is { } rd) return (rd, null, true);
+                    Error(M.FarDate(v.Raw), v.Start, v.End);
+                    return (null, null, false);
                 case VK.Func:
                     if (v.Name == "now") return (null, Now, true);
+                    if (!DayFunctions.Contains(v.Name))
+                    {
+                        Error(M.FunctionNotFor(v.Name, f.Label), v.Start, v.End);
+                        return (null, null, false);
+                    }
                     if (FunctionDay(v) is { } fd) return (fd, null, true);
-                    Error(M.FunctionNotFor(v.Name, f.Label), v.Start, v.End);
+                    Error(M.FarDate(v.Raw), v.Start, v.End);
                     return (null, null, false);
                 case VK.Str when v.Quoted:
                 {
@@ -1380,6 +1583,8 @@ public static class Rql
             var others = new List<JsonNode>();
             foreach (var v in items)
             {
+                // «IN (1,500,000)» reads as 1, 500 and 000: a number item with a leading zero is no amount anybody writes
+                if (fam == "number" && v.Kind == VK.Num && LeadingZero(v.Raw)) { Error(M.ListZero(v.Raw), v.Start, v.End); continue; }
                 var leaf = Compare(f, ft, "=", shown, opTok, v);
                 if (mergeable && leaf is JsonObject { Count: 3 } o && (string?)o["op"] == "eq" && o.ContainsKey("value"))
                     values.Add(o["value"]!.DeepClone());
@@ -1448,8 +1653,9 @@ public static class Rql
         {
             if (v.Kind == VK.Func) { Error(M.FunctionNotFor(v.Name, f.Label), v.Start, v.End); return null; }
             var canonical = v.Kind == VK.Num ? v.Text : v.Kind == VK.Str ? NumberText(v.Text) : null;
-            if (canonical is not null) return NumberNode(canonical);
-            Error(M.NotNumber(f.Label, v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
+            if (canonical is null) { Error(M.NotNumber(f.Label, v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End); return null; }
+            if (NumberNode(canonical) is { } number) return number;
+            Error(M.LongNumber(v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
             return null;
         }
 
@@ -1502,11 +1708,13 @@ public static class Rql
             return Name(key);
         }
 
+        private readonly string[] _labels = [.. fields.Select(f => KeyNorm(f.Label))];
+
         private RqlField? ResolveLabel(string name)
         {
             foreach (var f in fields) if (f.Key == name) return f;
             var nk = KeyNorm(name);
-            var byLabel = fields.Where(f => KeyNorm(f.Label) == nk).ToList();
+            var byLabel = fields.Where((_, i) => _labels[i] == nk).ToList();
             var own = byLabel.Where(f => !f.Key.StartsWith('$')).ToList();
             if (own.Count > 1) return null;
             if (own.Count == 1) return own[0];
@@ -1525,6 +1733,23 @@ public static class Rql
         public static string Quote(string s) =>
             s.Contains('«') || s.Contains('»') ? "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "«" + s + "»";
 
+        /// <summary>The text of ~ (contains, or starts / ends with when <paramref name="wildLead"/> / <paramref name="wildTrail"/>):
+        /// a star at the value's own start or end is written \* in "…", so it reads back as a star, not as a wildcard.</summary>
+        private static string Like(string value, bool wildLead, bool wildTrail)
+        {
+            if (!value.StartsWith('*') && !value.EndsWith('*')) return Quote((wildLead ? "*" : "") + value + (wildTrail ? "*" : ""));
+            var sb = new StringBuilder("\"");
+            if (wildLead) sb.Append('*');
+            for (var i = 0; i < value.Length; i++)
+            {
+                var ch = value[i];
+                if (ch is '\\' or '"' || ch == '*' && (i == 0 || i == value.Length - 1)) sb.Append('\\');
+                sb.Append(ch);
+            }
+            if (wildTrail) sb.Append('*');
+            return sb.Append('"').ToString();
+        }
+
         private static string? Text(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
         private string Leaf(JsonObject o)
@@ -1536,7 +1761,8 @@ public static class Rql
             var name = FieldName(key);
             if (Text(o["ref"]) is { } path)
             {
-                var refText = path == "user.id" && op is "contains" or "ncontains" ? "currentUser()" : path;
+                // «~ currentUser()» only where the parser reads it back as user.id: a field of several users
+                var refText = path == "user.id" && op is "contains" or "ncontains" && fam == "users" ? "currentUser()" : path;
                 return $"{name} {Symbol(op)} {refText}";
             }
             var value = o["value"];
@@ -1563,9 +1789,9 @@ public static class Rql
                     var b = items is { Count: > 1 } ? items[1] : null;
                     return $"{name} {Kw("BETWEEN", "بین")} {Value(f, fam, a, "between")} {Kw("AND", "و")} {Value(f, fam, b, "between")}";
                 }
-                case "startsWith": return $"{name} ~ {Quote(ConditionEvaluator.Str(value) + "*")}";
-                case "endsWith": return $"{name} ~ {Quote("*" + ConditionEvaluator.Str(value))}";
-                case "eq" or "ne" when ConditionEvaluator.IsBlank(value):
+                case "startsWith": return $"{name} ~ {Like(ConditionEvaluator.Str(value), false, true)}";
+                case "endsWith": return $"{name} ~ {Like(ConditionEvaluator.Str(value), true, false)}";
+                case "eq" or "ne" when Blank(value):
                     return name + (op == "eq" ? Kw(" IS EMPTY", " خالی است") : Kw(" IS NOT EMPTY", " خالی نیست"));
                 case "contains" or "ncontains" or "eq" or "ne" or "gt" or "gte" or "lt" or "lte":
                     return $"{name} {Symbol(op)} {Value(f, fam, value, op)}";
@@ -1579,11 +1805,14 @@ public static class Rql
             "eq" => "=", "ne" => "!=", "gt" => ">", "gte" => ">=", "lt" => "<", "lte" => "<=", "contains" => "~", "ncontains" => "!~", _ => op,
         };
 
+        /// <summary>A rolling window of days as a relative date (-7d; weeks when the days need more than five digits).</summary>
         private static string Relative(JsonNode? value)
         {
             var n = ConditionEvaluator.Num(value) ?? 0;
             if (n == 0) return "now()";
-            return (n > 0 ? "-" : "+") + NumberString(Math.Abs(n)) + "d";
+            var days = Math.Abs(n);
+            var text = days > 99999 && days % 7 == 0 ? NumberString(days / 7) + "w" : NumberString(days) + "d";
+            return (n > 0 ? "-" : "+") + text;
         }
 
         private string Value(RqlField? f, string fam, JsonNode? v, string op)
@@ -1595,7 +1824,7 @@ public static class Rql
             {
                 case "number":
                     if (!isString && ConditionEvaluator.Num(v) is { } num) return NumberString(num);
-                    return NumberText(s) is { } t ? NumberString(decimal.Parse(t, CultureInfo.InvariantCulture)) : Quote(s);
+                    return NumberText(s) is { } t ? CanonicalNumber(t) : Quote(s);
                 case "bool":
                     return s is "true" or "false" ? s : Quote(s);
                 case "choice":
@@ -1615,7 +1844,7 @@ public static class Rql
                 case "unit":
                     return Quote(opt.NameOf?.Invoke(fam is "users" ? "user" : fam, s) ?? s);
                 case "text":
-                    return Quote(s);
+                    return op is "contains" or "ncontains" ? Like(s, false, false) : Quote(s);
                 default:
                     if (!isString && v is JsonValue jv && jv.GetValueKind() is JsonValueKind.True or JsonValueKind.False) return s;
                     if (!isString && ConditionEvaluator.Num(v) is { } x) return NumberString(x);
@@ -1633,28 +1862,35 @@ public static class Rql
             return options.First(o => o.Value == option.Value || KeyNorm(o.Label) == nk) == option ? option.Label : null;
         }
 
-        /// <summary>A date-only value (ISO or Jalali) written as a Jalali day.</summary>
+        /// <summary>A date-only value (ISO or Jalali) written as a day (<see cref="WrittenDay"/>).</summary>
         private static string? DayText(string s)
         {
-            var m = DayRx.Match(Latin(s).Trim());
+            var m = DayRx.Match(TrimSpace(Latin(s)));
             if (!m.Success) return null;
             int y = int.Parse(m.Groups[1].Value), mo = int.Parse(m.Groups[2].Value), d = int.Parse(m.Groups[3].Value);
             var day = ValidDate(y, mo, d);
-            if (day is null) return null;
-            var (jy, jm, jd) = ToJalali(day.Value);
-            return $"{jy:0000}/{jm:00}/{jd:00}";
+            return day is null ? null : WrittenDay(day.Value);
         }
 
-        /// <summary>An instant that is a Tehran midnight, written as that Jalali day.</summary>
+        /// <summary>A day as RQL reads it back: Jalali in the years 1200–1600, else ISO (Gregorian 1700–2999).</summary>
+        private static string WrittenDay(Day day)
+        {
+            var (jy, jm, jd) = ToJalali(day);
+            return jy is >= 1200 and <= 1600 ? $"{jy:0000}/{jm:00}/{jd:00}" : day.Iso;
+        }
+
+        /// <summary>An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped),
+        /// written as that day.</summary>
         private static string? MidnightDay(string s)
         {
-            var (_, instant) = DateText(s);
+            // the parser's own instants as they are (the start of 1700-01-01 in Tehran is in 1699), others through DateText
+            var instant = CanonicalInstantRx.IsMatch(s) ? s : DateText(s).Instant;
             if (instant is null || !DateTime.TryParseExact(instant, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var utc)) return null;
-            var local = utc.AddMinutes(TehranMinutes);
-            if (local.TimeOfDay != TimeSpan.Zero) return null;
-            var (jy, jm, jd) = ToJalali(new Day(local.Year, local.Month, local.Day));
-            return $"{jy:0000}/{jm:00}/{jd:00}";
+            var local = Jalali.ToTehran(utc);
+            var day = new Day(local.Year, local.Month, local.Day);
+            if (day.Start != instant) return null;
+            return WrittenDay(day);
         }
     }
 }

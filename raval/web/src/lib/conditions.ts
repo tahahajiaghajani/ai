@@ -56,10 +56,12 @@ const date = (v: unknown): number | null => {
   const t = Date.parse(v);
   return isNaN(t) ? null : t;
 };
+// a number equals a number or text of that number; two texts are equal as normalised text, as the server's evaluator and a
+// text column in SQL compare them (09121234567 is not 9121234567, 1,500 not 1500)
 const eq = (a: unknown, b: unknown) => {
   if (blank(a) || blank(b)) return blank(a) && blank(b);
   const x = num(a), y = num(b);
-  if (x !== null && y !== null && typeof a !== "boolean" && typeof b !== "boolean") return x === y;
+  if ((typeof a === "number" || typeof b === "number") && x !== null && y !== null) return x === y;
   return normalize(str(a)) === normalize(str(b));
 };
 const cmp = (a: unknown, b: unknown) => {

@@ -169,6 +169,15 @@
       "$updatedBy": "22222222-2222-2222-2222-222222222222"
     }
   ],
+  "recordSets": {
+    "texts": [
+      {"fullName": "", "nationalCode": "0012345679"},
+      {"fullName": "  ", "nationalCode": "1,500"},
+      {"fullName": "علی", "nationalCode": "1404/7/5"},
+      {"fullName": "مریم", "nationalCode": "10/2/2025"},
+      {"nationalCode": "12345679"}
+    ]
+  },
   "cases": [
     {
       "name": "acceptance: Persian keywords, labels, option labels, thousands separators",
@@ -1488,6 +1497,397 @@
       "errors": [],
       "format": "«در» = «x» AND حالت = «الف» AND حالت = «الف»",
       "formatFa": "«در» = «x» و حالت = «الف» و حالت = «الف»"
+    },
+    {
+      "name": "Jalali years of the arithmetic calendar (web lib/jalali.ts, SQL core.g2j)",
+      "text": "dueDate = 1502/12/30 OR dueDate = 1503/01/01 OR dueDate = 1503/12/29 OR dueDate = 1535/12/30 OR dueDate = 1536/01/01",
+      "condition": {
+        "any": [
+          {"field": "dueDate", "op": "eq", "value": "2124-03-20"},
+          {"field": "dueDate", "op": "eq", "value": "2124-03-21"},
+          {"field": "dueDate", "op": "eq", "value": "2125-03-20"},
+          {"field": "dueDate", "op": "eq", "value": "2157-03-20"},
+          {"field": "dueDate", "op": "eq", "value": "2157-03-21"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1502/12/30 OR سررسید = 1503/01/01 OR سررسید = 1503/12/29 OR سررسید = 1535/12/30 OR سررسید = 1536/01/01",
+      "formatFa": "سررسید = 1502/12/30 یا سررسید = 1503/01/01 یا سررسید = 1503/12/29 یا سررسید = 1535/12/30 یا سررسید = 1536/01/01"
+    },
+    {
+      "name": "error: Esfand 30 of a common year of the arithmetic calendar",
+      "text": "dueDate = 1503/12/30",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "تاریخ «1503/12/30» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.", "start": 10, "end": 20}]
+    },
+    {
+      "name": "a day of a date-time field in a summer of daylight saving before 1401 (+04:30)",
+      "text": "signedAt = 1400/03/12",
+      "condition": {"all": [{"field": "signedAt", "op": "gte", "value": "2021-06-01T19:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2021-06-02T19:30:00Z"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1400/03/12 AND «زمان امضا» < 1400/03/13",
+      "formatFa": "«زمان امضا» >= 1400/03/12 و «زمان امضا» < 1400/03/13"
+    },
+    {
+      "name": "the day whose midnight the clocks skipped (1400/01/02) and the day an hour longer (1400/06/30)",
+      "text": "signedAt = 1400/01/02 OR signedAt = 1400/06/30",
+      "condition": {
+        "any": [
+          {"all": [{"field": "signedAt", "op": "gte", "value": "2021-03-21T20:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2021-03-22T19:30:00Z"}]},
+          {"all": [{"field": "signedAt", "op": "gte", "value": "2021-09-20T19:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2021-09-21T20:30:00Z"}]}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "(«زمان امضا» >= 1400/01/02 AND «زمان امضا» < 1400/01/03) OR («زمان امضا» >= 1400/06/30 AND «زمان امضا» < 1400/06/31)",
+      "formatFa": "(«زمان امضا» >= 1400/01/02 و «زمان امضا» < 1400/01/03) یا («زمان امضا» >= 1400/06/30 و «زمان امضا» < 1400/06/31)"
+    },
+    {
+      "name": "a Tehran wall-clock time in a summer before 1401",
+      "text": "signedAt >= \"1400/03/12 00:15\"",
+      "condition": {"field": "signedAt", "op": "gte", "value": "2021-06-01T19:45:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= «2021-06-01T19:45:00Z»",
+      "formatFa": "«زمان امضا» >= «2021-06-01T19:45:00Z»"
+    },
+    {
+      "name": "today() and startOfMonth(1) when now is 00:15 of a summer day before 1401",
+      "now": "2021-06-01T19:45:00Z",
+      "text": "signedAt >= today() AND dueDate = today() AND signedAt < startOfMonth(1)",
+      "condition": {
+        "all": [
+          {"field": "signedAt", "op": "gte", "value": "2021-06-01T19:30:00Z"},
+          {"field": "dueDate", "op": "eq", "value": "2021-06-02"},
+          {"field": "signedAt", "op": "lt", "value": "2021-06-21T19:30:00Z"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1400/03/12 AND سررسید = 1400/03/12 AND «زمان امضا» < 1400/04/01",
+      "formatFa": "«زمان امضا» >= 1400/03/12 و سررسید = 1400/03/12 و «زمان امضا» < 1400/04/01"
+    },
+    {
+      "name": "a day before 1314 (Tehran's local mean time, +03:26 in whole minutes)",
+      "text": "signedAt = 1250/01/01",
+      "condition": {"all": [{"field": "signedAt", "op": "gte", "value": "1871-03-20T20:34:00Z"}, {"field": "signedAt", "op": "lt", "value": "1871-03-21T20:34:00Z"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1250/01/01 AND «زمان امضا» < 1250/01/02",
+      "formatFa": "«زمان امضا» >= 1250/01/01 و «زمان امضا» < 1250/01/02"
+    },
+    {
+      "name": "~ user.id on a text field reads back as user.id, ~ currentUser() on a field of several users",
+      "text": "fullName ~ user.id OR reviewers ~ currentUser() OR reviewers !~ user.id",
+      "condition": {
+        "any": [
+          {"field": "fullName", "op": "contains", "ref": "user.id"},
+          {"field": "reviewers", "op": "contains", "ref": "user.id"},
+          {"field": "reviewers", "op": "ncontains", "ref": "user.id"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ user.id OR بررسی‌کنندگان ~ currentUser() OR بررسی‌کنندگان !~ currentUser()",
+      "formatFa": "«نام و نام خانوادگی» ~ user.id یا بررسی‌کنندگان ~ currentUser() یا بررسی‌کنندگان !~ currentUser()"
+    },
+    {
+      "name": "a star written \\* in \"…\" is a star, not a wildcard of ~",
+      "text": "fullName ~ \"\\*VIP\" OR fullName ~ \"x\\**\" OR fullName ~ \"*x\\*\" OR fullName ~ \"\\*\"",
+      "condition": {
+        "any": [
+          {"field": "fullName", "op": "contains", "value": "*VIP"},
+          {"field": "fullName", "op": "startsWith", "value": "x*"},
+          {"field": "fullName", "op": "endsWith", "value": "x*"},
+          {"field": "fullName", "op": "contains", "value": "*"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ \"\\*VIP\" OR «نام و نام خانوادگی» ~ \"x\\**\" OR «نام و نام خانوادگی» ~ \"*x\\*\" OR «نام و نام خانوادگی» ~ \"\\*\"",
+      "formatFa": "«نام و نام خانوادگی» ~ \"\\*VIP\" یا «نام و نام خانوادگی» ~ \"x\\**\" یا «نام و نام خانوادگی» ~ \"*x\\*\" یا «نام و نام خانوادگی» ~ \"\\*\"",
+      "matches": []
+    },
+    {
+      "name": "format: stars of ConditionBuilder texts read back as the same condition",
+      "format": "«نام و نام خانوادگی» ~ \"\\*VIP\" AND «نام و نام خانوادگی» ~ \"\\**\" AND NOT «نام و نام خانوادگی» ~ \"*x\\*\" AND «نام و نام خانوادگی» !~ \"a\\\"b\\*\"",
+      "formatFa": "«نام و نام خانوادگی» ~ \"\\*VIP\" و «نام و نام خانوادگی» ~ \"\\**\" و نه «نام و نام خانوادگی» ~ \"*x\\*\" و «نام و نام خانوادگی» !~ \"a\\\"b\\*\"",
+      "formatCondition": {
+        "all": [
+          {"field": "fullName", "op": "contains", "value": "*VIP"},
+          {"field": "fullName", "op": "startsWith", "value": "*"},
+          {"not": {"field": "fullName", "op": "endsWith", "value": "x*"}},
+          {"field": "fullName", "op": "ncontains", "value": "a\"b*"}
+        ]
+      },
+      "formatKeys": "fullName ~ \"\\*VIP\" AND fullName ~ \"\\**\" AND NOT fullName ~ \"*x\\*\" AND fullName !~ \"a\\\"b\\*\""
+    },
+    {
+      "name": "days outside the Jalali years 1200–1600 are written as ISO days; long rolling windows in weeks",
+      "text": "dueDate >= -99999d AND dueDate <= today(99999) AND signedAt >= -99999w",
+      "condition": {
+        "all": [
+          {"field": "dueDate", "op": "gte", "value": "1753-02-16"},
+          {"field": "dueDate", "op": "lte", "value": "2300-09-15"},
+          {"field": "signedAt", "op": "withinLastDays", "value": 699993}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= 1753-02-16 AND سررسید <= 2300-09-15 AND «زمان امضا» >= -99999w",
+      "formatFa": "سررسید >= 1753-02-16 و سررسید <= 2300-09-15 و «زمان امضا» >= -99999w",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "error: relative dates and date functions beyond the years dates may name",
+      "text": "dueDate >= startOfYear(-1500) OR dueDate = endOfYear(8000) OR signedAt >= startOfMonth(99999) OR dueDate < -1500y OR signedAt >= -20000m",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "تاریخ «startOfYear(-1500)» بیش از حد دور است.", "start": 11, "end": 29},
+        {"message": "تاریخ «endOfYear(8000)» بیش از حد دور است.", "start": 43, "end": 58},
+        {"message": "تاریخ «startOfMonth(99999)» بیش از حد دور است.", "start": 74, "end": 93},
+        {"message": "تاریخ «-1500y» بیش از حد دور است.", "start": 107, "end": 113},
+        {"message": "تاریخ «-20000m» بیش از حد دور است.", "start": 129, "end": 136}
+      ]
+    },
+    {
+      "name": "error: a zoned instant beyond the years dates may name",
+      "text": "signedAt >= \"9999-12-31T23:59:59-23:59\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«زمان امضا» تاریخ است و «9999-12-31T23:59:59-23:59» تاریخ نیست؛ مثل 1404/07/15 بنویسید.", "start": 12, "end": 39}]
+    },
+    {
+      "name": "in a list written without spaces ',' between digits separates values",
+      "text": "amount IN (100,200,300) AND nationalCode IN (101,102)",
+      "condition": {
+        "all": [{"field": "amount", "op": "in", "value": [100, 200, 300]}, {"field": "nationalCode", "op": "in", "value": ["101", "102"]}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ IN (100, 200, 300) AND «کد ملی» IN («101», «102»)",
+      "formatFa": "مبلغ در (100، 200، 300) و «کد ملی» در («101»، «102»)",
+      "matches": []
+    },
+    {
+      "name": "in a list the Persian thousands separator still groups digits; outside it ',' does too",
+      "text": "مبلغ در (۷۵۰٬۰۰۰٬۰۰۰، 300000000) و مبلغ > 1,000",
+      "condition": {"all": [{"field": "amount", "op": "in", "value": [750000000, 300000000]}, {"field": "amount", "op": "gt", "value": 1000}]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ IN (750000000, 300000000) AND مبلغ > 1000",
+      "formatFa": "مبلغ در (750000000، 300000000) و مبلغ > 1000",
+      "matches": [0, 1]
+    },
+    {
+      "name": "in a list separated with '،' the ',' between digits groups thousands",
+      "text": "مبلغ در (750,000,000، 50,000,000)",
+      "condition": {"field": "amount", "op": "in", "value": [750000000, 50000000]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ IN (750000000, 50000000)",
+      "formatFa": "مبلغ در (750000000، 50000000)",
+      "matches": [0, 3]
+    },
+    {
+      "name": "error: thousands written with ',' in a list of numbers",
+      "text": "amount IN (1,500,000)",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «000» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.", "start": 17, "end": 20}]
+    },
+    {
+      "name": "quoted dates and numbers are trimmed of the spaces the lexer knows (U+FEFF included)",
+      "text": "dueDate = \"1404/07/15﻿\" AND amount = \"﻿500\"",
+      "condition": {"all": [{"field": "dueDate", "op": "eq", "value": "2025-10-07"}, {"field": "amount", "op": "eq", "value": 500}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1404/07/15 AND مبلغ = 500",
+      "formatFa": "سررسید = 1404/07/15 و مبلغ = 500",
+      "matches": []
+    },
+    {
+      "name": "error: a search text of U+FEFF only is empty",
+      "text": "fullName ~ \"*﻿*\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "متن جستجو خالی است.", "start": 11, "end": 16}]
+    },
+    {
+      "name": "U+0085 is no space of the language: a name keeps it",
+      "text": "officer = \"\u0085ali\u0085\"",
+      "condition": {"field": "officer", "op": "eq", "value": "\u0085ali\u0085"},
+      "sort": [],
+      "errors": [],
+      "names": [{"kind": "user", "text": "\u0085ali\u0085", "start": 10, "end": 17}],
+      "format": "کارشناس = «\u0085ali\u0085»",
+      "formatFa": "کارشناس = «\u0085ali\u0085»"
+    },
+    {
+      "name": "error: «did you mean» never names a field the person may not search on",
+      "text": "incme > 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "فیلد «incme» شناخته نیست.", "start": 0, "end": 5}]
+    },
+    {
+      "name": "error: İ compares as i on both sides",
+      "fields": "odd",
+      "text": "NOT İ",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "فیلد «İ» شناخته نیست؛ منظورتان «در» است؟", "start": 4, "end": 5},
+        {"message": "پس از «İ» عملگر لازم است (مثل = یا > یا IN).", "start": 5, "end": 5}
+      ]
+    },
+    {
+      "name": "texts: a text of spaces only is IS EMPTY",
+      "records": "texts",
+      "text": "fullName = « »",
+      "condition": {"field": "fullName", "op": "empty"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» IS EMPTY",
+      "formatFa": "«نام و نام خانوادگی» خالی است",
+      "matches": [0, 1, 4]
+    },
+    {
+      "name": "texts: != a text of spaces only is IS NOT EMPTY",
+      "records": "texts",
+      "text": "fullName != \" \"",
+      "condition": {"field": "fullName", "op": "notEmpty"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» IS NOT EMPTY",
+      "formatFa": "«نام و نام خانوادگی» خالی نیست",
+      "matches": [2, 3]
+    },
+    {
+      "name": "a blank quoted value of a person, group or option field is IS EMPTY, never a name to look up",
+      "text": "officer = «» OR team != \" \" OR status = «»",
+      "condition": {"any": [{"field": "officer", "op": "empty"}, {"field": "team", "op": "notEmpty"}, {"field": "status", "op": "empty"}]},
+      "sort": [],
+      "errors": [],
+      "format": "کارشناس IS EMPTY OR گروه IS NOT EMPTY OR وضعیت IS EMPTY",
+      "formatFa": "کارشناس خالی است یا گروه خالی نیست یا وضعیت خالی است",
+      "matches": [0, 1, 2, 4]
+    },
+    {
+      "name": "texts: a text field holding digits compares as text (leading zeros count)",
+      "records": "texts",
+      "text": "nationalCode = 12345679",
+      "condition": {"field": "nationalCode", "op": "eq", "value": "12345679"},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» = «12345679»",
+      "formatFa": "«کد ملی» = «12345679»",
+      "matches": [4]
+    },
+    {
+      "name": "texts: 1,500 in a text field is not 1500",
+      "records": "texts",
+      "text": "nationalCode = 1500 OR nationalCode IN (1500, 7)",
+      "condition": {"any": [{"field": "nationalCode", "op": "eq", "value": "1500"}, {"field": "nationalCode", "op": "in", "value": ["1500", "7"]}]},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» = «1500» OR «کد ملی» IN («1500», «7»)",
+      "formatFa": "«کد ملی» = «1500» یا «کد ملی» در («1500»، «7»)",
+      "matches": []
+    },
+    {
+      "name": "texts: dates written in a text field order as text",
+      "records": "texts",
+      "text": "nationalCode < «1404/07/15» OR nationalCode > «9/30/2025»",
+      "condition": {"any": [{"field": "nationalCode", "op": "lt", "value": "1404/07/15"}, {"field": "nationalCode", "op": "gt", "value": "9/30/2025"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» < «1404/07/15» OR «کد ملی» > «9/30/2025»",
+      "formatFa": "«کد ملی» < «1404/07/15» یا «کد ملی» > «9/30/2025»",
+      "matches": [0, 1, 3, 4]
+    },
+    {
+      "name": "the first day of 1700 in Tehran starts in 1699 (UTC) and reads back as that day",
+      "text": "signedAt = 1700-01-01",
+      "condition": {"all": [{"field": "signedAt", "op": "gte", "value": "1699-12-31T20:34:00Z"}, {"field": "signedAt", "op": "lt", "value": "1700-01-01T20:34:00Z"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1700-01-01 AND «زمان امضا» < 1700-01-02",
+      "formatFa": "«زمان امضا» >= 1700-01-01 و «زمان امضا» < 1700-01-02"
+    },
+    {
+      "name": "error: a zoned instant that falls before 1700 in UTC",
+      "text": "signedAt = \"1700-01-01T00:00:00+14:00\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«زمان امضا» تاریخ است و «1700-01-01T00:00:00+14:00» تاریخ نیست؛ مثل 1404/07/15 بنویسید.", "start": 11, "end": 38}]
+    },
+    {
+      "name": "error: a number beyond a decimal",
+      "text": "amount = 79228162514264337593543950336",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «79228162514264337593543950336» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 9, "end": 38}]
+    },
+    {
+      "name": "error: a quoted number beyond a decimal",
+      "text": "amount = \"100000000000000000000000000000\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «100000000000000000000000000000» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 9, "end": 41}]
+    },
+    {
+      "name": "error: a long number in BETWEEN and in a list",
+      "text": "amount BETWEEN 1 AND 100000000000000000000000000000 OR amount IN (100000000000000000000000000000, 5)",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "عدد «100000000000000000000000000000» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 21, "end": 51},
+        {"message": "عدد «100000000000000000000000000000» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 66, "end": 96}
+      ]
+    },
+    {
+      "name": "error: more significant digits than a browser number keeps",
+      "text": "amount = 9007199254740993",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «9007199254740993» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 9, "end": 25}]
+    },
+    {
+      "name": "large, small and long-written numbers within the bounds",
+      "text": "amount < 10,000,000,000,000,000 AND amount != 123456789012345 AND rate != 0.0000001 AND amount != 000000000000000000000000000000000001.500",
+      "condition": {
+        "all": [
+          {"field": "amount", "op": "lt", "value": 10000000000000000},
+          {"field": "amount", "op": "ne", "value": 123456789012345},
+          {"field": "rate", "op": "ne", "value": 0.0000001},
+          {"field": "amount", "op": "ne", "value": 1.5}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ < 10000000000000000 AND مبلغ != 123456789012345 AND نرخ != 0.0000001 AND مبلغ != 1.5",
+      "formatFa": "مبلغ < 10000000000000000 و مبلغ != 123456789012345 و نرخ != 0.0000001 و مبلغ != 1.5",
+      "matches": [0, 1, 2, 3]
+    },
+    {
+      "name": "format: numbers in plain notation",
+      "format": "مبلغ > 0.0000001 AND مبلغ < 7900000000000000000000000000 AND مبلغ != 12.5",
+      "formatFa": "مبلغ > 0.0000001 و مبلغ < 7900000000000000000000000000 و مبلغ != 12.5",
+      "formatCondition": {
+        "all": [
+          {"field": "amount", "op": "gt", "value": 1e-7},
+          {"field": "amount", "op": "lt", "value": 7.9e27},
+          {"field": "amount", "op": "ne", "value": "0012.50"}
+        ]
+      },
+      "formatKeys": "amount > 0.0000001 AND amount < 7900000000000000000000000000 AND amount != 12.5"
     },
     {
       "name": "format: ConditionBuilder conditions",
