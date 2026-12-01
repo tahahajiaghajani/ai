@@ -182,7 +182,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
                   draft_schema = coalesce(@schema, draft_schema), draft_rev = draft_rev + case when @schema is null then 0 else 1 end,
                   updated_at = now()
                 where id = @id returning draft_rev
-                """, new { id, newKey, title = input.Title?.Trim(), input.Description, input.Icon, input.Kind, schema = input.Schema is null ? null : new Jsonb(input.Schema) }, ct));
+                """, new { id, newKey, title = input.Title?.Trim(), input.Description, input.Icon, input.Kind, schema = new Jsonb(input.Schema) }, ct));
             if (input.Title is { } t && t.Trim() != form.Title) await securables.Rename(tx, form.SecurableId, t.Trim(), ct);
             await audit.Write(who, "form.updated", "form", id.ToString(),
                 new { key = newKey ?? form.Key, title = input.Title, draft = input.Schema is not null, rev }, form.WorkspaceId, tx, ct);

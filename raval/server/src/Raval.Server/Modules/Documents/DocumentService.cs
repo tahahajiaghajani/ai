@@ -456,7 +456,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                     """, new
                 {
                     name, setTitle = input.Title is not null, title = string.IsNullOrWhiteSpace(input.Title) ? null : input.Title.Trim(),
-                    metadata = metadata is null ? null : new Jsonb(metadata), tags, by = who.User?.Id, documentId,
+                    metadata = new Jsonb(metadata), tags, by = who.User?.Id, documentId,
                 }, ct));
                 if (name is not null && d.SecurableId is { } s) await securables.Rename(tx, s, name, ct);
                 await audit.Write(who, "documents.updated", "document", documentId.ToString(),
