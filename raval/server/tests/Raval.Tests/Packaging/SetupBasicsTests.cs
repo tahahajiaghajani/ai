@@ -68,6 +68,21 @@ public class InstallPathsTests
     }
 
     [Fact]
+    public void Program_folder_rules()
+    {
+        // setup gives the program folder its own permissions: never to a drive root or a folder others share
+        var system = new[] { P("Windows"), P("ProgramData"), P("Program Files"), P("Users", "admin") };
+        Assert.Contains("drive root", InstallPaths.ProgramDirProblem(Root, system));
+        Assert.Contains("system folder", InstallPaths.ProgramDirProblem(P("ProgramData"), system));
+        Assert.Contains("system folder", InstallPaths.ProgramDirProblem(P("Program Files"), system));
+        Assert.Contains("system folder", InstallPaths.ProgramDirProblem(P("Users"), system));
+        Assert.Contains("Windows folder", InstallPaths.ProgramDirProblem(P("Windows", "Raval"), system));
+        Assert.Null(InstallPaths.ProgramDirProblem(P("Program Files", "Raval"), system));
+        Assert.Null(InstallPaths.ProgramDirProblem(P("Raval"), system));
+        Assert.Null(InstallPaths.ProgramDirProblem(P("ProgramData", "Raval"), system));
+    }
+
+    [Fact]
     public void Paths_are_normalised()
     {
         var full = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "raval-data"));

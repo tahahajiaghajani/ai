@@ -11,8 +11,8 @@ namespace Raval.App.Install;
 [SupportedOSPlatform("windows")]
 internal static class WinAcl
 {
-    public const string Administrators = "S-1-5-32-544";
-    public const string LocalSystem = "S-1-5-18";
+    public const string Administrators = FolderAccess.Administrators;
+    public const string LocalSystem = FolderAccess.LocalSystem;
 
     private static string Icacls => Path.Combine(Environment.SystemDirectory, "icacls.exe");
 
@@ -47,6 +47,34 @@ internal static class WinAcl
     /// <summary>Removes every granted entry of the SID (and what was inherited from it below).</summary>
     public static void Revoke(string path, string sid, InstallLog log) =>
         Proc.Run(Icacls, [path, "/remove:g", $"*{sid}", "/Q"], log, new ProcOptions { Quiet = true });
+
+    /// <summary>The folder's permission entries (explicit and inherited, SIDs) and its owner, for <see cref="FolderAccess"/>.</summary>
+    public static (List<(string Sid, int Mask, bool Allow)> Rules, string? Owner) Describe(string dir)
+    {
+        var security = new DirectoryInfo(dir).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+        var rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+            .Select(r => (r.IdentityReference.Value, (int)r.FileSystemRights, r.AccessControlType == AccessControlType.Allow)).ToList();
+        return (rules, security.GetOwner(typeof(SecurityIdentifier))?.Value);
+    }
+
+    /// <summary>The program folder as under C:\Program Files: Administrators and SYSTEM change it, everyone else (the
+    /// services too, through Users) reads and runs it. Its owner becomes Administrators and everything inside only
+    /// inherits these entries (a file someone placed there before keeps no grant and no owner of its own).</summary>
+    public static void LockProgramFolder(string dir, InstallLog log)
+    {
+        Proc.Run(Icacls, [dir, "/setowner", $"*{Administrators}", "/Q"], log, new ProcOptions { Quiet = true });
+        // explicit entries anyone added go first; then nothing is inherited and only these three remain
+        Proc.Run(Icacls, [dir, "/reset", "/Q"], log, new ProcOptions { Quiet = true });
+        Proc.Run(Icacls, [dir, "/inheritance:r", "/grant:r", $"*{Administrators}:(OI)(CI)F", "/grant:r", $"*{LocalSystem}:(OI)(CI)F",
+            "/grant:r", $"*{FolderAccess.Users}:(OI)(CI)RX", "/Q"], log, new ProcOptions { Quiet = true });
+        if (!Directory.EnumerateFileSystemEntries(dir).Any()) return;
+        var inside = Path.Combine(dir, "*");
+        foreach (var args in new[] { new[] { inside, "/setowner", $"*{Administrators}", "/T", "/C", "/Q" }, [inside, "/reset", "/T", "/C", "/Q"] })
+        {
+            var r = Proc.Run(Icacls, args, log, new ProcOptions { Quiet = true, Check = false });
+            if (r.ExitCode != 0) log.Warn($"icacls {args[1]} did not reach every file in {dir} (exit code {r.ExitCode}): {r.Tail(3)}");
+        }
+    }
 
     /// <summary>The folder no longer inherits permissions from its parent (LockFolder ran on it).</summary>
     public static bool IsProtected(string dir) => new DirectoryInfo(dir).GetAccessControl().AreAccessRulesProtected;

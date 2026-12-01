@@ -67,21 +67,32 @@ internal static class InstallPaths
     /// <summary>Why <paramref name="fullPath"/> cannot be a data folder, or null when it can.</summary>
     public static string? DataDirProblem(string fullPath, IEnumerable<string> systemFolders, bool exists, bool empty, bool ours, bool ignoreCase = true)
     {
+        if (PlaceProblem("data folder", fullPath, systemFolders, ignoreCase) is { } problem) return problem;
+        if (exists && !empty && !ours)
+            return $"the data folder {fullPath} already holds other files: choose a new or empty folder (or one Raval already uses)";
+        return null;
+    }
+
+    /// <summary>Why <paramref name="fullPath"/> cannot be the program folder, or null: setup gives the program folder
+    /// permissions of its own, which must never land on a drive root or on a folder Windows and other programs use.</summary>
+    public static string? ProgramDirProblem(string fullPath, IEnumerable<string> systemFolders, bool ignoreCase = true) =>
+        PlaceProblem("program folder", fullPath, systemFolders, ignoreCase);
+
+    private static string? PlaceProblem(string what, string fullPath, IEnumerable<string> systemFolders, bool ignoreCase)
+    {
         var cmp = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         static string Trim(string p) => p.TrimEnd('\\', '/');
         var full = Trim(fullPath);
         var root = Trim(Path.GetPathRoot(fullPath) ?? "");
-        if (full.Length == 0 || full.Equals(root, cmp)) return $"the data folder must not be a drive root ({fullPath}): use a folder such as D:\\RavalData";
+        if (full.Length == 0 || full.Equals(root, cmp)) return $"the {what} must not be a drive root ({fullPath}): use a folder such as D:\\Raval{(what == "data folder" ? "Data" : "")}";
         foreach (var sys in systemFolders.Select(Trim).Where(s => s.Length > 0))
         {
             if (full.Equals(sys, cmp) || sys.StartsWith(full + Path.DirectorySeparatorChar, cmp) || sys.StartsWith(full + '/', cmp) || sys.StartsWith(full + '\\', cmp))
-                return $"the data folder must not be a system folder or contain one ({fullPath})";
+                return $"the {what} must not be a system folder or contain one ({fullPath})";
         }
         var windows = systemFolders.Select(Trim).FirstOrDefault(s => s.EndsWith("Windows", cmp));
         if (windows is not null && (full.StartsWith(windows + '\\', cmp) || full.StartsWith(windows + '/', cmp)))
-            return $"the data folder must not be inside the Windows folder ({fullPath})";
-        if (exists && !empty && !ours)
-            return $"the data folder {fullPath} already holds other files: choose a new or empty folder (or one Raval already uses)";
+            return $"the {what} must not be inside the Windows folder ({fullPath})";
         return null;
     }
 }

@@ -86,6 +86,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Info($"raval setup {AppInfo.Version} ({(o.Dev ? "development" : o.NoService ? "Windows, no services" : "Windows services")}): {o}");
         ResolvePaths();
         PrepareDataDir();
+        if (Windows) SecureProgramFolder();
         Load();
         if (Windows) StopRunning();
         ChooseNetwork();
@@ -113,6 +114,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (Windows && OperatingSystem.IsWindows())
         {
             if (!WinMachine.IsElevated()) throw new SetupException("run `raval setup` from an elevated prompt (Run as administrator)");
+            if (InstallPaths.ProgramDirProblem(_installDir, InstallPaths.SystemFolders()) is { } misplaced) throw new SetupException(misplaced);
             if (!File.Exists(ExePath)) throw new SetupException($"{ExePath} not found: --install-dir must be the program folder (raval.exe, pgsql\\, llama\\)");
             var bin = Path.Combine(_installDir, _names.PgsqlFolder, "bin");
             foreach (var exe in new[] { "postgres", "initdb", "pg_ctl", "pg_dump", "pg_restore" })
@@ -150,6 +152,25 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (File.Exists(errorFile)) File.Delete(errorFile);
         log.Open(Path.Combine(_dataDir, "logs", "setup.log"), $"raval setup {AppInfo.Version} - {DateTime.Now:yyyy-MM-dd HH:mm:ss} - {Environment.UserName}@{Environment.MachineName}");
         log.Info($"data folder {_dataDir}{(created ? " (new)" : "")}; program folder {_installDir}");
+    }
+
+    /// <summary>The program folder holds what the services run (raval.exe, PostgreSQL, llama.cpp) and goes on the machine
+    /// PATH, so only Administrators and SYSTEM may change it - before setup runs anything from it or registers it.
+    /// Under C:\Program Files that is inherited; a folder elsewhere (/DIR=D:\Raval) inherits the drive's permissions,
+    /// where every user may add files (a DLL there runs in the services, in this setup and, through PATH, in SYSTEM
+    /// services that look for a missing DLL).</summary>
+    private void SecureProgramFolder()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (rules, owner) = WinAcl.Describe(_installDir);
+        var problems = FolderAccess.ProgramFolderProblems(rules, owner, WinMachine.CurrentUserSid());
+        if (problems.Count == 0) return;
+        log.Info($"program folder {_installDir}: {string.Join("; ", problems)}; from now on only Administrators and SYSTEM may change it");
+        try { WinAcl.LockProgramFolder(_installDir, log); }
+        catch (SetupException e) { throw new SetupException($"the permissions of the program folder {_installDir} could not be set ({e.Message}): install into an NTFS folder, e.g. C:\\Program Files\\Raval"); }
+        var (after, afterOwner) = WinAcl.Describe(_installDir);
+        if (FolderAccess.ProgramFolderProblems(after, afterOwner, WinMachine.CurrentUserSid()) is { Count: > 0 } left)
+            throw new SetupException($"the program folder {_installDir} is still open to changes: {string.Join("; ", left)}");
     }
 
     private void Load()
