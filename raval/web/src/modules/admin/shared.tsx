@@ -105,6 +105,10 @@ export const UNIT_KIND_COLORS: Record<string, string> = { organization: "purple"
 export const GROUP_KINDS: Record<string, string> = { local: "محلی", dynamic: "پویا", ldap: "Active Directory" };
 export const GROUP_KIND_COLORS: Record<string, string> = { local: "blue", dynamic: "gold", ldap: "purple" };
 export const LANES: Record<string, string> = { engine: "موتور فرایند", ai: "هوش مصنوعی", ingest: "نمایه‌سازی اسناد", notify: "اعلان‌ها", reports: "گزارش‌ها", system: "سامانه" };
+/** Hardware profiles (server: HardwareProfile.Tiers), named as in docs/INSTALL_FA.md. */
+export const HARDWARE_TIERS: Record<string, string> = {
+  laptop: "لپ‌تاپ یا آزمایشی", small: "سرور کوچک", medium: "سرور متوسط", large: "سرور بزرگ", xlarge: "سرور خیلی بزرگ",
+};
 export const JOB_STATUS: Record<string, { label: string; color: string }> = {
   queued: { label: "در صف", color: "blue" },
   running: { label: "در حال اجرا", color: "processing" },
@@ -248,6 +252,7 @@ export function SettingsForm({ section, title, children, extra, onSaved, transfo
 }) {
   const [own] = Form.useForm();
   const form = external ?? own;
+  const qc = useQueryClient();
   const q = useQuery({ queryKey: ["settings", section], queryFn: () => api.get<any>(`/admin/settings/${section}`) });
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -256,9 +261,12 @@ export function SettingsForm({ section, title, children, extra, onSaved, transfo
   const save = async (values: any) => {
     setSaving(true);
     try {
+      // values the form does not show go back as read; the server keeps what only its own actions change
       const body = { ...q.data, ...(transformOut ? transformOut(values) : values) };
       const r = await api.put(`/admin/settings/${section}`, body);
       message.success("تنظیمات ذخیره شد.");
+      // the next save starts from what is stored now, not from the copy read when the form opened
+      qc.setQueryData(["settings", section], r);
       form.setFieldsValue(transformIn ? transformIn(r) : r);
       onSaved?.(r);
     } catch (e) {

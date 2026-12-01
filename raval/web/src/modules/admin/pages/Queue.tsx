@@ -50,9 +50,9 @@ function Lanes() {
             title: "",
             width: 110,
             render: (_, l: any) => l.paused ? (
-              <Button size="small" icon={<PlayCircleOutlined />} onClick={() => run(() => api.post(`/admin/queue/lanes/${l.lane}/resume`), "خط از سر گرفته شد.", () => refresh("queue-stats"))}>ادامه</Button>
+              <Button size="small" icon={<PlayCircleOutlined />} onClick={() => run(() => api.post(`/admin/queue/lanes/${l.lane}/resume`), "خط از سر گرفته شد.", () => refresh("queue-stats", "settings"))}>ادامه</Button>
             ) : (
-              <Popconfirm title="این خط متوقف شود؟ کارهای در حال اجرا تمام می‌شوند ولی کار تازه گرفته نمی‌شود." onConfirm={() => run(() => api.post(`/admin/queue/lanes/${l.lane}/pause`), "خط متوقف شد.", () => refresh("queue-stats"))}>
+              <Popconfirm title="این خط متوقف شود؟ کارهای در حال اجرا تمام می‌شوند ولی کار تازه گرفته نمی‌شود." onConfirm={() => run(() => api.post(`/admin/queue/lanes/${l.lane}/pause`), "خط متوقف شد.", () => refresh("queue-stats", "settings"))}>
                 <Button size="small" icon={<PauseCircleOutlined />}>توقف</Button>
               </Popconfirm>
             ),
