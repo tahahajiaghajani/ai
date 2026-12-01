@@ -83,8 +83,10 @@ public sealed record SchedulerSnapshot(
 /// <item>slots reserved for Interactive (at least one when the model has two or more);</item>
 /// <item>admission from memory pressure (High: Background waits; Critical: only Interactive; Bulk only when the
 /// governor allows bulk work), an adaptive concurrency limit (AIMD) below the configured slots;</item>
-/// <item>a bounded queue (busy with Retry-After), deadlines, cancellation that removes a waiting call or aborts a
-/// running one, fallback to the next provider, merged embedding batches, and queue position/ETA pushed to waiters.</item>
+/// <item>a bounded queue per model (busy with a jittered Retry-After) with fair admission when full — the newest call of
+/// a lower class, or of whoever holds clearly more places and recent answers than the newcomer, makes room — deadlines,
+/// cancellation that removes a waiting call or aborts a running one, fallback to the next provider, merged embedding
+/// batches, and queue position/ETA pushed to waiters.</item>
 /// </list>
 /// All state is guarded by one lock; executors run outside it.
 /// </summary>
@@ -184,6 +186,7 @@ internal sealed class AiScheduler : IDisposable
     {
         item.CallerToken.ThrowIfCancellationRequested();
         var wakes = new List<Action>(2);
+        var evicted = new List<WorkItem>(1);
         Exception? refused = null;
         lock (_gate)
         {
@@ -212,7 +215,14 @@ internal sealed class AiScheduler : IDisposable
                 }
             }
             if (refused is null && target.Waiting >= p.MaxQueue)
-                refused = Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+            {
+                // a full queue is not first come, first served: the newest call of whoever holds clearly more than the
+                // newcomer (places waiting plus calls served lately) makes room — so people refused before, or arriving
+                // late, are not locked out by those who resubmit at once or run several calls in parallel
+                if (Victim(target, item, now) is { } victim)
+                    Finish(victim, WorkOutcome.Rejected, Busy(target, victim, "صف هوش مصنوعی پر است؛ برای نوبت دیگران کمی بعد دوباره تلاش کنید."), now, evicted);
+                else refused = Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+            }
             if (refused is null)
             {
                 item.EnqueuedAt = item.WaitingSince = now;
@@ -226,6 +236,7 @@ internal sealed class AiScheduler : IDisposable
         }
         foreach (var w in wakes)
             try { w(); } catch (Exception e) { _log.LogWarning(e, "AI target wake-up failed"); }
+        Notify(evicted);
         if (refused is not null) throw refused;
         // outside the lock: the callback may run at once when the token is already cancelled
         item.CancelRegistration = item.Token.Register(static s => { var (sch, it) = ((AiScheduler, WorkItem))s!; sch.OnCancelled(it); }, (this, item));
@@ -243,7 +254,61 @@ internal sealed class AiScheduler : IDisposable
     {
         var wait = eta ?? EstimateIfAdded(target, item);
         var retry = Math.Clamp(wait, 3, 600);
+        // people refused together should not all come back in the same second (never sooner than the estimate)
+        retry = Math.Min(600, retry + (int)Math.Round(retry * 0.3 * Random.Shared.NextDouble()));
         return new AiBusyException(retry, message) { Extra = new { retryAfter = retry, eta = wait } };
+    }
+
+    /// <summary>Calls each flow started lately, halving every <see cref="ServedHalfLife"/>: who was served recently.</summary>
+    private readonly Dictionary<string, (double Value, DateTimeOffset At)> _served = new(StringComparer.Ordinal);
+    private DateTimeOffset _servedPruned = DateTimeOffset.MinValue;
+    internal static readonly TimeSpan ServedHalfLife = TimeSpan.FromMinutes(2);
+    /// <summary>How much more a flow must hold than a newcomer's to give up its newest waiting call for it.</summary>
+    internal const double FairShareMargin = 1.5;
+
+    private double Served(string flow, DateTimeOffset now) =>
+        _served.TryGetValue(flow, out var s) ? s.Value * Math.Pow(0.5, Math.Max(0, (now - s.At).TotalSeconds) / ServedHalfLife.TotalSeconds) : 0;
+
+    /// <summary>What a flow holds of a target: its calls waiting there plus the calls it was served lately.</summary>
+    private double Holding(SchedTarget t, string flow, DateTimeOffset now)
+    {
+        var waiting = 0;
+        foreach (var q in t.Queues) waiting += q.CountOf(flow);
+        return waiting + Served(flow, now);
+    }
+
+    /// <summary>
+    /// The call that makes room in a full queue for <paramref name="item"/>: the newest call of a lower class when there
+    /// is one (system and asynchronous work give way to people waiting on screen), else the newest call of the flow of the
+    /// same class that holds clearly more than the newcomer's — at least two more places waiting or calls served lately
+    /// (longest-queue drop, so a client that resubmits at once or runs several calls cannot keep the queue to itself, and
+    /// people refused earlier get in ahead of those served again and again). Null: the newcomer is refused.
+    /// </summary>
+    private WorkItem? Victim(SchedTarget t, WorkItem item, DateTimeOffset now)
+    {
+        for (var c = 3; c > item.Class; c--)
+        {
+            if (t.Queues[c].Count == 0) continue;
+            ClassQueue.FlowQueue? lower = null;
+            var most = double.MinValue;
+            foreach (var f in t.Queues[c].Flows)
+            {
+                var h = Holding(t, f.Key, now);
+                if (h > most) { most = h; lower = f; }
+            }
+            return lower?.Items.Last?.Value;
+        }
+        ClassQueue.FlowQueue? victim = null;
+        var threshold = Holding(t, item.Flow, now) + FairShareMargin;
+        foreach (var f in t.Queues[item.Class].Flows)
+        {
+            if (f.Key == item.Flow) continue;
+            var h = Holding(t, f.Key, now);
+            if (h < threshold) continue;
+            threshold = h;
+            victim = f;
+        }
+        return victim?.Items.Last?.Value;
     }
 
     /// <summary>The usable candidate with the least load inside the most preferred provider group (that has a
@@ -426,6 +491,7 @@ internal sealed class AiScheduler : IDisposable
             item.StartedAt = now;
             item.StartSeq = ++_seq;
             item.Attempts++;
+            if (item.Attempts == 1) _served[item.Flow] = (Served(item.Flow, now) + 1, now);
             _metrics.Waited(item.Class, now - item.WaitingSince);
             if (item.Priority == AiPriority.Bulk && (bulk || (now < _bulkLatchUntil && _resources.ActiveRequests <= 2)))
                 _bulkLatchUntil = now + SchedulerPolicy.BulkLatch;
@@ -673,6 +739,11 @@ internal sealed class AiScheduler : IDisposable
         lock (_gate)
         {
             var now = _time.GetUtcNow();
+            if (now - _servedPruned > TimeSpan.FromSeconds(30))
+            {
+                _servedPruned = now;
+                foreach (var flow in _served.Keys.Where(f => Served(f, now) < 0.01).ToList()) _served.Remove(flow);
+            }
             foreach (var t in _targets)
             {
                 if (t.Running == 0 && t.Limiter.Limit < t.Limiter.Capacity) t.Limiter.Reset();

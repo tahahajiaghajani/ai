@@ -278,6 +278,8 @@ internal sealed class ClassQueue
     public int Count { get; private set; }
     public IEnumerable<WorkItem> Items => _ring.SelectMany(f => f.Items);
     internal IReadOnlyList<FlowQueue> Flows => _ring;
+    /// <summary>Calls of one flow waiting in this class.</summary>
+    public int CountOf(string flow) => _flows.TryGetValue(flow, out var f) ? f.Items.Count : 0;
 
     public void Add(WorkItem item, bool front = false)
     {

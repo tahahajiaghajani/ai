@@ -53,6 +53,9 @@ internal sealed class GateExecutor : IWorkExecutor
     }
 
     public bool IsRunning(WorkItem item) => _gates.ContainsKey(item.Id);
+
+    /// <summary>Calls running now (single calls: one per batch).</summary>
+    public int RunningCount => _gates.Count;
 }
 
 public class SchedulerTests
@@ -311,6 +314,94 @@ public class SchedulerTests
         // an interactive call that would wait longer than allowed is refused at once
         _s.Policy = _s.Policy with { MaxQueuePerUser = 50, MaxInteractiveWaitSeconds = 5 };
         Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(4)));
+        _s.Dispose();
+    }
+
+    private static async Task<AiBusyException> Refusal(ChatWork w) =>
+        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Channel.Reader.ReadAllAsync()) { } });
+
+    [Fact]
+    public async Task AFullQueueMakesRoomForSomeoneWithNothingWaitingByDroppingFromTheLongestFlow()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 6, PerUserConcurrency = 1 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        // one person runs four questions at once, two others one each: the queue is full
+        var greedy = Enumerable.Range(0, 4).Select(_ => Chat(1)).ToList();
+        foreach (var w in greedy) _s.Enqueue(w);
+        var two = Chat(2);
+        var three = Chat(3);
+        _s.Enqueue(two);
+        _s.Enqueue(three);
+        Assert.Equal(6, _s.Waiting);
+        // someone with nothing waiting gets in: the newest call of the person holding the most places makes room
+        var newcomer = Chat(4);
+        _s.Enqueue(newcomer);
+        Assert.Equal(6, _s.Waiting);
+        Assert.False(newcomer.IsFinished);
+        Assert.True(greedy[3].IsFinished);
+        Assert.Equal(WorkOutcome.Rejected, greedy[3].Outcome);
+        Assert.InRange((await Refusal(greedy[3])).RetryAfterSeconds, 3, 600);
+        Assert.All(greedy.Take(3).Concat([two, three]), w => Assert.False(w.IsFinished));
+        // the person still holding three places loses the next one to another newcomer
+        var other = Chat(5);
+        _s.Enqueue(other);
+        Assert.True(greedy[2].IsFinished);
+        Assert.False(other.IsFinished);
+        // now nobody holds clearly more places than a person already waiting: their second call is refused
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(2)));
+        Assert.Equal(6, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AFullQueueGivesAPlaceToSomeoneNotServedLatelyOverPeopleServedAgainAndAgain()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 3, PerUserConcurrency = 1 };
+        Targets(Target(capacity: 1));
+        // persons 1-3 asked and were answered three times each in the last minutes
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        for (var round = 0; round < 3; round++)
+            for (var p = 1; p <= 3; p++)
+            {
+                var w = Chat(p);
+                _s.Enqueue(w);
+                await Wait.Until(() => w.IsFinished, what: "answered");
+                _time.Advance(TimeSpan.FromSeconds(5));
+            }
+        _exec.Immediate = null;
+        _s.Enqueue(Chat(0));
+        await Wait.Until(() => _s.Running == 1, what: "the model is busy");
+        // they ask again at once and fill the queue; then someone who was not served lately comes
+        var cycling = Enumerable.Range(1, 3).Select(p => Chat(p)).ToList();
+        foreach (var w in cycling) _s.Enqueue(w);
+        var late = Chat(4);
+        _s.Enqueue(late);
+        Assert.False(late.IsFinished);
+        Assert.Single(cycling, w => w.IsFinished && w.Outcome == WorkOutcome.Rejected);
+        Assert.Equal(3, _s.Waiting);
+        // between people served about as often, nobody is pushed out: the full queue refuses the newcomer
+        var again = cycling.First(w => w.IsFinished);
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(Array.IndexOf(Users, again.Caller.UserId!.Value))));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AFullQueueGivesWayToHigherClassesBeforeRefusingThem()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 2 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        var summaries = new[] { Chat(1, AiPriority.Background), Chat(1, AiPriority.Background) };
+        foreach (var w in summaries) _s.Enqueue(w);
+        // a person at the assistant is not refused because document summaries fill the queue
+        var ask = Chat(2);
+        _s.Enqueue(ask);
+        Assert.False(ask.IsFinished);
+        Assert.True(summaries[1].IsFinished);
+        Assert.Equal(WorkOutcome.Rejected, summaries[1].Outcome);
         _s.Dispose();
     }
 
