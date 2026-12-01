@@ -248,7 +248,12 @@ internal sealed class LlamaRuntime : BackgroundService
                         r.State = RoleState.Off;
                         r.Model = null;
                         r.Plan = null;
-                        r.Message = "مدلی برای این نقش فعال نیست.";
+                        r.Message = NoModel();
+                        Raise();
+                    }
+                    else if (r.Message != NoModel())
+                    {
+                        r.Message = NoModel();
                         Raise();
                     }
                     continue;
@@ -280,6 +285,9 @@ internal sealed class LlamaRuntime : BackgroundService
             if (start) await Start(r.Name, manual: false);
         }
     }
+
+    /// <summary>Why a role has no model (an unreadable models.json says so on the status page).</summary>
+    private string NoModel() => _registry.ManifestError ?? "مدلی برای این نقش فعال نیست.";
 
     /// <summary>Lazy load: a call waits for this role.</summary>
     public void EnsureStarted(string role)
@@ -363,7 +371,7 @@ internal sealed class LlamaRuntime : BackgroundService
         if (model is null)
         {
             r.State = RoleState.Off;
-            r.Message = "مدلی برای این نقش فعال نیست.";
+            r.Message = NoModel();
             Raise();
             return;
         }

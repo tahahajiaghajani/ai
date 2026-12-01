@@ -357,6 +357,38 @@ public class ModelRegistryTests : IDisposable
     }
 
     [Fact]
+    public async Task UnreadableManifestIsNeverOverwritten()
+    {
+        Directory.CreateDirectory(_options.ModelsDir);
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "qwen3-4b.gguf"), Model());
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "qwen3-1.7b.gguf"), Model());
+        // a hand edit with a Windows path: "\Q" is not a valid JSON escape
+        const string broken = """
+            { "models": [ { "name": "qwen3-4b", "file": "qwen\Qwen3-4B.gguf", "role": "chatLarge", "sha256": "ab12", "args": ["--jinja"], "active": true } ] }
+            """;
+        var path = Path.Combine(_options.ModelsDir, "models.json");
+        await File.WriteAllTextAsync(path, broken);
+
+        // the service start registers unlisted files: with an unreadable list every file would look unlisted
+        Assert.Equal(0, await _registry.RegisterUnlisted());
+        Assert.Equal(broken, await File.ReadAllTextAsync(path));
+        Assert.Contains("models.json", _registry.ManifestError);
+        Assert.Empty(_registry.UnlistedFiles());
+        Assert.Null(_registry.Active(ModelRoles.Chat));
+        var refused = await Assert.ThrowsAsync<ApiException>(() => _registry.Activate("qwen3-4b"));
+        Assert.Equal(409, refused.Status);
+        Assert.Contains("models.json", refused.Message);
+        Assert.Equal(broken, await File.ReadAllTextAsync(path));
+
+        // fixed by hand: read again
+        await File.WriteAllTextAsync(path, """{ "models": [ { "name": "qwen3-4b", "file": "qwen3-4b.gguf", "role": "chat", "active": true } ] }""");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+        Assert.Equal("qwen3-4b", _registry.Active(ModelRoles.Chat)?.Name);
+        Assert.Null(_registry.ManifestError);
+        Assert.Equal(1, await _registry.RegisterUnlisted());
+    }
+
+    [Fact]
     public async Task ManifestOfSetupIsAccepted()
     {
         // `raval setup` (models beside the installer), `raval models import` and the model pack write App/Cli/ModelsManifest's
@@ -383,6 +415,7 @@ public class LlamaRuntimeTests : IAsyncLifetime
     private readonly FakeResources _res = new();
     private readonly ManualTime _time = new();
     private FakeProcessHost _host = null!;
+    private HardwareProfile _profile = null!;
     private ModelRegistry _registry = null!;
     private AiSettingsCache _settings = null!;
     private LlamaRuntime _runtime = null!;
@@ -394,7 +427,7 @@ public class LlamaRuntimeTests : IAsyncLifetime
         Directory.CreateDirectory(Path.Combine(_dir, "llama", "cpu"));
         await File.WriteAllTextAsync(Path.Combine(_dir, "llama", "cpu", LlamaDevices.ExeName), "fake");
         GgufFiles.Write(Path.Combine(options.ModelsDir, "chat-a.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
-        var profile = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "small" } });
+        var profile = _profile = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "small" } });
         _registry = new ModelRegistry(options, null, profile.ModelTier);
         _settings = new AiSettingsCache(null!);
         _settings.Set(new AiSettings { PreloadChat = false, IdleUnloadMinutes = 5, UnloadIdleOnlyUnderPressure = true });
@@ -514,6 +547,39 @@ public class LlamaRuntimeTests : IAsyncLifetime
         Assert.Equal(cold.ContextPerSlot, again.ContextPerSlot);
         Assert.Equal(cold.Parallel, again.Parallel);
         Assert.Equal(cold.Warnings, again.Warnings);
+    }
+
+    [Fact]
+    public async Task UnreadableManifestAtStartIsKeptAndTheRolesSayWhy()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "raval-runtime-" + Guid.NewGuid().ToString("N"));
+        var options = new RavalOptions { DataDir = dir, Ai = { LlamaDir = Path.Combine(_dir, "llama"), BasePort = 33000 + Random.Shared.Next(0, 300) * 20 } };
+        GgufFiles.Write(Path.Combine(options.ModelsDir, "chat-a.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
+        var manifest = Path.Combine(options.ModelsDir, "models.json");
+        const string broken = """
+            { "models": [ { "name": "chat-a", "file": "models\chat-a.gguf", "role": "chat", "sha256": "ab12", "active": true } ] }
+            """;
+        await File.WriteAllTextAsync(manifest, broken);
+        var registry = new ModelRegistry(options, null, _profile.ModelTier);
+        var runtime = new LlamaRuntime(options, _profile, registry, _settings, _res, _host, _net.Factory(), _time, NullLogger<LlamaRuntime>.Instance);
+        try
+        {
+            await runtime.StartAsync(CancellationToken.None);
+            await Wait.Until(() => runtime.View(ModelRoles.Chat).Message?.Contains("models.json") == true, what: "the role says why it has no model");
+            Assert.Equal(RoleState.Off, runtime.View(ModelRoles.Chat).State);
+            Assert.Equal(broken, await File.ReadAllTextAsync(manifest)); // not rewritten from guesses
+
+            // fixed by hand: the service follows the file once it reads it again (the models page lists every 10 s)
+            await File.WriteAllTextAsync(manifest, """{ "models": [ { "name": "chat-a", "file": "chat-a.gguf", "role": "chat", "active": true } ] }""");
+            File.SetLastWriteTimeUtc(manifest, DateTime.UtcNow.AddSeconds(5));
+            Assert.Single(await registry.List());
+            await Wait.Until(() => runtime.View(ModelRoles.Chat).State == RoleState.Unloaded, what: "the role follows the fixed list");
+        }
+        finally
+        {
+            await runtime.StopAsync(CancellationToken.None);
+            try { Directory.Delete(dir, true); } catch { }
+        }
     }
 
     [Fact]

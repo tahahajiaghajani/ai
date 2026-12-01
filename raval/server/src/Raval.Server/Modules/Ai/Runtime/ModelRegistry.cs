@@ -138,6 +138,9 @@ public sealed partial class ModelRegistry
     public string Dir { get; }
     public string ManifestPath => Path.Combine(Dir, ManifestName);
     public event Action? Changed;
+    /// <summary>Why models.json could not be read (null when it was). While set, nothing is written to it.</summary>
+    public string? ManifestError => _manifestError;
+    private volatile string? _manifestError;
 
     [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,79}$")] private static partial Regex NameRegex();
     [GeneratedRegex(@"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase)] private static partial Regex ShardRegex();
@@ -185,6 +188,8 @@ public sealed partial class ModelRegistry
         try
         {
             LoadIfChanged();
+            // an unreadable models.json lists nothing we can trust: every file would look unlisted
+            if (_manifestError is not null) return [];
             return ScanFolder().Where(f => !_manifest.Models.Any(m => Same(m.File, f))).Select(Describe).ToList();
         }
         finally { _lock.Release(); }
@@ -259,6 +264,7 @@ public sealed partial class ModelRegistry
         var path = ManifestPath;
         var stamp = System.IO.File.Exists(path) ? System.IO.File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
         if (stamp == _manifestWrite && _manifestWrite != default) { RefreshStatus(); return; }
+        var previous = _manifestWrite;
         _manifestWrite = stamp;
         ModelsManifest manifest = new();
         if (stamp != DateTime.MinValue)
@@ -266,10 +272,14 @@ public sealed partial class ModelRegistry
             try { manifest = JsonSerializer.Deserialize<ModelsManifest>(System.IO.File.ReadAllText(path), FileJson) ?? new(); }
             catch (Exception e)
             {
-                _log?.LogError(e, "models.json could not be read; keeping the last good list");
+                // keep the last good list (empty at start-up) and never write over the file: it holds the roles, the
+                // active choices, the installer's SHA-256 values and arguments the administrator has to fix, not lose
+                _manifestError = "فایل فهرست مدل‌ها (models.json) خوانده نشد؛ تا آن را درست نکنید چیزی در آن نوشته نمی‌شود. " + e.Message;
+                _log?.LogError(e, "models.json could not be read; keeping the last good list and writing nothing until it is fixed");
                 return;
             }
         }
+        _manifestError = null;
         // only files inside the models folder (a hand-edited "../" never reaches the rest of the disk)
         var root = Path.GetFullPath(Dir) + Path.DirectorySeparatorChar;
         manifest.Models = manifest.Models.Where(m => !string.IsNullOrWhiteSpace(m.File)
@@ -288,7 +298,16 @@ public sealed partial class ModelRegistry
             foreach (var extra in g.Where(m => m.Active).Skip(1)) extra.Active = false;
         _manifest = manifest;
         RefreshStatus();
+        // written by someone else since we last read it (a hand edit, `raval models import`, a file fixed after an
+        // error): the runtime follows it as it follows our own changes
+        if (stamp != DateTime.MinValue && previous != default) RaiseChanged();
     }
+
+    private void RaiseChanged() => _ = Task.Run(() =>
+    {
+        try { Changed?.Invoke(); }
+        catch (Exception e) { _log?.LogWarning(e, "models change listener failed"); }
+    });
 
     /// <summary>Fills missing facts (size, GGUF header) and the status of each entry.</summary>
     private void RefreshStatus()
@@ -342,12 +361,14 @@ public sealed partial class ModelRegistry
 
     private void TrySave()
     {
+        if (_manifestError is not null) return;
         try { Save(); }
         catch (Exception e) { _log?.LogWarning(e, "models.json could not be written"); }
     }
 
     private void Save()
     {
+        if (_manifestError is { } unreadable) throw ApiException.Conflict(unreadable, "models_manifest_unreadable");
         Directory.CreateDirectory(Dir);
         var copy = new ModelsManifest
         {
@@ -372,6 +393,7 @@ public sealed partial class ModelRegistry
         try
         {
             LoadIfChanged();
+            if (_manifestError is { } unreadable) throw ApiException.Conflict(unreadable, "models_manifest_unreadable");
             result = change();
             Save();
         }

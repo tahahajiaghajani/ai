@@ -76,6 +76,7 @@ internal static class AiAdminEndpoints
             return Results.Ok(new
             {
                 dir = registry.Dir,
+                manifestError = registry.ManifestError,
                 profileTier = profile.ModelTier,
                 models = models.Select(m => new
                 {
