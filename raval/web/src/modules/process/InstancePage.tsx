@@ -12,7 +12,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { BpmnViewerView } from "./bpmn/bpmn";
 import { useKartableLive, type InstanceDetail } from "./api";
-import { AttachmentList, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt, ltrText } from "./shared";
 
 const json = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
 
@@ -93,7 +93,7 @@ export function InstancePage() {
   return (
     <div className="page">
       <PageHeader
-        title={<>پروندهٔ <span className="num">{i.number ?? "—"}</span> <StatusTag status={i.status} /> <SlaTag status={i.slaStatus} dueAt={live ? i.dueAt : null} /></>}
+        title={<>پروندهٔ <CaseNumber value={i.number} /> <StatusTag status={i.status} /> <SlaTag status={i.slaStatus} dueAt={live ? i.dueAt : null} /></>}
         subtitle={<>{i.process.name}{i.title && i.title !== i.process.name ? ` · ${i.title}` : ""} · نسخهٔ {i.version}</>}
         actions={
           <>
@@ -185,14 +185,14 @@ export function InstancePage() {
               ...(i.dueAt ? [{ key: "d", label: "مهلت پرونده", children: <DateText value={i.dueAt} /> }] : []),
               ...(i.businessKey ? [{ key: "b", label: "شناسهٔ کسب‌وکار", children: <span className="ltr">{i.businessKey}</span> }] : []),
               ...(d.activeNodes.length ? [{ key: "c", label: "مرحلهٔ جاری", children: d.activeNodes.map((n) => <Tag key={n} color="blue">{nodeNames[n] ?? n}</Tag>) }] : []),
-              ...(d.parent ? [{ key: "parent", label: "پروندهٔ مادر", children: <a onClick={() => nav(`/instances/${d.parent!.id}`)}>{d.parent.processName} · {d.parent.number}</a> }] : []),
+              ...(d.parent ? [{ key: "parent", label: "پروندهٔ مادر", children: <a onClick={() => nav(`/instances/${d.parent!.id}`)}>{d.parent.processName} · <CaseNumber value={d.parent.number} /></a> }] : []),
             ]} />
           </Card>
           {d.children.length > 0 && (
             <Card size="small" title="پرونده‌های فرعی" style={{ marginTop: 12 }}>
               {d.children.map((c) => (
                 <div key={c.id} style={{ marginBottom: 6 }}>
-                  <a onClick={() => nav(`/instances/${c.id}`)}>{c.processName} · <span className="num">{c.number}</span></a> <StatusTag status={c.status} />
+                  <a onClick={() => nav(`/instances/${c.id}`)}>{c.processName} · <CaseNumber value={c.number} /></a> <StatusTag status={c.status} />
                 </div>
               ))}
             </Card>
@@ -222,7 +222,7 @@ export function InstancePage() {
       {dialog === "migrate" && (
         <MigrateDialog instanceId={id!} processId={i.process.id} current={i.version} versions={d.versions} nodeNames={nodeNames} onClose={() => setDialog(null)} onDone={refresh} />
       )}
-      {perm && <PermissionsPanel securableId={perm} open onClose={() => setPerm(null)} title={`دسترسی‌های پروندهٔ ${i.number ?? ""}`} />}
+      {perm && <PermissionsPanel securableId={perm} open onClose={() => setPerm(null)} title={`دسترسی‌های پروندهٔ ${ltrText(i.number)}`} />}
     </div>
   );
 }

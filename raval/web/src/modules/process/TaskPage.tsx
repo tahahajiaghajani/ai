@@ -14,7 +14,7 @@ import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/
 import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { useKartableLive, type Outcome, type TaskDetail } from "./api";
-import { AttachmentList, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
 
 type Dialog = null | "forward" | "cc" | "delegate" | "return" | "info" | "reassign" | "comment" | { outcome: Outcome };
 
@@ -108,7 +108,7 @@ export function TaskPage() {
     <div className="page">
       <PageHeader
         title={<>{t.name} <TaskStatusTag status={t.status} /> {t.kind !== "user" && <Tag>{TASK_KIND[t.kind] ?? t.kind}</Tag>}</>}
-        subtitle={<a onClick={() => nav(`/instances/${d.instance.id}`)}>{d.instance.process.name} · پروندهٔ <span className="num">{d.instance.number}</span>{d.instance.title && d.instance.title !== d.instance.process.name ? ` · ${d.instance.title}` : ""}</a>}
+        subtitle={<a onClick={() => nav(`/instances/${d.instance.id}`)}>{d.instance.process.name} · پروندهٔ <CaseNumber value={d.instance.number} />{d.instance.title && d.instance.title !== d.instance.process.name ? ` · ${d.instance.title}` : ""}</a>}
         actions={
           <>
             {d.actions.claim && <Button type="primary" loading={busy} onClick={() => run(() => api.post(`/tasks/${id}/claim`), "کار برداشته شد.")}>برداشتن کار</Button>}
@@ -172,7 +172,7 @@ export function TaskPage() {
         <Col xs={24} lg={8}>
           <Card size="small" title="مشخصات">
             <Descriptions column={1} size="small" items={[
-              { key: "s", label: "پرونده", children: <><StatusTag status={d.instance.status} /> <span className="num">{d.instance.number}</span></> },
+              { key: "s", label: "پرونده", children: <><StatusTag status={d.instance.status} /> <CaseNumber value={d.instance.number} /></> },
               { key: "a", label: "انجام‌دهنده", children: t.names?.assignee ?? (t.candidates.length ? t.candidates.map((c) => <Tag key={c.type + c.id}>{c.name}</Tag>) : "—") },
               ...(t.names?.delegatedFrom ? [{ key: "df", label: "به جانشینی از", children: t.names.delegatedFrom }] : []),
               { key: "d", label: "مهلت", children: t.dueAt ? <><DateText value={t.dueAt} /> <SlaTag status={t.slaStatus} /></> : "—" },

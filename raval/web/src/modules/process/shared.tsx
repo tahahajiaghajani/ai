@@ -45,6 +45,18 @@ export const NODE_LABEL: Record<string, string> = {
   intermediateCatchEvent: "انتظار", intermediateThrowEvent: "ارسال رویداد", boundaryEvent: "رویداد مرزی", task: "کار",
 };
 
+/**
+ * A case number (1405-00042, LN-1405-00042) inside Persian text. Digits after Persian letters count as Arabic numbers in
+ * the bidi algorithm and the hyphen does not join them, so without isolation the parts swap places (00042-1405).
+ */
+export function CaseNumber({ value, fallback = "—" }: { value?: string | null; fallback?: ReactNode }) {
+  if (!value) return <>{fallback}</>;
+  return <bdi dir="ltr" className="num">{value}</bdi>;
+}
+
+/** The same isolation for plain-text strings (titles, toasts): LRI … PDI around the code. */
+export const ltrText = (value?: string | null) => (value ? `⁦${value}⁩` : "");
+
 export function StatusTag({ status }: { status: string }) {
   const s = INSTANCE_STATUS[status] ?? { label: status, color: "default" };
   return <Tag color={s.color}>{s.label}</Tag>;

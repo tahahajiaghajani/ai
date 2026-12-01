@@ -8,7 +8,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { processApi, useKartableLive } from "./api";
-import { DateText, INSTANCE_STATUS, SLA, SlaTag, StatusTag } from "./shared";
+import { CaseNumber, DateText, INSTANCE_STATUS, SLA, SlaTag, StatusTag } from "./shared";
 import { StartMenu } from "./KartablePage";
 
 export interface InstanceListItem {
@@ -108,7 +108,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
           showTotal: (t) => `${faNum(t)} پرونده`, onChange: (p) => set("page", String(p)),
         }}
         columns={[
-          { title: "شماره", key: "n", render: (r) => <span className="num">{r.number ?? "—"}</span> },
+          { title: "شماره", key: "n", render: (r) => <CaseNumber value={r.number} /> },
           { title: "عنوان", key: "t", render: (r) => <>{r.title ?? r.processName}{r.incidents > 0 && <Badge count={r.incidents} size="small" style={{ marginInlineStart: 6 }} title="خطای حل‌نشده" />}</> },
           ...(fixedProcess ? [] : [{ title: "فرایند", key: "p", render: (r: InstanceListItem) => r.processName }]),
           { title: "وضعیت", key: "s", render: (r) => <StatusTag status={r.status} /> },

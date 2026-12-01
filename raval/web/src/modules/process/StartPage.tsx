@@ -8,6 +8,7 @@ import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import type { FieldStates, FormSchema } from "@/components/forms/schema";
+import { CaseNumber } from "./shared";
 
 interface StartInfo {
   id: string;
@@ -94,7 +95,7 @@ export function StartPage() {
       });
       qc.invalidateQueries({ queryKey: ["kartable"] });
       qc.invalidateQueries({ queryKey: ["instances"] });
-      message.success(`پروندهٔ ${r.number ?? ""} آغاز شد.`);
+      message.success(r.number ? <>پروندهٔ <CaseNumber value={r.number} /> آغاز شد.</> : "پرونده آغاز شد.");
       nav(r.taskId ? `/tasks/${r.taskId}` : `/instances/${r.instanceId}`, { replace: true });
     } catch (e) {
       if (e instanceof ApiError && e.errors) setErrors(Object.fromEntries(Object.entries(e.errors).map(([k, v]) => [k, v.join(" ")])));

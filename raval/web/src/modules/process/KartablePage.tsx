@@ -11,7 +11,7 @@ import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { formatJalali } from "@/lib/jalali";
 import { processApi, useKartable, useKartableCounts, useKartableLive, type TaskListItem } from "./api";
-import { DateText, SlaTag, StatusTag, TASK_KIND } from "./shared";
+import { CaseNumber, DateText, SlaTag, StatusTag, TASK_KIND } from "./shared";
 
 const FOLDERS = [
   { key: "current", label: "کارتابل جاری" },
@@ -88,7 +88,7 @@ export function KartablePage() {
     {
       title: "پرونده", key: "case", render: (t: TaskListItem) => (
         <div>
-          <div>{t.processName} · <span className="num">{t.number}</span></div>
+          <div>{t.processName} · <CaseNumber value={t.number} /></div>
           {t.title && t.title !== t.processName && <div className="muted" style={{ fontSize: 12 }}>{t.title}</div>}
         </div>
       ),
@@ -101,7 +101,7 @@ export function KartablePage() {
   ];
 
   const followColumns = [
-    { title: "شماره", key: "n", render: (r: any) => <a onClick={() => nav(`/instances/${r.instanceId}`)} className="num">{r.number}</a> },
+    { title: "شماره", key: "n", render: (r: any) => <a onClick={() => nav(`/instances/${r.instanceId}`)}><CaseNumber value={r.number} /></a> },
     { title: "پرونده", key: "t", render: (r: any) => <><div>{r.processName}</div><div className="muted" style={{ fontSize: 12 }}>{r.title}</div></> },
     { title: "مرحلهٔ جاری", key: "s", render: (r: any) => r.currentSteps ? <>{r.currentSteps}<div className="muted" style={{ fontSize: 12 }}>{r.currentAssignees}</div></> : <span className="muted">{r.endReason ?? "—"}</span> },
     { title: "وضعیت", key: "st", render: (r: any) => <><StatusTag status={r.status} /><SlaTag status={r.slaStatus} dueAt={r.status === "active" ? r.dueAt : null} /></> },
@@ -127,12 +127,12 @@ export function KartablePage() {
           if (!r.readAt) await api.post(`/kartable/cc/${r.id}/read`);
           qc.invalidateQueries({ queryKey: ["kartable"] });
           nav(r.taskId ? `/tasks/${r.taskId}` : `/instances/${r.instanceId}`);
-        }}>{r.taskName ?? r.title ?? r.number}</a>
+        }}>{r.taskName ?? r.title ?? <CaseNumber value={r.number} />}</a>
       ),
     },
     { title: "از", dataIndex: "fromName", key: "f" },
     { title: "هامش", dataIndex: "note", key: "n" },
-    { title: "پرونده", key: "c", render: (r: any) => <>{r.processName} · <span className="num">{r.number}</span></> },
+    { title: "پرونده", key: "c", render: (r: any) => <>{r.processName} · <CaseNumber value={r.number} /></> },
     { title: "زمان", key: "z", render: (r: any) => <DateText value={r.createdAt} /> },
   ];
 
