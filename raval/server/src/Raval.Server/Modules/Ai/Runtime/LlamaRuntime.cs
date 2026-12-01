@@ -370,9 +370,11 @@ internal sealed class LlamaRuntime : BackgroundService
         var s = _settings.Current;
         var others = _roles.Where(o => o != r && o.State is RoleState.Ready or RoleState.Loading).Sum(o => o.Plan?.EstimatedVramMb ?? 0);
         var port = FindPort(ModelRoles.Index(r.Name));
+        // free memory read now: a restart or model switch kills the old process just before this, and the resource
+        // governor's last sample (every 2 s) would still count that process's weights and KV cache as used
         var plan = LaunchPlanner.Plan(new PlanInput(r.Name, model, _registry.PathOf(model), _profile, _builds,
             new RuntimeOverrides(s.Backend, s.GpuLayers, s.Slots, s.ContextPerSlot, s.Threads, s.ExtraArgs), port, Tokens.New(),
-            Math.Max(256, _resources.AvailableRamMb), others));
+            Math.Max(256, _resources.ReadAvailableRamMb()), others));
         r.Model = model;
         r.Plan = plan;
         if (!plan.Ok)

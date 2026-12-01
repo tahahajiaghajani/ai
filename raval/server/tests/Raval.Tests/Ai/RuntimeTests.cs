@@ -492,6 +492,31 @@ public class LlamaRuntimeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RestartPlansWithTheMemoryTheOldProcessFreed()
+    {
+        // a model whose 2 × 8192 context needs about 4.3 GB of KV cache: it fits 8 GB free, not 8 GB minus itself
+        GgufFiles.Write(Path.Combine(_registry.Dir, "chat-kv.gguf"), "qwen3", layers: 64, ctx: 32768, embedding: 4096, heads: 32, kvHeads: 8, padding: 1024);
+        await _registry.RegisterExisting("chat-kv.gguf", new ModelImport("chat-kv", null, "chat", null, null, null, null, true));
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).Model?.Name == "chat-kv", what: "chat-kv picked");
+        // the machine: 8 GB free less what the running llama-servers hold; the governor samples it every 2 s
+        _res.FreshRam = () => 8_000 - _host.Processes.Values.Where(p => !p.HasExited).Sum(p => p.Plan.EstimatedRamMb);
+        _res.AvailableRamMb = 8_000;
+        await Ready();
+        var cold = _host.Started.Last();
+        Assert.Equal(8192, cold.ContextPerSlot);
+        Assert.Equal(2, cold.Parallel);
+
+        // the last sample was taken while the model ran; the restart plans right after the old process exited
+        _res.AvailableRamMb = 8_000 - cold.EstimatedRamMb;
+        await _runtime.Restart(ModelRoles.Chat);
+        var again = _host.Started.Last();
+        Assert.NotSame(cold, again);
+        Assert.Equal(cold.ContextPerSlot, again.ContextPerSlot);
+        Assert.Equal(cold.Parallel, again.Parallel);
+        Assert.Equal(cold.Warnings, again.Warnings);
+    }
+
+    [Fact]
     public async Task SwitchingTheActiveModelRestartsTheRole()
     {
         await Ready();

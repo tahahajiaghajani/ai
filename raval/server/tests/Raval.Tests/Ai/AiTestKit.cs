@@ -245,7 +245,11 @@ public sealed class FakeResources : IAiResources
     }
     public bool BulkMayRun { get; set; } = true;
     public int ActiveRequests { get; set; }
+    /// <summary>The governor's last sample (may be older than the last process exit).</summary>
     public long AvailableRamMb { get; set; } = 12_000;
+    /// <summary>What a reading taken now returns (default: the sample).</summary>
+    public Func<long>? FreshRam { get; set; }
+    public long ReadAvailableRamMb() => FreshRam?.Invoke() ?? AvailableRamMb;
     public Task Refresh(CancellationToken ct = default) => Task.CompletedTask;
     public event Action<Pressure, Pressure>? PressureChanged;
 }

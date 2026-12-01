@@ -14,7 +14,11 @@ public interface IAiResources
     bool BulkMayRun { get; }
     /// <summary>API requests of people in flight right now.</summary>
     int ActiveRequests { get; }
+    /// <summary>Free RAM (MB) as last sampled (every 2 s) — for display.</summary>
     long AvailableRamMb { get; }
+    /// <summary>Free RAM (MB) read now. A model launch plans with this: right after a llama-server ended (restart,
+    /// model switch) the last sample may still count that process's memory as used.</summary>
+    long ReadAvailableRamMb();
     Task Refresh(CancellationToken ct = default);
     event Action<Pressure, Pressure>? PressureChanged;
 }
@@ -34,6 +38,7 @@ internal sealed class GovernorResources : IAiResources, IDisposable
     public bool BulkMayRun => _bulk;
     public int ActiveRequests => _governor.ActiveRequests;
     public long AvailableRamMb => _governor.Current.AvailableRamMb > 0 ? _governor.Current.AvailableRamMb : Memory.Read().AvailableMb;
+    public long ReadAvailableRamMb() => Memory.Read().AvailableMb is > 0 and var now ? now : AvailableRamMb;
     public event Action<Pressure, Pressure>? PressureChanged;
 
     private void OnChanged(Pressure from, Pressure to) => PressureChanged?.Invoke(from, to);
