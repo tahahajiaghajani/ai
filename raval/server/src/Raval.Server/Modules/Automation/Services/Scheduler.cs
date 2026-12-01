@@ -146,7 +146,14 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
                     new JsonObject { ["slot"] = slot.ToString("O", CultureInfo.InvariantCulture) }, null, 1), s, counter, ct) is { Queued: true })
                 created++;
         if (records.Count < Math.Clamp(s.ScheduleBatch, 1, 5000))
-            await c.ExecuteAsync(tx.Cmd("update auto.rules set next_run_at = @next, last_error = null, last_error_at = null where id = @id", new { id, next }, ct));
+        {
+            // fields the form no longer has are false in the SQL above (as in a run): the rules list says so
+            var warning = RuleContext.MissingFieldsWarning(effective, current, _ => null);
+            await c.ExecuteAsync(tx.Cmd("""
+                update auto.rules set next_run_at = @next, last_error = @warning, last_error_at = case when @warning::text is null then null else now() end
+                where id = @id
+                """, new { id, next, warning }, ct));
+        }
         return created;
     }, ct);
 }

@@ -177,7 +177,8 @@ public sealed partial class RuleContext
         return Field(name) is { } f && !Invisible(f) ? Conditional(f, Data[name]) : null;
     }
 
-    /// <summary>Leaves over fields the identity may not read become "false" (the SQL side does the same for an unknown field).</summary>
+    /// <summary>Leaves over fields the identity may not read, or that the form no longer has, become "false" — as a
+    /// schedule's SQL reads them (an unknown field is false there), so events and schedules decide alike.</summary>
     public JsonNode? Prepare(JsonNode? condition)
     {
         if (condition is null || Condition.IsEmpty(condition)) return null;
@@ -186,16 +187,42 @@ public sealed partial class RuleContext
 
     private static readonly JsonObject False = new() { ["not"] = new JsonObject { ["all"] = new JsonArray() } };
 
+    /// <summary>The field key a condition leaf reads (previous.x and changed.x read x; null: a system value or a reference).</summary>
+    private static string? LeafKey(string name)
+    {
+        if (name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal)) return null;
+        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
+            : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
+        return key.Length == 0 || key.StartsWith('$') ? null : key;
+    }
+
     private JsonNode? Hide(JsonNode? c)
     {
         if (c is not JsonObject o) return c?.DeepClone();
         if (o["all"] is JsonArray all) return new JsonObject { ["all"] = new JsonArray(all.Select(Hide).ToArray()) };
         if (o["any"] is JsonArray any) return new JsonObject { ["any"] = new JsonArray(any.Select(Hide).ToArray()) };
         if (o.ContainsKey("not")) return new JsonObject { ["not"] = Hide(o["not"]) };
-        var name = Js.Str(o, "field") ?? "";
-        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
-            : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
+        if (LeafKey(Js.Str(o, "field") ?? "") is not { } key) return o.DeepClone();
+        if (Current.Field(key) is null) return False.DeepClone(); // removed from the form since the rule was saved
         return Field(key) is { } f && Invisible(f) ? False.DeepClone() : o.DeepClone();
+    }
+
+    /// <summary>The rule-level warning when the condition names fields the form (its current version) no longer has —
+    /// their leaves are false — or null.</summary>
+    public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current, Func<string, string?> label)
+    {
+        var missing = new List<string>();
+        void Walk(JsonNode? c)
+        {
+            if (c is not JsonObject o) return;
+            if (o["all"] is JsonArray all) { foreach (var x in all) Walk(x); return; }
+            if (o["any"] is JsonArray any) { foreach (var x in any) Walk(x); return; }
+            if (o.ContainsKey("not")) { Walk(o["not"]); return; }
+            if (LeafKey(Js.Str(o, "field") ?? "") is { } key && current.Field(key) is null && !missing.Contains(key)) missing.Add(key);
+        }
+        Walk(condition);
+        return missing.Count == 0 ? null
+            : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{label(k) ?? k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
     }
 
     public bool Matches(JsonNode? condition) =>

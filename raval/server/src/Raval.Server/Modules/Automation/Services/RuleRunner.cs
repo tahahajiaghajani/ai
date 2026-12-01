@@ -190,6 +190,7 @@ public sealed class RuleRunner(
         var x = new Exec { Dry = false, RunId = run.Id, Depth = run.Depth, Rule = rule };
         RuleContext? ctx = null;
         Outcome? skipped = null;
+        string? missing = null;
         try
         {
             await db.Tx(async (c, tx) =>
@@ -203,6 +204,9 @@ public sealed class RuleRunner(
                     return;
                 }
                 ctx = await Context(tx, rule, form, current, row, who, ev, ct);
+                // fields the form no longer has read as false (as in a schedule's SQL): the rules list says so
+                var c0 = ctx;
+                missing = RuleContext.MissingFieldsWarning(condition, current, k => c0.Field(k)?.Label);
                 // the event as the identity may know it: not a change of fields hidden from it
                 if (ctx.TriggerHidden(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
                 if (Matches(ctx, condition) is not { } matched) { skipped = new Outcome("failed", null, BadCondition, []); return; }
@@ -218,6 +222,7 @@ public sealed class RuleRunner(
             return new Outcome("failed", null, f.Message, x.Ordered());
         }
         if (skipped is { Error: BadCondition }) await conditions.Flag(rule.Id, BadCondition, ct);
+        else if (missing is not null) await conditions.Flag(rule.Id, missing, ct);
         if (skipped is not null) return skipped;
         try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "automation: live push failed"); }
         await External(ctx!, x, ct);

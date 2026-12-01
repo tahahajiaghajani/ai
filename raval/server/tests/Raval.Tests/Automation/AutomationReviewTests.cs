@@ -740,4 +740,71 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.True(after.Next > DateTime.UtcNow);
         Assert.Equal(Raval.Modules.Automation.Services.RuleRunner.BadCondition, after.Error);
     }
+
+    // ------------------------------------------------------------------------------------------ fields removed from the form
+
+    /// <summary>
+    /// After a field is removed from the form, a condition naming it was evaluated differently by event runs (in memory:
+    /// the value is null, so "ne"/"nin"/"empty" held for every record) and by schedules (ConditionSql: an unknown field is
+    /// false) — the same rule logic acted on a record in one path and skipped it in the other, and nothing flagged the rule.
+    /// </summary>
+    [DbFact]
+    public async Task AConditionOnARemovedFieldIsEvaluatedTheSameByEventsAndSchedules()
+    {
+        var w = await World();
+        const string v1 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        const string v2 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "rm_" + Guid.NewGuid().ToString("N")[..8], v1);
+        var condition = J("""{"field":"branch","op":"ne","value":"B"}""");
+        var onEvent = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "رویداد", trigger = new { type = "record.updated" }, condition,
+            actions = new object[] { new { type = "comment", body = "رویداد" } },
+        });
+        var onSchedule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "زمان‌بندی", trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } }, condition,
+            actions = new object[] { new { type = "comment", body = "زمان‌بندی" } },
+        });
+        // a record of the first version keeps its value of the removed field
+        var old = await AutomationWorld.Record(w.Clerk, form, new { customer = "پیش از حذف", branch = "A" });
+        await app.Automate();
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(v2), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "شعبه حذف شد" });
+
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "پس از حذف" });
+        await AutomationWorld.Update(w.Clerk, form, rec, new { note = "ویرایش" });
+        await AutomationWorld.Update(w.Clerk, form, old, new { note = "ویرایش" });
+        await app.Automate();
+        await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @onSchedule", new { onSchedule });
+        await app.Schedule();
+        await app.RunJobs();
+
+        foreach (var record in new[] { rec, old })
+        {
+            var eventRuns = (await app.Runs(onEvent)).Where(r => r.RecordId == record).Select(r => r.Status + (r.SkipCode is null ? "" : "/" + r.SkipCode)).ToList();
+            var scheduleRuns = (await app.Runs(onSchedule)).Where(r => r.RecordId == record).Select(r => r.Status).ToList();
+            var eventActed = eventRuns.Contains("ok");
+            var scheduleActed = scheduleRuns.Contains("ok");
+            Assert.True(eventActed == scheduleActed,
+                $"same condition on the removed field «branch»: event rule [{string.Join(", ", eventRuns)}], schedule rule [{string.Join(", ", scheduleRuns)}]");
+            Assert.False(eventActed); // a removed field is false, as in SQL
+        }
+        // both rules say why in the rules list
+        Assert.Contains("«شعبه»", Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]));
+        Assert.Contains("«branch»", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
+        Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
+    }
 }
