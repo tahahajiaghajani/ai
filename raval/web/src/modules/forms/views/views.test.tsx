@@ -71,6 +71,11 @@ async function key(el: Element, k: string) {
   await act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, altKey: true, bubbles: true })); });
 }
 
+/** Lets fetches answer and React settle. */
+async function settle(ms = 50) {
+  await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+}
+
 const record = (id: string, data: Record<string, unknown>, extra: Partial<LayoutRecord> = {}): LayoutRecord => ({
   id, formId: "f1", formVersion: 1, number: `LN-${id}`, title: `وام ${id}`, status: "submitted", version: 2, data,
   createdAt: "2025-11-01T08:00:00Z", updatedAt: "2025-11-01T08:00:00Z", uniquePermissions: false, editable: true, ...extra,
@@ -196,6 +201,28 @@ describe("the calendar", () => {
     await waitFor(() => calls.some((c) => c.method === "PATCH"), "the move");
     expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({ set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 });
     await waitFor(() => days[12].querySelector(".rv-event") !== null && days[9].querySelector(".rv-event") === null, "the record a day later");
+    await page.unmount();
+  });
+
+  it("puts an instant of a daylight-saving summer (before 1401) on its Tehran day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2021-06-25T08:00:00Z")); // ۴ تیر ۱۴۰۰
+    // the server's window (Asia/Tehran: +04:30 that summer) holds a meeting at 00:30 on Saturday ۲۹ خرداد, the grid's first day
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { meeting: "2021-06-18T20:00:00Z" })], total: 1, pageSize: 500 } }),
+    });
+    const withMeeting: FieldComponent[] = [...fields, { type: "datetime", key: "meeting", label: "جلسه" }];
+    const page = await render(<CalendarView formId="f1" query={{}} options={{ start: "meeting" }} fields={withMeeting} onOpen={() => {}} />);
+    await waitFor(() => calls.length > 0, "the month's query");
+    expect(calls[0].body.window.from).toBe("2021-06-19");
+    await settle();
+    const days = [...page.div.querySelectorAll<HTMLElement>(".rv-day")];
+    expect(days.filter((d) => d.querySelector(".rv-event")).map((d) => d.querySelector(".rv-day-num")!.textContent)).toEqual(["۲۹"]);
+    // the week of today (۲۹ خرداد to ۴ تیر): the chip reads its Tehran time
+    const week = [...page.div.querySelectorAll<HTMLElement>(".ant-segmented-item")].find((x) => x.textContent === "هفته")!;
+    await act(async () => { week.querySelector("input")!.click(); });
+    await settle();
+    expect(page.div.querySelector(".rv-event")?.textContent).toContain("۰۰:۳۰");
     await page.unmount();
   });
 });

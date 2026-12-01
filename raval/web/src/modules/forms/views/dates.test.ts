@@ -1,7 +1,8 @@
 // The Jalali calendar grid of the calendar layout: Saturday-first weeks, month lengths, Tehran days. Run: npx vitest run src/modules/forms/views
 import { describe, expect, it } from "vitest";
 import {
-  addDays, dayOf, diffDays, isoOfJalali, jalaliOf, monthGrid, monthLength, monthTitle, shiftValue, todayIso, weekdayIndex, weekGrid, weekTitle,
+  addDays, dayOf, diffDays, isoOfJalali, jalaliOf, monthGrid, monthLength, monthTitle, shiftValue, tehranDay, tehranMinutes, todayIso, weekdayIndex, weekGrid,
+  weekTitle,
 } from "./dates";
 
 describe("Jalali days", () => {
@@ -86,5 +87,27 @@ describe("dates of records in Tehran time", () => {
     expect(shiftValue("date", "2025-12-30", 3)).toBe("2026-01-02");
     expect(shiftValue("datetime", "2025-11-30T21:00:00.000Z", 2)).toBe("2025-12-02T21:00:00.000Z");
     expect(shiftValue("datetime", "2025-12-02T21:00:00.000Z", -2)).toBe("2025-11-30T21:00:00.000Z");
+  });
+});
+
+describe("Tehran time of the years with daylight saving (before 1401), as the server's Asia/Tehran", () => {
+  it("puts a summer instant on its Tehran day and time (+04:30), a winter one with +03:30", () => {
+    expect(dayOf("datetime", "2021-06-15T20:00:00Z")).toBe("2021-06-16"); // 00:30 on ۲۶ خرداد ۱۴۰۰
+    expect(tehranMinutes("2021-06-15T20:00:00Z")).toBe(30);
+    expect(tehranDay("2021-06-16T19:29:00Z")).toBe("2021-06-16"); // 23:59
+    expect(tehranDay("2021-06-16T19:30:00Z")).toBe("2021-06-17"); // midnight
+    expect(tehranMinutes("2021-12-15T20:00:00Z")).toBe(23 * 60 + 30); // winter: 23:30
+    expect(tehranDay("2021-12-15T20:00:00Z")).toBe("2021-12-15");
+    expect(tehranMinutes("2025-06-15T20:00:00Z")).toBe(23 * 60 + 30); // no daylight saving since 1401
+  });
+
+  it("moves an instant by Tehran days, keeping its wall-clock time across a change of the clocks", () => {
+    // 10:00 on ۱ فروردین ۱۴۰۰ (+03:30) → 10:00 on ۳ فروردین (+04:30)
+    expect(shiftValue("datetime", "2021-03-21T06:30:00.000Z", 2)).toBe("2021-03-23T05:30:00.000Z");
+    // 10:00 on ۳۰ شهریور ۱۴۰۰ (+04:30) → 10:00 on ۱ مهر (+03:30), and back
+    expect(shiftValue("datetime", "2021-09-21T05:30:00.000Z", 1)).toBe("2021-09-22T06:30:00.000Z");
+    expect(shiftValue("datetime", "2021-09-22T06:30:00.000Z", -1)).toBe("2021-09-21T05:30:00.000Z");
+    // within one season nothing changes but the day
+    expect(shiftValue("datetime", "2021-06-15T20:00:00.000Z", 3)).toBe("2021-06-18T20:00:00.000Z");
   });
 });

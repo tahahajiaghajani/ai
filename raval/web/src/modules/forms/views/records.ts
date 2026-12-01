@@ -1,7 +1,7 @@
 // Records in calendars and timelines (pure): their dates, the days they cover, the values a drag sets, their titles.
 import { formatSystem, formatValue } from "@/components/forms/format";
 import type { FieldComponent } from "@/components/forms/schema";
-import { addDays, dayOf, diffDays, shiftValue, SYSTEM_DATES, type DateKind } from "./dates";
+import { addDays, dayOf, diffDays, shiftValue, SYSTEM_DATES, tehranInstant, type DateKind } from "./dates";
 import type { LayoutRecord } from "./types";
 
 export type FieldMap = Map<string, FieldComponent>;
@@ -64,7 +64,7 @@ export function shiftSet(r: LayoutRecord, start: string, end: string | null | un
       const startDay = dayOf(startKind, startValue)!;
       set[end] = endKind === "date" ? addDays(startDay, endDays)
         : startKind === "datetime" ? shiftValue("datetime", startValue, endDays)
-        : `${addDays(startDay, endDays)}T08:30:00.000Z`; // noon in Tehran
+        : tehranInstant(addDays(startDay, endDays), 12 * 60); // noon in Tehran
     }
   }
   return set;
