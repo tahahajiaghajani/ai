@@ -315,6 +315,25 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task AFullChatQueueDoesNotRefuseCallsForAnIdleEmbeddingModel()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 3 };
+        Targets(Target("t1", capacity: 1), Target("e1", capacity: 2, kind: WorkKind.Embed, batch: 32));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        for (var i = 1; i <= 3; i++) _s.Enqueue(Chat(i));
+        // the chat model's queue is full …
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(4)));
+        // … but a document search embeds its query on the idle embedding model at once
+        var search = Embed(5, 1, AiPriority.Interactive);
+        _s.Enqueue(search);
+        await Wait.Until(() => _exec.IsRunning(search), what: "the query embedding runs");
+        // and ingestion's embeddings wait in the embedding model's own queue
+        _s.Enqueue(Embed(6, 32));
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task APersonsQueueLimitCountsWhatTheyAskNotTheSystemWorkUnderTheirName()
     {
         _s.Policy = _s.Policy with { MaxQueuePerUser = 2 };

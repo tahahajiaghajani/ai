@@ -29,7 +29,8 @@ public sealed class AiSettings : IValidatedSettings
     public int ReservedInteractiveSlots { get; set; } = 1;
     /// <summary>Calls of one person running at the same time (more wait in the queue).</summary>
     public int PerUserConcurrency { get; set; } = 2;
-    /// <summary>Calls waiting in the queue in total; beyond it new calls are refused with "busy".</summary>
+    /// <summary>Calls waiting for one model (every provider's model — chat, large chat, embeddings, rerank — has its own
+    /// queue); beyond it new calls for that model are refused with "busy".</summary>
     public int MaxQueue { get; set; } = 200;
     /// <summary>Calls one person asked for (Interactive, Standard) waiting in the queue.</summary>
     public int MaxQueuePerUser { get; set; } = 20;

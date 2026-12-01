@@ -192,24 +192,27 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             var (target, unavailable) = Choose(item);
             if (target is null) throw new AiUnavailableException(unavailable ?? "مدلی برای این کار در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.");
-            if (_waiting >= p.MaxQueue)
-                throw Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
             if (item.Personal && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
                 throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
             // the preferred model starts loading now, also when this call goes to another model or is refused below:
             // nothing else wakes a model no call waits for, so a slow loader would otherwise never load
             if (target.Availability().State == TargetState.Unloaded && target.Spec.Wake is { } wakePreferred) wakes.Add(wakePreferred);
+            // every model has its own queue (MaxQueue each): people waiting for the chat model never fill the room of an
+            // idle embedding model; a full preferred model hands the call to a candidate with room
+            if (target.Waiting >= p.MaxQueue && Choose(item, t => t.Waiting < p.MaxQueue).Target is { } roomier) target = roomier;
             if (item.Priority == AiPriority.Interactive && p.MaxInteractiveWaitSeconds > 0)
             {
                 var eta = EstimateIfAdded(target, item);
                 if (eta > p.MaxInteractiveWaitSeconds)
                 {
                     // a later candidate that answers in time (the normal chat model while the large one loads)
-                    var quicker = Choose(item, t => EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
+                    var quicker = Choose(item, t => t.Waiting < p.MaxQueue && EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
                     if (quicker is null) refused = Busy(target, item, "هوش مصنوعی اکنون بسیار شلوغ است؛ چند دقیقهٔ دیگر دوباره تلاش کنید.", eta);
                     else target = quicker;
                 }
             }
+            if (refused is null && target.Waiting >= p.MaxQueue)
+                refused = Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
             if (refused is null)
             {
                 item.EnqueuedAt = item.WaitingSince = now;
