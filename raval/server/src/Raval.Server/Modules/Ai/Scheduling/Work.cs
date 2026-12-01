@@ -65,6 +65,8 @@ internal abstract class WorkItem
     internal DateTimeOffset NotBefore { get; set; }
     /// <summary>"Overloaded" answers so far (each one doubles the pause).</summary>
     internal int Overloads { get; set; }
+    /// <summary>Runs in a merged embedding batch with other calls (it can end before the batch does).</summary>
+    internal bool Merged { get; set; }
 
     // ---- set by the executor
     public string? Provider { get; set; }

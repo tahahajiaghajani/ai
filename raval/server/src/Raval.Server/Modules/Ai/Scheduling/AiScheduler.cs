@@ -417,6 +417,7 @@ internal sealed class AiScheduler : IDisposable
             TookWaiting(item);
             FlowStarted(item);
             item.State = WorkState.Running;
+            item.Merged = batch.Count > 1;
             item.StartedAt = now;
             item.StartSeq = ++_seq;
             item.Attempts++;
@@ -484,7 +485,8 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             t.Running = Math.Max(0, t.Running - 1);
             t.RunningByClass[batch[0].Class] = Math.Max(0, t.RunningByClass[batch[0].Class] - 1);
-            foreach (var item in batch) FlowEnded(item);
+            // calls that left a merged batch early (cancelled, timed out) were settled then: the late result is dropped
+            foreach (var item in batch) if (!item.IsFinished) FlowEnded(item);
             switch (r.Status)
             {
                 case ExecStatus.Ok:
@@ -525,6 +527,7 @@ internal sealed class AiScheduler : IDisposable
     /// <summary>Back into a queue: the same target after a pause (provider overloaded) or the next candidate (provider failed).</summary>
     private void Requeue(WorkItem item, SchedTarget? same, DateTimeOffset now, List<WorkItem> finished, Exception? error, TimeSpan? retryAfter = null)
     {
+        if (item.IsFinished) return;
         if (item.Token.IsCancellationRequested)
         {
             FinishCancelled(item, now, finished);
@@ -603,8 +606,15 @@ internal sealed class AiScheduler : IDisposable
         var finished = new List<WorkItem>();
         lock (_gate)
         {
-            // a running call ends through its executor (the token aborts the HTTP request)
             if (item.State is WorkState.Waiting or WorkState.New) FinishCancelled(item, _time.GetUtcNow(), finished);
+            // a call merged into an embedding batch with others ends now: the provider call goes on for them (it is
+            // cancelled only once every member was), and this caller's deadline or leaving must not wait for theirs.
+            // A call running alone ends through its executor (the token aborts the HTTP request).
+            else if (item is { State: WorkState.Running, Merged: true })
+            {
+                FlowEnded(item);
+                FinishCancelled(item, _time.GetUtcNow(), finished);
+            }
         }
         if (finished.Count == 0) return;
         Notify(finished);

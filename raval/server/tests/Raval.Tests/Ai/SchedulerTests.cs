@@ -92,8 +92,8 @@ public class SchedulerTests
         return w;
     }
 
-    private EmbedWork Embed(int user, int texts, AiPriority priority = AiPriority.Background, string target = "e1") =>
-        new(Enumerable.Range(0, texts).Select(i => $"متن {user}-{i}").ToList(), new AiCaller(Users[user], "docs.embed", priority), texts * 10, TimeSpan.FromMinutes(5), default)
+    private EmbedWork Embed(int user, int texts, AiPriority priority = AiPriority.Background, string target = "e1", TimeSpan? timeout = null, CancellationToken ct = default) =>
+        new(Enumerable.Range(0, texts).Select(i => $"متن {user}-{i}").ToList(), new AiCaller(Users[user], "docs.embed", priority), texts * 10, timeout ?? TimeSpan.FromMinutes(5), ct)
         {
             Candidates = [new Candidate(target, 0)],
         };
@@ -485,6 +485,40 @@ public class SchedulerTests
         Assert.Equal(12, batch.Sum(b => ((EmbedWork)b).Texts.Count));
         _exec.Finish(batch[0]);
         foreach (var w in waiting) Assert.Equal(w.Texts.Count, (await w.Result.Task).Length);
+    }
+
+    [Fact]
+    public async Task CallLeavingAMergedBatchEndsAtOnce()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed, batch: 16));
+        var first = Embed(1, 2);
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first));
+        using var cts = new CancellationTokenSource();
+        var leaving = Embed(2, 3, ct: cts.Token);
+        var staying = Embed(3, 4);
+        var late = Embed(4, 2, timeout: TimeSpan.FromSeconds(1));
+        foreach (var w in new[] { leaving, staying, late }) _s.Enqueue(w);
+        await Release(first);
+        await Wait.Until(() => _exec.Started.Count == 2, what: "merged batch");
+        Assert.Equal(3, _exec.Started.Last().Batch.Count);
+
+        // the provider does not answer: one caller leaves, another call's deadline passes
+        cts.Cancel();
+        await Wait.Until(() => leaving.IsFinished, what: "the caller who left is let go at once");
+        Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.Result.Task);
+        Assert.Equal((0, 0), _s.FlowCounts("u:" + Users[2].ToString("N")));
+        await Wait.Until(() => late.IsFinished, what: "the deadline ends the call");
+        Assert.Equal(WorkOutcome.Timeout, late.Outcome);
+        await Assert.ThrowsAsync<AiBusyException>(() => late.Result.Task);
+        // the provider call goes on for the call still waiting for it
+        Assert.False(staying.IsFinished);
+        Assert.Empty(_exec.Cancelled);
+        _exec.Finish(staying);
+        Assert.Equal(4, (await staying.Result.Task).Length);
+        Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
+        await Wait.Until(() => _s.Running == 0, what: "slot released");
     }
 
     [Fact]
