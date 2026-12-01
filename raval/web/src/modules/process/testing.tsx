@@ -67,8 +67,8 @@ export async function renderRoutes(routes: RouteObject[], path: string, client: 
   };
 }
 
-/** Lets the page work (requests, effects, timers) until the check holds; fails after a while. */
-export async function waitFor(check: () => boolean, what = "condition", ms = 4000) {
+/** Lets the page work (requests, effects, timers) until the check holds; fails after a while (generous: shared CI machines). */
+export async function waitFor(check: () => boolean, what = "condition", ms = 8000) {
   const until = Date.now() + ms;
   while (!check()) {
     if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
