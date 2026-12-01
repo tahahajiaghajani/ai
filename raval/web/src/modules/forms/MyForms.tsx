@@ -7,6 +7,7 @@ import { api, errorMessage } from "@/app/api";
 import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
 import { STATUS_LABELS } from "@/components/forms/schema";
+import { WithCode } from "@/components/forms/Bidi";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { can, type FormSummary } from "./api";
@@ -63,7 +64,7 @@ export function MyForms() {
                 locale={{ emptyText: "پیش‌نویسی ندارید" }}
                 renderItem={(d) => (
                   <List.Item actions={[<Button key="c" size="small" icon={<EditOutlined />} onClick={() => nav(`/forms/${d.formId}/records/${d.id}?edit=1`)}>ادامه</Button>]}>
-                    <List.Item.Meta title={d.formTitle} description={<span className="muted">{d.title ?? ""} · {relativeTime(d.updatedAt)}</span>} />
+                    <List.Item.Meta title={d.formTitle} description={<span className="muted"><WithCode text={d.title ?? ""} code={d.number} /> · {relativeTime(d.updatedAt)}</span>} />
                   </List.Item>
                 )}
               />
@@ -77,7 +78,7 @@ export function MyForms() {
                   <List.Item style={{ cursor: "pointer" }} onClick={() => nav(`/forms/${r.formId}/records/${r.id}`)}>
                     <List.Item.Meta
                       title={<Space>{r.formTitle}{r.number && <Tag className="ltr">{r.number}</Tag>}</Space>}
-                      description={<span className="muted">{r.title ?? STATUS_LABELS[r.status]} · {formatJalali(r.submittedAt ?? r.updatedAt, true)}</span>}
+                      description={<span className="muted">{r.title ? <WithCode text={r.title} code={r.number} /> : STATUS_LABELS[r.status]} · {formatJalali(r.submittedAt ?? r.updatedAt, true)}</span>}
                     />
                   </List.Item>
                 )}

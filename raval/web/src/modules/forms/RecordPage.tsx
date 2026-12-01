@@ -13,6 +13,7 @@ import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import { formatValue } from "@/components/forms/format";
+import { isolateCode, WithCode } from "@/components/forms/Bidi";
 import { fieldByKey, STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -64,7 +65,7 @@ export function RecordPage() {
     setSaving(true);
     try {
       const res = await api.put<{ number?: string; version: number }>(`/forms/${id}/records/${rid}`, { data, version: r.version, status });
-      message.success(status === "submitted" ? (res.number ? `ثبت شد؛ شماره ${res.number}` : "ثبت شد.") : "ذخیره شد.");
+      message.success(status === "submitted" ? (res.number ? <>ثبت شد؛ شماره <bdi dir="ltr">{res.number}</bdi></> : "ثبت شد.") : "ذخیره شد.");
       setEditing(false);
       setErrors({});
       setParams({});
@@ -101,7 +102,7 @@ export function RecordPage() {
   return (
     <div className="page">
       <PageHeader
-        title={<Space wrap>{title}{r.number && r.title && <Tag className="ltr">{r.number}</Tag>}</Space>}
+        title={<Space wrap><WithCode text={title} code={r.number} />{r.number && r.title && <Tag className="ltr">{r.number}</Tag>}</Space>}
         subtitle={<Space size={4} wrap>
           <a onClick={() => nav(`/forms/${id}/records`)}>{v.form.title}</a>
           <Tag color={isDraft ? "default" : "blue"}>{STATUS_LABELS[r.status]}</Tag>
@@ -157,7 +158,7 @@ export function RecordPage() {
         ]}
       />
       {permOpen && (
-        <PermissionsPanel securableId={permOpen} open onClose={() => { setPermOpen(null); refresh(); }} title={`دسترسی‌های «${title}»`} rowFields={conditionFields(fields.data, false)} />
+        <PermissionsPanel securableId={permOpen} open onClose={() => { setPermOpen(null); refresh(); }} title={`دسترسی‌های «${isolateCode(title, r.number)}»`} rowFields={conditionFields(fields.data, false)} />
       )}
       <ExtractModal open={extracting} onClose={() => setExtracting(false)} formId={id!} schema={v.schema}
         onValues={(values) => { setData((cur) => ({ ...cur, ...values })); setExtracting(false); }} />
