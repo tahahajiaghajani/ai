@@ -293,6 +293,17 @@ public class ReportPureTests
     }
 
     [Fact]
+    public void RepeatedSheetTitlesGetPersianNumbers()
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(["میانگین مبلغ", "میانگین مبلغ ۲", "میانگین مبلغ ۳"],
+            new[] { "میانگین مبلغ", "میانگین مبلغ", "میانگین مبلغ" }.Select(t => ExcelExport.SheetName(t, used)));
+        var sheet = new ExportSheet("روند ماهانه", Result(null, [("a", "الف", 10)]), null, null);
+        using var wb = new ClosedXML.Excel.XLWorkbook(new MemoryStream(ExcelExport.Workbook([sheet, sheet])));
+        Assert.Equal(["روند ماهانه", "روند ماهانه ۲"], wb.Worksheets.Select(w => w.Name));
+    }
+
+    [Fact]
     public void NarrativesStateTheNumbersOfTheData()
     {
         var cats = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]);
