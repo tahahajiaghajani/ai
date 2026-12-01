@@ -1591,6 +1591,47 @@
       "errors": [{"message": "«زمان امضا» تاریخ است و «9999-12-31T23:59:59-23:59» تاریخ نیست؛ مثل 1404/07/15 بنویسید.", "start": 12, "end": 39}]
     },
     {
+      "name": "in a list written without spaces ',' between digits separates values",
+      "text": "amount IN (100,200,300) AND nationalCode IN (101,102)",
+      "condition": {
+        "all": [{"field": "amount", "op": "in", "value": [100, 200, 300]}, {"field": "nationalCode", "op": "in", "value": ["101", "102"]}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ IN (100, 200, 300) AND «کد ملی» IN («101», «102»)",
+      "formatFa": "مبلغ در (100، 200، 300) و «کد ملی» در («101»، «102»)",
+      "matches": []
+    },
+    {
+      "name": "in a list the Persian thousands separator still groups digits; outside it ',' does too",
+      "text": "مبلغ در (۷۵۰٬۰۰۰٬۰۰۰، 300000000) و مبلغ > 1,000",
+      "condition": {"all": [{"field": "amount", "op": "in", "value": [750000000, 300000000]}, {"field": "amount", "op": "gt", "value": 1000}]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ IN (750000000, 300000000) AND مبلغ > 1000",
+      "formatFa": "مبلغ در (750000000، 300000000) و مبلغ > 1000",
+      "matches": [0, 1]
+    },
+    {
+      "name": "in a list separated with '،' the ',' between digits groups thousands",
+      "text": "مبلغ در (750,000,000، 50,000,000)",
+      "condition": {"field": "amount", "op": "in", "value": [750000000, 50000000]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ IN (750000000, 50000000)",
+      "formatFa": "مبلغ در (750000000، 50000000)",
+      "matches": [0, 3]
+    },
+    {
+      "name": "error: thousands written with ',' in a list of numbers",
+      "text": "amount IN (1,500,000)",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «000» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.", "start": 17, "end": 20}]
+    },
+    {
       "name": "error: a number beyond a decimal",
       "text": "amount = 79228162514264337593543950336",
       "condition": null,

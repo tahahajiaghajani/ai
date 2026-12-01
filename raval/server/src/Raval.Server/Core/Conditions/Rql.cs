@@ -306,6 +306,8 @@ public static class Rql
         public const string NoDirectory = "برای نوشتن نام افراد، گروه‌ها و واحدها دسترسی «مشاهدهٔ کاربران» لازم است.";
         public static string BadChar(string c) => $"نویسهٔ «{c}» اینجا معنا ندارد.";
         public static string BadNumber(string t) => $"عدد «{Clip(t)}» درست نیست.";
+        public static string ListZero(string t) =>
+            $"عدد «{Clip(t)}» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.";
         public static string LongNumber(string t) => $"عدد «{Clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).";
         public static string BadDate(string t) => $"تاریخ «{Clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.";
         public static string FarDate(string t) => $"تاریخ «{Clip(t)}» بیش از حد دور است.";
@@ -382,19 +384,36 @@ public static class Rql
         var list = new List<Tok>();
         var i = 0;
         var n = s.Length;
+        // inside the parentheses of IN ( … ) (inList = their depth) ',' between digits groups thousands only when the list
+        // separates its values with «, » or «،»; in «(100,200,300)» it separates the values
+        var inList = 0;
+        var listGroups = true;
         while (i < n)
         {
             var c = s[i];
             if (IsSpace(c)) { i++; continue; }
             Tok t;
-            if (c == '(') t = Simple(TK.LParen, s, i, i + 1);
-            else if (c == ')') t = Simple(TK.RParen, s, i, i + 1);
+            if (c == '(')
+            {
+                t = Simple(TK.LParen, s, i, i + 1);
+                if (inList > 0) inList++;
+                else if (list.Count > 0 && list[^1] is { Kind: TK.Ident, Words: [.., "in" or "در"] })
+                {
+                    inList = 1;
+                    listGroups = SpacedList(s, i);
+                }
+            }
+            else if (c == ')')
+            {
+                t = Simple(TK.RParen, s, i, i + 1);
+                if (inList > 0) inList--;
+            }
             else if (c is ',' or '،') t = Simple(TK.Comma, s, i, i + 1);
             else if (c == '"') t = Quoted(s, i, '"');
             else if (c == '«') t = Quoted(s, i, '»');
             else if (c is '=' or '!' or '<' or '>' or '~') t = Operator(s, i);
-            else if (c is '-' or '+' && i + 1 < n && DigitOf(s[i + 1]) >= 0) t = Signed(s, i);
-            else if (DigitOf(c) >= 0) t = DateToken(s, i) ?? NumberToken(s, i, i, false);
+            else if (c is '-' or '+' && i + 1 < n && DigitOf(s[i + 1]) >= 0) t = Signed(s, i, inList == 0 || listGroups);
+            else if (DigitOf(c) >= 0) t = DateToken(s, i) ?? NumberToken(s, i, i, false, inList == 0 || listGroups);
             else if (IsIdentStart(c))
             {
                 var j = i + 1;
@@ -410,6 +429,27 @@ public static class Rql
         }
         list.Add(new Tok { Kind = TK.End, Start = n, End = n });
         return list;
+    }
+
+    /// <summary>Whether the value list opening at <paramref name="open"/> separates its values with «, » or «،» (outside quotes).</summary>
+    private static bool SpacedList(string s, int open)
+    {
+        var depth = 0;
+        for (var j = open; j < s.Length; j++)
+        {
+            var c = s[j];
+            if (c is '"' or '«')
+            {
+                var close = c == '"' ? '"' : '»';
+                for (j++; j < s.Length && s[j] != close; j++)
+                    if (close == '"' && s[j] == '\\') j++;
+                continue;
+            }
+            if (c == '(') depth++;
+            else if (c == ')' && --depth == 0) return false;
+            else if (depth == 1 && (c == '،' || c == ',' && j + 1 < s.Length && IsSpace(s[j + 1]))) return true;
+        }
+        return false;
     }
 
     private static Tok Simple(TK kind, string s, int start, int end) => new() { Kind = kind, Start = start, End = end, Raw = s[start..end] };
@@ -451,7 +491,7 @@ public static class Rql
         return one;
     }
 
-    private static Tok Signed(string s, int i)
+    private static Tok Signed(string s, int i, bool commaGroups)
     {
         var j = i + 1;
         while (j < s.Length && DigitOf(s[j]) >= 0) j++;
@@ -465,17 +505,18 @@ public static class Rql
             t.Value = (s[i] == '-' ? "-" : "+") + t.Amount.ToString(CultureInfo.InvariantCulture).TrimStart('-') + t.Unit;
             return t;
         }
-        return NumberToken(s, i, i + 1, s[i] == '-');
+        return NumberToken(s, i, i + 1, s[i] == '-', commaGroups);
     }
 
-    private static Tok NumberToken(string s, int start, int first, bool negative)
+    /// <summary>A number; ',' groups thousands only outside value lists (<paramref name="commaGroups"/>), '٬' everywhere.</summary>
+    private static Tok NumberToken(string s, int start, int first, bool negative, bool commaGroups)
     {
         var n = s.Length;
         var k = first;
         var digits = new StringBuilder();
         while (k < n && DigitOf(s[k]) >= 0) digits.Append((char)('0' + DigitOf(s[k++])));
         if (k - first <= 3)
-            while (k + 3 < n && s[k] is ',' or '٬' && DigitOf(s[k + 1]) >= 0 && DigitOf(s[k + 2]) >= 0 && DigitOf(s[k + 3]) >= 0
+            while (k + 3 < n && (s[k] == '٬' || commaGroups && s[k] == ',') && DigitOf(s[k + 1]) >= 0 && DigitOf(s[k + 2]) >= 0 && DigitOf(s[k + 3]) >= 0
                    && (k + 4 >= n || DigitOf(s[k + 4]) < 0))
             {
                 for (var x = 1; x <= 3; x++) digits.Append((char)('0' + DigitOf(s[k + x])));
@@ -669,6 +710,15 @@ public static class Rql
             return (null, Instant(new DateTime(y, mo, d, hh, mm, ss, DateTimeKind.Utc).AddMinutes(-offset)));
         }
         return (null, null);
+    }
+
+    /// <summary>A written number whose whole part has more than one digit and starts with 0 (000, 050).</summary>
+    private static bool LeadingZero(string raw)
+    {
+        var s = Latin(raw).TrimStart('-', '+');
+        var point = s.IndexOfAny(['.', '٫']);
+        var whole = point < 0 ? s : s[..point];
+        return whole.Length > 1 && whole[0] == '0';
     }
 
     /// <summary>Numbers written as text: Persian digits, thousands separators, the Persian decimal separator.</summary>
@@ -1467,6 +1517,8 @@ public static class Rql
             var others = new List<JsonNode>();
             foreach (var v in items)
             {
+                // «IN (1,500,000)» reads as 1, 500 and 000: a number item with a leading zero is no amount anybody writes
+                if (fam == "number" && v.Kind == VK.Num && LeadingZero(v.Raw)) { Error(M.ListZero(v.Raw), v.Start, v.End); continue; }
                 var leaf = Compare(f, ft, "=", shown, opTok, v);
                 if (mergeable && leaf is JsonObject { Count: 3 } o && (string?)o["op"] == "eq" && o.ContainsKey("value"))
                     values.Add(o["value"]!.DeepClone());

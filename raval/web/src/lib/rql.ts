@@ -173,6 +173,8 @@ const M = {
   emptyText: "متن جستجو خالی است.",
   badChar: (c: string) => `نویسهٔ «${c}» اینجا معنا ندارد.`,
   badNumber: (t: string) => `عدد «${clip(t)}» درست نیست.`,
+  listZero: (t: string) =>
+    `عدد «${clip(t)}» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.`,
   longNumber: (t: string) => `عدد «${clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).`,
   badDate: (t: string) => `تاریخ «${clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.`,
   farDate: (t: string) => `تاریخ «${clip(t)}» بیش از حد دور است.`,
@@ -243,18 +245,31 @@ function lex(s: string): Tok[] {
   const list: Tok[] = [];
   const n = s.length;
   let i = 0;
+  // inside the parentheses of IN ( … ) (inList = their depth) ',' between digits groups thousands only when the list
+  // separates its values with «, » or «،»; in «(100,200,300)» it separates the values
+  let inList = 0;
+  let listGroups = true;
   while (i < n) {
     const c = s[i];
     if (isSpace(c)) { i++; continue; }
     let t: Tok;
-    if (c === "(") t = tok("lparen", s, i, i + 1);
-    else if (c === ")") t = tok("rparen", s, i, i + 1);
-    else if (c === "," || c === "،") t = tok("comma", s, i, i + 1);
+    if (c === "(") {
+      t = tok("lparen", s, i, i + 1);
+      const prev = list[list.length - 1];
+      if (inList > 0) inList++;
+      else if (prev?.kind === "ident" && ["in", "در"].includes(prev.words[prev.words.length - 1])) {
+        inList = 1;
+        listGroups = spacedList(s, i);
+      }
+    } else if (c === ")") {
+      t = tok("rparen", s, i, i + 1);
+      if (inList > 0) inList--;
+    } else if (c === "," || c === "،") t = tok("comma", s, i, i + 1);
     else if (c === '"') t = quoted(s, i, '"');
     else if (c === "«") t = quoted(s, i, "»");
     else if ("=!<>~".includes(c)) t = operator(s, i);
-    else if ((c === "-" || c === "+") && i + 1 < n && digitOf(s[i + 1]) >= 0) t = signed(s, i);
-    else if (digitOf(c) >= 0) t = dateToken(s, i) ?? numberToken(s, i, i, false);
+    else if ((c === "-" || c === "+") && i + 1 < n && digitOf(s[i + 1]) >= 0) t = signed(s, i, inList === 0 || listGroups);
+    else if (digitOf(c) >= 0) t = dateToken(s, i) ?? numberToken(s, i, i, false, inList === 0 || listGroups);
     else if (isIdentStart(c)) {
       let j = i + 1;
       while (j < n && isIdentPart(s[j])) j++;
@@ -268,6 +283,23 @@ function lex(s: string): Tok[] {
   }
   list.push({ kind: "end", start: n, end: n, raw: "", value: "", words: [] });
   return list;
+}
+
+/** Whether the value list opening at `open` separates its values with «, » or «،» (outside quotes). */
+function spacedList(s: string, open: number): boolean {
+  let depth = 0;
+  for (let j = open; j < s.length; j++) {
+    const c = s[j];
+    if (c === '"' || c === "«") {
+      const close = c === '"' ? '"' : "»";
+      for (j++; j < s.length && s[j] !== close; j++) if (close === '"' && s[j] === "\\") j++;
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return false;
+    else if (depth === 1 && (c === "،" || (c === "," && j + 1 < s.length && isSpace(s[j + 1])))) return true;
+  }
+  return false;
 }
 
 function quoted(s: string, start: number, close: string): Tok {
@@ -300,7 +332,7 @@ function operator(s: string, i: number): Tok {
   return t;
 }
 
-function signed(s: string, i: number): Tok {
+function signed(s: string, i: number, commaGroups: boolean): Tok {
   let j = i + 1;
   while (j < s.length && digitOf(s[j]) >= 0) j++;
   if (j < s.length && "dwmyDWMY".includes(s[j]) && (j + 1 >= s.length || !isIdentPart(s[j + 1]))) {
@@ -312,16 +344,17 @@ function signed(s: string, i: number): Tok {
     t.value = (s[i] === "-" ? "-" : "+") + String(Math.abs(t.amount)) + t.unit;
     return t;
   }
-  return numberToken(s, i, i + 1, s[i] === "-");
+  return numberToken(s, i, i + 1, s[i] === "-", commaGroups);
 }
 
-function numberToken(s: string, start: number, first: number, negative: boolean): Tok {
+/** A number; ',' groups thousands only outside value lists (commaGroups), '٬' everywhere. */
+function numberToken(s: string, start: number, first: number, negative: boolean, commaGroups: boolean): Tok {
   const n = s.length;
   let k = first;
   let digits = "";
   while (k < n && digitOf(s[k]) >= 0) digits += String(digitOf(s[k++]));
   if (k - first <= 3)
-    while (k + 3 < n && (s[k] === "," || s[k] === "٬") && digitOf(s[k + 1]) >= 0 && digitOf(s[k + 2]) >= 0 && digitOf(s[k + 3]) >= 0
+    while (k + 3 < n && (s[k] === "٬" || (commaGroups && s[k] === ",")) && digitOf(s[k + 1]) >= 0 && digitOf(s[k + 2]) >= 0 && digitOf(s[k + 3]) >= 0
       && (k + 4 >= n || digitOf(s[k + 4]) < 0)) {
       for (let x = 1; x <= 3; x++) digits += String(digitOf(s[k + x]));
       k += 4;
@@ -461,6 +494,14 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
 }
 
 /** Numbers written as text: Persian digits, thousands separators, the Persian decimal separator. */
+/** A written number whose whole part has more than one digit and starts with 0 (000, 050). */
+function leadingZero(raw: string): boolean {
+  const s = latin(raw).replace(/^[-+]+/, "");
+  const point = s.search(/[.٫]/);
+  const whole = point < 0 ? s : s.slice(0, point);
+  return whole.length > 1 && whole[0] === "0";
+}
+
 function numberText(text: string): string | null {
   const s = latin(text).trim().split(",").join("").split("٬").join("").split("٫").join(".");
   return /^-?[0-9]+(\.[0-9]+)?$/.test(s) ? s : null;
@@ -1147,6 +1188,8 @@ class Parser {
     const values: unknown[] = [];
     const others: Node[] = [];
     for (const v of items) {
+      // «IN (1,500,000)» reads as 1, 500 and 000: a number item with a leading zero is no amount anybody writes
+      if (fam === "number" && v.kind === "num" && leadingZero(v.raw)) { this.error(M.listZero(v.raw), v.start, v.end); continue; }
       const l = this.compare(f, ft, "=", shown, opTok, v);
       if (mergeable && Object.keys(l).length === 3 && l.op === "eq" && "value" in l) values.push(l.value);
       else others.push(l);
