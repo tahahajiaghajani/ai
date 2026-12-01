@@ -1,0 +1,524 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using ClosedXML.Excel;
+using Dapper;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Modules;
+using Raval.Core.Persian;
+using Raval.Core.Security;
+using Raval.Core.Settings;
+
+namespace Raval.Modules.Identity;
+
+public sealed record ImportRowInput
+{
+    public int Row { get; init; }
+    public string? Username { get; init; }
+    public string? DisplayName { get; init; }
+    public string? Email { get; init; }
+    public string? Mobile { get; init; }
+    public string? NationalCode { get; init; }
+    public string? EmployeeNo { get; init; }
+    public string? Title { get; init; }
+    public string? OrgUnit { get; init; }
+    public string? Manager { get; init; }
+    public string? Groups { get; init; }
+    public string? Status { get; init; }
+    public string? Password { get; init; }
+    /// <summary>A JsonObject, not a dictionary: the API's naming policy would rename dictionary keys (branch_code → branchCode).</summary>
+    public JsonObject? Attributes { get; init; }
+}
+
+/// <param name="Mode">create (new accounts only) | upsert (existing usernames are updated; empty cells keep the stored value)</param>
+/// <param name="Source">local | ldap (accounts that will sign in through Active Directory)</param>
+public sealed record ImportCommitInput(List<ImportRowInput>? Rows, string? Mode, bool GeneratePasswords, string? Source);
+
+/// <summary>
+/// Bulk users from Excel (.xlsx) or CSV: the file is parsed and every row validated (preview with per-row errors and
+/// the action it will take), then the rows the administrator accepts are applied in one transaction. Export writes
+/// the same columns, so export → edit → import round-trips. Headers may be Persian or English.
+/// </summary>
+public sealed class UserImportService(Db db, AccessService access, AuditService audit, SettingsService settings)
+{
+    public const int MaxRows = 20_000;
+
+    private static readonly (string Key, string Header, string[] Aliases)[] Columns =
+    [
+        ("username", "نام کاربری", ["username", "user", "samaccountname", "login", "نام کاربری"]),
+        ("displayName", "نام نمایشی", ["displayname", "name", "fullname", "نام", "نام نمایشی", "نام و نام خانوادگی"]),
+        ("email", "ایمیل", ["email", "mail", "ایمیل", "پست الکترونیک", "رایانامه"]),
+        ("mobile", "موبایل", ["mobile", "phone", "cellphone", "موبایل", "تلفن همراه", "شماره همراه", "همراه"]),
+        ("nationalCode", "کد ملی", ["nationalcode", "national_code", "nationalid", "کد ملی", "کدملی"]),
+        ("employeeNo", "شماره پرسنلی", ["employeeno", "employee_no", "employeeid", "personnelno", "شماره پرسنلی", "کد پرسنلی"]),
+        ("title", "سمت", ["title", "jobtitle", "سمت", "عنوان شغلی"]),
+        ("orgUnit", "کد واحد", ["orgunit", "unit", "unitcode", "department", "واحد", "کد واحد", "واحد سازمانی"]),
+        ("manager", "مدیر مستقیم", ["manager", "managerusername", "مدیر", "مدیر مستقیم"]),
+        ("groups", "گروه‌ها", ["groups", "group", "گروه", "گروه‌ها", "گروه ها"]),
+        ("status", "وضعیت", ["status", "state", "وضعیت"]),
+        ("password", "گذرواژه", ["password", "گذرواژه", "رمز عبور"]),
+    ];
+
+    private static string HeaderKey(string h) => PersianText.Normalize(h).Replace(" ", "").Replace("_", "").Replace("-", "").Trim();
+
+    // ------------------------------------------------------------------------------------------ parsing
+    public static List<ImportRowInput> Parse(Stream file, string fileName)
+    {
+        var table = fileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) ? ReadXlsx(file) : ReadCsv(file);
+        if (table.Count == 0) throw ApiException.BadRequest("فایل خالی است.");
+        var headers = table[0];
+        var map = new Dictionary<int, string>();
+        var attrs = new Dictionary<int, string>();
+        for (var i = 0; i < headers.Length; i++)
+        {
+            var h = headers[i]?.Trim() ?? "";
+            if (h.Length == 0) continue;
+            var lower = h.ToLowerInvariant();
+            foreach (var prefix in new[] { "attr:", "attribute:", "ویژگی:" })
+                if (lower.StartsWith(prefix)) { attrs[i] = h[prefix.Length..].Trim(); break; }
+            if (attrs.ContainsKey(i)) continue;
+            var key = HeaderKey(h);
+            var col = Columns.FirstOrDefault(c => c.Aliases.Any(a => HeaderKey(a) == key));
+            if (col.Key is not null && !map.ContainsValue(col.Key)) map[i] = col.Key;
+        }
+        if (!map.ContainsValue("username")) throw ApiException.BadRequest("ستون «نام کاربری» (username) در سطر اول فایل پیدا نشد.");
+        if (table.Count - 1 > MaxRows) throw ApiException.BadRequest($"حداکثر {PersianText.ToPersianDigits(MaxRows.ToString())} سطر در هر بار.");
+        var rows = new List<ImportRowInput>();
+        for (var r = 1; r < table.Count; r++)
+        {
+            var cells = table[r];
+            if (cells.All(string.IsNullOrWhiteSpace)) continue;
+            string? Get(string key) => map.FirstOrDefault(x => x.Value == key) is { Value: not null } m && m.Key < cells.Length ? IdentityText.Trim(cells[m.Key]) : null;
+            JsonObject? a = null;
+            foreach (var (i, name) in attrs)
+                if (i < cells.Length && IdentityText.Trim(cells[i]) is { } v) (a ??= [])[name] = v;
+            rows.Add(new ImportRowInput
+            {
+                Row = r + 1, Username = Get("username"), DisplayName = Get("displayName"), Email = Get("email"), Mobile = Get("mobile"),
+                NationalCode = Get("nationalCode"), EmployeeNo = Get("employeeNo"), Title = Get("title"), OrgUnit = Get("orgUnit"),
+                Manager = Get("manager"), Groups = Get("groups"), Status = Get("status"), Password = Get("password"), Attributes = a,
+            });
+        }
+        return rows;
+    }
+
+    private static List<string?[]> ReadXlsx(Stream file)
+    {
+        using var wb = new XLWorkbook(file);
+        var ws = wb.Worksheets.First();
+        var used = ws.RangeUsed();
+        if (used is null) return [];
+        var lastCol = used.LastColumn().ColumnNumber();
+        var list = new List<string?[]>();
+        foreach (var row in ws.RowsUsed())
+        {
+            var cells = new string?[lastCol];
+            for (var c = 1; c <= lastCol; c++)
+            {
+                var cell = row.Cell(c);
+                cells[c - 1] = cell.IsEmpty() ? null : cell.DataType == XLDataType.Number ? cell.GetDouble().ToString("0.##########", System.Globalization.CultureInfo.InvariantCulture) : cell.GetFormattedString();
+            }
+            list.Add(cells);
+        }
+        return list;
+    }
+
+    private static List<string?[]> ReadCsv(Stream file)
+    {
+        using var reader = new StreamReader(file, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var text = reader.ReadToEnd();
+        var firstLine = text.Split('\n')[0];
+        var delimiter = new[] { ',', ';', '\t' }.OrderByDescending(d => firstLine.Count(ch => ch == d)).First();
+        var rows = new List<string?[]>();
+        var row = new List<string?>();
+        var field = new StringBuilder();
+        var quoted = false;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (quoted)
+            {
+                if (ch == '"' && i + 1 < text.Length && text[i + 1] == '"') { field.Append('"'); i++; }
+                else if (ch == '"') quoted = false;
+                else field.Append(ch);
+            }
+            else if (ch == '"' && field.Length == 0) quoted = true;
+            else if (ch == delimiter) { row.Add(field.ToString()); field.Clear(); }
+            else if (ch == '\n' || ch == '\r')
+            {
+                if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                row.Add(field.ToString()); field.Clear();
+                rows.Add([.. row]); row.Clear();
+            }
+            else field.Append(ch);
+        }
+        if (field.Length > 0 || row.Count > 0) { row.Add(field.ToString()); rows.Add([.. row]); }
+        return rows;
+    }
+
+    // ------------------------------------------------------------------------------------------ validation
+    public sealed record RowResult(int Row, ImportRowInput Data, string Action, List<string> Errors, List<string> Warnings);
+
+    private sealed class Lookup
+    {
+        public Dictionary<string, (Guid Id, string Source)> Users { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, Guid> NationalCodes { get; } = [];
+        public Dictionary<string, Guid> EmployeeNos { get; } = [];
+        public Dictionary<string, Guid> UnitsByCode { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, Guid> UnitsByName { get; } = [];
+        public Dictionary<string, Guid> Groups { get; } = [];
+    }
+
+    private async Task<Lookup> LoadLookup(CancellationToken ct)
+    {
+        var l = new Lookup();
+        foreach (var u in await db.Query<(Guid Id, string Username, string Source, string? NationalCode, string? EmployeeNo)>(
+                     "select id, username::text, source, national_code, employee_no from iam.users where deleted_at is null", ct: ct))
+        {
+            l.Users[u.Username] = (u.Id, u.Source);
+            if (u.NationalCode is not null) l.NationalCodes[u.NationalCode] = u.Id;
+            if (u.EmployeeNo is not null) l.EmployeeNos[u.EmployeeNo] = u.Id;
+        }
+        foreach (var o in await db.Query<(Guid Id, string Name, string? Code)>("select id, name, code from iam.org_units where deleted_at is null", ct: ct))
+        {
+            if (o.Code is not null) l.UnitsByCode[o.Code] = o.Id;
+            l.UnitsByName.TryAdd(PersianText.Normalize(o.Name), o.Id);
+        }
+        foreach (var g in await db.Query<(Guid Id, string Name)>("select id, name from iam.groups where deleted_at is null and kind = 'local'", ct: ct))
+            l.Groups[PersianText.Normalize(g.Name)] = g.Id;
+        return l;
+    }
+
+    private static string[] SplitList(string? s) =>
+        string.IsNullOrWhiteSpace(s) ? [] : s.Split([',', '،', ';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private static string? NormalizeStatus(string? s) => s is null ? null : PersianText.Normalize(s).Trim() switch
+    {
+        "active" or "فعال" or "1" or "true" => "active",
+        "disabled" or "inactive" or "غیرفعال" or "غیر فعال" or "0" or "false" => "disabled",
+        _ => "?",
+    };
+
+    private async Task<List<RowResult>> Validate(List<ImportRowInput> rows, string mode, CancellationToken ct)
+    {
+        var lookup = await LoadLookup(ct);
+        var security = await settings.Get<SecuritySettings>(ct);
+        var inFile = rows.Where(r => r.Username is not null).GroupBy(r => r.Username!, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First().Row, StringComparer.OrdinalIgnoreCase);
+        var seenNc = new Dictionary<string, int>();
+        var seenEmp = new Dictionary<string, int>();
+        var result = new List<RowResult>();
+        foreach (var r in rows)
+        {
+            var errors = new List<string>();
+            var warnings = new List<string>();
+            var exists = r.Username is not null && lookup.Users.TryGetValue(r.Username, out _);
+            var update = exists && mode == "upsert";
+            var self = r.Username is not null && lookup.Users.TryGetValue(r.Username, out var me) ? me.Id : (Guid?)null;
+            if (exists && mode != "upsert") errors.Add("این نام کاربری وجود دارد.");
+            if (r.Username is not null && inFile[r.Username] != r.Row) errors.Add($"این نام کاربری در سطر {PersianText.ToPersianDigits(inFile[r.Username].ToString())} هم آمده است.");
+            {
+                var errs = UserService.Validate(new UserInput
+                {
+                    Username = r.Username, DisplayName = r.DisplayName ?? (update ? "x" : null), Email = r.Email, Mobile = r.Mobile,
+                    NationalCode = r.NationalCode, EmployeeNo = r.EmployeeNo, Title = r.Title,
+                    Attributes = r.Attributes,
+                }, out var p);
+                errors.AddRange(errs.Values.SelectMany(x => x));
+                if (p.NationalCode is { } nc)
+                {
+                    if (lookup.NationalCodes.TryGetValue(nc, out var other) && other != self) errors.Add("این کد ملی برای کاربر دیگری ثبت شده است.");
+                    if (seenNc.TryGetValue(nc, out var prev)) errors.Add($"کد ملی تکراری (سطر {PersianText.ToPersianDigits(prev.ToString())}).");
+                    else seenNc[nc] = r.Row;
+                }
+                if (p.EmployeeNo is { } emp)
+                {
+                    if (lookup.EmployeeNos.TryGetValue(emp, out var other) && other != self) errors.Add("این شمارهٔ پرسنلی برای کاربر دیگری ثبت شده است.");
+                    if (seenEmp.TryGetValue(emp, out var prev)) errors.Add($"شمارهٔ پرسنلی تکراری (سطر {PersianText.ToPersianDigits(prev.ToString())}).");
+                    else seenEmp[emp] = r.Row;
+                }
+            }
+            if (r.OrgUnit is { } unit && !lookup.UnitsByCode.ContainsKey(unit) && !lookup.UnitsByName.ContainsKey(PersianText.Normalize(unit)))
+                errors.Add($"واحد «{unit}» پیدا نشد (کد یا نام واحد).");
+            if (r.Manager is { } mgr)
+            {
+                if (string.Equals(mgr, r.Username, StringComparison.OrdinalIgnoreCase)) errors.Add("کاربر نمی‌تواند مدیر خودش باشد.");
+                else if (!lookup.Users.ContainsKey(mgr) && !inFile.ContainsKey(mgr)) errors.Add($"مدیر «{mgr}» پیدا نشد.");
+            }
+            foreach (var g in SplitList(r.Groups))
+                if (!lookup.Groups.ContainsKey(PersianText.Normalize(g))) errors.Add($"گروه محلی «{g}» پیدا نشد.");
+            if (NormalizeStatus(r.Status) == "?") errors.Add("وضعیت باید «فعال» یا «غیرفعال» باشد.");
+            if (r.Password is { } pwd)
+            {
+                errors.AddRange(PasswordPolicy.Check(pwd, security, r.Username));
+                if (update) warnings.Add("گذرواژهٔ کاربر موجود تغییر نمی‌کند.");
+            }
+            if (update && lookup.Users[r.Username!].Source == "ldap") warnings.Add("حساب دامنه است؛ همگام‌سازی بعدی ممکن است مقادیر را بازنویسی کند.");
+            result.Add(new RowResult(r.Row, r, errors.Count > 0 ? "error" : update ? "update" : "create", errors, warnings));
+        }
+        return result;
+    }
+
+    public async Task<object> Preview(List<ImportRowInput> rows, string mode, CancellationToken ct)
+    {
+        var results = await Validate(rows, mode, ct);
+        return new
+        {
+            rows = results,
+            summary = new
+            {
+                total = results.Count,
+                create = results.Count(r => r.Action == "create"),
+                update = results.Count(r => r.Action == "update"),
+                errors = results.Count(r => r.Action == "error"),
+            },
+        };
+    }
+
+    // ------------------------------------------------------------------------------------------ commit
+    public async Task<object> Commit(UserContext who, ImportCommitInput input, CancellationToken ct)
+    {
+        var mode = input.Mode == "upsert" ? "upsert" : "create";
+        var source = input.Source == "ldap" ? "ldap" : "local";
+        var rows = input.Rows ?? [];
+        if (rows.Count == 0) throw ApiException.BadRequest("سطری برای ورود نیست.");
+        if (rows.Count > MaxRows) throw ApiException.BadRequest("تعداد سطرها بیش از حد است.");
+        var results = await Validate(rows, mode, ct);
+        var ok = results.Where(r => r.Action != "error").ToList();
+        var security = await settings.Get<SecuritySettings>(ct);
+        var lookup = await LoadLookup(ct);
+
+        // passwords: hashing is deliberately slow, so it runs in parallel before the transaction
+        var passwords = new Dictionary<int, (string? Plain, string Hash, bool Generated)>();
+        var toHash = ok.Where(r => r.Action == "create" && source == "local" && (r.Data.Password is not null || input.GeneratePasswords))
+            .Select(r => (r.Row, Plain: r.Data.Password ?? IdentityText.TemporaryPassword(security, r.Data.Username), Generated: r.Data.Password is null)).ToList();
+        var hashed = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
+        Parallel.ForEach(toHash, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1), CancellationToken = ct },
+            x => hashed[x.Row] = PasswordHasher.Hash(x.Plain));
+        foreach (var x in toHash) passwords[x.Row] = (x.Generated ? x.Plain : null, hashed[x.Row], x.Generated);
+
+        int created = 0, updated = 0;
+        var touched = new List<Guid>();
+        await db.Tx(async (c, tx) =>
+        {
+            var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in ok)
+            {
+                var d = r.Data;
+                UserService.Validate(new UserInput
+                {
+                    Username = d.Username, DisplayName = d.DisplayName ?? "x", Email = d.Email, Mobile = d.Mobile, NationalCode = d.NationalCode,
+                    EmployeeNo = d.EmployeeNo, Title = d.Title,
+                }, out var p);
+                Guid? unit = d.OrgUnit is null ? null : lookup.UnitsByCode.TryGetValue(d.OrgUnit, out var byCode) ? byCode : lookup.UnitsByName[PersianText.Normalize(d.OrgUnit)];
+                var status = NormalizeStatus(d.Status);
+                var attrs = d.Attributes?.DeepClone().AsObject();
+                if (r.Action == "create")
+                {
+                    var id = Guid.CreateVersion7();
+                    string? hash = passwords.TryGetValue(r.Row, out var pw) ? pw.Hash : null;
+                    await c.ExecuteAsync(tx.Cmd("""
+                        insert into iam.users (id, username, display_name, email, mobile, national_code, employee_no, title, org_unit_id, source,
+                          password_hash, password_changed_at, must_change_password, status, attributes, created_by, status_changed_at)
+                        values (@id, @Username, @DisplayName, @Email, @Mobile, @NationalCode, @EmployeeNo, @Title, @unit, @source,
+                          @hash, case when @hash is null then null else now() end, @mustChange, @status, @attrs, @by, now())
+                        """, new
+                    {
+                        id, p.Username, DisplayName = PersianText.Clean(d.DisplayName), p.Email, p.Mobile, p.NationalCode, p.EmployeeNo, p.Title, unit, source,
+                        hash, mustChange = hash is not null, status = status ?? "active",
+                        attrs = new Jsonb(UserService.MergeAttributes(attrs, p)), by = who.User?.Id,
+                    }, ct));
+                    await audit.Log(who, "user.created", "user", id.ToString(), new { p.Username, source, via = "import", row = r.Row }, tx: tx, ct: ct);
+                    ids[p.Username] = id;
+                    created++;
+                    touched.Add(id);
+                }
+                else
+                {
+                    var id = lookup.Users[d.Username!].Id;
+                    var cur = await c.QueryFirstAsync<(string? Title, string? EmployeeNo, JsonObject? Attributes)>(tx.Cmd("select title, employee_no, attributes from iam.users where id = @id", new { id }, ct));
+                    var merged = cur.Attributes?.DeepClone().AsObject() ?? new JsonObject();
+                    if (attrs is not null) foreach (var (k, v) in attrs) merged[k] = v?.DeepClone();
+                    var profile = p with { Title = d.Title is null ? cur.Title : p.Title, EmployeeNo = d.EmployeeNo is null ? cur.EmployeeNo : p.EmployeeNo };
+                    await c.ExecuteAsync(tx.Cmd("""
+                        update iam.users set display_name = coalesce(@DisplayName, display_name), email = coalesce(@Email, email), mobile = coalesce(@Mobile, mobile),
+                          national_code = coalesce(@NationalCode, national_code), employee_no = coalesce(@EmployeeNo, employee_no), title = coalesce(@Title, title),
+                          org_unit_id = coalesce(@unit, org_unit_id), status = coalesce(@status, status), attributes = @attrs, updated_at = now(),
+                          status_changed_at = case when @status is not null and @status <> status then now() else status_changed_at end
+                        where id = @id
+                        """, new
+                    {
+                        id, DisplayName = d.DisplayName is null ? null : PersianText.Clean(d.DisplayName), Email = d.Email is null ? null : p.Email,
+                        Mobile = d.Mobile is null ? null : p.Mobile, NationalCode = d.NationalCode is null ? null : p.NationalCode,
+                        EmployeeNo = d.EmployeeNo is null ? null : p.EmployeeNo, Title = d.Title is null ? null : p.Title, unit, status,
+                        attrs = new Jsonb(UserService.MergeAttributes(merged, profile, merged["department"] is JsonValue dv && dv.TryGetValue<string>(out var dep) ? dep : null)),
+                    }, ct));
+                    await audit.Log(who, "user.updated", "user", id.ToString(), new { via = "import", row = r.Row }, tx: tx, ct: ct);
+                    ids[d.Username!] = id;
+                    updated++;
+                    touched.Add(id);
+                }
+            }
+            // second pass: managers (may be in the same file) and group memberships
+            foreach (var r in ok)
+            {
+                var id = ids[r.Data.Username!];
+                if (r.Data.Manager is { } mgr)
+                {
+                    var mid = ids.TryGetValue(mgr, out var inFile) ? inFile : lookup.Users[mgr].Id;
+                    await c.ExecuteAsync(tx.Cmd("update iam.users set manager_id = @mid where id = @id", new { id, mid }, ct));
+                }
+                foreach (var g in SplitList(r.Data.Groups))
+                    await c.ExecuteAsync(tx.Cmd("""
+                        insert into iam.group_members (group_id, user_id, added_by, source) values (@g, @id, @by, 'manual') on conflict do nothing
+                        """, new { g = lookup.Groups[PersianText.Normalize(g)], id, by = who.User?.Id }, ct));
+            }
+            await audit.Log(who, "user.imported", "user", null, new { created, updated, rejected = results.Count - ok.Count, mode, source }, tx: tx, ct: ct);
+        }, ct);
+        foreach (var id in touched) access.InvalidatePrincipals(id);
+        return new
+        {
+            created,
+            updated,
+            rejected = results.Where(r => r.Action == "error").Select(r => new { r.Row, r.Data.Username, r.Errors }),
+            passwords = passwords.Where(p => p.Value.Generated).Select(p => new { row = p.Key, username = ok.First(r => r.Row == p.Key).Data.Username, password = p.Value.Plain }),
+        };
+    }
+
+    // ------------------------------------------------------------------------------------------ export
+    public async Task<(byte[] Content, string ContentType, string FileName)> Export(string format, string? q, string? status, Guid? orgUnitId, bool subtree, CancellationToken ct)
+    {
+        var term = string.IsNullOrWhiteSpace(q) ? null : "%" + PersianText.Normalize(q.Trim()) + "%";
+        var rows = (await db.Query<ExportRow>("""
+            select u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.national_code, u.employee_no, u.title,
+                   coalesce(ou.code, ou.name) as org_unit, m.username::text as manager, u.status, u.source, u.attributes,
+                   (select string_agg(g.name, '، ' order by g.name) from iam.group_members gm join iam.groups g on g.id = gm.group_id and g.deleted_at is null and g.kind = 'local'
+                    where gm.user_id = u.id and gm.source = 'manual') as groups, u.last_login_at, u.created_at
+            from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id left join iam.users m on m.id = u.manager_id
+            where u.deleted_at is null and not u.is_service
+              and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text || ' ' || coalesce(u.employee_no, '')) like @term)
+              and (@status::text is null or u.status = @status)
+              and (@unit::uuid is null or u.org_unit_id = @unit or (@subtree and @unit = any(ou.path)))
+            order by u.display_name limit 100000
+            """, new { term, status, unit = orgUnitId, subtree }, ct)).ToList();
+        var attrKeys = rows.SelectMany(r => (r.Attributes ?? new JsonObject()).Select(kv => kv.Key)).Where(k => !UserService.ProfileAttributes.Contains(k)).Distinct().OrderBy(k => k).ToList();
+        string[] headers = [.. Columns.Where(c => c.Key != "password").Select(c => c.Header), .. attrKeys.Select(k => "ویژگی:" + k), "منبع", "آخرین ورود"];
+        IEnumerable<string?[]> Data() => rows.Select(r => new string?[]
+        {
+            r.Username, r.DisplayName, r.Email, r.Mobile, r.NationalCode, r.EmployeeNo, r.Title, r.OrgUnit, r.Manager, r.Groups,
+            r.Status == "active" ? "فعال" : "غیرفعال",
+        }.Concat(attrKeys.Select(k => r.Attributes?[k] is JsonValue v ? ConditionStr(v) : r.Attributes?[k]?.ToJsonString()))
+         .Concat([r.Source == "ldap" ? "Active Directory" : "محلی", r.LastLoginAt is { } l ? Jalali.Format(l, true) : null]).ToArray());
+        var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
+        if (format == "csv")
+        {
+            var sb = new StringBuilder();
+            static string Esc(string? s) => s is null ? "" : s.Contains(',') || s.Contains('"') || s.Contains('\n') ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
+            sb.AppendLine(string.Join(',', headers.Select(Esc)));
+            foreach (var row in Data()) sb.AppendLine(string.Join(',', row.Select(Esc)));
+            return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"users-{stamp}.csv");
+        }
+        using var wb = new XLWorkbook();
+        var ws = wb.Worksheets.Add("کاربران");
+        ws.RightToLeft = true;
+        for (var i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
+        ws.Row(1).Style.Font.Bold = true;
+        var rowNo = 2;
+        foreach (var row in Data())
+        {
+            for (var i = 0; i < row.Length; i++)
+            {
+                var cell = ws.Cell(rowNo, i + 1);
+                cell.Value = row[i] ?? "";
+                cell.Style.NumberFormat.Format = "@"; // codes stay text (leading zeros of national codes)
+            }
+            rowNo++;
+        }
+        ws.Columns().AdjustToContents(1, Math.Min(rowNo, 200));
+        ws.SheetView.FreezeRows(1);
+        using var ms = new MemoryStream();
+        wb.SaveAs(ms);
+        return (ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"users-{stamp}.xlsx");
+    }
+
+    private static string? ConditionStr(JsonValue v) => Core.Conditions.ConditionEvaluator.Str(v);
+
+    private sealed class ExportRow
+    {
+        public string Username { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public string? Email { get; set; }
+        public string? Mobile { get; set; }
+        public string? NationalCode { get; set; }
+        public string? EmployeeNo { get; set; }
+        public string? Title { get; set; }
+        public string? OrgUnit { get; set; }
+        public string? Manager { get; set; }
+        public string Status { get; set; } = "";
+        public string Source { get; set; } = "";
+        public JsonObject? Attributes { get; set; }
+        public string? Groups { get; set; }
+        public DateTime? LastLoginAt { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    public static byte[] Template()
+    {
+        using var wb = new XLWorkbook();
+        var ws = wb.Worksheets.Add("کاربران");
+        ws.RightToLeft = true;
+        var headers = Columns.Select(c => c.Header).Append("ویژگی:branch_code").ToArray();
+        for (var i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
+        string[] sample = ["a.rezaei", "علی رضایی", "a.rezaei@bank.local", "09121234567", "0012345679", "12345", "کارشناس اعتبارات", "B101", "", "کارشناسان اعتبارات", "فعال", "", "101"];
+        for (var i = 0; i < sample.Length; i++) { ws.Cell(2, i + 1).Value = sample[i]; ws.Cell(2, i + 1).Style.NumberFormat.Format = "@"; }
+        ws.Row(1).Style.Font.Bold = true;
+        ws.Columns().AdjustToContents();
+        using var ms = new MemoryStream();
+        wb.SaveAs(ms);
+        return ms.ToArray();
+    }
+
+    // ------------------------------------------------------------------------------------------ endpoints
+    public static void Map(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/admin/users", "identity");
+        g.MapPost("/import/preview", async (HttpRequest req, string? mode, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            if (!req.HasFormContentType) throw ApiException.BadRequest("فایل ارسال نشده است.");
+            var form = await req.ReadFormAsync(ct);
+            var file = form.Files.FirstOrDefault() ?? throw ApiException.BadRequest("فایل ارسال نشده است.");
+            if (!file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) && !file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                throw ApiException.BadRequest("فقط فایل اکسل (.xlsx) یا CSV پذیرفته می‌شود.");
+            await using var s = file.OpenReadStream();
+            var buffer = new MemoryStream();
+            await s.CopyToAsync(buffer, ct);
+            buffer.Position = 0;
+            List<ImportRowInput> rows;
+            try { rows = Parse(buffer, file.FileName); }
+            catch (ApiException) { throw; }
+            catch (Exception) { throw ApiException.BadRequest("فایل خوانده نشد؛ قالب آن را بررسی کنید."); }
+            return Results.Ok(await svc.Preview(rows, mode == "upsert" ? "upsert" : "create", ct));
+        }).DisableAntiforgery();
+        g.MapPost("/import", async (ImportCommitInput input, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            return Results.Ok(await svc.Commit(who, input, ct));
+        });
+        g.MapGet("/import/template", async (UserContext who, AccessService access, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            return Results.File(Template(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "users-template.xlsx");
+        });
+        g.MapGet("/export", async (string? format, string? q, string? status, Guid? orgUnitId, bool? subtree, UserContext who, AccessService access,
+            UserImportService svc, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            var (content, type, name) = await svc.Export(format == "csv" ? "csv" : "xlsx", q, status, orgUnitId, subtree == true, ct);
+            await audit.Log(who, "user.exported", "user", null, new { format, q, status, orgUnitId }, ct: ct);
+            return Results.File(content, type, name);
+        });
+    }
+}

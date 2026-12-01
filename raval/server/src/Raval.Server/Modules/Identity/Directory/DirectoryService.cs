@@ -1,0 +1,690 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+using Raval.Core.Modules;
+using Raval.Core.Persian;
+using Raval.Core.Settings;
+
+namespace Raval.Modules.Identity.Directory;
+
+/// <summary>
+/// Sign-in against the bank's Active Directory / LDAP (bind as the person), just-in-time accounts (source "ldap"),
+/// group and department mapping, Windows single sign-on name resolution and the scheduled full sync (users,
+/// disabled accounts, managers, groups, memberships). Works entirely inside the bank network.
+/// </summary>
+public sealed class DirectoryService(Db db, SettingsService settings, ILdapGateway gateway, AccessService access, AuditService audit, ILogger<DirectoryService> log)
+    : IDirectoryAuthenticator
+{
+    private const string DisabledBySync = "در Active Directory غیرفعال است";
+    private const string MissingBySync = "در Active Directory پیدا نشد";
+
+    public async Task<bool> Enabled(CancellationToken ct)
+    {
+        var s = await settings.Get<DirectorySettings>(ct);
+        return s.Enabled && !string.IsNullOrWhiteSpace(s.Host);
+    }
+
+    private static string[] UserAttributes(DirectorySettings s)
+    {
+        var a = s.Attributes;
+        return new[] { a.Username, a.DisplayName, a.Email, a.Mobile, a.Title, a.Department, a.Manager, a.EmployeeId, a.NationalCode, a.UniqueId, a.MemberOf,
+                "cn", "userAccountControl", "userPrincipalName" }
+            .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private ILdapSession BindService(DirectorySettings s)
+    {
+        try { return gateway.Bind(s, s.BindDn ?? "", s.BindPassword ?? ""); }
+        catch (LdapBindException e) { throw new LdapUnavailableException($"حساب سرویس دامنه پذیرفته نشد: {e.Message}", e); }
+    }
+
+    private static string UserFilter(DirectorySettings s, string username) =>
+        $"(&{Wrap(s.UserFilter)}({s.Attributes.Username}={LdapText.Escape(username)}))";
+
+    private static string Wrap(string filter) => string.IsNullOrWhiteSpace(filter) ? "(objectClass=*)" : filter.Trim().StartsWith('(') ? filter.Trim() : $"({filter.Trim()})";
+
+    /// <summary>The user name the person binds with when there is no service account.</summary>
+    private static string BindName(DirectorySettings s, string username) =>
+        !string.IsNullOrWhiteSpace(s.UpnSuffix) ? $"{username}@{s.UpnSuffix.Trim().TrimStart('@')}"
+        : !string.IsNullOrWhiteSpace(s.Domain) ? $"{s.Domain.Trim()}\\{username}" : username;
+
+    private static bool DisabledInDirectory(LdapEntry e) =>
+        int.TryParse(e.First("userAccountControl"), out var uac) && (uac & 2) != 0;
+
+    // ------------------------------------------------------------------------------------------ sign-in
+    public async Task<Guid?> Authenticate(string username, string password, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password)) return null;
+        var s = await settings.Get<DirectorySettings>(ct);
+        if (!s.Enabled) return null;
+        username = username.Trim();
+        try
+        {
+            LdapEntry? entry;
+            ILdapSession? search = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(s.BindDn))
+                {
+                    search = BindService(s);
+                    entry = search.Search(s.UserBase, UserFilter(s, username), UserAttributes(s), 2).FirstOrDefault();
+                    if (entry is null) return null;
+                    // the real check: bind as the person
+                    using (gateway.Bind(s, entry.Dn, password)) { }
+                }
+                else
+                {
+                    search = gateway.Bind(s, BindName(s, username), password);
+                    entry = search.Search(s.UserBase, UserFilter(s, username), UserAttributes(s), 2).FirstOrDefault();
+                    if (entry is null) return null;
+                }
+            }
+            catch (LdapBindException e)
+            {
+                log.LogInformation("directory refused {User}: {Reason}", username, e.Reason);
+                return null;
+            }
+            finally { search?.Dispose(); }
+
+            if (DisabledInDirectory(entry))
+            {
+                await db.Exec("update iam.users set status = 'disabled', status_reason = @r, status_changed_at = now() where source = 'ldap' and username = @username and status = 'active'",
+                    new { username, r = DisabledBySync }, ct);
+                return null;
+            }
+            var existing = await db.Scalar<bool>("select exists(select 1 from iam.users where username = @username and source = 'ldap' and deleted_at is null)", new { username }, ct);
+            if (!existing && !s.CreateUsersOnLogin) return null;
+            var result = await Upsert(entry, s, ct);
+            if (result.Id is { } id)
+            {
+                await SyncUserGroups(id, entry.All(s.Attributes.MemberOf), s, ct);
+                access.InvalidatePrincipals(id);
+            }
+            return result.Id;
+        }
+        catch (LdapUnavailableException e)
+        {
+            log.LogWarning(e, "directory unavailable during sign-in");
+            throw ApiException.Unavailable("سرور دامنه (Active Directory) در دسترس نیست؛ کمی بعد دوباره تلاش کنید.", "directory_unavailable");
+        }
+    }
+
+    /// <summary>"BANK\ali" or "ali@BANK.LOCAL" → the account of a directory user (created from the directory when allowed).</summary>
+    public async Task<Guid?> ResolveWindowsUser(string windowsName, CancellationToken ct)
+    {
+        var s = await settings.Get<DirectorySettings>(ct);
+        if (!s.Enabled || !s.SsoEnabled || string.IsNullOrWhiteSpace(windowsName)) return null;
+        string user = windowsName.Trim(), domain = "";
+        if (user.Contains('\\')) { domain = user[..user.IndexOf('\\')]; user = user[(user.IndexOf('\\') + 1)..]; }
+        else if (user.Contains('@')) { domain = user[(user.IndexOf('@') + 1)..]; user = user[..user.IndexOf('@')]; }
+        if (domain.Length > 0)
+        {
+            var known = new[] { s.Domain, s.UpnSuffix, s.UpnSuffix?.Split('.')[0] }.Where(x => !string.IsNullOrWhiteSpace(x));
+            if (known.Any() && !known.Any(k => string.Equals(k!.Trim().TrimStart('@'), domain, StringComparison.OrdinalIgnoreCase)))
+            {
+                log.LogWarning("windows sign-in from unknown domain {Domain}", domain);
+                return null;
+            }
+        }
+        // only directory accounts: a local account with the same name is never taken over by a Windows identity
+        var id = await db.Scalar<Guid?>("select id from iam.users where username = @user and source = 'ldap' and deleted_at is null and status = 'active'", new { user }, ct);
+        if (id is not null) return id;
+        if (!s.CreateUsersOnLogin || string.IsNullOrWhiteSpace(s.BindDn)) return null;
+        try
+        {
+            using var session = BindService(s);
+            var entry = session.Search(s.UserBase, UserFilter(s, user), UserAttributes(s), 2).FirstOrDefault();
+            if (entry is null || DisabledInDirectory(entry)) return null;
+            var r = await Upsert(entry, s, ct);
+            if (r.Id is { } nid)
+            {
+                await SyncUserGroups(nid, entry.All(s.Attributes.MemberOf), s, ct);
+                access.InvalidatePrincipals(nid);
+            }
+            return r.Id;
+        }
+        catch (Exception e) when (e is LdapUnavailableException or LdapBindException)
+        {
+            log.LogWarning(e, "directory lookup for windows sign-in failed");
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------ mapping
+    public sealed record MappedUser(string Username, string DisplayName, string? Email, string? Mobile, string? Title, string? Department,
+        string? EmployeeNo, string? NationalCode, string ExternalId, string Dn, string? ManagerDn, bool Disabled);
+
+    public static MappedUser? MapEntry(LdapEntry e, DirectorySettings s)
+    {
+        var a = s.Attributes;
+        var username = e.First(a.Username);
+        if (username is null || !IdentityText.UsernamePattern().IsMatch(username)) return null;
+        var email = e.First(a.Email);
+        if (email is not null && !IdentityText.EmailPattern().IsMatch(email)) email = null;
+        var mobile = IdentityText.NormalizeMobile(e.First(a.Mobile));
+        if (mobile is not null && !IranValidators.Mobile(mobile)) mobile = null;
+        var nc = IdentityText.NormalizeNationalCode(e.First(a.NationalCode));
+        if (nc is not null && !IranValidators.NationalCode(nc)) nc = null;
+        var display = PersianText.Clean(e.First(a.DisplayName) ?? e.First("cn") ?? username);
+        var title = e.First(a.Title) is { } t ? PersianText.Clean(t) : null;
+        var dept = e.First(a.Department) is { } d ? PersianText.Clean(d) : null;
+        return new MappedUser(username, display, email, mobile, title, dept, IdentityText.NormalizeDigits(e.First(a.EmployeeId)), nc,
+            e.First(a.UniqueId) ?? e.Dn.ToLowerInvariant(), e.Dn, e.First(a.Manager), DisabledInDirectory(e));
+    }
+
+    private sealed class ExistingRow
+    {
+        public Guid Id { get; set; }
+        public string Username { get; set; } = "";
+        public string Source { get; set; } = "";
+        public string? ExternalId { get; set; }
+        public string DisplayName { get; set; } = "";
+        public string? Email { get; set; }
+        public string? Mobile { get; set; }
+        public string? Title { get; set; }
+        public string? EmployeeNo { get; set; }
+        public string? NationalCode { get; set; }
+        public Guid? OrgUnitId { get; set; }
+        public string? DirectoryDn { get; set; }
+        public string Status { get; set; } = "";
+        public string? StatusReason { get; set; }
+        public JsonObject? Attributes { get; set; }
+    }
+
+    public enum UpsertKind { Created, Updated, Unchanged, Skipped }
+    public sealed record UpsertResult(Guid? Id, UpsertKind Kind, string? Problem = null);
+
+    private async Task<Guid?> UnitFor(NpgsqlConnection c, NpgsqlTransaction tx, string? department, DirectorySettings s, CancellationToken ct)
+    {
+        if (!s.MapDepartments) return null;
+        if (department is not null)
+        {
+            var mapped = s.UnitMappings.FirstOrDefault(m => PersianText.Normalize(m.Department) == PersianText.Normalize(department));
+            if (mapped is not null) return mapped.OrgUnitId;
+            var byName = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
+                select id from iam.org_units where deleted_at is null and (core.fa_normalize(name) = core.fa_normalize(@department) or code = @department)
+                order by cardinality(path) limit 1
+                """, new { department }, ct));
+            if (byName is not null) return byName;
+        }
+        return s.DefaultUnitId;
+    }
+
+    /// <summary>Creates or refreshes the account of a directory entry (a local account with the same name is left alone).</summary>
+    public async Task<UpsertResult> Upsert(LdapEntry entry, DirectorySettings s, CancellationToken ct)
+    {
+        var m = MapEntry(entry, s);
+        if (m is null) return new(null, UpsertKind.Skipped, $"نام کاربری «{entry.First(s.Attributes.Username)}» در {entry.Dn} معتبر نیست.");
+        return await db.Tx(async (c, tx) =>
+        {
+            var cur = (await c.QueryAsync<ExistingRow>(tx.Cmd("""
+                select id, username::text as username, source, external_id, display_name, email::text as email, mobile, title, employee_no, national_code,
+                       org_unit_id, directory_dn, status, status_reason, attributes
+                from iam.users where deleted_at is null and ((source = 'ldap' and external_id = @ext) or username = @u)
+                order by (external_id = @ext) desc nulls last limit 1
+                """, new { ext = m.ExternalId, u = m.Username }, ct))).FirstOrDefault();
+            if (cur is not null && cur.Source != "ldap")
+                return new UpsertResult(null, UpsertKind.Skipped, $"حساب محلی «{m.Username}» با همین نام وجود دارد و با دامنه یکی نمی‌شود.");
+            // identifiers already used by someone else are not copied
+            var emp = m.EmployeeNo is not null && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from iam.users where employee_no = @e and deleted_at is null and id is distinct from @id)",
+                new { e = m.EmployeeNo, id = cur?.Id }, ct)) ? null : m.EmployeeNo;
+            var nc = m.NationalCode is not null && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from iam.users where national_code = @n and deleted_at is null and id is distinct from @id)",
+                new { n = m.NationalCode, id = cur?.Id }, ct)) ? null : m.NationalCode;
+            var unit = await UnitFor(c, tx, m.Department, s, ct) ?? cur?.OrgUnitId;
+            var manager = m.ManagerDn is null ? null : await c.ExecuteScalarAsync<Guid?>(tx.Cmd(
+                "select id from iam.users where lower(directory_dn) = lower(@dn) and deleted_at is null limit 1", new { dn = m.ManagerDn }, ct));
+            var profile = new UserProfile(m.Username, m.DisplayName, m.Email, m.Mobile, nc ?? cur?.NationalCode, emp ?? cur?.EmployeeNo, m.Title);
+            var attrs = UserService.MergeAttributes(cur?.Attributes, profile, m.Department);
+            var status = m.Disabled ? "disabled" : cur is null ? "active"
+                : cur.Status == "disabled" && cur.StatusReason is DisabledBySync or MissingBySync ? "active" : cur.Status;
+            var reason = m.Disabled ? DisabledBySync : status == cur?.Status ? cur?.StatusReason : null;
+
+            if (cur is null)
+            {
+                var id = Guid.CreateVersion7();
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into iam.users (id, username, display_name, email, mobile, national_code, employee_no, title, org_unit_id, manager_id, source,
+                      external_id, directory_dn, status, status_reason, status_changed_at, attributes, last_synced_at)
+                    values (@id, @Username, @DisplayName, @Email, @Mobile, @NationalCode, @EmployeeNo, @Title, @unit, @manager, 'ldap',
+                      @ext, @dn, @status, @reason, now(), @attrs, now())
+                    """, new
+                {
+                    id, profile.Username, profile.DisplayName, profile.Email, profile.Mobile, profile.NationalCode, profile.EmployeeNo, profile.Title,
+                    unit, manager, ext = m.ExternalId, dn = m.Dn, status, reason, attrs = new Jsonb(attrs),
+                }, ct));
+                await audit.Log(UserContext.System(), "user.created", "user", id.ToString(), new { profile.Username, source = "ldap", dn = m.Dn }, tx: tx, ct: ct);
+                return new UpsertResult(id, UpsertKind.Created);
+            }
+            var changed = cur.Username != profile.Username || cur.DisplayName != profile.DisplayName || cur.Email != profile.Email || cur.Mobile != profile.Mobile
+                || cur.Title != profile.Title || cur.EmployeeNo != profile.EmployeeNo || cur.NationalCode != profile.NationalCode || cur.OrgUnitId != unit
+                || !string.Equals(cur.DirectoryDn, m.Dn, StringComparison.OrdinalIgnoreCase) || cur.ExternalId != m.ExternalId || cur.Status != status
+                || !JsonNode.DeepEquals(cur.Attributes ?? new JsonObject(), attrs);
+            await c.ExecuteAsync(tx.Cmd("""
+                update iam.users set username = @Username, display_name = @DisplayName, email = @Email, mobile = @Mobile, national_code = @NationalCode,
+                  employee_no = @EmployeeNo, title = @Title, org_unit_id = @unit, manager_id = coalesce(@manager, manager_id), external_id = @ext,
+                  directory_dn = @dn, attributes = @attrs, last_synced_at = now(),
+                  status = @status, status_reason = @reason, status_changed_at = case when status <> @status then now() else status_changed_at end,
+                  updated_at = case when @changed then now() else updated_at end
+                where id = @id
+                """, new
+            {
+                id = cur.Id, profile.Username, profile.DisplayName, profile.Email, profile.Mobile, profile.NationalCode, profile.EmployeeNo, profile.Title,
+                unit, manager, ext = m.ExternalId, dn = m.Dn, attrs = new Jsonb(attrs), status, reason, changed,
+            }, ct));
+            if (cur.Status != status)
+                await audit.Log(UserContext.System(), status == "active" ? "user.enabled" : "user.disabled", "user", cur.Id.ToString(), new { reason, source = "ldap" }, tx: tx, ct: ct);
+            return new UpsertResult(cur.Id, changed ? UpsertKind.Updated : UpsertKind.Unchanged);
+        }, ct);
+    }
+
+    /// <summary>Directory-managed memberships of one person (imported directory groups and mapped local groups) follow memberOf.</summary>
+    public async Task SyncUserGroups(Guid userId, IReadOnlyCollection<string> memberOf, DirectorySettings s, CancellationToken ct)
+    {
+        var dns = memberOf.Select(d => d.ToLowerInvariant()).ToHashSet();
+        var cns = memberOf.Select(d => LdapText.CommonName(d)?.ToLowerInvariant()).Where(x => x is not null).ToHashSet();
+        await db.Tx(async (c, tx) =>
+        {
+            var managed = new HashSet<Guid>();
+            var desired = new HashSet<Guid>();
+            foreach (var (gid, dn) in await c.QueryAsync<(Guid, string)>(tx.Cmd("select id, lower(directory_dn) from iam.groups where kind = 'ldap' and deleted_at is null and directory_dn is not null", null, ct)))
+            {
+                managed.Add(gid);
+                if (dns.Contains(dn)) desired.Add(gid);
+            }
+            foreach (var map in s.GroupMappings.Where(x => !string.IsNullOrWhiteSpace(x.DirectoryGroup)))
+            {
+                managed.Add(map.GroupId);
+                var key = map.DirectoryGroup.Trim().ToLowerInvariant();
+                if (key.Contains('=') ? dns.Contains(key) : cns.Contains(key)) desired.Add(map.GroupId);
+            }
+            if (managed.Count == 0) return;
+            var current = (await c.QueryAsync<Guid>(tx.Cmd("select group_id from iam.group_members where user_id = @userId and source = 'ldap'", new { userId }, ct))).ToHashSet();
+            foreach (var g in desired.Except(current))
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into iam.group_members (group_id, user_id, source) select @g, @userId, 'ldap'
+                    where exists(select 1 from iam.groups where id = @g and deleted_at is null) on conflict do nothing
+                    """, new { g, userId }, ct));
+            var stale = current.Where(g => managed.Contains(g) && !desired.Contains(g)).ToArray();
+            if (stale.Length > 0)
+                await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where user_id = @userId and source = 'ldap' and group_id = any(@stale)", new { userId, stale }, ct));
+        }, ct);
+    }
+
+    // ------------------------------------------------------------------------------------------ full sync
+    public async Task<JsonObject> Sync(string trigger, Guid? by, CancellationToken ct)
+    {
+        var s = await settings.Get<DirectorySettings>(ct);
+        if (!s.Enabled || string.IsNullOrWhiteSpace(s.Host)) throw ApiException.BadRequest("اتصال به Active Directory فعال نیست.");
+        var runId = Guid.CreateVersion7();
+        await db.Exec("insert into iam.directory_sync_runs (id, trigger, triggered_by) values (@runId, @trigger, @by)", new { runId, trigger, by }, ct);
+        var sw = Stopwatch.StartNew();
+        var stats = new JsonObject();
+        var problems = new JsonArray();
+        try
+        {
+            using var session = BindService(s);
+            int created = 0, updated = 0, unchanged = 0, skipped = 0;
+            var seen = new HashSet<string>();
+            var dnToUser = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            var managers = new List<(Guid User, string ManagerDn)>();
+            foreach (var e in session.Search(s.UserBase, Wrap(s.UserFilter), UserAttributes(s)))
+            {
+                ct.ThrowIfCancellationRequested();
+                UpsertResult r;
+                try { r = await Upsert(e, s, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    r = new(null, UpsertKind.Skipped, $"{e.Dn}: {ex.Message}");
+                }
+                switch (r.Kind)
+                {
+                    case UpsertKind.Created: created++; break;
+                    case UpsertKind.Updated: updated++; break;
+                    case UpsertKind.Unchanged: unchanged++; break;
+                    default:
+                        skipped++;
+                        if (r.Problem is not null && problems.Count < 50) problems.Add(r.Problem);
+                        break;
+                }
+                if (r.Id is { } id)
+                {
+                    seen.Add(MapEntry(e, s)!.ExternalId);
+                    dnToUser[e.Dn] = id;
+                    if (e.First(s.Attributes.Manager) is { } mdn) managers.Add((id, mdn));
+                }
+            }
+            stats["users"] = new JsonObject { ["found"] = seen.Count + skipped, ["created"] = created, ["updated"] = updated, ["unchanged"] = unchanged, ["skipped"] = skipped };
+
+            // accounts that left the directory
+            var disabled = 0;
+            if (s.DisableMissingUsers)
+            {
+                var ldapActive = await db.Scalar<int>("select count(*) from iam.users where source = 'ldap' and deleted_at is null and status = 'active'", ct: ct);
+                var missing = await db.Scalar<int>("select count(*) from iam.users where source = 'ldap' and deleted_at is null and status = 'active' and (external_id is null or external_id <> all(@seen))",
+                    new { seen = seen.ToArray() }, ct);
+                if (seen.Count == 0) problems.Add("جستجوی دامنه هیچ کاربری برنگرداند؛ برای پیشگیری از خطا هیچ حسابی غیرفعال نشد.");
+                else if (missing > 10 && missing > ldapActive / 2) problems.Add($"{PersianText.ToPersianDigits(missing.ToString())} حساب (بیش از نیمی از حساب‌های دامنه) پیدا نشدند؛ احتمال خطای پیکربندی هست و حسابی غیرفعال نشد.");
+                else if (missing > 0)
+                {
+                    var ids = (await db.Query<Guid>("""
+                        update iam.users set status = 'disabled', status_reason = @r, status_changed_at = now()
+                        where source = 'ldap' and deleted_at is null and status = 'active' and (external_id is null or external_id <> all(@seen))
+                        returning id
+                        """, new { seen = seen.ToArray(), r = MissingBySync }, ct)).ToList();
+                    disabled = ids.Count;
+                    foreach (var id in ids) await audit.Log(UserContext.System(), "user.disabled", "user", id.ToString(), new { reason = MissingBySync, source = "ldap" }, ct: ct);
+                }
+            }
+            stats["disabled"] = disabled;
+
+            // managers (second pass: everyone exists now)
+            var managersSet = 0;
+            foreach (var (user, mdn) in managers)
+            {
+                var mgr = dnToUser.TryGetValue(mdn, out var mid) ? mid
+                    : await db.Scalar<Guid?>("select id from iam.users where lower(directory_dn) = lower(@mdn) and deleted_at is null limit 1", new { mdn }, ct) ?? Guid.Empty;
+                if (mgr == Guid.Empty || mgr == user) continue;
+                managersSet += await db.Exec("update iam.users set manager_id = @mgr where id = @user and manager_id is distinct from @mgr", new { user, mgr }, ct);
+            }
+            stats["managers"] = managersSet;
+
+            stats["groups"] = await SyncGroups(session, s, dnToUser, problems, ct);
+        }
+        catch (Exception e) when (e is LdapUnavailableException or LdapBindException)
+        {
+            await db.Exec("update iam.directory_sync_runs set status = 'failed', finished_at = now(), error = @e, stats = @stats where id = @runId",
+                new { runId, e = e.Message, stats = new Jsonb(stats) }, ct);
+            throw ApiException.Unavailable(e.Message, "directory_unavailable");
+        }
+        stats["problems"] = problems;
+        stats["ms"] = sw.ElapsedMilliseconds;
+        await db.Exec("update iam.directory_sync_runs set status = 'ok', finished_at = now(), stats = @stats where id = @runId", new { runId, stats = new Jsonb(stats) }, ct);
+        await audit.Log(UserContext.System(), "directory.synced", "directory", runId.ToString(), new { trigger, by, stats }, ct: ct);
+        access.InvalidatePrincipals();
+        return stats;
+    }
+
+    private async Task<JsonObject> SyncGroups(ILdapSession session, DirectorySettings s, Dictionary<string, Guid> dnToUser, JsonArray problems, CancellationToken ct)
+    {
+        var a = s.Attributes;
+        var result = new JsonObject();
+        async Task<HashSet<Guid>> UsersOf(IEnumerable<string> memberDns)
+        {
+            var set = new HashSet<Guid>();
+            var unknown = new List<string>();
+            foreach (var dn in memberDns)
+                if (dnToUser.TryGetValue(dn, out var u)) set.Add(u); else unknown.Add(dn.ToLowerInvariant());
+            if (unknown.Count > 0)
+                foreach (var u in await db.Query<Guid>("select id from iam.users where lower(directory_dn) = any(@unknown) and deleted_at is null", new { unknown = unknown.ToArray() }, ct))
+                    set.Add(u);
+            return set;
+        }
+        async Task<(int Added, int Removed)> ReplaceMembers(Guid groupId, HashSet<Guid> users)
+        {
+            var current = (await db.Query<Guid>("select user_id from iam.group_members where group_id = @groupId and source = 'ldap'", new { groupId }, ct)).ToHashSet();
+            var add = users.Except(current).ToArray();
+            var remove = current.Except(users).ToArray();
+            if (add.Length > 0)
+                await db.Exec("""
+                    insert into iam.group_members (group_id, user_id, source) select @groupId, u, 'ldap' from unnest(@add) u
+                    on conflict (group_id, user_id) do nothing
+                    """, new { groupId, add }, ct);
+            if (remove.Length > 0)
+                await db.Exec("delete from iam.group_members where group_id = @groupId and source = 'ldap' and user_id = any(@remove)", new { groupId, remove }, ct);
+            return (add.Length, remove.Length);
+        }
+
+        int added = 0, removed = 0;
+        if (s.ImportGroups)
+        {
+            var entries = session.Search(s.GroupBase, Wrap(s.GroupFilter), new[] { a.GroupName, a.GroupMember, a.UniqueId, "description", "cn" }.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()).ToList();
+            var dnToGroup = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            int created = 0, renamed = 0;
+            foreach (var e in entries)
+            {
+                var ext = e.First(a.UniqueId) ?? e.Dn.ToLowerInvariant();
+                var name = PersianText.Clean(e.First(a.GroupName) ?? LdapText.CommonName(e.Dn) ?? e.Dn);
+                var existing = await db.One<(Guid Id, string Name)>("select id, name from iam.groups where kind = 'ldap' and external_id = @ext and deleted_at is null", new { ext }, ct);
+                // a local group may already use the name: the directory group gets a suffix
+                var finalName = await db.Scalar<bool>("select exists(select 1 from iam.groups where name = @name and deleted_at is null and id is distinct from @id)", new { name, id = existing.Id == Guid.Empty ? (Guid?)null : existing.Id }, ct)
+                    ? $"{name} (دامنه)" : name;
+                if (existing.Id == Guid.Empty)
+                {
+                    var id = Guid.CreateVersion7();
+                    await db.Exec("""
+                        insert into iam.groups (id, name, description, kind, external_id, directory_dn, last_synced_at, updated_at)
+                        values (@id, @finalName, @d, 'ldap', @ext, @dn, now(), now())
+                        """, new { id, finalName, d = e.First("description"), ext, dn = e.Dn }, ct);
+                    dnToGroup[e.Dn] = id;
+                    created++;
+                }
+                else
+                {
+                    if (existing.Name != finalName) renamed++;
+                    await db.Exec("update iam.groups set name = @finalName, directory_dn = @dn, last_synced_at = now() where id = @id", new { id = existing.Id, finalName, dn = e.Dn }, ct);
+                    dnToGroup[e.Dn] = existing.Id;
+                }
+            }
+            // memberships and nesting
+            foreach (var e in entries)
+            {
+                var gid = dnToGroup[e.Dn];
+                var members = e.All(a.GroupMember);
+                var (ad, rm) = await ReplaceMembers(gid, await UsersOf(members.Where(m => !dnToGroup.ContainsKey(m))));
+                added += ad; removed += rm;
+                var children = members.Where(dnToGroup.ContainsKey).Select(m => dnToGroup[m]).Where(c => c != gid).ToHashSet();
+                await db.Exec("delete from iam.group_groups where parent_id = @gid and child_id <> all(@children)", new { gid, children = children.ToArray() }, ct);
+                foreach (var child in children)
+                {
+                    // directory nesting can be cyclic; Raval's cannot
+                    var cycle = await db.Scalar<bool>("""
+                        with recursive d(id) as (select @child::uuid union select gg.child_id from iam.group_groups gg join d on gg.parent_id = d.id)
+                        select exists(select 1 from d where id = @gid)
+                        """, new { child, gid }, ct);
+                    if (cycle) { problems.Add($"حلقه در عضویت گروه‌های دامنه نادیده گرفته شد: {e.Dn}"); continue; }
+                    await db.Exec("insert into iam.group_groups (parent_id, child_id) values (@gid, @child) on conflict do nothing", new { gid, child }, ct);
+                }
+            }
+            var gone = 0;
+            if (entries.Count > 0)
+            {
+                var ids = (await db.Query<Guid>("""
+                    update iam.groups set deleted_at = now() where kind = 'ldap' and deleted_at is null and id <> all(@keep) returning id
+                    """, new { keep = dnToGroup.Values.ToArray() }, ct)).ToArray();
+                gone = ids.Length;
+                if (gone > 0)
+                {
+                    await db.Exec("delete from iam.group_members where group_id = any(@ids)", new { ids }, ct);
+                    await db.Exec("delete from iam.group_groups where parent_id = any(@ids) or child_id = any(@ids)", new { ids }, ct);
+                }
+            }
+            result["imported"] = new JsonObject { ["found"] = entries.Count, ["created"] = created, ["renamed"] = renamed, ["removed"] = gone };
+        }
+
+        var mapped = 0;
+        foreach (var map in s.GroupMappings.Where(x => !string.IsNullOrWhiteSpace(x.DirectoryGroup)))
+        {
+            var key = map.DirectoryGroup.Trim();
+            var exists = await db.Scalar<bool>("select exists(select 1 from iam.groups where id = @id and deleted_at is null and kind = 'local')", new { id = map.GroupId }, ct);
+            if (!exists) { problems.Add($"گروه مقصد نگاشت «{key}» پیدا نشد یا محلی نیست."); continue; }
+            var filter = key.Contains('=')
+                ? $"(&{Wrap(s.GroupFilter)}(distinguishedName={LdapText.Escape(key)}))"
+                : $"(&{Wrap(s.GroupFilter)}({a.GroupName}={LdapText.Escape(key)}))";
+            var entry = session.Search(s.GroupBase, filter, [a.GroupMember, a.GroupName], 1).FirstOrDefault();
+            if (entry is null) { problems.Add($"گروه «{key}» در دامنه پیدا نشد."); continue; }
+            var (ad, rm) = await ReplaceMembers(map.GroupId, await UsersOf(entry.All(a.GroupMember)));
+            added += ad; removed += rm;
+            mapped++;
+        }
+        result["mapped"] = mapped;
+        result["membershipsAdded"] = added;
+        result["membershipsRemoved"] = removed;
+        return result;
+    }
+
+    // ------------------------------------------------------------------------------------------ diagnostics
+    public async Task<object> Test(DirectorySettings s, string? username, CancellationToken ct)
+    {
+        var warnings = new List<string>();
+        if (s.Security == "none") warnings.Add("گذرواژه‌ها بدون رمزنگاری از شبکه عبور می‌کنند؛ LDAPS یا StartTLS را فعال کنید.");
+        if (!s.ValidateCertificate) warnings.Add("بررسی گواهی سرور خاموش است؛ فقط در محیط آزمایشی.");
+        if (string.IsNullOrWhiteSpace(s.BaseDn) && string.IsNullOrWhiteSpace(s.UserBaseDn)) warnings.Add("مسیر پایهٔ جستجو (Base DN) تنظیم نشده است.");
+        static TestStep Step(string name, bool ok, long ms, string? message) => new(name, ok, ms, message);
+        var steps = new List<TestStep>();
+        var sw = Stopwatch.StartNew();
+        ILdapSession? session = null;
+        try
+        {
+            session = string.IsNullOrWhiteSpace(s.BindDn) ? gateway.Bind(s, "", "") : BindService(s);
+            steps.Add(Step("اتصال و احراز هویت حساب سرویس", true, sw.ElapsedMilliseconds, string.IsNullOrWhiteSpace(s.BindDn) ? "اتصال ناشناس" : s.BindDn));
+        }
+        catch (Exception e) when (e is LdapBindException or LdapUnavailableException)
+        {
+            steps.Add(Step("اتصال و احراز هویت حساب سرویس", false, sw.ElapsedMilliseconds, e.Message));
+            return new { ok = false, steps, warnings, users = Array.Empty<object>(), groups = Array.Empty<object>() };
+        }
+        using (session)
+        {
+            var users = new List<object>();
+            sw.Restart();
+            try
+            {
+                foreach (var e in session.Search(s.UserBase, Wrap(s.UserFilter), UserAttributes(s), 10))
+                    users.Add(Describe(e, s));
+                steps.Add(Step("جستجوی کاربران", users.Count > 0, sw.ElapsedMilliseconds, users.Count > 0 ? null : "هیچ کاربری با این فیلتر پیدا نشد."));
+            }
+            catch (LdapUnavailableException e) { steps.Add(Step("جستجوی کاربران", false, sw.ElapsedMilliseconds, e.Message)); }
+
+            var groups = new List<object>();
+            if (s.ImportGroups || s.GroupMappings.Count > 0)
+            {
+                sw.Restart();
+                try
+                {
+                    foreach (var e in session.Search(s.GroupBase, Wrap(s.GroupFilter), [s.Attributes.GroupName, s.Attributes.GroupMember], 10))
+                        groups.Add(new { dn = e.Dn, name = e.First(s.Attributes.GroupName) ?? LdapText.CommonName(e.Dn), members = e.All(s.Attributes.GroupMember).Length });
+                    steps.Add(Step("جستجوی گروه‌ها", groups.Count > 0, sw.ElapsedMilliseconds, groups.Count > 0 ? null : "هیچ گروهی با این فیلتر پیدا نشد."));
+                }
+                catch (LdapUnavailableException e) { steps.Add(Step("جستجوی گروه‌ها", false, sw.ElapsedMilliseconds, e.Message)); }
+            }
+
+            object? person = null;
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                sw.Restart();
+                try
+                {
+                    var e = session.Search(s.UserBase, UserFilter(s, username.Trim()), UserAttributes(s), 2).FirstOrDefault();
+                    person = e is null ? null : Describe(e, s);
+                    steps.Add(Step($"یافتن «{username}»", e is not null, sw.ElapsedMilliseconds, e is null ? "این کاربر پیدا نشد." : null));
+                }
+                catch (LdapUnavailableException e) { steps.Add(Step($"یافتن «{username}»", false, sw.ElapsedMilliseconds, e.Message)); }
+            }
+            return new { ok = steps.All(x => x.Ok), steps, warnings, users, groups, person };
+        }
+    }
+
+    private static object Describe(LdapEntry e, DirectorySettings s)
+    {
+        var m = MapEntry(e, s);
+        return new
+        {
+            dn = e.Dn,
+            valid = m is not null,
+            username = m?.Username ?? e.First(s.Attributes.Username),
+            displayName = m?.DisplayName,
+            email = m?.Email,
+            mobile = m?.Mobile,
+            title = m?.Title,
+            department = m?.Department,
+            employeeNo = m?.EmployeeNo,
+            manager = LdapText.CommonName(m?.ManagerDn),
+            disabled = m?.Disabled ?? false,
+            memberOf = e.All(s.Attributes.MemberOf).Select(LdapText.CommonName).Take(30),
+        };
+    }
+
+    // ------------------------------------------------------------------------------------------ endpoints
+    public static void Map(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/admin/directory", "identity");
+        g.MapGet("/status", async (UserContext who, AccessService access, Db db, SettingsService settings, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            var s = await settings.Get<DirectorySettings>(ct);
+            return Results.Ok(new
+            {
+                enabled = s.Enabled && !string.IsNullOrWhiteSpace(s.Host),
+                s.SyncEnabled,
+                s.SsoEnabled,
+                users = await db.Scalar<long>("select count(*) from iam.users where source = 'ldap' and deleted_at is null", ct: ct),
+                activeUsers = await db.Scalar<long>("select count(*) from iam.users where source = 'ldap' and deleted_at is null and status = 'active'", ct: ct),
+                groups = await db.Scalar<long>("select count(*) from iam.groups where kind = 'ldap' and deleted_at is null", ct: ct),
+                lastRun = await db.Row("select id, started_at, finished_at, status, trigger, stats, error from iam.directory_sync_runs order by started_at desc limit 1", ct: ct),
+            });
+        });
+        g.MapGet("/runs", async (UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            return Results.Ok(await db.Rows("""
+                select r.id, r.started_at, r.finished_at, r.status, r.trigger, r.stats, r.error, u.display_name as triggered_by_name
+                from iam.directory_sync_runs r left join iam.users u on u.id = r.triggered_by order by r.started_at desc limit 50
+                """, ct: ct));
+        });
+        // tests the settings in the form (not yet saved); a masked secret means "the stored one"
+        g.MapPost("/test", async (DirectoryTestInput input, UserContext who, AccessService access, SettingsService settings, DirectoryService dir, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            var stored = await settings.Get<DirectorySettings>(ct);
+            var s = input.Settings ?? stored;
+            if (s.BindPassword == SettingsService.Mask) s.BindPassword = stored.BindPassword;
+            return Results.Ok(await dir.Test(s, input.Username, ct));
+        });
+        g.MapPost("/sync", async (UserContext who, AccessService access, JobQueue queue, AuditService audit, DirectoryService dir, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            if (!await dir.Enabled(ct)) throw ApiException.BadRequest("اتصال به Active Directory فعال نیست.");
+            var job = await queue.Enqueue(Lanes.System, DirectorySyncJob.KindName, new { manual = true, by = who.Id },
+                new EnqueueOptions(Priority: 5, OwnerId: who.Id, DedupeKey: "directory-sync-manual", MaxAttempts: 1), ct: ct);
+            await audit.Log(who, "directory.sync_requested", "directory", job.ToString(), ct: ct);
+            return Results.Ok(new { jobId = job });
+        });
+    }
+}
+
+public sealed record DirectoryTestInput(DirectorySettings? Settings, string? Username);
+public sealed record TestStep(string Name, bool Ok, long Ms, string? Message);
+
+/// <summary>Scheduled (every 15 minutes it checks whether the configured interval has passed) and manual directory sync.</summary>
+public sealed class DirectorySyncJob(DirectoryService directory, SettingsService settings, Db db) : IJobHandler
+{
+    public const string KindName = "identity.directory_sync";
+    public string Kind => KindName;
+    public string Lane => Lanes.System;
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        var manual = job.Get("manual", false);
+        var s = await settings.Get<DirectorySettings>(ct);
+        if (!s.Enabled || string.IsNullOrWhiteSpace(s.Host)) return JobOutcome.Done(new JsonObject { ["skipped"] = "disabled" });
+        if (!manual)
+        {
+            if (!s.SyncEnabled) return JobOutcome.Done(new JsonObject { ["skipped"] = "sync off" });
+            var last = await db.Scalar<DateTime?>("select max(started_at) from iam.directory_sync_runs where status in ('ok', 'running')", ct: ct);
+            if (last is { } l && l.AddMinutes(Math.Max(15, s.SyncIntervalMinutes)) > DateTime.UtcNow) return JobOutcome.Done(new JsonObject { ["skipped"] = "not due" });
+        }
+        try
+        {
+            var stats = await directory.Sync(manual ? "manual" : "scheduled", job.Get<Guid?>("by", null), ct);
+            return JobOutcome.Done(stats);
+        }
+        catch (ApiException e) { return JobOutcome.Fail(e.Message); }
+    }
+}
