@@ -108,7 +108,7 @@ function AddLink({ open, formId, recordId, onClose, onAdded }: { open: boolean; 
   };
   return (
     <Modal open={open} title="پیوند به رکورد دیگر" okText="ثبت پیوند" cancelText="انصراف" onOk={save} okButtonProps={{ disabled: !target, loading: saving }}
-      onCancel={() => { setError(undefined); onClose(); }} destroyOnHidden>
+      onCancel={() => { setError(undefined); setTarget(undefined); onClose(); }} destroyOnHidden>
       <Form layout="vertical">
         <Form.Item label="این رکورد…">
           <Select value={kind} onChange={setKind} options={LINK_KINDS.map((k) => ({ value: k.value, label: k.sentence }))} />

@@ -75,7 +75,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
 
     /// <summary>How the record is named in notifications: its title (built without sensitive or hidden values) or number.</summary>
     private static string Name(RecordRow row, FormRow form) =>
-        !string.IsNullOrWhiteSpace(row.Title) ? row.Title! : row.Number is { Length: > 0 } n ? "⁦" + n + "⁩" : form.Title;
+        !string.IsNullOrWhiteSpace(row.Title) ? row.Title! : row.Number is { Length: > 0 } n ? "\u2066" + n + "\u2069" : form.Title;
 
     private static string Clip(string s, int max)
     {
@@ -310,7 +310,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             {
                 var p = found.FirstOrDefault(f => string.Equals(f.Username, n, StringComparison.OrdinalIgnoreCase));
                 // isolated left-to-right (LRI … PDI): in Persian text «@ali» would otherwise read «ali@»
-                if (p.Id == Guid.Empty || (p.Id != me && !await CanRead(Reader(p.Id, p.Name), form, current, row.Id, false, ct))) refused.Add("⁦@" + n + "⁩");
+                if (p.Id == Guid.Empty || (p.Id != me && !await CanRead(Reader(p.Id, p.Name), form, current, row.Id, false, ct))) refused.Add("\u2066@" + n + "\u2069");
                 else named.Add(p);
             }
             if (refused.Count == 1)
