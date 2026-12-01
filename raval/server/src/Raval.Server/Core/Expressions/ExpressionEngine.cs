@@ -15,7 +15,7 @@ namespace Raval.Core.Expressions;
 /// CLR access, no I/O; limits on time, statements, memory and recursion). The web app evaluates form expressions
 /// with its own safe evaluator (web/src/lib/expr.ts) using the same helper names, so a form behaves the same in
 /// the browser and on the server, which always re-checks.
-/// Helpers: sum avg min max count round abs len upper lower trim contains startsWith isEmpty coalesce iif
+/// Helpers: sum avg min max count sumOf avgOf minOf maxOf round abs len upper lower trim contains startsWith isEmpty coalesce iif
 /// today now addDays diffDays jalali toNumber toText faDigits enDigits
 /// validNationalCode validLegalId validSheba validCard validMobile validPostalCode.
 /// </summary>
@@ -126,6 +126,18 @@ public sealed class ExpressionEngine
         e.SetValue("min", new Func<JsValue[], double>(a => Items(a).Select(Num).DefaultIfEmpty(0).Min()));
         e.SetValue("max", new Func<JsValue[], double>(a => Items(a).Select(Num).DefaultIfEmpty(0).Max()));
         e.SetValue("count", new Func<JsValue[], double>(a => Items(a).Count(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == ""))));
+        // grid columns: sumOf(items, 'amount') over an array of row objects
+        static IEnumerable<double> Column(JsValue? rows, JsValue? key)
+        {
+            if (rows is null || !rows.IsArray() || key is null) yield break;
+            var k = key.ToString();
+            foreach (var r in rows.AsArray())
+                if (r is not null && r.IsObject()) yield return Num(r.AsObject().Get(k));
+        }
+        e.SetValue("sumOf", new Func<JsValue, JsValue, double>((rows, key) => Column(rows, key).Sum()));
+        e.SetValue("avgOf", new Func<JsValue, JsValue, double>((rows, key) => Column(rows, key).DefaultIfEmpty(0).Average()));
+        e.SetValue("minOf", new Func<JsValue, JsValue, double>((rows, key) => Column(rows, key).DefaultIfEmpty(0).Min()));
+        e.SetValue("maxOf", new Func<JsValue, JsValue, double>((rows, key) => Column(rows, key).DefaultIfEmpty(0).Max()));
         e.SetValue("round", new Func<JsValue, JsValue, double>((v, d) => Math.Round(Num(v), Missing(d) ? 0 : (int)Num(d), MidpointRounding.AwayFromZero)));
         e.SetValue("abs", new Func<JsValue, double>(v => Math.Abs(Num(v))));
         e.SetValue("toNumber", new Func<JsValue, double>(Num));

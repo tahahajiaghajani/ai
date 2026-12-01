@@ -171,7 +171,7 @@ export const KEY_PATTERN = /^[a-z][A-Za-z0-9]{0,59}$/;
 
 /** Names a field key may not use (expression helpers and variables, JavaScript words) — same list as the server. */
 export const RESERVED_KEYS = new Set([
-  "sum", "avg", "min", "max", "count", "round", "abs", "toNumber", "toText", "len", "upper", "lower", "trim", "contains", "startsWith",
+  "sum", "avg", "min", "max", "count", "sumOf", "avgOf", "minOf", "maxOf", "round", "abs", "toNumber", "toText", "len", "upper", "lower", "trim", "contains", "startsWith",
   "isEmpty", "coalesce", "iif", "today", "now", "addDays", "diffDays", "jalali", "faDigits", "enDigits", "validNationalCode",
   "validLegalId", "validSheba", "validCard", "validMobile", "validPostalCode", "value", "row", "data", "undefined", "null", "true",
   "false", "this", "new", "var", "let", "const", "function", "return", "if", "else", "for", "while", "do", "switch", "case", "break",

@@ -20,7 +20,7 @@ public sealed class ExprRunner(ExpressionEngine engine)
     /// <summary>Helper functions of both evaluators (ExpressionEngine ↔ web HELPERS).</summary>
     public static readonly HashSet<string> Helpers =
     [
-        "sum", "avg", "min", "max", "count", "round", "abs", "toNumber", "toText", "len", "upper", "lower", "trim", "contains",
+        "sum", "avg", "min", "max", "count", "sumOf", "avgOf", "minOf", "maxOf", "round", "abs", "toNumber", "toText", "len", "upper", "lower", "trim", "contains",
         "startsWith", "isEmpty", "coalesce", "iif", "today", "now", "addDays", "diffDays", "jalali", "faDigits", "enDigits",
         "validNationalCode", "validLegalId", "validSheba", "validCard", "validMobile", "validPostalCode",
     ];

@@ -11,7 +11,9 @@ import type { FormSummary } from "../api";
 import { checkExpression } from "./lint";
 
 const HELPER_DOCS: Record<string, string> = {
-  sum: "جمع: sum(a, b) یا sum(list)", avg: "میانگین", min: "کمینه", max: "بیشینه", count: "تعداد مقدارهای پر", round: "گرد کردن: round(x, 2)",
+  sum: "جمع: sum(a, b) یا sum(list)", avg: "میانگین", min: "کمینه", max: "بیشینه", count: "تعداد مقدارهای پر",
+  sumOf: "جمع یک ستون جدول: sumOf(items, 'amount')", avgOf: "میانگین یک ستون جدول", minOf: "کمینهٔ یک ستون جدول", maxOf: "بیشینهٔ یک ستون جدول",
+  round: "گرد کردن: round(x, 2)",
   abs: "قدر مطلق", toNumber: "به عدد", toText: "به متن", len: "طول متن یا فهرست", upper: "حروف بزرگ", lower: "حروف کوچک", trim: "حذف فاصلهٔ دو سر",
   contains: "شامل بودن", startsWith: "شروع شدن با", isEmpty: "خالی بودن", coalesce: "نخستین مقدار پر", iif: "اگر: iif(شرط، الف، ب)",
   today: "امروز (yyyy-mm-dd)", now: "اکنون", addDays: "افزودن روز: addDays(date, 3)", diffDays: "فاصلهٔ روزها: diffDays(a, b)", jalali: "تاریخ شمسی",

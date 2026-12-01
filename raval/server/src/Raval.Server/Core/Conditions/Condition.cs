@@ -217,7 +217,12 @@ public static class ConditionEvaluator
 /// <summary>Kinds of a field as SQL sees it (decides casts and comparisons).</summary>
 public enum FieldKind { Text, Number, Date, Bool, Uuid, TextArray, UuidArray, Json }
 
-/// <summary>Compiles a condition to a SQL boolean expression with Dapper parameters.</summary>
+/// <summary>
+/// Compiles a condition to a SQL boolean expression with Dapper parameters, for WHERE/FILTER/CASE contexts.
+/// Comparisons are emitted plainly (so PostgreSQL can use indexes on large tables); a comparison with NULL
+/// yields NULL, which WHERE treats as false, and every negation is written "(x) is not true", so the result
+/// agrees with <see cref="ConditionEvaluator"/> (tests/Core/ConditionTests.cs). Do not SELECT it as a value.
+/// </summary>
 public sealed class ConditionSql
 {
     private readonly Func<string, (string Sql, FieldKind Kind)?> _resolve;
@@ -238,7 +243,7 @@ public sealed class ConditionSql
         if (cond is not JsonObject o) return "false";
         if (o["all"] is JsonArray all) return all.Count == 0 ? "true" : "(" + string.Join(" and ", all.Select(Compile)) + ")";
         if (o["any"] is JsonArray any) return any.Count == 0 ? "true" : "(" + string.Join(" or ", any.Select(Compile)) + ")";
-        if (o.ContainsKey("not")) return "(not coalesce(" + Compile(o["not"]) + ", false))";
+        if (o.ContainsKey("not")) return "((" + Compile(o["not"]) + ") is not true)";
 
         var name = o["field"]?.GetValue<string>() ?? "";
         var op = o["op"]?.GetValue<string>() ?? "eq";
@@ -302,7 +307,7 @@ public sealed class ConditionSql
                     _ => P(items.Select(x => PersianText.Normalize(ConditionEvaluator.Str(x))).ToArray()) + "::text[]",
                 };
                 var expr = $"{lhs} = any({list})";
-                return op == "in" ? $"coalesce({expr}, false)" : $"not coalesce({expr}, false)";
+                return op == "in" ? $"({expr})" : $"(({expr}) is not true)";
             }
             case "between":
             {
@@ -318,22 +323,22 @@ public sealed class ConditionSql
                     FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",
                     _ => $"strpos(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0",
                 };
-                return op == "contains" ? $"coalesce({expr}, false)" : $"not coalesce({expr}, false)";
+                return op == "contains" ? $"({expr})" : $"(({expr}) is not true)";
             }
             case "startsWith":
-                return $"coalesce(starts_with(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})), false)";
+                return $"starts_with(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "endsWith":
-                return $"coalesce(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}), false)";
+                return $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "eq":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
-                return $"coalesce({lhs} = {Typed(right)}, false)";
+                return $"({lhs} = {Typed(right)})";
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
                 return $"({lhs} is distinct from {Typed(right)})";
-            case "gt": return $"coalesce({lhs} > {Typed(right)}, false)";
-            case "gte": return $"coalesce({lhs} >= {Typed(right)}, false)";
-            case "lt": return $"coalesce({lhs} < {Typed(right)}, false)";
-            case "lte": return $"coalesce({lhs} <= {Typed(right)}, false)";
+            case "gt": return $"({lhs} > {Typed(right)})";
+            case "gte": return $"({lhs} >= {Typed(right)})";
+            case "lt": return $"({lhs} < {Typed(right)})";
+            case "lte": return $"({lhs} <= {Typed(right)})";
             default: return "false";
         }
     }

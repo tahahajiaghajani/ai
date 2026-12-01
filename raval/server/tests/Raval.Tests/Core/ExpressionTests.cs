@@ -25,6 +25,16 @@ public class ExpressionTests
     }
 
     [Fact]
+    public void GridColumnAggregates()
+    {
+        var vars = new Dictionary<string, JsonNode?> { ["items"] = JsonNode.Parse("""[{"amount":"۱۲۰"},{"amount":30},{"note":"x"},null]""") };
+        Assert.Equal(150, _e.Evaluate("sumOf(items, 'amount')", vars)!.GetValue<long>());
+        Assert.Equal(120, _e.Evaluate("maxOf(items, 'amount')", vars)!.GetValue<long>());
+        Assert.Equal(0, _e.Evaluate("minOf(items, 'amount')", vars)!.GetValue<long>()); // the row without amount counts as 0
+        Assert.Equal(0, _e.Evaluate("sumOf(empty, 'amount')", new Dictionary<string, JsonNode?> { ["empty"] = new JsonArray() })!.GetValue<long>());
+    }
+
+    [Fact]
     public void Sandbox()
     {
         Assert.Throws<ExpressionException>(() => _e.Evaluate("(() => { while(true){} })()", new Dictionary<string, JsonNode?>()));

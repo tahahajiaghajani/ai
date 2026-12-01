@@ -30,5 +30,5 @@ export default defineConfig({
       "/hubs": { target: "http://127.0.0.1:5080", ws: true },
     },
   },
-  test: { environment: "jsdom", include: ["tests/**/*.test.ts", "tests/**/*.test.tsx"] },
+  test: { environment: "jsdom", include: ["tests/**/*.test.ts", "tests/**/*.test.tsx", "src/**/*.test.ts", "src/**/*.test.tsx"] },
 } as any);

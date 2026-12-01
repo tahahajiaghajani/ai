@@ -12,6 +12,8 @@ const toNum = (v: unknown): number => {
   const n = Number(enDigits(String(v ?? "")).replace(/[,٬]/g, ""));
   return isFinite(n) ? n : 0;
 };
+const column = (rows: unknown, key: unknown): number[] =>
+  Array.isArray(rows) ? rows.filter((r) => r && typeof r === "object").map((r: any) => toNum(r[String(key)])) : [];
 const items = (args: unknown[]) => (args.length === 1 && Array.isArray(args[0]) ? (args[0] as unknown[]) : args);
 const isBlank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
 const todayTehran = () => {
@@ -25,6 +27,11 @@ export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   min: (...a) => { const xs = items(a).map(toNum); return xs.length ? Math.min(...xs) : 0; },
   max: (...a) => { const xs = items(a).map(toNum); return xs.length ? Math.max(...xs) : 0; },
   count: (...a) => items(a).filter((x) => !isBlank(x)).length,
+  // grid columns: sumOf(items, "amount") over an array of row objects
+  sumOf: (rows, key) => column(rows, key).reduce((s: number, x) => s + x, 0),
+  avgOf: (rows, key) => { const xs = column(rows, key); return xs.length ? xs.reduce((s: number, x) => s + x, 0) / xs.length : 0; },
+  minOf: (rows, key) => { const xs = column(rows, key); return xs.length ? Math.min(...xs) : 0; },
+  maxOf: (rows, key) => { const xs = column(rows, key); return xs.length ? Math.max(...xs) : 0; },
   round: (v, d) => { const p = Math.pow(10, d === undefined ? 0 : toNum(d)); return Math.round(toNum(v) * p) / p; },
   abs: (v) => Math.abs(toNum(v)),
   toNumber: (v) => toNum(v),
