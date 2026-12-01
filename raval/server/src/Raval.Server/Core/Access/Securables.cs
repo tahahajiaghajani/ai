@@ -109,6 +109,30 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
             update iam.securables set acl_id = @aclId where id in (select id from sub)
             """, new { root, aclId }, ct));
 
+    /// <summary>
+    /// Who may change the ACL of a securable: ManagePermissions on it — on the system root also ManageSecurity
+    /// (the security administrator manages global grants). On the root nobody but a system administrator may grant
+    /// or revoke a level carrying rights they do not hold themselves (no self-escalation to system administrator).
+    /// </summary>
+    public static bool CanManageAcl(Perm mine, Guid securableId) =>
+        mine.Has(Perm.ManagePermissions) || (securableId == WellKnown.SystemSecurable && mine.Has(Perm.ManageSecurity));
+
+    private static void GuardRootLevel(UserContext who, Guid securableId, Perm mine, Perm levelPerms)
+    {
+        if (securableId != WellKnown.SystemSecurable || who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        if ((levelPerms & ~mine) != Perm.None)
+            throw ApiException.Forbidden("سطحی با دسترسی‌هایی بیش از دسترسی خودتان را نمی‌توانید بدهید یا بگیرید.");
+    }
+
+    /// <summary>A date without time ("2027-01-01") is a Tehran calendar day: valid from its start, valid to its end.</summary>
+    public static DateTime? NormalizeValidity(DateTime? value, bool endOfDay)
+    {
+        if (value is not { } v) return null;
+        if (v.Kind != DateTimeKind.Unspecified) return v.ToUniversalTime();
+        if (v.TimeOfDay != TimeSpan.Zero) return Persian.Jalali.FromTehran(v);
+        return endOfDay ? Persian.Jalali.FromTehran(v.Date.AddDays(1)).AddSeconds(-1) : Persian.Jalali.FromTehran(v.Date);
+    }
+
     public async Task<Guid> AddAssignment(UserContext who, Guid securableId, AssignmentInput input, CancellationToken ct = default)
     {
         who.Require();
@@ -117,12 +141,15 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
             "select id, permissions, scope, code from iam.permission_levels where id = @id", new { id = input.PermissionLevelId }, ct);
         if (level.Id == Guid.Empty) throw ApiException.BadRequest("سطح دسترسی پیدا نشد.");
         var levelPerms = (Perm)level.Permissions;
-        if (!mine.Has(Perm.ManagePermissions))
+        if (!CanManageAcl(mine, securableId))
         {
             // sharing: only allow, only levels within the person's own rights, only on items
             if (!mine.Has(Perm.ShareItems) || input.Effect != "allow" || (levelPerms & ~mine) != Perm.None)
                 throw ApiException.Forbidden("برای این اشتراک‌گذاری دسترسی کافی ندارید.");
         }
+        GuardRootLevel(who, securableId, mine, levelPerms);
+        input = input with { ValidFrom = NormalizeValidity(input.ValidFrom, endOfDay: false), ValidTo = NormalizeValidity(input.ValidTo, endOfDay: true) };
+        if (input.ValidFrom is { } vf && input.ValidTo is { } vt && vt <= vf) throw ApiException.BadRequest("پایان اعتبار باید بعد از آغاز آن باشد.");
         if (level.Scope == "global" && securableId != WellKnown.SystemSecurable)
             throw ApiException.BadRequest("سطح‌های سامانه‌ای فقط روی ریشهٔ سامانه داده می‌شوند.");
         if (input.Effect is not ("allow" or "deny")) throw ApiException.BadRequest("نوع دسترسی باید «اجازه» یا «منع» باشد.");
@@ -159,7 +186,14 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
 
     public async Task RemoveAssignment(UserContext who, Guid securableId, Guid assignmentId, CancellationToken ct = default)
     {
-        await access.Demand(who, securableId, Perm.ManagePermissions, ct);
+        who.Require();
+        var mine = await access.Effective(who, securableId, ct);
+        if (!CanManageAcl(mine, securableId)) throw ApiException.Forbidden();
+        var levelPerms = (Perm)await db.Scalar<long>("""
+            select pl.permissions from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+            where ra.id = @assignmentId and ra.securable_id = @securableId
+            """, new { assignmentId, securableId }, ct);
+        GuardRootLevel(who, securableId, mine, levelPerms);
         await db.Tx(async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId", new { securableId }, ct))

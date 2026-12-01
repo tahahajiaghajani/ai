@@ -20,11 +20,11 @@ public sealed class RavalOptions
 
     [JsonIgnore] public string ConfigFile { get; set; } = "";
 
-    public string BlobsDir => Resolve(Paths.Blobs, "blobs");
-    public string BackupsDir => Resolve(Paths.Backups, "backups");
-    public string LogsDir => Resolve(Paths.Logs, "logs");
-    public string ModelsDir => Resolve(Paths.Models, "models");
-    public string TempDir => Resolve(Paths.Temp, "tmp");
+    [JsonIgnore] public string BlobsDir => Resolve(Paths.Blobs, "blobs");
+    [JsonIgnore] public string BackupsDir => Resolve(Paths.Backups, "backups");
+    [JsonIgnore] public string LogsDir => Resolve(Paths.Logs, "logs");
+    [JsonIgnore] public string ModelsDir => Resolve(Paths.Models, "models");
+    [JsonIgnore] public string TempDir => Resolve(Paths.Temp, "tmp");
 
     private string Resolve(string? configured, string fallback) =>
         string.IsNullOrWhiteSpace(configured) ? Path.Combine(DataDir, fallback) : configured!;
@@ -58,6 +58,7 @@ public sealed class DbOptions
     public string? PgBinDir { get; set; }
     public string? PgDataDir { get; set; }
     public string? AdminUsername { get; set; }
+    /// <summary>PostgreSQL superuser password written by setup, encrypted with the master key ("v1:…").</summary>
     public string? AdminPassword { get; set; }
 }
 

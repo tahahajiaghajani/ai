@@ -31,6 +31,12 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
         return s.Enabled && !string.IsNullOrWhiteSpace(s.Host);
     }
 
+    public async Task<bool> SsoEnabled(CancellationToken ct)
+    {
+        var s = await settings.Get<DirectorySettings>(ct);
+        return s.Enabled && s.SsoEnabled && !string.IsNullOrWhiteSpace(s.Host);
+    }
+
     private static string[] UserAttributes(DirectorySettings s)
     {
         var a = s.Attributes;

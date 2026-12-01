@@ -3,6 +3,8 @@ using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Auth;
+using Raval.Core.Http;
+using Raval.Core.Data;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -73,5 +75,64 @@ public class AccessTests(TestApp app) : IClassFixture<TestApp>
         raw.DefaultRequestHeaders.Remove("X-Raval-Request");
         var r = await raw.PostAsync("/api/auth/logout", null);
         Assert.Equal(403, (int)r.StatusCode);
+    }
+}
+
+public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
+{
+    [Fact]
+    public void DateOnlyValidityIsATehranDay()
+    {
+        var from = Securables.NormalizeValidity(new DateTime(2027, 1, 1), endOfDay: false)!.Value;
+        var to = Securables.NormalizeValidity(new DateTime(2027, 1, 1), endOfDay: true)!.Value;
+        Assert.Equal(new DateTime(2026, 12, 31, 20, 30, 0, DateTimeKind.Utc), from);           // 00:00 Tehran
+        Assert.Equal(new DateTime(2027, 1, 1, 20, 29, 59, DateTimeKind.Utc), to);              // 23:59:59 Tehran
+        var exact = new DateTime(2027, 1, 1, 10, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(exact, Securables.NormalizeValidity(exact, endOfDay: true));             // instants are kept
+    }
+
+    [DbFact]
+    public async Task SecurityAdminManagesGlobalGrantsWithoutEscalating()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var secId = await app.CreateUser("sec_admin");
+        var otherId = await app.CreateUser("sec_target");
+        var sysId = await app.CreateUser("sec_sys", admin: true);
+        var sys = UserContext.For(new SessionUser(sysId, "sec_sys", "sys", null, true, true, false, "t"));
+        await securables.AddAssignment(sys, WellKnown.SystemSecurable, new AssignmentInput("user", secId, BuiltinLevels.SecurityAdmin.Id));
+        access.InvalidatePrincipals();
+        var sec = UserContext.For(new SessionUser(secId, "sec_admin", "sec", null, false, true, false, "t"));
+
+        // a security administrator may grant levels within their own rights on the root …
+        await securables.AddAssignment(sec, WellKnown.SystemSecurable, new AssignmentInput("user", otherId, BuiltinLevels.HelpDesk.Id));
+        // … but never a level carrying rights they do not hold (system administrator)
+        var e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(sec, WellKnown.SystemSecurable, new AssignmentInput("user", secId, BuiltinLevels.SystemAdmin.Id)));
+        Assert.Equal(403, e.Status);
+    }
+
+    [DbFact]
+    public async Task DynamicGroupInsideAGroupGrantsThroughTheParent()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var userId = await app.CreateUser("dyn_member");
+        var sysId = await app.CreateUser("dyn_sys", admin: true);
+        Guid dyn = Guid.CreateVersion7(), parent = Guid.CreateVersion7(), ws = Guid.Empty;
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("update iam.users set attributes = '{\"branch\":\"101\"}' where id = @userId", new { userId }));
+            await c.ExecuteAsync(tx.Cmd("insert into iam.groups (id, name, kind, rule) values (@dyn, 'branch-101', 'dynamic', @rule::jsonb)",
+                new { dyn, rule = """{"field":"user.attributes.branch","op":"eq","value":"101"}""" }));
+            await c.ExecuteAsync(tx.Cmd("insert into iam.groups (id, name, kind) values (@parent, 'all-branches', 'local')", new { parent }));
+            await c.ExecuteAsync(tx.Cmd("insert into iam.group_groups (parent_id, child_id) values (@parent, @dyn)", new { parent, dyn }));
+            ws = await securables.Create(tx, "workspace", null, "dyn-ws", sysId, null);
+        });
+        access.InvalidatePrincipals();
+        access.InvalidateSecurables();
+        var sys = UserContext.For(new SessionUser(sysId, "dyn_sys", "sys", null, true, true, false, "t"));
+        await securables.AddAssignment(sys, ws, new AssignmentInput("group", parent, BuiltinLevels.ReadLevel.Id));
+        var user = UserContext.For(new SessionUser(userId, "dyn_member", "m", null, false, true, false, "t"));
+        Assert.True(await access.Has(user, ws, Perm.ViewItems));
     }
 }

@@ -231,7 +231,7 @@ public sealed class AuthModule : IModule
         return Results.Redirect("/");
     }
 
-    private static async Task<IResult> Meta(Db db, SettingsService settings, IServiceProvider sp, CancellationToken ct)
+    private static async Task<IResult> Meta(Db db, SettingsService settings, RavalOptions options, IServiceProvider sp, CancellationToken ct)
     {
         var general = await settings.Get<GeneralSettings>(ct);
         var firstRun = !await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)", ct: ct);
@@ -242,6 +242,7 @@ public sealed class AuthModule : IModule
             org = new { name = general.OrgName, loginMessage = general.LoginMessage, logoBlobId = general.LogoBlobId },
             firstRun,
             directory = dir is not null && await dir.Enabled(ct),
+            sso = dir is not null && options.Security.WindowsAuth && await dir.Enabled(ct) && await dir.SsoEnabled(ct),
         });
     }
 
@@ -281,6 +282,7 @@ public sealed class AuthModule : IModule
             options.Security.SetupToken = null;
             try { RavalConfig.Save(options); } catch { /* read-only config: token stays but first run is over */ }
         }
+        try { File.Delete(Path.Combine(options.DataDir, "setup-url.txt")); } catch { /* best effort: setup removes it on its next run */ }
         await audit.Write(new UserContext { Ip = http.Connection.RemoteIpAddress?.ToString() }, "setup.first_admin", "user", id.ToString(), new { req.Username }, ct: ct);
         var token = await sessions.Create(id, true, http.Connection.RemoteIpAddress?.ToString(), http.Request.Headers.UserAgent.ToString(), ct);
         http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));

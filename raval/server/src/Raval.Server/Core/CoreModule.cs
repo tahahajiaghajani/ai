@@ -44,9 +44,9 @@ public sealed class CoreModule : IModule
         g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, CancellationToken ct) =>
         {
             var mine = await access.Effective(who, id, ct);
-            if (!mine.Has(Perm.BrowseStructure) && !mine.Has(Perm.ManagePermissions)) throw ApiException.Forbidden();
+            var canManage = Securables.CanManageAcl(mine, id);
+            if (!mine.Has(Perm.BrowseStructure) && !canManage) throw ApiException.Forbidden();
             var s = await access.Securable(id, ct) ?? throw ApiException.NotFound();
-            var canManage = mine.Has(Perm.ManagePermissions);
             return Results.Ok(new
             {
                 securable = new { s.Id, s.Type, s.Title, s.Inherits, s.AclId, s.ParentId, s.Sensitivity },
@@ -78,7 +78,7 @@ public sealed class CoreModule : IModule
         g.MapGet("/{id:guid}/effective", async (Guid id, Guid? userId, UserContext who, AccessService access, Db db, CancellationToken ct) =>
         {
             var target = userId ?? who.Id;
-            if (target != who.Id && !(await access.Effective(who, id, ct)).Has(Perm.ManagePermissions))
+            if (target != who.Id && !Securables.CanManageAcl(await access.Effective(who, id, ct), id))
                 await access.DemandGlobal(who, Perm.ManageSecurity, ct);
             var e = await access.Explain(target, id, who.Ip, ct);
             var levels = (await db.Query<(Guid Id, string Name)>("select id, name from iam.permission_levels", ct: ct)).ToDictionary(x => x.Id, x => x.Name);

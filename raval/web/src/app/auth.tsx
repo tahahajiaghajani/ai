@@ -31,6 +31,8 @@ export interface Meta {
   org: { name: string; loginMessage?: string; logoBlobId?: string };
   firstRun: boolean;
   directory: boolean;
+  /** Windows single sign-on offered (directory on, its SSO switch on, Windows auth enabled on the server) */
+  sso: boolean;
 }
 
 interface AuthState {
@@ -159,7 +161,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
         <Button type="primary" htmlType="submit" block loading={loading}>
           ورود
         </Button>
-        {meta.directory && (
+        {meta.sso && (
           <Button type="link" block href="/api/auth/sso" style={{ marginTop: 8 }}>
             ورود با حساب ویندوز
           </Button>

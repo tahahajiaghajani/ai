@@ -15,6 +15,9 @@ public sealed class PrincipalSet
 {
     public Guid UserId { get; init; }
     public string Username { get; init; } = "";
+    public string? Title { get; init; }
+    public string? EmployeeNo { get; init; }
+    public Guid? ManagerId { get; init; }
     public bool Active { get; init; }
     public bool IsSystemAdmin { get; init; }
     public Guid? OrgUnitId { get; init; }
@@ -29,6 +32,9 @@ public sealed class PrincipalSet
     {
         UserId = UserId,
         Username = Username,
+        Title = Title,
+        EmployeeNo = EmployeeNo,
+        ManagerId = ManagerId,
         OrgUnitId = OrgUnitId,
         OrgUnitPath = OrgUnitPath,
         Groups = [.. Groups],
@@ -113,8 +119,8 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     private async Task<PrincipalSet> LoadPrincipals(Guid userId, CancellationToken ct)
     {
         await using var c = await db.OpenAsync(ct);
-        var u = await c.QueryFirstOrDefaultAsync<(string Username, string Status, bool IsSystemAdmin, Guid? OrgUnitId, JsonObject? Attributes, string? Title, string? DisplayName, DateTime? DeletedAt)>(
-            new CommandDefinition("select username::text, status, is_system_admin, org_unit_id, attributes, title, display_name, deleted_at from iam.users where id = @userId", new { userId }, cancellationToken: ct));
+        var u = await c.QueryFirstOrDefaultAsync<(string Username, string Status, bool IsSystemAdmin, Guid? OrgUnitId, JsonObject? Attributes, string? Title, string? DisplayName, DateTime? DeletedAt, string? EmployeeNo, Guid? ManagerId)>(
+            new CommandDefinition("select username::text, status, is_system_admin, org_unit_id, attributes, title, display_name, deleted_at, employee_no, manager_id from iam.users where id = @userId", new { userId }, cancellationToken: ct));
         if (u.Username is null) return new PrincipalSet { UserId = userId, Active = false };
         var path = u.OrgUnitId is { } ou
             ? await c.QueryFirstOrDefaultAsync<Guid[]>(new CommandDefinition("select path from iam.org_units where id = @ou", new { ou }, cancellationToken: ct)) ?? []
@@ -137,6 +143,9 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         {
             UserId = userId,
             Username = u.Username,
+            Title = u.Title,
+            EmployeeNo = u.EmployeeNo,
+            ManagerId = u.ManagerId,
             Active = u.Status == "active" && u.DeletedAt is null,
             IsSystemAdmin = u.IsSystemAdmin,
             OrgUnitId = u.OrgUnitId,
@@ -151,9 +160,23 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (_dynamicGroups.Count > 0)
         {
             var ctx = set.Context();
+            var dynamicHits = new List<Guid>();
             foreach (var (id, rule) in _dynamicGroups)
-                try { if (ConditionEvaluator.Evaluate(rule, _ => null, ctx)) groups.Add(id); }
+                try { if (ConditionEvaluator.Evaluate(rule, _ => null, ctx)) dynamicHits.Add(id); }
                 catch (Exception e) { log.LogWarning(e, "dynamic group {Group} rule failed", id); }
+            if (dynamicHits.Count > 0)
+            {
+                // a dynamic group nested in other groups makes its members members of those parents too
+                var parents = await c.QueryAsync<Guid>(new CommandDefinition("""
+                    with recursive p(id) as (
+                      select unnest(@ids::uuid[])
+                      union
+                      select gg.parent_id from iam.group_groups gg join p on gg.child_id = p.id
+                      join iam.groups g on g.id = gg.parent_id and g.deleted_at is null)
+                    select id from p
+                    """, new { ids = dynamicHits.ToArray() }, cancellationToken: ct));
+                foreach (var g in parents) groups.Add(g);
+            }
         }
         return set;
     }

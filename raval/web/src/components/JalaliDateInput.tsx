@@ -1,7 +1,18 @@
-import DatePicker, { DateObject } from "react-multi-date-picker";
-import TimePicker from "react-multi-date-picker/plugins/time_picker";
-import persian from "react-date-object/calendars/persian";
-import persian_fa from "react-date-object/locales/persian_fa";
+import * as PickerModule from "react-multi-date-picker";
+import * as TimePickerModule from "react-multi-date-picker/plugins/time_picker";
+import * as DateObjectModule from "react-date-object";
+import * as PersianModule from "react-date-object/calendars/persian";
+import * as PersianFaModule from "react-date-object/locales/persian_fa";
+
+// These packages are CommonJS. Depending on the bundler's interop (Vite dev vs. the production build) the default
+// import is the component or the whole module.exports object ({ default: … }); unwrap until the real export is
+// reached — a plain default import crashes the production build with React error #130.
+const unwrap = (m: any): any => (m && typeof m === "object" && "default" in m && m.default !== m ? unwrap(m.default) : m);
+const DatePicker = unwrap(PickerModule) as typeof PickerModule.default;
+const TimePicker = unwrap(TimePickerModule) as typeof TimePickerModule.default;
+const DateObject = unwrap(DateObjectModule) as typeof DateObjectModule.default;
+const persian = unwrap(PersianModule);
+const persian_fa = unwrap(PersianFaModule);
 
 /**
  * Jalali date (and optional time) input. The value is ISO: "yyyy-mm-dd" for dates, a UTC instant for date-times —
@@ -14,7 +25,9 @@ export function JalaliDateInput({ value, onChange, withTime, disabled, placehold
   disabled?: boolean;
   placeholder?: string;
 }) {
-  const current = value ? new DateObject({ date: new Date(withTime ? value : value + "T00:00:00"), calendar: persian, locale: persian_fa }) : null;
+  const current = value
+    ? new DateObject({ date: new Date(withTime || value.length > 10 ? value : value + "T00:00:00"), calendar: persian, locale: persian_fa })
+    : null;
   return (
     <DatePicker
       calendar={persian}

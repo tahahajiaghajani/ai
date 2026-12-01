@@ -220,6 +220,9 @@ public interface IDirectoryAuthenticator
     Task<Guid?> Authenticate(string username, string password, CancellationToken ct);
     /// <summary>Maps a Windows (Kerberos/NTLM) identity "DOMAIN\user" to a user id, creating it from the directory if needed.</summary>
     Task<Guid?> ResolveWindowsUser(string windowsName, CancellationToken ct);
+
+    /// <summary>Whether Windows single sign-on is offered on the login page (the directory's own SSO switch).</summary>
+    Task<bool> SsoEnabled(CancellationToken ct) => Enabled(ct);
 }
 
 public static class PasswordPolicy

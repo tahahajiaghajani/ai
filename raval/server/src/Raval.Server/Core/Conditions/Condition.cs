@@ -17,7 +17,7 @@ namespace Raval.Core.Conditions;
 /// </code>
 /// Operators: eq ne gt gte lt lte in nin contains ncontains startsWith endsWith empty notEmpty between
 /// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays.
-/// Refs: user.id, user.username, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
+/// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
@@ -63,6 +63,9 @@ public sealed class ConditionContext
 {
     public Guid UserId { get; init; }
     public string Username { get; init; } = "";
+    public string? Title { get; init; }
+    public string? EmployeeNo { get; init; }
+    public Guid? ManagerId { get; init; }
     public Guid? OrgUnitId { get; init; }
     public Guid[] OrgUnitPath { get; init; } = [];
     public Guid[] Groups { get; init; } = [];
@@ -79,6 +82,9 @@ public sealed class ConditionContext
         {
             "user.id" => JsonValue.Create(UserId.ToString()),
             "user.username" => JsonValue.Create(Username),
+            "user.title" => Title is null ? null : JsonValue.Create(Title),
+            "user.employeeNo" => EmployeeNo is null ? null : JsonValue.Create(EmployeeNo),
+            "user.managerId" => ManagerId is { } m ? JsonValue.Create(m.ToString()) : null,
             "user.orgUnitId" => OrgUnitId is { } u ? JsonValue.Create(u.ToString()) : null,
             "user.orgUnitPath" => new JsonArray(OrgUnitPath.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
             "user.groups" => new JsonArray(Groups.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
