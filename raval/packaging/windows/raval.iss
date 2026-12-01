@@ -646,7 +646,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
-  Params, Data: String;
+  Params, Data, LogFile, TempDir: String;
   Purge: Boolean;
 begin
   if CurUninstallStep <> usUninstall then
@@ -660,13 +660,22 @@ begin
     Purge := ParamValue('PURGE', '0') = '1'
   else
     Purge := MsgBox(FmtMessage(CustomMessage('PurgeQuestion'), [Data]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-  Params := 'uninstall --data-dir "' + Data + '"';
+  // the log this run writes, named in the failure message: with the data while it stays, else in the temporary folder
+  // (a purge deletes the data folder)
+  TempDir := GetEnv('TEMP');
+  if TempDir = '' then
+    TempDir := ExpandConstant('{win}\Temp');
+  if Purge or not DirExists(Data + '\logs') then
+    LogFile := AddBackslash(TempDir) + 'raval-uninstall.log'
+  else
+    LogFile := Data + '\logs\uninstall.log';
+  Params := 'uninstall --data-dir "' + Data + '" --log "' + LogFile + '"';
   if Purge then
     Params := Params + ' --purge --yes';
   if not Exec(ExpandConstant('{app}\raval.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    Log('raval uninstall returned ' + IntToStr(ResultCode));
+    Log('raval uninstall returned ' + IntToStr(ResultCode) + ', log ' + LogFile);
     if not UninstallSilent then
-      MsgBox(FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode), Data + '\logs\uninstall.log']), mbError, MB_OK);
+      MsgBox(FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode), LogFile]), mbError, MB_OK);
   end;
 end;

@@ -246,7 +246,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 | موتور هوش مصنوعی | 18080 به بعد — فقط `127.0.0.1` |
 | پوشهٔ برنامه | `C:\Program Files\Raval` — `raval.exe`، `wwwroot`، `pgsql`، `llama\{cpu,vulkan}`، `licenses`، `docs` |
 | پوشهٔ داده‌ها | `C:\ProgramData\Raval` یا پوشهٔ انتخابی — `raval.json`، `db`، `blobs`، `backups`، `logs`، `tls`، `models`، `keys`، `tmp` |
-| گزارش‌ها | `<data>\logs\setup.log`، `raval-<تاریخ>.log`، `backup.log`، `restore.log`، `uninstall.log`؛ PostgreSQL در `<data>\db\log` |
+| گزارش‌ها | `<data>\logs\setup.log`، `raval-<تاریخ>.log`، `backup.log`، `restore.log`، `uninstall.log` (حذف همراه با داده‌ها: `%TEMP%\raval-uninstall.log`)؛ PostgreSQL در `<data>\db\log` |
 | رجیستری | `HKLM\SOFTWARE\Raval` (InstallDir، DataDir، Version) |
 
 **دسترسی‌ها:** پوشهٔ داده‌ها فقط برای Administrators و SYSTEM است؛ سرویس `Raval` روی آن دسترسی تغییر دارد؛ پوشهٔ `db` فقط در اختیار `RavalDB` است (نه برنامه)؛ `setup-url.txt` فقط برای مدیران. رمزها و کلید اصلی در `raval.json` هستند؛ گذرواژهٔ مدیر PostgreSQL و گذرواژهٔ گواهی با کلید اصلی رمزنگاری می‌شوند. قاعدهٔ دیوارهٔ آتش برای همهٔ پروفایل‌ها ساخته می‌شود؛ اگر سیاست بانک اقتضا کند آن را به پروفایل Domain محدود کنید.
