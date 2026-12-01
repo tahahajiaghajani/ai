@@ -115,6 +115,21 @@ public sealed class DatasetDef
         _byKey ??= Fields.ToDictionary(f => f.Key, StringComparer.Ordinal);
         return _byKey.GetValueOrDefault(key);
     }
+
+    /// <summary>The dataset as one person sees it: fields hidden for them (a form field's «hiddenFor» access) do not exist —
+    /// no dimension, measure, filter, time range, value list or question can name them.</summary>
+    public DatasetDef Without(IReadOnlySet<string> hidden)
+    {
+        if (hidden.Count == 0 || !Fields.Any(f => hidden.Contains(f.Key))) return this;
+        string? Keep(string? key) => key is not null && hidden.Contains(key) ? null : key;
+        return new DatasetDef
+        {
+            Key = Key, Label = Label, Noun = Noun, Description = Description, Synonyms = Synonyms, Group = Group, From = From,
+            Fields = Fields.Where(f => !hidden.Contains(f.Key)).ToList(),
+            DefaultTime = Keep(DefaultTime), MeField = Keep(MeField), UnitField = Keep(UnitField), DefaultMeasureField = Keep(DefaultMeasureField),
+            SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, ScopeOf = ScopeOf,
+        };
+    }
 }
 
 /// <summary>Row security of one dataset for one person: a SQL predicate (with its parameters) ANDed into every query.</summary>
@@ -128,6 +143,10 @@ public sealed class Scope
     public bool ViewSensitive { get; init; }
     /// <summary>Excel export allowed.</summary>
     public bool CanExport { get; init; } = true;
+    /// <summary>Fields that do not exist for this person (form field access «hiddenFor»), see <see cref="DatasetDef.Without"/>.</summary>
+    public IReadOnlySet<string> HiddenFields { get; init; } = NoFields;
+
+    public static readonly IReadOnlySet<string> NoFields = new HashSet<string>();
 }
 
 /// <summary>

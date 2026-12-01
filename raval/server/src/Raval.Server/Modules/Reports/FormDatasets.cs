@@ -223,13 +223,16 @@ public static class FormDatasets
     /// The forms module's read rule (RecordSecurity.Predicate for "view items"), without drafts: records that inherit
     /// follow the form's row access (all rows or the row filters of the granting assignments), narrowed to the person's
     /// own records by the «own items» setting for people who do not design the form, plus their own records when they
-    /// may submit; records with unique permissions follow their own ACL, with that ACL's row filters.
+    /// may submit; records with unique permissions follow their own ACL, with that ACL's row filters. Fields the form
+    /// hides from the person (field access «hiddenFor», RecordSecurity.FieldAccess) do not exist for them in reports.
     /// </summary>
     private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, CancellationToken ct)
     {
         var ps = new SqlParams("sf");
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
-        if (await sc.SeesEverything(ct)) return new Scope { Predicate = basePredicate, Args = ps.Values, ViewSensitive = true };
+        var hidden = (await new RecordSecurity(sc.Db, sc.Access).FieldAccess(sc.Who, schema, ct))
+            .Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        if (await sc.SeesEverything(ct)) return new Scope { Predicate = basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden };
         var p = await sc.Principals(ct);
         if (p is null || !p.Active) return Scope.Hidden;
         var eff = await sc.Effective(form.SecurableId, ct);
@@ -258,6 +261,7 @@ public static class FormDatasets
             Args = ps.Values,
             ViewSensitive = eff.Has(Perm.ViewSensitive),
             CanExport = eff.Has(Perm.ExportData),
+            HiddenFields = hidden,
         };
     }
 

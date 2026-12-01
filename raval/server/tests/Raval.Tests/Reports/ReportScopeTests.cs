@@ -205,6 +205,50 @@ public class ReportScopeTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task FieldsHiddenForThePersonDoNotExistInTheirReports()
+    {
+        var schema = JsonNode.Parse($$$"""
+            {"components":[
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"tehran","label":"تهران"},{"value":"isfahan","label":"اصفهان"}]},
+              {"type":"currency","key":"salary","label":"حقوق","access":{"hiddenFor":[{"type":"user","id":"{{{S.Clerk1}}}"}]}},
+              {"type":"date","key":"hireDate","label":"تاریخ استخدام","access":{"hiddenFor":[{"type":"org_unit","id":"{{{S.UnitTehran}}}"}]}}
+            ]}
+            """)!.AsObject();
+        var read = BuiltinLevels.ReadLevel.Id;
+        var (form, _) = await NewForm("rpt-hiring", schema, null, (S.Clerk1, read, null), (S.Clerk2, read, null), (S.Manager, BuiltinLevels.Design.Id, null));
+        var record = await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["branch"] = "tehran", ["salary"] = 150_000_000, ["hireDate"] = "2024-03-01" }, "H-1");
+        await Record(form, S.Manager, S.UnitIsfahan, new JsonObject { ["branch"] = "isfahan", ["salary"] = 90_000_000, ["hireDate"] = "2023-05-20" }, "H-2");
+        var dataset = FormDatasets.KeyOf("rpt-hiring");
+        Fresh();
+
+        // the forms module removes the field from what Clerk1 reads
+        var clerk1 = await fx.Client("rpt_clerk1");
+        var view = await clerk1.GetJson($"/api/forms/{form}/records/{record}");
+        Assert.Equal("tehran", view["record"]!["data"]!["branch"]!.ToString());
+        Assert.Null(view["record"]!["data"]!["salary"]);
+
+        // in reports it is no dimension, measure, filter or time field for them, and not in their catalogue
+        var catalog = await clerk1.GetJson("/api/reports/catalog");
+        var fields = catalog["datasets"]!.AsArray().Single(d => d!["key"]!.ToString() == dataset)!["fields"]!.AsArray().Select(f => f!["key"]!.ToString()).ToList();
+        Assert.Contains("branch", fields);
+        Assert.DoesNotContain("salary", fields);
+        Assert.DoesNotContain("hireDate", fields); // Clerk1 works in the Tehran branch
+        var listing = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "salary" }] };
+        var sum = new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "sum", Field = "salary" }] };
+        var filtered = new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse("""{"field":"salary","op":"gt","value":100000000}""") };
+        var byHire = new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "count" }], TimeRange = new TimeRangeSpec { Field = "hireDate", Preset = "last_n", Last = 5, Unit = "year" } };
+        foreach (var spec in new[] { listing, sum, filtered, byHire })
+            Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, spec))).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await clerk1.GetAsync($"/api/reports/values?dataset={dataset}&field=salary")).StatusCode);
+        Assert.Equal(2, await Count(S.Clerk1, dataset));
+
+        // people the rule does not name report on it as usual
+        Assert.Equal(240_000_000, N((await fx.Run(S.Clerk2, sum)).Rows[0]["m0"]));
+        Assert.Equal(1, N((await fx.Run(S.Clerk2, filtered)).Rows[0]["m0"]));
+        Assert.Equal(2, (await fx.Run(S.Manager, listing)).Rows.Count);
+    }
+
+    [DbFact]
     public async Task CasesWithTheirOwnSecurableNeedTheMonitorRightLikeTheProcessModule()
     {
         var (p, _, v) = await InheritingProcess("rpt-acl");
