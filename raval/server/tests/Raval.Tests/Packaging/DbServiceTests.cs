@@ -265,6 +265,28 @@ public class DbServiceTests
         finally { Directory.Delete(dir, recursive: true); }
     }
 
+    [Fact]
+    public void PostgreSQLs_log_lines_reach_the_service_log_but_never_the_event_log()
+    {
+        const string where = @"C:\RavalData\db\log\db-service.log";
+        const string message = "PostgreSQL's server process 1764 ended unexpectedly (exit code 1) after running 3 min. Every PostgreSQL process had ended.\n" +
+                               "RavalDB stops with exit code 1067, so that Windows' service recovery starts it again (after 5 s, 15 s, then every minute).";
+        // a unique violation's DETAIL quotes the key's value even with log_parameter_max_length = 0
+        const string tail = "Last lines of C:\\RavalData\\db\\log\\postgresql-Tue.log:\n" +
+                            "2026-12-01 20:49:01.120 UTC [2210] raval_app@raval ERROR:  duplicate key value violates unique constraint \"people_national_code_key\"\n" +
+                            "2026-12-01 20:49:01.120 UTC [2210] raval_app@raval DETAIL:  Key (national_code)=(0012345678) already exists.";
+        var (file, ev) = DbServicePlan.LogTexts(message, tail, where);
+        Assert.Contains(message, file);
+        Assert.Contains("0012345678", file); // the cluster's folder: the service account, Administrators and SYSTEM only
+        Assert.StartsWith(message, ev);
+        Assert.DoesNotContain("0012345678", ev);
+        Assert.DoesNotContain("DETAIL", ev);
+        Assert.Contains(where, ev); // the event says where the lines are
+        // nothing to keep out: the same text in both
+        Assert.Equal((message, message), DbServicePlan.LogTexts(message, null, where));
+        Assert.Equal((message, message), DbServicePlan.LogTexts(message, " ", where));
+    }
+
 #pragma warning disable CA1416 // only the layouts, measured anywhere
     [Fact]
     public void The_win32_structures_have_the_sizes_of_the_windows_x64_headers()

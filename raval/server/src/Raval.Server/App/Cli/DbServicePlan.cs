@@ -78,6 +78,19 @@ internal static class DbServicePlan
     public static DbServiceEnd WhenPostmasterEnded(bool stopRequested, bool wasReady) =>
         stopRequested ? DbServiceEnd.Requested : wasReady ? DbServiceEnd.PostgresEnded : DbServiceEnd.StartFailed;
 
+    /// <summary>
+    /// What an entry of the database service's log writes to its own file and to the Application event log.
+    /// <paramref name="details"/> - PostgreSQL's last log lines, which can quote values of the data (a unique violation's
+    /// "Key (...)=(...)", a NOT NULL or CHECK violation's "Failing row contains (...)") - go to db-service.log only, in
+    /// the cluster's log folder that only the service account, Administrators and SYSTEM may read; the event log, which
+    /// interactive users and Event Log Readers read and which is often forwarded to a central collector, gets the message
+    /// and <paramref name="where"/> the details are.
+    /// </summary>
+    public static (string File, string Event) LogTexts(string message, string? details, string where) =>
+        string.IsNullOrWhiteSpace(details)
+            ? (message, message)
+            : ($"{message}\n{details}", $"{message}\n(PostgreSQL's last log lines are not copied here, as they can quote data: they are in {where})");
+
     /// <summary>The wait hint reported while PostgreSQL starts: a minute more than it has taken so far, so a long crash
     /// recovery keeps a growing estimate (pg_ctl grows its hint as well; a fixed one makes service programs give up).</summary>
     public static TimeSpan StartWaitHint(TimeSpan elapsed) => TimeSpan.FromSeconds(60) + (elapsed > TimeSpan.Zero ? elapsed : TimeSpan.Zero);

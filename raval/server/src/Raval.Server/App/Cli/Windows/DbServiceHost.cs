@@ -69,10 +69,12 @@ internal static class DbServiceCommand
     }
 }
 
-/// <summary>Raised for a start the service cannot make (the exit code tells Windows' recovery what happened).</summary>
-internal sealed class DbServiceException(DbServiceEnd end, string message) : Exception(message)
+/// <summary>Raised for a start the service cannot make (the exit code tells Windows' recovery what happened);
+/// <see cref="Details"/> (PostgreSQL's last log lines) go to db-service.log only.</summary>
+internal sealed class DbServiceException(DbServiceEnd end, string message, string? details = null) : Exception(message)
 {
     public DbServiceEnd End { get; } = end;
+    public string? Details { get; } = details;
 }
 
 /// <summary>
@@ -88,7 +90,7 @@ internal sealed class DbServiceException(DbServiceEnd end, string message) : Exc
 /// <item>A stop asks for a fast shutdown, escalates to an immediate one and finally ends the job.</item>
 /// </list>
 /// The service's log is &lt;cluster&gt;\log\db-service.log (with what PostgreSQL wrote before its logging collector
-/// started); errors and warnings also go to the Application event log (source RavalDB).
+/// started); errors and warnings also go to the Application event log (source RavalDB), without PostgreSQL's log lines.
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal sealed class DbServiceHost : ServiceBase
@@ -126,7 +128,8 @@ internal sealed class DbServiceHost : ServiceBase
             var end = e is DbServiceException d ? d.End : DbServiceEnd.StartFailed;
             ExitCode = DbServicePlan.ExitCode(end);
             _log.Error($"{ServiceName} did not start: {(e is DbServiceException or InvalidOperationException ? e.Message : e.ToString())}" +
-                       $"{Environment.NewLine}{ServiceName} stops with exit code {ExitCode}, so that Windows' service recovery tries again.");
+                       $"{Environment.NewLine}{ServiceName} stops with exit code {ExitCode}, so that Windows' service recovery tries again.",
+                (e as DbServiceException)?.Details);
             lock (_gate)
             {
                 _ended = true;
@@ -161,7 +164,7 @@ internal sealed class DbServiceHost : ServiceBase
         {
             if (_pm.Exited.WaitOne(250))
                 throw new DbServiceException(DbServiceEnd.StartFailed,
-                    $"PostgreSQL's server process {_pm.Pid} ended while starting (exit code {Code(_pm.ExitCode)}). {EndRest()}{Tail()}");
+                    $"PostgreSQL's server process {_pm.Pid} ended while starting (exit code {Code(_pm.ExitCode)}). {EndRest()}", Tail());
             if (DbServicePlan.Ready(DbServicePlan.ParsePidFile(ReadShared(pidFile)), _pm.Pid, launched)) break;
             if (clock.Elapsed >= nextHint)
             {
@@ -210,8 +213,9 @@ internal sealed class DbServiceHost : ServiceBase
         var code = pm.ExitCode;
         var ran = DateTime.UtcNow - _readyUtc;
         var end = DbServicePlan.WhenPostmasterEnded(stopRequested: false, wasReady: true);
-        _log.Error($"PostgreSQL's server process {pm.Pid} ended unexpectedly (exit code {Code(code)}) after running {Duration(ran)}. {rest}{Tail()}" +
-                   $"{Environment.NewLine}{ServiceName} stops with exit code {DbServicePlan.ExitCode(end)}, so that Windows' service recovery starts it again (after 5 s, 15 s, then every minute).");
+        _log.Error($"PostgreSQL's server process {pm.Pid} ended unexpectedly (exit code {Code(code)}) after running {Duration(ran)}. {rest}" +
+                   $"{Environment.NewLine}{ServiceName} stops with exit code {DbServicePlan.ExitCode(end)}, so that Windows' service recovery starts it again (after 5 s, 15 s, then every minute).",
+            Tail());
         // ServiceBase reports Running only after OnStart returned: a stop before that would be overwritten
         WaitUntilReportedRunning();
         ExitCode = DbServicePlan.ExitCode(end);
@@ -372,12 +376,14 @@ internal sealed class DbServiceHost : ServiceBase
         catch (InvalidOperationException) { /* not in a pending state */ }
     }
 
-    private string Tail()
+    /// <summary>PostgreSQL's last log lines, for db-service.log only (<see cref="DbServicePlan.LogTexts"/>: they can quote
+    /// values of the data, so they never go to the event log).</summary>
+    private string? Tail()
     {
         var file = PgServer.NewestServerLog(_cluster);
-        if (file is null) return "";
-        try { return $"{Environment.NewLine}Last lines of {file}:{Environment.NewLine}{string.Join(Environment.NewLine, PgServer.TailFile(file, 15))}"; }
-        catch (Exception e) { return $"{Environment.NewLine}{file} cannot be read: {e.Message}"; }
+        if (file is null) return null;
+        try { return $"Last lines of {file}:{Environment.NewLine}{string.Join(Environment.NewLine, PgServer.TailFile(file, 15))}"; }
+        catch (Exception e) { return $"{file} cannot be read: {e.Message}"; }
     }
 
     private string LastServerLogLine()
@@ -417,7 +423,8 @@ internal sealed class DbServiceHost : ServiceBase
 /// The database service's log: &lt;cluster&gt;\log\db-service.log, opened for appending only, so PostgreSQL's stderr
 /// (the same file, inherited) and these lines never overwrite each other; warnings and errors also go to the
 /// Application event log under the source RavalDB (setup registers it with PostgreSQL's message file, which shows the
-/// text as is).
+/// text as is), without their details: PostgreSQL's log lines can quote data, and the event log is read more widely
+/// than the cluster's folder (<see cref="DbServicePlan.LogTexts"/>).
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal sealed class DbServiceLog : IDisposable
@@ -425,13 +432,16 @@ internal sealed class DbServiceLog : IDisposable
     private const long MaxBytes = 16L * 1024 * 1024;
     private readonly Lock _gate = new();
     private readonly SafeKernelHandle? _file;
+    /// <summary>Where the details of an entry are, for the event log: this file, or without it the cluster's log folder.</summary>
+    private readonly string _where;
     private IntPtr _events;
 
-    private DbServiceLog(SafeKernelHandle? file, IntPtr events, string? problem)
+    private DbServiceLog(SafeKernelHandle? file, IntPtr events, string? problem, string where)
     {
         _file = file;
         _events = events;
         Problem = problem;
+        _where = where;
     }
 
     /// <summary>The log file for PostgreSQL's stderr (null: there is none, PostgreSQL then writes to the event log).</summary>
@@ -443,8 +453,9 @@ internal sealed class DbServiceLog : IDisposable
     public static DbServiceLog Open(string source, string cluster)
     {
         var events = Win32.RegisterEventSourceW(null, source);
-        if (!Directory.Exists(cluster)) return new DbServiceLog(null, events, $"{cluster} does not exist: no {DbServicePlan.LogFile} is written");
-        var path = Path.Combine(cluster, "log", DbServicePlan.LogFile);
+        var folder = Path.Combine(cluster, "log");
+        if (!Directory.Exists(cluster)) return new DbServiceLog(null, events, $"{cluster} does not exist: no {DbServicePlan.LogFile} is written", folder);
+        var path = Path.Combine(folder, DbServicePlan.LogFile);
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -455,28 +466,33 @@ internal sealed class DbServiceLog : IDisposable
         var noInherit = new Win32.SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<Win32.SECURITY_ATTRIBUTES>() };
         var file = new SafeKernelHandle(Win32.CreateFileW(path, Win32.FILE_APPEND_DATA | Win32.SYNCHRONIZE,
             Win32.FILE_SHARE_READ | Win32.FILE_SHARE_WRITE | Win32.FILE_SHARE_DELETE, ref noInherit, Win32.OPEN_ALWAYS, Win32.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero));
-        if (!file.IsInvalid) return new DbServiceLog(file, events, null);
+        if (!file.IsInvalid) return new DbServiceLog(file, events, null, path);
         var error = new System.ComponentModel.Win32Exception().Message;
         file.Dispose();
-        return new DbServiceLog(null, events, $"{path} cannot be written ({error}): PostgreSQL's early messages go to the event log");
+        return new DbServiceLog(null, events, $"{path} cannot be written ({error}): PostgreSQL's early messages go to the event log", folder);
     }
 
-    public void Info(string message, bool eventLog = false) => Write("INFO", message, eventLog ? Win32.EVENTLOG_INFORMATION_TYPE : null);
-    public void Warn(string message) => Write("WARN", message, Win32.EVENTLOG_WARNING_TYPE);
-    public void Error(string message) => Write("ERROR", message, Win32.EVENTLOG_ERROR_TYPE);
+    public void Info(string message, bool eventLog = false) => Write("INFO", message, null, eventLog ? Win32.EVENTLOG_INFORMATION_TYPE : null);
+    public void Warn(string message) => Write("WARN", message, null, Win32.EVENTLOG_WARNING_TYPE);
 
-    private void Write(string level, string message, ushort? eventType)
+    /// <summary>An error; <paramref name="details"/> (PostgreSQL's last log lines) are written to this file only.</summary>
+    public void Error(string message, string? details = null) => Write("ERROR", message, details, Win32.EVENTLOG_ERROR_TYPE);
+
+    private void Write(string level, string message, string? details, ushort? eventType)
     {
-        var text = message.ReplaceLineEndings("\r\n");
+        var (fileText, eventText) = DbServicePlan.LogTexts(message, details, _where);
         lock (_gate)
         {
             if (_file is { IsInvalid: false, IsClosed: false })
             {
-                var bytes = Encoding.UTF8.GetBytes($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {text}\r\n");
+                var bytes = Encoding.UTF8.GetBytes($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {fileText.ReplaceLineEndings("\r\n")}\r\n");
                 Win32.WriteFile(_file, bytes, bytes.Length, out _, IntPtr.Zero);
             }
             if (eventType is { } type && _events != IntPtr.Zero)
+            {
+                var text = eventText.ReplaceLineEndings("\r\n");
                 Win32.ReportEventW(_events, type, 0, 0, IntPtr.Zero, 1, 0, [text.Length > 30000 ? text[..30000] : text], IntPtr.Zero);
+            }
         }
     }
 
