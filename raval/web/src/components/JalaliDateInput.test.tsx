@@ -38,7 +38,7 @@ describe("JalaliDateInput", () => {
   const roots: Array<() => void> = [];
   afterEach(() => { roots.splice(0).forEach((cleanup) => cleanup()); });
 
-  async function mount(initial: string | null) {
+  async function mount(initial: string | null, minDate?: Date) {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
     const div = document.createElement("div");
     document.body.appendChild(div);
@@ -46,7 +46,7 @@ describe("JalaliDateInput", () => {
     const calls: Array<string | null> = [];
     function Host() {
       const [v, setV] = useState<string | null>(initial);
-      return <JalaliDateInput value={v} onChange={(x) => { calls.push(x); setV(x); }} />;
+      return <JalaliDateInput value={v} minDate={minDate} onChange={(x) => { calls.push(x); setV(x); }} />;
     }
     await act(async () => root.render(<Host />));
     roots.push(() => { act(() => root.unmount()); div.remove(); });
@@ -73,6 +73,18 @@ describe("JalaliDateInput", () => {
     const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     await act(async () => { set.call(input, ""); input.dispatchEvent(new Event("input", { bubbles: true })); });
     expect(calls.at(-1)).toBeNull();
+  });
+
+  it("takes today but not an earlier day when the minimum is now", async () => {
+    const day = (d: Date) => new DateObject({ date: d, calendar: persian, locale: persian_fa }).format("YYYY/MM/DD") as string;
+    const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const now = new Date();
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const { calls, type } = await mount(null, now);
+    await type(day(yesterday));
+    expect(calls).toEqual([]);
+    await type(day(now));
+    expect(calls.at(-1)).toBe(iso(now));
   });
 
   it("closes only the calendar on Escape", async () => {

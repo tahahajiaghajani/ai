@@ -62,7 +62,9 @@ export function JalaliDateInput({ value, onChange, withTime, disabled, placehold
   const picker = useRef<any>(null);
   const open = useRef(false);
   const toObject = (v: string | Date) => {
-    const date = typeof v === "string" ? new Date(withTime || v.length > 10 ? v : v + "T00:00:00") : v;
+    // a Date bound of a date-only input is its day (a minimum of «now» must still allow today)
+    const date = typeof v === "string" ? new Date(withTime || v.length > 10 ? v : v + "T00:00:00")
+      : withTime ? v : new Date(v.getFullYear(), v.getMonth(), v.getDate());
     return isNaN(date.getTime()) ? null : new DateObject({ date, calendar: persian, locale: persian_fa });
   };
   const current = value ? toObject(value) : null;
