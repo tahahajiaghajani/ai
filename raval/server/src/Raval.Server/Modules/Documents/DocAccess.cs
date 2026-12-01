@@ -19,7 +19,8 @@ namespace Raval.Modules.Documents;
 /// <item>Documents whose effective ACL is the library's: the library's item rights (<c>AccessService.Rows</c>: all, or
 /// the row filters of the granting assignments compiled with <c>ConditionSql</c>).</item>
 /// <item>Documents under unique permissions (own securable or a folder's): the ACL roots where the person holds the
-/// right (<c>AccessService.AclIdsWith</c>).</item>
+/// right (<c>AccessService.AclIdsWith</c>); where the granting assignments carry row filters (copied there when
+/// inheritance was broken, or given on the folder), the filters apply as they do under the library's ACL.</item>
 /// <item>Content approval: readers see the last published version; people who can edit or approve (and the author of
 /// the current version) see the current draft or pending version.</item>
 /// </list>
@@ -32,12 +33,14 @@ public sealed class ReadScope
     public List<(Guid Lib, string Sql)> Filtered { get; init; } = [];
     public Guid[] DraftLibs { get; init; } = [];
     public Guid[] Acls { get; init; } = [];
+    /// <summary>Unique ACLs read only through row filters: (ACL root, SQL over the document).</summary>
+    public List<(Guid Acl, string Sql)> FilteredAcls { get; init; } = [];
     public Guid[] DraftAcls { get; init; } = [];
     /// <summary>Answers only: libraries whose AI switch is on (null = no restriction).</summary>
     public Guid[]? AiLibs { get; init; }
     public DynamicParameters FilterArgs { get; init; } = new();
 
-    public bool Empty => !Bypass && AllLibs.Length == 0 && Filtered.Count == 0 && Acls.Length == 0;
+    public bool Empty => !Bypass && AllLibs.Length == 0 && Filtered.Count == 0 && Acls.Length == 0 && FilteredAcls.Count == 0;
 
     private const string SameAcl = "(ds.id is null or ds.acl_id = ls.acl_id)";
     private const string OwnAcl = "(ds.id is not null and ds.acl_id <> ls.acl_id)";
@@ -60,8 +63,10 @@ public sealed class ReadScope
         {
             var lib = new StringBuilder("l.id = any(@rs_all)");
             foreach (var (_, sql) in Filtered) lib.Append(" or ").Append(sql);
+            var own = new StringBuilder("ds.acl_id = any(@rs_acls)");
+            foreach (var (_, sql) in FilteredAcls) own.Append(" or ").Append(sql);
             var ai = AiLibs is null ? "" : " and l.id = any(@rs_ai)";
-            return $"((@rs_bypass or ({SameAcl} and ({lib})) or ({OwnAcl} and ds.acl_id = any(@rs_acls))){ai})";
+            return $"((@rs_bypass or ({SameAcl} and ({lib})) or ({OwnAcl} and ({own}))){ai})";
         }
     }
 
@@ -146,11 +151,58 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         var acls = await access.AclIdsWith(who, forAi ? Perm.ViewItems | Perm.UseAi : Perm.ViewItems, ct);
         var draftAcls = await access.AclIdsWith(who, Perm.EditItems, ct);
         draftAcls.UnionWith(await access.AclIdsWith(who, Perm.ApproveItems, ct));
+        // AclIdsWith does not look at row filters: unique ACLs where an assignment carries one (breaking inheritance
+        // copies them, folders offer them) are decided like the library's ACL, so a filtered grant never reads every item
+        var filteredAcls = new List<(Guid, string)>();
+        var withFilters = await AclsWithRowFilters([.. acls.Union(draftAcls)], ct);
+        if (withFilters.Count > 0)
+        {
+            var known = libraries.ToDictionary(l => l.Id);
+            var missing = withFilters.Values.Where(l => l is { } id && !known.ContainsKey(id)).Select(l => l!.Value).Distinct().ToList();
+            if (missing.Count > 0) foreach (var l in await Libraries(ids: missing, ct: ct)) known[l.Id] = l;
+            foreach (var (acl, libId) in withFilters)
+            {
+                // drafts only with the unfiltered right, as for libraries
+                if (draftAcls.Contains(acl) && !(await access.Rows(who, acl, Perm.EditItems, ct)).All && !(await access.Rows(who, acl, Perm.ApproveItems, ct)).All)
+                    draftAcls.Remove(acl);
+                if (!acls.Contains(acl)) continue;
+                var rows = await access.Rows(who, acl, Perm.ViewItems, ct);
+                if (forAi && rows.Allowed && !await access.Has(who, acl, Perm.UseAi, ct)) rows = RowAccess.None;
+                if (rows.All) continue;
+                acls.Remove(acl);
+                if (!rows.Allowed) continue;
+                var librarySettings = libId is { } li && known.TryGetValue(li, out var lr) ? lr.Parsed : new LibrarySettings();
+                var ctx = (rows.Principals ?? await access.Principals(uid, ct)).Context(who.Ip);
+                var parts = new List<string>();
+                foreach (var f in rows.Filters)
+                {
+                    var compiler = new ConditionSql(name => Field(name, librarySettings), ctx, args, $"ra{i++}_");
+                    parts.Add(compiler.Compile(f));
+                }
+                var aclParam = $"rc{i++}";
+                args.Add(aclParam, acl);
+                filteredAcls.Add((acl, $"(ds.acl_id = @{aclParam} and ({string.Join(" or ", parts)}))"));
+            }
+        }
         return new ReadScope
         {
             UserId = uid, Bypass = false, AllLibs = [.. all], Filtered = filtered, DraftLibs = [.. drafts],
-            Acls = [.. acls], DraftAcls = [.. draftAcls], AiLibs = aiLibs, FilterArgs = args,
+            Acls = [.. acls], FilteredAcls = filteredAcls, DraftAcls = [.. draftAcls], AiLibs = aiLibs, FilterArgs = args,
         };
+    }
+
+    /// <summary>Of <paramref name="aclIds"/>, the ACL roots with a row-filtered assignment, and the library of the
+    /// folder or document that owns each (its columns are the filters' fields).</summary>
+    private async Task<Dictionary<Guid, Guid?>> AclsWithRowFilters(Guid[] aclIds, CancellationToken ct)
+    {
+        if (aclIds.Length == 0) return [];
+        return (await db.Query<(Guid Acl, Guid? LibraryId)>("""
+            select s.id, coalesce(f.library_id, d.library_id)
+            from (select distinct securable_id as id from iam.role_assignments
+                  where securable_id = any(@aclIds) and row_filter is not null and jsonb_typeof(row_filter) <> 'null') s
+            left join docs.folders f on f.securable_id = s.id
+            left join docs.documents d on d.securable_id = s.id
+            """, new { aclIds }, ct)).GroupBy(x => x.Acl).ToDictionary(g => g.Key, g => g.First().LibraryId);
     }
 
     /// <summary>Fields of a document as row filters and list views see them (built-in names and the library's columns).</summary>
@@ -223,16 +275,13 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
     public static Guid EffectiveSecurable(DocumentRow d, LibraryRow lib) => d.ScopeSecurableId ?? lib.SecurableId;
 
     /// <summary>
-    /// Does the person hold <paramref name="perm"/> (one bit) on the document? Under the library's ACL the item-level
-    /// row filters of the granting assignments apply (as in the read scope); under unique permissions the item's ACL.
+    /// Does the person hold <paramref name="perm"/> (one bit) on the document? The ACL that decides (the library's, or
+    /// the unique permissions of the document or its folder) is read with the item-level row filters of the granting
+    /// assignments, as in the read scope.
     /// </summary>
     public async Task<bool> Allows(UserContext who, DocumentRow d, LibraryRow lib, Perm perm, CancellationToken ct = default)
     {
-        var eff = EffectiveSecurable(d, lib);
-        var effAcl = (await access.Securable(eff, ct))?.AclId;
-        var libAcl = (await access.Securable(lib.SecurableId, ct))?.AclId;
-        if (effAcl is null || effAcl != libAcl) return await access.Has(who, eff, perm, ct);
-        var rows = await access.Rows(who, lib.SecurableId, perm, ct);
+        var rows = await access.Rows(who, EffectiveSecurable(d, lib), perm, ct);
         if (!rows.Allowed) return false;
         if (rows.All) return true;
         var ctx = (rows.Principals ?? await access.Principals(who.Id, ct)).Context(who.Ip);
