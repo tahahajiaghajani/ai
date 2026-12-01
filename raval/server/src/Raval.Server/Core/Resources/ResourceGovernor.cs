@@ -25,7 +25,8 @@ public sealed class QueueSettings
 {
     /// <summary>Overrides of the per-lane worker count chosen from the hardware profile (lane → workers).</summary>
     public Dictionary<string, int> LaneConcurrency { get; set; } = [];
-    public List<string> PausedLanes { get; set; } = [];
+    /// <summary>Changed only by pausing and resuming a lane (POST /api/admin/queue/lanes/{lane}/pause|resume, audited).</summary>
+    [KeptOnSave] public List<string> PausedLanes { get; set; } = [];
     /// <summary>Tehran-time window for bulk work (jobs with negative priority), e.g. 19:00–07:00.</summary>
     public string OffPeakStart { get; set; } = "19:00";
     public string OffPeakEnd { get; set; } = "07:00";

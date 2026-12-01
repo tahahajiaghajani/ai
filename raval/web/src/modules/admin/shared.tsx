@@ -248,6 +248,7 @@ export function SettingsForm({ section, title, children, extra, onSaved, transfo
 }) {
   const [own] = Form.useForm();
   const form = external ?? own;
+  const qc = useQueryClient();
   const q = useQuery({ queryKey: ["settings", section], queryFn: () => api.get<any>(`/admin/settings/${section}`) });
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -256,9 +257,12 @@ export function SettingsForm({ section, title, children, extra, onSaved, transfo
   const save = async (values: any) => {
     setSaving(true);
     try {
+      // values the form does not show go back as read; the server keeps what only its own actions change
       const body = { ...q.data, ...(transformOut ? transformOut(values) : values) };
       const r = await api.put(`/admin/settings/${section}`, body);
       message.success("تنظیمات ذخیره شد.");
+      // the next save starts from what is stored now, not from the copy read when the form opened
+      qc.setQueryData(["settings", section], r);
       form.setFieldsValue(transformIn ? transformIn(r) : r);
       onSaved?.(r);
     } catch (e) {

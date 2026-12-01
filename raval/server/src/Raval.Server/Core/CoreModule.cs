@@ -362,11 +362,12 @@ public sealed class CoreModule : IModule
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
             if (!Lanes.All.Contains(lane)) throw ApiException.NotFound();
-            var q = await settings.Get<QueueSettings>(ct);
-            q.PausedLanes.Remove(lane);
-            if (action == "pause") q.PausedLanes.Add(lane);
-            else if (action != "resume") throw ApiException.BadRequest("action باید pause یا resume باشد.");
-            await settings.Set(q, who.Id, ct);
+            if (action is not ("pause" or "resume")) throw ApiException.BadRequest("action باید pause یا resume باشد.");
+            await settings.Update<QueueSettings>(q =>
+            {
+                q.PausedLanes.Remove(lane);
+                if (action == "pause") q.PausedLanes.Add(lane);
+            }, who.Id, ct);
             worker.Wake(lane);
             await audit.Write(who, "queue." + action, "lane", lane, ct: ct);
             return Results.Ok(new { ok = true });

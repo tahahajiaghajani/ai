@@ -21,6 +21,11 @@ public sealed class SettingsSectionAttribute(string key, Perm manage) : Attribut
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class SecretAttribute : Attribute;
 
+/// <summary>A property the browser reads but a save of the section does not change: it has its own (audited) action,
+/// e.g. pausing a queue lane, and <see cref="SettingsService.SetFromClient"/> keeps the stored value.</summary>
+[AttributeUsage(AttributeTargets.Property)]
+public sealed class KeptOnSaveAttribute : Attribute;
+
 
 /// <summary>
 /// Runtime settings: one jsonb row per section in core.settings; defaults are the record's initial values.
@@ -30,7 +35,10 @@ public sealed class SettingsService(Db db, IServiceProvider services)
 {
     public const string Mask = "••••••••";
     private readonly ConcurrentDictionary<Type, object> _cache = new();
+    // read-change-write of one section (Update, SetFromClient) one at a time: two that cross never lose either change
+    private readonly ConcurrentDictionary<Type, SemaphoreSlim> _gates = new();
     private SecretProtector? Protector => services.GetService<SecretProtector>();
+    private SemaphoreSlim Gate(Type t) => _gates.GetOrAdd(t, _ => new SemaphoreSlim(1, 1));
 
     public static string KeyOf(Type t) => t.GetCustomAttribute<SettingsSectionAttribute>()?.Key
         ?? throw new InvalidOperationException($"{t.Name} has no [SettingsSection]");
@@ -59,6 +67,20 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         _cache.TryRemove(typeof(T), out _);
     }
 
+    /// <summary>Changes a copy of the stored section and saves it (never the instance <see cref="Get{T}"/> shares).</summary>
+    public async Task Update<T>(Action<T> change, Guid? by, CancellationToken ct = default) where T : class, new()
+    {
+        var gate = Gate(typeof(T));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var copy = JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(await Get<T>(ct), Json.Options), Json.Options)!;
+            change(copy);
+            await Set(copy, by, ct);
+        }
+        finally { gate.Release(); }
+    }
+
     public void Invalidate() => _cache.Clear();
 
     /// <summary>Section as the browser sees it: secrets masked.</summary>
@@ -75,16 +97,25 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         return node;
     }
 
-    /// <summary>Saves a section sent by the browser; a secret left as the mask keeps its stored value.</summary>
+    /// <summary>Saves a section sent by the browser; a secret left as the mask and a [KeptOnSave] property keep their
+    /// stored values (the form's copy of the section may be older than a change made since through its own action).</summary>
     public async Task SetFromClient(Type t, JsonNode body, Guid? by, CancellationToken ct = default)
     {
-        var current = await (dynamic)typeof(SettingsService).GetMethod(nameof(Get))!.MakeGenericMethod(t).Invoke(this, [ct])!;
         var incoming = body.Deserialize(t, Json.Options) ?? throw ApiException.BadRequest("تنظیمات خالی است.");
-        foreach (var p in SecretProps(t))
-            if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue((object)current));
-        if (incoming is IValidatedSettings v && v.Validate() is { Count: > 0 } errors) throw ApiException.Validation(errors);
-        var set = typeof(SettingsService).GetMethod(nameof(Set))!.MakeGenericMethod(t);
-        await (Task)set.Invoke(this, [incoming, by, ct])!;
+        var gate = Gate(t);
+        await gate.WaitAsync(ct);
+        try
+        {
+            var current = await (dynamic)typeof(SettingsService).GetMethod(nameof(Get))!.MakeGenericMethod(t).Invoke(this, [ct])!;
+            foreach (var p in SecretProps(t))
+                if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue((object)current));
+            foreach (var p in t.GetProperties().Where(p => p.CanWrite && p.GetCustomAttribute<KeptOnSaveAttribute>() is not null))
+                p.SetValue(incoming, p.GetValue((object)current));
+            if (incoming is IValidatedSettings v && v.Validate() is { Count: > 0 } errors) throw ApiException.Validation(errors);
+            var set = typeof(SettingsService).GetMethod(nameof(Set))!.MakeGenericMethod(t);
+            await (Task)set.Invoke(this, [incoming, by, ct])!;
+        }
+        finally { gate.Release(); }
     }
 
     private static IEnumerable<PropertyInfo> SecretProps(Type t) =>
