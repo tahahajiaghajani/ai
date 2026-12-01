@@ -177,10 +177,13 @@ public sealed class AuthModule : IModule
             """, new { id = u.Id }, ct);
         var global = await access.Global(who, ct);
         var general = await settings.Get<GeneralSettings>(ct);
+        var security = await settings.Get<SecuritySettings>(ct);
         return Results.Ok(new
         {
             user = row,
             mfaPassed = u.MfaPassed,
+            // the policy demands two-step sign-in of this person: the account page offers no switch-off
+            mfaRequired = security.MfaRequired == "all" || (security.MfaRequired == "admins" && u.IsSystemAdmin),
             permissions = Perms.Codes(global),
             org = new { name = general.OrgName },
             app = new { name = AppInfo.Name, nameEn = AppInfo.NameEn, version = AppInfo.Version },
