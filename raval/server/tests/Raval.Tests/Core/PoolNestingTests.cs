@@ -76,7 +76,7 @@ public class DbNestingTests(TestDb db) : IClassFixture<TestDb>
         await tiny.Tx(async (_, _) =>
         {
             tiny.AfterCommit(() => log.Add("committed"));
-            Assert.Empty(log.Where(l => l == "committed"));
+            Assert.DoesNotContain("committed", log);
             await Task.Yield();
         });
         await Assert.ThrowsAsync<ApplicationException>(() => tiny.Tx(async (_, _) =>

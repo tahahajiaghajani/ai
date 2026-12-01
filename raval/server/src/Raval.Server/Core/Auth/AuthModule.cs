@@ -36,7 +36,7 @@ public sealed class AuthModule : IModule
         g.MapPost("/change-password", ChangePassword).RequireAuthorization();
         g.MapPost("/mfa/setup", MfaSetup).RequireAuthorization();
         g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization();
-        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("login");
+        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("mfa");
         g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization();
         g.MapGet("/sessions", async (UserContext who, Db db) =>
             Results.Ok(await db.Rows("""
