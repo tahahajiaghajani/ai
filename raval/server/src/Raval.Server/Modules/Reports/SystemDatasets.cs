@@ -1,0 +1,393 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Dapper;
+using Raval.Core.Access;
+using Raval.Core.Conditions;
+
+namespace Raval.Modules.Reports;
+
+/// <summary>
+/// Built-in datasets: process instances, tasks and the activity log (row security = monitor permission on the
+/// process, its row filters, instance-level ACLs, or participation in the case), documents (library rows, row
+/// filters, folder/document ACLs, drafts only for editors), users (directory permission, contact fields
+/// sensitive), audit log (auditors) and AI usage (AI administrators).
+/// </summary>
+public static partial class SystemDatasets
+{
+    [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_\\-]{0,63}$")] public static partial Regex SafeKeyRegex();
+    public static bool SafeKey(string? key) => key is not null && SafeKeyRegex().IsMatch(key);
+    public static string Lit(string key) => "'" + key.Replace("'", "''") + "'";
+
+    // ------------------------------------------------------------------------------------------ field helpers
+    internal static FieldDef Text(string key, string label, string sql, string[]? syn = null, bool hc = false, bool dim = true) =>
+        new() { Key = key, Label = label, Type = FieldType.Text, Sql = sql, Kind = FieldKind.Text, Synonyms = syn ?? [], HighCardinality = hc, Dimension = dim };
+
+    internal static FieldDef Num(string key, string label, string sql, string format, string? unit = null, string[]? syn = null, bool dim = false) =>
+        new() { Key = key, Label = label, Type = FieldType.Number, Sql = sql, Kind = FieldKind.Number, Measure = true, Dimension = dim, Format = format, Unit = unit, Synonyms = syn ?? [] };
+
+    internal static FieldDef Date(string key, string label, string sql, string[]? syn = null) =>
+        new() { Key = key, Label = label, Type = FieldType.Date, Sql = sql, Kind = FieldKind.Date, Synonyms = syn ?? [], Format = "date" };
+
+    internal static FieldDef Bool(string key, string label, string sql, string[]? syn = null) =>
+        new() { Key = key, Label = label, Type = FieldType.Bool, Sql = sql, Kind = FieldKind.Bool, Synonyms = syn ?? [] };
+
+    internal static FieldDef Select(string key, string label, string sql, OptionDef[] options, string[]? syn = null) =>
+        new() { Key = key, Label = label, Type = FieldType.Select, Sql = sql, Kind = FieldKind.Text, Options = options, Synonyms = syn ?? [] };
+
+    internal static FieldDef Ref(FieldType type, string key, string label, string sql, string[]? syn = null) =>
+        new() { Key = key, Label = label, Type = type, Sql = sql, Kind = FieldKind.Uuid, Synonyms = syn ?? [] };
+
+    private static OptionDef[] O(params (string V, string L)[] o) => o.Select(x => new OptionDef(x.V, x.L)).ToArray();
+
+    public static readonly OptionDef[] InstanceStatus = O(("active", "در جریان"), ("suspended", "معلق"), ("completed", "پایان‌یافته"), ("cancelled", "لغوشده"), ("failed", "ناموفق"));
+    public static readonly OptionDef[] SlaStatus = O(("on_track", "در مسیر"), ("at_risk", "در خطر"), ("breached", "نقض‌شده"));
+    public static readonly OptionDef[] TaskStatus = O(("open", "باز"), ("completed", "انجام‌شده"), ("cancelled", "لغوشده"));
+    public static readonly OptionDef[] TaskKind = O(("user", "کاربری"), ("approval", "تأیید"), ("manual", "دستی"));
+    public static readonly OptionDef[] Outcomes = O(("approve", "تأیید"), ("approved", "تأیید"), ("reject", "رد"), ("rejected", "رد"), ("return", "برگشت"),
+        ("returned", "برگشت"), ("forward", "ارجاع"), ("done", "انجام"), ("complete", "انجام"), ("cancel", "لغو"));
+    public static readonly OptionDef[] NodeTypes = O(("userTask", "کار کاربری"), ("serviceTask", "کار سرویس"), ("scriptTask", "اسکریپت"),
+        ("businessRuleTask", "قاعدهٔ تصمیم"), ("sendTask", "ارسال"), ("receiveTask", "دریافت"), ("manualTask", "کار دستی"), ("startEvent", "شروع"),
+        ("endEvent", "پایان"), ("exclusiveGateway", "درگاه انحصاری"), ("parallelGateway", "درگاه موازی"), ("inclusiveGateway", "درگاه فراگیر"),
+        ("eventBasedGateway", "درگاه رویدادی"), ("intermediateCatchEvent", "رویداد میانی (انتظار)"), ("intermediateThrowEvent", "رویداد میانی (ارسال)"),
+        ("boundaryEvent", "رویداد مرزی"), ("subProcess", "زیرفرایند"), ("callActivity", "فراخوانی فرایند"));
+    public static readonly OptionDef[] DocStatus = O(("draft", "پیش‌نویس"), ("pending_approval", "در انتظار تأیید"), ("published", "منتشرشده"));
+    public static readonly OptionDef[] IndexStatus = O(("pending", "در صف"), ("indexing", "در حال نمایه‌سازی"), ("indexed", "نمایه‌شده"), ("failed", "ناموفق"), ("skipped", "ردشده"));
+    public static readonly OptionDef[] FileKinds = O(("pdf", "PDF"), ("word", "Word"), ("excel", "Excel"), ("powerpoint", "PowerPoint"), ("image", "تصویر"), ("text", "متن"), ("other", "سایر"));
+    public static readonly OptionDef[] UserStatus = O(("active", "فعال"), ("disabled", "غیرفعال"));
+    public static readonly OptionDef[] UserSource = O(("local", "محلی"), ("ldap", "دامنه (AD)"));
+    public static readonly OptionDef[] AiStatus = O(("ok", "موفق"), ("error", "خطا"), ("rejected", "ردشده"), ("cancelled", "لغوشده"), ("timeout", "پایان مهلت"));
+    public static readonly OptionDef[] AiPriorities = O(("interactive", "تعاملی"), ("standard", "عادی"), ("background", "پس‌زمینه"), ("bulk", "انبوه"),
+        ("Interactive", "تعاملی"), ("Standard", "عادی"), ("Background", "پس‌زمینه"), ("Bulk", "انبوه"));
+
+    private const string Hours = "hours";
+
+    // ------------------------------------------------------------------------------------------ datasets
+    public static IReadOnlyList<DatasetDef> All { get; } = Build();
+
+    private static List<DatasetDef> Build() =>
+    [
+        new()
+        {
+            Key = "instances", Label = "پرونده‌های فرایند", Noun = "پرونده", Group = "process",
+            Description = "هر پرونده (نمونهٔ اجرای فرایند) یک ردیف است.",
+            Synonyms = ["پرونده", "پرونده فرایند", "نمونه فرایند", "نمونه", "درخواست", "کیس", "فرایند", "فرآیند"],
+            From = "bpm.instances i join bpm.processes p on p.id = i.process_id and p.deleted_at is null",
+            DefaultTime = "startedAt", MeField = "initiator", UnitField = "orgUnit", DefaultMeasureField = "durationHours",
+            ScopeOf = (sc, _, ct) => sc.Memo("process-scope", () => ProcessScope(sc, ct)),
+            Fields =
+            [
+                Ref(FieldType.Process, "process", "فرایند", "i.process_id", ["فرآیند", "نوع فرایند", "نوع پرونده"]),
+                Select("status", "وضعیت", "i.status", InstanceStatus, ["وضعیت پرونده"]),
+                Select("slaStatus", "وضعیت موعد", "i.sla_status", SlaStatus, ["وضعیت sla", "sla"]),
+                Ref(FieldType.User, "initiator", "آغازکننده", "i.initiator_id", ["آغازگر", "شروع کننده", "درخواست دهنده", "متقاضی", "ایجاد کننده"]),
+                Ref(FieldType.Unit, "orgUnit", "واحد", "i.org_unit_id", ["واحد سازمانی", "شعبه", "اداره"]),
+                Date("startedAt", "تاریخ شروع", "i.started_at", ["تاریخ ایجاد", "زمان شروع", "تاریخ ثبت", "شروع"]),
+                Date("endedAt", "تاریخ پایان", "i.ended_at", ["تاریخ اتمام", "زمان پایان", "پایان"]),
+                Date("dueAt", "موعد", "i.due_at", ["سررسید", "مهلت"]),
+                Num("priority", "اولویت", "i.priority::numeric", "integer", dim: true),
+                Num("durationHours", "مدت پرونده", "case when i.ended_at is not null then extract(epoch from (i.ended_at - i.started_at)) / 3600.0 end", Hours, "ساعت",
+                    ["مدت", "مدت رسیدگی", "زمان رسیدگی", "زمان انجام", "مدت انجام", "طول پرونده"]),
+                Num("ageDays", "سن پرونده", "extract(epoch from (coalesce(i.ended_at, now()) - i.started_at)) / 86400.0", "days", "روز", ["عمر پرونده"]),
+                Bool("overdue", "دارای تأخیر", "(i.due_at is not null and coalesce(i.ended_at, now()) > i.due_at)", ["معوق", "تاخیری", "عقب افتاده", "دیرکرد", "با تاخیر"]),
+                Text("number", "شمارهٔ پرونده", "i.number", ["شماره"], hc: true),
+                Text("title", "عنوان پرونده", "i.title", ["عنوان"], hc: true),
+                Text("businessKey", "کلید کسب‌وکار", "i.business_key", hc: true),
+            ],
+        },
+        new()
+        {
+            Key = "tasks", Label = "کارهای فرایند", Noun = "کار", Group = "process",
+            Description = "هر کار کارتابل (مرحلهٔ انسانی یک پرونده) یک ردیف است.",
+            Synonyms = ["کار", "کارها", "وظیفه", "تسک", "کارتابل", "ارجاع", "مرحله کاری"],
+            From = "bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id and p.deleted_at is null left join iam.users au on au.id = t.assignee_id",
+            DefaultTime = "createdAt", MeField = "assignee", UnitField = "assigneeUnit", DefaultMeasureField = "durationHours",
+            ScopeOf = (sc, _, ct) => sc.Memo("process-scope", () => ProcessScope(sc, ct)),
+            Fields =
+            [
+                Ref(FieldType.Process, "process", "فرایند", "t.process_id", ["فرآیند", "نوع فرایند"]),
+                Text("step", "مرحله", "t.name", ["گام", "نام کار", "عنوان کار", "فعالیت", "نام مرحله"]),
+                Select("status", "وضعیت", "t.status", TaskStatus, ["وضعیت کار"]),
+                Ref(FieldType.User, "assignee", "مسئول", "t.assignee_id", ["انجام دهنده", "کارشناس", "کاربر", "شخص", "کارمند", "همکار", "فرد", "افراد"]),
+                Ref(FieldType.Unit, "assigneeUnit", "واحد مسئول", "au.org_unit_id", ["واحد", "شعبه", "واحد سازمانی", "اداره"]),
+                Ref(FieldType.User, "completedBy", "انجام‌دهنده", "t.completed_by", ["تکمیل کننده", "تایید کننده"]),
+                Select("outcome", "نتیجه", "t.outcome", Outcomes, ["تصمیم", "نتیجه کار"]),
+                Select("kind", "نوع کار", "t.kind", TaskKind),
+                Date("createdAt", "تاریخ ایجاد", "t.created_at", ["تاریخ ارجاع", "زمان ایجاد", "زمان ارجاع", "ایجاد"]),
+                Date("completedAt", "تاریخ انجام", "t.completed_at", ["تاریخ تکمیل", "زمان انجام", "زمان تکمیل"]),
+                Date("dueAt", "موعد", "t.due_at", ["سررسید", "مهلت"]),
+                Num("durationHours", "مدت انجام", "case when t.completed_at is not null then extract(epoch from (t.completed_at - t.created_at)) / 3600.0 end", Hours, "ساعت",
+                    ["مدت", "زمان انجام", "زمان رسیدگی", "مدت رسیدگی", "طول انجام", "سرعت"]),
+                Num("waitHours", "زمان انتظار تا برداشتن", "case when t.claimed_at is not null then extract(epoch from (t.claimed_at - t.created_at)) / 3600.0 end", Hours, "ساعت", ["انتظار", "زمان انتظار"]),
+                Num("ageHours", "سن کار باز", "case when t.status = 'open' then extract(epoch from (now() - t.created_at)) / 3600.0 end", Hours, "ساعت", ["سن کار", "عمر کار"]),
+                Bool("overdue", "دارای تأخیر", "(t.due_at is not null and coalesce(t.completed_at, now()) > t.due_at)", ["معوق", "تاخیری", "عقب افتاده", "دیرکرد", "با تاخیر"]),
+                Select("slaStatus", "وضعیت موعد", "t.sla_status", SlaStatus, ["وضعیت sla", "sla"]),
+                Num("slaMet", "انجام به‌موقع", "case when t.due_at is null or t.completed_at is null then null when t.completed_at <= t.due_at then 1 else 0 end", "percent", null,
+                    ["درصد انجام به موقع", "به موقع", "رعایت موعد", "نرخ رعایت sla", "درصد رعایت موعد"]),
+                Num("priority", "اولویت", "t.priority::numeric", "integer", dim: true),
+                Num("escalationLevel", "سطح تشدید", "t.escalation_level::numeric", "integer", syn: ["تشدید"], dim: true),
+            ],
+        },
+        new()
+        {
+            Key = "activity", Label = "رویدادهای فرایند", Noun = "رویداد", Group = "process",
+            Description = "هر گام اجراشده در پرونده‌ها (رویدادنگار موتور فرایند) یک ردیف است.",
+            Synonyms = ["رویداد فرایند", "رویداد", "فعالیت", "گام", "لاگ فرایند", "تاریخچه پرونده"],
+            From = "bpm.activity_log a join bpm.instances i on i.id = a.instance_id join bpm.processes p on p.id = a.process_id and p.deleted_at is null left join iam.users au on au.id = a.actor_id",
+            DefaultTime = "startedAt", MeField = "actor", UnitField = "actorUnit", DefaultMeasureField = "durationHours",
+            ScopeOf = (sc, _, ct) => sc.Memo("process-scope", () => ProcessScope(sc, ct)),
+            Fields =
+            [
+                Ref(FieldType.Process, "process", "فرایند", "a.process_id", ["فرآیند"]),
+                Text("node", "گام", "coalesce(a.node_name, a.node_id)", ["فعالیت", "مرحله", "نام گام"]),
+                Select("nodeType", "نوع گام", "a.node_type", NodeTypes),
+                Ref(FieldType.User, "actor", "انجام‌دهنده", "a.actor_id", ["کاربر", "شخص", "کارمند"]),
+                Ref(FieldType.Unit, "actorUnit", "واحد انجام‌دهنده", "au.org_unit_id", ["واحد", "شعبه"]),
+                Date("startedAt", "زمان شروع", "a.started_at", ["تاریخ", "تاریخ شروع"]),
+                Date("endedAt", "زمان پایان", "a.ended_at", ["تاریخ پایان"]),
+                Num("durationHours", "مدت گام", "case when a.ended_at is not null then extract(epoch from (a.ended_at - a.started_at)) / 3600.0 end", Hours, "ساعت", ["مدت", "زمان انجام"]),
+                Text("outcome", "نتیجه", "a.outcome"),
+            ],
+        },
+        new()
+        {
+            Key = "documents", Label = "اسناد", Noun = "سند", Group = "document",
+            Description = "هر سند کتابخانه‌ها یک ردیف است.",
+            Synonyms = ["سند", "مدرک", "فایل", "مستند", "بخشنامه", "پرونده الکترونیک"],
+            From = "docs.documents d join docs.libraries l on l.id = d.library_id and l.deleted_at is null " +
+                   "cross join lateral (select case when d.securable_id is not null then d.securable_id when d.folder_id is not null then rpt.folder_securable(d.folder_id) end as sec) ds",
+            DefaultTime = "createdAt", MeField = "createdBy", DefaultMeasureField = "sizeMb",
+            ScopeOf = (sc, _, ct) => DocumentScope(sc, ct),
+            Fields =
+            [
+                Ref(FieldType.Library, "library", "کتابخانه", "d.library_id", ["مخزن", "کتابخانه اسناد"]),
+                Select("status", "وضعیت", "d.status", DocStatus, ["وضعیت سند"]),
+                Select("fileKind", "نوع فایل", """
+                    case when d.content_type ilike '%pdf%' then 'pdf'
+                         when d.content_type ilike '%word%' or d.content_type ilike '%msword%' then 'word'
+                         when d.content_type ilike '%sheet%' or d.content_type ilike '%excel%' then 'excel'
+                         when d.content_type ilike '%presentation%' or d.content_type ilike '%powerpoint%' then 'powerpoint'
+                         when d.content_type ilike 'image/%' then 'image'
+                         when d.content_type ilike 'text/%' then 'text' else 'other' end
+                    """, FileKinds, ["قالب فایل", "نوع سند"]),
+                Num("sizeMb", "حجم", "d.size / 1048576.0", "mb", "مگابایت", ["اندازه", "حجم فایل"]),
+                Date("createdAt", "تاریخ بارگذاری", "d.created_at", ["تاریخ ایجاد", "زمان بارگذاری"]),
+                Date("updatedAt", "آخرین تغییر", "d.updated_at", ["تاریخ تغییر"]),
+                Ref(FieldType.User, "createdBy", "بارگذاری‌کننده", "d.created_by", ["ایجاد کننده", "نویسنده"]),
+                Select("indexStatus", "وضعیت نمایه", "d.index_status", IndexStatus, ["نمایه"]),
+                new FieldDef
+                {
+                    Key = "tags", Label = "برچسب", Type = FieldType.Multi, ElementType = FieldType.Text, Sql = "d.tags", Kind = FieldKind.TextArray,
+                    ArraySql = "d.tags", ArrayIsJsonb = false, Synonyms = ["برچسب ها", "تگ"],
+                },
+                Bool("checkedOut", "تحویل‌گرفته (در حال ویرایش)", "(d.checked_out_by is not null)", ["تحویل گرفته", "قفل"]),
+                Text("name", "نام فایل", "d.name", ["نام"], hc: true),
+            ],
+        },
+        new()
+        {
+            Key = "users", Label = "کاربران", Noun = "کاربر", Group = "directory",
+            Description = "کاربران فعال و غیرفعال سامانه.",
+            Synonyms = ["کاربر", "کارمند", "کارکنان", "پرسنل", "همکاران", "کاربران سامانه"],
+            From = "iam.users u",
+            DefaultTime = "createdAt", UnitField = "orgUnit",
+            ScopeOf = (sc, _, ct) => GlobalScope(sc, "u.deleted_at is null", g => g.Has(Perm.ViewDirectory), g => g.Has(Perm.ManageUsers), ct),
+            Fields =
+            [
+                Ref(FieldType.Unit, "orgUnit", "واحد", "u.org_unit_id", ["واحد سازمانی", "شعبه", "اداره"]),
+                Select("status", "وضعیت", "u.status", UserStatus),
+                Select("source", "نوع حساب", "u.source", UserSource, ["منبع حساب"]),
+                Text("title", "سمت", "u.title", ["عنوان شغلی", "پست"]),
+                Date("createdAt", "تاریخ ایجاد", "u.created_at", ["تاریخ عضویت"]),
+                Date("lastLoginAt", "آخرین ورود", "u.last_login_at", ["زمان ورود"]),
+                Ref(FieldType.User, "manager", "مدیر", "u.manager_id", ["مدیر مستقیم", "سرپرست"]),
+                Bool("mfaEnabled", "ورود دومرحله‌ای", "u.mfa_enabled", ["دو مرحله ای", "mfa"]),
+                Text("displayName", "نام", "u.display_name", ["نام کاربر"], hc: true),
+                new FieldDef { Key = "email", Label = "ایمیل", Type = FieldType.Text, Sql = "u.email::text", Sensitive = true, Mask = "all", HighCardinality = true },
+                new FieldDef { Key = "mobile", Label = "تلفن همراه", Type = FieldType.Text, Sql = "u.mobile", Sensitive = true, Mask = "last4", HighCardinality = true, Synonyms = ["موبایل"] },
+            ],
+        },
+        new()
+        {
+            Key = "audit", Label = "رویدادنگار ممیزی", Noun = "رویداد ممیزی", Group = "admin",
+            Description = "رویدادهای امنیتی و تغییرات (فقط ممیزان).",
+            Synonyms = ["ممیزی", "رویدادنگار", "لاگ", "رویداد امنیتی", "گزارش ممیزی"],
+            From = "core.audit_log g",
+            DefaultTime = "at", MeField = "actor",
+            ScopeOf = (sc, _, ct) => GlobalScope(sc, "true", g => g.Has(Perm.ViewAuditLog), g => g.Has(Perm.ViewAuditLog), ct),
+            Fields =
+            [
+                Date("at", "زمان", "g.at", ["تاریخ"]),
+                Ref(FieldType.User, "actor", "کاربر", "g.actor_id", ["انجام دهنده", "شخص"]),
+                Text("action", "عملیات", "g.action", ["رویداد", "نوع رویداد"]),
+                Text("area", "حوزه", "split_part(g.action, '.', 1)", ["بخش"]),
+                Text("objectType", "نوع مورد", "g.object_type"),
+                Ref(FieldType.Workspace, "workspace", "فضای کاری", "g.workspace_id"),
+                Text("ip", "نشانی IP", "g.ip", ["ip", "آی پی"], hc: true),
+            ],
+        },
+        new()
+        {
+            Key = "aiUsage", Label = "مصرف هوش مصنوعی", Noun = "درخواست هوش مصنوعی", Group = "admin",
+            Description = "هر فراخوانی مدل‌های هوش مصنوعی یک ردیف است (فقط مدیران هوش مصنوعی).",
+            Synonyms = ["هوش مصنوعی", "مصرف مدل", "مصرف توکن", "توکن", "ai"],
+            From = "ai.usage x",
+            DefaultTime = "at", MeField = "user", DefaultMeasureField = "tokens",
+            ScopeOf = (sc, _, ct) => GlobalScope(sc, "true", g => g.Has(Perm.ManageAi) || g.Has(Perm.ViewSystemHealth), g => g.Has(Perm.ManageAi), ct),
+            Fields =
+            [
+                Date("at", "زمان", "x.at", ["تاریخ"]),
+                Ref(FieldType.User, "user", "کاربر", "x.user_id", ["شخص"]),
+                Text("feature", "قابلیت", "x.feature", ["کاربرد"]),
+                Text("provider", "ارائه‌دهنده", "x.provider"),
+                Text("model", "مدل", "x.model"),
+                Select("priority", "اولویت", "x.priority", AiPriorities),
+                Select("status", "وضعیت", "x.status", AiStatus),
+                Num("queueSeconds", "زمان انتظار در صف", "x.queue_ms / 1000.0", "seconds", "ثانیه", ["انتظار", "صف"]),
+                Num("durationSeconds", "مدت پاسخ", "x.duration_ms / 1000.0", "seconds", "ثانیه", ["مدت", "زمان پاسخ"]),
+                Num("tokensIn", "توکن ورودی", "x.tokens_in::numeric", "integer"),
+                Num("tokensOut", "توکن خروجی", "x.tokens_out::numeric", "integer"),
+                Num("tokens", "توکن", "(coalesce(x.tokens_in, 0) + coalesce(x.tokens_out, 0))::numeric", "integer", syn: ["مصرف توکن", "کل توکن"]),
+            ],
+        },
+    ];
+
+    // ------------------------------------------------------------------------------------------ scopes
+    private static async Task<Scope> GlobalScope(ScopeContext sc, string predicate, Func<Perm, bool> visible, Func<Perm, bool> sensitive, CancellationToken ct)
+    {
+        var g = await sc.Global(ct);
+        if (!sc.IsSystem && !visible(g)) return Scope.Hidden;
+        return new Scope { Predicate = predicate, ViewSensitive = sc.IsSystem || sensitive(g) };
+    }
+
+    /// <summary>Instance fields that access row filters (on a process securable) may name.</summary>
+    public static (string Sql, FieldKind Kind)? InstanceRowField(string name)
+    {
+        switch (name)
+        {
+            case "initiatorId" or "initiator_id" or "initiator": return ("i.initiator_id", FieldKind.Uuid);
+            case "orgUnitId" or "org_unit_id" or "orgUnit": return ("i.org_unit_id", FieldKind.Uuid);
+            case "status": return ("i.status", FieldKind.Text);
+            case "slaStatus" or "sla_status": return ("i.sla_status", FieldKind.Text);
+            case "priority": return ("i.priority::numeric", FieldKind.Number);
+            case "startedAt" or "started_at": return ("i.started_at", FieldKind.Date);
+            case "businessKey" or "business_key": return ("i.business_key", FieldKind.Text);
+            case "number": return ("i.number", FieldKind.Text);
+            case "title": return ("i.title", FieldKind.Text);
+        }
+        var key = name.StartsWith("variables.", StringComparison.Ordinal) ? name["variables.".Length..] : name;
+        return SafeKey(key) ? ($"(i.variables->>{Lit(key)})", FieldKind.Text) : null;
+    }
+
+    /// <summary>
+    /// Instances a person may see: every instance of processes they monitor (or the rows their monitor row
+    /// filters allow), instances with their own ACL that grants them reading, and cases they take part in
+    /// (initiator, assignee, candidate by user/group/unit/role, completer, delegate of the assignee).
+    /// The predicate is over alias <c>i</c> (bpm.instances).
+    /// </summary>
+    public static async Task<Scope> ProcessScope(ScopeContext sc, CancellationToken ct)
+    {
+        if (await sc.SeesEverything(ct)) return new Scope { Predicate = "true" };
+        var p = await sc.Principals(ct);
+        if (p is null || !p.Active) return Scope.Hidden;
+        var ps = new SqlParams("sp");
+        var parts = new List<string>();
+        var monitorAll = new List<Guid>();
+        var ctx = await sc.Condition(ct);
+        var procs = await sc.Db.Query<(Guid Id, Guid SecurableId)>("select id, securable_id from bpm.processes where deleted_at is null", ct: ct);
+        var n = 0;
+        foreach (var (id, sec) in procs)
+        {
+            var rows = await sc.Rows(sec, Perm.MonitorInstances, ct);
+            if (!rows.Allowed) continue;
+            if (rows.All) { monitorAll.Add(id); continue; }
+            var dp = new DynamicParameters();
+            var compiler = new ConditionSql(InstanceRowField, ctx, dp, $"spf{n++}_");
+            var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
+            ps.Merge(dp);
+            parts.Add($"(i.securable_id is null and i.process_id = {ps.Add(id)} and ({filter}))");
+        }
+        if (monitorAll.Count > 0) parts.Insert(0, $"(i.securable_id is null and i.process_id = any({ps.Add(monitorAll.ToArray())}))");
+        var acls = await sc.ViewAcls(ct);
+        if (acls.Count > 0)
+            parts.Add($"(i.securable_id is not null and exists (select 1 from iam.securables s where s.id = i.securable_id and s.acl_id = any({ps.Add(acls.ToArray())})))");
+
+        var me = ps.Add(p.UserId);
+        var groups = ps.Add(p.Groups.ToArray());
+        var units = ps.Add(p.OrgUnitId is { } u ? new[] { u } : Array.Empty<Guid>());
+        var task = $"t.assignee_id = {me} or t.completed_by = {me} or t.delegated_from = {me} or {me} = any(t.candidate_users) " +
+                   $"or t.candidate_groups && {groups} or t.candidate_units && {units} " +
+                   $"or t.assignee_id in (select dl.from_user from iam.delegations dl where dl.to_user = {me} and dl.revoked_at is null and now() between dl.valid_from and dl.valid_to)";
+        if (p.Roles.Count > 0)
+        {
+            var any = ps.Add(p.Roles.Where(r => r.UnitId is null).Select(r => r.RoleId.ToString()).Distinct().ToArray());
+            var pairs = ps.Add(p.Roles.Where(r => r.UnitId is not null).Select(r => $"{r.RoleId}:{r.UnitId}")
+                .Concat(p.Roles.Select(r => $"{r.RoleId}:*")).Distinct().ToArray());
+            task += " or exists (select 1 from jsonb_array_elements(case when jsonb_typeof(t.candidate_roles) = 'array' then t.candidate_roles else '[]'::jsonb end) cr " +
+                    $"where (cr->>'roleId') = any({any}) or ((cr->>'roleId') || ':' || coalesce(cr->>'unitId', '*')) = any({pairs}))";
+        }
+        parts.Add($"(i.initiator_id = {me} or i.id in (select t.instance_id from bpm.tasks t where {task}))");
+        return new Scope { Predicate = "(" + string.Join(" or ", parts) + ")", Args = ps.Values };
+    }
+
+    /// <summary>Document fields that access row filters (on a library securable) may name.</summary>
+    public static (string Sql, FieldKind Kind)? DocumentRowField(string name)
+    {
+        switch (name)
+        {
+            case "createdBy" or "created_by": return ("d.created_by", FieldKind.Uuid);
+            case "status": return ("d.status", FieldKind.Text);
+            case "name": return ("d.name", FieldKind.Text);
+            case "title": return ("d.title", FieldKind.Text);
+            case "tags": return ("d.tags", FieldKind.TextArray);
+            case "contentType" or "content_type": return ("d.content_type", FieldKind.Text);
+            case "createdAt" or "created_at": return ("d.created_at", FieldKind.Date);
+            case "folderId" or "folder_id": return ("d.folder_id", FieldKind.Uuid);
+        }
+        var key = name.StartsWith("metadata.", StringComparison.Ordinal) ? name["metadata.".Length..] : name;
+        return SafeKey(key) ? ($"(d.metadata->>{Lit(key)})", FieldKind.Text) : null;
+    }
+
+    /// <summary>
+    /// Documents a person may see: in libraries they read (all rows or their row filters), drafts only where they
+    /// edit or approve (or their own), and documents/folders with unique permissions through their ACL.
+    /// Predicate over aliases <c>d</c> (docs.documents) and <c>ds.sec</c> (the effective item securable).
+    /// </summary>
+    public static async Task<Scope> DocumentScope(ScopeContext sc, CancellationToken ct)
+    {
+        const string live = "d.deleted_at is null";
+        if (await sc.SeesEverything(ct)) return new Scope { Predicate = live };
+        var p = await sc.Principals(ct);
+        if (p is null || !p.Active) return Scope.Hidden;
+        var ps = new SqlParams("sd");
+        var me = ps.Add(p.UserId);
+        var ctx = await sc.Condition(ct);
+        var libs = await sc.Db.Query<(Guid Id, Guid SecurableId)>("select id, securable_id from docs.libraries where deleted_at is null", ct: ct);
+        var all = new List<Guid>();
+        var published = new List<Guid>();
+        var parts = new List<string>();
+        var n = 0;
+        var publishedOrMine = $"(d.status = 'published' or d.created_by = {me})";
+        foreach (var (id, sec) in libs)
+        {
+            var rows = await sc.Rows(sec, Perm.ViewItems, ct);
+            if (!rows.Allowed) continue;
+            var eff = await sc.Effective(sec, ct);
+            var drafts = eff.Has(Perm.EditItems) || eff.Has(Perm.ApproveItems);
+            if (rows.All) { (drafts ? all : published).Add(id); continue; }
+            var dp = new DynamicParameters();
+            var compiler = new ConditionSql(DocumentRowField, ctx, dp, $"sdf{n++}_");
+            var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
+            ps.Merge(dp);
+            parts.Add($"(d.library_id = {ps.Add(id)} and ({filter}){(drafts ? "" : " and " + publishedOrMine)})");
+        }
+        if (all.Count > 0) parts.Insert(0, $"d.library_id = any({ps.Add(all.ToArray())})");
+        if (published.Count > 0) parts.Add($"(d.library_id = any({ps.Add(published.ToArray())}) and {publishedOrMine})");
+        var container = parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
+        var acls = await sc.ViewAcls(ct);
+        var item = acls.Count == 0 ? "false"
+            : $"exists (select 1 from iam.securables s where s.id = ds.sec and s.acl_id = any({ps.Add(acls.ToArray())}))";
+        return new Scope { Predicate = $"{live} and ((ds.sec is null and {container}) or (ds.sec is not null and {item}))", Args = ps.Values };
+    }
+
+    public static JsonObject? AsObject(JsonNode? n) => n as JsonObject;
+}

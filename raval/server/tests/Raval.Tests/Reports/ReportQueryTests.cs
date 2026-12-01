@@ -1,0 +1,265 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Modules.Reports;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Reports;
+
+/// <summary>A test app with the report seed, shared by the tests of one class.</summary>
+public sealed class ReportsFixture : IAsyncLifetime
+{
+    public TestApp App { get; } = new();
+    public ReportSeed Seed { get; private set; } = null!;
+
+    public async Task InitializeAsync()
+    {
+        await App.InitializeAsync();
+        Seed = await ReportSeed.Create(App);
+    }
+
+    public Task DisposeAsync() => App.DisposeAsync();
+
+    public ReportEngine Engine => App.Services.GetRequiredService<ReportEngine>();
+
+    public Task<QueryResult> Run(Guid user, QuerySpec spec) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec);
+
+    public static QuerySpec Spec(string dataset, string? dim = null, string agg = "count", string? field = null, string? bucket = null) => new()
+    {
+        Dataset = dataset,
+        Dimensions = dim is null ? [] : [new DimensionSpec { Field = dim, Bucket = bucket }],
+        Measures = [new MeasureSpec { Agg = agg, Field = field }],
+    };
+}
+
+public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
+{
+    private ReportSeed S => fx.Seed;
+    private static decimal N(JsonNode? n) => ReportEngine.Num(n) ?? 0;
+    private static Dictionary<string, decimal> ByKey(QueryResult r, string m = "m0") =>
+        r.Rows.Where(x => x["isOther"] is null).ToDictionary(x => x["d0"]?.ToString() ?? "", x => N(x[m]));
+
+    [DbFact]
+    public async Task CountsAndSumsMatchTheRecords()
+    {
+        var r = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "branch"));
+        var expected = S.Records.GroupBy(x => x.Branch).ToDictionary(g => g.Key, g => (decimal)g.Count());
+        Assert.Equal(expected, ByKey(r));
+        Assert.Equal(180, N(r.Totals!["m0"]));
+        Assert.Equal("تهران", r.Rows.First(x => x["d0"]!.ToString() == "tehran")["d0Label"]!.ToString());
+
+        // amounts typed with Persian digits and separators are read as numbers too
+        var sum = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "loanType", "sum", "amount"));
+        var expectedSum = S.Records.GroupBy(x => x.LoanType).ToDictionary(g => g.Key, g => g.Sum(x => x.Amount));
+        Assert.Equal(expectedSum, ByKey(sum));
+        Assert.Equal(S.Records.Sum(x => x.Amount), N(sum.Totals!["m0"]));
+
+        var avg = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, null, "avg", "amount"));
+        Assert.Equal(Math.Round(S.Records.Average(x => x.Amount), 2), Math.Round(N(avg.Rows[0]["m0"]), 2));
+
+        var median = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, null, "median", "amount"));
+        var sorted = S.Records.Select(x => (double)x.Amount).OrderBy(x => x).ToList();
+        Assert.Equal((sorted[89] + sorted[90]) / 2, (double)N(median.Rows[0]["m0"]), 3);
+
+        // yes/no fields: count of «yes» and the rate
+        var vip = await fx.Run(S.Admin, new QuerySpec { Dataset = ReportSeed.Dataset, Measures = [new() { Agg = "count", Field = "vip" }, new() { Agg = "avg", Field = "vip" }] });
+        Assert.Equal(S.Records.Count(x => x.Vip), N(vip.Rows[0]["m0"]));
+        Assert.Equal((double)S.Records.Count(x => x.Vip) / S.Records.Count, (double)N(vip.Rows[0]["m1"]), 4);
+        Assert.Equal("percent", vip.Columns[1].Format);
+    }
+
+    [DbFact]
+    public async Task JalaliMonthBucketsAreTehranMonthsWithGapsFilled()
+    {
+        var spec = ReportsFixture.Spec(ReportSeed.Dataset, "createdAt", bucket: "jalali_month");
+        spec.TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 12, Unit = "month" };
+        var r = await fx.Run(S.Admin, spec);
+        var period = Periods.Resolve(spec.TimeRange, DateTime.UtcNow)!;
+        var expected = S.Records.Where(x => x.CreatedAt >= period.From && x.CreatedAt < period.To)
+            .GroupBy(x => { var (y, m, _) = Jalali.Parts(x.CreatedAt); return $"{y:0000}-{m:00}"; })
+            .ToDictionary(g => g.Key, g => (decimal)g.Count());
+        var got = ByKey(r);
+        Assert.Equal(12, got.Count); // every month of the period, empty ones as zero
+        foreach (var (k, v) in got) Assert.Equal(expected.GetValueOrDefault(k), v);
+        var (cy, cm, _) = Jalali.Parts(DateTime.UtcNow);
+        var last = r.Rows[^1];
+        Assert.Equal($"{cy:0000}-{cm:00}", last["d0"]!.ToString());
+        Assert.Equal($"{Jalali.MonthNames[cm - 1]} {PersianText.ToPersianDigits(cy.ToString())}", last["d0Label"]!.ToString());
+
+        // weekdays (0 = Saturday) and days match the in-memory Jalali calendar
+        var wd = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "createdAt", bucket: "weekday"));
+        var expectedWd = S.Records.GroupBy(x => ((int)Jalali.ToTehran(x.CreatedAt).DayOfWeek + 1) % 7).ToDictionary(g => g.Key.ToString(), g => (decimal)g.Count());
+        Assert.Equal(expectedWd, ByKey(wd));
+        var day = await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "requestDate", bucket: "day"));
+        var expectedDay = S.Records.GroupBy(x => { var (y, m, d) = Jalali.Parts(x.CreatedAt); return $"{y:0000}-{m:00}-{d:00}"; }).ToDictionary(g => g.Key, g => (decimal)g.Count());
+        Assert.All(expectedDay, kv => Assert.Equal(kv.Value, ByKey(day).GetValueOrDefault(kv.Key)));
+    }
+
+    [DbFact]
+    public async Task RowSecurityTrimsEveryNumber()
+    {
+        var spec = ReportsFixture.Spec(ReportSeed.Dataset, "branch", "sum", "amount");
+        // row filter branch = tehran (the shared record has its own ACL and is not theirs)
+        var tehran = await fx.Run(S.TehranReader, spec);
+        var expected = S.Records.Where(x => x.Branch == "tehran" && !x.Shared).ToList();
+        Assert.Equal(["tehran"], ByKey(tehran).Keys.ToArray());
+        Assert.Equal(expected.Sum(x => x.Amount), N(tehran.Totals!["m0"]));
+
+        // the outsider reads exactly the one record shared with them item-level
+        var outsider = await fx.Run(S.Outsider, ReportsFixture.Spec(ReportSeed.Dataset));
+        Assert.Equal(1, N(outsider.Rows[0]["m0"]));
+
+        // people who may only submit see their own submissions
+        var mine = await fx.Run(S.Submitter, ReportsFixture.Spec(ReportSeed.Dataset));
+        Assert.Equal(S.Records.Count(x => x.CreatedBy == S.Submitter), N(mine.Rows[0]["m0"]));
+
+        // no access at all: the dataset does not exist for them
+        var e = await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Nobody, ReportsFixture.Spec(ReportSeed.Dataset)));
+        Assert.Equal(404, e.Status);
+        var catalog = fx.App.Services.GetRequiredService<Catalog>();
+        var visible = await catalog.Visible(fx.Engine.Context(ReportSeed.Who(S.Nobody)));
+        Assert.DoesNotContain(visible, v => v.Dataset.Key == ReportSeed.Dataset);
+        Assert.DoesNotContain(visible, v => v.Dataset.Key is "audit" or "aiUsage");
+        var adminVisible = await catalog.Visible(fx.Engine.Context(ReportSeed.Who(S.Admin)));
+        Assert.Contains(adminVisible, v => v.Dataset.Key == "audit");
+
+        // processes: monitors see every case, participants only theirs
+        var all = await fx.Run(S.Monitor, ReportsFixture.Spec("instances"));
+        Assert.Equal(48, N(all.Rows[0]["m0"]));
+        var clerk2 = await fx.Run(S.Clerk2, ReportsFixture.Spec("instances"));
+        Assert.Equal(S.Instances.Count(i => i.Variant is "reject" or "deviate" or "open"), N(clerk2.Rows[0]["m0"]));
+        var clerk1 = await fx.Run(S.Clerk1, ReportsFixture.Spec("instances"));
+        Assert.Equal(S.Instances.Count(i => i.Initiator == S.Clerk1 || i.Variant is "approve" or "rework" or "open"), N(clerk1.Rows[0]["m0"]));
+        var reader = await fx.Run(S.TehranReader, ReportsFixture.Spec("tasks"));
+        Assert.Equal(0, N(reader.Rows[0]["m0"]));
+    }
+
+    [DbFact]
+    public async Task SensitiveFieldsAreMaskedAndProtected()
+    {
+        var spec = new QuerySpec { Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "number" }, new() { Field = "nationalCode" }], Limit = 5 };
+        var masked = await fx.Run(S.Analyst, spec);
+        Assert.All(masked.Rows, r => Assert.StartsWith("••••", r["d1"]!.ToString()));
+        Assert.True(masked.Columns[1].Masked);
+        var raw = await fx.Run(S.Admin, spec);
+        Assert.All(raw.Rows, r => Assert.Matches("^00\\d{8}$", r["d1"]!.ToString()));
+
+        // grouping by the masked value never reveals more than the mask; filters and value aggregations are refused
+        var bad = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Measures = [new() { Agg = "count" }],
+            Filters = JsonNode.Parse("""{"field":"nationalCode","op":"startsWith","value":"0000"}"""),
+        };
+        var e = await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Analyst, bad));
+        Assert.Equal(422, e.Status);
+        var distinct = new QuerySpec { Dataset = ReportSeed.Dataset, Measures = [new() { Agg = "count_distinct", Field = "nationalCode" }] };
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Analyst, distinct))).Status);
+        Assert.Equal(180, N((await fx.Run(S.Admin, distinct)).Rows[0]["m0"]));
+    }
+
+    [DbFact]
+    public async Task InjectionAttemptsNeverReachSql()
+    {
+        // identifiers come only from the catalogue
+        foreach (var field in new[] { "amount'); drop table forms.records; --", "data->>'amount'", "r.created_by", "1;select 1" })
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, field)));
+            Assert.Equal(422, e.Status);
+        }
+        var bucket = ReportsFixture.Spec(ReportSeed.Dataset, "createdAt", bucket: "day); drop table x; --");
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, bucket))).Status);
+        var sort = ReportsFixture.Spec(ReportSeed.Dataset, "branch");
+        sort.Sort = [new SortSpec { By = "1; drop table forms.records", Dir = "desc" }];
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, sort))).Status);
+        Assert.Equal(404, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, ReportsFixture.Spec("forms.records r; --")))).Status);
+
+        // values are parameters: they match nothing instead of running
+        var value = ReportsFixture.Spec(ReportSeed.Dataset);
+        value.Filters = JsonNode.Parse("""{"any":[{"field":"branch","op":"eq","value":"x'); delete from forms.records; --"},{"field":"applicantName","op":"contains","value":"' or 1=1 --"}]}""");
+        var r = await fx.Run(S.Admin, value);
+        Assert.Equal(0, N(r.Rows[0]["m0"]));
+        Assert.Equal(180, N((await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset))).Rows[0]["m0"]));
+
+        // the compiled SQL never contains the value text
+        var (ds, scope) = await fx.Engine.Resolve(fx.Engine.Context(ReportSeed.Who(S.Admin)), ReportSeed.Dataset);
+        var q = QueryCompiler.Compile(ds, value, scope, new Raval.Core.Conditions.ConditionContext(), null, 1000);
+        Assert.DoesNotContain("delete from forms.records", q.Sql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("1=1", q.Sql);
+        Assert.Contains(q.Params.Values.Values, v => v is string sv && sv.Contains("delete from forms.records"));
+    }
+
+    [DbFact]
+    public async Task TimeRangesCompareAndOthers()
+    {
+        var now = DateTime.UtcNow;
+        var spec = ReportsFixture.Spec(ReportSeed.Dataset);
+        spec.TimeRange = new TimeRangeSpec { Preset = "last_30_days" };
+        spec.Compare = "previous_period";
+        var r = await fx.Run(S.Admin, spec);
+        var p = Periods.Resolve(spec.TimeRange, now)!;
+        var prev = Periods.Previous(p, "previous_period");
+        var cur = S.Records.Count(x => x.CreatedAt >= p.From && x.CreatedAt < p.To);
+        var before = S.Records.Count(x => x.CreatedAt >= prev.From && x.CreatedAt < prev.To);
+        Assert.Equal(cur, N(r.Rows[0]["m0"]));
+        Assert.Equal(before, N(r.Rows[0]["m0Prev"]));
+        Assert.NotNull(r.ComparePeriod);
+
+        // Jalali custom range with Persian digits
+        var custom = ReportsFixture.Spec(ReportSeed.Dataset);
+        var from = Jalali.Parts(now.AddDays(-100));
+        var to = Jalali.Parts(now.AddDays(-50));
+        custom.TimeRange = new TimeRangeSpec { Preset = "custom", From = PersianText.ToPersianDigits($"{from.Year}/{from.Month:00}/{from.Day:00}"), To = $"{to.Year}/{to.Month:00}/{to.Day:00}" };
+        var cp = Periods.Resolve(custom.TimeRange, now)!;
+        Assert.Equal(S.Records.Count(x => x.CreatedAt >= cp.From && x.CreatedAt < cp.To), N((await fx.Run(S.Admin, custom)).Rows[0]["m0"]));
+
+        // top 2 branches + «سایر» with the rest
+        var top = ReportsFixture.Spec(ReportSeed.Dataset, "branch");
+        top.Limit = 2;
+        top.Others = true;
+        var t = await fx.Run(S.Admin, top);
+        Assert.True(t.Truncated);
+        Assert.Equal(3, t.Rows.Count);
+        Assert.Equal("سایر", t.Rows[^1]["d0Label"]!.ToString());
+        Assert.Equal(180, t.Rows.Sum(x => N(x["m0"])));
+
+        // comparison by category: previous year aligned on the same branches
+        var byBranch = ReportsFixture.Spec(ReportSeed.Dataset, "branch");
+        byBranch.TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 3, Unit = "month" };
+        byBranch.Compare = "previous_period";
+        var bb = await fx.Run(S.Admin, byBranch);
+        var bp = Periods.Previous(Periods.Resolve(byBranch.TimeRange, now)!, "previous_period");
+        foreach (var row in bb.Rows)
+            Assert.Equal(S.Records.Count(x => x.Branch == row["d0"]!.ToString() && x.CreatedAt >= bp.From && x.CreatedAt < bp.To), N(row["m0Prev"]));
+    }
+
+    [DbFact]
+    public async Task ProcessDatasetsMeasureDurationsAndCache()
+    {
+        var spec = new QuerySpec { Dataset = "instances", Dimensions = [new() { Field = "status" }], Measures = [new() { Agg = "count" }, new() { Agg = "avg", Field = "durationHours" }] };
+        var r = await fx.Run(S.Monitor, spec);
+        var completed = r.Rows.First(x => x["d0"]!.ToString() == "completed");
+        Assert.Equal(S.Instances.Count(i => i.Status == "completed"), N(completed["m0"]));
+        Assert.Equal("پایان‌یافته", completed["d0Label"]!.ToString());
+        Assert.True(N(completed["m1"]) > 0);
+        Assert.False(r.Cached);
+        var again = await fx.Run(S.Monitor, spec);
+        Assert.True(again.Cached);
+
+        var tasks = new QuerySpec { Dataset = "tasks", Dimensions = [new() { Field = "assignee" }], Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse("""{"field":"status","op":"eq","value":"open"}""") };
+        var open = await fx.Run(S.Monitor, tasks);
+        Assert.Single(open.Rows);
+        Assert.Equal("مریم احمدی", open.Rows[0]["d0Label"]!.ToString());
+        Assert.Equal(S.Instances.Count(i => i.Variant == "open"), N(open.Rows[0]["m0"]));
+
+        // «my tasks»: isMe on the assignee
+        var mine = new QuerySpec { Dataset = "tasks", Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse("""{"field":"assignee","op":"isMe"}""") };
+        var clerk1Tasks = await fx.Run(S.Clerk1, mine);
+        Assert.Equal(S.Instances.Sum(i => i.Variant switch { "approve" => 1, "rework" => 2, _ => 0 }), N(clerk1Tasks.Rows[0]["m0"]));
+
+        // listing rows (no measures)
+        var list = await fx.Run(S.Monitor, new QuerySpec { Dataset = "instances", Dimensions = [new() { Field = "number" }, new() { Field = "startedAt" }], Limit = 3 });
+        Assert.Equal(3, list.Rows.Count);
+        Assert.True(list.Truncated);
+    }
+}

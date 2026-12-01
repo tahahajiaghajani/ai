@@ -1,0 +1,402 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using Dapper;
+using Raval.Core.Conditions;
+using Raval.Core.Http;
+
+namespace Raval.Modules.Reports;
+
+// ------------------------------------------------------------------------------------------------ query spec
+/// <summary>
+/// A report question as data (never SQL): dataset, dimensions (with Jalali buckets), measures, filters in the
+/// shared condition language, time range, sort, limit and an optional comparison with the previous period.
+/// </summary>
+public sealed class QuerySpec
+{
+    public string Dataset { get; set; } = "";
+    public List<DimensionSpec> Dimensions { get; set; } = [];
+    public List<MeasureSpec> Measures { get; set; } = [];
+    public JsonNode? Filters { get; set; }
+    public TimeRangeSpec? TimeRange { get; set; }
+    public List<SortSpec> Sort { get; set; } = [];
+    public int? Limit { get; set; }
+    /// <summary>previous_period | previous_year</summary>
+    public string? Compare { get; set; }
+    /// <summary>When the limit cuts categories off, add a «سایر» row with the rest (count and sum only).</summary>
+    public bool Others { get; set; }
+    /// <summary>Preferred chart type (the advisor's choice otherwise).</summary>
+    public string? Chart { get; set; }
+
+    public QuerySpec Clone() => JsonSerializer.Deserialize<QuerySpec>(JsonSerializer.Serialize(this, Json.Options), Json.Options)!;
+    public JsonNode ToJson() => JsonSerializer.SerializeToNode(this, Json.Options)!;
+    public static QuerySpec? From(JsonNode? n) => n is null ? null : n.Deserialize<QuerySpec>(Json.Options);
+}
+
+public sealed class DimensionSpec
+{
+    public string Field { get; set; } = "";
+    public string? Bucket { get; set; }
+    public string? Label { get; set; }
+}
+
+public sealed class MeasureSpec
+{
+    public string? Field { get; set; }
+    public string Agg { get; set; } = "count";
+    public string? Label { get; set; }
+}
+
+public sealed class TimeRangeSpec
+{
+    /// <summary>Date field (default: the dataset's default time field).</summary>
+    public string? Field { get; set; }
+    public string? Preset { get; set; }
+    public int? Last { get; set; }
+    /// <summary>day | week | month | year (with <see cref="Last"/>)</summary>
+    public string? Unit { get; set; }
+    public string? From { get; set; }
+    public string? To { get; set; }
+    public int? JalaliYear { get; set; }
+    public int? JalaliMonth { get; set; }
+    public int? JalaliQuarter { get; set; }
+}
+
+public sealed class SortSpec
+{
+    /// <summary>d0, m1, a field key, or "count"</summary>
+    public string By { get; set; } = "";
+    public string Dir { get; set; } = "desc";
+}
+
+// ------------------------------------------------------------------------------------------------ aggregations
+public static class Aggregations
+{
+    public static readonly string[] All = ["count", "count_distinct", "sum", "avg", "min", "max", "median", "p90"];
+
+    public static string Name(string agg) => agg switch
+    {
+        "count" => "تعداد", "count_distinct" => "تعداد یکتا", "sum" => "مجموع", "avg" => "میانگین", "min" => "کمینه",
+        "max" => "بیشینه", "median" => "میانه", "p90" => "صدک ۹۰", _ => agg,
+    };
+
+    /// <summary>Aggregations a field allows (masked sensitive fields: count only, so no value is revealed).</summary>
+    public static string[] For(FieldDef? f, bool masked)
+    {
+        if (f is null) return ["count"];
+        if (masked) return ["count"];
+        return f.Type switch
+        {
+            FieldType.Number => All,
+            FieldType.Date => ["count", "count_distinct", "min", "max"],
+            FieldType.Bool => ["count", "sum", "avg"],
+            FieldType.Multi => ["count"],
+            _ => ["count", "count_distinct"],
+        };
+    }
+
+    /// <summary>Values of groups add up to the total (zero-filled gaps, «سایر» rows).</summary>
+    public static bool Additive(string agg) => agg is "count" or "sum";
+}
+
+// ------------------------------------------------------------------------------------------------ result columns
+public sealed class ResultColumn
+{
+    public string Key { get; init; } = "";
+    public string Label { get; init; } = "";
+    /// <summary>dimension | measure</summary>
+    public string Role { get; init; } = "dimension";
+    public string Type { get; init; } = "text";
+    public string? Field { get; init; }
+    public string? Bucket { get; init; }
+    public string? Agg { get; init; }
+    public string? Format { get; init; }
+    public string? Unit { get; init; }
+    public bool Masked { get; init; }
+    [JsonIgnore] public FieldDef? Def { get; init; }
+}
+
+public sealed class CompiledQuery
+{
+    public required string Sql { get; init; }
+    public required SqlParams Params { get; init; }
+    public required List<ResultColumn> Columns { get; init; }
+    /// <summary>Rows wanted; the SQL fetches one more to know whether the result was cut.</summary>
+    public required int Limit { get; init; }
+
+    /// <summary>SQL text + parameter values: identical keys return identical rows, so people with the same access share entries.</summary>
+    public string CacheKey
+    {
+        get
+        {
+            var sb = new StringBuilder(Sql).Append('\n');
+            foreach (var (k, v) in Params.Values.OrderBy(x => x.Key, StringComparer.Ordinal))
+                sb.Append(k).Append('=').Append(JsonSerializer.Serialize(v, Json.Options)).Append('\n');
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+        }
+    }
+}
+
+/// <summary>
+/// Compiles a <see cref="QuerySpec"/> to parameterised SQL. Identifiers (expressions) come only from the
+/// dataset's field definitions; every value — filters, periods, scope ids — is a parameter. The dataset's row
+/// scope is always ANDed in.
+/// </summary>
+public static class QueryCompiler
+{
+    public const int MaxDimensions = 3;
+    public const int MaxMeasures = 8;
+    public static readonly string[] CompareModes = ["previous_period", "previous_year"];
+
+    public static bool Masked(FieldDef f, Scope s) => f.Sensitive && !s.ViewSensitive;
+
+    /// <summary>Checks a spec against the dataset; throws 422 with Persian messages.</summary>
+    public static void Validate(DatasetDef ds, QuerySpec spec, Scope scope, int maxRows)
+    {
+        var errors = Errors(ds, spec, scope, maxRows);
+        if (errors.Count > 0)
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["spec"] = [.. errors] }, "تعریف گزارش کامل یا درست نیست.");
+    }
+
+    public static List<string> Errors(DatasetDef ds, QuerySpec spec, Scope scope, int maxRows)
+    {
+        var e = new List<string>();
+        if (spec.Dimensions.Count > MaxDimensions) e.Add($"حداکثر {Periods.Fa(MaxDimensions)} بُعد مجاز است.");
+        if (spec.Measures.Count > MaxMeasures) e.Add($"حداکثر {Periods.Fa(MaxMeasures)} سنجه مجاز است.");
+        if (spec.Dimensions.Count == 0 && spec.Measures.Count == 0) e.Add("دست‌کم یک سنجه یا یک ستون لازم است.");
+        var raw = spec.Measures.Count == 0;
+        var multi = 0;
+        foreach (var d in spec.Dimensions)
+        {
+            var f = ds.Field(d.Field);
+            if (f is null) { e.Add($"فیلد «{d.Field}» در «{ds.Label}» وجود ندارد."); continue; }
+            if (f.Type == FieldType.Multi) multi++;
+            if (d.Bucket is not null)
+            {
+                if (!f.IsTime) e.Add($"تفکیک زمانی فقط برای فیلدهای تاریخ است («{f.Label}»).");
+                else if (!Buckets.All.Contains(d.Bucket)) e.Add($"تفکیک زمانی «{d.Bucket}» شناخته نیست.");
+            }
+            else if (!raw && !f.Dimension && !f.IsTime) e.Add($"«{f.Label}» برای گروه‌بندی مناسب نیست؛ آن را سنجه کنید.");
+        }
+        if (multi > 1) e.Add("فقط یک فیلد چندمقداری را می‌توان بُعد کرد.");
+        foreach (var m in spec.Measures)
+        {
+            if (!Aggregations.All.Contains(m.Agg)) { e.Add($"تجمیع «{m.Agg}» شناخته نیست."); continue; }
+            if (string.IsNullOrEmpty(m.Field))
+            {
+                if (m.Agg != "count") e.Add($"«{Aggregations.Name(m.Agg)}» به یک فیلد نیاز دارد.");
+                continue;
+            }
+            var f = ds.Field(m.Field);
+            if (f is null) { e.Add($"فیلد «{m.Field}» در «{ds.Label}» وجود ندارد."); continue; }
+            if (!Aggregations.For(f, Masked(f, scope)).Contains(m.Agg))
+                e.Add(Masked(f, scope)
+                    ? $"«{f.Label}» محرمانه است؛ فقط شمارش آن ممکن است."
+                    : $"«{Aggregations.Name(m.Agg)}» برای «{f.Label}» معنا ندارد.");
+        }
+        if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
+        {
+            foreach (var msg in Condition.Validate(spec.Filters, name =>
+                     name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal) || ds.Field(name) is not null))
+                e.Add(msg);
+            foreach (var name in FilterFields(spec.Filters))
+                if (ds.Field(name) is { } f && (Masked(f, scope) || !f.Filterable))
+                    e.Add(Masked(f, scope) ? $"فیلتر روی فیلد محرمانهٔ «{f.Label}» مجاز نیست." : $"«{f.Label}» قابل فیلتر نیست.");
+        }
+        if (spec.TimeRange is { } tr)
+        {
+            var key = tr.Field ?? ds.DefaultTime;
+            var f = ds.Field(key);
+            if (f is null || !f.IsTime) e.Add("فیلد بازهٔ زمانی باید یک فیلد تاریخ باشد.");
+            if (tr.Preset is not null && !Periods.Presets.Contains(tr.Preset)) e.Add($"بازهٔ زمانی «{tr.Preset}» شناخته نیست.");
+            if (tr.Unit is not null && tr.Unit is not ("day" or "week" or "month" or "year")) e.Add($"واحد زمانی «{tr.Unit}» شناخته نیست.");
+        }
+        if (spec.Compare is not null)
+        {
+            if (!CompareModes.Contains(spec.Compare)) e.Add($"مقایسهٔ «{spec.Compare}» شناخته نیست.");
+            else if (raw) e.Add("مقایسه با دورهٔ قبل فقط برای سنجه‌ها ممکن است.");
+            else if (spec.TimeRange is null || Periods.Resolve(spec.TimeRange, DateTime.UtcNow) is null) e.Add("برای مقایسه با دورهٔ قبل، بازهٔ زمانی لازم است.");
+        }
+        if (spec.Limit is < 1) e.Add("تعداد ردیف‌ها باید مثبت باشد.");
+        if (spec.Limit > maxRows) e.Add($"حداکثر {Periods.Fa(maxRows)} ردیف مجاز است.");
+        foreach (var s in spec.Sort)
+        {
+            if (s.Dir is not ("asc" or "desc")) e.Add("جهت مرتب‌سازی باید صعودی یا نزولی باشد.");
+            if (SortPosition(spec, s.By) is null) e.Add($"مرتب‌سازی بر اساس «{s.By}» ممکن نیست.");
+        }
+        return e;
+    }
+
+    /// <summary>Every field name a condition refers to.</summary>
+    public static IEnumerable<string> FilterFields(JsonNode? c)
+    {
+        if (c is not JsonObject o) yield break;
+        foreach (var key in new[] { "all", "any" })
+            if (o[key] is JsonArray a)
+                foreach (var x in a)
+                    foreach (var f in FilterFields(x)) yield return f;
+        if (o["not"] is JsonNode n)
+            foreach (var f in FilterFields(n)) yield return f;
+        if (o.Str("field") is { } name && !name.StartsWith("user.", StringComparison.Ordinal) && !name.StartsWith("env.", StringComparison.Ordinal))
+            yield return name;
+    }
+
+    /// <summary>1-based SELECT position a sort key refers to.</summary>
+    public static int? SortPosition(QuerySpec spec, string by)
+    {
+        var nd = spec.Dimensions.Count;
+        if (by.Length > 1 && (by[0] == 'd' || by[0] == 'm') && int.TryParse(by[1..], out var k))
+        {
+            if (by[0] == 'd' && k >= 0 && k < nd) return k + 1;
+            if (by[0] == 'm' && k >= 0 && k < spec.Measures.Count) return nd + k + 1;
+            return null;
+        }
+        var di = spec.Dimensions.FindIndex(d => d.Field == by);
+        if (di >= 0) return di + 1;
+        var mi = by == "count" ? spec.Measures.FindIndex(m => m.Agg == "count") : spec.Measures.FindIndex(m => m.Field == by);
+        return mi >= 0 ? nd + mi + 1 : null;
+    }
+
+    public static string DimensionLabel(FieldDef f, DimensionSpec d) =>
+        d.Label ?? (d.Bucket is null ? f.Label : $"{f.Label} ({Buckets.Name(d.Bucket)})");
+
+    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m)
+    {
+        if (!string.IsNullOrWhiteSpace(m.Label)) return m.Label!;
+        if (f is null) return $"تعداد {ds.Noun}";
+        return m.Agg switch
+        {
+            "count" => f.Type == FieldType.Bool ? $"تعداد «{f.Label}»" : $"تعداد {f.Label}",
+            "count_distinct" => $"تعداد یکتای {f.Label}",
+            "sum" => f.Type == FieldType.Bool ? $"تعداد «{f.Label}»" : $"مجموع {f.Label}",
+            "avg" => f.Type == FieldType.Bool ? $"درصد «{f.Label}»" : $"میانگین {f.Label}",
+            "min" => $"کمینهٔ {f.Label}",
+            "max" => $"بیشینهٔ {f.Label}",
+            "median" => $"میانهٔ {f.Label}",
+            "p90" => $"صدک ۹۰ {f.Label}",
+            _ => f.Label,
+        };
+    }
+
+    private static string MeasureFormat(FieldDef? f, string agg) => (f, agg) switch
+    {
+        (null, _) or (_, "count" or "count_distinct") => "integer",
+        ({ Type: FieldType.Bool }, "avg") => "percent",
+        ({ Type: FieldType.Bool }, _) => "integer",
+        ({ Type: FieldType.Date }, _) => "date",
+        ({ Format: "integer" }, "avg" or "median" or "p90") => "decimal",
+        _ => f.Format ?? "decimal",
+    };
+
+    private static string MeasureSql(FieldDef? f, string agg)
+    {
+        if (f is null) return "count(*)";
+        var x = f.Type == FieldType.Bool && agg is "sum" or "avg" ? $"({f.Sql})::int" : f.Sql;
+        return agg switch
+        {
+            "count" when f.Type == FieldType.Bool => $"count(*) filter (where {f.Sql})",
+            "count" when f.Type == FieldType.Multi => $"count(*) filter (where cardinality({f.Sql}) > 0)",
+            "count" => $"count({x})",
+            "count_distinct" => $"count(distinct {x})",
+            "sum" => $"sum({x})",
+            "avg" => $"avg({x})",
+            "min" => $"min({x})",
+            "max" => $"max({x})",
+            "median" => $"percentile_cont(0.5) within group (order by ({x})::double precision)",
+            "p90" => $"percentile_cont(0.9) within group (order by ({x})::double precision)",
+            _ => throw new ArgumentException(agg),
+        };
+    }
+
+    /// <summary>
+    /// SQL of a validated spec. <paramref name="grandTotal"/> drops the dimensions (one row of totals over the same
+    /// rows). <paramref name="period"/> is the resolved time range (or the previous period when comparing).
+    /// </summary>
+    public static CompiledQuery Compile(DatasetDef ds, QuerySpec spec, Scope scope, ConditionContext ctx, Period? period, int maxRows, bool grandTotal = false)
+    {
+        var ps = new SqlParams("q");
+        ps.Merge(scope.Args);
+        var select = new List<string>();
+        var joins = new List<string>();
+        var cols = new List<ResultColumn>();
+        var raw = spec.Measures.Count == 0;
+        var dims = grandTotal ? [] : spec.Dimensions;
+
+        for (var i = 0; i < dims.Count; i++)
+        {
+            var d = dims[i];
+            var f = ds.Field(d.Field)!;
+            var masked = Masked(f, scope);
+            string expr;
+            if (f.Type == FieldType.Multi)
+            {
+                joins.Add(f.ArrayIsJsonb ? $"left join lateral {f.ArraySql} mv{i} on true" : $"left join lateral unnest({f.ArraySql}) as mv{i}(v) on true");
+                expr = $"mv{i}.v";
+            }
+            else expr = f.Sql;
+            if (d.Bucket is { } b) expr = Buckets.Sql(b, expr);
+            else if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            select.Add($"{expr} as d{i}");
+            var type = d.Bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
+            cols.Add(new ResultColumn
+            {
+                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = masked ? "text" : type, Field = f.Key, Bucket = d.Bucket,
+                Format = d.Bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = d.Bucket is null ? f.Unit : null, Masked = masked, Def = f,
+            });
+        }
+        for (var j = 0; j < spec.Measures.Count; j++)
+        {
+            var m = spec.Measures[j];
+            var f = ds.Field(m.Field);
+            select.Add($"{MeasureSql(f, m.Agg)} as m{j}");
+            var format = MeasureFormat(f, m.Agg);
+            cols.Add(new ResultColumn
+            {
+                Key = $"m{j}", Label = MeasureLabel(ds, f, m), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
+                Format = format, Unit = m.Agg is "count" or "count_distinct" || f?.Type == FieldType.Bool ? null : f?.Unit, Def = f,
+            });
+        }
+
+        var where = new List<string> { "(" + scope.Predicate + ")" };
+        if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
+        {
+            var dp = new DynamicParameters();
+            var compiler = new ConditionSql(name => ds.Field(name) is { } f && f.Filterable && !Masked(f, scope) ? (f.Sql, f.Kind) : null, ctx, dp, "qf");
+            where.Add(compiler.Compile(spec.Filters));
+            ps.Merge(dp);
+        }
+        if (period is not null)
+        {
+            var tf = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
+            where.Add($"({tf.Sql}) >= {ps.Add(period.From)} and ({tf.Sql}) < {ps.Add(period.To)}");
+        }
+
+        var sql = new StringBuilder("select ").Append(string.Join(", ", select))
+            .Append(" from ").Append(ds.From);
+        foreach (var j in joins) sql.Append(' ').Append(j);
+        sql.Append(" where ").Append(string.Join(" and ", where));
+        if (!raw && dims.Count > 0) sql.Append(" group by ").Append(string.Join(", ", Enumerable.Range(1, dims.Count)));
+
+        var limit = grandTotal ? 1 : Math.Clamp(spec.Limit ?? (raw ? 500 : dims.Count == 0 ? 1 : 1000), 1, maxRows);
+        if (!grandTotal && (dims.Count > 0))
+        {
+            var order = new List<string>();
+            var used = new HashSet<int>();
+            foreach (var s in spec.Sort)
+                if (SortPosition(spec, s.By) is int pos && used.Add(pos)) order.Add($"{pos} {(s.Dir == "asc" ? "asc" : "desc")} nulls last");
+            if (order.Count == 0)
+            {
+                var timeDims = dims.Select((d, i) => (d, i)).Where(x => x.d.Bucket is not null).Select(x => x.i).ToList();
+                if (!raw && timeDims.Count == 0 && spec.Measures.Count > 0) { order.Add($"{dims.Count + 1} desc nulls last"); used.Add(dims.Count + 1); }
+                if (raw && timeDims.Count == 0 && dims.FindIndex(d => ds.Field(d.Field)?.IsTime == true) is var ti and >= 0) { order.Add($"{ti + 1} desc nulls last"); used.Add(ti + 1); }
+                foreach (var i in timeDims) if (used.Add(i + 1)) order.Add($"{i + 1} asc nulls last");
+            }
+            for (var i = 0; i < dims.Count; i++) if (used.Add(i + 1)) order.Add($"{i + 1} asc nulls last");
+            sql.Append(" order by ").Append(string.Join(", ", order));
+        }
+        sql.Append(" limit ").Append(limit + 1);
+        return new CompiledQuery { Sql = sql.ToString(), Params = ps, Columns = cols, Limit = limit };
+    }
+}
