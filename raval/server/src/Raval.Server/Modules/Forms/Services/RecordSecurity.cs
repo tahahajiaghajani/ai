@@ -422,10 +422,15 @@ public sealed class VersionGuard(IReadOnlyDictionary<string, int[]> closedIn, IR
     public bool Closed(string field) => closedIn.ContainsKey(field);
 
     /// <summary>The SQL of a field's value as the person reads it: null on the records of the versions that do not show it.</summary>
-    public string Wrap(string field, string sql) =>
-        closedIn.TryGetValue(field, out var versions)
-            ? $"(case when r.form_version in ({string.Join(", ", versions.Select(v => v.ToString(CultureInfo.InvariantCulture)))}) then null else {sql} end)"
-            : sql;
+    public string Wrap(string field, string sql) => Versions(field) is { } list ? $"(case when r.form_version in ({list}) then null else {sql} end)" : sql;
+
+    /// <summary>SQL: the record's version shows the field to the person (null when every version does). Automation reads a
+    /// condition leaf over the field as false where it does not, as its runs do — a value read as empty (<see cref="Wrap"/>)
+    /// would still make "is empty" or "≠" hold there.</summary>
+    public string? Shown(string field) => Versions(field) is { } list ? $"(r.form_version not in ({list}))" : null;
+
+    private string? Versions(string field) =>
+        closedIn.TryGetValue(field, out var versions) ? string.Join(", ", versions.Select(v => v.ToString(CultureInfo.InvariantCulture))) : null;
 
     /// <summary>Whether the field, or a cell of the grid, is sensitive in the current version or in an older one.</summary>
     public bool Sensitive(string field) => sensitive.Contains(field);

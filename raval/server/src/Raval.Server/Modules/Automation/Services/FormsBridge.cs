@@ -78,9 +78,15 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
     public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, ParsedSchema current, CancellationToken ct) =>
         security.FieldAccess(who, schema, current, ct);
 
-    /// <summary>SQL of a field or system column for conditions (null: unknown, or sensitive when not allowed).</summary>
-    public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive) =>
-        RecordSecurity.Resolve(schema, name, allowSensitive);
+    /// <summary>What the person may not read on the records of some older versions of the form only (hidden for them there,
+    /// or sensitive without ViewSensitive), as the records list applies it.</summary>
+    public Task<VersionGuard> Guard(UserContext who, FormRow form, ParsedSchema current, bool canSensitive, CancellationToken ct) =>
+        security.Guard(who, form, current, canSensitive, ct);
+
+    /// <summary>SQL of a field or system column for conditions (null: unknown, or sensitive when not allowed); without
+    /// <paramref name="allowSensitive"/> a grid's rows are read without its sensitive cells and <paramref name="secretCells"/>.</summary>
+    public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive, IEnumerable<string>? secretCells = null) =>
+        RecordSecurity.Resolve(schema, name, allowSensitive, secretCells);
 
     private static readonly ParsedSchema NoFields = ParsedSchema.Parse(new JsonObject());
 

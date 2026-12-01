@@ -808,6 +808,116 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
     }
 
+    // ------------------------------------------------------------------------------------------ fields older versions hide
+
+    /// <summary>Version 1 of a form protects the salary from the designer (<paramref name="protect"/> gives the field's extra
+    /// JSON) and holds «الف» (100,000,000) and «ب» (900,000,000); version 2 lifts it and holds «ج» (700,000,000).</summary>
+    private async Task<(Guid Form, Dictionary<Guid, string> Names)> OlderVersionHides(AutomationWorld w, string key, string protect)
+    {
+        string Schema(string extra) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"currency","key":"salary","label":"حقوق"{{extra}}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, key + "_" + Guid.NewGuid().ToString("N")[..6], Schema(protect));
+        var a = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", salary = 100_000_000 });
+        var b = await AutomationWorld.Record(w.Clerk, form, new { customer = "ب", salary = 900_000_000 });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(Schema("")), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "حقوق آشکار شد" });
+        var c = await AutomationWorld.Record(w.Clerk, form, new { customer = "ج", salary = 700_000_000 });
+        await app.Automate();
+        return (form, new Dictionary<Guid, string> { [a] = "الف", [b] = "ب", [c] = "ج" });
+    }
+
+    /// <summary>
+    /// A schedule selects its records in SQL. A field hidden from the rule's identity, or sensitive without ViewSensitive,
+    /// in the version older records were saved under (and lifted since) must not decide which of those records it
+    /// selects: a run reads a condition over such a field as false there (RuleContext.Prepare), and so must the selection
+    /// — or a run skipped for the condition, or a record left out, tells the identity the value the record page hides.
+    /// </summary>
+    [DbFact]
+    public async Task AScheduleDoesNotSelectOlderRecordsByWhatTheirVersionHidesFromItsIdentity()
+    {
+        var w = await World();
+        var problems = new List<string>();
+        foreach (var (kind, protect) in new[]
+        {
+            ("hidden", $$""","access":{"hiddenFor":[{"type":"user","id":"{{w.DesignerId}}","name":"designer"}]}"""),
+            ("sensitive", ""","sensitive":true"""),
+        })
+        {
+            var (form, names) = await OlderVersionHides(w, "sch" + kind[..3], protect);
+            var shown = (await w.Designer.GetJson($"/api/forms/{form}/records/{names.Keys.First()}"))["record"]!["data"]!["salary"];
+            Assert.True(shown is null || Str(shown).StartsWith('•'), $"{kind}: the record page shows the designer the salary of «الف»: {shown?.ToJsonString()}");
+            var i = 0;
+            foreach (var (condition, expected) in new (string, string[])[]
+            {
+                ("""{"field":"salary","op":"gt","value":500000000}""", ["ج"]),
+                ("""{"not":{"field":"salary","op":"gt","value":500000000}}""", ["الف", "ب"]),
+                ("""{"field":"salary","op":"ne","value":900000000}""", ["ج"]),
+                ("""{"field":"salary","op":"empty"}""", []),
+                ("""{"any":[{"field":"salary","op":"lt","value":500000000},{"field":"customer","op":"eq","value":"ب"}]}""", ["ب"]),
+            })
+            {
+                var rule = await Create(w.Designer, new
+                {
+                    workspaceId = w.Workspace, formId = form, name = $"حقوق {++i}",
+                    trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+                    condition = J(condition),
+                    actions = new object[] { new { type = "comment", body = "دیده شد" } },
+                });
+                await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @rule", new { rule });
+                await app.Schedule();
+                await app.RunJobs();
+                var runs = (await app.Runs(rule)).Select(r => $"{names[r.RecordId]}:{r.Status}{(r.SkipCode is null ? "" : "/" + r.SkipCode)}")
+                    .Order(StringComparer.Ordinal).ToList();
+                var want = expected.Select(n => n + ":ok").ToList();
+                if (!runs.SequenceEqual(want))
+                    problems.Add($"{kind}, {condition}: runs [{string.Join(", ", runs)}], expected [{string.Join(", ", want)}]");
+            }
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>A grid column sensitive in the version of an older record (not since): a schedule of an identity without
+    /// ViewSensitive reads that record's rows without it, as the records list does — a row guessed whole would otherwise
+    /// select the record, and the run it gets would confirm the masked value.</summary>
+    [DbFact]
+    public async Task AScheduleDoesNotSearchGridCellsAnOlderVersionMadeSensitive()
+    {
+        var w = await World();
+        string Schema(bool sensitive) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"title","label":"شرح"},
+                {"type":"number","key":"price","label":"بها","sensitive":{{(sensitive ? "true" : "false")}}}]}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "schgrid_" + Guid.NewGuid().ToString("N")[..6], Schema(sensitive: true));
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", items = new[] { new { title = "میز", price = 123456789 } } });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(Schema(sensitive: false)), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { });
+        await app.Automate();
+        Assert.Equal("••••6789", Str((await w.Designer.GetJson($"/api/forms/{form}/records/{rec}"))["record"]!["data"]!["items"]![0]!["price"]));
+
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "حدس ردیف",
+            trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+            condition = J("""{"field":"items","op":"contains","value":"{\"price\": 123456789, \"title\": \"میز\"}"}"""),
+            actions = new object[] { new { type = "comment", body = "پیدا شد" } },
+        });
+        await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @rule", new { rule });
+        await app.Schedule();
+        await app.RunJobs();
+        Assert.Empty(await app.Runs(rule));
+    }
+
     // ------------------------------------------------------------------------------------------ builder metadata
 
     /// <summary>Rules are managed with ManageLists on the workspace OR the form; /meta gave the allowed webhook hosts only
