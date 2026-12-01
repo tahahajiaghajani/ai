@@ -98,7 +98,7 @@ public sealed class AuthModule : IModule
         if (u is { Source: "local" })
         {
             if (!s.AllowLocalLogin && !u.IsSystemAdmin) return await Fail("local_disabled", u.Id);
-            if (!PasswordHasher.Verify(req.Password, u.PasswordHash)) return await Fail("bad_password", u.Id);
+            if (!await PasswordHasher.VerifyAsync(req.Password, u.PasswordHash, ct)) return await Fail("bad_password", u.Id);
             userId = u.Id;
         }
         else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct))
@@ -168,13 +168,14 @@ public sealed class AuthModule : IModule
         var u = who.Require();
         var row = await db.One<(string? Hash, string Source)>("select password_hash, source from iam.users where id = @id", new { id = u.Id }, ct);
         if (row.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های دامنه در Active Directory تغییر می‌کند.");
-        if (!PasswordHasher.Verify(req.Current, row.Hash)) throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
+        if (!await PasswordHasher.VerifyAsync(req.Current, row.Hash, ct)) throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
         var s = await settings.Get<SecuritySettings>(ct);
         var errors = PasswordPolicy.Check(req.New, s, u.Username);
         if (req.New == req.Current) errors.Add("گذرواژهٔ جدید باید با قبلی فرق داشته باشد.");
         if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = [.. errors] });
+        var newHash = await PasswordHasher.HashAsync(req.New, ct);
         await db.Exec("update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = false, updated_at = now() where id = @id",
-            new { id = u.Id, h = PasswordHasher.Hash(req.New) }, ct);
+            new { id = u.Id, h = newHash }, ct);
         await sessions.RevokeAll(u.Id, u.SessionId, ct);
         sessions.Forget(u.Id);
         await audit.Write(who, "auth.password_changed", "user", u.Id.ToString(), ct: ct);
@@ -229,7 +230,7 @@ public sealed class AuthModule : IModule
         var s = await settings.Get<SecuritySettings>(ct);
         if (s.MfaRequired == "all" || (s.MfaRequired == "admins" && u.IsSystemAdmin)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.");
         var hash = await db.Scalar<string>("select password_hash from iam.users where id = @id", new { id = u.Id }, ct);
-        if (hash is not null && !PasswordHasher.Verify(req.Current, hash)) throw ApiException.BadRequest("گذرواژه درست نیست.");
+        if (hash is not null && !await PasswordHasher.VerifyAsync(req.Current, hash, ct)) throw ApiException.BadRequest("گذرواژه درست نیست.");
         await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null where id = @id", new { id = u.Id }, ct);
         await audit.Write(who, "auth.mfa_disabled", "user", u.Id.ToString(), ct: ct);
         return Results.Ok(new { ok = true });
@@ -297,12 +298,13 @@ public sealed class AuthModule : IModule
         if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName)) errors.Add("نام کاربری و نام نمایشی لازم است.");
         if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
         var id = Guid.CreateVersion7();
+        var hash = await PasswordHasher.HashAsync(req.Password, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.users (id, username, display_name, password_hash, password_changed_at, is_system_admin, status)
                 values (@id, @u, @d, @h, now(), true, 'active')
-                """, new { id, u = req.Username.Trim(), d = req.DisplayName.Trim(), h = PasswordHasher.Hash(req.Password) }, ct));
+                """, new { id, u = req.Username.Trim(), d = req.DisplayName.Trim(), h = hash }, ct));
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, granted_by, reason)
                 values (gen_random_uuid(), @root, 'user', @id, @lvl, @id, 'first administrator')

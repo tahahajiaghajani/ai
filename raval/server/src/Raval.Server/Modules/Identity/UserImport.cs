@@ -378,9 +378,10 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         var passwords = new Dictionary<int, (string? Plain, string Hash, bool Generated)>();
         var toHash = ok.Where(r => r.Action == "create" && source == "local" && (r.Data.Password is not null || input.GeneratePasswords))
             .Select(r => (r.Row, Plain: r.Data.Password ?? IdentityText.TemporaryPassword(security, r.Data.Username), Generated: r.Data.Password is null)).ToList();
+        // on the password threads, a few at a time (never on the request's threads: sign-ins go on meanwhile)
         var hashed = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
-        Parallel.ForEach(toHash, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1), CancellationToken = ct },
-            x => hashed[x.Row] = PasswordHasher.Hash(x.Plain));
+        foreach (var chunk in toHash.Chunk(Math.Max(1, Environment.ProcessorCount)))
+            await Task.WhenAll(chunk.Select(async x => hashed[x.Row] = await PasswordHasher.HashAsync(x.Plain, ct)));
         foreach (var x in toHash) passwords[x.Row] = (x.Generated ? x.Plain : null, hashed[x.Row], x.Generated);
 
         int created = 0, updated = 0;

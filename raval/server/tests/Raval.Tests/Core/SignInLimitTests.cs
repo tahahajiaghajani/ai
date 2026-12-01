@@ -80,6 +80,50 @@ public sealed class ProxiedApp : IAsyncLifetime
 }
 
 /// <summary>
+/// Checking a password costs about 130 ms of CPU (PBKDF2-SHA512, 210 000 iterations), on purpose. A hundred people
+/// signing in at the same second from their own machines must not stall everyone else's requests behind their hashes.
+/// </summary>
+public class SignInStormTests(ProxiedApp app, Xunit.Abstractions.ITestOutputHelper output) : IClassFixture<ProxiedApp>
+{
+    [DbFact]
+    public async Task OtherRequestsAreAnsweredWhileManyPeopleSignInAtOnce()
+    {
+        using var probe = app.From("10.43.0.1");
+        Assert.Equal(HttpStatusCode.OK, (await probe.GetAsync("/api/health")).StatusCode);
+        var storm = Enumerable.Range(0, 100).Select(i =>
+        {
+            var c = app.From($"10.44.{i / 200}.{i % 200 + 1}");
+            return c.PostAsJsonAsync("/api/auth/login", new { username = app.Users[i % 60], password = ProxiedApp.Password });
+        }).ToList();
+        var all = Task.WhenAll(storm);
+        var slowest = TimeSpan.Zero;
+        var probes = 0;
+        while (!all.IsCompleted)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Equal(HttpStatusCode.OK, (await probe.GetAsync("/api/health")).StatusCode);
+            if (watch.Elapsed > slowest) slowest = watch.Elapsed;
+            probes++;
+            await Task.Delay(50);
+        }
+        Assert.All(await all, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+        output.WriteLine($"{probes} probes during the storm, slowest {slowest.TotalMilliseconds:0} ms");
+        Assert.True(probes >= 3, $"only {probes} probes");
+        Assert.True(slowest < TimeSpan.FromMilliseconds(200), $"/api/health took up to {slowest.TotalMilliseconds:0} ms during the storm");
+    }
+
+    [Fact]
+    public async Task PasswordChecksRunAFewAtATimeOffTheRequestThreads()
+    {
+        var stored = PasswordHasher.Hash("Test-Pass-12345");
+        var checks = Enumerable.Range(0, 3 * Environment.ProcessorCount).Select(i => PasswordHasher.VerifyAsync(i % 2 == 0 ? "Test-Pass-12345" : "wrong", stored)).ToList();
+        var results = await Task.WhenAll(checks);
+        Assert.Equal(checks.Count / 2 + checks.Count % 2, results.Count(r => r));
+        Assert.InRange(PasswordHasher.MostAtOnce, 1, Math.Max(1, Environment.ProcessorCount / 2));
+    }
+}
+
+/// <summary>
 /// The sign-in limit is per client address. A bank's branch behind one NAT address, or every branch behind one reverse
 /// proxy, signs in at 8 o'clock through it: the limit must leave room for that, a configured proxy's X-Forwarded-For
 /// names the real client, and a refusal says in Persian how long to wait.

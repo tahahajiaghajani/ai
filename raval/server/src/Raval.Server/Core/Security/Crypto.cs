@@ -50,10 +50,74 @@ public sealed class SecretProtector
     public string? UnprotectOrNull(string? stored) => string.IsNullOrEmpty(stored) ? null : Unprotect(stored);
 }
 
-/// <summary>PBKDF2-HMAC-SHA512 (OWASP 2023+: 210 000 iterations). Format: pbkdf2$sha512$iter$salt$hash.</summary>
+/// <summary>
+/// PBKDF2-HMAC-SHA512 (OWASP 2023+: 210 000 iterations). Format: pbkdf2$sha512$iter$salt$hash.
+/// <para>
+/// One hash costs about 130 ms of CPU, on purpose. Requests use <see cref="VerifyAsync"/> / <see cref="HashAsync"/>: the
+/// work runs on a few dedicated threads (half the cores), never on the thread pool, so a sign-in storm at 8 o'clock
+/// waits in its own queue instead of stalling every other request behind it (the pool starts with one thread per core
+/// and grows slowly while the CPU is busy). A queue longer than about eight seconds of work refuses at once with
+/// 503 + Retry-After instead of waiting longer.
+/// </para>
+/// </summary>
 public static class PasswordHasher
 {
     private const int Iterations = 210_000;
+    private static readonly HashQueue Queue = new(Math.Max(1, Environment.ProcessorCount / 2));
+
+    /// <summary>Most hashes that ran at the same time so far (tests).</summary>
+    public static int MostAtOnce => Queue.MostAtOnce;
+
+    public static Task<bool> VerifyAsync(string password, string? stored, CancellationToken ct = default) =>
+        Queue.Run(() => Verify(password, stored), ct);
+
+    public static Task<string> HashAsync(string password, CancellationToken ct = default) =>
+        Queue.Run(() => Hash(password), ct);
+
+    /// <summary>A bounded queue served by its own background threads.</summary>
+    private sealed class HashQueue
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<Action> _work = new();
+        private readonly int _workers;
+        private int _waiting, _running, _most;
+
+        public HashQueue(int workers)
+        {
+            _workers = workers;
+            for (var i = 0; i < workers; i++)
+                new Thread(Serve) { IsBackground = true, Name = "raval-password-" + i }.Start();
+        }
+
+        public int MostAtOnce => Volatile.Read(ref _most);
+
+        private void Serve()
+        {
+            foreach (var work in _work.GetConsumingEnumerable()) work();
+        }
+
+        public Task<T> Run<T>(Func<T> hash, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Interlocked.Increment(ref _waiting) > 64 * _workers)
+            {
+                Interlocked.Decrement(ref _waiting);
+                throw new Raval.Core.Http.ApiException(503, "busy", "سامانه اکنون بسیار شلوغ است؛ چند ثانیهٔ دیگر دوباره وارد شوید.") { Extra = new { retryAfter = 5 } };
+            }
+            var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _work.Add(() =>
+            {
+                Interlocked.Decrement(ref _waiting);
+                // the person gave up while waiting (closed the page): no hash for nobody
+                if (ct.IsCancellationRequested) { done.TrySetCanceled(ct); return; }
+                var now = Interlocked.Increment(ref _running);
+                for (var most = _most; now > most && Interlocked.CompareExchange(ref _most, now, most) != most; most = _most) { }
+                try { done.TrySetResult(hash()); }
+                catch (Exception e) { done.TrySetException(e); }
+                finally { Interlocked.Decrement(ref _running); }
+            });
+            return done.Task;
+        }
+    }
 
     public static string Hash(string password)
     {
