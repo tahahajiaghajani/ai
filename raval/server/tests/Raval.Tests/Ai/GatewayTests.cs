@@ -355,6 +355,47 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task AProvidersConcurrentRequestsCoverAllItsModels()
+    {
+        await Reset();
+        // one OpenAI-compatible server (Ollama, vLLM, a gateway) hosts the chat and the embedding model: "2 concurrent requests"
+        var (_, server) = await app.Provider("llm-shared", embed: "embed-model", maxConcurrency: 2);
+        await app.Settings(s => { s.EmbedBatchSize = 1; s.PerUserConcurrency = 10; });
+        // the router may ask a new embedding model once for its vector size (outside the queue): let that pass first
+        for (var quiet = 0; quiet < 3;)
+        {
+            await Task.Delay(100);
+            quiet = Volatile.Read(ref server.InFlight) == 0 ? quiet + 1 : 0;
+        }
+        Volatile.Write(ref server.MaxInFlight, 0);
+        server.ChatGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.EmbedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var calls = new List<Task>();
+            for (var i = 0; i < 4; i++)
+            {
+                calls.Add(app.Ai.Chat(Ask("پرسش " + i), new AiCaller(Guid.CreateVersion7(), "assistant")));
+                calls.Add(app.Ai.Embed(["متن " + i], new AiCaller(Guid.CreateVersion7(), "docs.search")));
+            }
+            await Wait.Until(() => Volatile.Read(ref server.InFlight) >= 2, what: "two requests at the server");
+            await Task.Delay(300);
+            Assert.Equal(2, Volatile.Read(ref server.MaxInFlight));
+            server.ChatGate.TrySetResult();
+            server.EmbedGate.TrySetResult();
+            await Task.WhenAll(calls);
+            Assert.Equal(2, server.MaxInFlight);
+        }
+        finally
+        {
+            server.ChatGate.TrySetResult();
+            server.EmbedGate.TrySetResult();
+            server.ChatGate = null;
+            server.EmbedGate = null;
+        }
+    }
+
+    [DbFact]
     public async Task BackgroundWorkUnderAPersonsNameIsNotChargedToTheirQuota()
     {
         await Reset();

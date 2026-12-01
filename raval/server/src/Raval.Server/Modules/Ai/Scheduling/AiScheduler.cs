@@ -380,35 +380,51 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             var pressure = _resources.Pressure;
             var bulk = _resources.BulkMayRun;
+            var ready = new List<(SchedTarget Target, int Limit)>();
             foreach (var t in _targets)
             {
                 if (t.Waiting == 0) continue;
                 var a = t.Availability();
                 if (a.State == TargetState.Unloaded && t.Spec.Wake is { } w) wakes.Add(w);
                 if (a.State != TargetState.Ready) continue;
-                var limit = a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit;
-                while (t.Running < limit)
+                ready.Add((t, a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit));
+            }
+            // one call at a time, to the target whose next call has waited longest (aged by class): the models of one
+            // provider sharing its concurrent requests take turns in arrival order, not the first-listed model every time
+            while (true)
+            {
+                SchedTarget? t = null;
+                var limit = 0;
+                var earliest = DateTimeOffset.MaxValue;
+                foreach (var (candidate, candidateLimit) in ready)
                 {
-                    var leader = Pick(t, limit, now, pressure, bulk, null, rider: false);
-                    if (leader is null) break;
-                    var batch = new List<WorkItem> { leader };
-                    if (leader is EmbedWork first && t.Spec.BatchSize > 1)
-                    {
-                        var texts = first.Texts.Count;
-                        var max = Math.Min(t.Spec.BatchSize, _policy.EmbedBatchSize);
-                        while (texts < max)
-                        {
-                            var room = max - texts;
-                            var rider = Pick(t, limit, now, pressure, bulk,
-                                i => i is EmbedWork e && e.Texts.Count <= room && (leader.Class > 1 || i.Class <= 1), rider: true);
-                            if (rider is null) break;
-                            batch.Add(rider);
-                            texts += ((EmbedWork)rider).Texts.Count;
-                        }
-                    }
-                    MarkRunning(t, batch, now, bulk);
-                    start.Add((t, batch, t.Running));
+                    if (candidate.Running >= candidateLimit || !ProviderHasRoom(candidate.Spec)) continue;
+                    var (cls, key) = NextClass(candidate, candidateLimit, now, pressure, bulk, null, rider: false);
+                    if (cls < 0 || key >= earliest) continue;
+                    t = candidate;
+                    limit = candidateLimit;
+                    earliest = key;
                 }
+                if (t is null) break;
+                var leader = Pick(t, limit, now, pressure, bulk, null, rider: false);
+                if (leader is null) break;
+                var batch = new List<WorkItem> { leader };
+                if (leader is EmbedWork first && t.Spec.BatchSize > 1)
+                {
+                    var texts = first.Texts.Count;
+                    var max = Math.Min(t.Spec.BatchSize, _policy.EmbedBatchSize);
+                    while (texts < max)
+                    {
+                        var room = max - texts;
+                        var rider = Pick(t, limit, now, pressure, bulk,
+                            i => i is EmbedWork e && e.Texts.Count <= room && (leader.Class > 1 || i.Class <= 1), rider: true);
+                        if (rider is null) break;
+                        batch.Add(rider);
+                        texts += ((EmbedWork)rider).Texts.Count;
+                    }
+                }
+                MarkRunning(t, batch, now, bulk);
+                start.Add((t, batch, t.Running));
             }
             PushStatuses(now, pressure, bulk);
         }
@@ -450,14 +466,38 @@ internal sealed class AiScheduler : IDisposable
 
     internal int Reserved(int limit) => limit >= 2 ? Math.Min(_policy.ReservedInteractiveSlots, limit - 1) : 0;
 
-    /// <summary>The next call for a free slot: the class whose oldest eligible call has the earliest aged start
-    /// time (ties go to the higher class), then deficit round-robin between people inside that class.</summary>
-    private WorkItem? Pick(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
+    /// <summary>Calls running on each provider that limits its concurrent requests over all its models (total, interactive).</summary>
+    private readonly Dictionary<string, (int Total, int Interactive)> _providerRunning = new(StringComparer.Ordinal);
+
+    private bool ProviderHasRoom(TargetSpec s) =>
+        s.ProviderCapacity <= 0 || _providerRunning.GetValueOrDefault(s.ProviderId).Total < s.ProviderCapacity;
+
+    /// <summary>Work that is not interactive keeps the provider's reserved slots free too (one GPU server shared by the
+    /// chat and the embedding model: re-indexing never takes the slot a person at the assistant needs).</summary>
+    private bool ProviderAdmitsNonInteractive(TargetSpec s)
+    {
+        if (s.ProviderCapacity <= 0) return true;
+        var (total, interactive) = _providerRunning.GetValueOrDefault(s.ProviderId);
+        return total - interactive < s.ProviderCapacity - Reserved(s.ProviderCapacity);
+    }
+
+    private void ProviderStarted(TargetSpec s, int cls, int delta)
+    {
+        if (s.ProviderCapacity <= 0 && !_providerRunning.ContainsKey(s.ProviderId)) return;
+        var (total, interactive) = _providerRunning.GetValueOrDefault(s.ProviderId);
+        total = Math.Max(0, total + delta);
+        interactive = Math.Max(0, interactive + (cls == 0 ? delta : 0));
+        if (total == 0) _providerRunning.Remove(s.ProviderId);
+        else _providerRunning[s.ProviderId] = (total, interactive);
+    }
+
+    /// <summary>The class a free slot would serve next: the one whose oldest eligible call has the earliest aged start
+    /// time (ties go to the higher class); -1 when none may start now.</summary>
+    private (int Class, DateTimeOffset Key) NextClass(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
     {
         var p = _policy;
-        var nonInteractiveOk = rider || t.Running - t.RunningByClass[0] < limit - Reserved(limit);
-        // a call pausing after an "overloaded" answer is not due yet
-        Func<WorkItem, bool> due = filter is null ? i => i.NotBefore <= now : i => i.NotBefore <= now && filter(i);
+        var nonInteractiveOk = rider || (t.Running - t.RunningByClass[0] < limit - Reserved(limit) && ProviderAdmitsNonInteractive(t.Spec));
+        var due = Due(now, filter);
         var bestClass = -1;
         var bestKey = DateTimeOffset.MaxValue;
         for (var c = 0; c < 4; c++)
@@ -475,13 +515,26 @@ internal sealed class AiScheduler : IDisposable
                 bestKey = key;
             }
         }
-        return bestClass < 0 ? null : t.Queues[bestClass].Pick(f => FlowEligible(f, bestClass), p.Quantum, due);
+        return (bestClass, bestKey);
+    }
+
+    /// <summary>A call pausing after an "overloaded" answer is not due yet.</summary>
+    private static Func<WorkItem, bool> Due(DateTimeOffset now, Func<WorkItem, bool>? filter) =>
+        filter is null ? i => i.NotBefore <= now : i => i.NotBefore <= now && filter(i);
+
+    /// <summary>The next call for a free slot: the class of <see cref="NextClass"/>, then deficit round-robin between
+    /// people inside that class.</summary>
+    private WorkItem? Pick(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
+    {
+        var (bestClass, _) = NextClass(t, limit, now, pressure, bulk, filter, rider);
+        return bestClass < 0 ? null : t.Queues[bestClass].Pick(f => FlowEligible(f, bestClass), _policy.Quantum, Due(now, filter));
     }
 
     private void MarkRunning(SchedTarget t, List<WorkItem> batch, DateTimeOffset now, bool bulk)
     {
         t.Running++;
         t.RunningByClass[batch[0].Class]++;
+        ProviderStarted(t.Spec, batch[0].Class, +1);
         foreach (var item in batch)
         {
             TookWaiting(item);
@@ -556,6 +609,7 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             t.Running = Math.Max(0, t.Running - 1);
             t.RunningByClass[batch[0].Class] = Math.Max(0, t.RunningByClass[batch[0].Class] - 1);
+            ProviderStarted(t.Spec, batch[0].Class, -1);
             // calls that left a merged batch early (cancelled, timed out) were settled then: the late result is dropped
             foreach (var item in batch) if (!item.IsFinished) FlowEnded(item);
             switch (r.Status)

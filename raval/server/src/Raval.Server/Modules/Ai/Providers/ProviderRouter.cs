@@ -137,10 +137,13 @@ internal sealed class ProviderRouter
                     var id = $"{p.Id:N}:{role}";
                     var breaker = Breaker(id);
                     var name = p.Name;
+                    // "concurrent requests" is the server's: one GPU box hosting the chat and the embedding model takes that
+                    // many in all, not that many per model (ProviderCapacity is shared by the provider's targets)
                     specs.Add(new TargetSpec(id, p.Id.ToString(), p.Name, role, KindOf(role), model, Math.Max(1, p.MaxConcurrency), p.Priority,
                         role == ModelRoles.Embed ? Math.Max(1, s.EmbedBatchSize) : 1, role is ModelRoles.Chat or ModelRoles.ChatLarge, p.Options.External)
                     {
                         Availability = () => FromBreaker(breaker, name),
+                        ProviderCapacity = Math.Max(1, p.MaxConcurrency),
                     });
                 }
             }

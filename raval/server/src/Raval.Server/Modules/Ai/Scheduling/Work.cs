@@ -202,6 +202,9 @@ internal sealed record TargetSpec(
     bool Adaptive = false,
     bool External = false)
 {
+    /// <summary>Calls the provider takes at once over all its targets (one server hosting the chat and the embedding
+    /// model shares its GPU); 0 = no limit beyond each target's own slots (the bundled runtime runs a process per model).</summary>
+    public int ProviderCapacity { get; init; }
     public Func<TargetAvailability> Availability { get; init; } = () => TargetAvailability.Ready;
     /// <summary>Asks a lazily loaded model to start (called while work waits for an unloaded target).</summary>
     public Action? Wake { get; init; }

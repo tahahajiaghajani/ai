@@ -481,6 +481,41 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task AProvidersConcurrentRequestsAreSharedByItsModels()
+    {
+        // one GPU server hosts the chat and the embedding model; the administrator allows it two requests at once
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target("chat", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 },
+            Target("emb", capacity: 2, kind: WorkKind.Embed) with { ProviderId = "gpu", ProviderCapacity = 2 });
+        var calls = new List<WorkItem>();
+        for (var i = 0; i < 4; i++)
+        {
+            calls.Add(Chat(i, target: "chat"));
+            calls.Add(Embed(i + 4, 1, AiPriority.Interactive, target: "emb"));
+        }
+        foreach (var w in calls)
+        {
+            _s.Enqueue(w);
+            _time.Advance(TimeSpan.FromMilliseconds(1));
+        }
+        await Task.Delay(100);
+        Assert.Equal(2, _exec.RunningCount);
+        // as calls end, the oldest waiting call of either model takes the slot; never more than two run
+        var most = 0;
+        while (calls.Any(w => !w.IsFinished))
+        {
+            await Wait.Until(() => calls.Any(_exec.IsRunning), what: "a call runs");
+            most = Math.Max(most, _exec.RunningCount);
+            _exec.Finish(calls.First(_exec.IsRunning));
+            await Task.Delay(20);
+        }
+        Assert.Equal(2, most);
+        Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        Assert.Equal(calls.Select(w => w.Id), calls.OrderBy(w => w.StartSeq).Select(w => w.Id)); // in arrival order across both models
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task AProviderServingFewerThanItsSlotsIsNotHammeredWithRetries()
     {
         // the provider was registered with two slots but serves one call at a time now: a second call gets 429 with
