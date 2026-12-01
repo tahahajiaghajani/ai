@@ -1,0 +1,403 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Data;
+using Raval.Core.Expressions;
+using Raval.Core.Http;
+using Raval.Core.Settings;
+using Raval.Modules.Process.Calendar;
+using Raval.Modules.Process.Model;
+
+namespace Raval.Modules.Process.Engine;
+
+public sealed partial class EngineRun
+{
+    public static JsonArray DefaultOutcomes(bool approval) => approval
+        ?
+        [
+            new JsonObject { ["key"] = "approve", ["label"] = "تأیید", ["type"] = "positive" },
+            new JsonObject { ["key"] = "reject", ["label"] = "رد", ["type"] = "negative", ["requireComment"] = true },
+        ]
+        : [new JsonObject { ["key"] = "done", ["label"] = "انجام شد", ["type"] = "positive" }];
+
+    /// <summary>People who may not complete approval steps of this case: the initiator and performers of exclusive steps (the whole call tree).</summary>
+    public async Task<HashSet<Guid>> ExcludedUsers(InstanceState inst)
+    {
+        var rows = await C.QueryAsync<Guid?>(Tx.Cmd("""
+            select initiator_id from bpm.instances where id = @id
+            union
+            select x from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+              cross join lateral (values (t.completed_by), (t.on_behalf_of)) v(x)
+            where i.root_instance_id = @root and t.status = 'completed' and coalesce((t.config->>'exclusive')::boolean, false)
+            """, new { id = inst.Row.Id, root = inst.Row.RootInstanceId ?? inst.Row.Id }, Ct));
+        return rows.Where(r => r is not null).Select(r => r!.Value).ToHashSet();
+    }
+
+    private static string? CaseFormKey(InstanceState inst) =>
+        inst.Row.CaseFormKey ?? inst.Model.NoneStarts(null).FirstOrDefault()?.Obj("form")?["key"].S();
+
+    private async Task<(Guid? FormId, int? Version, string? Key, string Mode)> ResolveTaskForm(InstanceState inst, FlowNode node, JsonObject? formCfg)
+    {
+        var key = formCfg?["key"].S();
+        if (key is null) return (null, null, null, "none");
+        var caseKey = CaseFormKey(inst);
+        var mode = formCfg!["mode"].S() ?? (caseKey is null || caseKey == key ? "case" : "task");
+        var version = formCfg["version"].I();
+        Guid? formId = null;
+        if (_e.Forms is { } forms)
+        {
+            var def = await forms.GetFormByKey(key, version, Ct) ?? throw new EngineFault($"فرم «{key}» پیدا نشد یا منتشر نشده است.", "form");
+            formId = def.Id;
+            version = def.Version;
+        }
+        return (formId, version, key, mode);
+    }
+
+    /// <summary>Creates the task of a user/manual task node and puts the token in the kartable.</summary>
+    private async Task CreateUserTask(InstanceState inst, TokenRow t, FlowNode node)
+    {
+        var approval = node.Bool("approval");
+        var makerChecker = (await _e.Settings.Get<SecuritySettings>(Ct)).MakerChecker;
+        var excluded = approval && makerChecker ? await ExcludedUsers(inst) : [];
+        var vars = VarsFor(inst, t);
+        AssignmentResult assignment;
+        if (t.D["forceAssignee"].G() is { } forced) assignment = AssignmentResult.To(forced, t.D["forceNote"].S());
+        else
+            assignment = await _e.Assignment.Resolve(new AssignmentContext
+            {
+                Tx = Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = node, Vars = vars,
+                Approval = approval, MakerChecker = makerChecker, Excluded = excluded,
+            }, node.Obj("assignment"), Ct);
+        var (formId, formVersion, formKey, mode) = await ResolveTaskForm(inst, node, node.Obj("form"));
+        DateTime? due = null, warn = null;
+        if (node.Obj("due") is { } dueCfg) (due, warn) = await DueAndWarn(dueCfg, Now);
+        var config = new JsonObject
+        {
+            ["outcomes"] = node.Arr("outcomes")?.DeepClone() ?? DefaultOutcomes(approval),
+            ["actions"] = node.Arr("actions")?.DeepClone(),
+            ["approval"] = approval,
+            ["exclusive"] = node.Bool("exclusive"),
+            ["defaultFieldState"] = node.Str("defaultFieldState"),
+            ["formMode"] = mode,
+            ["outcomeVariable"] = node.Str("outcomeVariable"),
+            ["reminders"] = node.Arr("reminders")?.DeepClone(),
+            ["escalations"] = new JsonArray(Linter.Escalations(node).Select(e => (JsonNode?)e.DeepClone()).ToArray()),
+            ["note"] = assignment.Note,
+            ["businessTime"] = node.Obj("due")?["businessTime"] is null || node.Obj("due")!["businessTime"].B(),
+        };
+        var name = _e.Render(node.Str("title"), vars) ?? node.DisplayName;
+        var description = _e.Render(node.Str("description"), vars);
+        var kind = node.Type == NodeTypes.ManualTask ? "manual" : approval ? "approval" : "user";
+        var task = new TaskRow
+        {
+            Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, TokenId = t.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id, Name = name,
+            Description = description, Kind = kind, FormId = formId, FormVersion = formVersion, FormKey = formKey,
+            RecordId = mode == "case" ? inst.Row.RecordId : null, AssigneeId = assignment.Assignee, CandidateUsers = assignment.Users,
+            CandidateGroups = assignment.Groups, CandidateUnits = assignment.Units, CandidateRoles = assignment.Roles, CandidateRoleKeys = assignment.RoleKeys,
+            ExcludedUsers = [.. excluded], Priority = node.Config["priority"].I() ?? inst.Row.Priority, DueAt = due, WarnAt = warn, CreatedAt = Now,
+            DelegatedFrom = assignment.DelegatedFrom, FieldStates = node.Obj("fieldStates")?.DeepClone() as JsonObject, Config = config,
+            ReturnInfo = t.D["returnInfo"]?.DeepClone() as JsonObject, Approval = approval,
+        };
+        await InsertTask(task);
+        await Wait(inst, t, "task");
+        t.D.Remove("forceAssignee");
+        t.D.Remove("forceNote");
+        t.D.Remove("returnInfo");
+        if (t.ActivityId is { } aid) await C.ExecuteAsync(Tx.Cmd("update bpm.activity_log set task_id = @task where id = @aid", new { task = task.Id, aid }, Ct));
+        await Announce(inst, task);
+        await ScheduleSla(task);
+    }
+
+    public async Task InsertTask(TaskRow t)
+    {
+        await C.ExecuteAsync(Tx.Cmd("""
+            insert into bpm.tasks (id, instance_id, token_id, process_id, node_id, name, description, kind, form_id, form_version, form_key, record_id,
+              assignee_id, candidate_users, candidate_groups, candidate_units, candidate_roles, candidate_role_keys, excluded_users, status, priority,
+              due_at, warn_at, created_at, claimed_at, delegated_from, field_states, config, return_info, approval, parent_task_id, sla_status, updated_at)
+            values (@Id, @InstanceId, @TokenId, @ProcessId, @NodeId, @Name, @Description, @Kind, @FormId, @FormVersion, @FormKey, @RecordId,
+              @AssigneeId, @CandidateUsers, @CandidateGroups, @CandidateUnits, @roles, @CandidateRoleKeys, @ExcludedUsers, @Status, @Priority,
+              @DueAt, @WarnAt, @CreatedAt, @claimed, @DelegatedFrom, @states, @config, @ret, @Approval, @ParentTaskId, 'on_track', now())
+            """, new
+        {
+            t.Id, t.InstanceId, t.TokenId, t.ProcessId, t.NodeId, t.Name, t.Description, t.Kind, t.FormId, t.FormVersion, t.FormKey, t.RecordId,
+            t.AssigneeId, t.CandidateUsers, t.CandidateGroups, t.CandidateUnits, roles = new Jsonb(t.CandidateRoles), t.CandidateRoleKeys, t.ExcludedUsers,
+            t.Status, t.Priority, t.DueAt, t.WarnAt, t.CreatedAt, claimed = t.AssigneeId is null ? (DateTime?)null : t.CreatedAt, t.DelegatedFrom,
+            states = new Jsonb(t.FieldStates), config = new Jsonb(t.Config), ret = new Jsonb(t.ReturnInfo), t.Approval, t.ParentTaskId,
+        }, Ct));
+        CreatedTasks.Add(t.Id);
+    }
+
+    /// <summary>Participants, notifications and live refresh for a new task.</summary>
+    public async Task Announce(InstanceState inst, TaskRow task)
+    {
+        var link = $"/tasks/{task.Id}";
+        var body = $"{inst.Process.Name} · پروندهٔ {inst.Row.Number}";
+        if (task.DelegatedFrom is { } from)
+        {
+            var fromName = await C.ExecuteScalarAsync<string?>(Tx.Cmd("select display_name from iam.users where id = @from", new { from }, Ct));
+            body += $" · به جانشینی از {fromName}";
+            await Participant(inst.Row.Id, from, "assignee");
+        }
+        if (task.AssigneeId is { } a)
+        {
+            await Participant(inst.Row.Id, a, task.Kind == "info" ? "info" : "assignee");
+            await Notify(a, "task.assigned", $"کار جدید: {task.Name}", body, link);
+        }
+        foreach (var u in task.CandidateUsers)
+            await Notify(u, "task.available", $"کار جدید در صف: {task.Name}", body, link);
+        if (task.AssigneeId is null && (task.CandidateGroups.Length > 0 || task.CandidateUnits.Length > 0 || task.CandidateRoleKeys.Length > 0))
+        {
+            var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
+            var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
+            foreach (var u in await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct)) Affected.Add(u);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------ SLA
+    public async Task ScheduleSla(TaskRow task)
+    {
+        if (task.WarnAt is { } w) await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "warn" }, w, $"bpm:sla:{task.Id}:warn", Ct);
+        if (task.DueAt is { } d) await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "due" }, d, $"bpm:sla:{task.Id}:due", Ct);
+        var cal = await _e.Calendar.Snapshot(Ct);
+        var business = task.Config?["businessTime"] is null || task.Config["businessTime"].B();
+        if (task.Config?["reminders"] is JsonArray reminders)
+            for (var i = 0; i < reminders.Count; i++)
+                if (reminders[i] is JsonObject r && IsoDuration.TryParse(r["after"].S(), out var after))
+                    await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "remind", index = i, left = Math.Max(0, (r["times"].I() ?? 1) - 1) },
+                        cal.Add(task.CreatedAt, after, r["businessTime"] is null ? business : r["businessTime"].B()), $"bpm:sla:{task.Id}:remind{i}:{Math.Max(0, (r["times"].I() ?? 1) - 1)}", Ct);
+        if (task.Config?["escalations"] is JsonArray escalations)
+            for (var i = 0; i < escalations.Count; i++)
+            {
+                if (escalations[i] is not JsonObject e) continue;
+                DateTime? at = IsoDuration.TryParse(e["after"].S(), out var after)
+                    ? cal.Add(task.CreatedAt, after, e["businessTime"] is null ? business : e["businessTime"].B())
+                    : task.DueAt;
+                if (at is { } when) await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "escalate", index = i }, when, $"bpm:sla:{task.Id}:esc{i}", Ct);
+            }
+    }
+
+    private async Task CancelTasksOf(TokenRow t, string reason)
+    {
+        var rows = (await C.QueryAsync<(Guid Id, Guid? AssigneeId)>(Tx.Cmd("""
+            update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now(),
+              return_info = coalesce(return_info, '{}'::jsonb) || jsonb_build_object('cancelReason', @reason::text)
+            where token_id = @id and status in ('open', 'waiting') returning id, assignee_id
+            """, new { id = t.Id, now = Now, reason }, Ct))).ToList();
+        foreach (var r in rows)
+        {
+            if (r.AssigneeId is { } a) Affected.Add(a);
+            await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{r.Id}:%", Ct);
+        }
+        if (rows.Count > 0)
+            foreach (var a in await C.QueryAsync<Guid?>(Tx.Cmd("""
+                update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now() where parent_task_id = any(@ids) and status in ('open', 'waiting') returning assignee_id
+                """, new { ids = rows.Select(r => r.Id).ToArray(), now = Now }, Ct)))
+                if (a is { } ai) Affected.Add(ai);
+    }
+
+    // ------------------------------------------------------------------------------------------ completion
+    /// <summary>Marks a task done, records its outcome in the variables and moves the token on.</summary>
+    public async Task CompleteTask(InstanceState inst, TaskRow task, Guid actor, Guid? onBehalfOf, string outcome, JsonObject data, string? comment, Guid? recordId)
+    {
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.tasks set status = 'completed', completed_at = @now, completed_by = @actor, on_behalf_of = @behalf, outcome = @outcome, comment = @comment,
+              data = @data, record_id = coalesce(@recordId, record_id), draft_by = null, assignee_id = coalesce(assignee_id, @actor),
+              claimed_at = coalesce(claimed_at, @now), updated_at = now()
+            where id = @id
+            """, new { id = task.Id, now = Now, actor, behalf = onBehalfOf, outcome, comment, data = new Jsonb(data), recordId }, Ct));
+        await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
+        if (task.Kind is not ("info" or "rework"))
+        {
+            Merge(inst, data);
+            inst.Vars["outcome"] = outcome;
+            if (task.Config?["outcomeVariable"].S() is { } ov && JsonVars.IsIdentifier(ov)) inst.Vars[ov] = outcome;
+            if (inst.Vars["tasks"] is not JsonObject tasks) inst.Vars["tasks"] = tasks = [];
+            tasks[task.NodeId] = new JsonObject
+            {
+                ["outcome"] = outcome, ["by"] = actor.ToString(), ["onBehalfOf"] = onBehalfOf?.ToString(), ["at"] = Now.ToString("O"), ["comment"] = comment,
+            };
+            inst.Dirty = true;
+        }
+        if (!string.IsNullOrWhiteSpace(comment) && task.Kind != "info") await AddComment(inst.Row.Id, task.Id, actor, comment);
+        await TaskAction(inst.Row.Id, task.Id, "complete", actor, onBehalfOf, null, comment, new JsonObject { ["outcome"] = outcome });
+        await Participant(inst.Row.Id, actor, "performer");
+        if (onBehalfOf is { } b) await Participant(inst.Row.Id, b, "performer");
+        Affected.Add(actor);
+        if (task.AssigneeId is { } a) Affected.Add(a);
+        foreach (var u in task.CandidateUsers) Affected.Add(u);
+        if (task.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var token) && token.Live && token.WaitKind == "task")
+        {
+            token.D["outcome"] = outcome;
+            token.D["by"] = actor.ToString();
+            if (comment is not null) token.D["comment"] = comment;
+            token.Status = "active";
+            token.Dirty = true;
+            Leave(inst, token);
+        }
+    }
+
+    public async Task AddComment(Guid instanceId, Guid? taskId, Guid author, string body) =>
+        await C.ExecuteAsync(Tx.Cmd("insert into bpm.comments (id, instance_id, task_id, author_id, body, created_at) values (@id, @instanceId, @taskId, @author, @body, @now)",
+            new { id = Guid.CreateVersion7(), instanceId, taskId, author, body = body.Trim(), now = Now }, Ct));
+
+    public async Task TaskAction(Guid instanceId, Guid? taskId, string action, Guid? actor, Guid? onBehalfOf, Guid? target, string? note, JsonObject? data = null) =>
+        await C.ExecuteAsync(Tx.Cmd("""
+            insert into bpm.task_actions (id, task_id, instance_id, action, actor_id, on_behalf_of, target_user_id, note, data, created_at)
+            values (@id, @taskId, @instanceId, @action, @actor, @onBehalfOf, @target, @note, @data, @now)
+            """, new { id = Guid.CreateVersion7(), taskId, instanceId, action, actor, onBehalfOf, target, note, data = new Jsonb(data), now = Now }, Ct));
+
+    // ------------------------------------------------------------------------------------------ return («برگشت»)
+    /// <summary>Sends the case back to the step before this one (to the person who did it).</summary>
+    public async Task ReturnToPrevious(InstanceState inst, TaskRow task, Guid actor, string reason)
+    {
+        var token = task.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var tk) && tk.Live ? tk : throw ApiException.Conflict("این کار دیگر فعال نیست.");
+        var node = inst.Model.Node(task.NodeId);
+        if (token.IsMiChild || inst.LiveIn(token.ParentId).Any(x => x.Id != token.Id))
+            throw ApiException.Conflict("در مسیرهای موازی یا چندنمونه‌ای برگشت به مرحلهٔ قبل ممکن نیست؛ به آغازگر برگردانید یا ارجاع دهید.");
+        var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd("""
+            select node_id, coalesce(on_behalf_of, completed_by) from bpm.tasks
+            where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and created_at <= @created and id <> @id
+            order by completed_at desc limit 1
+            """, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
+        if (p.NodeId is null || p.By is null || !inst.Model.Nodes.TryGetValue(p.NodeId, out var prevNode) || prevNode.Scope != node.Scope)
+            throw ApiException.BadRequest("مرحلهٔ قبلی برای برگشت پیدا نشد؛ پرونده را به آغازگر برگردانید.");
+        await CloseReturned(inst, task, actor, reason, "previous");
+        await ClearWaits(token);
+        await LogEnd(token, "returned", actor);
+        MoveTo(token, p.NodeId, null);
+        token.D["forceAssignee"] = p.By.Value.ToString();
+        token.D["returnInfo"] = await ReturnInfo(actor, reason, node.DisplayName);
+        Enter(inst, token);
+    }
+
+    /// <summary>Sends the case to its initiator for correction; resubmitting brings it back to this step.</summary>
+    public async Task ReturnToInitiator(InstanceState inst, TaskRow task, Guid actor, string reason)
+    {
+        var token = task.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var tk) && tk.Live ? tk : throw ApiException.Conflict("این کار دیگر فعال نیست.");
+        var initiator = inst.Row.InitiatorId ?? throw ApiException.BadRequest("این پرونده آغازگر ندارد.");
+        if (token.IsMiChild) throw ApiException.Conflict("در مرحله‌های چندنمونه‌ای برگشت به آغازگر ممکن نیست.");
+        var node = inst.Model.Node(task.NodeId);
+        await CloseReturned(inst, task, actor, reason, "initiator");
+        await LogEnd(token, "returned", actor);
+        token.ActivityId = null;
+        token.WaitKind = "rework";
+        token.D["returner"] = actor.ToString();
+        token.Dirty = true;
+        var caseKey = CaseFormKey(inst);
+        var (formId, formVersion, formKey, _) = caseKey is null
+            ? ((Guid?)null, (int?)null, (string?)null, "none")
+            : await ResolveTaskForm(inst, node, new JsonObject { ["key"] = caseKey, ["mode"] = "case" });
+        var rework = new TaskRow
+        {
+            Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, TokenId = token.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id,
+            Name = $"اصلاح و ارسال دوباره: {inst.Process.Name}", Description = reason, Kind = "rework", FormId = formId, FormVersion = formVersion,
+            FormKey = formKey, RecordId = inst.Row.RecordId, AssigneeId = initiator, CreatedAt = Now, Priority = task.Priority,
+            Config = new JsonObject
+            {
+                ["outcomes"] = new JsonArray(
+                    new JsonObject { ["key"] = "resubmit", ["label"] = "ارسال دوباره", ["type"] = "positive" },
+                    new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف از درخواست", ["type"] = "negative" }),
+                ["actions"] = new JsonArray("comment", "attach"),
+                ["formMode"] = "case",
+            },
+            ReturnInfo = await ReturnInfo(actor, reason, node.DisplayName),
+        };
+        await InsertTask(rework);
+        await Announce(inst, rework);
+    }
+
+    /// <summary>The initiator resubmitted or withdrew a returned case.</summary>
+    public async Task FinishRework(InstanceState inst, TaskRow rework, string outcome)
+    {
+        var token = rework.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var tk) && tk.Live && tk.WaitKind == "rework" ? tk : null;
+        if (token is null) return;
+        if (outcome == "withdraw")
+        {
+            await CancelInstance(inst, "انصراف آغازگر");
+            return;
+        }
+        if (token.D["returner"].G() is { } returner)
+        {
+            token.D["forceAssignee"] = returner.ToString();
+            token.D["forceNote"] = "پس از اصلاح آغازگر دوباره ارسال شد.";
+        }
+        token.D["returnInfo"] = new JsonObject { ["resubmitted"] = true, ["at"] = Now.ToString("O") };
+        token.D.Remove("returner");
+        token.WaitKind = null;
+        token.Status = "active";
+        token.Dirty = true;
+        Enter(inst, token);
+    }
+
+    private async Task CloseReturned(InstanceState inst, TaskRow task, Guid actor, string reason, string to)
+    {
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.tasks set status = 'returned', completed_at = @now, completed_by = @actor, comment = @reason, updated_at = now(),
+              return_info = coalesce(return_info, '{}'::jsonb) || jsonb_build_object('returnedTo', @to::text)
+            where id = @id
+            """, new { id = task.Id, now = Now, actor, reason, to }, Ct));
+        await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
+        await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where parent_task_id = @id and status in ('open', 'waiting')", new { id = task.Id, now = Now }, Ct));
+        await AddComment(inst.Row.Id, task.Id, actor, "برگشت: " + reason);
+        await TaskAction(inst.Row.Id, task.Id, "return", actor, null, null, reason, new JsonObject { ["to"] = to });
+        Affected.Add(actor);
+    }
+
+    private async Task<JsonObject> ReturnInfo(Guid actor, string reason, string fromNode) => new()
+    {
+        ["by"] = actor.ToString(),
+        ["byName"] = await C.ExecuteScalarAsync<string?>(Tx.Cmd("select display_name from iam.users where id = @actor", new { actor }, Ct)),
+        ["reason"] = reason,
+        ["from"] = fromNode,
+        ["at"] = Now.ToString("O"),
+    };
+
+    // ------------------------------------------------------------------------------------------ awaiting information («در انتظار اطلاعات»)
+    public async Task RequestInfo(InstanceState inst, TaskRow task, Guid actor, Guid from, string question)
+    {
+        var cal = await _e.Calendar.Snapshot(Ct);
+        long? remaining = task.DueAt is { } d ? (long)Math.Round(cal.Between(Now, d).TotalSeconds) : null;
+        long? warnRemaining = task.WarnAt is { } w ? (long)Math.Round(cal.Between(Now, w).TotalSeconds) : null;
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.tasks set status = 'waiting', paused_at = @now, sla_remaining_seconds = @remaining, warn_remaining_seconds = @warnRemaining, updated_at = now()
+            where id = @id
+            """, new { id = task.Id, now = Now, remaining, warnRemaining }, Ct));
+        await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
+        var info = new TaskRow
+        {
+            Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, ProcessId = inst.Row.ProcessId, NodeId = task.NodeId, Name = $"درخواست اطلاعات: {task.Name}",
+            Description = question, Kind = "info", AssigneeId = from, CreatedAt = Now, Priority = task.Priority, ParentTaskId = task.Id,
+            Config = new JsonObject
+            {
+                ["outcomes"] = new JsonArray(new JsonObject { ["key"] = "answer", ["label"] = "ارسال پاسخ", ["type"] = "positive", ["requireComment"] = true }),
+                ["actions"] = new JsonArray("comment", "attach"),
+            },
+        };
+        await InsertTask(info);
+        await Announce(inst, info);
+        await TaskAction(inst.Row.Id, task.Id, "request_info", actor, null, from, question);
+        Affected.Add(actor);
+    }
+
+    /// <summary>The information arrived (or the request was withdrawn): the task continues and its SLA resumes.</summary>
+    public async Task ResumeAfterInfo(InstanceState inst, TaskRow parent, Guid actor, string? answer, Guid? infoTaskId)
+    {
+        var cal = await _e.Calendar.Snapshot(Ct);
+        var row = await C.QueryFirstAsync<TaskRow>(Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = parent.Id }, Ct));
+        DateTime? due = row.SlaRemainingSeconds is { } r ? cal.AddWorking(Now, TimeSpan.FromSeconds(Math.Max(0, r))) : row.DueAt;
+        DateTime? warn = row.WarnRemainingSeconds is { } wr ? cal.AddWorking(Now, TimeSpan.FromSeconds(Math.Max(0, wr))) : row.WarnAt;
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.tasks set status = 'open', paused_at = null, sla_remaining_seconds = null, warn_remaining_seconds = null, due_at = @due, warn_at = @warn, updated_at = now()
+            where id = @id and status = 'waiting'
+            """, new { id = parent.Id, due, warn }, Ct));
+        if (infoTaskId is { } iid)
+            await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where id = @iid and status in ('open', 'waiting')", new { iid, now = Now }, Ct));
+        row.DueAt = due;
+        row.WarnAt = warn;
+        row.Status = "open";
+        if (row.SlaStatus != Sla.Breached) await ScheduleSla(row);
+        if (answer is not null) await AddComment(inst.Row.Id, parent.Id, actor, "پاسخ درخواست اطلاعات: " + answer);
+        await TaskAction(inst.Row.Id, parent.Id, answer is null ? "resume" : "answer_info", actor, null, null, answer);
+        if (row.AssigneeId is { } a)
+            await Notify(a, "task.info", answer is null ? $"ادامهٔ کار: {row.Name}" : $"پاسخ درخواست اطلاعات: {row.Name}", answer, $"/tasks/{row.Id}");
+    }
+}
