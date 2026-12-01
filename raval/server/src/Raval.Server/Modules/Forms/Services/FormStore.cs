@@ -175,6 +175,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             var current = await c.ExecuteScalarAsync<int>(tx.Cmd("select draft_rev from forms.forms where id = @id for update", new { id }, ct));
             if (input.Schema is not null && input.Rev is { } r && r != current)
                 throw ApiException.Conflict("طرح این فرم را شخص دیگری در این فاصله ذخیره کرده است؛ صفحه را دوباره بارگذاری کنید.", "draft_conflict");
+            // Jsonb(null) sends a typed SQL null (a null ICustomQueryParameter member makes Dapper throw): details only keep the draft
             rev = await c.ExecuteScalarAsync<int>(tx.Cmd("""
                 update forms.forms set
                   key = coalesce(@newKey, key), title = coalesce(@title, title), description = coalesce(@Description, description),
@@ -182,7 +183,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
                   draft_schema = coalesce(@schema, draft_schema), draft_rev = draft_rev + case when @schema is null then 0 else 1 end,
                   updated_at = now()
                 where id = @id returning draft_rev
-                """, new { id, newKey, title = input.Title?.Trim(), input.Description, input.Icon, input.Kind, schema = input.Schema is null ? null : new Jsonb(input.Schema) }, ct));
+                """, new { id, newKey, title = input.Title?.Trim(), input.Description, input.Icon, input.Kind, schema = new Jsonb(input.Schema) }, ct));
             if (input.Title is { } t && t.Trim() != form.Title) await securables.Rename(tx, form.SecurableId, t.Trim(), ct);
             await audit.Write(who, "form.updated", "form", id.ToString(),
                 new { key = newKey ?? form.Key, title = input.Title, draft = input.Schema is not null, rev }, form.WorkspaceId, tx, ct);
