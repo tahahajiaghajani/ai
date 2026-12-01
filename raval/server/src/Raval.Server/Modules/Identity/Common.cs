@@ -61,6 +61,27 @@ public static class AdminGuard
         if ((theirs & ~mine) != Perm.None)
             throw ApiException.Forbidden("این کاربر دسترسی‌های سامانه‌ای بیشتری از شما دارد؛ این کار را مدیری با همان سطح انجام دهد.");
     }
+
+    /// <summary>
+    /// Memberships and profiles are grants too: like granting or revoking on the system root, only a system
+    /// administrator brings anyone (themselves included) global rights through a group, business role, org unit,
+    /// attribute or dynamic rule — or takes them away — when the administrator does not hold those rights.
+    /// <paramref name="rights"/> comes from <see cref="AccessService.GlobalCarriedBy"/> and its siblings.
+    /// </summary>
+    public static async Task DemandGrantable(this AccessService access, UserContext who, Perm rights, CancellationToken ct)
+    {
+        if (rights == Perm.None || who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        var mine = await access.Global(who, ct);
+        if ((rights & ~mine) != Perm.None)
+            throw ApiException.Forbidden("این تغییر دسترسی‌هایی سامانه‌ای را می‌دهد یا می‌گیرد که خودتان ندارید؛ آن را مدیر سامانه انجام دهد.");
+    }
+
+    /// <summary>Joining or leaving this group, business role or org unit (see <see cref="DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>).</summary>
+    public static async Task DemandGrantable(this AccessService access, UserContext who, string principalType, Guid principalId, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        await access.DemandGrantable(who, await access.GlobalCarriedBy(principalType, principalId, ct), ct);
+    }
 }
 
 /// <summary>Dates from the browser: a date without time ("2026-12-01") means that day in Tehran.</summary>

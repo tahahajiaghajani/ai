@@ -290,16 +290,130 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task<Perm> PotentialGlobal(PrincipalSet p, CancellationToken ct = default)
     {
         if (p.IsSystemAdmin) return Perms.AllGlobal;
-        var root = await Securable(WellKnown.SystemSecurable, ct) ?? throw ApiException.NotFound();
-        var now = DateTime.UtcNow;
         var allow = Perm.None;
-        foreach (var a in await Acl(root.AclId, ct))
-            if (a.Effect == "allow" && (a.ValidTo is not { } to || to > now) && PrincipalMatches(a, p)) allow |= (Perm)a.Permissions;
+        foreach (var a in await RootAllows(ct))
+            if (PrincipalMatches(a, p)) allow |= (Perm)a.Permissions;
         return allow & (Perm)Perms.GlobalMask;
     }
 
     /// <inheritdoc cref="PotentialGlobal(PrincipalSet, CancellationToken)"/>
     public async Task<Perm> PotentialGlobal(Guid userId, CancellationToken ct = default) => await PotentialGlobal(await Principals(userId, ct), ct);
+
+    // ------------------------------------------------------------------ rights that memberships and profiles carry
+    // Joining a group, a business role or an org unit, or a profile change that moves someone into a dynamic group or
+    // satisfies a condition, gives rights as surely as a grant does. These measure what such a change brings along so
+    // administrators cannot hand out (or take away) global rights they could not grant on the root directly.
+
+    /// <summary>Unexpired allow assignments on the system root (conditions and start dates count as satisfied).</summary>
+    private async Task<List<AssignmentRow>> RootAllows(CancellationToken ct)
+    {
+        var root = await Securable(WellKnown.SystemSecurable, ct) ?? throw ApiException.NotFound();
+        var now = DateTime.UtcNow;
+        return [.. (await Acl(root.AclId, ct)).Where(a => a.Effect == "allow" && (a.ValidTo is not { } to || to > now))];
+    }
+
+    private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct) =>
+        _dynamicGroups ??= (await db.Query<(Guid Id, JsonNode Rule)>(
+            "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", ct: ct)).ToList();
+
+    /// <summary>The groups and every (non-deleted) group they are nested in.</summary>
+    private async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct) =>
+        (await db.Query<Guid>("""
+            with recursive up(id) as (
+              select unnest(@ids::uuid[])
+              union
+              select gg.parent_id from iam.group_groups gg join up on gg.child_id = up.id
+              join iam.groups g on g.id = gg.parent_id and g.deleted_at is null)
+            select id from up
+            """, new { ids }, ct)).ToHashSet();
+
+    /// <summary>
+    /// Global rights a group, business role or org unit brings to whoever joins it: allow assignments on the system
+    /// root to it, to the groups it is nested in, and for a unit to its parent units granted "with sub-units".
+    /// Conditions, start dates and role scopes are not narrowed down (the measure errs on the large side).
+    /// </summary>
+    public async Task<Perm> GlobalCarriedBy(string principalType, Guid principalId, CancellationToken ct = default)
+    {
+        var grants = await RootAllows(ct);
+        if (!grants.Any(a => a.PrincipalType == principalType)) return Perm.None;
+        var carried = Perm.None;
+        switch (principalType)
+        {
+            case "group":
+                var groups = await GroupsAndParents([principalId], ct);
+                foreach (var a in grants)
+                    if (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) carried |= (Perm)a.Permissions;
+                break;
+            case "role":
+                foreach (var a in grants)
+                    if (a.PrincipalType == "role" && a.PrincipalId == principalId) carried |= (Perm)a.Permissions;
+                break;
+            case "org_unit":
+                var path = await db.Scalar<Guid[]>("select path from iam.org_units where id = @principalId", new { principalId }, ct) ?? [principalId];
+                foreach (var a in grants)
+                    if (a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == principalId || (a.IncludeDescendants && path.Contains(u))))
+                        carried |= (Perm)a.Permissions;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(principalType), principalType, null);
+        }
+        return carried & (Perm)Perms.GlobalMask;
+    }
+
+    /// <summary>Global rights granted "with sub-units" to any of <paramref name="unitIds"/>: what a subtree moved under (or away from) them gains (or loses).</summary>
+    public async Task<Perm> GlobalCarriedToSubUnits(IEnumerable<Guid> unitIds, CancellationToken ct = default)
+    {
+        var units = unitIds.ToHashSet();
+        var carried = Perm.None;
+        foreach (var a in await RootAllows(ct))
+            if (a.PrincipalType == "org_unit" && a.IncludeDescendants && a.PrincipalId is { } u && units.Contains(u)) carried |= (Perm)a.Permissions;
+        return carried & (Perm)Perms.GlobalMask;
+    }
+
+    /// <summary>The person with another profile (unit, title, attributes, …) and the same memberships and roles.</summary>
+    public async Task<PrincipalSet> WithProfile(PrincipalSet p, string username, string? title, string? employeeNo, Guid? managerId, Guid? orgUnitId,
+        JsonObject? attributes, CancellationToken ct = default)
+    {
+        var path = orgUnitId == p.OrgUnitId ? p.OrgUnitPath
+            : orgUnitId is { } ou ? await db.Scalar<Guid[]>("select path from iam.org_units where id = @ou", new { ou }, ct) ?? [] : [];
+        return new PrincipalSet
+        {
+            UserId = p.UserId, Username = username, Title = title, EmployeeNo = employeeNo, ManagerId = managerId, Active = p.Active,
+            IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = orgUnitId, OrgUnitPath = path, Groups = p.Groups, Roles = p.Roles,
+            Attributes = attributes ?? new JsonObject(),
+        };
+    }
+
+    /// <summary>
+    /// Global rights that start or stop applying when a person's profile changes from <paramref name="before"/> to
+    /// <paramref name="after"/> (see <see cref="WithProfile"/>): through dynamic groups whose rule answers differently
+    /// (with the groups they are nested in), and root grants whose unit match or condition answers differently.
+    /// </summary>
+    public async Task<Perm> GlobalChangedByProfile(PrincipalSet before, PrincipalSet after, CancellationToken ct = default)
+    {
+        var grants = await RootAllows(ct);
+        if (grants.Count == 0) return Perm.None;
+        ConditionContext cb = before.Context(), ca = after.Context();
+        static bool Eval(JsonNode rule, ConditionContext c)
+        {
+            try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
+            catch { return false; } // a broken rule matches nobody (as in LoadPrincipals)
+        }
+        var changed = Perm.None;
+        var flipped = (await DynamicGroups(ct)).Where(d => Eval(d.Rule, cb) != Eval(d.Rule, ca)).Select(d => d.Id).ToArray();
+        if (flipped.Length > 0)
+        {
+            var groups = await GroupsAndParents(flipped, ct);
+            foreach (var a in grants)
+                if (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) changed |= (Perm)a.Permissions;
+        }
+        foreach (var a in grants)
+        {
+            bool Applies(PrincipalSet p, ConditionContext c) => PrincipalMatches(a, p) && (a.Condition is null || Eval(a.Condition, c));
+            if (Applies(before, cb) != Applies(after, ca)) changed |= (Perm)a.Permissions;
+        }
+        return changed & (Perm)Perms.GlobalMask;
+    }
 
     /// <summary>Of <paramref name="ids"/>, those the person holds <paramref name="required"/> on (in memory, cached ACLs).</summary>
     public async Task<HashSet<Guid>> Filter(UserContext who, IEnumerable<Guid> ids, Perm required, CancellationToken ct = default)

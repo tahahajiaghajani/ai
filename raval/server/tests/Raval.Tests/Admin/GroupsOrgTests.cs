@@ -170,6 +170,60 @@ public class GroupsOrgTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     [DbFact]
+    public async Task MembershipsCannotGrantRightsTheActorDoesNotHold()
+    {
+        await app.User("gg_sys", admin: true);
+        var sys = await app.Login("gg_sys");
+        var secId = await app.User("gg_sec", levels: [BuiltinLevels.SecurityAdmin]);
+        var sec = await app.Login("gg_sec");
+        var otherId = await app.User("gg_other");
+        var access = app.Get<AccessService>();
+        var root = WellKnown.SystemSecurable;
+        async Task GrantRoot(string type, string id, Guid level, bool descendants = false) =>
+            await sys.PostJson($"/api/securables/{root}/permissions", new { principalType = type, principalId = id, permissionLevelId = level, includeDescendants = descendants });
+
+        // principals that carry rights on the system root the security administrator does not hold
+        var admins = (await sys.PostJson("/api/admin/groups", new { name = "مدیران سامانهٔ آزمایشی" })).Str("id");
+        await GrantRoot("group", admins, BuiltinLevels.SystemAdmin.Id);
+        var adminsChild = (await sys.PostJson("/api/admin/groups", new { name = "زیرگروه مدیران" })).Str("id");
+        await sys.PostJson($"/api/admin/groups/{admins}/children", new { groupId = adminsChild });
+        var operatorRole = (await sys.PostJson("/api/admin/org/roles", new { code = "gg_operator", name = "راهبر" })).Str("id");
+        await GrantRoot("role", operatorRole, BuiltinLevels.Operator.Id);
+        var aiUnit = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "واحد هوش مصنوعی", kind = "department" })).Str("id");
+        await GrantRoot("org_unit", aiUnit, BuiltinLevels.AiAdmin.Id, descendants: true);
+        var ops = (await sys.PostJson("/api/admin/groups", new { name = "راهبران پویا", kind = "dynamic", rule = JsonNode.Parse("""{"field":"user.attributes.ops","op":"eq","value":"yes"}""") })).Str("id");
+        await GrantRoot("group", ops, BuiltinLevels.Operator.Id);
+        var team = (await sys.PostJson("/api/admin/groups", new { name = "تیم امنیت" })).Str("id");
+        await sys.PostJson($"/api/admin/groups/{team}/members", new { userIds = new[] { secId } });
+        var looseUnit = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "واحد سرگردان", kind = "team" })).Str("id");
+
+        // none of the side doors works for the security administrator, for themselves or for others
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, $"/api/admin/groups/{admins}/members", new { userIds = new[] { secId } }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, $"/api/admin/groups/{adminsChild}/members", new { userIds = new[] { otherId } }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, $"/api/admin/groups/{admins}/children", new { groupId = team }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, "/api/admin/org/holders", new { userId = secId, roleId = operatorRole }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/users/{secId}", new { username = "gg_sec", displayName = "gg_sec", orgUnitId = aiUnit }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/users/{otherId}", new { username = "gg_other", displayName = "gg_other", orgUnitId = aiUnit }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, "/api/admin/users", new { username = "gg_new", displayName = "تازه", orgUnitId = aiUnit }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/users/{secId}/attributes", new { attributes = new { ops = "yes" } }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/groups/{ops}", new { name = "راهبران پویا", rule = JsonNode.Parse("""{"field":"user.username","op":"eq","value":"gg_sec"}""") }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, $"/api/admin/org/units/{looseUnit}/move", new { parentId = aiUnit }));
+        access.InvalidatePrincipals();
+        var mine = await access.EffectiveFor(secId, root);
+        Assert.False(mine.Has(Perm.ManageSystem) || mine.Has(Perm.ManageQueue) || mine.Has(Perm.ManageAi));
+
+        // what the security administrator holds themselves stays theirs to hand out
+        var desk = (await sys.PostJson("/api/admin/groups", new { name = "پشتیبانان" })).Str("id");
+        await GrantRoot("group", desk, BuiltinLevels.HelpDesk.Id);
+        Assert.Equal(200, await sec.Status(HttpMethod.Post, $"/api/admin/groups/{desk}/members", new { userIds = new[] { otherId } }));
+        Assert.Equal(200, await sec.Status(HttpMethod.Put, $"/api/admin/users/{otherId}", new { username = "gg_other", displayName = "gg_other", orgUnitId = looseUnit }));
+        Assert.Equal(200, await sec.Status(HttpMethod.Put, $"/api/admin/users/{otherId}/attributes", new { attributes = new { branch_code = "7" } }));
+        // and a system administrator may do all of it
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/admin/groups/{admins}/members", new { userIds = new[] { otherId } }));
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/admin/org/units/{looseUnit}/move", new { parentId = aiUnit }));
+    }
+
+    [DbFact]
     public async Task EditingAUnitWithoutAttributesKeepsThem()
     {
         await app.User("oe_admin", admin: true);
