@@ -38,3 +38,14 @@ public class PersianTests
         Assert.Equal((1403, 1, 1), Jalali.Parts(new DateTime(2024, 3, 20, 12, 0, 0, DateTimeKind.Utc)));
     }
 }
+
+public class JsonContractTests
+{
+    /// <summary>Dictionary keys are data (field keys, process variables): the API serializer must not rename them.</summary>
+    [Fact]
+    public void DictionaryKeysAreKeptAsWritten()
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, int> { ["national_code"] = 1, ["LoanAmount"] = 2 }, Raval.Core.Http.Json.Options);
+        Assert.Equal("""{"national_code":1,"LoanAmount":2}""", json);
+    }
+}

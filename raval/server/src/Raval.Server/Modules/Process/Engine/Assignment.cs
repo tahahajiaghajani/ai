@@ -3,9 +3,9 @@ using Dapper;
 using Npgsql;
 using Raval.Core.Data;
 using Raval.Core.Expressions;
-using Raval.Modules.Process.Model;
+using Raval.Modules.Bpm.Model;
 
-namespace Raval.Modules.Process.Engine;
+namespace Raval.Modules.Bpm.Engine;
 
 /// <summary>Who a task goes to: one assignee, or candidates who claim it (users, groups, units, roles in units).</summary>
 public sealed record AssignmentResult(Guid? Assignee, Guid[] Users, Guid[] Groups, Guid[] Units, JsonArray Roles, Guid? DelegatedFrom = null, string? Note = null)

@@ -2,7 +2,7 @@ using System.Security;
 using System.Text.Json;
 using Raval.Core.Http;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 /// <summary>Small helpers that write BPMN 2.0 XML for tests (no diagram data — the engine does not need it).</summary>
 public static class B
@@ -19,7 +19,7 @@ public static class B
         """;
 
     public static string Ext(object? config) =>
-        config is null ? "" : $"<bpmn:extensionElements><raval:config>{SecurityElement.Escape(JsonSerializer.Serialize(config, Raval.Modules.Process.Model.ProcessModel.JsonOptions))}</raval:config></bpmn:extensionElements>";
+        config is null ? "" : $"<bpmn:extensionElements><raval:config>{SecurityElement.Escape(JsonSerializer.Serialize(config, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions))}</raval:config></bpmn:extensionElements>";
 
     public static string Start(string id = "start", object? config = null, string inner = "") => $"""<bpmn:startEvent id="{id}">{Ext(config)}{inner}</bpmn:startEvent>""";
     public static string End(string id = "end", string? name = null, string inner = "") => $"""<bpmn:endEvent id="{id}"{Name(name)}>{inner}</bpmn:endEvent>""";
@@ -88,8 +88,8 @@ public static class B
 
     public static object Merge(object a, object? b)
     {
-        var x = JsonSerializer.SerializeToNode(a, Raval.Modules.Process.Model.ProcessModel.JsonOptions)!.AsObject();
-        if (b is not null) foreach (var (k, v) in JsonSerializer.SerializeToNode(b, Raval.Modules.Process.Model.ProcessModel.JsonOptions)!.AsObject()) x[k] = v?.DeepClone();
+        var x = JsonSerializer.SerializeToNode(a, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions)!.AsObject();
+        if (b is not null) foreach (var (k, v) in JsonSerializer.SerializeToNode(b, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions)!.AsObject()) x[k] = v?.DeepClone();
         return x;
     }
 }

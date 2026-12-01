@@ -7,12 +7,12 @@ using Raval.Core.Data;
 using Raval.Core.Expressions;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
-using Raval.Modules.Process.Calendar;
-using Raval.Modules.Process.Dmn;
-using Raval.Modules.Process.Model;
-using NT = Raval.Modules.Process.Model.NodeTypes;
+using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Dmn;
+using Raval.Modules.Bpm.Model;
+using NT = Raval.Modules.Bpm.Model.NodeTypes;
 
-namespace Raval.Modules.Process.Engine;
+namespace Raval.Modules.Bpm.Engine;
 
 /// <summary>An instance loaded and locked for one engine transaction.</summary>
 public sealed class InstanceState

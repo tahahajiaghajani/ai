@@ -13,10 +13,10 @@ using MimeKit;
 using Raval.Core.Ai;
 using Raval.Core.Expressions;
 using Raval.Core.Settings;
-using Raval.Modules.Process.Engine;
-using Raval.Modules.Process.Model;
+using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Bpm.Model;
 
-namespace Raval.Modules.Process.Connectors;
+namespace Raval.Modules.Bpm.Connectors;
 
 public enum TemplateMode { Text, Json, Url, Xml }
 

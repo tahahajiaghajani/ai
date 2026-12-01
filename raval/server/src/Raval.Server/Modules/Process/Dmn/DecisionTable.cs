@@ -8,7 +8,7 @@ using Raval.Core.Expressions;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 
-namespace Raval.Modules.Process.Dmn;
+namespace Raval.Modules.Bpm.Dmn;
 
 /// <summary>A DMN decision table (stored as JSON in bpm.decisions.definition).</summary>
 public sealed class DecisionDefinition

@@ -1,8 +1,8 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Expressions;
-using Raval.Modules.Process.Dmn;
+using Raval.Modules.Bpm.Dmn;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 public class DmnTests
 {

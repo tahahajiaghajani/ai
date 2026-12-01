@@ -2,10 +2,10 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Auth;
-using Raval.Modules.Process.Engine;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 {
@@ -193,8 +193,8 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var childV2 = B.Doc($$"""{{B.Start()}}{{B.Script("calc", "vars.result = vars.amount * 3;")}}{{B.End()}}{{B.Flows("start", "calc", "end")}}""");
         await app.WithScope(async sp =>
         {
-            var defs = sp.GetRequiredService<Raval.Modules.Process.Api.ProcessDefinitions>();
-            await defs.Publish(ProcessTestApp.Ctx(await app.AdminId()), child.Id, new Raval.Modules.Process.Api.PublishInput(childV2, "v2"), default);
+            var defs = sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>();
+            await defs.Publish(ProcessTestApp.Ctx(await app.AdminId()), child.Id, new Raval.Modules.Bpm.Api.PublishInput(childV2, "v2"), default);
             return true;
         });
         var parent = B.Doc($$"""
@@ -289,8 +289,8 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var admin = await app.AdminId();
         await app.WithScope(async sp =>
         {
-            var defs = sp.GetRequiredService<Raval.Modules.Process.Api.ProcessDefinitions>();
-            await defs.CreateDecision(ProcessTestApp.Ctx(admin), new Raval.Modules.Process.Api.DecisionInput(Raval.Core.Seed.Seeder.DefaultWorkspaceId, "authority-" + u.ToString("N")[..6],
+            var defs = sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>();
+            await defs.CreateDecision(ProcessTestApp.Ctx(admin), new Raval.Modules.Bpm.Api.DecisionInput(Raval.Core.Seed.Seeder.DefaultWorkspaceId, "authority-" + u.ToString("N")[..6],
                 "ماتریس سقف اختیارات", null, DmnTests.AuthorityMatrix().ToJson(), null), default);
             return true;
         });
@@ -485,7 +485,7 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var v2 = B.Doc($$"""{{B.Start()}}{{B.User("renamed", B.UserTask(u))}}{{B.User("extra", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "renamed", "extra", "end")}}""");
         await app.WithScope(async sp =>
         {
-            await sp.GetRequiredService<Raval.Modules.Process.Api.ProcessDefinitions>().Publish(admin, p.Id, new Raval.Modules.Process.Api.PublishInput(v2, null), default);
+            await sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>().Publish(admin, p.Id, new Raval.Modules.Bpm.Api.PublishInput(v2, null), default);
             return true;
         });
         var dry = await app.Engine(e => e.Migrate(admin, r.InstanceId, new MigrationInput(2, null, true), default));

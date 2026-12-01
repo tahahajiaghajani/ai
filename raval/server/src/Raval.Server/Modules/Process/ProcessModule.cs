@@ -2,12 +2,12 @@ using Raval.App;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Storage;
-using Raval.Modules.Process.Api;
-using Raval.Modules.Process.Calendar;
-using Raval.Modules.Process.Connectors;
-using Raval.Modules.Process.Engine;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Connectors;
+using Raval.Modules.Bpm.Engine;
 
-namespace Raval.Modules.Process;
+namespace Raval.Modules.Bpm;
 
 /// <summary>
 /// Process engine & Kartable: BPMN 2.0 models (bpmn-js + the raval extension), the token engine, decision tables,

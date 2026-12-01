@@ -6,10 +6,10 @@ using Raval.Core.Conditions;
 using Raval.Core.Data;
 using Raval.Core.Forms;
 using Raval.Core.Http;
-using Raval.Modules.Process.Engine;
-using Raval.Modules.Process.Model;
+using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Bpm.Model;
 
-namespace Raval.Modules.Process.Api;
+namespace Raval.Modules.Bpm.Api;
 
 public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30);
 public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);

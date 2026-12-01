@@ -1,7 +1,7 @@
 using Raval.Core.Expressions;
-using Raval.Modules.Process.Model;
+using Raval.Modules.Bpm.Model;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 public class ModelTests
 {

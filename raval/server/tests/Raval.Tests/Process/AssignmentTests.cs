@@ -2,11 +2,11 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Http;
-using Raval.Modules.Process.Api;
-using Raval.Modules.Process.Engine;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 {

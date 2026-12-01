@@ -5,7 +5,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 
-namespace Raval.Modules.Process.Engine;
+namespace Raval.Modules.Bpm.Engine;
 
 public sealed record ForwardInput(Guid TargetId, string? TargetType, string? Note);
 public sealed record CcInput(Guid[] UserIds, string? Note);

@@ -1,8 +1,8 @@
 using Raval.Core.Persian;
 using Raval.Core.Settings;
-using Raval.Modules.Process.Calendar;
+using Raval.Modules.Bpm.Calendar;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 public class CalendarTests
 {

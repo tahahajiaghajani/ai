@@ -21,12 +21,12 @@ using Raval.Core.Resources;
 using Raval.Core.Security;
 using Raval.Core.Seed;
 using Raval.Core.Settings;
-using Raval.Modules.Process.Api;
-using Raval.Modules.Process.Connectors;
-using Raval.Modules.Process.Engine;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Connectors;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 /// <summary>
 /// The whole server on a fresh database (like <see cref="TestApp"/>) plus what process tests need: a fake forms
@@ -219,7 +219,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
         {
             var defs = sp.GetRequiredService<ProcessDefinitions>();
             var id = await defs.Create(who, new ProcessInput(Seeder.DefaultWorkspaceId, key, "فرایند " + key, null, null, null,
-                settings is null ? null : JsonSerializer.SerializeToNode(settings, Raval.Modules.Process.Model.ProcessModel.JsonOptions) as JsonObject), default);
+                settings is null ? null : JsonSerializer.SerializeToNode(settings, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions) as JsonObject), default);
             await defs.Publish(who, id, new PublishInput(xml, "test"), default);
             return await defs.Get(id, default);
         });
@@ -229,10 +229,10 @@ public sealed class ProcessTestApp : IAsyncLifetime
     public async Task<Guid> AdminId() => _admin ??= await CreateUser("designer_" + Guid.NewGuid().ToString("N")[..6], admin: true);
 
     public async Task<StartResult> Start(ProcessRow p, Guid starter, object? data = null, string? businessKey = null) =>
-        await Engine(e => e.Start(Ctx(starter), p, new StartInput(data is null ? [] : JsonSerializer.SerializeToNode(data, Raval.Modules.Process.Model.ProcessModel.JsonOptions) as JsonObject, businessKey), default));
+        await Engine(e => e.Start(Ctx(starter), p, new StartInput(data is null ? [] : JsonSerializer.SerializeToNode(data, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions) as JsonObject, businessKey), default));
 
     public Task<CompleteResult> Complete(Guid user, Guid taskId, string? outcome = null, object? data = null, string? comment = null) =>
-        Engine(e => e.Complete(Ctx(user), taskId, new CompleteInput(outcome, data is null ? null : JsonSerializer.SerializeToNode(data, Raval.Modules.Process.Model.ProcessModel.JsonOptions) as JsonObject, comment), default));
+        Engine(e => e.Complete(Ctx(user), taskId, new CompleteInput(outcome, data is null ? null : JsonSerializer.SerializeToNode(data, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions) as JsonObject, comment), default));
 
     public async Task<List<TaskRow>> OpenTasks(Guid instanceId) =>
         (await Database.Db.Query<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id in (select id from bpm.instances where root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)) and status in ('open', 'waiting') order by created_at, id",

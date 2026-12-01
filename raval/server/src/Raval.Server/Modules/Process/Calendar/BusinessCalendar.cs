@@ -2,7 +2,7 @@ using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Core.Settings;
 
-namespace Raval.Modules.Process.Calendar;
+namespace Raval.Modules.Bpm.Calendar;
 
 /// <summary>
 /// Working time of the organisation in Tehran time: work days and hours from <see cref="CalendarSettings"/> and the

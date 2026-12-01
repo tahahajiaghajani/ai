@@ -8,11 +8,11 @@ using Raval.Core.Data;
 using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
-using Raval.Modules.Process.Dmn;
-using Raval.Modules.Process.Engine;
-using Raval.Modules.Process.Model;
+using Raval.Modules.Bpm.Dmn;
+using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Bpm.Model;
 
-namespace Raval.Modules.Process.Api;
+namespace Raval.Modules.Bpm.Api;
 
 public sealed record ProcessInput(Guid? WorkspaceId, string Key, string Name, string? Description, string? Category, string? Icon, JsonObject? Settings);
 public sealed record DraftInput(string Xml);

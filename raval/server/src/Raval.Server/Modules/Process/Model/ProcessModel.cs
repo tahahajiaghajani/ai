@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace Raval.Modules.Process.Model;
+namespace Raval.Modules.Bpm.Model;
 
 /// <summary>BPMN element types the engine knows (local names of the BPMN 2.0 XML elements).</summary>
 public static class NodeTypes

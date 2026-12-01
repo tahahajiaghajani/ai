@@ -2,9 +2,9 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
-using Raval.Modules.Process.Engine;
+using Raval.Modules.Bpm.Engine;
 
-namespace Raval.Modules.Process.Model;
+namespace Raval.Modules.Bpm.Model;
 
 /// <summary>A simplified process (what the simple designer and the AI produce): nodes and flows without diagram data.</summary>
 public sealed class SimpleModel

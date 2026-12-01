@@ -4,7 +4,8 @@ using Npgsql;
 
 namespace Raval.Core.Http;
 
-/// <summary>display_name → displayName (dictionary keys of database rows).</summary>
+/// <summary>display_name → displayName: column names of ad-hoc database rows (Db.Rows). Never a serializer-wide
+/// dictionary key policy: dictionary keys are data (form field keys, process variables) and must stay as written.</summary>
 public sealed class SnakeToCamel : JsonNamingPolicy
 {
     public static readonly SnakeToCamel Instance = new();
@@ -27,7 +28,6 @@ public static class Json
         o.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
         o.NumberHandling = JsonNumberHandling.AllowReadingFromString;
         o.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
-        o.DictionaryKeyPolicy = SnakeToCamel.Instance;
         return o;
     }
 }

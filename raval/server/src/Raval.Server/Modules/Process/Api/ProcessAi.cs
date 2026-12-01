@@ -9,10 +9,10 @@ using Raval.Core.Expressions;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Settings;
-using Raval.Modules.Process.Engine;
-using Raval.Modules.Process.Model;
+using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Bpm.Model;
 
-namespace Raval.Modules.Process.Api;
+namespace Raval.Modules.Bpm.Api;
 
 /// <summary>
 /// AI around processes, always with a non-AI path: generating a draft process from a Persian description

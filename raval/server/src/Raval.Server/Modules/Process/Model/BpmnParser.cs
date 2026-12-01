@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 
-namespace Raval.Modules.Process.Model;
+namespace Raval.Modules.Bpm.Model;
 
 public sealed record ParseResult(ProcessModel? Model, List<LintIssue> Issues)
 {

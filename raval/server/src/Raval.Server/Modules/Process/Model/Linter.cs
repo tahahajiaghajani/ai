@@ -1,8 +1,8 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Expressions;
-using Raval.Modules.Process.Calendar;
+using Raval.Modules.Bpm.Calendar;
 
-namespace Raval.Modules.Process.Model;
+namespace Raval.Modules.Bpm.Model;
 
 /// <summary>What the linter needs to know about other definitions (forms, decision tables, processes).</summary>
 public interface IReferenceChecker

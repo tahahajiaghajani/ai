@@ -6,7 +6,7 @@ using Raval.Core.Access;
 using Raval.Core.Seed;
 using Raval.Tests.Infrastructure;
 
-namespace Raval.Tests.Process;
+namespace Raval.Tests.Bpm;
 
 public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 {
@@ -192,7 +192,7 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.CreateUser(name, admin: true);
         var c = await app.Login(name);
         var key = Uniq("authority");
-        var def = System.Text.Json.JsonSerializer.SerializeToNode(DmnTests.AuthorityMatrix(), Raval.Modules.Process.Model.ProcessModel.JsonOptions);
+        var def = System.Text.Json.JsonSerializer.SerializeToNode(DmnTests.AuthorityMatrix(), Raval.Modules.Bpm.Model.ProcessModel.JsonOptions);
         var test = await c.PostJson("/api/decisions/test", new { definition = def, inputs = new { amount = 9_000_000_000, product = "مسکن" } });
         Assert.Equal("committee", test["result"]!.GetValue<string>());
         Assert.Equal([3], test["matchedRules"]!.AsArray().Select(x => x!.GetValue<int>()).ToList()); // FIRST: the first matching rule
@@ -220,7 +220,7 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.CreateUser(ownerName, admin: true);
         var owner = await app.Login(ownerName);
         var ws = (await owner.PostJson("/api/workspaces", new { name = "فضای اعتبارات", key = Uniq("credit") }))["id"]!.GetValue<Guid>();
-        var def = System.Text.Json.JsonSerializer.SerializeToNode(DmnTests.AuthorityMatrix(), Raval.Modules.Process.Model.ProcessModel.JsonOptions);
+        var def = System.Text.Json.JsonSerializer.SerializeToNode(DmnTests.AuthorityMatrix(), Raval.Modules.Bpm.Model.ProcessModel.JsonOptions);
         var id = (await owner.PostJson("/api/decisions", new { workspaceId = ws, key = Uniq("private_matrix"), name = "ماتریس محرمانه", definition = def }))["id"]!.GetValue<Guid>();
         Assert.Single((await owner.GetJson($"/api/decisions/{id}/versions")).AsArray());
 

@@ -68,7 +68,7 @@ public sealed class WorkspacesModule : IModule
                     insert into core.workspaces (id, securable_id, key, name, description, icon, color, created_by)
                     values (@id, @sid, @Key, @Name, @Description, @Icon, @Color, @by)
                     """, new { id, sid, input.Key, input.Name, input.Description, input.Icon, input.Color, by = who.Id }, ct));
-                // the creator gets full control on the new workspace (its own ACL, copied from the root)
+                // the new workspace gets its own ACL (nothing inherited from the system root, whose grants are global): the creator gets full control
                 await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = @sid where id = @sid", new { sid }, ct));
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, granted_by, reason)
