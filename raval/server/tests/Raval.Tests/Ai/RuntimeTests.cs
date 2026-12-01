@@ -427,6 +427,24 @@ public class ModelRegistryTests : IDisposable
     }
 
     [Fact]
+    public async Task ImportTakesOnlyFilesInsideTheModelsFolder()
+    {
+        var dir = _options.ModelsDir;
+        Assert.True(ModelRegistry.IsInside(dir, Path.GetFullPath(Path.Combine(dir, "sub", "x.gguf"))));
+        // a sibling folder whose name starts with the models folder's is not inside it
+        Assert.False(ModelRegistry.IsInside(dir, Path.GetFullPath(dir + "-old/x.gguf")));
+        Assert.False(ModelRegistry.IsInside(dir, Path.GetFullPath(dir)));
+
+        // POST /models/import with the sibling's full path (on Windows "C:/ProgramData/Raval/models-old/x.gguf")
+        var sibling = Path.GetFullPath(dir + "-old/x.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(sibling)!);
+        File.WriteAllBytes(sibling, Model());
+        await Assert.ThrowsAsync<ApiException>(() => _registry.RegisterExisting(sibling.Replace('\\', '/'), new ModelImport(null, null, "chat", null, null, null, null, null)));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.RegisterExisting("../models-old/x.gguf", new ModelImport(null, null, "chat", null, null, null, null, null)));
+        Assert.Empty(await _registry.List());
+    }
+
+    [Fact]
     public async Task HandWrittenManifestIsAccepted()
     {
         Directory.CreateDirectory(_options.ModelsDir);

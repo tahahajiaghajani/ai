@@ -281,9 +281,8 @@ public sealed partial class ModelRegistry
         }
         _manifestError = null;
         // only files inside the models folder (a hand-edited "../" never reaches the rest of the disk)
-        var root = Path.GetFullPath(Dir) + Path.DirectorySeparatorChar;
         manifest.Models = manifest.Models.Where(m => !string.IsNullOrWhiteSpace(m.File)
-            && Path.GetFullPath(Path.Combine(Dir, m.File.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar))).StartsWith(root, StringComparison.OrdinalIgnoreCase)).ToList();
+            && IsInside(Dir, Path.GetFullPath(Path.Combine(Dir, m.File.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar))))).ToList();
         foreach (var m in manifest.Models)
         {
             m.File = m.File.Replace('\\', '/');
@@ -415,6 +414,12 @@ public sealed partial class ModelRegistry
         return result;
     }
 
+    /// <summary>Is a full path inside the models folder — not the folder itself, nor a sibling whose name starts the same
+    /// way ("models-old")? Letter case counts except on Windows.</summary>
+    internal static bool IsInside(string dir, string fullPath) =>
+        fullPath.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)) + Path.DirectorySeparatorChar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
     private ModelEntry Find(string name) =>
         _manifest.Models.FirstOrDefault(m => m.Name == name) ?? throw ApiException.NotFound("مدل پیدا نشد.");
 
@@ -422,8 +427,9 @@ public sealed partial class ModelRegistry
     public async Task<ModelEntry> RegisterExisting(string file, ModelImport import, string source = "folder", CancellationToken ct = default)
     {
         file = file.Replace('\\', '/').TrimStart('/');
+        // a path relative to the models folder: a drive path ("C:/…/models-old/x.gguf") would replace it in Combine
         var path = Path.GetFullPath(Path.Combine(Dir, file));
-        if (!path.StartsWith(Path.GetFullPath(Dir), StringComparison.OrdinalIgnoreCase) || file.Contains(".."))
+        if (Path.IsPathRooted(file) || !IsInside(Dir, path) || file.Contains(".."))
             throw ApiException.BadRequest("فایل باید داخل پوشهٔ مدل‌ها باشد.");
         if (!System.IO.File.Exists(path)) throw ApiException.NotFound("فایل در پوشهٔ مدل‌ها پیدا نشد.");
         var info = ReadGguf(path);
