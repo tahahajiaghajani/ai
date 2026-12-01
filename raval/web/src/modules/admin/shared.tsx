@@ -105,6 +105,10 @@ export const UNIT_KIND_COLORS: Record<string, string> = { organization: "purple"
 export const GROUP_KINDS: Record<string, string> = { local: "محلی", dynamic: "پویا", ldap: "Active Directory" };
 export const GROUP_KIND_COLORS: Record<string, string> = { local: "blue", dynamic: "gold", ldap: "purple" };
 export const LANES: Record<string, string> = { engine: "موتور فرایند", ai: "هوش مصنوعی", ingest: "نمایه‌سازی اسناد", notify: "اعلان‌ها", reports: "گزارش‌ها", system: "سامانه" };
+/** Hardware profiles (server: HardwareProfile.Tiers), named as in docs/INSTALL_FA.md. */
+export const HARDWARE_TIERS: Record<string, string> = {
+  laptop: "لپ‌تاپ یا آزمایشی", small: "سرور کوچک", medium: "سرور متوسط", large: "سرور بزرگ", xlarge: "سرور خیلی بزرگ",
+};
 export const JOB_STATUS: Record<string, { label: string; color: string }> = {
   queued: { label: "در صف", color: "blue" },
   running: { label: "در حال اجرا", color: "processing" },

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { Card, Col, Descriptions, Progress, Row, Space, Table, Tag, Typography } from "antd";
+import { Card, Col, Descriptions, Progress, Row, Space, Table, Tag, Tooltip, Typography } from "antd";
 import ReactECharts from "echarts-for-react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { faDigits, faNum } from "@/lib/persian";
-import { ErrorAlert, LANES } from "../shared";
+import { CAPABILITY_LABELS, stateColor, stateLabel } from "@/modules/ai/labels";
+import type { AiCapability } from "@/modules/ai/types";
+import { ErrorAlert, HARDWARE_TIERS, LANES } from "../shared";
 
 const PRESSURE: Record<string, { label: string; color: string }> = {
   normal: { label: "عادی", color: "green" },
@@ -73,7 +75,7 @@ export default function ResourcesPage() {
                   { key: "p", label: "فشار منابع", children: <Tag color={PRESSURE[pressure]?.color}>{PRESSURE[pressure]?.label ?? pressure}</Tag> },
                   { key: "o", label: "ساعت کم‌باری", children: s.offPeak ? <Tag color="blue">بله</Tag> : "خیر" },
                   { key: "r", label: "درخواست‌های در جریان", children: faNum(s.activeRequests) },
-                  { key: "t", label: "رده سخت‌افزار", children: d.profile?.tier },
+                  { key: "t", label: "رده سخت‌افزار", children: HARDWARE_TIERS[d.profile?.tier] ?? d.profile?.tier },
                 ]} />
               </Card>
             </Col>
@@ -99,9 +101,16 @@ export default function ResourcesPage() {
                   {d.ai?.enabled ? <Tag color="green">فعال</Tag> : <Tag>غیرفعال</Tag>} در صف: {faNum(d.ai?.queued ?? 0)} · در حال اجرا: {faNum(d.ai?.running ?? 0)}
                 </Typography.Paragraph>
                 <Table size="small" rowKey="capability" dataSource={d.ai?.capabilities ?? []} pagination={false} columns={[
-                  { title: "قابلیت", dataIndex: "capability" },
+                  { title: "قابلیت", dataIndex: "capability", render: (v: AiCapability) => CAPABILITY_LABELS[v] ?? v },
                   { title: "مدل", dataIndex: "model", render: (v) => v ? <span className="ltr">{v}</span> : "—" },
-                  { title: "وضعیت", render: (_, c: any) => <Tag color={c.available ? "green" : "default"}>{c.state}</Tag> },
+                  {
+                    title: "وضعیت",
+                    render: (_, c: any) => (
+                      <Tooltip title={c.message}>
+                        <Tag color={stateColor(c.state)}>{stateLabel(c.state)}</Tag>
+                      </Tooltip>
+                    ),
+                  },
                 ]} />
                 <Descriptions size="small" column={1} style={{ marginTop: 8 }} items={[
                   { key: "slots", label: "اسلات‌ها", children: faNum(d.profile?.aiSlots ?? 0) },
