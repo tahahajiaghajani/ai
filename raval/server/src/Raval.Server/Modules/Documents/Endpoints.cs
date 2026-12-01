@@ -314,7 +314,8 @@ internal static class DocumentEndpoints
             var blob = await blobs.Get(v.BlobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             await audit.Write(who, "documents.downloaded", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
             http.Response.Headers.CacheControl = "private, no-store";
-            return Results.File(blobs.Open(blob), blob.ContentType, d.Name, enableRangeProcessing: true);
+            // the type of the file's extension (files given through /api/files keep the type their uploader claimed)
+            return Results.File(blobs.Open(blob), BlobStore.Mime(Path.GetExtension(v.FileName ?? blob.FileName).ToLowerInvariant()), d.Name, enableRangeProcessing: true);
         });
 
         // extracted text by chunk (headings and pages) for formats the browser cannot show

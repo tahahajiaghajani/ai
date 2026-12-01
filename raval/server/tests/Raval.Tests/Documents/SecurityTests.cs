@@ -80,4 +80,51 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(200, (int)(await manager.GetAsync($"/api/documents/{secret}")).StatusCode);
         Assert.Equal(200, (int)(await manager.GetAsync($"/api/documents/{single}")).StatusCode);
     }
+
+    /// <summary>Uploads one file with the part's Content-Type the client chooses.</summary>
+    private static async Task<JsonNode> UploadAs(HttpClient c, Guid libraryId, string name, string text, string contentType)
+    {
+        using var form = new MultipartFormDataContent();
+        var file = new ByteArrayContent(TestFiles.Utf8(text));
+        file.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        form.Add(file, "file", name);
+        return (await (await c.PostAsync($"/api/documents/upload?libraryId={libraryId}", form)).Json()).AsArray().Single()!;
+    }
+
+    [DbFact]
+    public async Task DocumentFilesAreServedOnlyByPreviewAndDownload()
+    {
+        var (admin, ws) = await Setup("xss");
+        var lib = await Library(admin, ws, "shared");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (contributorId, contributor) = await Person("xss_contributor");
+        var (readerId, reader) = await Person("xss_reader");
+        await Grant(admin, libSec, contributorId, Contribute);
+        await Grant(admin, libSec, readerId, Read);
+
+        // a contributor stores a page and a "text file" that claims to be a script (stored XSS through /api/files)
+        var page = (await UploadAs(contributor, lib, "page.html", "<script src=\"/api/files/x\"></script>", "text/html"))["documentId"].G();
+        var script = (await UploadAs(contributor, lib, "x.txt", "fetch('/api/securables')", "text/javascript"))["documentId"].G();
+        Guid pageBlob, scriptBlob;
+        string scriptType;
+        await using (var c = await app.Database.Db.OpenAsync())
+        {
+            pageBlob = await c.ExecuteScalarAsync<Guid>("select blob_id from docs.document_versions where document_id = @page", new { page });
+            scriptBlob = await c.ExecuteScalarAsync<Guid>("select blob_id from docs.document_versions where document_id = @script", new { script });
+            scriptType = await c.ExecuteScalarAsync<string>("select content_type from core.blobs where id = @scriptBlob", new { scriptBlob });
+        }
+        // /api/files shows files inline with their stored type: document files are not served there
+        Assert.Equal(403, (int)(await reader.GetAsync($"/api/files/{pageBlob}")).StatusCode);
+        Assert.Equal(403, (int)(await reader.GetAsync($"/api/files/{scriptBlob}")).StatusCode);
+        // the type of a document's file comes from its extension, not from the uploader
+        Assert.Equal("text/plain; charset=utf-8", scriptType);
+
+        // the document's own routes: text in a sandbox, downloads as attachments of the extension's type
+        var preview = await reader.GetAsync($"/api/documents/{page}/preview");
+        Assert.Equal("text/plain", preview.Content.Headers.ContentType!.MediaType);
+        Assert.Contains("sandbox", preview.Headers.GetValues("Content-Security-Policy").Single());
+        var download = await reader.GetAsync($"/api/documents/{script}/download");
+        Assert.Equal("attachment", download.Content.Headers.ContentDisposition!.DispositionType);
+        Assert.Equal("text/plain", download.Content.Headers.ContentType!.MediaType);
+    }
 }

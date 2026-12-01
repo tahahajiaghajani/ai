@@ -256,7 +256,8 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
                 new { id = doc.ToString(), readerId }));
             blob = await c.ExecuteScalarAsync<Guid>("select blob_id from docs.document_versions where document_id = @doc", new { doc });
         }
-        Assert.Equal(200, (int)(await reader.GetAsync($"/api/files/{blob}")).StatusCode);
+        // document files are served by preview and download only (/api/files shows files inline, unaudited)
+        Assert.Equal(403, (int)(await reader.GetAsync($"/api/files/{blob}")).StatusCode);
         Assert.Equal(403, (int)(await viewer.GetAsync($"/api/files/{blob}")).StatusCode);
         Assert.Equal(403, (int)(await outsider.GetAsync($"/api/files/{blob}")).StatusCode);
 
