@@ -1,6 +1,8 @@
 // Pages of the process module as people see them: case numbers, labels and filters. Run: npx vitest run src/modules/process
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FormSchema } from "@/components/forms/schema";
 import type { TaskListItem, TimelineEntry } from "./api";
+import { draftTitle } from "./StartPage";
 import { CasesPage } from "./CasesPage";
 import { KartablePage } from "./KartablePage";
 import { CaseNumber, CaseTimeline, ltrText } from "./shared";
@@ -72,6 +74,25 @@ describe("outcomes in Persian", () => {
     expect(tags).not.toContain("reject");
     await page.unmount();
   }, 30_000);
+});
+
+describe("start-form drafts", () => {
+  const schema: FormSchema = {
+    components: [
+      { type: "select", key: "leaveType", label: "نوع مرخصی", options: [{ value: "annual", label: "استحقاقی" }, { value: "sick", label: "استعلاجی" }] },
+      { type: "number", key: "days", label: "تعداد روز" },
+      { type: "date", key: "from", label: "از تاریخ" },
+      { type: "textarea", key: "reason", label: "علت" },
+    ],
+  } as FormSchema;
+
+  it("are titled with what the person chose or wrote, in the form's order (option labels, not values)", () => {
+    expect(draftTitle("درخواست مرخصی", schema, { leaveType: "annual", days: 3, from: "2026-12-01" })).toBe("درخواست مرخصی — استحقاقی");
+    expect(draftTitle("درخواست مرخصی", schema, { days: 3, from: "2026-12-01", reason: "سفر" })).toBe("درخواست مرخصی — سفر");
+    expect(draftTitle("درخواست مرخصی", schema, { days: 3 })).toBe("درخواست مرخصی");
+    expect(draftTitle("درخواست مرخصی", schema, { reason: "ا".repeat(80) })).toBe(`درخواست مرخصی — ${"ا".repeat(60)}`);
+    expect(draftTitle("درخواست", null, { note: "متن" })).toBe("درخواست — متن");
+  });
 });
 
 describe("«پرونده‌ها» filters", () => {
