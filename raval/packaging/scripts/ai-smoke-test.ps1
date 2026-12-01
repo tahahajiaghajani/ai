@@ -245,6 +245,7 @@ try {
     $answer = (@($deltas | ForEach-Object { [string](Get-Prop $_ 'text') }) -join '').Trim()
     if ($final.Count -ne 1) { Show-Diagnostics; Fail "the assistant's stream ended without its final event ($($events.Count) events)" }
     if (-not $answer) { Show-Diagnostics; Fail 'the assistant streamed no text' }
+    if ($answer -match '</?think>') { Show-Diagnostics; Fail "the visible answer shows the model's reasoning tags: $answer" }
     Write-Log "answer ($($deltas.Count) deltas, model $(Get-Prop $final[0] 'model'), $(Get-Prop $final[0] 'tokensOut') tokens, queue $(Get-Prop $final[0] 'queueMs') ms, $(Get-Prop $final[0] 'durationMs') ms): $answer"
     if ([int](Get-Prop $final[0] 'tokensOut') -le 0) { Fail 'the final event reports no generated tokens' }
     $chatRole = @(Get-Prop (Invoke-Api GET '/api/ai/admin/runtime') 'roles') | Where-Object { (Get-Prop $_ 'role') -eq 'chat' }
@@ -254,7 +255,7 @@ try {
     # ----- 3. documents: embeddings, vector search and an answer from the document ------------------------------------
     Write-Step '3. a Persian document is indexed and embedded, found by vector search and asked about (RAG)'
     $ws = Invoke-Api POST '/api/workspaces' @{ key = 'aismoke'; name = 'آزمون هوش مصنوعی'; description = 'AI smoke test' }
-    $lib = Invoke-Api POST '/api/libraries' @{ workspaceId = (Get-Prop $ws 'id'); key = 'policies'; name = 'آیین‌نامه‌ها'; description = 'AI smoke test' }
+    $lib = Invoke-Api POST '/api/libraries' @{ workspaceId = (Get-Prop $ws 'id'); key = 'policies'; name = 'آیین‌نامه‌ها'; description = 'AI smoke test'; settings = @{ autoSummary = $true } }
     $libId = [string](Get-Prop $lib 'id')
     $text = @(
         'آیین‌نامهٔ تسهیلات رفاهی کارکنان بانک',
@@ -304,16 +305,18 @@ try {
     Write-Log "answer from the documents (mode $mode, $($citations.Count) citations): $(Get-Prop $final[0] 'answer')"
     # "search" would mean the chat model was not used (the non-AI fallback); a small model may answer without a marker
     if ($mode -notin @('ai', 'not_found')) { Show-Diagnostics; Fail "the answer from the documents is mode '$mode', expected the chat model's answer" }
-    if ($mode -eq 'ai' -and $citations.Count -eq 0) { Write-Warn 'the chat model answered without citing the document (a small model; the server keeps only valid citation markers)' }
+    if ($mode -eq 'ai' -and $citations.Count -eq 0) { Show-Diagnostics; Fail 'the answer from the documents points to no source' }
+    if ($mode -eq 'ai' -and -not ($citations | Where-Object { [string](Get-Prop $_ 'documentId') -eq $docId })) { Fail 'the answer from the documents does not point to the document' }
+    if ($citations.Count -gt 0) { Write-Log "citation: $(Get-Prop $citations[0] 'title')$(if (Get-Prop $citations[0] 'matched') { ' (matched by the server: the model wrote no marker)' })" }
 
-    # the summary is background work (docs.summarize): reported, not required
-    $summary = ''
-    $until = (Get-Date).AddMinutes(3)
-    while (-not $summary -and (Get-Date) -lt $until) {
-        $summary = [string](Get-Prop (Invoke-Api GET "/api/documents/$docId") 'summary')
-        if (-not $summary) { Start-Sleep -Seconds 10 }
-    }
-    if ($summary) { Write-Log "summary by the chat model: $summary" } else { Write-Warn 'no document summary within 3 minutes (background priority)' }
+    # the library summarises new documents: background AI work (lane ai, docs.summarize) after indexing
+    $summary = Wait-For "the document's summary by the chat model (docs.summarize, background priority)" {
+        $s = [string](Get-Prop (Invoke-Api GET "/api/documents/$docId") 'summary')
+        if ($s) { return $s }
+        return $null
+    } -Minutes 6 -EverySeconds 10
+    Write-Log "summary: $summary"
+    if ($summary -match '</?think>') { Fail "the summary shows the model's reasoning tags: $summary" }
     Save-Diagnostics
 
     # ----- 4. uninstall, everything removed ----------------------------------------------------------------------------
