@@ -102,6 +102,46 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task ARefusedJsonCallDoesNotTurnOffStructuredOutput()
+    {
+        await Reset();
+        var schema = JsonNode.Parse("""{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}""")!;
+        var (_, tgi) = await app.Provider("llm-tgi");
+        tgi.Reply = _ => """{"title":"فرم"}""";
+
+        // TGI's length error is "too long", not "the server does not know response_format"
+        tgi.FailStatus = System.Net.HttpStatusCode.UnprocessableEntity;
+        tgi.FailMessage = "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 500 `max_new_tokens`";
+        tgi.FailChat = 1;
+        var tooLong = await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.ChatJson([ChatMessage.User("فرم بلند")], schema, new AiCaller(Person, "forms.generate")));
+        Assert.Contains("طولانی", tooLong.Message);
+        Assert.Single(tgi.ChatRequests); // not asked again with instructions
+
+        // a request the server refuses for another reason: asked again with instructions, refused again — that was not
+        // about response_format, so the next call still uses it
+        tgi.FailStatus = System.Net.HttpStatusCode.BadRequest;
+        tgi.FailMessage = "temperature must be between 0 and 1";
+        tgi.FailChat = 2;
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate")));
+        var json = await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم", json["title"]!.GetValue<string>());
+        Assert.NotNull(tgi.ChatRequests.Last()["response_format"]);
+
+        // a real refusal of response_format is learned — until the provider is edited (e.g. its server was upgraded)
+        tgi.RejectResponseFormat = true;
+        await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Null(tgi.ChatRequests.Last()["response_format"]);
+        tgi.RejectResponseFormat = false;
+        var store = app.Services.GetRequiredService<ProviderStore>();
+        var p = (await store.List()).Single(x => x.Name == "llm-tgi");
+        await store.Update(p.Id, new ProviderInput(p.Name, p.BaseUrl, null, p.Models, p.Enabled, p.Priority, p.MaxConcurrency, p.Options), null);
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.NotNull(tgi.ChatRequests.Last()["response_format"]);
+    }
+
+    [DbFact]
     public async Task EmbeddingsOfSeveralCallersGoInOneRequest()
     {
         await Reset();

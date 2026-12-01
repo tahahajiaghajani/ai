@@ -72,6 +72,17 @@ public class OpenAiClientTests
         Assert.Null(none.RetryAfter);
     }
 
+    [Theory]
+    [InlineData("Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 500 `max_new_tokens`", true)]
+    [InlineData("This model's maximum context length is 4096 tokens. However, you requested 5000 tokens", true)]
+    [InlineData("the request exceeds the available context size, try increasing it", true)]
+    [InlineData("Requested tokens (5000) exceed context window of 4096", true)]
+    [InlineData("prompt is too long: 9000 tokens > 8192 maximum", true)]
+    [InlineData("too many tokens in the input", true)]
+    [InlineData("response_format json_schema is not supported", false)]
+    [InlineData("temperature must be between 0 and 1", false)]
+    public void LengthErrorsAreRecognised(string message, bool context) => Assert.Equal(context, OpenAiClient.IsContextError(message));
+
     [Fact]
     public async Task TheCallersCancellationStaysACancellation()
     {

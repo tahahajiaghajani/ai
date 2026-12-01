@@ -34,6 +34,8 @@ internal sealed class ProviderRouter
     private readonly Func<HttpClient> _proxied;
     private readonly ConcurrentDictionary<string, CircuitBreaker> _breakers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, ProviderCaps> _caps = new();
+    /// <summary>The provider version (updated_at) its learned capabilities belong to.</summary>
+    private readonly ConcurrentDictionary<Guid, DateTime> _capsOf = new();
     private readonly ConcurrentDictionary<string, int> _dims = new(StringComparer.Ordinal);
     /// <summary>Embedding models whose size is being asked for, and when a failed question may be asked again.</summary>
     private readonly ConcurrentDictionary<string, DateTimeOffset> _dimsProbe = new(StringComparer.Ordinal);
@@ -63,6 +65,12 @@ internal sealed class ProviderRouter
     public async Task Reload(CancellationToken ct = default)
     {
         _providers = await _store.List(ct);
+        // an edited provider (another server, another model, another JSON setting) learns its capabilities afresh
+        foreach (var p in _providers)
+        {
+            if (_capsOf.TryGetValue(p.Id, out var seen) && seen != p.UpdatedAt) _caps.TryRemove(p.Id, out _);
+            _capsOf[p.Id] = p.UpdatedAt;
+        }
         try
         {
             foreach (var (model, dims) in await _db.Query<(string, int)>("select model, dims from ai.model_dims", ct: ct))

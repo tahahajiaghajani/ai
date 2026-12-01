@@ -141,10 +141,15 @@ internal sealed class OpenAiClient
         return wait is { } w ? (w < TimeSpan.Zero ? TimeSpan.Zero : w) : null;
     }
 
-    internal static bool IsContextError(string message) =>
-        message.Contains("context", StringComparison.OrdinalIgnoreCase) &&
-        (message.Contains("exceed", StringComparison.OrdinalIgnoreCase) || message.Contains("length", StringComparison.OrdinalIgnoreCase)
-         || message.Contains("too long", StringComparison.OrdinalIgnoreCase) || message.Contains("too large", StringComparison.OrdinalIgnoreCase));
+    /// <summary>Does a refusal say the request is too long (llama.cpp, vLLM, OpenAI, TGI's "inputs tokens +
+    /// max_new_tokens must be &lt;= …", "prompt is too long", "too many tokens")?</summary>
+    internal static bool IsContextError(string message)
+    {
+        bool Has(string s) => message.Contains(s, StringComparison.OrdinalIgnoreCase);
+        if (Has("context") && (Has("exceed") || Has("length") || Has("too long") || Has("too large") || Has("window") || Has("overflow"))) return true;
+        return Has("max_new_tokens") || Has("too many tokens") || Has("token limit")
+            || (Has("prompt") || Has("input")) && (Has("too long") || Has("too large"));
+    }
 
     private static string? ExtractMessage(string body)
     {
@@ -248,10 +253,15 @@ internal sealed class OpenAiClient
         resp.Dispose();
         if (call.JsonSchema is not null && !instructions && Flavor == ProviderFlavor.OpenAi && err.Kind == ProviderErrorKind.BadRequest && caps.MayFallBack)
         {
-            // the server does not know response_format json_schema (older vLLM/TGI/Ollama builds): ask with instructions
-            caps.Refused();
+            // maybe the server does not know response_format json_schema (older vLLM/TGI/Ollama builds): ask with
+            // instructions, and remember it only when that is answered — a request refused both ways was refused for
+            // another reason, and must not turn off schema-constrained output for every later call
             resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, true)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode) return resp;
+            if (resp.IsSuccessStatusCode)
+            {
+                caps.Refused();
+                return resp;
+            }
             err = await Error(resp, ct).ConfigureAwait(false);
             resp.Dispose();
         }

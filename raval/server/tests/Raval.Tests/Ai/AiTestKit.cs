@@ -41,6 +41,8 @@ public sealed class FakeLlm
     public HttpStatusCode FailStatus { get; set; } = HttpStatusCode.InternalServerError;
     /// <summary>Retry-After header of the failed chat requests (rate limiting).</summary>
     public TimeSpan? FailRetryAfter { get; set; }
+    /// <summary>Error message of the failed chat requests.</summary>
+    public string FailMessage { get; set; } = "boom";
     /// <summary>Answer 400 to response_format json_schema (an older server).</summary>
     public bool RejectResponseFormat { get; set; }
     /// <summary>Delay between streamed chunks.</summary>
@@ -103,7 +105,7 @@ public sealed class FakeLlm
         ChatRequests.Enqueue(body);
         if (Interlocked.Decrement(ref FailChat) >= 0)
         {
-            var failed = Json(FailStatus, new { error = new { message = "boom", type = "server_error" } });
+            var failed = Json(FailStatus, new { error = new { message = FailMessage, type = "server_error" } });
             if (FailRetryAfter is { } wait) failed.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(wait);
             return failed;
         }
