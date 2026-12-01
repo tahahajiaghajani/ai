@@ -8,8 +8,8 @@ import { api, errorMessage } from "@/app/api";
 import type { FieldComponent } from "@/components/forms/schema";
 import { faNum } from "@/lib/persian";
 import {
-  appendCards, boardColumns, boardLanes, canMove, cellGroup, colorOf, laneMovable, moveCard, moveSet, neighbour, NO_VALUE, replaceCard, valueOfKey,
-  type BoardColumn, type BoardLane, type Cell,
+  appendCards, boardColumns, boardLanes, canMove, cellGroup, colorOf, fromServer, laneMovable, moveCard, moveSet, neighbour, nextOffset, NO_VALUE,
+  replaceCard, valueOfKey, type BoardColumn, type BoardLane, type Cell,
 } from "./board";
 import { CardBody, useMove } from "./shared";
 import type { BaseQuery, BoardOptions, GroupData, GroupedList, LayoutRecord } from "./types";
@@ -39,7 +39,7 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
   });
   // the board as shown: the server's groups, the next pages of columns and moves not yet answered
   const [groups, setGroups] = useState<GroupData[]>([]);
-  useLayoutEffect(() => { if (list.data) setGroups(list.data.groups); }, [list.data]);
+  useLayoutEffect(() => { if (list.data) setGroups(fromServer(list.data.groups)); }, [list.data]);
   const [drag, setDrag] = useState<{ card: LayoutRecord; from: Cell } | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
@@ -59,12 +59,13 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
     else setGroups((gs) => gs.map((g) => ({ ...g, count: g.records.some((x) => x.id === card.id) ? g.count - 1 : g.count, records: g.records.filter((x) => x.id !== card.id) })));
   };
 
-  const loadMore = async (cell: Cell, loaded: number) => {
+  /** The next page of a cell, from where the cell's own pages left off in the server's order. */
+  const loadMore = async (cell: Cell, offset: number) => {
     setLoading(cellKey(cell));
     try {
       const r = await api.post<GroupedList>(`/forms/${formId}/records/query`, {
         ...query,
-        group: { field, lane, limit: PAGE, offset: loaded, values: [valueOfKey(cell.column)], lanes: lane ? [valueOfKey(cell.lane)] : undefined },
+        group: { field, lane, limit: PAGE, offset, values: [valueOfKey(cell.column)], lanes: lane ? [valueOfKey(cell.lane)] : undefined },
       });
       if (r.groups[0]) setGroups((gs) => appendCards(gs, cell, r.groups[0].records));
     } finally {
@@ -142,7 +143,7 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
         }}>
         {cards.map((c) => renderCard(c, cell))}
         {group && cards.length < group.count && (
-          <Button block size="small" type="dashed" loading={loading === key} onClick={() => loadMore(cell, cards.length)}>
+          <Button block size="small" type="dashed" loading={loading === key} onClick={() => loadMore(cell, nextOffset(group))}>
             {faNum(group.count - cards.length)} کارت دیگر
           </Button>
         )}

@@ -142,6 +142,46 @@ describe("the board", () => {
     expect(column(2).textContent).not.toContain("وام c");
     await page.unmount();
   });
+
+  it("loads a column's next cards from where the server's order left off, also after a card moved into it", async () => {
+    // «در حال بررسی» holds r01…r25 in the server's order; the card m, the oldest record, sorts last there once it has moved
+    const review = Array.from({ length: 25 }, (_, i) => record(`r${String(i + 1).padStart(2, "0")}`, { status: "review" }));
+    let moved = false;
+    const m = () => record("m", { status: moved ? "review" : "new" }, { version: moved ? 3 : 2 });
+    fakeApi({
+      "POST /forms/f1/records/query": (body) => {
+        const all: GroupData[] = [
+          ...(moved ? [] : [{ value: "new", label: "ثبت‌شده", lane: null, laneLabel: null, count: 1, records: [m()] }]),
+          { value: "review", label: "در حال بررسی", lane: null, laneLabel: null, count: moved ? 26 : 25, records: moved ? [...review, m()] : review },
+        ];
+        const g = body.group;
+        const offset = g.offset ?? 0;
+        const asked = g.values ? all.filter((x) => g.values.includes(x.value)) : all;
+        return { data: { groups: asked.map((x) => ({ ...x, records: x.records.slice(offset, offset + g.limit) })), total: 26, field: "status", limit: g.limit, offset } };
+      },
+      "PATCH /forms/f1/records/m": (body) => {
+        moved = true;
+        return { data: { id: "m", readable: true, version: 3, record: record("m", { status: body.set.status }, { version: 3 }) } };
+      },
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={{ field: "status", columns: [{ value: "new" }, { value: "review" }] }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 21, "the cards");
+    const cell = () => page.div.querySelectorAll(".rv-cell")[1];
+    const shown = () => [...cell().querySelectorAll(".rv-card-title")].map((t) => t.textContent!.replace("وام ", ""));
+    const more = () => [...cell().querySelectorAll("button")].find((b) => b.textContent!.includes("کارت دیگر"));
+
+    await key(page.div.querySelector(".rv-card")!, "ArrowLeft"); // m → «در حال بررسی», on top
+    await waitFor(() => shown().includes("m"), "the moved card");
+    await settle();
+    for (let i = 0; i < 3 && more(); i++) {
+      await act(async () => { more()!.click(); });
+      await settle();
+    }
+    const missing = review.map((r) => r.id).filter((id) => !shown().includes(id));
+    expect({ missing, remaining: more()?.textContent ?? "(no button)" }).toEqual({ missing: [], remaining: "(no button)" });
+    expect(shown()).toHaveLength(26);
+    await page.unmount();
+  });
 });
 
 // ------------------------------------------------------------------------------------------ timeline

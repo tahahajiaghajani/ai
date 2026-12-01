@@ -2,7 +2,8 @@
 import { describe, expect, it } from "vitest";
 import type { FieldComponent } from "@/components/forms/schema";
 import {
-  appendCards, boardColumns, boardLanes, canMove, colorOf, keyOf, moveCard, moveSet, neighbour, NO_VALUE, NO_VALUE_LABEL, PALETTE, STATUS_COLORS,
+  appendCards, boardColumns, boardLanes, canMove, cellGroup, colorOf, fromServer, keyOf, moveCard, moveSet, neighbour, nextOffset, NO_VALUE, NO_VALUE_LABEL,
+  PALETTE, STATUS_COLORS,
 } from "./board";
 import type { GroupData, LayoutRecord } from "./types";
 
@@ -103,6 +104,27 @@ describe("moves", () => {
     const more = appendCards([g("new", 3, { records: [a] })], { column: "new", lane: NO_VALUE }, [card("a"), card("b")]);
     expect(more[0].records.map((r) => r.id)).toEqual(["a", "b"]);
     expect(keyOf(null)).toBe(NO_VALUE);
+  });
+
+  it("load a cell's next page from where its own pages left off in the server's order", () => {
+    const review = { column: "review", lane: NO_VALUE };
+    const [r1, r2, r3, m] = [card("r1"), card("r2"), card("r3"), card("m")];
+    let groups = fromServer([g("new", 1, { records: [m] }), g("review", 5, { records: [r1, r2, r3] })]);
+    expect(nextOffset(cellGroup(groups, review))).toBe(3);
+    // a card moved in takes a place somewhere in the server's order, not among the three loaded: the next page still starts
+    // at the fourth record; a card moved out frees its place
+    groups = moveCard(groups, m, from, review, { label: "در حال بررسی" });
+    expect(nextOffset(cellGroup(groups, review))).toBe(3);
+    groups = moveCard(groups, r2, review, from, { label: "ثبت‌شده" });
+    expect(nextOffset(cellGroup(groups, review))).toBe(2);
+    expect(nextOffset(cellGroup(groups, from))).toBe(0); // r2 was not listed there
+    // and back: it takes its old place again
+    groups = moveCard(groups, r2, from, review, { label: "در حال بررسی" });
+    expect(nextOffset(cellGroup(groups, review))).toBe(3);
+    // the next page lists the moved card too: shown once, and from then on counted
+    groups = appendCards(groups, review, [card("r4"), m, card("r5")]);
+    expect(cellGroup(groups, review)!.records.map((r) => r.id)).toEqual(["r2", "m", "r1", "r3", "r4", "r5"]);
+    expect(nextOffset(cellGroup(groups, review))).toBe(6);
   });
 });
 

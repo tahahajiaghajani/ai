@@ -67,6 +67,8 @@ export interface GroupData {
   laneLabel?: string | null;
   count: number;
   records: LayoutRecord[];
+  /** the board's own: ids of the cards the server's pages listed for this cell (cards moved in are not among them) */
+  listed?: string[];
 }
 
 export interface GroupedList {

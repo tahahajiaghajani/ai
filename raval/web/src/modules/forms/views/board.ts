@@ -146,14 +146,15 @@ export function neighbour(columns: BoardColumn[], key: string, step: 1 | -1): Bo
   return i < 0 ? undefined : columns[i + step];
 }
 
-/** The board after a move, before the server answers: the card leaves its cell and goes on top of the target's, counts follow. */
+/** The board after a move, before the server answers: the card leaves its cell and goes on top of the target's, counts follow
+ * (the cells keep the cards their pages listed: see nextOffset). */
 export function moveCard(groups: GroupData[], card: LayoutRecord, from: Cell, to: Cell, target: { label: string; laneLabel?: string | null }): GroupData[] {
   const out = groups.map((g) => ({ ...g, records: g.records.filter((r) => r.id !== card.id) }));
   const source = cellGroup(out, from);
   if (source) source.count = Math.max(0, source.count - 1);
   let dest = cellGroup(out, to);
   if (!dest) {
-    dest = { value: valueOfKey(to.column), label: target.label, lane: valueOfKey(to.lane), laneLabel: target.laneLabel ?? null, count: 0, records: [] };
+    dest = { value: valueOfKey(to.column), label: target.label, lane: valueOfKey(to.lane), laneLabel: target.laneLabel ?? null, count: 0, records: [], listed: [] };
     out.push(dest);
   }
   dest.count += 1;
@@ -165,12 +166,30 @@ export function moveCard(groups: GroupData[], card: LayoutRecord, from: Cell, to
 export const replaceCard = (groups: GroupData[], card: LayoutRecord): GroupData[] =>
   groups.map((g) => ({ ...g, records: g.records.map((r) => (r.id === card.id ? card : r)) }));
 
-/** Cards appended to a cell (the next page of one column). */
+/** The groups of a server answer as the board keeps them: each cell remembers which cards its pages listed. */
+export const fromServer = (groups: GroupData[]): GroupData[] => groups.map((g) => ({ ...g, listed: g.records.map((r) => r.id) }));
+
+/**
+ * Where the next page of a cell starts in the server's order: the cards it shows that its own pages listed. A card moved
+ * in has a place somewhere in that order, usually past the loaded ones (counting it would skip a record there); a card
+ * moved out no longer takes a place. A card a page lists again is shown once (appendCards).
+ */
+export function nextOffset(g: GroupData | undefined): number {
+  if (!g) return 0;
+  const listed = new Set(g.listed ?? g.records.map((r) => r.id));
+  return g.records.filter((r) => listed.has(r.id)).length;
+}
+
+/** Cards appended to a cell (the next page of one column), each card once. */
 export function appendCards(groups: GroupData[], cell: Cell, cards: LayoutRecord[]): GroupData[] {
   return groups.map((g) => {
     if (!sameCell(groupCell(g), cell)) return g;
     const have = new Set(g.records.map((r) => r.id));
-    return { ...g, records: [...g.records, ...cards.filter((c) => !have.has(c.id))] };
+    return {
+      ...g,
+      records: [...g.records, ...cards.filter((c) => !have.has(c.id))],
+      listed: [...(g.listed ?? g.records.map((r) => r.id)), ...cards.map((c) => c.id)],
+    };
   });
 }
 
