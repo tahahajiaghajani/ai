@@ -1,0 +1,545 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Dapper;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+
+namespace Raval.Modules.Documents;
+
+public sealed record LibraryInput(Guid WorkspaceId, string Key, string Name, string? Description, JsonObject? Settings);
+public sealed record LibraryUpdate(string? Name, string? Description, JsonObject? Settings);
+public sealed record FolderInput(Guid? ParentId, string Name);
+public sealed record FolderUpdate(string? Name, Guid? ParentId, bool MoveToRoot = false);
+public sealed record RecycleItem(string Type, Guid Id);
+public sealed record RecycleRequest(List<RecycleItem> Items);
+
+/// <summary>Libraries (securable under the workspace), folders (tree with materialised paths, optional unique
+/// permissions), securables on demand for folders and documents, and the recycle bin.</summary>
+public sealed partial class LibraryService(Db db, AccessService access, Securables securables, DocAccess docAccess, AuditService audit)
+{
+    public static readonly string[] AllowedColumnTypes =
+    [
+        "text", "textarea", "number", "currency", "percent", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card",
+        "postalCode", "date", "datetime", "time", "select", "multiselect", "radio", "checkbox", "checkboxes", "switch", "rating",
+        "user", "users", "group", "orgUnit",
+    ];
+
+    private static readonly HashSet<string> ReservedKeys =
+        ["name", "title", "tags", "status", "createdBy", "createdAt", "updatedBy", "updatedAt", "contentType", "extension", "size", "folderId", "id"];
+
+    [GeneratedRegex("^[a-z][a-z0-9_-]{1,40}$")] private static partial Regex KeyRegex();
+    [GeneratedRegex("^[a-zA-Z][a-zA-Z0-9_]{0,40}$")] private static partial Regex ColumnKeyRegex();
+
+    public async Task<LibraryRow> Library(Guid id, CancellationToken ct = default) =>
+        await db.One<LibraryRow>("select * from docs.libraries where id = @id and deleted_at is null", new { id }, ct) ?? throw ApiException.NotFound("کتابخانه پیدا نشد.");
+
+    public async Task<FolderRow> Folder(Guid id, Guid libraryId, CancellationToken ct = default) =>
+        await db.One<FolderRow>("select * from docs.folders where id = @id and library_id = @libraryId and deleted_at is null", new { id, libraryId }, ct)
+        ?? throw ApiException.NotFound("پوشه پیدا نشد.");
+
+    // ------------------------------------------------------------------------------------------ libraries
+
+    public static LibrarySettings ValidateSettings(JsonObject? json, LibrarySettings? current = null)
+    {
+        var s = json is null ? current ?? new LibrarySettings() : LibrarySettings.From(json);
+        var errors = new Dictionary<string, string[]>();
+        if (s.Versioning is not ("none" or "major" or "major_minor")) errors["versioning"] = ["نسخه‌بندی باید «بدون نسخه»، «اصلی» یا «اصلی و فرعی» باشد."];
+        if (s.MaxVersions is < 0 or > 1000) errors["maxVersions"] = ["تعداد نسخه‌های نگه‌داشته باید بین ۰ تا ۱۰۰۰ باشد."];
+        var keys = new HashSet<string>();
+        for (var i = 0; i < s.Columns.Count; i++)
+        {
+            var c = s.Columns[i];
+            c.Key = (c.Key ?? "").Trim();
+            c.Label = (c.Label ?? "").Trim();
+            var field = $"columns[{i}]";
+            if (!ColumnKeyRegex().IsMatch(c.Key) || ReservedKeys.Contains(c.Key)) errors[field + ".key"] = [$"کلید ستون «{c.Key}» معتبر نیست (حرف لاتین، عدد و _؛ نام‌های رزروشده مجاز نیست)."];
+            else if (!keys.Add(c.Key)) errors[field + ".key"] = [$"کلید ستون «{c.Key}» تکراری است."];
+            if (c.Label.Length == 0) errors[field + ".label"] = ["عنوان ستون لازم است."];
+            if (!AllowedColumnTypes.Contains(c.Type)) errors[field + ".type"] = [$"نوع «{c.Type}» برای ستون کتابخانه مجاز نیست."];
+            if (c.Type is "select" or "multiselect" or "radio" or "checkboxes")
+            {
+                c.Options = (c.Options ?? []).Where(o => !string.IsNullOrWhiteSpace(o.Value)).ToList();
+                foreach (var o in c.Options) if (string.IsNullOrWhiteSpace(o.Label)) o.Label = o.Value;
+                if (c.Options.Count == 0) errors[field + ".options"] = ["گزینه‌های ستون را وارد کنید."];
+            }
+            else c.Options = null;
+        }
+        s.AllowedExtensions = s.AllowedExtensions.Select(e => e.Trim().ToLowerInvariant()).Where(e => e.Length > 0)
+            .Select(e => e.StartsWith('.') ? e : "." + e).Distinct().ToList();
+        if (errors.Count > 0) throw ApiException.Validation(errors);
+        return s;
+    }
+
+    private static void ValidateName(string? name, string? key)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 150) errors["name"] = ["نام کتابخانه لازم است (حداکثر ۱۵۰ نویسه)."];
+        if (key is not null && !KeyRegex().IsMatch(key)) errors["key"] = ["کلید باید با حرف لاتین کوچک شروع شود و فقط حرف، عدد، - و _ داشته باشد."];
+        if (errors.Count > 0) throw ApiException.Validation(errors);
+    }
+
+    public async Task<Guid> CreateLibrary(UserContext who, LibraryInput input, CancellationToken ct = default)
+    {
+        var ws = await db.One<(Guid Id, Guid SecurableId)>("select id, securable_id from core.workspaces where id = @id", new { id = input.WorkspaceId }, ct);
+        if (ws.Id == Guid.Empty) throw ApiException.NotFound("فضای کاری پیدا نشد.");
+        await access.Demand(who, ws.SecurableId, Perm.ManageLists, ct, "برای ساخت کتابخانه دسترسی «طراحی فرم و فهرست» در این فضای کاری لازم است.");
+        ValidateName(input.Name, input.Key);
+        var settings = ValidateSettings(input.Settings);
+        if (await db.Scalar<bool>("select exists(select 1 from docs.libraries where key = @key and deleted_at is null)", new { key = input.Key }, ct))
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["این کلید پیش‌تر استفاده شده است."] });
+        var id = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            var sid = await securables.Create(tx, "library", ws.SecurableId, input.Name.Trim(), who.User?.Id, ws.Id, ct: ct);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into docs.libraries (id, workspace_id, securable_id, key, name, description, settings, created_by)
+                values (@id, @ws, @sid, @key, @name, @description, @settings, @by)
+                """, new { id, ws = ws.Id, sid, key = input.Key, name = input.Name.Trim(), description = input.Description?.Trim(), settings = new Jsonb(settings.ToJson()), by = who.User?.Id }, ct));
+            await audit.Write(who, "documents.library_created", "library", id.ToString(), new { input.Key, input.Name, settings = settings.ToJson() }, ws.Id, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+        return id;
+    }
+
+    public async Task UpdateLibrary(UserContext who, Guid id, LibraryUpdate input, CancellationToken ct = default)
+    {
+        var lib = await Library(id, ct);
+        await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
+        if (input.Name is not null) ValidateName(input.Name, null);
+        var settings = ValidateSettings(input.Settings, lib.Parsed);
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("update docs.libraries set name = coalesce(@name, name), description = coalesce(@description, description), settings = @settings where id = @id",
+                new { id, name = input.Name?.Trim(), description = input.Description, settings = new Jsonb(settings.ToJson()) }, ct));
+            if (input.Name is not null) await securables.Rename(tx, lib.SecurableId, input.Name.Trim(), ct);
+            await audit.Write(who, "documents.library_updated", "library", id.ToString(), new { input.Name, settings = settings.ToJson() }, lib.WorkspaceId, tx, ct);
+            // summaries just switched on: summarise what is already there (in the background)
+            if (settings.AutoSummary && !lib.Parsed.AutoSummary)
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into core.jobs (id, lane, kind, payload, priority, owner_id, dedupe_key)
+                    select gen_random_uuid(), 'ai', 'docs.summarize', jsonb_build_object('documentId', d.id), -5, @by, 'docs.summarize:' || d.id
+                    from docs.documents d where d.library_id = @id and d.deleted_at is null and d.summary is null
+                    on conflict (dedupe_key) where dedupe_key is not null and status in ('queued','running') do nothing
+                    """, new { id, by = who.User?.Id }, ct));
+        }, ct);
+    }
+
+    public async Task DeleteLibrary(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        var lib = await Library(id, ct);
+        await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("update docs.libraries set deleted_at = now() where id = @id", new { id }, ct));
+            await audit.Write(who, "documents.library_deleted", "library", id.ToString(), new { lib.Key, lib.Name }, lib.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    /// <summary>Queues re-indexing of every visible version of the library (bulk priority: off-peak or idle).</summary>
+    public async Task<int> Reindex(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        var lib = await Library(id, ct);
+        await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
+        var n = await db.Tx(async (c, tx) =>
+        {
+            var count = await c.ExecuteAsync(tx.Cmd("""
+                insert into core.jobs (id, lane, kind, payload, priority, owner_id, dedupe_key, max_attempts)
+                select gen_random_uuid(), 'ingest', 'docs.ingest', jsonb_build_object('versionId', v.id, 'bulk', true), -10, @by, 'docs.ingest:' || v.id, 3
+                from docs.documents d join docs.document_versions v on v.id in (d.current_version_id, d.published_version_id)
+                where d.library_id = @id and d.deleted_at is null
+                on conflict (dedupe_key) where dedupe_key is not null and status in ('queued','running') do nothing
+                """, new { id, by = who.User?.Id }, ct));
+            await c.ExecuteAsync(tx.Cmd("select pg_notify(@ch, 'ingest')", new { ch = JobQueue.Channel }, ct));
+            await audit.Write(who, "documents.library_reindexed", "library", id.ToString(), new { count }, lib.WorkspaceId, tx, ct);
+            return count;
+        }, ct);
+        return n;
+    }
+
+    // ------------------------------------------------------------------------------------------ folders
+
+    public static string CleanName(string? name, string what = "نام")
+    {
+        var n = Raval.Core.Persian.PersianText.Clean(name);
+        foreach (var ch in Path.GetInvalidFileNameChars().Concat(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])) n = n.Replace(ch, '_');
+        n = n.Trim().Trim('.').Trim();
+        if (n.Length == 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = [$"{what} لازم است."] });
+        if (n.Length > 150) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = [$"{what} حداکثر ۱۵۰ نویسه است."] });
+        return n;
+    }
+
+    public async Task<Guid> CreateFolder(UserContext who, Guid libraryId, FolderInput input, CancellationToken ct = default)
+    {
+        var lib = await Library(libraryId, ct);
+        var name = CleanName(input.Name, "نام پوشه");
+        FolderRow? parent = input.ParentId is { } pid ? await Folder(pid, libraryId, ct) : null;
+        await access.Demand(who, await docAccess.FolderSecurable(parent?.Id, lib, ct), Perm.AddItems, ct, "برای ساخت پوشه در اینجا دسترسی «افزودن» لازم است.");
+        var id = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            await InsertFolder(tx, id, lib, parent, name, who, ct);
+            await audit.Write(who, "documents.folder_created", "folder", id.ToString(), new { library = libraryId, parent = parent?.Id, name }, lib.WorkspaceId, tx, ct);
+        }, ct);
+        return id;
+    }
+
+    internal static async Task InsertFolder(NpgsqlTransaction tx, Guid id, LibraryRow lib, FolderRow? parent, string name, UserContext who, CancellationToken ct)
+    {
+        var exists = await tx.Connection!.ExecuteScalarAsync<bool>(tx.Cmd("""
+            select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null)
+            """, new { lib = lib.Id, parent = parent?.Id, name }, ct));
+        if (exists) throw ApiException.Conflict($"پوشه‌ای با نام «{name}» اینجا هست.", "exists");
+        await tx.Connection!.ExecuteAsync(tx.Cmd("""
+            insert into docs.folders (id, library_id, parent_id, name, path, created_by)
+            values (@id, @lib, @parent, @name, @path, @by)
+            """, new { id, lib = lib.Id, parent = parent?.Id, name, path = (parent?.Path ?? []).Append(id).ToArray(), by = who.User?.Id }, ct));
+    }
+
+    public async Task UpdateFolder(UserContext who, Guid libraryId, Guid id, FolderUpdate input, CancellationToken ct = default)
+    {
+        var lib = await Library(libraryId, ct);
+        var folder = await Folder(id, libraryId, ct);
+        var sec = await docAccess.FolderSecurable(folder.Id, lib, ct);
+        await access.Demand(who, sec, Perm.EditItems, ct, "برای تغییر این پوشه دسترسی «ویرایش» لازم است.");
+        var name = input.Name is null ? folder.Name : CleanName(input.Name, "نام پوشه");
+        var moving = input.MoveToRoot ? folder.ParentId is not null : input.ParentId is { } np && np != folder.ParentId;
+        FolderRow? target = null;
+        if (moving && !input.MoveToRoot)
+        {
+            target = await Folder(input.ParentId!.Value, libraryId, ct);
+            if (target.Path.Contains(folder.Id)) throw ApiException.BadRequest("پوشه را نمی‌توان به درون خودش منتقل کرد.");
+            await access.Demand(who, await docAccess.FolderSecurable(target.Id, lib, ct), Perm.AddItems, ct, "در پوشهٔ مقصد دسترسی «افزودن» ندارید.");
+        }
+        else if (moving) await access.Demand(who, lib.SecurableId, Perm.AddItems, ct, "در ریشهٔ کتابخانه دسترسی «افزودن» ندارید.");
+        var parentId = moving ? target?.Id : folder.ParentId;
+        await db.Tx(async (c, tx) =>
+        {
+            var clash = await c.ExecuteScalarAsync<bool>(tx.Cmd("""
+                select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null and id <> @id)
+                """, new { lib = libraryId, parent = parentId, name, id }, ct));
+            if (clash) throw ApiException.Conflict($"پوشه‌ای با نام «{name}» در مقصد هست.", "exists");
+            await c.ExecuteAsync(tx.Cmd("update docs.folders set name = @name, updated_at = now() where id = @id", new { id, name }, ct));
+            if (folder.SecurableId is { } fs && name != folder.Name) await securables.Rename(tx, fs, name, ct);
+            if (moving)
+            {
+                await c.ExecuteAsync(tx.Cmd("update docs.folders set parent_id = @parentId where id = @id", new { id, parentId }, ct));
+                await Rebase(tx, lib, folder.Id, target?.Path ?? [], ct);
+            }
+            await audit.Write(who, moving ? "documents.folder_moved" : "documents.folder_renamed", "folder", id.ToString(),
+                new { from = folder.Name, to = name, parent = parentId }, lib.WorkspaceId, tx, ct);
+        }, ct);
+        if (moving) access.InvalidateSecurables();
+    }
+
+    /// <summary>After a folder moved (or was restored elsewhere): paths of its subtree, the parents of securables in it
+    /// (inheriting ones take their new parent's ACL) and the permission scope of its documents.</summary>
+    internal static async Task Rebase(NpgsqlTransaction tx, LibraryRow lib, Guid folderId, Guid[] newParentPath, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        await c.ExecuteAsync(tx.Cmd("""
+            update docs.folders set path = @prefix || path[array_position(path, @folderId):array_length(path, 1)]
+            where @folderId = any(path)
+            """, new { folderId, prefix = newParentPath }, ct));
+        // securables of folders in the subtree, top-down: parent = nearest securable above
+        var subtree = (await c.QueryAsync<(Guid Id, Guid? ParentId, Guid? SecurableId, int Depth)>(tx.Cmd("""
+            select id, parent_id, securable_id, array_length(path, 1) as depth from docs.folders where @folderId = any(path) order by depth
+            """, new { folderId }, ct))).ToList();
+        foreach (var f in subtree.Where(f => f.SecurableId is not null))
+        {
+            var parentSec = f.ParentId is null ? lib.SecurableId
+                : await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select docs.folder_scope(@p)", new { p = f.ParentId }, ct)) ?? lib.SecurableId;
+            await Reparent(tx, f.SecurableId!.Value, parentSec, ct);
+        }
+        var ids = subtree.Select(f => f.Id).ToArray();
+        // documents with their own securable hang under their folder's scope; the others take it as their scope
+        var docs = (await c.QueryAsync<(Guid Id, Guid? FolderId, Guid SecurableId)>(tx.Cmd(
+            "select id, folder_id, securable_id from docs.documents where folder_id = any(@ids) and securable_id is not null", new { ids }, ct))).ToList();
+        foreach (var d in docs)
+        {
+            var parentSec = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select docs.folder_scope(@f)", new { f = d.FolderId }, ct)) ?? lib.SecurableId;
+            await Reparent(tx, d.SecurableId, parentSec, ct);
+        }
+        await c.ExecuteAsync(tx.Cmd("update docs.documents set scope_securable_id = docs.folder_scope(folder_id) where folder_id = any(@ids) and securable_id is null",
+            new { ids }, ct));
+    }
+
+    /// <summary>Moves a securable under a new parent; while it inherits, it (and its inheriting subtree) takes the parent's ACL.</summary>
+    internal static async Task Reparent(NpgsqlTransaction tx, Guid securableId, Guid parentId, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        await c.ExecuteAsync(tx.Cmd("update iam.securables set parent_id = @parentId where id = @securableId", new { securableId, parentId }, ct));
+        var inherits = await c.ExecuteScalarAsync<bool>(tx.Cmd("select inherits from iam.securables where id = @securableId", new { securableId }, ct));
+        if (!inherits) return;
+        await c.ExecuteAsync(tx.Cmd("""
+            with recursive sub(id) as (
+              select @securableId::uuid
+              union all
+              select s.id from iam.securables s join sub on s.parent_id = sub.id where s.inherits)
+            update iam.securables set acl_id = (select acl_id from iam.securables where id = @parentId) where id in (select id from sub)
+            """, new { securableId, parentId }, ct));
+    }
+
+    /// <summary>The folder's own securable (created inheriting from its scope on first use), for unique permissions.</summary>
+    public async Task<Guid> EnsureFolderSecurable(UserContext who, Guid libraryId, Guid id, CancellationToken ct = default)
+    {
+        var lib = await Library(libraryId, ct);
+        var folder = await Folder(id, libraryId, ct);
+        if (folder.SecurableId is { } existing) return existing;
+        var parentSec = await docAccess.FolderSecurable(folder.ParentId, lib, ct);
+        var mine = await access.Effective(who, parentSec, ct);
+        if (!mine.Has(Perm.ManagePermissions) && !mine.Has(Perm.ShareItems)) throw ApiException.Forbidden("برای تعیین دسترسی این پوشه دسترسی «مدیریت دسترسی» لازم است.");
+        var sid = await db.Tx(async (c, tx) =>
+        {
+            var current = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select securable_id from docs.folders where id = @id for update", new { id }, ct));
+            if (current is { } already) return already;
+            var s = await securables.Create(tx, "folder", parentSec, folder.Name, who.User?.Id, lib.WorkspaceId, ct: ct);
+            await c.ExecuteAsync(tx.Cmd("update docs.folders set securable_id = @s where id = @id", new { s, id }, ct));
+            // securables below the folder now hang under it (same ACL while everything inherits)
+            await c.ExecuteAsync(tx.Cmd("""
+                update iam.securables set parent_id = @s
+                where parent_id = @parentSec and id <> @s and id in (
+                  select securable_id from docs.folders where @id = any(path) and id <> @id and securable_id is not null
+                  union all
+                  select d.securable_id from docs.documents d join docs.folders f on f.id = d.folder_id where @id = any(f.path) and d.securable_id is not null)
+                """, new { s, parentSec, id }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set scope_securable_id = docs.folder_scope(folder_id)
+                where securable_id is null and folder_id in (select id from docs.folders where @id = any(path))
+                """, new { id }, ct));
+            await audit.Write(who, "documents.folder_securable", "folder", id.ToString(), new { securable = s, folder.Name }, lib.WorkspaceId, tx, ct);
+            return s;
+        }, ct);
+        access.InvalidateSecurables();
+        return sid;
+    }
+
+    /// <summary>The folder tree a person may see: folders they can read, plus the ancestors of anything visible inside.</summary>
+    public async Task<List<JsonObject>> FolderTree(UserContext who, LibraryRow lib, CancellationToken ct = default)
+    {
+        var folders = (await db.Query<FolderRow>("select * from docs.folders where library_id = @id and deleted_at is null order by name", new { id = lib.Id }, ct)).ToList();
+        if (folders.Count == 0) return [];
+        var byId = folders.ToDictionary(f => f.Id);
+        var bypass = await docAccess.Bypass(who, ct);
+        var libRead = bypass || (await access.Rows(who, lib.SecurableId, Perm.ViewItems, ct)).Allowed;
+        var cache = new Dictionary<Guid, bool>();
+        var visible = new HashSet<Guid>();
+        foreach (var f in folders)
+        {
+            Guid? sec = null;
+            for (var i = f.Path.Length - 1; i >= 0 && sec is null; i--)
+                if (byId.TryGetValue(f.Path[i], out var a) && a.SecurableId is not null) sec = a.SecurableId;
+            bool ok;
+            if (bypass) ok = true;
+            else if (sec is null) ok = libRead;
+            else if (!cache.TryGetValue(sec.Value, out ok)) cache[sec.Value] = ok = await access.Has(who, sec.Value, Perm.ViewItems, ct) || await access.Has(who, sec.Value, Perm.BrowseStructure, ct);
+            if (ok) visible.Add(f.Id);
+        }
+        // folders holding documents the person can see through unique permissions
+        var scope = await docAccess.Scope(who, [lib], ct: ct);
+        var holding = await db.Query<Guid>($"select distinct d.folder_id from docs.documents d {scope.Joins} where d.library_id = @lib and d.folder_id is not null and {scope.Where}",
+            scope.Args(new { lib = lib.Id }), ct);
+        foreach (var fid in holding)
+            if (byId.TryGetValue(fid, out var f)) foreach (var a in f.Path) visible.Add(a);
+        foreach (var f in folders.Where(f => visible.Contains(f.Id)).ToList())
+            foreach (var a in f.Path) visible.Add(a);
+        var result = new List<JsonObject>();
+        foreach (var f in folders.Where(f => visible.Contains(f.Id)))
+        {
+            var unique = f.SecurableId is { } s && await access.Securable(s, ct) is { Inherits: false };
+            result.Add(new JsonObject { ["id"] = f.Id, ["parentId"] = f.ParentId, ["name"] = f.Name, ["securableId"] = f.SecurableId, ["unique"] = unique });
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------------------------------------ delete, recycle bin
+
+    public async Task DeleteFolder(UserContext who, Guid libraryId, Guid id, CancellationToken ct = default)
+    {
+        var lib = await Library(libraryId, ct);
+        var folder = await Folder(id, libraryId, ct);
+        var sec = await docAccess.FolderSecurable(folder.Id, lib, ct);
+        await access.Demand(who, sec, Perm.DeleteItems, ct, "برای حذف این پوشه دسترسی «حذف» لازم است.");
+        // every unique-permission scope inside must allow deleting too
+        var scopes = await db.Query<Guid>("""
+            select distinct securable_id from docs.folders where @id = any(path) and deleted_at is null and securable_id is not null
+            union select distinct d.securable_id from docs.documents d join docs.folders f on f.id = d.folder_id
+            where @id = any(f.path) and d.deleted_at is null and d.securable_id is not null
+            """, new { id }, ct);
+        foreach (var s in scopes)
+            if (!await access.Has(who, s, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+        var locked = await db.Scalar<string?>("""
+            select u.display_name from docs.documents d join docs.folders f on f.id = d.folder_id join iam.users u on u.id = d.checked_out_by
+            where @id = any(f.path) and d.deleted_at is null and d.checked_out_by is not null and d.checked_out_by <> @me limit 1
+            """, new { id, me = who.User?.Id ?? Guid.Empty }, ct);
+        if (locked is not null) throw ApiException.Conflict($"سندی در این پوشه در اختیار «{locked}» است.", "checked_out");
+        var batch = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = now(), deleted_by = @by, delete_batch = @batch where @id = any(path) and deleted_at is null",
+                new { id, by = who.User?.Id, batch }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch
+                where deleted_at is null and folder_id in (select f.id from docs.folders f where @id = any(f.path))
+                """, new { id, by = who.User?.Id, batch }, ct));
+            await audit.Write(who, "documents.folder_deleted", "folder", id.ToString(), new { folder.Name, batch }, lib.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    /// <summary>Recycle-bin entries of a library: deleted documents (not inside a deleted folder) and deleted folder
+    /// trees, those the person deleted or may delete.</summary>
+    public async Task<List<JsonObject>> RecycleBin(UserContext who, LibraryRow lib, CancellationToken ct = default)
+    {
+        var scope = await docAccess.Scope(who, [lib], ct: ct);
+        var all = await access.Has(who, lib.SecurableId, Perm.DeleteItems, ct) || scope.Bypass;
+        var docs = await db.Rows($"""
+            select 'document' as type, d.id, d.name, d.folder_id as parent_id, d.deleted_at, d.deleted_by, u.display_name as deleted_by_name, d.size
+            from docs.documents d {scope.Joins} left join iam.users u on u.id = d.deleted_by
+            where d.library_id = @lib and d.deleted_at is not null and l.deleted_at is null and vis.vid is not null and {scope.AccessSql}
+              and (d.deleted_by = @me or @all)
+              and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
+            order by d.deleted_at desc limit 500
+            """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
+        var folders = await db.Rows("""
+            select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name,
+                   (select count(*) from docs.documents d where d.delete_batch = f.delete_batch) as documents
+            from docs.folders f left join iam.users u on u.id = f.deleted_by
+            where f.library_id = @lib and f.deleted_at is not null and (f.deleted_by = @me or @all)
+              and not exists (select 1 from docs.folders p where p.id = f.parent_id and p.delete_batch = f.delete_batch)
+            order by f.deleted_at desc limit 200
+            """, new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }, ct);
+        return [.. folders, .. docs];
+    }
+
+    public async Task Restore(UserContext who, Guid libraryId, RecycleRequest req, CancellationToken ct = default)
+    {
+        var lib = await Library(libraryId, ct);
+        foreach (var item in req.Items)
+        {
+            if (item.Type == "folder") await RestoreFolder(who, lib, item.Id, ct);
+            else await RestoreDocument(who, lib, item.Id, ct);
+        }
+        access.InvalidateSecurables();
+    }
+
+    private async Task<bool> MayRestore(UserContext who, LibraryRow lib, Guid? deletedBy, Guid securable, CancellationToken ct) =>
+        (deletedBy is { } d && d == who.User?.Id) || await access.Has(who, securable, Perm.DeleteItems, ct);
+
+    private async Task RestoreDocument(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
+    {
+        var d = await db.One<DocumentRow>("select * from docs.documents where id = @id and library_id = @lib and deleted_at is not null", new { id, lib = lib.Id }, ct)
+                ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        if (await docAccess.VisibleVersion(who, d.Id, lib, includeDeleted: true, ct) is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        if (!await MayRestore(who, lib, d.DeletedBy, DocAccess.EffectiveSecurable(d, lib), ct)) throw ApiException.Forbidden();
+        await db.Tx(async (c, tx) =>
+        {
+            // the folder is gone: back to the library root
+            var folderAlive = d.FolderId is { } f && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from docs.folders where id = @f and deleted_at is null)", new { f }, ct));
+            var folder = folderAlive ? d.FolderId : null;
+            var name = await FreeName(tx, lib.Id, folder, d.Name, d.Id, ct);
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, folder_id = @folder, name = @name,
+                  scope_securable_id = case when securable_id is not null then securable_id else docs.folder_scope(@folder) end
+                where id = @id
+                """, new { id, folder, name }, ct));
+            if (d.SecurableId is { } s && folder != d.FolderId)
+                await Reparent(tx, s, await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select docs.folder_scope(@folder)", new { folder }, ct)) ?? lib.SecurableId, ct);
+            await audit.Write(who, "documents.restored", "document", id.ToString(), new { d.Name, folder }, lib.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    private async Task RestoreFolder(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
+    {
+        var f = await db.One<FolderRow>("select * from docs.folders where id = @id and library_id = @lib and deleted_at is not null", new { id, lib = lib.Id }, ct)
+                ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        if (!await MayRestore(who, lib, f.DeletedBy, await docAccess.FolderSecurable(f.Id, lib, ct), ct)) throw ApiException.Forbidden();
+        await db.Tx(async (c, tx) =>
+        {
+            var parentAlive = f.ParentId is { } p && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from docs.folders where id = @p and deleted_at is null)", new { p }, ct));
+            var parent = parentAlive ? await c.QueryFirstAsync<FolderRow>(tx.Cmd("select * from docs.folders where id = @p", new { p = f.ParentId }, ct)) : null;
+            var name = f.Name;
+            for (var i = 2; await c.ExecuteScalarAsync<bool>(tx.Cmd("""
+                     select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null)
+                     """, new { lib = lib.Id, parent = parent?.Id, name }, ct)); i++)
+                name = $"{f.Name} ({DocText.Fa(i)})";
+            await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = null, deleted_by = null, delete_batch = null where delete_batch = @b", new { b = f.DeleteBatch }, ct));
+            await c.ExecuteAsync(tx.Cmd("update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null where delete_batch = @b", new { b = f.DeleteBatch }, ct));
+            await c.ExecuteAsync(tx.Cmd("update docs.folders set name = @name, parent_id = @parent where id = @id", new { id, name, parent = parent?.Id }, ct));
+            if (parent?.Id != f.ParentId) await Rebase(tx, lib, id, parent?.Path ?? [], ct);
+            await audit.Write(who, "documents.folder_restored", "folder", id.ToString(), new { f.Name, parent = parent?.Id }, lib.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    internal static async Task<string> FreeName(NpgsqlTransaction tx, Guid libraryId, Guid? folderId, string name, Guid? self, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var stem = Path.GetFileNameWithoutExtension(name);
+        var ext = Path.GetExtension(name);
+        var candidate = name;
+        for (var i = 2; await c.ExecuteScalarAsync<bool>(tx.Cmd("""
+                 select exists(select 1 from docs.documents where library_id = @libraryId and folder_id is not distinct from @folderId and lower(name) = lower(@candidate)
+                   and deleted_at is null and id is distinct from @self)
+                 """, new { libraryId, folderId, candidate, self }, ct)); i++)
+            candidate = $"{stem} ({DocText.Fa(i)}){ext}";
+        return candidate;
+    }
+
+    /// <summary>Deletes recycle-bin entries for good (rows, versions, chunks, unique securables; files stay in the content store).</summary>
+    public async Task Purge(UserContext who, Guid libraryId, RecycleRequest req, CancellationToken ct = default)
+    {
+        var lib = await Library(libraryId, ct);
+        foreach (var item in req.Items)
+        {
+            if (item.Type == "folder")
+            {
+                var f = await db.One<FolderRow>("select * from docs.folders where id = @id and library_id = @lib and deleted_at is not null", new { id = item.Id, lib = lib.Id }, ct)
+                        ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+                if (!await access.Has(who, await docAccess.FolderSecurable(f.Id, lib, ct), Perm.DeleteItems, ct)) throw ApiException.Forbidden();
+                await db.Tx(async (c, tx) =>
+                {
+                    await PurgeBatch(tx, f.DeleteBatch!.Value, ct);
+                    await audit.Write(who, "documents.folder_purged", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
+                }, ct);
+            }
+            else
+            {
+                var d = await db.One<DocumentRow>("select * from docs.documents where id = @id and library_id = @lib and deleted_at is not null", new { id = item.Id, lib = lib.Id }, ct)
+                        ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+                if (await docAccess.VisibleVersion(who, d.Id, lib, includeDeleted: true, ct) is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+                if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden();
+                await db.Tx(async (c, tx) =>
+                {
+                    await PurgeDocuments(tx, [d.Id], ct);
+                    await audit.Write(who, "documents.purged", "document", d.Id.ToString(), new { d.Name }, lib.WorkspaceId, tx, ct);
+                }, ct);
+            }
+        }
+        access.InvalidateSecurables();
+    }
+
+    internal static async Task PurgeDocuments(NpgsqlTransaction tx, Guid[] ids, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.documents where id = any(@ids) and securable_id is not null", new { ids }, ct))).ToArray();
+        await c.ExecuteAsync(tx.Cmd("delete from docs.documents where id = any(@ids)", new { ids }, ct));
+        if (secs.Length > 0) await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
+    }
+
+    /// <summary>Deletes a deleted folder tree for good: every folder and document under it (whatever recycle-bin entry
+    /// they belong to), then the unique securables.</summary>
+    internal static async Task PurgeBatch(NpgsqlTransaction tx, Guid batch, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var roots = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where delete_batch = @batch", new { batch }, ct))).ToArray();
+        var folders = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where path && @roots", new { roots }, ct))).ToArray();
+        var docs = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.documents where folder_id = any(@folders) or delete_batch = @batch", new { folders, batch }, ct))).ToArray();
+        await PurgeDocuments(tx, docs, ct);
+        var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.folders where id = any(@folders) and securable_id is not null", new { folders }, ct))).ToArray();
+        await c.ExecuteAsync(tx.Cmd("delete from docs.folders where id = any(@folders)", new { folders }, ct));
+        if (secs.Length > 0) await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
+    }
+}
