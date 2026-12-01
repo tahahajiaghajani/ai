@@ -1,0 +1,151 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using Raval.Core.Security;
+
+namespace Raval.App.Install;
+
+/// <summary>What `raval setup` decided for this run (ports, host, paths); null means "keep what raval.json has".</summary>
+internal sealed record ConfigInputs
+{
+    public required string DataDir { get; init; }
+    public required string HostName { get; init; }
+    public required int HttpsPort { get; init; }
+    public required int HttpPort { get; init; }
+    public required int PgPort { get; init; }
+    public string? Profile { get; init; }
+    public string? Ai { get; init; }
+    public string? PgBinDir { get; init; }
+    public string? PgDataDir { get; init; }
+    public string? LlamaDir { get; init; }
+    public string? DbHost { get; init; }
+    public string? DbName { get; init; }
+    public string? DbUser { get; init; }
+    public string? DbPassword { get; init; }
+    public string? AdminUser { get; init; }
+    public string? AdminPassword { get; init; }
+}
+
+/// <summary>
+/// raval.json on a first install and on upgrades: values of the existing file are kept (master key, passwords,
+/// ports, host name, paths, profile) unless this run decides otherwise, missing secrets are generated, and keys this
+/// version does not know are preserved when the file is written.
+/// </summary>
+internal static class ConfigMerge
+{
+    // nulls are written so that the merge removes cleared keys; computed properties (blobsDir, logsDir, …) are not settings
+    private static readonly JsonSerializerOptions WithNulls = new(RavalConfig.FileJson) { DefaultIgnoreCondition = JsonIgnoreCondition.Never, IgnoreReadOnlyProperties = true };
+
+    /// <summary>Keys of computed (get-only) properties an earlier writer may have put into raval.json.</summary>
+    private static readonly string[] Computed = typeof(RavalOptions).GetProperties()
+        .Where(p => p.CanRead && !p.CanWrite)
+        .Select(p => JsonNamingPolicy.CamelCase.ConvertName(p.Name))
+        .ToArray();
+
+    /// <summary>The existing raval.json exactly as written (no RAVAL_* environment overrides), or nulls.</summary>
+    public static (RavalOptions? Options, JsonObject? Raw) ReadExisting(string configFile)
+    {
+        if (!File.Exists(configFile)) return (null, null);
+        var text = File.ReadAllText(configFile);
+        try
+        {
+            var raw = JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
+                      ?? throw new JsonException("not a JSON object");
+            var options = JsonSerializer.Deserialize<RavalOptions>(text, RavalConfig.FileJson) ?? throw new JsonException("empty");
+            options.ConfigFile = configFile;
+            return (options, raw);
+        }
+        catch (JsonException e)
+        {
+            throw new SetupException($"{configFile} is not valid JSON ({e.Message}). It holds the master key and passwords: repair it, or move it away to start a new installation.");
+        }
+    }
+
+    /// <summary>The configuration of this run: <paramref name="existing"/> (null on a first install) with the decisions
+    /// of <paramref name="input"/> applied and every missing secret generated.</summary>
+    public static RavalOptions Apply(RavalOptions? existing, ConfigInputs input, InstallNames names, Func<string> newPassword, Func<string> newKey)
+    {
+        var o = existing is null ? new RavalOptions() : Clone(existing);
+        var fresh = existing is null;
+        o.DataDir = input.DataDir;
+        o.ConfigFile = Path.Combine(input.DataDir, names.ConfigFile);
+        o.Server.HostName = input.HostName;
+        o.Server.HttpsPort = input.HttpsPort;
+        o.Server.HttpPort = input.HttpPort;
+
+        o.Db.Host = input.DbHost ?? (fresh || string.IsNullOrWhiteSpace(o.Db.Host) ? "127.0.0.1" : o.Db.Host);
+        o.Db.Port = input.PgPort;
+        o.Db.Database = input.DbName ?? (fresh || string.IsNullOrWhiteSpace(o.Db.Database) ? names.DbName : o.Db.Database);
+        o.Db.Username = input.DbUser ?? (fresh || string.IsNullOrWhiteSpace(o.Db.Username) ? names.AppRole : o.Db.Username);
+        if (input.DbPassword is not null) o.Db.Password = input.DbPassword;
+        else if (string.IsNullOrEmpty(o.Db.Password)) o.Db.Password = newPassword();
+        if (input.PgBinDir is not null) o.Db.PgBinDir = input.PgBinDir;
+        if (input.PgDataDir is not null) o.Db.PgDataDir = input.PgDataDir;
+
+        if (string.IsNullOrWhiteSpace(o.Security.MasterKey)) o.Security.MasterKey = newKey();
+        var protector = new SecretProtector(o);
+        if (input.AdminUser is not null) o.Db.AdminUsername = input.AdminUser;
+        if (input.AdminPassword is not null) o.Db.AdminPassword = protector.Protect(input.AdminPassword);
+
+        if (input.Profile is not null) o.Resources.Profile = input.Profile;
+        if (input.Ai is not null) o.Ai.Runtime = input.Ai;
+        if (input.LlamaDir is not null) o.Ai.LlamaDir = input.LlamaDir;
+        return o;
+    }
+
+    /// <summary>The superuser of the bundled PostgreSQL: generated once (stored protected with the master key) and kept.</summary>
+    public static void EnsureAdmin(RavalOptions o, InstallNames names, Func<string> newPassword)
+    {
+        if (string.IsNullOrWhiteSpace(o.Db.AdminUsername)) o.Db.AdminUsername = names.Superuser;
+        if (string.IsNullOrEmpty(o.Db.AdminPassword)) o.Db.AdminPassword = new SecretProtector(o).Protect(newPassword());
+    }
+
+    /// <summary>A stored secret in clear: "v1:" values are decrypted with the master key, others are returned as they are.</summary>
+    public static string? Reveal(RavalOptions o, string? stored)
+    {
+        if (string.IsNullOrEmpty(stored)) return stored;
+        if (!stored.StartsWith("v1:", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(o.Security.MasterKey)) return stored;
+        try { return new SecretProtector(o).Unprotect(stored); }
+        catch (Exception e) { throw new SetupException($"a secret in raval.json cannot be decrypted with its master key ({e.GetType().Name}): was security.masterKey changed?"); }
+    }
+
+    public static RavalOptions Clone(RavalOptions o)
+    {
+        var copy = JsonSerializer.Deserialize<RavalOptions>(JsonSerializer.Serialize(o, RavalConfig.FileJson), RavalConfig.FileJson)!;
+        copy.ConfigFile = o.ConfigFile;
+        copy.DataDir = o.DataDir;
+        return copy;
+    }
+
+    /// <summary>The JSON to write: <paramref name="previous"/> (the file as it was, unknown keys included) updated with
+    /// every value of <paramref name="o"/>; a null value removes its key.</summary>
+    public static JsonObject ToJson(RavalOptions o, JsonObject? previous)
+    {
+        var current = (JsonObject)JsonSerializer.SerializeToNode(o, WithNulls)!;
+        var result = previous is null ? new JsonObject() : (JsonObject)previous.DeepClone();
+        Merge(result, current);
+        foreach (var key in Computed) result.Remove(key);
+        return result;
+    }
+
+    private static void Merge(JsonObject target, JsonObject source)
+    {
+        foreach (var (key, value) in source.ToList())
+        {
+            if (value is null) { target.Remove(key); continue; }
+            if (value is JsonObject so && target[key] is JsonObject to) { Merge(to, so); continue; }
+            target[key] = value.DeepClone();
+        }
+    }
+
+    /// <summary>Writes raval.json atomically (a temporary file renamed over the old one).</summary>
+    public static void Write(RavalOptions o, JsonObject? previous)
+    {
+        var json = ToJson(o, previous).ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        Directory.CreateDirectory(Path.GetDirectoryName(o.ConfigFile)!);
+        var tmp = o.ConfigFile + ".tmp";
+        File.WriteAllText(tmp, json + Environment.NewLine, new UTF8Encoding(false));
+        File.Move(tmp, o.ConfigFile, overwrite: true);
+    }
+}
