@@ -10,6 +10,19 @@ import { faNum } from "@/lib/persian";
 
 interface Level { id: string; code: string; name: string; scope: string; isBuiltin: boolean; permissions: string[] }
 
+/** A change of the ACL: confirmed when it is saved, its Persian error shown when it is refused. */
+async function change(fn: () => Promise<unknown>, done: string, after?: () => unknown): Promise<boolean> {
+  try {
+    await fn();
+    message.success(done);
+    await after?.();
+    return true;
+  } catch (e) {
+    message.error(errorMessage(e));
+    return false;
+  }
+}
+
 /**
  * Permissions of any securable (workspace, form, process, library, document, record, report …), SharePoint style:
  * inheritance (break / restore), assignments with allow/deny, validity window, ABAC condition, item-level row filter,
@@ -49,14 +62,16 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
                       style={{ marginBottom: 12 }}
                       title={<>دسترسی‌ها از «{d.inheritedFrom?.title ?? "والد"}» به ارث می‌رسد.</>}
                       action={d.canManage && (
-                        <Popconfirm title="دسترسی‌های فعلی کپی و وراثت قطع شود؟" onConfirm={async () => { await api.post(`/securables/${securableId}/inheritance`, { action: "break", copy: true }); refresh(); }}>
+                        <Popconfirm title="دسترسی‌های فعلی کپی و وراثت قطع شود؟"
+                          onConfirm={() => change(() => api.post(`/securables/${securableId}/inheritance`, { action: "break", copy: true }), "وراثت قطع شد؛ دسترسی‌ها رونوشت شدند.", refresh)}>
                           <Button size="small">قطع وراثت</Button>
                         </Popconfirm>
                       )}
                     />
                   ) : !isRoot && d.canManage ? (
                     <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="این مورد دسترسی‌های اختصاصی دارد."
-                      action={<Popconfirm title="همهٔ دسترسی‌های اختصاصی حذف و از والد به ارث برده شود؟" onConfirm={async () => { await api.post(`/securables/${securableId}/inheritance`, { action: "restore" }); refresh(); }}>
+                      action={<Popconfirm title="همهٔ دسترسی‌های اختصاصی حذف و از والد به ارث برده شود؟"
+                        onConfirm={() => change(() => api.post(`/securables/${securableId}/inheritance`, { action: "restore" }), "وراثت بازگردانده شد.", refresh)}>
                         <Button size="small" danger>بازگرداندن وراثت</Button>
                       </Popconfirm>} />
                   ) : null}
@@ -78,7 +93,7 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
                       {
                         title: "",
                         render: (_, a: any) => d.canManage && (
-                          <Popconfirm title="این دسترسی حذف شود؟" onConfirm={async () => { try { await api.del(`/securables/${securableId}/permissions/${a.id}`); refresh(); } catch (e) { message.error(errorMessage(e)); } }}>
+                          <Popconfirm title="این دسترسی حذف شود؟" onConfirm={() => change(() => api.del(`/securables/${securableId}/permissions/${a.id}`), "دسترسی حذف شد.", refresh)}>
                             <Button size="small" type="link" danger>حذف</Button>
                           </Popconfirm>
                         ),
@@ -108,24 +123,21 @@ function AddAssignment({ open, onClose, securableId, levels, rowFields, onDone }
   const principal: Principal | undefined = Form.useWatch("principal", form);
   const submit = async (v: any) => {
     setSaving(true);
-    try {
-      await api.post(`/securables/${securableId}/permissions`, {
-        principalType: v.principal?.type ?? "everyone",
-        principalId: v.principal?.id ?? null,
-        permissionLevelId: v.level,
-        effect: v.effect ?? "allow",
-        includeDescendants: !!v.includeDescendants,
-        validTo: v.validTo ?? null,
-        reason: v.reason,
-        rowFilter: v.rowFilter ?? null,
-        breakInheritance: true,
-      });
+    const saved = await change(() => api.post(`/securables/${securableId}/permissions`, {
+      principalType: v.principal?.type ?? "everyone",
+      principalId: v.principal?.id ?? null,
+      permissionLevelId: v.level,
+      effect: v.effect ?? "allow",
+      includeDescendants: !!v.includeDescendants,
+      validTo: v.validTo ?? null,
+      reason: v.reason,
+      rowFilter: v.rowFilter ?? null,
+      breakInheritance: true,
+    }), v.effect === "deny" ? "منع ثبت شد." : "دسترسی داده شد.");
+    setSaving(false);
+    if (saved) {
       form.resetFields();
       onDone();
-    } catch (e) {
-      message.error(errorMessage(e));
-    } finally {
-      setSaving(false);
     }
   };
   return (
