@@ -976,10 +976,12 @@ class Parser {
     return [first, this.resolve(name, first)];
   }
 
+  /** The field a misspelt name is closest to — among the fields the person may search on, so that a hidden or sensitive
+   * field is never named. */
   private hint(nk: string): string | null {
     let best: RqlField | null = null;
     let bestDistance = Number.MAX_SAFE_INTEGER;
-    for (const f of this.fields)
+    for (const f of this.fields.filter(filterable))
       for (const candidate of [keyNorm(f.label), keyNorm(f.key)]) {
         const d = distance(nk, candidate);
         if (d < bestDistance) { bestDistance = d; best = f; }

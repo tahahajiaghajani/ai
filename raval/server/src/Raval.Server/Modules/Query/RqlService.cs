@@ -89,9 +89,12 @@ public sealed class RqlService(Db db, AccessService access, FormStore forms, Rec
         var r = await Rql.ParseResolved(db, access, who, rql, source.Fields, source.NowUtc, ct);
         if (!r.Ok)
         {
-            // one more try, with the parser's own messages
+            // one more try, with the parser's own messages — read against the fields the model was told of only, so that
+            // they never name a sensitive or hidden field («did you mean …», «not allowed for you»)
+            var told = await Rql.ParseResolved(db, access, who, rql, [.. source.Fields.Where(Described)], source.NowUtc, ct);
+            IEnumerable<string> errors = told.Ok ? [NotAmongTheFields] : told.Errors.Select(e => e.Message).Distinct();
             messages.Add(ChatMessage.Assistant(JsonSerializer.Serialize(new { rql }, Json.Options)));
-            messages.Add(ChatMessage.User("این عبارت RQL درست نیست:\n" + string.Join("\n", r.Errors.Select(e => $"- {e.Message}"))
+            messages.Add(ChatMessage.User("این عبارت RQL درست نیست:\n" + string.Join("\n", errors.Select(e => $"- {e}"))
                                           + "\nعبارت درست را فقط با فیلدها و قواعد گفته‌شده بنویس."));
             rql = await Ask(messages, caller, ct);
             r = await Rql.ParseResolved(db, access, who, rql, source.Fields, source.NowUtc, ct);
@@ -107,6 +110,11 @@ public sealed class RqlService(Db db, AccessService access, FormStore forms, Rec
             text = r.Ok && rql.Length > 0 ? Rql.Text(r, source.Fields, rql) : rql,
         };
     }
+
+    /// <summary>The fields the prompt describes to the model: filterable, never sensitive, searchable at all.</summary>
+    private static bool Described(RqlField f) => f.Filterable && !f.Sensitive && Rql.Family(f.Type) != "none";
+
+    private const string NotAmongTheFields = "فیلدی که نوشتی در فهرست فیلدهای گفته‌شده نیست.";
 
     private async Task<string> Ask(List<ChatMessage> messages, AiCaller caller, CancellationToken ct)
     {
@@ -149,7 +157,7 @@ public sealed class RqlService(Db db, AccessService access, FormStore forms, Rec
         sb.AppendLine($"فیلدهای «{source.Title}» (کلید | برچسب | نوع | گزینه‌ها):");
         foreach (var f in source.Fields)
         {
-            if (!f.Filterable || f.Sensitive || Rql.Family(f.Type) == "none") continue;
+            if (!Described(f)) continue;
             var line = $"- {f.Key} | {f.Label} | {TypeName(f)}";
             if (f.Options is { Count: > 0 } options)
                 line += " | " + string.Join("، ", options.Take(MaxOptions).Select(o => "«" + o.Label + "»")) + (options.Count > MaxOptions ? "، …" : "");

@@ -242,6 +242,32 @@ public class RqlApiTests(TestApp app) : IClassFixture<TestApp>
         finally { app.Ai.Responder = null; }
     }
 
+    /// <summary>The retry's parser messages never name a sensitive field: no «did you mean «درآمد»», no «not allowed for you»
+    /// — for a clerk who may not search it and for an administrator who may (it is never described to the model).</summary>
+    [DbFact]
+    public async Task TheTranslationRetryNeverNamesASensitiveField()
+    {
+        var s = await Init();
+        foreach (var (client, first) in new[] { (s.Clerk, "incom > 5"), (s.Clerk, "income > 5"), (s.Admin, "incom > 5"), (s.Admin, "rsk = «x»") })
+        {
+            app.Ai.Requests.Clear();
+            var answers = new Queue<string>([$$"""{"rql": "{{first}}"}""", """{"rql": "amount > 5"}"""]);
+            app.Ai.Responder = _ => answers.Dequeue();
+            try
+            {
+                var r = await client.PostJson("/api/query/rql/translate", new { question = "درآمد بیشتر از ۵", formId = s.FormId });
+                Assert.Equal("amount > 5", r["rql"]!.GetValue<string>());
+                Assert.Equal(2, app.Ai.Requests.Count);
+                var retry = app.Ai.Requests[1].Messages[^1].Content;
+                Assert.DoesNotContain("درآمد", retry);
+                Assert.DoesNotContain("ریسک", retry);
+                Assert.DoesNotContain("مجاز نیست", retry);
+                Assert.Contains("شناخته نیست", retry);
+            }
+            finally { app.Ai.Responder = null; }
+        }
+    }
+
     [DbFact]
     public async Task TranslationDegradesWhenAiIsUnavailableOrBusy()
     {

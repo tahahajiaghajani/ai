@@ -1265,16 +1265,21 @@ public static class Rql
             return (first, Resolve(name, first));
         }
 
+        /// <summary>The field a misspelt name is closest to — among the fields the person may search on, so that a hidden or
+        /// sensitive field is never named.</summary>
         private string? Hint(string name, string nk)
         {
             RqlField? best = null;
             var bestDistance = int.MaxValue;
             foreach (var f in fields)
+            {
+                if (!f.Filterable) continue;
                 foreach (var candidate in new[] { KeyNorm(f.Label), KeyNorm(f.Key) })
                 {
                     var d = Distance(nk, candidate);
                     if (d < bestDistance) { bestDistance = d; best = f; }
                 }
+            }
             var max = nk.Length <= 4 ? 1 : 2;
             return best is not null && bestDistance <= max ? best.Label : null;
         }

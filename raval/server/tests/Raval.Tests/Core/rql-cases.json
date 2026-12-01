@@ -1721,6 +1721,13 @@
       "formatFa": "کارشناس = «\u0085ali\u0085»"
     },
     {
+      "name": "error: «did you mean» never names a field the person may not search on",
+      "text": "incme > 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "فیلد «incme» شناخته نیست.", "start": 0, "end": 5}]
+    },
+    {
       "name": "error: İ compares as i on both sides",
       "fields": "odd",
       "text": "NOT İ",
