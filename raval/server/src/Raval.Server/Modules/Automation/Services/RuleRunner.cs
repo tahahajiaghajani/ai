@@ -713,13 +713,15 @@ public sealed class RuleRunner(
             return;
         }
         var engine = services.GetRequiredService<ProcessEngine>();
-        var started = await engine.Start(ctx.Who, p, new StartInput(data, businessKey), ct);
-        // the case's start record is this run's doing too (a rule on that form must not loop back here)
-        if (await db.Scalar<Guid?>("select record_id from bpm.instances where id = @id", new { id = started.InstanceId }, ct) is { } recordId)
-        {
-            await using var c = await db.OpenAsync(ct);
-            await MarkHistory(c, null, recordId, 1, x, ct);
-        }
+        // the case's start record is this run's doing too (a rule on that form must not loop back here, and chains count
+        // on): marked in the case's own transaction, so the outbox never sees the record without the mark
+        await engine.Start(ctx.Who, p, new StartInput(data, businessKey), ct, (run, instanceId) => run.C.ExecuteAsync(run.Tx.Cmd("""
+            insert into auto.produced (event_key, record_id, rule_id, run_id, depth)
+            select 'h:' || h.id, h.record_id, @rule, @run, @depth
+            from bpm.instances i join forms.record_history h on h.record_id = i.record_id
+            where i.id = @instanceId
+            on conflict (event_key) do nothing
+            """, new { instanceId, rule = x.Rule.Id, run = x.RunId, depth = x.Depth }, ct)));
         x.Ok(i, $"پروندهٔ فرایند «{p.Name}» شروع شد.");
     }
 

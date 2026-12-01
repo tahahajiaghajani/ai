@@ -539,4 +539,75 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Equal("https://hooks.bank.local/core/v2", hook.Url);
         Assert.Equal("Bearer core-s3cret", hook.Headers["authorization"]);
     }
+
+    // ------------------------------------------------------------------------------------------ loop protection through processes
+
+    /// <summary>
+    /// startProcess marked the case's start record as produced by the run (auto.produced) only after ProcessEngine.Start
+    /// had committed, in a separate statement: a dispatcher pass in between saw the record's creation as nobody's doing,
+    /// and the rule reacted to the record it created itself (depth 1 again), starting a second case. The mark now commits
+    /// with the case: with the mark held up (a lock), the case is not visible either.
+    /// </summary>
+    [DbFact]
+    public async Task ARuleDoesNotReactToTheStartRecordOfTheCaseItStarted()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        var formKey = Str((await w.Admin.GetJson($"/api/forms/{form}"))["form"]!["key"]);
+        var processKey = "loop" + Guid.NewGuid().ToString("N")[..6];
+        await app.WithScope(async sp =>
+        {
+            var defs = sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>();
+            var who = AutomationWorld.Ctx(w.AdminId, "a_admin", admin: true);
+            var id = await defs.Create(who, new Raval.Modules.Bpm.Api.ProcessInput(w.Workspace, processKey, "بررسی", null, null, null, null), default);
+            await defs.Publish(who, id, new Raval.Modules.Bpm.Api.PublishInput(
+                B.Doc($$"""{{B.Start("start", new { form = new { key = formKey } })}}{{B.User("review", B.UserTask(w.ManagerId))}}{{B.End()}}{{B.Flows("start", "review", "end")}}"""), "test"), default);
+            return id;
+        });
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "پرونده برای هر ثبت",
+            trigger = new { type = "record.created" },
+            actions = new object[]
+            {
+                new { type = "startProcess", processKey, mapping = new object[] { new { target = "customer", mode = "field", source = "customer" } } },
+            },
+        });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "اصلی" });
+        var first = await app.Dispatch();
+        Assert.Equal(1, first.Runs);
+
+        // a dispatcher pass while the run is starting the case: the mark is held up by a lock
+        await using var locker = await app.Database.Db.OpenAsync();
+        await using var hold = await locker.BeginTransactionAsync();
+        await locker.ExecuteAsync("lock table auto.produced in exclusive mode", transaction: hold);
+        var running = Task.Run(() => app.RunJobs(1));
+        var caseRecord = Guid.Empty;
+        for (var i = 0; i < 40 && caseRecord == Guid.Empty && !running.IsCompleted; i++)
+        {
+            caseRecord = await app.Database.Db.Scalar<Guid?>("""
+                select i.record_id from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @processKey and i.record_id is not null
+                """, new { processKey }) ?? Guid.Empty;
+            if (caseRecord == Guid.Empty) await Task.Delay(50);
+        }
+        Assert.Equal(Guid.Empty, caseRecord); // the case commits with its mark, not before it
+        var between = await app.Dispatch();
+        await hold.RollbackAsync();
+        await running;
+        await app.Automate();
+
+        var runs = await app.Runs(rule);
+        var cases = await app.Count("select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @processKey", new { processKey });
+        caseRecord = await app.Database.Db.Scalar<Guid>("""
+            select i.record_id from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @processKey
+            """, new { processKey });
+        Assert.True(runs.Count == 1 && cases == 1,
+            $"the rule reacted to its own case's start record: runs [{string.Join(", ", runs.Select(r => $"{(r.RecordId == rec ? "original" : r.RecordId == caseRecord ? "case record" : "other")} depth {r.Depth} {r.Status}"))}], cases {cases}, dispatch in between queued {between.Runs}");
+        // the mark and the record's creation are written by the same transaction
+        Assert.True(await app.Database.Db.Scalar<bool>("""
+            select p.xmin::text = h.xmin::text and p.rule_id = @rule and p.depth = 1
+            from forms.record_history h join auto.produced p on p.event_key = 'h:' || h.id
+            where h.record_id = @caseRecord and h.version = 1
+            """, new { caseRecord, rule }));
+    }
 }
