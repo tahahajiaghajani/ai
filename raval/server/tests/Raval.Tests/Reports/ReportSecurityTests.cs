@@ -514,4 +514,34 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.DoesNotContain(await Insights("rpt_clerk2", "anomaly"), Of);
         Assert.DoesNotContain(await Insights("rpt_clerk1", "anomaly"), Of);
     }
+
+    [DbFact]
+    public async Task SlaRiskInsightCountsEveryOpenTask()
+    {
+        // 2,000 long-running tasks well within their time, then 700 newer ones already past due; and a case with its own
+        // permissions (not every monitor's) holding 100 more overdue tasks
+        var (p, psec, v) = await InheritingProcess("rpt-sla");
+        var open = await Case(p, v, S.Submitter, "SLA-1");
+        var restricted = await Case(p, v, S.Submitter, "SLA-2");
+        await Db.Exec("""
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, status, created_at, due_at)
+            select gen_random_uuid(), @open, @p, 'review', 'بررسی کارشناس', 'open', now() - interval '10 days' - make_interval(mins => n), now() + interval '30 days'
+            from generate_series(1, 2000) n;
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, status, created_at, due_at)
+            select gen_random_uuid(), @open, @p, 'review', 'بررسی کارشناس', 'open', now() - interval '1 hour', now() - interval '10 minutes'
+            from generate_series(1, 700) n;
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, status, created_at, due_at)
+            select gen_random_uuid(), @restricted, @p, 'review', 'بررسی کارشناس', 'open', now() - interval '1 hour', now() - interval '10 minutes'
+            from generate_series(1, 100) n;
+            insert into iam.securables (id, type, parent_id, acl_id, inherits, workspace_id, title) values (@restricted, 'instance', @psec, @restricted, false, @ws, 'r');
+            update bpm.instances set securable_id = @restricted where id = @restricted;
+            """, new { open, restricted, p, psec, ws = S.Workspace });
+        Fresh();
+        await GenerateInsights();
+
+        var sla = Assert.Single(await Insights("rpt_analyst", "sla_risk"), i => i["scope"]?["processId"]?.ToString() == p.ToString());
+        Assert.Equal(700, sla["data"]!["breached"]!.GetValue<int>());
+        Assert.Equal(2700, sla["data"]!["open"]!.GetValue<int>());
+        Assert.StartsWith("۷۰۰ کار از موعد گذشته", sla["body"]!.ToString());
+    }
 }

@@ -184,15 +184,13 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
                 top is null ? "پرونده‌ها برخی مراحل را چند بار طی کرده‌اند." : $"بیشترین تکرار در مرحلهٔ «{top.Name}» ({Periods.Fa(top.Cases)} پرونده).",
                 JsonSerializer.SerializeToNode(mining.Rework, Json.Options), mining.Rework.Share >= 0.35 ? "warning" : "info", TimeSpan.FromDays(2)));
         }
-        // SLA risk of open tasks
-        var risks = await analytics.OpenRisks(sc, p.Id, 500, ct);
-        var breached = risks.Count(r => r.Level == "breached");
-        var high = risks.Count(r => r.Level == "high");
+        // SLA risk of open tasks: every open task counts (not a ranked top list)
+        var (open, breached, high) = await analytics.RiskCounts(sc, p.Id, ct);
         if (breached + high > 0)
             list.Add(new InsightDraft("sla_risk", $"sla_risk:{p.Id}", ScopeOf(p), p.SecurableId,
                 $"{Periods.Fa(breached + high)} کار «{name}» در خطر نقض موعد",
                 $"{Periods.Fa(breached)} کار از موعد گذشته و {Periods.Fa(high)} کار با احتمال زیاد از موعد می‌گذرد.",
-                new JsonObject { ["breached"] = breached, ["high"] = high, ["open"] = risks.Count }, breached > 0 ? "critical" : "warning", TimeSpan.FromDays(1)));
+                new JsonObject { ["breached"] = breached, ["high"] = high, ["open"] = open }, breached > 0 ? "critical" : "warning", TimeSpan.FromDays(1)));
         // forecast of next week vs last week
         var fc = JsonSerializer.SerializeToNode(await analytics.Forecast(sc, "cases", "day", p.Id, 7, ct), Json.Options)!;
         var hist = (fc["history"] as JsonArray ?? []).TakeLast(7).Sum(x => x?["value"]?.GetValue<double>() ?? 0);
