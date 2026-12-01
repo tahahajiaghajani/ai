@@ -1,0 +1,41 @@
+// The process module: kartable, cases, process designer, start pages, decision tables (discovered by app/modules.ts).
+import { ApartmentOutlined, FolderOpenOutlined, InboxOutlined, TableOutlined } from "@ant-design/icons";
+import type { RavalModule } from "@/app/modules";
+import { KartablePage } from "./KartablePage";
+import { TaskPage } from "./TaskPage";
+import { CasesPage } from "./CasesPage";
+import { InstancePage } from "./InstancePage";
+import { ProcessList, ProcessPage } from "./ProcessesPage";
+import { StartPage } from "./StartPage";
+import { DesignerPage } from "./designer/DesignerPage";
+import { SimpleDesigner } from "./designer/SimpleDesigner";
+import { DecisionEditor, DecisionsPage } from "./DecisionsPage";
+import { MyTasksWidget } from "./HomeWidget";
+
+export default {
+  id: "process",
+  nav: [
+    { key: "kartable", label: "کارتابل", path: "/kartable", group: "work", icon: <InboxOutlined />, order: 10 },
+    { key: "cases", label: "پرونده‌ها", path: "/cases", group: "work", icon: <FolderOpenOutlined />, order: 20 },
+    { key: "processes", label: "فرایندها", path: "/processes", group: "design", icon: <ApartmentOutlined />, order: 20 },
+    { key: "decisions", label: "جدول‌های تصمیم", path: "/decisions", group: "design", icon: <TableOutlined />, order: 30 },
+  ],
+  routes: [
+    { path: "kartable", element: <KartablePage /> },
+    { path: "tasks/:id", element: <TaskPage /> },
+    { path: "cases", element: <CasesPage /> },
+    { path: "instances/:id", element: <InstancePage /> },
+    { path: "processes", element: <ProcessList /> },
+    { path: "processes/:id", element: <ProcessPage /> },
+    { path: "processes/:id/design", element: <DesignerPage /> },
+    { path: "processes/:id/simple", element: <SimpleDesigner /> },
+    { path: "processes/:id/start", element: <StartPage /> },
+    { path: "decisions", element: <DecisionsPage /> },
+    { path: "decisions/:id", element: <DecisionEditor /> },
+  ],
+  workspaceTabs: [
+    { key: "processes", label: "فرایندها", order: 20, render: (ws) => <ProcessList workspace={ws} /> },
+    { key: "decisions", label: "جدول‌های تصمیم", order: 25, render: (ws) => <DecisionsPage workspace={ws} /> },
+  ],
+  homeWidgets: [{ key: "my-tasks", order: 10, span: 12, render: () => <MyTasksWidget /> }],
+} satisfies RavalModule;

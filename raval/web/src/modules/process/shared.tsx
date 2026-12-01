@@ -1,0 +1,237 @@
+// Labels, tags and small pieces shared by the pages of the process module.
+import { useState, type ReactNode } from "react";
+import { Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
+import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
+import { api, errorMessage } from "@/app/api";
+import { formatJalali, relativeTime } from "@/lib/jalali";
+import type { Attachment, TimelineEntry } from "./api";
+import "./process.css";
+
+export const INSTANCE_STATUS: Record<string, { label: string; color: string }> = {
+  active: { label: "در جریان", color: "processing" },
+  suspended: { label: "معلق", color: "warning" },
+  completed: { label: "پایان‌یافته", color: "success" },
+  cancelled: { label: "لغوشده", color: "default" },
+  failed: { label: "ناموفق", color: "error" },
+};
+
+export const TASK_STATUS: Record<string, { label: string; color: string }> = {
+  open: { label: "باز", color: "processing" },
+  waiting: { label: "در انتظار اطلاعات", color: "warning" },
+  completed: { label: "انجام‌شده", color: "success" },
+  cancelled: { label: "لغوشده", color: "default" },
+  returned: { label: "برگشت‌خورده", color: "orange" },
+};
+
+export const TASK_KIND: Record<string, string> = {
+  user: "کار", approval: "تأیید", manual: "کار دستی", rework: "اصلاح درخواست", info: "درخواست اطلاعات",
+};
+
+export const SLA: Record<string, { label: string; color: string }> = {
+  on_track: { label: "در مهلت", color: "green" },
+  at_risk: { label: "نزدیک به مهلت", color: "gold" },
+  breached: { label: "گذشته از مهلت", color: "red" },
+};
+
+export const ACTION_LABEL: Record<string, string> = {
+  claim: "برداشت کار", unclaim: "رها کردن کار", forward: "ارجاع", delegate: "تفویض", cc: "رونوشت", return: "برگشت",
+  request_info: "درخواست اطلاعات", answer_info: "پاسخ درخواست اطلاعات", resume: "ادامهٔ کار", reassign: "واگذاری دوباره",
+  escalate: "تشدید", remind: "یادآوری",
+};
+
+export const NODE_LABEL: Record<string, string> = {
+  startEvent: "شروع", endEvent: "پایان", userTask: "کار کاربر", manualTask: "کار دستی", serviceTask: "کار سرویس", scriptTask: "اسکریپت",
+  sendTask: "ارسال پیام", receiveTask: "دریافت پیام", businessRuleTask: "قاعدهٔ کسب‌وکار", subProcess: "زیرفرایند", callActivity: "فراخوانی فرایند",
+  intermediateCatchEvent: "انتظار", intermediateThrowEvent: "ارسال رویداد", boundaryEvent: "رویداد مرزی", task: "کار",
+};
+
+export function StatusTag({ status }: { status: string }) {
+  const s = INSTANCE_STATUS[status] ?? { label: status, color: "default" };
+  return <Tag color={s.color}>{s.label}</Tag>;
+}
+
+export function TaskStatusTag({ status }: { status: string }) {
+  const s = TASK_STATUS[status] ?? { label: status, color: "default" };
+  return <Tag color={s.color}>{s.label}</Tag>;
+}
+
+export function SlaTag({ status, dueAt }: { status?: string; dueAt?: string | null }) {
+  if (!dueAt && (!status || status === "on_track")) return null;
+  const s = SLA[status ?? "on_track"] ?? SLA.on_track;
+  return (
+    <Tag color={s.color} title={dueAt ? `مهلت: ${formatJalali(dueAt, true)}` : undefined}>
+      {s.label}
+      {dueAt ? ` · ${relativeTime(dueAt)}` : ""}
+    </Tag>
+  );
+}
+
+export function DateText({ value, withTime = true }: { value?: string | null; withTime?: boolean }) {
+  if (!value) return <span className="muted">—</span>;
+  return <span title={formatJalali(value, true)}>{formatJalali(value, withTime)}</span>;
+}
+
+/** The case history: steps, kartable actions (with margin notes) and comments, oldest first. */
+export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
+  if (items.length === 0) return <Empty description="هنوز رویدادی ثبت نشده است" />;
+  return (
+    <Timeline
+      className="raval-timeline"
+      items={items.map((e) => {
+        let color = "gray";
+        let title: ReactNode;
+        let content: ReactNode = null;
+        if (e.type === "activity") {
+          const kind = NODE_LABEL[e.nodeType ?? ""] ?? "مرحله";
+          color = !e.endedAt ? "blue" : e.outcome === "cancelled" ? "gray" : "green";
+          title = (
+            <span>
+              <b>{e.nodeName ?? kind}</b> <span className="muted">({kind})</span>
+            </span>
+          );
+          content = (
+            <>
+              {e.actorName && (
+                <div>
+                  {e.actorName}
+                  {e.onBehalfOfName && <span className="muted"> به جانشینی از {e.onBehalfOfName}</span>}
+                </div>
+              )}
+              {e.outcome && e.outcome !== "cancelled" && <Tag>{e.outcome}</Tag>}
+              {e.outcome === "cancelled" && <Tag>لغو شد</Tag>}
+              {!e.endedAt && <Tag color="blue">در جریان</Tag>}
+            </>
+          );
+        } else if (e.type === "action") {
+          color = e.action === "return" ? "orange" : e.action === "escalate" ? "red" : "purple";
+          title = (
+            <span>
+              <b>{ACTION_LABEL[e.action ?? ""] ?? e.action}</b>
+              {e.targetName && <> به {e.targetName}</>}
+              {e.data?.targetName && !e.targetName && <> به {e.data.targetName}</>}
+              {e.taskName && <span className="muted"> — {e.taskName}</span>}
+            </span>
+          );
+          content = (
+            <>
+              {e.actorName && <div className="muted">{e.actorName}{e.onBehalfOfName && ` به جانشینی از ${e.onBehalfOfName}`}</div>}
+              {e.note && <div className="raval-margin-note">{e.note}</div>}
+            </>
+          );
+        } else {
+          color = "cyan";
+          title = (
+            <span>
+              نظر <b>{e.actorName}</b>
+              {e.taskName && <span className="muted"> — {e.taskName}</span>}
+            </span>
+          );
+          content = <Typography.Paragraph style={{ marginBottom: 0, whiteSpace: "pre-wrap" }}>{e.note}</Typography.Paragraph>;
+        }
+        return {
+          key: e.type + e.key,
+          color,
+          title: <span className="muted" style={{ fontSize: 12 }}>{formatJalali(e.at, true)}</span>,
+          content: (
+            <div>
+              <div>{title}</div>
+              {content}
+            </div>
+          ),
+        };
+      })}
+    />
+  );
+}
+
+/** Files of a case with an upload button (blobs go to /api/files, then are attached to the case or task). */
+export function AttachmentList({ items, onAttach, canAttach }: { items: Attachment[]; onAttach?: (blobIds: string[]) => Promise<void>; canAttach?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <List
+        size="small"
+        dataSource={items}
+        locale={{ emptyText: "فایلی پیوست نشده است" }}
+        renderItem={(a) => (
+          <List.Item>
+            <a href={api.fileUrl(a.blobId, true)} target="_blank" rel="noreferrer">
+              <PaperClipOutlined /> {a.name}
+            </a>
+            <span className="muted" style={{ fontSize: 12 }}>
+              {a.uploadedByName} · {formatJalali(a.createdAt, true)}
+            </span>
+          </List.Item>
+        )}
+      />
+      {canAttach && onAttach && (
+        <Upload
+          multiple
+          showUploadList={false}
+          customRequest={async ({ file, onSuccess, onError }) => {
+            setBusy(true);
+            try {
+              const up = await api.upload([file as File]);
+              await onAttach(up.map((u) => u.id));
+              onSuccess?.(up);
+              message.success("فایل پیوست شد.");
+            } catch (e: any) {
+              message.error(errorMessage(e));
+              onError?.(e);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <Button icon={<UploadOutlined />} loading={busy} style={{ marginTop: 8 }}>
+            پیوست فایل
+          </Button>
+        </Upload>
+      )}
+    </>
+  );
+}
+
+/** A small modal asking for one text (reason, note, question). */
+export function TextPrompt({ open, title, label, required, onCancel, onOk, okText, extra }: {
+  open: boolean;
+  title: string;
+  label: string;
+  required?: boolean;
+  onCancel: () => void;
+  onOk: (text: string) => Promise<void>;
+  okText?: string;
+  extra?: ReactNode;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal
+      title={title}
+      open={open}
+      okText={okText ?? "ثبت"}
+      cancelText="انصراف"
+      confirmLoading={busy}
+      okButtonProps={{ disabled: required && !text.trim() }}
+      onCancel={() => { setText(""); onCancel(); }}
+      onOk={async () => {
+        setBusy(true);
+        try {
+          await onOk(text.trim());
+          setText("");
+        } catch {
+          /* the caller shows the error; the dialog stays open */
+        } finally {
+          setBusy(false);
+        }
+      }}
+      destroyOnHidden
+    >
+      {extra}
+      <div style={{ marginBottom: 6 }}>{label}</div>
+      <Input.TextArea rows={4} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
+    </Modal>
+  );
+}
+
+export const faSize = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);

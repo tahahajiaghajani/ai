@@ -1,0 +1,231 @@
+// The process designer: bpmn-js modeler, the RTL properties panel, lint before publish, AI draft generation.
+import { useEffect, useRef, useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Alert, Badge, Button, Dropdown, Input, List, Modal, Space, Spin, Tag, Typography, Upload, message } from "antd";
+import { CheckCircleOutlined, CloudUploadOutlined, DownloadOutlined, ExperimentOutlined, MoreOutlined, RedoOutlined, SaveOutlined, UndoOutlined, UploadOutlined } from "@ant-design/icons";
+import { api, ApiError, errorMessage } from "@/app/api";
+import { PageHeader } from "@/components/PageHeader";
+import { BpmnModelerView, type ModelerHandle } from "../bpmn/bpmn";
+import { processApi, type LintIssue } from "../api";
+import { PropertiesPanel } from "./PropertiesPanel";
+import { FieldStateMatrix } from "./FieldStateMatrix";
+
+export function IssueList({ issues, onSelect }: { issues: LintIssue[]; onSelect?: (id: string) => void }) {
+  if (issues.length === 0) return <Alert type="success" showIcon title="ایرادی پیدا نشد." />;
+  return (
+    <List
+      size="small"
+      dataSource={issues}
+      renderItem={(i) => (
+        <List.Item style={{ cursor: i.elementId ? "pointer" : undefined }} onClick={() => i.elementId && onSelect?.(i.elementId)}>
+          <Space>
+            <Tag color={i.severity === "error" ? "red" : "gold"}>{i.severity === "error" ? "خطا" : "هشدار"}</Tag>
+            <span>{i.message}</span>
+          </Space>
+        </List.Item>
+      )}
+    />
+  );
+}
+
+export function DesignerPage() {
+  const { id } = useParams();
+  const nav = useNavigate();
+  const qc = useQueryClient();
+  const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!) });
+  const canvas = useRef<ModelerHandle>(null);
+  const [xml, setXml] = useState<string>("");
+  const [selected, setSelected] = useState<any>(null);
+  const [dirty, setDirty] = useState(false);
+  const [issues, setIssues] = useState<LintIssue[] | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [matrix, setMatrix] = useState<{ open: boolean; key?: string }>({ open: false });
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const [search] = useSearchParams();
+  const [aiOpen, setAiOpen] = useState(search.get("ai") === "1");
+  const [modeler, setModeler] = useState<any>(null);
+
+  useEffect(() => {
+    if (proc.data?.draftXml && !xml) setXml(proc.data.draftXml);
+  }, [proc.data, xml]);
+  useEffect(() => {
+    const t = setTimeout(() => setModeler(canvas.current?.modeler() ?? null), 0);
+    return () => clearTimeout(t);
+  }, [xml]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  const mark = (list: LintIssue[]) =>
+    canvas.current?.mark({
+      "raval-lint-error": list.filter((i) => i.severity === "error" && i.elementId).map((i) => i.elementId!),
+      "raval-lint-warning": list.filter((i) => i.severity === "warning" && i.elementId).map((i) => i.elementId!),
+    });
+
+  const save = async () => {
+    if (!canvas.current) return;
+    setBusy("save");
+    try {
+      const x = await canvas.current.saveXml();
+      const r = await api.put<{ issues: LintIssue[]; canPublish: boolean }>(`/processes/${id}/draft`, { xml: x });
+      setIssues(r.issues);
+      mark(r.issues);
+      setDirty(false);
+      message.success("پیش‌نویس ذخیره شد.");
+      qc.invalidateQueries({ queryKey: ["process", id] });
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const lint = async () => {
+    if (!canvas.current) return;
+    setBusy("lint");
+    try {
+      const r = await api.post<{ issues: LintIssue[] }>(`/processes/${id}/lint`, { xml: await canvas.current.saveXml() });
+      setIssues(r.issues);
+      mark(r.issues);
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const publish = async () => {
+    if (!canvas.current) return;
+    setBusy("publish");
+    try {
+      const x = await canvas.current.saveXml();
+      const r = await api.post<{ version: number; warnings: LintIssue[] }>(`/processes/${id}/publish`, { xml: x, note: note || undefined });
+      setIssues(r.warnings);
+      mark(r.warnings);
+      setDirty(false);
+      setPublishOpen(false);
+      setNote("");
+      message.success(`نسخهٔ ${r.version} منتشر شد.`);
+      qc.invalidateQueries({ queryKey: ["process", id] });
+      qc.invalidateQueries({ queryKey: ["processes"] });
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "lint" && e.extra?.issues) {
+        setIssues(e.extra.issues);
+        mark(e.extra.issues);
+        setPublishOpen(false);
+      }
+      message.error(errorMessage(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const download = async () => {
+    const x = await canvas.current!.saveXml();
+    const blob = new Blob([x], { type: "application/xml" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${proc.data?.key ?? "process"}.bpmn`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  if (proc.isLoading) return <div className="page"><Spin /></div>;
+  if (proc.error || !proc.data) return <div className="page"><Alert type="error" title={errorMessage(proc.error)} /></div>;
+  const p = proc.data;
+  if (!p.permissions.includes("design_process")) return <div className="page"><Alert type="warning" title="طراحی این فرایند در اختیار شما نیست." /></div>;
+  const errors = issues?.filter((i) => i.severity === "error").length ?? 0;
+
+  return (
+    <div className="page">
+      <PageHeader
+        title={<>طراحی «{p.name}» {dirty && <Tag color="orange">ذخیره نشده</Tag>}</>}
+        subtitle={<>نسخهٔ منتشرشده: {p.currentVersion ?? "—"} · <span className="ltr">{p.key}</span></>}
+        actions={
+          <>
+            <Button icon={<UndoOutlined />} onClick={() => modeler?.get("commandStack").undo()} title="واگرد" />
+            <Button icon={<RedoOutlined />} onClick={() => modeler?.get("commandStack").redo()} title="ازنو" />
+            <Button icon={<SaveOutlined />} loading={busy === "save"} onClick={save}>ذخیره</Button>
+            <Badge count={errors} size="small">
+              <Button icon={<CheckCircleOutlined />} loading={busy === "lint"} onClick={lint}>بررسی</Button>
+            </Badge>
+            <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => setPublishOpen(true)}>انتشار</Button>
+            <Dropdown
+              menu={{
+                items: [
+                  { key: "ai", icon: <ExperimentOutlined />, label: "ساخت پیش‌نویس از شرح فارسی", onClick: () => setAiOpen(true) },
+                  { key: "simple", label: "طراح ساده (زنجیرهٔ تأیید)", onClick: () => nav(`/processes/${id}/simple`) },
+                  { key: "download", icon: <DownloadOutlined />, label: "دریافت فایل BPMN", onClick: download },
+                  {
+                    key: "upload", icon: <UploadOutlined />, label: (
+                      <Upload accept=".bpmn,.xml" showUploadList={false} beforeUpload={(f) => { f.text().then((t) => { setXml(t); setDirty(true); }); return false; }}>
+                        بارگذاری فایل BPMN
+                      </Upload>
+                    ),
+                  },
+                  { key: "page", label: "صفحهٔ فرایند", onClick: () => nav(`/processes/${id}`) },
+                ],
+              }}
+            >
+              <Button icon={<MoreOutlined />} />
+            </Dropdown>
+          </>
+        }
+      />
+      <div className="raval-designer">
+        <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => setDirty(true)} onError={(m) => message.error(m)} />
+        <div className="raval-props">
+          {modeler && <PropertiesPanel modeler={modeler} element={selected} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
+          {issues && (
+            <>
+              <Typography.Title level={5} style={{ marginTop: 16 }}>نتیجهٔ بررسی</Typography.Title>
+              <IssueList issues={issues} onSelect={(eid) => canvas.current?.select(eid)} />
+            </>
+          )}
+        </div>
+      </div>
+      <FieldStateMatrix modeler={modeler} open={matrix.open} initialKey={matrix.key} onClose={() => setMatrix({ open: false })} />
+      <Modal title="انتشار نسخهٔ تازه" open={publishOpen} onCancel={() => setPublishOpen(false)} onOk={publish} confirmLoading={busy === "publish"} okText="انتشار" cancelText="انصراف">
+        <Typography.Paragraph>
+          نمودار پیش از انتشار بررسی می‌شود؛ با وجود خطا منتشر نمی‌شود. پرونده‌های در جریان روی نسخهٔ خودشان می‌مانند.
+        </Typography.Paragraph>
+        <Input.TextArea rows={3} placeholder="شرح تغییرات این نسخه" value={note} onChange={(e) => setNote(e.target.value)} />
+      </Modal>
+      <AiDraftModal open={aiOpen} onClose={() => setAiOpen(false)} onDraft={(x, list) => { setXml(x); setDirty(true); setIssues(list); setAiOpen(false); }} />
+    </div>
+  );
+}
+
+/** «ساخت پیش‌نویس از شرح فارسی»: the result opens in the designer and is never published automatically. */
+export function AiDraftModal({ open, onClose, onDraft }: { open: boolean; onClose: () => void; onDraft: (xml: string, issues: LintIssue[]) => void }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const generate = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post<{ xml: string; issues: LintIssue[]; ai: boolean; note?: string }>("/processes/ai/generate", { description: text });
+      if (r.note) message.info(r.note);
+      onDraft(r.xml, r.issues);
+      setText("");
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="ساخت پیش‌نویس فرایند از شرح فارسی" open={open} onCancel={onClose} onOk={generate} okText="ساخت پیش‌نویس" cancelText="انصراف"
+      confirmLoading={busy} okButtonProps={{ disabled: text.trim().length < 10 }} destroyOnHidden width={640}>
+      <Alert type="info" showIcon style={{ marginBottom: 12 }}
+        title="پیش‌نویس جای نمودار فعلی را در طراح می‌گیرد؛ تا «ذخیره» نزنید چیزی ذخیره نمی‌شود و هرگز خودکار منتشر نمی‌شود." />
+      <Input.TextArea rows={8} value={text} onChange={(e) => setText(e.target.value)}
+        placeholder="مثال: مشتری درخواست تسهیلات ثبت می‌کند. کارشناس اعتبارات مدارک را بررسی می‌کند. اگر مبلغ بیش از ۵ میلیارد ریال باشد رئیس شعبه تأیید می‌کند، سپس کمیتهٔ اعتباری تصمیم می‌گیرد." />
+    </Modal>
+  );
+}

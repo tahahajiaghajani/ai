@@ -1,0 +1,507 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Auth;
+using Raval.Modules.Process.Engine;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Process;
+
+public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
+{
+    private async Task<Guid> User(string prefix) => await app.CreateUser(prefix + "_" + Guid.NewGuid().ToString("N")[..6]);
+
+    [DbFact]
+    public async Task ExclusiveGatewayFollowsConditionsAndDefault()
+    {
+        var u = await User("xor");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Xor("gw", "f_gw_small")}}
+            {{B.User("big", B.UserTask(u))}}
+            {{B.User("small", B.UserTask(u))}}
+            {{B.End()}}
+            {{B.Flows("start", "gw")}}
+            {{B.Flow("gw", "big", "amount > 1000000")}}
+            {{B.Flow("gw", "small", id: "f_gw_small")}}
+            {{B.Flows("big", "end")}}
+            {{B.Flows("small", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var big = await app.Start(p, u, new { amount = 5_000_000 });
+        Assert.Equal("big", (await app.OneTask(big.InstanceId)).NodeId);
+        var small = await app.Start(p, u, new { amount = 10 });
+        var task = await app.OneTask(small.InstanceId);
+        Assert.Equal("small", task.NodeId);
+        Assert.Equal(task.Id, small.TaskId); // the starter's own first task is returned for navigation
+        await app.Complete(u, task.Id);
+        var inst = await app.Instance(small.InstanceId);
+        Assert.Equal("completed", inst.Status);
+        Assert.Equal("done", inst.Variables["outcome"]!.GetValue<string>());
+        Assert.Equal(["start", "gw", "small", "end"], await app.Trail(small.InstanceId));
+    }
+
+    [DbFact]
+    public async Task ParallelSplitAndJoinWaitForEveryBranch()
+    {
+        var a = await User("par_a");
+        var b = await User("par_b");
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.And("split")}}{{B.User("ta", B.UserTask(a))}}{{B.User("tb", B.UserTask(b))}}{{B.And("join")}}{{B.User("after", B.UserTask(a))}}{{B.End()}}
+            {{B.Flows("start", "split")}}{{B.Flows("split", "ta", "join")}}{{B.Flows("split", "tb", "join")}}{{B.Flows("join", "after", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, a);
+        Assert.Equal(2, (await app.OpenTasks(r.InstanceId)).Count);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "ta")).Id);
+        Assert.DoesNotContain(await app.OpenTasks(r.InstanceId), t => t.NodeId == "after");
+        await app.Complete(b, (await app.OneTask(r.InstanceId, "tb")).Id);
+        var after = await app.OneTask(r.InstanceId, "after");
+        await app.Complete(a, after.Id);
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+        Assert.Equal(1, (await app.Trail(r.InstanceId)).Count(n => n == "after"));
+    }
+
+    [DbFact]
+    public async Task InclusiveJoinWaitsOnlyForTheBranchesTaken()
+    {
+        var u = await User("or");
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.Or("split", "f_split_c")}}
+            {{B.User("a", B.UserTask(u))}}{{B.User("b", B.UserTask(u))}}{{B.User("c", B.UserTask(u))}}
+            {{B.Or("join")}}{{B.User("after", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "split")}}
+            {{B.Flow("split", "a", "needA")}}{{B.Flow("split", "b", "needB")}}{{B.Flow("split", "c", id: "f_split_c")}}
+            {{B.Flows("a", "join")}}{{B.Flows("b", "join")}}{{B.Flows("c", "join")}}{{B.Flows("join", "after", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        // two of three branches
+        var r = await app.Start(p, u, new { needA = true, needB = true });
+        Assert.Equal(["a", "b"], (await app.OpenTasks(r.InstanceId)).Select(t => t.NodeId).OrderBy(x => x));
+        await app.Complete(u, (await app.OneTask(r.InstanceId, "a")).Id);
+        Assert.DoesNotContain(await app.OpenTasks(r.InstanceId), t => t.NodeId == "after");
+        await app.Complete(u, (await app.OneTask(r.InstanceId, "b")).Id);
+        Assert.NotNull(await app.OneTask(r.InstanceId, "after"));
+        // none true → the default branch alone; the join does not wait for a and b
+        var r2 = await app.Start(p, u, new { needA = false, needB = false });
+        await app.Complete(u, (await app.OneTask(r2.InstanceId, "c")).Id);
+        Assert.NotNull(await app.OneTask(r2.InstanceId, "after"));
+    }
+
+    [DbFact]
+    public async Task EventBasedGatewayTakesTheFirstEventAndWithdrawsTheOthers()
+    {
+        var u = await User("evgw");
+        var defs = B.Message("m_reply", "customer-reply");
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.EventGw("eg")}}{{B.MessageCatch("reply", "m_reply")}}{{B.Timer("expire", "P7D")}}
+            {{B.User("handle", B.UserTask(u))}}{{B.End("timeoutEnd", "منقضی")}}{{B.End()}}
+            {{B.Flows("start", "eg")}}{{B.Flow("eg", "reply")}}{{B.Flow("eg", "expire")}}{{B.Flows("reply", "handle", "end")}}{{B.Flows("expire", "timeoutEnd")}}
+            """, defs: defs);
+        var p = await app.Deploy(xml);
+        var r1 = await app.Start(p, u, businessKey: "CASE-1");
+        var r2 = await app.Start(p, u, businessKey: "CASE-2");
+        // message for case 1 arrives (correlated by business key)
+        var delivered = await app.Engine(e => e.CorrelateMessage(UserContext.System(), "customer-reply", "CASE-1", new JsonObject { ["answer"] = "بله" }, null, default));
+        Assert.Equal("delivered", delivered.Status);
+        Assert.Equal(r1.InstanceId, delivered.InstanceId);
+        Assert.NotNull(await app.OneTask(r1.InstanceId, "handle"));
+        Assert.Equal("بله", (await app.Instance(r1.InstanceId)).Variables["answer"]!.GetValue<string>());
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.timers where instance_id = @id and status = 'waiting'", new { id = r1.InstanceId }));
+        // case 2: seven days later the timer wins (7 days of calendar time)
+        await app.RunJobs(TimeSpan.FromDays(8));
+        var i2 = await app.Instance(r2.InstanceId);
+        Assert.Equal("completed", i2.Status);
+        Assert.Equal("منقضی", i2.EndReason);
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.subscriptions where instance_id = @id", new { id = r2.InstanceId }));
+    }
+
+    [DbFact]
+    public async Task TimersBoundaryInterruptingAndNonInterrupting()
+    {
+        var u = await User("timer");
+        var boss = await User("boss");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Timer("wait", "PT2H")}}
+            {{B.User("work", B.UserTask(u))}}
+            {{B.BoundaryCycle("remind", "work", "R2/PT1H")}}
+            {{B.BoundaryTimer("expire", "work", "P1D")}}
+            {{B.Service("notifyBoss", new { connector = new { type = "notification", to = new[] { new { type = "user", id = boss } }, title = "یادآوری {{caseNumber}}" } })}}
+            {{B.User("escalated", B.UserTask(boss))}}
+            {{B.End()}}{{B.End("remindEnd")}}
+            {{B.Flows("start", "wait", "work", "end")}}
+            {{B.Flows("remind", "notifyBoss", "remindEnd")}}
+            {{B.Flows("expire", "escalated", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, u);
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        await app.RunJobs(TimeSpan.FromHours(2.1));
+        var work = await app.OneTask(r.InstanceId, "work");
+        // non-interrupting cycle fires twice, the task stays
+        await app.RunJobs(TimeSpan.FromHours(1.05));
+        await app.RunJobs(TimeSpan.FromHours(1.05));
+        await app.RunJobs(TimeSpan.FromHours(1.05));
+        Assert.Equal(2, (await app.Trail(r.InstanceId)).Count(n => n == "notifyBoss"));
+        Assert.Equal(2, await app.Database.Db.Scalar<long>("select count(*) from core.notifications where user_id = @boss and kind = 'process.notification'", new { boss }));
+        Assert.Equal("open", (await app.OneTask(r.InstanceId, "work")).Status);
+        // interrupting timer after a day: the task is cancelled, escalation path
+        await app.RunJobs(TimeSpan.FromDays(1));
+        Assert.Equal("cancelled", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = work.Id }));
+        var esc = await app.OneTask(r.InstanceId, "escalated");
+        Assert.Equal(boss, esc.AssigneeId);
+        await app.Complete(boss, esc.Id);
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+        Assert.Equal(0, await app.QueuedEngineJobs("bpm.timer"));
+    }
+
+    [DbFact]
+    public async Task ErrorEndEventInsideSubProcessIsCaughtByItsBoundary()
+    {
+        var u = await User("err");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Sub("sub", B.Start("s") + B.Xor("check", "f_check_ok") + B.ErrorEnd("fail", "E_REJECT") + B.User("inside", B.UserTask(u)) + B.End("e")
+                + B.Flows("s", "check") + B.Flow("check", "fail", "score < 50") + B.Flow("check", "inside", id: "f_check_ok") + B.Flows("inside", "e"))}}
+            {{B.BoundaryError("caught", "sub", "Err_Reject")}}
+            {{B.User("fix", B.UserTask(u))}}
+            {{B.User("next", B.UserTask(u))}}
+            {{B.End()}}
+            {{B.Flows("start", "sub", "next", "end")}}
+            {{B.Flows("caught", "fix", "end")}}
+            """, defs: B.Error("Err_Reject", "E_REJECT"));
+        var p = await app.Deploy(xml);
+        var bad = await app.Start(p, u, new { score = 10 });
+        var fix = await app.OneTask(bad.InstanceId, "fix");
+        Assert.Equal("E_REJECT", (await app.Instance(bad.InstanceId)).Variables["errorCode"]!.GetValue<string>());
+        await app.Complete(u, fix.Id);
+        Assert.Equal("completed", (await app.Instance(bad.InstanceId)).Status);
+        // the happy path goes through the sub-process task and leaves it
+        var good = await app.Start(p, u, new { score = 90 });
+        await app.Complete(u, (await app.OneTask(good.InstanceId, "inside")).Id);
+        Assert.NotNull(await app.OneTask(good.InstanceId, "next"));
+    }
+
+    [DbFact]
+    public async Task CallActivityWithVersionBindingAndMappings()
+    {
+        var u = await User("call");
+        var childKey = "child_" + Guid.NewGuid().ToString("N")[..6];
+        var childV1 = B.Doc($$"""{{B.Start()}}{{B.Script("calc", "vars.result = vars.amount * 2;")}}{{B.User("approve", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "calc", "approve", "end")}}""");
+        var child = await app.Deploy(childV1, childKey);
+        var childV2 = B.Doc($$"""{{B.Start()}}{{B.Script("calc", "vars.result = vars.amount * 3;")}}{{B.End()}}{{B.Flows("start", "calc", "end")}}""");
+        await app.WithScope(async sp =>
+        {
+            var defs = sp.GetRequiredService<Raval.Modules.Process.Api.ProcessDefinitions>();
+            await defs.Publish(ProcessTestApp.Ctx(await app.AdminId()), child.Id, new Raval.Modules.Process.Api.PublishInput(childV2, "v2"), default);
+            return true;
+        });
+        var parent = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Call("fixedCall", childKey, new { binding = "fixed", version = 1, inputs = new[] { new { source = "amount", target = "amount" } }, outputs = new[] { new { source = "result", target = "fixedResult" } } })}}
+            {{B.Call("latestCall", childKey, new { inputs = new[] { new { source = "amount", target = "amount" } }, outputs = new[] { new { source = "result", target = "latestResult" } } })}}
+            {{B.End()}}
+            {{B.Flows("start", "fixedCall", "latestCall", "end")}}
+            """);
+        var p = await app.Deploy(parent);
+        var r = await app.Start(p, u, new { amount = 10, secret = "x" });
+        // version 1 waits for a person inside the called process
+        var inner = await app.OneTask(r.InstanceId, "approve");
+        Assert.NotEqual(r.InstanceId, inner.InstanceId);
+        var childInst = await app.Instance(inner.InstanceId);
+        Assert.Equal(r.InstanceId, childInst.ParentInstanceId);
+        Assert.Equal(r.InstanceId, childInst.RootInstanceId);
+        Assert.False(childInst.Variables.ContainsKey("secret")); // only mapped inputs
+        await app.Complete(u, inner.Id);
+        var done = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", done.Status);
+        Assert.Equal(20, done.Variables["fixedResult"]!.GetValue<int>());
+        Assert.Equal(30, done.Variables["latestResult"]!.GetValue<int>()); // latest = version 2
+    }
+
+    [DbFact]
+    public async Task ParallelMultiInstanceCompletesWithTwoOfThreeApprovals()
+    {
+        var a = await User("mi_a");
+        var b = await User("mi_b");
+        var c = await User("mi_c");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("vote", new { assignment = new { rule = "variable", variable = "member" }, approval = true,
+                multiInstance = new { collection = "committee", elementVariable = "member", outputCollection = "votes" } },
+                "رأی عضو کمیته", B.Mi(false, null, "outcomes.approve >= 2"))}}
+            {{B.Xor("decided", "f_decided_rejected")}}
+            {{B.End("approved")}}{{B.End("rejected")}}
+            {{B.Flows("start", "vote", "decided")}}
+            {{B.Flow("decided", "approved", "votes.filter(v => v.outcome == 'approve').length >= 2")}}
+            {{B.Flow("decided", "rejected", id: "f_decided_rejected")}}
+            """);
+        var p = await app.Deploy(xml);
+        var initiator = await User("mi_init");
+        var r = await app.Start(p, initiator, new { committee = new[] { a.ToString(), b.ToString(), c.ToString() } });
+        var tasks = await app.OpenTasks(r.InstanceId);
+        Assert.Equal(3, tasks.Count);
+        Assert.Equal(new[] { a, b, c }.OrderBy(x => x), tasks.Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        await app.Complete(c, tasks.Single(t => t.AssigneeId == c).Id, "reject", comment: "ضمانت کافی نیست");
+        Assert.Single(await app.OpenTasks(r.InstanceId));
+        await app.Complete(b, tasks.Single(t => t.AssigneeId == b).Id, "approve");
+        var inst = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", inst.Status);
+        Assert.Equal(3, inst.Variables["votes"]!.AsArray().Count);
+        Assert.Contains("approved", await app.Trail(r.InstanceId));
+
+        // 2 of 3 reached early: the third vote is withdrawn
+        var r2 = await app.Start(p, initiator, new { committee = new[] { a.ToString(), b.ToString(), c.ToString() } });
+        var t2 = await app.OpenTasks(r2.InstanceId);
+        await app.Complete(a, t2.Single(t => t.AssigneeId == a).Id, "approve");
+        await app.Complete(b, t2.Single(t => t.AssigneeId == b).Id, "approve");
+        Assert.Empty(await app.OpenTasks(r2.InstanceId));
+        Assert.Equal("cancelled", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = t2.Single(t => t.AssigneeId == c).Id }));
+        Assert.Equal("completed", (await app.Instance(r2.InstanceId)).Status);
+    }
+
+    [DbFact]
+    public async Task SequentialMultiInstanceRunsOneAfterAnother()
+    {
+        var u = await User("seq");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("step", new { assignment = B.ToUser(u) }, null, B.Mi(true, "3"))}}
+            {{B.End()}}{{B.Flows("start", "step", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, u);
+        for (var i = 0; i < 3; i++)
+        {
+            var t = await app.OneTask(r.InstanceId, "step");
+            await app.Complete(u, t.Id);
+        }
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+        Assert.Equal(3, (await app.Trail(r.InstanceId)).Count(n => n == "step"));
+    }
+
+    [DbFact]
+    public async Task ScriptAndBusinessRuleTasks()
+    {
+        var u = await User("rule");
+        var admin = await app.AdminId();
+        await app.WithScope(async sp =>
+        {
+            var defs = sp.GetRequiredService<Raval.Modules.Process.Api.ProcessDefinitions>();
+            await defs.CreateDecision(ProcessTestApp.Ctx(admin), new Raval.Modules.Process.Api.DecisionInput(Raval.Core.Seed.Seeder.DefaultWorkspaceId, "authority-" + u.ToString("N")[..6],
+                "ماتریس سقف اختیارات", null, DmnTests.AuthorityMatrix().ToJson(), null), default);
+            return true;
+        });
+        var key = "authority-" + u.ToString("N")[..6];
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Script("prepare", "vars.amount = vars.requested + vars.fee; return { prepared: true };")}}
+            {{B.Rule("authority", new { decisionKey = key, resultVariable = "level" })}}
+            {{B.User("check", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "prepare", "authority", "check", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, u, new { requested = 2_000_000_000, fee = 10_000_000, product = "خودرو" });
+        var vars = (await app.Instance(r.InstanceId)).Variables;
+        Assert.Equal(2_010_000_000, vars["amount"]!.GetValue<long>());
+        Assert.True(vars["prepared"]!.GetValue<bool>());
+        Assert.Equal("region", vars["level"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task FailingStepBecomesAnIncidentAndRetryContinues()
+    {
+        var u = await User("inc");
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.User("first", B.UserTask(u))}}{{B.Script("risky", "if (!vars.ready) throw new Error('not ready'); vars.done = true;")}}
+            {{B.User("second", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "first", "risky", "second", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, u, new { ready = false });
+        // the person's action succeeds; the failing script waits as an incident
+        await app.Complete(u, (await app.OneTask(r.InstanceId, "first")).Id);
+        var incidents = await app.Incidents(r.InstanceId);
+        Assert.Single(incidents);
+        Assert.Equal("risky", incidents[0].Node);
+        Assert.Contains("not ready", incidents[0].Error);
+        var admin = await app.AdminId();
+        await app.Engine(e => e.SetVariables(ProcessTestApp.Ctx(admin), r.InstanceId, new JsonObject { ["ready"] = true }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(ProcessTestApp.Ctx(admin), r.InstanceId, null, default)));
+        Assert.Empty(await app.Incidents(r.InstanceId));
+        Assert.NotNull(await app.OneTask(r.InstanceId, "second"));
+        Assert.True((await app.Instance(r.InstanceId)).Variables["done"]!.GetValue<bool>());
+    }
+
+    [DbFact]
+    public async Task MessagesSignalsAndMessageStart()
+    {
+        var u = await User("msg");
+        var waitKey = "waiter_" + Guid.NewGuid().ToString("N")[..6];
+        var waiter = B.Doc($$"""
+            {{B.Start()}}{{B.Receive("waitDocs", "m_docs")}}{{B.SignalCatch("waitClose", "s_close")}}{{B.End()}}
+            {{B.Flows("start", "waitDocs", "waitClose", "end")}}
+            """, defs: B.Message("m_docs", "docs-received") + B.Signal("s_close", "day-closed"));
+        var pw = await app.Deploy(waiter, waitKey);
+        var r = await app.Start(pw, u, businessKey: "LN-9");
+        // a sender process throws the message (through a job) with the same business key
+        var sender = B.Doc($$"""
+            {{B.Start()}}{{B.MessageThrow("send", "m_docs", new { variables = new[] { "docCount" } })}}{{B.End()}}{{B.Flows("start", "send", "end")}}
+            """, defs: B.Message("m_docs", "docs-received"));
+        var ps = await app.Deploy(sender);
+        await app.Start(ps, u, new { docCount = 3 }, businessKey: "LN-9");
+        await app.RunJobs();
+        var i = await app.Instance(r.InstanceId);
+        Assert.Equal(3, i.Variables["docCount"]!.GetValue<int>());
+        Assert.Contains("waitClose", i.CurrentNodes);
+        // signal broadcast reaches every waiting case
+        Assert.Equal(1, await app.Engine(e => e.BroadcastSignal(UserContext.System(), "day-closed", null, default)));
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+
+        // message start event
+        var startKey = "msgstart_" + Guid.NewGuid().ToString("N")[..6];
+        var starter = B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:messageEventDefinition messageRef="m_new"/></bpmn:startEvent>{{B.User("intake", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "intake", "end")}}
+            """, defs: B.Message("m_new", "new-application-" + startKey));
+        await app.Deploy(starter, startKey);
+        var started = await app.Engine(e => e.CorrelateMessage(UserContext.System(), "new-application-" + startKey, null, new JsonObject { ["channel"] = "web" }, "APP-1", default));
+        Assert.Equal("started", started.Status);
+        var si = await app.Instance(started.InstanceId!.Value);
+        Assert.Equal("APP-1", si.BusinessKey);
+        Assert.Equal("web", si.Variables["channel"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task AsyncContinuationAndTerminateEnd()
+    {
+        var u = await User("async");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            <bpmn:scriptTask id="later" scriptFormat="javascript" camunda:asyncBefore="true"><bpmn:script>vars.ran = true;</bpmn:script></bpmn:scriptTask>
+            {{B.And("split")}}{{B.User("left", B.UserTask(u))}}{{B.User("right", B.UserTask(u))}}{{B.TerminateEnd("stop")}}{{B.End()}}
+            {{B.Flows("start", "later", "split")}}{{B.Flows("split", "left", "stop")}}{{B.Flows("split", "right", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, u);
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        Assert.Equal(1, await app.QueuedEngineJobs("bpm.async"));
+        await app.RunJobs();
+        Assert.True((await app.Instance(r.InstanceId)).Variables["ran"]!.GetValue<bool>());
+        Assert.Equal(2, (await app.OpenTasks(r.InstanceId)).Count);
+        await app.Complete(u, (await app.OneTask(r.InstanceId, "left")).Id);
+        var i = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", i.Status); // terminate ends the other branch
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+    }
+
+    [DbFact]
+    public async Task HttpConnectorMapsResponsesAndErrors()
+    {
+        var u = await User("http");
+        app.Http.Responder = (req, body) => req.RequestUri!.AbsolutePath switch
+        {
+            "/customers/0012345678" => FakeHttp.Json(200, """{"name":"مریم احمدی","risk":"low"}"""),
+            "/customers/404" => FakeHttp.Json(404, """{"error":"not found"}"""),
+            _ => FakeHttp.Json(500, "{}"),
+        };
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Service("lookup", new { connector = new { type = "http", method = "POST", url = "https://esb.bank/customers/{{nationalCode}}",
+                headers = new Dictionary<string, string> { ["X-Branch"] = "{{branch}}" }, body = "{\"id\": {{nationalCode}}, \"amount\": {{amount}}}",
+                mappings = new[] { new { target = "customerName", expression = "response.body.name" } }, retries = 2 } })}}
+            {{B.BoundaryError("notFound", "lookup", "Err404")}}
+            {{B.User("review", B.UserTask(u))}}{{B.User("manual", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "lookup", "review", "end")}}{{B.Flows("notFound", "manual", "end")}}
+            """, defs: B.Error("Err404", "HTTP_404"));
+        var p = await app.Deploy(xml);
+        var ok = await app.Start(p, u, new { nationalCode = "0012345678", amount = 1000, branch = "تهران" });
+        await app.RunJobs();
+        Assert.Equal("مریم احمدی", (await app.Instance(ok.InstanceId)).Variables["customerName"]!.GetValue<string>());
+        Assert.NotNull(await app.OneTask(ok.InstanceId, "review"));
+        var req = app.Http.Requests.Single(x => x.Url.EndsWith("0012345678"));
+        Assert.Equal("POST", req.Method);
+        Assert.Equal("""{"id": "0012345678", "amount": 1000}""", req.Body);
+        Assert.Equal("تهران", req.Headers["X-Branch"]);
+        // 404 is caught by the boundary catching HTTP_404
+        var nf = await app.Start(p, u, new { nationalCode = "404", amount = 1 });
+        await app.RunJobs();
+        Assert.NotNull(await app.OneTask(nf.InstanceId, "manual"));
+        // 500 is retried, then becomes an incident
+        var broken = await app.Start(p, u, new { nationalCode = "999", amount = 1 });
+        await app.RunJobs();
+        Assert.Empty(await app.Incidents(broken.InstanceId));
+        await app.RunJobs(TimeSpan.FromMinutes(1));
+        Assert.Single(await app.Incidents(broken.InstanceId));
+    }
+
+    [DbFact]
+    public async Task SoapConnectorUsesXPathMappings()
+    {
+        var u = await User("soap");
+        app.Http.Responder = (req, body) => req.RequestUri!.Host == "soap.bank"
+            ? FakeHttp.Xml(200, """
+                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><r:InquiryResponse xmlns:r="http://bank/inq">
+                  <r:Status>OK</r:Status><r:Balance>1500</r:Balance></r:InquiryResponse></s:Body></s:Envelope>
+                """)
+            : FakeHttp.Json(500, "{}");
+        var envelope = """<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><Inquiry><Account>{{account}}</Account></Inquiry></soapenv:Body></soapenv:Envelope>""";
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Service("inquiry", new { connector = new { type = "soap", url = "https://soap.bank/inq", soapAction = "Inquiry", envelope,
+                namespaces = new Dictionary<string, string> { ["r"] = "http://bank/inq" },
+                mappings = new[] { new { target = "status", xpath = "string(//r:Status)" }, new { target = "balance", xpath = "number(//r:Balance)" } } } })}}
+            {{B.BoundaryError("fault", "inquiry", "ErrSoap")}}
+            {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.End("faultEnd")}}
+            {{B.Flows("start", "inquiry", "next", "end")}}{{B.Flows("fault", "faultEnd")}}
+            """, defs: B.Error("ErrSoap", "SOAP_FAULT"));
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, u, new { account = "<1&2>" });
+        await app.RunJobs();
+        var vars = (await app.Instance(r.InstanceId)).Variables;
+        Assert.Equal("OK", vars["status"]!.GetValue<string>());
+        Assert.Equal(1500, vars["balance"]!.GetValue<long>());
+        var sent = app.Http.Requests.Last(x => x.Url.Contains("soap.bank"));
+        Assert.Contains("&lt;1&amp;2&gt;", sent.Body); // values are XML-escaped in the envelope
+        Assert.Equal("\"Inquiry\"", sent.Headers["SOAPAction"]);
+    }
+
+    [DbFact]
+    public async Task CancelSuspendResumeAndMigrate()
+    {
+        var u = await User("admin_ops");
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        var v1 = B.Doc($$"""{{B.Start()}}{{B.User("old", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "old", "end")}}""");
+        var p = await app.Deploy(v1);
+        var r = await app.Start(p, u);
+        var task = await app.OneTask(r.InstanceId, "old");
+        await app.Engine(e => e.Suspend(admin, r.InstanceId, "بررسی", default));
+        var ex = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Complete(u, task.Id));
+        Assert.Equal("suspended", ex.Code);
+        await app.Engine(e => e.Resume(admin, r.InstanceId, default));
+
+        // version 2 renames the step; the case moves with a node mapping
+        var v2 = B.Doc($$"""{{B.Start()}}{{B.User("renamed", B.UserTask(u))}}{{B.User("extra", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "renamed", "extra", "end")}}""");
+        await app.WithScope(async sp =>
+        {
+            await sp.GetRequiredService<Raval.Modules.Process.Api.ProcessDefinitions>().Publish(admin, p.Id, new Raval.Modules.Process.Api.PublishInput(v2, null), default);
+            return true;
+        });
+        var dry = await app.Engine(e => e.Migrate(admin, r.InstanceId, new MigrationInput(2, null, true), default));
+        Assert.False(dry.Ok);
+        var plan = await app.Engine(e => e.Migrate(admin, r.InstanceId, new MigrationInput(2, new Dictionary<string, string> { ["old"] = "renamed" }, false), default));
+        Assert.True(plan.Applied);
+        var moved = await app.OneTask(r.InstanceId, "renamed");
+        Assert.Equal(task.Id, moved.Id);
+        await app.Complete(u, moved.Id);
+        Assert.NotNull(await app.OneTask(r.InstanceId, "extra")); // continues on version 2
+
+        var r2 = await app.Start(p, u);
+        await app.Engine(e => e.Cancel(admin, r2.InstanceId, "درخواست تکراری", default));
+        var cancelled = await app.Instance(r2.InstanceId);
+        Assert.Equal("cancelled", cancelled.Status);
+        Assert.Empty(await app.OpenTasks(r2.InstanceId));
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'process.instance_cancelled' and object_id = @id)", new { id = r2.InstanceId.ToString() }));
+    }
+}

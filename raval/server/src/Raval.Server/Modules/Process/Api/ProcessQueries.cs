@@ -1,0 +1,596 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Forms;
+using Raval.Core.Http;
+using Raval.Modules.Process.Engine;
+using Raval.Modules.Process.Model;
+
+namespace Raval.Modules.Process.Api;
+
+public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30);
+public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);
+
+/// <summary>Read models of the module: kartable folders, case lists (security-trimmed), task and case details, timelines.</summary>
+public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine engine, ModelCache models, IServiceProvider services)
+{
+    private IFormRecords? Forms => services.GetService<IFormRecords>();
+
+    // ====================================================================================== who am I (for SQL)
+    public sealed record ActorScope(Guid UserId, Guid[] Groups, Guid[] Units, string[] RoleKeys, string[] GlobalRoles, Guid[]? Processes);
+
+    /// <summary>Me and the people who delegated their work to me (with their process scope).</summary>
+    public async Task<List<ActorScope>> Actors(UserContext who, CancellationToken ct)
+    {
+        var me = who.Require().Id;
+        var list = new List<ActorScope> { await Scope(me, null, ct) };
+        foreach (var d in await engine.Delegations(me, ct))
+        {
+            Guid[]? procs = null;
+            if (!d.All) procs = (await db.Query<Guid>("select id from bpm.processes where key = any(@keys) or id::text = any(@keys)", new { keys = d.Processes }, ct)).ToArray();
+            list.Add(await Scope(d.From, procs, ct));
+        }
+        return list;
+    }
+
+    private async Task<ActorScope> Scope(Guid user, Guid[]? procs, CancellationToken ct)
+    {
+        var p = await access.Principals(user, ct);
+        return new ActorScope(user, [.. p.Groups], p.OrgUnitId is { } u ? [u] : [], ProcessEngine.RoleKeysOf(p),
+            p.Roles.Where(r => r.UnitId is null).Select(r => r.RoleId.ToString()).Distinct().ToArray(), procs);
+    }
+
+    /// <summary>Tasks (alias <paramref name="t"/>) one of the actors may act on: assigned, or claimable through candidates.</summary>
+    public static string ActorSql(List<ActorScope> actors, DynamicParameters args, string t = "t", bool claimableOnly = false, string prefix = "x")
+    {
+        var parts = new List<string>();
+        for (var i = 0; i < actors.Count; i++)
+        {
+            var a = actors[i];
+            var n = prefix + i;
+            args.Add($"a{n}", a.UserId);
+            args.Add($"g{n}", a.Groups);
+            args.Add($"u{n}", a.Units);
+            args.Add($"r{n}", a.RoleKeys);
+            args.Add($"gr{n}", a.GlobalRoles);
+            var claimable = $"""
+                ({t}.assignee_id is null and not (@a{n} = any({t}.excluded_users)) and (@a{n} = any({t}.candidate_users) or {t}.candidate_groups && @g{n}
+                 or {t}.candidate_units && @u{n} or {t}.candidate_role_keys && @r{n}
+                 or exists (select 1 from unnest({t}.candidate_role_keys) k where split_part(k, ':', 1) = any(@gr{n}))))
+                """;
+            var body = claimableOnly ? claimable : $"({t}.assignee_id = @a{n} or {claimable})";
+            if (a.Processes is { } procs)
+            {
+                args.Add($"p{n}", procs);
+                body = $"({t}.process_id = any(@p{n}) and {body})";
+            }
+            parts.Add(body);
+        }
+        return "(" + string.Join(" or ", parts) + ")";
+    }
+
+    private const string TaskSelect = """
+        select t.id, t.name, t.kind, t.status, t.priority, t.due_at, t.sla_status, t.created_at, t.claimed_at, t.completed_at, t.outcome,
+               t.assignee_id, t.delegated_from, t.on_behalf_of, t.instance_id, t.process_id, t.node_id, t.escalation_level,
+               jsonb_exists(coalesce(t.return_info, '{}'::jsonb), 'reason') as returned, t.draft_by is not null as has_draft, (t.assignee_id is null) as claimable,
+               i.number, i.title, i.status as instance_status, i.initiator_id, p.name as process_name, p.key as process_key,
+               au.display_name as assignee_name, df.display_name as delegated_from_name, iu.display_name as initiator_name,
+               case when t.assignee_id is not null and t.assignee_id <> @me then au.display_name end as acting_for
+        from bpm.tasks t
+        join bpm.instances i on i.id = t.instance_id
+        join bpm.processes p on p.id = t.process_id
+        left join iam.users au on au.id = t.assignee_id
+        left join iam.users df on df.id = t.delegated_from
+        left join iam.users iu on iu.id = i.initiator_id
+        """;
+
+    // ====================================================================================== kartable
+    public async Task<object> Kartable(UserContext who, KartableQuery q, CancellationToken ct)
+    {
+        var me = who.Require().Id;
+        var page = new PageQuery(q.Page, q.PageSize);
+        var folder = q.Folder ?? "current";
+        switch (folder)
+        {
+            case "followup": return await FollowUp(me, q, page, ct);
+            case "drafts": return await Drafts(me, page, ct);
+            case "cc": return await CcList(me, q, page, ct);
+        }
+        var args = new DynamicParameters();
+        args.Add("me", me);
+        string where, order;
+        var actors = await Actors(who, ct);
+        switch (folder)
+        {
+            case "current":
+                where = $"t.status in ('open', 'waiting') and i.status in ('active', 'suspended') and {ActorSql(actors, args)}";
+                order = "t.priority desc, (t.sla_status = 'breached') desc, coalesce(t.due_at, 'infinity'::timestamptz), t.created_at desc";
+                break;
+            case "group":
+                where = $"t.status = 'open' and i.status in ('active', 'suspended') and {ActorSql(actors.Take(1).ToList(), args, claimableOnly: true)}";
+                if (q.Queue is { } queue && queue.Split(':', 2) is [var type, var id])
+                {
+                    args.Add("queueId", id);
+                    where += type switch
+                    {
+                        "group" => " and @queueId::uuid = any(t.candidate_groups)",
+                        "unit" => " and @queueId::uuid = any(t.candidate_units)",
+                        _ => " and @queueId = any(t.candidate_role_keys)",
+                    };
+                }
+                order = "t.priority desc, coalesce(t.due_at, 'infinity'::timestamptz), t.created_at";
+                break;
+            case "done":
+                where = "(t.completed_by = @me or t.on_behalf_of = @me) and t.status in ('completed', 'returned')";
+                order = "t.completed_at desc";
+                break;
+            default:
+                throw ApiException.BadRequest("پوشهٔ کارتابل شناخته نیست.");
+        }
+        if (!string.IsNullOrWhiteSpace(q.Q))
+        {
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            where += " and core.fa_normalize(t.name || ' ' || coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || p.name) like @q";
+        }
+        if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and t.process_id = @pid"; }
+        if (q.Overdue == true) where += " and t.sla_status = 'breached'";
+        args.Add("size", page.SafeSize);
+        args.Add("offset", page.Offset);
+        var items = await db.Rows($"{TaskSelect} where {where} order by {order} limit @size offset @offset", args, ct);
+        var total = await db.Scalar<long>($"select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id where {where}", args, ct);
+        return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    private async Task<object> FollowUp(Guid me, KartableQuery q, PageQuery page, CancellationToken ct)
+    {
+        var state = q.State ?? "open";
+        var statusSql = state switch { "closed" => "i.status in ('completed', 'cancelled', 'failed')", "all" => "true", _ => "i.status in ('active', 'suspended')" };
+        var where = $"""
+            {statusSql} and exists (select 1 from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me and pp.role in ('initiator', 'forwarder', 'delegator'))
+            """;
+        var args = new DynamicParameters();
+        args.Add("me", me);
+        if (!string.IsNullOrWhiteSpace(q.Q))
+        {
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            where += " and core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '') || ' ' || p.name) like @q";
+        }
+        if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and i.process_id = @pid"; }
+        args.Add("size", page.SafeSize);
+        args.Add("offset", page.Offset);
+        var items = await db.Rows($"""
+            select i.id as instance_id, i.number, i.title, i.status, i.sla_status, i.started_at, i.ended_at, i.due_at, i.end_reason,
+                   p.name as process_name, p.key as process_key,
+                   (select string_agg(distinct t.name, '، ') from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_steps,
+                   (select string_agg(distinct u.display_name, '، ') from bpm.tasks t join iam.users u on u.id = t.assignee_id
+                     where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_assignees,
+                   array(select distinct pp.role from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me) as my_roles
+            from bpm.instances i join bpm.processes p on p.id = i.process_id
+            where {where} order by i.started_at desc limit @size offset @offset
+            """, args, ct);
+        var total = await db.Scalar<long>($"select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id where {where}", args, ct);
+        return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    private async Task<object> Drafts(Guid me, PageQuery page, CancellationToken ct)
+    {
+        var items = await db.Rows("""
+            select * from (
+              select 'start' as kind, d.id, coalesce(d.title, p.name) as title, d.updated_at, p.id as process_id, p.name as process_name, null::uuid as task_id, null::text as number
+              from bpm.drafts d join bpm.processes p on p.id = d.process_id where d.user_id = @me and p.deleted_at is null
+              union all
+              select 'task', t.id, t.name, t.draft_saved_at, p.id, p.name, t.id, i.number
+              from bpm.tasks t join bpm.processes p on p.id = t.process_id join bpm.instances i on i.id = t.instance_id
+              where t.draft_by = @me and t.status = 'open'
+            ) x order by updated_at desc limit @size offset @offset
+            """, new { me, size = page.SafeSize, offset = page.Offset }, ct);
+        var total = await db.Scalar<long>("""
+            select (select count(*) from bpm.drafts d join bpm.processes p on p.id = d.process_id where d.user_id = @me and p.deleted_at is null)
+                 + (select count(*) from bpm.tasks t where t.draft_by = @me and t.status = 'open')
+            """, new { me }, ct);
+        return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    private async Task<object> CcList(Guid me, KartableQuery q, PageQuery page, CancellationToken ct)
+    {
+        var items = await db.Rows("""
+            select c.id, c.task_id, c.instance_id, c.note, c.created_at, c.read_at, fu.display_name as from_name, t.name as task_name,
+                   i.number, i.title, i.status as instance_status, p.name as process_name
+            from bpm.task_cc c
+            join bpm.instances i on i.id = c.instance_id join bpm.processes p on p.id = i.process_id
+            left join bpm.tasks t on t.id = c.task_id left join iam.users fu on fu.id = c.from_user
+            where c.user_id = @me order by (c.read_at is null) desc, c.created_at desc limit @size offset @offset
+            """, new { me, size = page.SafeSize, offset = page.Offset }, ct);
+        var total = await db.Scalar<long>("select count(*) from bpm.task_cc where user_id = @me", new { me }, ct);
+        return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    public async Task<object> Counts(UserContext who, CancellationToken ct)
+    {
+        var me = who.Require().Id;
+        var actors = await Actors(who, ct);
+        var args = new DynamicParameters();
+        args.Add("me", me);
+        var all = ActorSql(actors, args, prefix: "a");
+        var claim = ActorSql(actors.Take(1).ToList(), args, claimableOnly: true, prefix: "c");
+        var row = await db.Row($"""
+            select
+              (select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id where t.status in ('open', 'waiting') and i.status in ('active', 'suspended') and {all}) as current,
+              (select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id where t.status in ('open', 'waiting') and i.status in ('active', 'suspended') and t.sla_status = 'breached' and {all}) as overdue,
+              (select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id where t.status = 'open' and i.status in ('active', 'suspended') and t.claimed_at is null and t.assignee_id = @me) as unseen,
+              (select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id where t.status = 'open' and i.status in ('active', 'suspended') and {claim}) as group,
+              (select count(*) from bpm.instances i where i.status in ('active', 'suspended')
+                 and exists (select 1 from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me and pp.role in ('initiator', 'forwarder', 'delegator'))) as followup,
+              (select count(*) from bpm.task_cc where user_id = @me and read_at is null) as cc,
+              (select count(*) from bpm.drafts where user_id = @me) + (select count(*) from bpm.tasks where draft_by = @me and status = 'open') as drafts
+            """, args, ct);
+        return new { counts = row, queues = await Queues(actors[0], me, ct), delegations = actors.Count - 1 };
+    }
+
+    private async Task<List<JsonObject>> Queues(ActorScope a, Guid me, CancellationToken ct) =>
+        await db.Rows("""
+            select 'group:' || g.id as key, 'group' as type, g.name, count(*) as count
+            from bpm.tasks t cross join lateral unnest(t.candidate_groups) cg join iam.groups g on g.id = cg
+            where t.status = 'open' and t.assignee_id is null and cg = any(@groups) and not (@me = any(t.excluded_users))
+            group by g.id, g.name
+            union all
+            select 'unit:' || ou.id, 'unit', ou.name, count(*)
+            from bpm.tasks t cross join lateral unnest(t.candidate_units) cu join iam.org_units ou on ou.id = cu
+            where t.status = 'open' and t.assignee_id is null and cu = any(@units) and not (@me = any(t.excluded_users))
+            group by ou.id, ou.name
+            union all
+            select 'role:' || k, 'role', r.name || ' — ' || coalesce(ou.name, 'همهٔ واحدها'), count(*)
+            from bpm.tasks t cross join lateral unnest(t.candidate_role_keys) k
+            join iam.roles r on r.id::text = split_part(k, ':', 1)
+            left join iam.org_units ou on ou.id::text = split_part(k, ':', 2)
+            where t.status = 'open' and t.assignee_id is null and (k = any(@roleKeys) or split_part(k, ':', 1) = any(@globalRoles)) and not (@me = any(t.excluded_users))
+            group by k, r.name, ou.name
+            order by 3
+            """, new { groups = a.Groups, units = a.Units, roleKeys = a.RoleKeys, globalRoles = a.GlobalRoles, me }, ct);
+
+    // ====================================================================================== case lists (monitoring), trimmed
+    /// <summary>
+    /// The cases a person may see: participants (explicit or as candidates of an open task, delegations included),
+    /// MonitorInstances on the process (row filters compiled to SQL), and cases with unique permissions granting it.
+    /// </summary>
+    public async Task<string> VisibleInstances(UserContext who, DynamicParameters args, string i, Guid? processId, CancellationToken ct)
+    {
+        if (who.IsSystem) return "true";
+        var me = who.Require().Id;
+        args.Add("vme", me);
+        var parts = new List<string>
+        {
+            $"exists (select 1 from bpm.participants pp where pp.instance_id = {i}.id and pp.user_id = @vme)",
+            $"exists (select 1 from bpm.tasks vt where vt.instance_id = {i}.id and vt.status in ('open', 'waiting') and {ActorSql(await Actors(who, ct), args, "vt", prefix: "v")})",
+        };
+        var processes = await db.Query<(Guid Id, Guid SecurableId)>("select id, securable_id from bpm.processes where (@processId::uuid is null or id = @processId)", new { processId }, ct);
+        var all = new List<Guid>();
+        var n = 0;
+        foreach (var p in processes)
+        {
+            var rows = await access.Rows(who, p.SecurableId, Perm.MonitorInstances, ct);
+            if (!rows.Allowed) continue;
+            if (rows.All) { all.Add(p.Id); continue; }
+            var ctx = rows.Principals!.Context(who.Ip);
+            var filters = new List<string>();
+            foreach (var f in rows.Filters)
+            {
+                var numeric = NumericFields(f);
+                var compiler = new ConditionSql(name => InstanceColumn(i, name, numeric), ctx, args, $"rf{n++}_");
+                filters.Add(compiler.Compile(f));
+            }
+            args.Add($"vp{n}", p.Id);
+            parts.Add($"({i}.process_id = @vp{n} and {i}.securable_id is null and ({string.Join(" or ", filters)}))");
+            n++;
+        }
+        if (all.Count > 0)
+        {
+            args.Add("vall", all.ToArray());
+            parts.Add($"({i}.process_id = any(@vall) and {i}.securable_id is null)");
+        }
+        var acls = await access.AclIdsWith(who, Perm.MonitorInstances, ct);
+        if (acls.Count > 0)
+        {
+            args.Add("vacls", acls.ToArray());
+            parts.Add($"({i}.securable_id is not null and exists (select 1 from iam.securables s where s.id = {i}.securable_id and s.acl_id = any(@vacls)))");
+        }
+        return "(" + string.Join(" or ", parts) + ")";
+    }
+
+    private static HashSet<string> NumericFields(JsonNode? c)
+    {
+        var set = new HashSet<string>();
+        void Walk(JsonNode? n)
+        {
+            switch (n)
+            {
+                case JsonObject o when o["all"] is JsonArray a: foreach (var x in a) Walk(x); break;
+                case JsonObject o when o["any"] is JsonArray a: foreach (var x in a) Walk(x); break;
+                case JsonObject o when o["not"] is not null: Walk(o["not"]); break;
+                case JsonObject o:
+                    var v = o["value"];
+                    if (o["field"].S() is { } f && (v is JsonValue jv && jv.GetValueKind() == System.Text.Json.JsonValueKind.Number || v is JsonArray arr && arr.All(x => x is JsonValue xv && xv.GetValueKind() == System.Text.Json.JsonValueKind.Number) && arr.Count > 0))
+                        set.Add(f);
+                    break;
+            }
+        }
+        Walk(c);
+        return set;
+    }
+
+    /// <summary>Instance fields for row filters: columns by name, anything else a variable.</summary>
+    public static (string Sql, FieldKind Kind)? InstanceColumn(string i, string name, HashSet<string> numeric) => name switch
+    {
+        "number" => ($"{i}.number", FieldKind.Text),
+        "title" => ($"{i}.title", FieldKind.Text),
+        "status" => ($"{i}.status", FieldKind.Text),
+        "businessKey" => ($"{i}.business_key", FieldKind.Text),
+        "initiatorId" or "initiator" => ($"{i}.initiator_id", FieldKind.Uuid),
+        "orgUnitId" => ($"{i}.org_unit_id", FieldKind.Uuid),
+        "startedAt" => ($"{i}.started_at", FieldKind.Date),
+        "endedAt" => ($"{i}.ended_at", FieldKind.Date),
+        "slaStatus" => ($"{i}.sla_status", FieldKind.Text),
+        "priority" => ($"{i}.priority", FieldKind.Number),
+        _ when name.Split('.').All(Raval.Core.Expressions.JsonVars.IsIdentifier) =>
+            numeric.Contains(name) ? ($"core.try_numeric({i}.variables #>> '{{{name.Replace(".", ",")}}}')", FieldKind.Number) : ($"({i}.variables #>> '{{{name.Replace(".", ",")}}}')", FieldKind.Text),
+        _ => null,
+    };
+
+    public async Task<Paged<JsonObject>> Instances(UserContext who, InstanceQuery q, CancellationToken ct)
+    {
+        var page = new PageQuery(q.Page, q.PageSize);
+        var args = new DynamicParameters();
+        var where = new List<string> { await VisibleInstances(who, args, "i", q.ProcessId, ct) };
+        if (q.ProcessId is { } pid) { args.Add("pid", pid); where.Add("i.process_id = @pid"); }
+        if (!string.IsNullOrWhiteSpace(q.Status)) { args.Add("status", q.Status.Split(',')); where.Add("i.status = any(@status)"); }
+        if (!string.IsNullOrWhiteSpace(q.Sla)) { args.Add("sla", q.Sla); where.Add("i.sla_status = @sla"); }
+        if (q.From is { } from) { args.Add("from", from); where.Add("i.started_at >= @from"); }
+        if (q.To is { } to) { args.Add("to", to); where.Add("i.started_at < @to"); }
+        if (q.Initiator is { } init) { args.Add("init", init); where.Add("i.initiator_id = @init"); }
+        if (q.Mine == true && who.User is { } u) { args.Add("mine", u.Id); where.Add("exists (select 1 from bpm.participants mp where mp.instance_id = i.id and mp.user_id = @mine)"); }
+        if (!string.IsNullOrWhiteSpace(q.Q))
+        {
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '')) like @q");
+        }
+        args.Add("size", page.SafeSize);
+        args.Add("offset", page.Offset);
+        var sql = string.Join(" and ", where);
+        var items = await db.Rows($"""
+            select i.id, i.number, i.title, i.status, i.sla_status, i.started_at, i.ended_at, i.due_at, i.business_key, i.end_reason, i.current_nodes,
+                   i.parent_instance_id, p.id as process_id, p.name as process_name, p.key as process_key, v.version, u.display_name as initiator_name,
+                   (select count(*) from bpm.incidents x where x.instance_id = i.id and x.resolved_at is null) as incidents,
+                   (select string_agg(distinct t.name, '، ') from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_steps
+            from bpm.instances i join bpm.processes p on p.id = i.process_id join bpm.process_versions v on v.id = i.version_id
+            left join iam.users u on u.id = i.initiator_id
+            where {sql} order by i.started_at desc limit @size offset @offset
+            """, args, ct);
+        var total = await db.Scalar<long>($"select count(*) from bpm.instances i where {sql}", args, ct);
+        return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    // ====================================================================================== single case rights
+    public sealed record Rights(bool View, bool Monitor, bool Manage, bool Participant, bool ManagePermissions);
+
+    public async Task<Rights> InstanceRights(UserContext who, InstanceRow i, ProcessRow p, CancellationToken ct)
+    {
+        if (who.IsSystem) return new Rights(true, true, true, true, true);
+        var manage = await engine.RowGrant(who, i, p, Perm.ManageInstances, ct);
+        var monitor = manage || await engine.RowGrant(who, i, p, Perm.MonitorInstances, ct);
+        var participant = await engine.IsParticipant(who, i, p, ct);
+        var managePerms = await access.Has(who, i.SecurableId ?? p.SecurableId, Perm.ManagePermissions, ct);
+        return new Rights(monitor || participant, monitor, manage, participant, managePerms);
+    }
+
+    public async Task<(InstanceRow Instance, ProcessRow Process, Rights Rights)> Instance(UserContext who, Guid id, CancellationToken ct)
+    {
+        var i = await db.One<InstanceRow>($"select {InstanceRow.Columns} from bpm.instances where id = @id", new { id }, ct) ?? throw ApiException.NotFound("پرونده پیدا نشد.");
+        var p = await db.One<ProcessRow>($"select {ProcessRow.Columns} from bpm.processes where id = @pid", new { pid = i.ProcessId }, ct) ?? throw ApiException.NotFound("پرونده پیدا نشد.");
+        var rights = await InstanceRights(who, i, p, ct);
+        if (!rights.View) throw ApiException.NotFound("پرونده پیدا نشد.");
+        return (i, p, rights);
+    }
+
+    // ====================================================================================== timeline
+    public async Task<List<JsonObject>> Timeline(Guid instanceId, CancellationToken ct)
+    {
+        var activities = await db.Rows("""
+            select 'activity' as type, a.id::text as key, a.node_id, a.node_type, a.node_name, a.started_at as at, a.ended_at, a.outcome, a.task_id,
+                   u.display_name as actor_name, ob.display_name as on_behalf_of_name
+            from bpm.activity_log a
+            left join iam.users u on u.id = a.actor_id
+            left join bpm.tasks t on t.id = a.task_id
+            left join iam.users ob on ob.id = t.on_behalf_of
+            where a.instance_id = @instanceId and a.node_type not in ('exclusiveGateway', 'parallelGateway', 'inclusiveGateway', 'eventBasedGateway')
+            order by a.id
+            """, new { instanceId }, ct);
+        var actions = await db.Rows("""
+            select 'action' as type, a.id::text as key, a.action, a.note, a.data, a.created_at as at, a.task_id, t.name as task_name,
+                   u.display_name as actor_name, tu.display_name as target_name, ob.display_name as on_behalf_of_name
+            from bpm.task_actions a
+            left join bpm.tasks t on t.id = a.task_id
+            left join iam.users u on u.id = a.actor_id
+            left join iam.users tu on tu.id = a.target_user_id
+            left join iam.users ob on ob.id = a.on_behalf_of
+            where a.instance_id = @instanceId and a.action not in ('complete', 'draft')
+            """, new { instanceId }, ct);
+        var comments = await db.Rows("""
+            select 'comment' as type, c.id::text as key, c.body as note, c.created_at as at, c.task_id, t.name as task_name, u.display_name as actor_name
+            from bpm.comments c left join iam.users u on u.id = c.author_id left join bpm.tasks t on t.id = c.task_id
+            where c.instance_id = @instanceId and c.deleted_at is null
+            """, new { instanceId }, ct);
+        return [.. activities.Concat(actions).Concat(comments).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
+    }
+
+    // ====================================================================================== task detail
+    public async Task<object> TaskDetail(UserContext who, Guid taskId, CancellationToken ct)
+    {
+        var me = who.Require().Id;
+        var task = await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
+        var (inst, p, rights) = await Instance(who, task.InstanceId, ct);
+        var acting = task.Open ? await engine.ActingFor(who, task, p, ct) : null;
+        var holder = acting is not null && task.Open;
+        var model = await models.Get(inst.VersionId, ct: ct);
+        var contribute = rights.View;
+
+        // form: schema + field states + data
+        object? form = null;
+        if (task.FormKey is not null)
+        {
+            var mode = task.Config?["formMode"].S() ?? "case";
+            var recordId = mode == "case" ? inst.RecordId : task.RecordId;
+            JsonObject? schema = null;
+            Dictionary<string, string>? states = null;
+            JsonObject data;
+            IReadOnlyList<FormField>? fields = null;
+            if (Forms is { } forms && task.FormId is { } fid && await forms.GetForm(fid, task.FormVersion, ct) is { } def)
+            {
+                schema = def.Schema;
+                fields = forms.Fields(def.Schema);
+                states = ProcessEngine.EffectiveStates(task.FieldStates, task.Config?["defaultFieldState"].S(), fields);
+            }
+            else states = ProcessEngine.EffectiveStates(task.FieldStates, null, null);
+            if (task.DraftBy == me && task.Data is { } draft) data = draft;
+            else if (recordId is { } rid && Forms is { } f2 && await f2.GetRecordData(rid, ct) is { } rec) data = rec;
+            else if (task.Status is "completed" && task.Data is { } done) data = done;
+            else
+            {
+                data = [];
+                foreach (var (k, v) in inst.Variables)
+                    if (k is not ("tasks" or "outcome") && (fields is null || fields.Any(x => x.Key == k))) data[k] = v?.DeepClone();
+            }
+            form = new
+            {
+                formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, mode, schema, fieldStates = ProcessEngine.StatesJson(states), data, recordId,
+                readOnly = !holder || task.Status != "open", available = schema is not null || Forms is null,
+            };
+        }
+        var blocked = holder && await engine.MakerCheckerBlocked(task, inst, acting!, ct);
+        var hasPrevious = holder && await db.Scalar<bool>("""
+            select exists(select 1 from bpm.tasks where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and id <> @t and created_at <= @c)
+            """, new { i = inst.Id, t = task.Id, c = task.CreatedAt }, ct);
+        var regular = task.Kind is not ("info" or "rework");
+        var actions = new
+        {
+            complete = holder && task.Status == "open" && !blocked && inst.Status == "active",
+            claim = task.Status == "open" && task.AssigneeId is null && acting is not null,
+            unclaim = task.Status == "open" && task.AssigneeId == me && task.HasCandidates,
+            forward = task.Status == "open" && regular && (holder && task.ActionAllowed("forward") || rights.Manage),
+            cc = task.Open && (holder && task.ActionAllowed("cc") || rights.Manage),
+            @delegate = task.Status == "open" && regular && holder && task.ActionAllowed("delegate"),
+            returnPrevious = task.Status == "open" && regular && holder && task.ActionAllowed("return") && hasPrevious,
+            returnInitiator = task.Status == "open" && regular && holder && task.ActionAllowed("return") && inst.InitiatorId is not null,
+            requestInfo = task.Status == "open" && regular && holder && task.ActionAllowed("requestInfo"),
+            cancelInfo = task.Status == "waiting" && holder,
+            saveDraft = task.Status == "open" && holder && task.FormKey is not null,
+            comment = contribute,
+            attach = contribute,
+            reassign = task.Open && rights.Manage,
+        };
+        var node = model.Nodes.GetValueOrDefault(task.NodeId);
+        var names = await db.Rows("""
+            select (select display_name from iam.users where id = @a) as assignee, (select display_name from iam.users where id = @d) as delegated_from,
+                   (select display_name from iam.users where id = @c) as completed_by, (select display_name from iam.users where id = @o) as on_behalf_of,
+                   (select display_name from iam.users where id = @init) as initiator
+            """, new { a = task.AssigneeId, d = task.DelegatedFrom, c = task.CompletedBy, o = task.OnBehalfOf, init = inst.InitiatorId }, ct);
+        var candidates = await db.Rows("""
+            select 'user' as type, id, display_name as name from iam.users where id = any(@users)
+            union all select 'group', id, name from iam.groups where id = any(@groups)
+            union all select 'org_unit', id, name from iam.org_units where id = any(@units)
+            union all select 'role', r.id, r.name || coalesce(' — ' || ou.name, '') from iam.roles r
+              join lateral unnest(@roleKeys::text[]) k on split_part(k, ':', 1) = r.id::text
+              left join iam.org_units ou on ou.id::text = split_part(k, ':', 2)
+            """, new { users = task.CandidateUsers, groups = task.CandidateGroups, units = task.CandidateUnits, roleKeys = task.CandidateRoleKeys }, ct);
+        var info = await db.Rows("""
+            select t.id, t.status, t.description as question, t.created_at, t.completed_at, t.comment as answer, u.display_name as assignee_name
+            from bpm.tasks t left join iam.users u on u.id = t.assignee_id where t.parent_task_id = @id order by t.created_at
+            """, new { id = task.Id }, ct);
+        return new
+        {
+            task = new
+            {
+                task.Id, task.Name, task.Description, task.Kind, task.Status, task.Priority, task.DueAt, task.WarnAt, task.SlaStatus, task.CreatedAt, task.ClaimedAt,
+                task.CompletedAt, task.Outcome, task.Comment, task.NodeId, task.AssigneeId, task.DelegatedFrom, task.EscalationLevel, task.ReturnInfo, task.PausedAt,
+                task.Approval, outcomes = task.Outcomes, note = task.Config?["note"].S(), names = names.FirstOrDefault(), candidates,
+                nodeType = node?.Type, actingFor = acting?.OnBehalfOf is { } b && b != me ? b : (Guid?)null,
+            },
+            instance = new
+            {
+                inst.Id, inst.Number, inst.Title, inst.Status, inst.BusinessKey, inst.StartedAt, inst.DueAt, inst.SlaStatus, inst.InitiatorId,
+                process = new { p.Id, p.Key, p.Name },
+            },
+            form,
+            actions,
+            makerChecker = blocked ? "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند." : null,
+            canAct = holder,
+            infoRequests = info,
+            history = await Timeline(inst.Id, ct),
+            attachments = await Attachments(inst.Id, ct),
+        };
+    }
+
+    public async Task<List<JsonObject>> Attachments(Guid instanceId, CancellationToken ct) =>
+        await db.Rows("""
+            select a.id, a.blob_id, a.name, a.created_at, a.task_id, u.display_name as uploaded_by_name, b.size, b.content_type
+            from bpm.attachments a join core.blobs b on b.id = a.blob_id left join iam.users u on u.id = a.uploaded_by
+            where a.instance_id = @instanceId and a.deleted_at is null order by a.created_at
+            """, new { instanceId }, ct);
+
+    // ====================================================================================== instance detail
+    public async Task<object> InstanceDetail(UserContext who, Guid id, CancellationToken ct)
+    {
+        var (inst, p, rights) = await Instance(who, id, ct);
+        var version = await db.One<(int Version, string Xml)>("select version, bpmn_xml from bpm.process_versions where id = @v", new { v = inst.VersionId }, ct);
+        var activity = (await db.Query<(string NodeId, bool Ended, string? Outcome)>("""
+            select node_id, ended_at is not null, outcome from bpm.activity_log where instance_id = @id
+            """, new { id }, ct)).ToList();
+        var tokens = await db.Rows("select id, node_id, status, wait_kind, parent_id, created_at, call_instance_id from bpm.tokens where instance_id = @id and status in ('active', 'waiting')", new { id }, ct);
+        var incidents = await db.Rows("""
+            select x.id, x.node_id, x.error, x.kind, x.created_at, x.resolved_at, x.attempts, u.display_name as resolved_by_name
+            from bpm.incidents x left join iam.users u on u.id = x.resolved_by where x.instance_id = @id order by x.created_at desc
+            """, new { id }, ct);
+        var tasks = await db.Rows("""
+            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome,
+                   au.display_name as assignee_name, cu.display_name as completed_by_name, ob.display_name as on_behalf_of_name
+            from bpm.tasks t left join iam.users au on au.id = t.assignee_id left join iam.users cu on cu.id = t.completed_by left join iam.users ob on ob.id = t.on_behalf_of
+            where t.instance_id = @id order by t.created_at
+            """, new { id }, ct);
+        var timers = await db.Rows("select id, node_id, kind, due_at, status from bpm.timers where instance_id = @id and status = 'waiting' order by due_at", new { id }, ct);
+        var children = await db.Rows("""
+            select i.id, i.number, i.status, i.started_at, p.name as process_name from bpm.instances i join bpm.processes p on p.id = i.process_id
+            where i.parent_instance_id = @id order by i.started_at
+            """, new { id }, ct);
+        var parent = inst.ParentInstanceId is { } pid
+            ? await db.Row("select i.id, i.number, p.name as process_name from bpm.instances i join bpm.processes p on p.id = i.process_id where i.id = @pid", new { pid }, ct)
+            : null;
+        var versions = await db.Query<int>("select version from bpm.process_versions where process_id = @p order by version", new { p = p.Id }, ct);
+        var initiator = inst.InitiatorId is { } ini ? await db.Scalar<string?>("select display_name from iam.users where id = @ini", new { ini }, ct) : null;
+        return new
+        {
+            instance = new
+            {
+                inst.Id, inst.Number, inst.Title, inst.Status, inst.BusinessKey, inst.StartedAt, inst.EndedAt, inst.EndReason, inst.DueAt, inst.SlaStatus,
+                inst.SuspendedAt, inst.InitiatorId, initiatorName = initiator, inst.RecordId, inst.SecurableId, inst.CurrentNodes, version = version.Version,
+                process = new { p.Id, p.Key, p.Name, p.SecurableId, p.CurrentVersion },
+            },
+            rights,
+            xml = version.Xml,
+            activeNodes = inst.CurrentNodes,
+            completedNodes = activity.Where(a => a.Ended && a.Outcome != "cancelled").Select(a => a.NodeId).Distinct(),
+            incidentNodes = incidents.Where(x => x["resolvedAt"] is null).Select(x => x["nodeId"]?.GetValue<string>()).Distinct(),
+            variables = rights.Monitor ? inst.Variables : null,
+            tokens = rights.Monitor ? tokens : null,
+            tasks,
+            timers,
+            incidents = rights.Monitor ? incidents : null,
+            children,
+            parent,
+            versions,
+            timeline = await Timeline(id, ct),
+            attachments = await Attachments(id, ct),
+        };
+    }
+}

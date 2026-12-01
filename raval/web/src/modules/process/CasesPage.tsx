@@ -1,0 +1,130 @@
+// «پرونده‌ها»: the monitoring list — the cases a person may see (participant, monitor rights, row filters), filterable.
+import { useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
+import { useQuery } from "@tanstack/react-query";
+import { Badge, Col, Input, Row, Segmented, Select, Table, Tag } from "antd";
+import { api, type Paged } from "@/app/api";
+import { PageHeader } from "@/components/PageHeader";
+import { JalaliDateInput } from "@/components/JalaliDateInput";
+import { faNum } from "@/lib/persian";
+import { processApi, useKartableLive } from "./api";
+import { DateText, INSTANCE_STATUS, SLA, SlaTag, StatusTag } from "./shared";
+import { StartMenu } from "./KartablePage";
+
+export interface InstanceListItem {
+  id: string;
+  number?: string;
+  title?: string;
+  status: string;
+  slaStatus: string;
+  startedAt: string;
+  endedAt?: string;
+  dueAt?: string;
+  businessKey?: string;
+  endReason?: string;
+  processId: string;
+  processName: string;
+  version: number;
+  initiatorName?: string;
+  incidents: number;
+  currentSteps?: string;
+}
+
+const nextDay = (d: string | null) => {
+  if (!d) return undefined;
+  const x = new Date(`${d}T00:00:00Z`);
+  x.setUTCDate(x.getUTCDate() + 1);
+  return x.toISOString().slice(0, 10);
+};
+
+export function CasesPage({ processId: fixedProcess, embedded }: { processId?: string; embedded?: boolean }) {
+  const nav = useNavigate();
+  const [params, setParams] = useSearchParams();
+  useKartableLive();
+  const [q, setQ] = useState(params.get("q") ?? "");
+  const scope = embedded ? "all" : params.get("scope") ?? "mine";
+  const filters = {
+    processId: fixedProcess ?? params.get("process") ?? undefined,
+    status: params.get("status") ?? (embedded ? undefined : "active,suspended"),
+    sla: params.get("sla") ?? undefined,
+    q: params.get("q") ?? undefined,
+    from: params.get("from") ?? undefined,
+    to: nextDay(params.get("to")), // the chosen day is included
+    mine: scope === "mine" ? true : undefined,
+    page: Number(params.get("page") ?? 1),
+    pageSize: 30,
+  };
+  const set = (k: string, v?: string | null) => {
+    const next = new URLSearchParams(params);
+    if (v) next.set(k, v); else next.delete(k);
+    if (k !== "page") next.delete("page");
+    setParams(next, { replace: true });
+  };
+  const processes = useQuery({ queryKey: ["processes", "all"], queryFn: () => processApi.list(), enabled: !fixedProcess, staleTime: 60_000 });
+  const list = useQuery({
+    queryKey: ["instances", filters],
+    queryFn: () => api.get<Paged<InstanceListItem>>("/instances", filters as any),
+    placeholderData: (prev) => prev,
+  });
+
+  const body = (
+    <>
+      <Row gutter={[8, 8]} style={{ marginBottom: 12 }}>
+        {!embedded && (
+          <Col>
+            <Segmented value={scope} onChange={(v) => set("scope", String(v))}
+              options={[{ value: "mine", label: "پرونده‌های من" }, { value: "all", label: "همهٔ پرونده‌های قابل مشاهده" }]} />
+          </Col>
+        )}
+        <Col flex="220px">
+          <Input.Search allowClear placeholder="شماره، عنوان یا شناسه" value={q} onChange={(e) => setQ(e.target.value)} onSearch={(v) => set("q", v.trim())} />
+        </Col>
+        {!fixedProcess && (
+          <Col flex="220px">
+            <Select allowClear showSearch optionFilterProp="label" style={{ width: "100%" }} placeholder="فرایند" value={filters.processId}
+              onChange={(v) => set("process", v)} options={(processes.data ?? []).map((p) => ({ value: p.id, label: p.name }))} />
+          </Col>
+        )}
+        <Col flex="260px">
+          <Select mode="multiple" allowClear style={{ width: "100%" }} placeholder="وضعیت" value={filters.status?.split(",").filter(Boolean)}
+            onChange={(v: string[]) => set("status", v.join(","))} options={Object.entries(INSTANCE_STATUS).map(([value, s]) => ({ value, label: s.label }))} />
+        </Col>
+        <Col flex="160px">
+          <Select allowClear style={{ width: "100%" }} placeholder="مهلت" value={filters.sla} onChange={(v) => set("sla", v)}
+            options={Object.entries(SLA).map(([value, s]) => ({ value, label: s.label }))} />
+        </Col>
+        <Col flex="150px"><JalaliDateInput placeholder="آغاز از" value={filters.from} onChange={(v) => set("from", v)} /></Col>
+        <Col flex="150px"><JalaliDateInput placeholder="تا" value={params.get("to")} onChange={(v) => set("to", v)} /></Col>
+      </Row>
+      <Table<InstanceListItem>
+        size="small"
+        rowKey="id"
+        loading={list.isFetching}
+        dataSource={list.data?.items ?? []}
+        scroll={{ x: true }}
+        onRow={(r) => ({ onClick: () => nav(`/instances/${r.id}`), style: { cursor: "pointer" } })}
+        pagination={{
+          current: filters.page, pageSize: 30, total: list.data?.total ?? 0, showSizeChanger: false,
+          showTotal: (t) => `${faNum(t)} پرونده`, onChange: (p) => set("page", String(p)),
+        }}
+        columns={[
+          { title: "شماره", key: "n", render: (r) => <span className="num">{r.number ?? "—"}</span> },
+          { title: "عنوان", key: "t", render: (r) => <>{r.title ?? r.processName}{r.incidents > 0 && <Badge count={r.incidents} size="small" style={{ marginInlineStart: 6 }} title="خطای حل‌نشده" />}</> },
+          ...(fixedProcess ? [] : [{ title: "فرایند", key: "p", render: (r: InstanceListItem) => r.processName }]),
+          { title: "وضعیت", key: "s", render: (r) => <StatusTag status={r.status} /> },
+          { title: "مرحلهٔ جاری", key: "c", render: (r) => r.currentSteps ? <Tag color="blue">{r.currentSteps}</Tag> : r.endReason ? <span className="muted">{r.endReason}</span> : "—" },
+          { title: "آغازگر", key: "i", render: (r) => r.initiatorName ?? "—" },
+          { title: "آغاز", key: "st", render: (r) => <DateText value={r.startedAt} /> },
+          { title: "مهلت", key: "d", render: (r) => r.status === "active" ? <SlaTag status={r.slaStatus} dueAt={r.dueAt} /> : <DateText value={r.endedAt} /> },
+        ]}
+      />
+    </>
+  );
+  if (embedded) return body;
+  return (
+    <div className="page">
+      <PageHeader title="پرونده‌ها" actions={<StartMenu />} />
+      {body}
+    </div>
+  );
+}

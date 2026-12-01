@@ -1,0 +1,766 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Expressions;
+using Raval.Core.Forms;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+using Raval.Core.Persian;
+using Raval.Core.Realtime;
+using Raval.Core.Settings;
+using Raval.Modules.Process.Calendar;
+using Raval.Modules.Process.Connectors;
+using Raval.Modules.Process.Model;
+
+namespace Raval.Modules.Process.Engine;
+
+public sealed record StartInput(JsonObject? Data, string? BusinessKey = null, Guid? DraftId = null, string? StartNodeId = null);
+public sealed record StartResult(Guid InstanceId, string? Number, Guid? TaskId);
+public sealed record CompleteInput(string? Outcome, JsonObject? Data, string? Comment);
+public sealed record CompleteResult(Guid InstanceId, Guid? NextTaskId);
+public sealed record Acting(Guid UserId, Guid? OnBehalfOf);
+public sealed record DelegationScope(Guid From, bool All, string[] Processes);
+
+public sealed class TimerRow
+{
+    public Guid Id { get; set; }
+    public Guid InstanceId { get; set; }
+    public Guid TokenId { get; set; }
+    public string NodeId { get; set; } = "";
+    public string Kind { get; set; } = "";
+    public DateTime DueAt { get; set; }
+    public string? Cycle { get; set; }
+    public Guid? JobId { get; set; }
+    public string Status { get; set; } = "";
+}
+
+/// <summary>
+/// The process engine as the rest of the server sees it (scoped: one per request or job). Every operation runs in
+/// one transaction that locks the root instance row of the case, advances tokens synchronously to the next wait
+/// states, and after commit flushes notifications and pushes "kartable.changed" to the people affected.
+/// </summary>
+public sealed partial class ProcessEngine(
+    Db db,
+    ExpressionEngine expressions,
+    AccessService access,
+    JobQueue queue,
+    Notifier notifier,
+    SettingsService settings,
+    BusinessCalendar calendar,
+    ModelCache models,
+    AssignmentResolver assignment,
+    AuditService audit,
+    ProcessClock clock,
+    LiveEvents live,
+    ExternalConnectors connectors,
+    IServiceProvider services,
+    ILogger<ProcessEngine> log)
+{
+    internal Db Db => db;
+    internal ExpressionEngine Expressions => expressions;
+    internal AccessService Access => access;
+    internal Notifier Notifier => notifier;
+    internal SettingsService Settings => settings;
+    internal BusinessCalendar Calendar => calendar;
+    internal ModelCache Models => models;
+    internal AssignmentResolver Assignment => assignment;
+    internal ProcessClock Clock => clock;
+    internal ILogger Log => log;
+
+    /// <summary>The forms module (optional: without it task forms are kept as task data only).</summary>
+    public IFormRecords? Forms => services.GetService<IFormRecords>();
+
+    // ====================================================================================== infrastructure
+    internal async Task<Guid> Enqueue(NpgsqlTransaction tx, string kind, object payload, DateTime runAt, string? dedupe, CancellationToken ct, int maxAttempts = 5) =>
+        await queue.Enqueue(Lanes.Engine, kind, payload, new EnqueueOptions(Priority: 10, RunAt: runAt, DedupeKey: dedupe, MaxAttempts: maxAttempts), tx, ct);
+
+    internal static Task CancelJobs(NpgsqlTransaction tx, string dedupePattern, CancellationToken ct) =>
+        tx.Connection!.ExecuteAsync(tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where status = 'queued' and dedupe_key like @p",
+            new { p = dedupePattern }, ct));
+
+    /// <summary>Case number with the Jalali year: {prefix}-{1405}-{00042} (counter row-locked per process and year).</summary>
+    public static async Task<string> NextNumber(NpgsqlTransaction tx, ProcessRow p, ProcessModel? model, DateTime now, CancellationToken ct)
+    {
+        var (jy, _, _) = Jalali.Parts(now);
+        var n = await tx.Connection!.ExecuteScalarAsync<long>(tx.Cmd("""
+            insert into core.counters (scope, value) values (@s, 1) on conflict (scope) do update set value = core.counters.value + 1 returning value
+            """, new { s = $"bpm:{p.Id}:{jy}" }, ct));
+        var cfg = p.Settings["numbering"] as JsonObject ?? model?.Config["numbering"] as JsonObject;
+        var prefix = cfg?["prefix"].S()?.Trim();
+        var digits = Math.Clamp(cfg?["digits"].I() ?? 5, 1, 12);
+        var seq = n.ToString("D" + digits);
+        return string.IsNullOrEmpty(prefix) ? $"{jy}-{seq}" : $"{prefix}-{jy}-{seq}";
+    }
+
+    public string? RenderTitle(ProcessRow p, ProcessModel model, JsonObject vars)
+    {
+        var template = p.Settings["titleTemplate"].S() ?? model.Config["titleTemplate"].S();
+        if (template is null) return null;
+        var d = new Dictionary<string, JsonNode?>();
+        foreach (var (k, v) in vars) if (JsonVars.IsIdentifier(k)) d[k] = v;
+        var s = Render(template, d);
+        return string.IsNullOrWhiteSpace(s) ? null : s.Length > 300 ? s[..300] : s;
+    }
+
+    /// <summary>Renders a {{…}} template; a broken expression gives null (the caller falls back).</summary>
+    public string? Render(string? template, IReadOnlyDictionary<string, JsonNode?> vars)
+    {
+        if (string.IsNullOrWhiteSpace(template)) return null;
+        try { return Templates.Render(template, vars, expressions).Trim(); }
+        catch (ExpressionException) { return null; }
+    }
+
+    public static async Task LockRoot(NpgsqlTransaction tx, Guid instanceId, CancellationToken ct)
+    {
+        var root = await tx.Connection!.ExecuteScalarAsync<Guid?>(tx.Cmd("select coalesce(root_instance_id, id) from bpm.instances where id = @instanceId", new { instanceId }, ct))
+            ?? throw ApiException.NotFound("پرونده پیدا نشد.");
+        await tx.Connection!.ExecuteAsync(tx.Cmd("select 1 from bpm.instances where id = @root for update", new { root }, ct));
+    }
+
+    /// <summary>One engine transaction (root locked when an instance is given), then notifications and live push.</summary>
+    public async Task<T> InRun<T>(UserContext who, Guid? instanceId, Func<EngineRun, Task<T>> work, CancellationToken ct)
+    {
+        EngineRun? run = null;
+        var result = await db.Tx(async (_, tx) =>
+        {
+            if (instanceId is { } id) await LockRoot(tx, id, ct);
+            run = new EngineRun(this, tx, who, clock.UtcNow, ct);
+            var r = await work(run);
+            await run.Run();
+            return r;
+        }, ct);
+        await AfterCommit(run!);
+        return result;
+    }
+
+    private async Task AfterCommit(EngineRun run)
+    {
+        try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "notification flush failed"); }
+        if (run.Affected.Count == 0) return;
+        try
+        {
+            await live.ToUsers(run.Affected, "kartable.changed", new { instances = run.Instances.Select(i => i.Row.Id) });
+        }
+        catch (Exception e) { log.LogDebug(e, "live push failed"); }
+    }
+
+    // ====================================================================================== who may act
+    public static bool IsCandidate(TaskRow t, PrincipalSet p) =>
+        t.CandidateUsers.Contains(p.UserId)
+        || t.CandidateGroups.Any(p.Groups.Contains)
+        || p.OrgUnitId is { } u && t.CandidateUnits.Contains(u)
+        || RoleMatch(t.CandidateRoleKeys, p);
+
+    public static bool RoleMatch(IEnumerable<string> keys, PrincipalSet p)
+    {
+        foreach (var k in keys)
+        {
+            var parts = k.Split(':');
+            if (parts.Length != 2 || !Guid.TryParse(parts[0], out var role)) continue;
+            Guid? unit = parts[1] == "*" ? null : Guid.TryParse(parts[1], out var u) ? u : null;
+            if (p.Roles.Any(h => h.RoleId == role && (unit is null || h.UnitId is null || h.UnitId == unit))) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The role keys a person matches in SQL: "role:unit" for each holding and "role:*" for any unit.</summary>
+    public static string[] RoleKeysOf(PrincipalSet p) =>
+        p.Roles.SelectMany(h => new[] { $"{h.RoleId}:*", h.UnitId is { } u ? $"{h.RoleId}:{u}" : null }).Where(x => x is not null).Select(x => x!).Distinct().ToArray();
+
+    /// <summary>People who delegated their work to <paramref name="me"/> now (out of office).</summary>
+    public async Task<List<DelegationScope>> Delegations(Guid me, CancellationToken ct)
+    {
+        var rows = await db.Query<(Guid From, JsonNode? Scope)>("""
+            select d.from_user, d.scope from iam.delegations d join iam.users u on u.id = d.from_user
+            where d.to_user = @me and d.revoked_at is null and d.valid_from <= now() and d.valid_to > now() and u.deleted_at is null
+            """, new { me }, ct);
+        return rows.GroupBy(r => r.From).Select(g =>
+        {
+            var all = g.Any(r => r.Scope?["all"].B() == true || r.Scope?["processes"] is null);
+            var procs = g.SelectMany(r => (r.Scope?["processes"] as JsonArray ?? []).Select(x => x.S() ?? "")).Where(x => x.Length > 0).Distinct().ToArray();
+            return new DelegationScope(g.Key, all, procs);
+        }).ToList();
+    }
+
+    public static bool Covers(DelegationScope d, ProcessRow p) => d.All || d.Processes.Contains(p.Key) || d.Processes.Contains(p.Id.ToString());
+
+    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either.</summary>
+    public async Task<Acting?> ActingFor(UserContext who, TaskRow task, ProcessRow process, CancellationToken ct)
+    {
+        if (who.User is not { } u) return null;
+        if (task.AssigneeId == u.Id) return new Acting(u.Id, task.DelegatedFrom);
+        if (task.AssigneeId is null && IsCandidate(task, await access.Principals(u.Id, ct))) return new Acting(u.Id, null);
+        foreach (var d in await Delegations(u.Id, ct))
+        {
+            if (!Covers(d, process)) continue;
+            if (task.AssigneeId == d.From) return new Acting(u.Id, d.From);
+            if (task.AssigneeId is null && IsCandidate(task, await access.Principals(d.From, ct))) return new Acting(u.Id, d.From);
+        }
+        return null;
+    }
+
+    public static async Task<TaskRow> LoadTask(NpgsqlTransaction tx, Guid taskId, CancellationToken ct) =>
+        await tx.Connection!.QueryFirstOrDefaultAsync<TaskRow>(tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where id = @taskId for update", new { taskId }, ct))
+        ?? throw ApiException.NotFound("کار پیدا نشد.");
+
+    public async Task<Guid> InstanceOfTask(Guid taskId, CancellationToken ct) =>
+        await db.Scalar<Guid?>("select instance_id from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
+
+    // ====================================================================================== start
+    public async Task<StartResult> Start(UserContext who, ProcessRow p, StartInput input, CancellationToken ct)
+    {
+        if (p.CurrentVersion is null || p.Status != "published") throw ApiException.BadRequest("این فرایند هنوز منتشر نشده است.");
+        if (p.DeletedAt is not null) throw ApiException.NotFound("فرایند پیدا نشد.");
+        var versionId = await db.Scalar<Guid>("select id from bpm.process_versions where process_id = @id and version = @v", new { id = p.Id, v = p.CurrentVersion }, ct);
+        var model = await models.Get(versionId, ct: ct);
+        var start = input.StartNodeId is { } sid
+            ? model.Nodes.GetValueOrDefault(sid) ?? throw ApiException.BadRequest("رویداد شروع پیدا نشد.")
+            : model.NoneStarts(null).FirstOrDefault() ?? throw ApiException.BadRequest("این فرایند با پیام یا زمان‌بندی آغاز می‌شود و شروع دستی ندارد.");
+        var data = input.Data ?? [];
+        var instanceId = Guid.CreateVersion7();
+        var userId = who.User?.Id;
+        var result = await InRun(who, null, async run =>
+        {
+            Guid? recordId = null;
+            var vars = new JsonObject();
+            var formKey = start.Obj("form")?["key"].S();
+            if (formKey is not null && Forms is { } forms)
+            {
+                var def = await forms.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
+                    ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.");
+                var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), forms.Fields(def.Schema));
+                var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, data,
+                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true), ct);
+                recordId = saved.RecordId;
+                foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
+            }
+            else foreach (var (k, v) in formKey is null ? data : Filter(data, start.Obj("fieldStates"), start.Str("defaultFieldState"), out _)) vars[k] = v?.DeepClone();
+            var inst = await run.CreateInstance(p, versionId, model, userId, vars, string.IsNullOrWhiteSpace(input.BusinessKey) ? null : input.BusinessKey.Trim(),
+                null, null, recordId, userId, instanceId);
+            inst.Row.CaseFormKey = formKey;
+            run.Enter(inst, run.NewToken(inst, start.Id, null));
+            if (input.DraftId is { } draft && userId is { } me)
+                await run.C.ExecuteAsync(run.Tx.Cmd("delete from bpm.drafts where id = @draft and user_id = @me", new { draft, me }, ct));
+            await audit.Write(who, "process.started", "instance", instanceId.ToString(), new { process = p.Key, number = inst.Row.Number }, p.WorkspaceId, run.Tx, ct);
+            return inst.Row.Number;
+        }, ct);
+        Guid? task = userId is { } uid
+            ? await db.Scalar<Guid?>("select id from bpm.tasks where instance_id = @instanceId and assignee_id = @uid and status = 'open' order by created_at limit 1", new { instanceId, uid }, ct)
+            : null;
+        return new StartResult(instanceId, result, task);
+    }
+
+    // ====================================================================================== complete
+    public async Task<CompleteResult> Complete(UserContext who, Guid taskId, CompleteInput input, CancellationToken ct)
+    {
+        var me = who.Require().Id;
+        var instanceId = await InstanceOfTask(taskId, ct);
+        await InRun(who, instanceId, async run =>
+        {
+            var task = await LoadTask(run.Tx, taskId, ct);
+            var inst = await run.Load(task.InstanceId);
+            EnsureWorkable(inst, task);
+            var acting = await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
+            var outcomes = task.Outcomes;
+            var outcome = input.Outcome ?? (outcomes.Count == 1 ? outcomes[0]?["key"].S() : null)
+                ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["outcome"] = ["نتیجهٔ کار را انتخاب کنید."] });
+            var def = outcomes.FirstOrDefault(o => o?["key"].S() == outcome) ?? throw ApiException.BadRequest("این نتیجه برای این کار تعریف نشده است.");
+            if (def["requireComment"].B() && string.IsNullOrWhiteSpace(input.Comment))
+                throw ApiException.Validation(new Dictionary<string, string[]> { ["comment"] = ["برای این نتیجه نوشتن توضیح لازم است."] });
+            await DemandMakerChecker(run, inst, task, acting, ct);
+            if (task.Kind == "info")
+            {
+                await run.CompleteTask(inst, task, acting.UserId, acting.OnBehalfOf, "answer", [], input.Comment, null);
+                if (task.ParentTaskId is { } parentId) await run.ResumeAfterInfo(inst, await LoadTask(run.Tx, parentId, ct), acting.UserId, input.Comment, null);
+                return true;
+            }
+            var (data, recordId) = outcome == "withdraw" && task.Kind == "rework"
+                ? ([], null)
+                : await SaveTaskForm(run, inst, task, input.Data ?? [], who, ct);
+            await run.CompleteTask(inst, task, acting.UserId, acting.OnBehalfOf, outcome, data, input.Comment, recordId);
+            if (task.Kind == "rework") await run.FinishRework(inst, task, outcome);
+            await audit.Write(who, "process.task_completed", "task", taskId.ToString(),
+                new { outcome, onBehalfOf = acting.OnBehalfOf, instance = inst.Row.Number, step = task.Name }, inst.Process.WorkspaceId, run.Tx, ct);
+            return true;
+        }, ct);
+        var next = await db.Scalar<Guid?>("""
+            select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+            where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
+              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc limit 1
+            """, new { instanceId, me }, ct);
+        return new CompleteResult(instanceId, next);
+    }
+
+    internal static void EnsureWorkable(InstanceState inst, TaskRow task)
+    {
+        if (inst.Row.Status == "suspended") throw ApiException.Conflict("این پرونده معلق است؛ پس از ازسرگیری می‌توانید ادامه دهید.", "suspended");
+        if (inst.Row.Ended) throw ApiException.Conflict("این پرونده بسته شده است.", "closed");
+        if (task.Status == "waiting") throw ApiException.Conflict("این کار در انتظار اطلاعات است؛ ابتدا درخواست اطلاعات را ببندید.", "waiting");
+        if (task.Status != "open") throw ApiException.Conflict("این کار قبلاً انجام یا لغو شده است.", "done");
+    }
+
+    /// <summary>Maker-checker: the initiator and performers of exclusive steps may not complete an approval step.</summary>
+    internal async Task DemandMakerChecker(EngineRun run, InstanceState inst, TaskRow task, Acting acting, CancellationToken ct)
+    {
+        if (!task.Approval || !(await settings.Get<SecuritySettings>(ct)).MakerChecker) return;
+        var excluded = await run.ExcludedUsers(inst);
+        if (excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b))
+            throw new ApiException(403, "maker_checker", "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند.");
+    }
+
+    internal async Task<bool> MakerCheckerBlocks(EngineRun run, InstanceState inst, TaskRow task, Guid user, CancellationToken ct) =>
+        task.Approval && (await settings.Get<SecuritySettings>(ct)).MakerChecker && (await run.ExcludedUsers(inst)).Contains(user);
+
+    /// <summary>Field states of a step: explicit ones, the step's default for the others.</summary>
+    public static Dictionary<string, string>? EffectiveStates(JsonObject? states, string? defaultState, IReadOnlyList<FormField>? fields)
+    {
+        var result = new Dictionary<string, string>();
+        if (states is not null) foreach (var (k, v) in states) if (v.S() is { } s) result[k] = s;
+        if (defaultState is not null && fields is not null)
+            foreach (var f in fields) result.TryAdd(f.Key, defaultState);
+        return result.Count == 0 ? null : result;
+    }
+
+    /// <summary>Field states for an API response (a JsonObject keeps field keys exactly as written).</summary>
+    public static JsonObject? StatesJson(IReadOnlyDictionary<string, string>? states) =>
+        states is null ? null : new JsonObject(states.Select(kv => new KeyValuePair<string, JsonNode?>(kv.Key, kv.Value)));
+
+    /// <summary>Without the forms module: required states are checked and read-only/hidden fields dropped.</summary>
+    private static JsonObject Filter(JsonObject data, JsonObject? states, string? defaultState, out Dictionary<string, string[]> errors)
+    {
+        errors = [];
+        var result = new JsonObject();
+        foreach (var (k, v) in data)
+        {
+            var st = states?[k].S() ?? defaultState;
+            if (st is "readonly" or "hidden") continue;
+            result[k] = v?.DeepClone();
+        }
+        if (states is not null)
+            foreach (var (k, v) in states)
+                if (v.S() == "required" && ConditionEvaluator.IsBlank(result[k])) errors[k] = [$"«{k}» لازم است."];
+        return result;
+    }
+
+    private async Task<(JsonObject Data, Guid? RecordId)> SaveTaskForm(EngineRun run, InstanceState inst, TaskRow task, JsonObject data, UserContext who, CancellationToken ct)
+    {
+        if (task.FormKey is null) return ([], null);
+        var mode = task.Config?["formMode"].S() ?? "case";
+        var defaultState = task.Config?["defaultFieldState"].S();
+        if (Forms is { } forms && task.FormId is { } formId)
+        {
+            var def = await forms.GetForm(formId, task.FormVersion, ct) ?? throw ApiException.BadRequest("فرم این کار پیدا نشد.");
+            var states = EffectiveStates(task.FieldStates, defaultState, forms.Fields(def.Schema));
+            var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
+            var saved = await forms.Save(run.Tx, who, formId, def.Version, target, data, new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
+            if (mode == "case" && inst.Row.RecordId is null)
+            {
+                inst.Row.RecordId = saved.RecordId;
+                inst.Row.CaseFormKey ??= task.FormKey;
+                inst.Dirty = true;
+            }
+            return (saved.Data, saved.RecordId);
+        }
+        var filtered = Filter(data, task.FieldStates, defaultState, out var errors);
+        if (errors.Count > 0) throw ApiException.Validation(errors);
+        if (mode == "case") inst.Row.CaseFormKey ??= task.FormKey;
+        return (filtered, null);
+    }
+
+    // ====================================================================================== messages & signals
+    public sealed record MessageResult(string Status, Guid? InstanceId);
+
+    /// <summary>Delivers a message to one waiting subscription (by name and correlation key) or starts a process with a matching message start event.</summary>
+    public async Task<MessageResult> CorrelateMessage(UserContext who, string name, string? correlationKey, JsonObject? vars, string? businessKey, CancellationToken ct)
+    {
+        var subs = await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid ProcessId, Guid SecurableId)>("""
+            select s.id, s.instance_id, s.token_id, s.node_id, i.process_id, coalesce(i.securable_id, p.securable_id)
+            from bpm.subscriptions s join bpm.instances i on i.id = s.instance_id join bpm.processes p on p.id = i.process_id
+            where s.kind = 'message' and s.name = @name and s.correlation_key is not distinct from @correlationKey and i.status = 'active'
+            order by s.created_at limit 20
+            """, new { name, correlationKey }, ct);
+        foreach (var s in subs)
+        {
+            if (!who.IsSystem && !await access.Has(who, s.SecurableId, Perm.ManageInstances, ct)) continue;
+            var delivered = await InRun(who, s.InstanceId, async run =>
+            {
+                if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.subscriptions where id = @id)", new { id = s.Id }, ct))) return false;
+                var inst = await run.Load(s.InstanceId);
+                if (inst.Row.Status != "active") return false;
+                await run.Deliver(inst, s.TokenId, s.NodeId, vars);
+                return true;
+            }, ct);
+            if (delivered) return new MessageResult("delivered", s.InstanceId);
+        }
+        foreach (var (p, nodeId) in await EventStarts("message", name, ct))
+        {
+            if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
+            var r = await Start(who, p, new StartInput(vars, businessKey ?? correlationKey, null, nodeId), ct);
+            return new MessageResult("started", r.InstanceId);
+        }
+        return new MessageResult("none", null);
+    }
+
+    /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event.</summary>
+    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct)
+    {
+        var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid SecurableId)>("""
+            select s.id, s.instance_id, s.token_id, s.node_id, coalesce(i.securable_id, p.securable_id)
+            from bpm.subscriptions s join bpm.instances i on i.id = s.instance_id join bpm.processes p on p.id = i.process_id
+            where s.kind = 'signal' and s.name = @name and i.status = 'active' order by s.created_at limit 5000
+            """, new { name }, ct)).ToList();
+        var count = 0;
+        foreach (var g in subs.GroupBy(s => s.InstanceId))
+        {
+            if (!who.IsSystem && !await access.Has(who, g.First().SecurableId, Perm.ManageInstances, ct)) continue;
+            count += await InRun(who, g.Key, async run =>
+            {
+                var inst = await run.Load(g.Key);
+                if (inst.Row.Status != "active") return 0;
+                var n = 0;
+                foreach (var s in g)
+                {
+                    if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.subscriptions where id = @id)", new { id = s.Id }, ct))) continue;
+                    await run.Deliver(inst, s.TokenId, s.NodeId, vars);
+                    n++;
+                }
+                return n;
+            }, ct);
+        }
+        foreach (var (p, nodeId) in await EventStarts("signal", name, ct))
+        {
+            if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
+            await Start(who, p, new StartInput(vars, null, null, nodeId), ct);
+            count++;
+        }
+        return count;
+    }
+
+    /// <summary>Published processes whose current version starts with a message/signal of that name.</summary>
+    private async Task<List<(ProcessRow Process, string NodeId)>> EventStarts(string kind, string name, CancellationToken ct)
+    {
+        var field = kind == "message" ? "messageName" : "signalName";
+        var rows = await db.Query<ProcessRow>($"""
+            select {string.Join(", ", ProcessRow.Columns.Split(", ").Select(c => "p." + c))} from bpm.processes p
+            join bpm.process_versions v on v.process_id = p.id and v.version = p.current_version
+            where p.deleted_at is null and p.status = 'published'
+              and jsonb_path_exists(v.model, '$.nodes.* ? (@.type == "startEvent" && @.scope == null && @.event.kind == $kind && @.event.{field} == $name)',
+                                    jsonb_build_object('kind', @kind::text, 'name', @name::text))
+            """, new { kind, name }, ct);
+        var result = new List<(ProcessRow, string)>();
+        foreach (var p in rows)
+        {
+            var versionId = await db.Scalar<Guid>("select id from bpm.process_versions where process_id = @id and version = @v", new { id = p.Id, v = p.CurrentVersion }, ct);
+            var model = await models.Get(versionId, ct: ct);
+            var node = model.InScope(null).FirstOrDefault(n => n.Type == NodeTypes.StartEvent && n.Event?.Kind == kind &&
+                (kind == "message" ? n.Event.MessageName : n.Event.SignalName) == name);
+            if (node is not null) result.Add((p, node.Id));
+        }
+        return result;
+    }
+
+    // ====================================================================================== jobs
+    public async Task FireTimer(Guid timerId, CancellationToken ct)
+    {
+        var timer = await db.One<TimerRow>("select id, instance_id, token_id, node_id, kind, due_at, cycle, job_id, status from bpm.timers where id = @timerId", new { timerId }, ct);
+        if (timer is null || timer.Status != "waiting") return;
+        await InRun(UserContext.System(), timer.InstanceId, async run =>
+        {
+            var status = await run.C.ExecuteScalarAsync<string?>(run.Tx.Cmd("select status from bpm.timers where id = @timerId", new { timerId }, ct));
+            if (status != "waiting") return false;
+            var inst = await run.Load(timer.InstanceId);
+            if (inst.Row.Status == "suspended") return false; // queued again when the case resumes
+            await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.timers set status = 'fired' where id = @timerId", new { timerId }, ct));
+            if (inst.Row.Ended) return false;
+            await run.FireTimer(inst, timer.TokenId, timer.NodeId, timer.Kind, timer.Cycle);
+            return true;
+        }, ct);
+    }
+
+    public async Task ContinueAsync(Guid instanceId, Guid tokenId, CancellationToken ct) =>
+        await InRun(UserContext.System(), instanceId, async run =>
+        {
+            var inst = await run.Load(instanceId);
+            if (inst.Row.Status != "active") return false;
+            if (!inst.Tokens.TryGetValue(tokenId, out var t) || !t.Live || t.WaitKind != "async") return false;
+            t.Status = "active";
+            t.WaitKind = null;
+            t.Dirty = true;
+            run.Enter(inst, t);
+            return true;
+        }, ct);
+
+    private readonly record struct ServiceSnapshot(JsonObject Config, Dictionary<string, JsonNode?> Vars, string NodeId, string NodeName, Guid? Initiator, HashSet<string> Sensitive);
+
+    /// <summary>A service task's call: the connector runs outside any transaction, the result is applied under the case lock.</summary>
+    public async Task<JobOutcome> RunService(Guid instanceId, Guid tokenId, int attempt, int maxAttempts, CancellationToken ct)
+    {
+        var snap = await db.Tx(async (_, tx) =>
+        {
+            var run = new EngineRun(this, tx, UserContext.System(), clock.UtcNow, ct);
+            var inst = await run.Load(instanceId);
+            if (inst.Row.Status != "active" || !inst.Tokens.TryGetValue(tokenId, out var t) || t.WaitKind != "service") return (ServiceSnapshot?)null;
+            var node = inst.Model.Node(t.NodeId);
+            return new ServiceSnapshot(node.Obj("connector") ?? [], run.VarsFor(inst, t), node.Id, node.DisplayName, inst.Row.InitiatorId, await SensitiveKeys(inst, ct));
+        }, ct);
+        if (snap is not { } s) return JobOutcome.Done(new JsonObject { ["result"] = "stale" });
+        ConnectorOutcome? outcome = null;
+        if (ExternalConnectors.IsExternal(s.Config["type"].S()))
+            outcome = await connectors.Execute(new ConnectorCall(s.Config, s.Vars, instanceId, s.NodeId, s.NodeName, s.Initiator, s.Sensitive), ct);
+        var final = await InRun(UserContext.System(), instanceId, async run =>
+        {
+            var inst = await run.Load(instanceId);
+            if (inst.Row.Status != "active" || !inst.Tokens.TryGetValue(tokenId, out var t) || !t.Live || t.WaitKind != "service" || t.NodeId != s.NodeId) return "stale";
+            var node = inst.Model.Node(t.NodeId);
+            if (outcome is null)
+            {
+                try
+                {
+                    run.Merge(inst, await run.LocalConnector(inst, t, node, s.Config));
+                    t.Status = "active";
+                    t.Dirty = true;
+                    run.Leave(inst, t);
+                    return "ok";
+                }
+                catch (Exception e) when (e is EngineFault or ApiException { Status: < 500 })
+                {
+                    outcome = ConnectorOutcome.Fail(e.Message);
+                }
+            }
+            if (outcome.Success)
+            {
+                run.Merge(inst, outcome.Variables);
+                t.Status = "active";
+                t.Dirty = true;
+                run.Leave(inst, t);
+                return "ok";
+            }
+            var boundaries = inst.Model.BoundariesOf(node.Id).Where(b => b.Event?.Kind == EventKinds.Error).ToList();
+            if (outcome.ErrorCode is { } code && (!outcome.Technical || boundaries.Any(b => b.Event!.ErrorCode == code)))
+            {
+                await run.ThrowError(inst, t, code, outcome.ErrorMessage, fromEndEvent: false);
+                return "error";
+            }
+            if (attempt < maxAttempts) return "retry";
+            if (boundaries.Any(b => b.Event!.ErrorCode is null))
+            {
+                await run.ThrowError(inst, t, "SERVICE_FAILED", outcome.ErrorMessage, fromEndEvent: false);
+                return "error";
+            }
+            await run.RaiseIncident(inst, t, outcome.ErrorMessage ?? "فراخوانی سرویس ناموفق بود.", "service");
+            return "incident";
+        }, ct);
+        if (final == "retry") return JobOutcome.Retry(outcome?.ErrorMessage ?? "خطای اتصال", outcome?.RetryAfter);
+        return JobOutcome.Done(new JsonObject { ["result"] = final });
+    }
+
+    private static readonly ConcurrentDictionary<Guid, HashSet<string>> SensitiveCache = new();
+
+    /// <summary>Variables never sent to a model: process config sensitiveVariables + fields marked sensitive in the forms of the process.</summary>
+    public async Task<HashSet<string>> SensitiveKeys(InstanceState inst, CancellationToken ct)
+    {
+        if (SensitiveCache.TryGetValue(inst.Row.VersionId, out var hit)) return hit;
+        var keys = new HashSet<string>();
+        foreach (var k in inst.Model.Config["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
+        foreach (var k in inst.Process.Settings["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
+        if (Forms is { } forms)
+        {
+            var formKeys = inst.Model.Nodes.Values.Select(n => n.Obj("form")?["key"].S()).Where(k => k is not null).Distinct();
+            foreach (var key in formKeys)
+                if (await forms.GetFormByKey(key!, null, ct) is { } def)
+                    foreach (var f in forms.Fields(def.Schema).Where(f => f.Sensitive)) keys.Add(f.Key);
+        }
+        SensitiveCache[inst.Row.VersionId] = keys;
+        return keys;
+    }
+
+    public async Task<JobOutcome> DeliverMessageJob(JsonObject payload, int attempt, CancellationToken ct)
+    {
+        var name = payload["name"].S() ?? "";
+        var r = await CorrelateMessage(UserContext.System(), name, payload["correlationKey"].S(), payload["variables"] as JsonObject, null, ct);
+        if (r.Status != "none") return JobOutcome.Done(new JsonObject { ["status"] = r.Status, ["instanceId"] = r.InstanceId?.ToString() });
+        // nobody waits yet: the receiver may reach its catch event shortly
+        if (attempt < 5) return JobOutcome.Retry($"هیچ فرایندی منتظر پیام «{name}» نیست.", TimeSpan.FromSeconds(30 * attempt));
+        log.LogWarning("message {Name} was not delivered: nobody waits for it", name);
+        return JobOutcome.Done(new JsonObject { ["status"] = "dropped" });
+    }
+
+    // ------------------------------------------------------------------------------------------ SLA, reminders, escalation
+    public async Task<JobOutcome> SlaJob(JsonObject payload, CancellationToken ct)
+    {
+        var kind = payload["kind"].S() ?? "";
+        if (payload["instanceId"].G() is { } instanceId)
+        {
+            await InRun(UserContext.System(), instanceId, async run =>
+            {
+                var inst = await run.Load(instanceId);
+                if (inst.Row.Status != "active") return false;
+                var status = kind == "idue" ? Sla.Breached : Sla.AtRisk;
+                if (Sla.Rank(status) > Sla.Rank(inst.Row.SlaStatus)) { inst.Row.SlaStatus = status; inst.Dirty = true; }
+                return true;
+            }, ct);
+            return JobOutcome.Done();
+        }
+        var taskId = payload["taskId"].G() ?? Guid.Empty;
+        var instance = await db.Scalar<Guid?>("select instance_id from bpm.tasks where id = @taskId", new { taskId }, ct);
+        if (instance is null) return JobOutcome.Done();
+        await InRun(UserContext.System(), instance.Value, async run =>
+        {
+            var task = await LoadTask(run.Tx, taskId, ct);
+            var inst = await run.Load(task.InstanceId);
+            if (task.Status != "open" || inst.Row.Status != "active") return false;
+            var link = $"/tasks/{task.Id}";
+            var people = task.AssigneeId is { } a ? [a] : task.CandidateUsers.ToList();
+            switch (kind)
+            {
+                case "warn":
+                    if (task.SlaStatus == Sla.OnTrack) await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
+                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", $"پروندهٔ {inst.Row.Number}", link);
+                    break;
+                case "due":
+                    await SetTaskSla(run, inst, task, Sla.Breached, ct);
+                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", $"پروندهٔ {inst.Row.Number}", link);
+                    break;
+                case "remind":
+                {
+                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", $"پروندهٔ {inst.Row.Number}", link);
+                    var index = payload["index"].I() ?? 0;
+                    var left = payload["left"].I() ?? 0;
+                    if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
+                    {
+                        var cal = await calendar.Snapshot(ct);
+                        var business = r["businessTime"] is null || r["businessTime"].B();
+                        await Enqueue(run.Tx, "bpm.sla", new { taskId, kind = "remind", index, left = left - 1 }, cal.Add(run.Now, repeat, business), $"bpm:sla:{taskId}:remind{index}:{left - 1}", ct);
+                    }
+                    await run.TaskAction(inst.Row.Id, task.Id, "remind", null, null, task.AssigneeId, null);
+                    break;
+                }
+                case "escalate":
+                    await Escalate(run, inst, task, payload["index"].I() ?? 0, ct);
+                    break;
+            }
+            return true;
+        }, ct);
+        return JobOutcome.Done();
+    }
+
+    private static async Task SetTaskSla(EngineRun run, InstanceState inst, TaskRow task, string status, CancellationToken ct)
+    {
+        await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set sla_status = @status, updated_at = now() where id = @id", new { id = task.Id, status }, ct));
+        task.SlaStatus = status;
+        if (Sla.Rank(status) > Sla.Rank(inst.Row.SlaStatus)) { inst.Row.SlaStatus = status; inst.Dirty = true; }
+    }
+
+    /// <summary>Escalation: notify (default: the assignee's manager) or reassign the task to the escalation target.</summary>
+    private async Task Escalate(EngineRun run, InstanceState inst, TaskRow task, int index, CancellationToken ct)
+    {
+        if (task.Config?["escalations"] is not JsonArray list || index >= list.Count || list[index] is not JsonObject e) return;
+        var targets = new List<Guid>();
+        var to = e["to"] as JsonObject;
+        var rule = to?["rule"].S() ?? "assigneeManager";
+        if (rule == "assigneeManager")
+        {
+            var holder = task.AssigneeId ?? inst.Row.InitiatorId;
+            if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m) targets.Add(m);
+        }
+        else
+        {
+            try
+            {
+                var r = await assignment.Resolve(new AssignmentContext
+                {
+                    Tx = run.Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = inst.Model.Node(task.NodeId), Vars = run.VarsFor(inst, null),
+                }, to, ct);
+                if (r.Assignee is { } a) targets.Add(a);
+                else targets.AddRange(r.Users);
+            }
+            catch (EngineFault f) { log.LogWarning("escalation target of task {Task}: {Error}", task.Id, f.Message); }
+        }
+        await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set escalation_level = escalation_level + 1, updated_at = now() where id = @id", new { id = task.Id }, ct));
+        var action = e["action"].S() ?? "notify";
+        if (action == "reassign" && targets.Count > 0)
+        {
+            var target = targets[0];
+            if (await MakerCheckerBlocks(run, inst, task, target, ct)) action = "notify";
+            else
+            {
+                await run.C.ExecuteAsync(run.Tx.Cmd("""
+                    update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
+                    """, new { id = task.Id, target, now = run.Now }, ct));
+                await run.Participant(inst.Row.Id, target, "assignee");
+                if (task.AssigneeId is { } old) run.Affected.Add(old);
+                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"پروندهٔ {inst.Row.Number} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}");
+            }
+        }
+        if (action != "reassign")
+            foreach (var t in targets)
+                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"پروندهٔ {inst.Row.Number} از مهلت گذشته است.", $"/tasks/{task.Id}");
+        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, targets.Count > 0 ? targets[0] : null, null,
+            new JsonObject { ["action"] = action, ["level"] = index + 1 });
+    }
+
+    // ------------------------------------------------------------------------------------------ timer start events
+    /// <summary>Schedules the timer start events of a newly published version (older versions' schedules are withdrawn).</summary>
+    public async Task ScheduleTimerStarts(NpgsqlTransaction tx, ProcessRow p, Guid versionId, ProcessModel model, CancellationToken ct)
+    {
+        await CancelJobs(tx, $"bpm:tstart:{p.Id}:%", ct);
+        var cal = await calendar.Snapshot(ct);
+        foreach (var n in model.InScope(null).Where(n => n.Type == NodeTypes.StartEvent && n.Event?.Kind == EventKinds.Timer && n.Event.Timer is not null))
+        {
+            var (due, remaining) = FirstStart(n.Event!.Timer!, clock.UtcNow, cal);
+            if (due is null) continue;
+            await Enqueue(tx, "bpm.timer.start", new { processId = p.Id, versionId, nodeId = n.Id, cycle = remaining }, due.Value, $"bpm:tstart:{p.Id}:{n.Id}:{due.Value.Ticks}", ct);
+        }
+    }
+
+    private static (DateTime? Due, string? Remaining) FirstStart(TimerDef def, DateTime now, CalendarSnapshot cal)
+    {
+        switch (def.Type)
+        {
+            case "date":
+                return TimerSpec.TryParseDate(def.Value, out var at) && at > now ? (at, null) : (null, null);
+            case "duration":
+                return IsoDuration.TryParse(def.Value, out var d) ? (cal.Add(now, d, def.BusinessTime), null) : (null, null);
+            case "cycle":
+                if (!CycleSpec.TryParse(def.Value, out var c) || c!.Repeats == 0) return (null, null);
+                return (c.Start is { } s && s > now ? s : cal.Add(now, c.Interval, def.BusinessTime), c.Next());
+            case "cron":
+                return JalaliCron.TryParse(def.Value, out var cron, out _) ? (cron!.Next(now), "cron:" + def.Value) : (null, null);
+            default:
+                return (null, null);
+        }
+    }
+
+    public async Task<JobOutcome> TimerStartJob(JsonObject payload, CancellationToken ct)
+    {
+        var processId = payload["processId"].G() ?? Guid.Empty;
+        var versionId = payload["versionId"].G() ?? Guid.Empty;
+        var nodeId = payload["nodeId"].S() ?? "";
+        var p = await db.One<ProcessRow>($"select {ProcessRow.Columns} from bpm.processes where id = @processId", new { processId }, ct);
+        if (p is null || p.DeletedAt is not null || p.Status != "published") return JobOutcome.Done(new JsonObject { ["result"] = "process gone" });
+        var current = await db.Scalar<Guid?>("select id from bpm.process_versions where process_id = @processId and version = @v", new { processId, v = p.CurrentVersion }, ct);
+        if (current != versionId) return JobOutcome.Done(new JsonObject { ["result"] = "superseded" });
+        var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct);
+        // the next occurrence
+        var cycle = payload["cycle"].S();
+        if (cycle is not null)
+        {
+            var cal = await calendar.Snapshot(ct);
+            var model = await models.Get(versionId, ct: ct);
+            var def = model.Node(nodeId).Event!.Timer!;
+            var (due, remaining) = cycle.StartsWith("cron:")
+                ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, clock.UtcNow, cal)
+                : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, clock.UtcNow, cal);
+            if (due is not null)
+                await db.Tx(async (_, tx) =>
+                    await Enqueue(tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct), ct);
+        }
+        return JobOutcome.Done(new JsonObject { ["instanceId"] = r.InstanceId.ToString() });
+    }
+}
