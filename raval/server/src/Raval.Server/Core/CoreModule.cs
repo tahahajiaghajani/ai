@@ -293,10 +293,13 @@ public sealed class CoreModule : IModule
             await access.DemandGlobal(who, attr.Manage, ct);
             return Results.Ok(await settings.GetForClient(type, ct));
         });
-        g.MapPut("/settings/{key}", async (string key, JsonNode body, UserContext who, AccessService access, SettingsService settings, AuditService audit, CancellationToken ct) =>
+        g.MapPut("/settings/{key}", async (string key, JsonNode body, UserContext who, AccessService access, SettingsService settings, AuditService audit,
+            IEnumerable<Security.ISettingsSaveGuard> guards, CancellationToken ct) =>
         {
             var (type, attr) = Section(key);
             await access.DemandGlobal(who, attr.Manage, ct);
+            // sections whose values hand out rights check them against what the administrator holds
+            foreach (var guard in guards) await guard.Check(who, type, body, ct);
             await settings.SetFromClient(type, body, who.Id, ct);
             access.InvalidateAcl();
             await audit.Write(who, "settings.changed", "settings", key, ct: ct);
