@@ -23,7 +23,8 @@ public sealed record ChunkOptions(int TargetTokens = 650, int MaxTokens = 800, i
 /// </summary>
 public static partial class Chunker
 {
-    private sealed record Unit(string Text, int? Page, int Tokens, string Path, string? Article, bool Table);
+    /// <summary>A paragraph of a chunk: its section path (all levels), the section above articles, its article.</summary>
+    private sealed record Unit(string Text, int? Page, int Tokens, string Path, string Section, string? Article, bool Table);
 
     [GeneratedRegex(@"(?<=[.!?؟؛])\s+|\n+")] private static partial Regex SentenceBreak();
 
@@ -39,6 +40,7 @@ public static partial class Chunker
         var continuation = false;                         // the current chunk continues a section split for size
 
         string PathText() => string.Join(" › ", path.Values.Where(v => v.Length > 0));
+        string SectionText() => string.Join(" › ", path.Where(kv => kv.Key < 4).Select(kv => kv.Value).Where(v => v.Length > 0));
         string? Article() => path.TryGetValue(4, out var a) ? a : null;
 
         void Flush(bool overlap)
@@ -48,10 +50,15 @@ public static partial class Chunker
             var content = string.Join("\n", current.Select(u => u.Text)).Trim();
             if (content.Length > 0)
             {
-                var first = current[0];
-                var heading = first.Path;
+                // the path of the first paragraph that has one (a preamble line before the first article has none); several
+                // articles: the section above them and the range «ماده ۱ تا ماده ۳»
+                var heading = (current.FirstOrDefault(u => u.Path.Length > 0) ?? current[0]).Path;
                 var articles = current.Select(u => u.Article).Where(a => a is not null).Distinct().ToList();
-                if (articles.Count > 1) heading = (heading.Length > 0 ? heading : "") + " تا " + articles[^1];
+                if (articles.Count > 1)
+                {
+                    var section = current.Select(u => u.Section).FirstOrDefault(x => x.Length > 0) ?? "";
+                    heading = (section.Length > 0 ? section + " › " : "") + articles[0] + " تا " + articles[^1];
+                }
                 var pages = current.Where(u => u.Page is not null).Select(u => u.Page!.Value).ToList();
                 chunks.Add(new Chunk(chunks.Count, heading.Length > 0 ? heading.Trim() : null, pages.Count > 0 ? pages.Min() : null,
                     pages.Count > 0 ? pages.Max() : null, content, DocText.EstimateTokens(content), table ? "table" : "text"));
@@ -74,7 +81,7 @@ public static partial class Chunker
             if (current.Count == 0 && carry is not null)
             {
                 // continuation of the same section: start with the end of the previous chunk
-                current.Add(new Unit(carry, carryPage, DocText.EstimateTokens(carry), PathText(), Article(), false));
+                current.Add(new Unit(carry, carryPage, DocText.EstimateTokens(carry), PathText(), SectionText(), Article(), false));
                 tokens += DocText.EstimateTokens(carry);
                 carry = null;
                 continuation = true;
@@ -88,17 +95,17 @@ public static partial class Chunker
                     if (current.Count > 0 && tokens + pt > o.MaxTokens) Flush(overlap: true);
                     if (current.Count == 0 && carry is not null)
                     {
-                        current.Add(new Unit(carry, carryPage, DocText.EstimateTokens(carry), PathText(), Article(), false));
+                        current.Add(new Unit(carry, carryPage, DocText.EstimateTokens(carry), PathText(), SectionText(), Article(), false));
                         tokens += DocText.EstimateTokens(carry);
                         carry = null;
                         continuation = true;
                     }
-                    current.Add(new Unit(piece, page, pt, PathText(), Article(), table));
+                    current.Add(new Unit(piece, page, pt, PathText(), SectionText(), Article(), table));
                     tokens += pt;
                 }
                 return;
             }
-            current.Add(new Unit(text, page, t, PathText(), Article(), table));
+            current.Add(new Unit(text, page, t, PathText(), SectionText(), Article(), table));
             tokens += t;
         }
 

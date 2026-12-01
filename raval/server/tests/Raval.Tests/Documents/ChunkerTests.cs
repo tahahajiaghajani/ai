@@ -56,6 +56,23 @@ public class ChunkerTests
     }
 
     [Fact]
+    public void APreambleLineKeepsTheArticleRangeOfTheHeading()
+    {
+        // a title line before the first article (no chapter heading): «ماده ۱ تا ماده ۲», never a dangling «تا ماده ۲»
+        var chunks = Chunker.Split(Paragraphs(
+            "دستورالعمل محرمانهٔ خزانهٔ مرکزی",
+            "ماده ۱ - کلید گاوصندوق نزد دو نفر نگه‌داری می‌شود.",
+            "ماده ۲ - موجودی هر روز شمارش می‌شود.",
+            "تبصره - گزارش شمارش به مدیر شعبه داده می‌شود."));
+        Assert.Equal("ماده ۱ تا ماده ۲", Assert.Single(chunks).Heading);
+        Assert.StartsWith("دستورالعمل محرمانهٔ خزانهٔ مرکزی", chunks[0].Content);
+        Assert.Equal("ماده ۱", Assert.Single(Chunker.Split(Paragraphs("مقدمه‌ای کوتاه", "ماده ۱ - متن ماده."))).Heading);
+        // a chunk that starts with a note of the first article still names the articles, not the note
+        var noted = Chunker.Split(Paragraphs("فصل اول - کلیات", "ماده ۱ - متن.", "تبصره ۱ - متن تبصره.", "ماده ۲ - متن دوم."));
+        Assert.Equal("فصل اول - کلیات › ماده ۱ تا ماده ۲", Assert.Single(noted).Heading);
+    }
+
+    [Fact]
     public void LongArticlesAreSplitWithOverlapAndKeepTheirPath()
     {
         var sentence = "مشتری باید مدارک هویتی، گواهی اشتغال به کار و ضامن معتبر را پیش از امضای قرارداد به شعبه تحویل دهد.";
