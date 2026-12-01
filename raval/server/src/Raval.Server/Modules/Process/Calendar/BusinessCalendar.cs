@@ -73,16 +73,27 @@ public sealed class CalendarSnapshot
         return d;
     }
 
+    private static readonly System.Globalization.PersianCalendar Persian = new();
+
+    /// <summary>Years and months of the Jalali calendar (dates, case numbers and cron are Jalali): 31 Farvardin + P1M is 31
+    /// Ordibehesht, and a day the target month does not have is clamped to its last day (31 Shahrivar + P1M = 30 Mehr).</summary>
+    private static DateTime AddJalali(DateTime local, int years, int months)
+    {
+        if (years != 0) local = Persian.AddYears(local, years);
+        if (months != 0) local = Persian.AddMonths(local, months);
+        return local;
+    }
+
     /// <summary>Adds a duration to an instant; <paramref name="business"/> counts working time only.</summary>
     public DateTime Add(DateTime utc, IsoDuration d, bool business)
     {
         var local = Jalali.ToTehran(utc);
         if (!business || Continuous)
         {
-            local = local.AddYears(d.Years).AddMonths(d.Months).AddDays(d.Weeks * 7 + d.Days).AddHours(d.Hours).AddMinutes(d.Minutes).AddSeconds(d.Seconds);
+            local = AddJalali(local, d.Years, d.Months).AddDays(d.Weeks * 7 + d.Days).AddHours(d.Hours).AddMinutes(d.Minutes).AddSeconds(d.Seconds);
             return Jalali.FromTehran(local);
         }
-        local = local.AddYears(d.Years).AddMonths(d.Months);
+        local = AddJalali(local, d.Years, d.Months);
         local = Normalize(local);
         var workDaysPerWeek = WorkDays.Count(x => x);
         var days = d.Weeks * workDaysPerWeek + d.Days;

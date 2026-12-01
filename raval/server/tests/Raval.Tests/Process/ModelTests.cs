@@ -70,6 +70,38 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintMessagesArePersianAndPointIntoThePersonsText()
+    {
+        var u = Guid.NewGuid();
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.Xor("gw", "f_gw_b")}}{{B.Script("calc", "vars.total = 1;\nvars.a = ;")}}
+            {{B.User("b", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "gw")}}{{B.Flow("gw", "calc", "amount >", name: "شرط ناقص")}}{{B.Flow("gw", "b", id: "f_gw_b")}}{{B.Flows("calc", "end")}}{{B.Flows("b", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, null);
+        var condition = Assert.Single(r.Issues, i => i.ElementId == "f_gw_calc").Message;
+        var script = Assert.Single(r.Issues, i => i.Code == "script_syntax").Message;
+        foreach (var m in new[] { condition, script })
+        {
+            Assert.Contains("خطای نگارشی", m);
+            Assert.DoesNotContain("<anonymous>", m);
+            Assert.DoesNotContain("Could not prepare", m);
+        }
+        Assert.Contains("ناتمام", condition); // the person typed no ')' — the expression just ends too early
+        Assert.Contains("سطر ۲", script); // the second line of the script, not of a wrapper around it
+        Assert.Contains("«;»", script);
+
+        // XML that cannot be read: Persian, with the place in the file
+        var truncated = BpmnParser.Parse(xml[..(xml.Length / 2)]).Issues.Single();
+        Assert.Equal("xml", truncated.Code);
+        Assert.Contains("سطر", truncated.Message);
+        Assert.DoesNotContain("Unexpected", truncated.Message);
+        var dtd = BpmnParser.Parse("""<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e "x">]><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"/>""").Issues.Single();
+        Assert.Contains("DTD", dtd.Message);
+        Assert.DoesNotContain("XmlReaderSettings", dtd.Message);
+    }
+
+    [Fact]
     public async Task LintFindsTheUsualMistakes()
     {
         var xml = B.Doc($$"""
@@ -168,6 +200,57 @@ public class ModelTests
         Assert.True(r.CanPublish, string.Join(" | ", r.Issues.Select(i => i.Message)));
         Assert.Equal(2, r.Model!.Nodes.Values.Count(n => n.Type == NodeTypes.UserTask && n.Bool("approval")));
         Assert.Contains(r.Model.Nodes.Values, n => n.Type == NodeTypes.ExclusiveGateway && n.Name == "نیاز به این مرحله؟");
+    }
+
+    [Fact]
+    public void ApprovalStepsOfTheSimpleDesignerAreReadOnlyUnlessSaidOtherwise()
+    {
+        // the simple designer shows «فقط خواندنی» as a step's default and does not always send it
+        var form = System.Text.Json.Nodes.JsonNode.Parse("""{"key":"leave_request"}""")!.AsObject();
+        var manager = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject();
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            StartForm = (System.Text.Json.Nodes.JsonObject)form.DeepClone(),
+            Steps =
+            [
+                new ApprovalStep { Name = "تأیید مدیر مستقیم", Assignment = manager, Due = "P1D", Form = (System.Text.Json.Nodes.JsonObject)form.DeepClone() },
+                new ApprovalStep { Name = "تکمیل کارگزینی", Assignment = (System.Text.Json.Nodes.JsonObject)manager.DeepClone(), Form = (System.Text.Json.Nodes.JsonObject)form.DeepClone(), DefaultFieldState = "editable" },
+            ],
+        });
+        Assert.Equal("readonly", model.Nodes.Single(n => n.Id == "Activity_Step1").Config!["defaultFieldState"]!.GetValue<string>());
+        Assert.Equal("editable", model.Nodes.Single(n => n.Id == "Activity_Step2").Config!["defaultFieldState"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void FlowLabelsOfTheAutoLayoutSitOnTheirOwnFlow()
+    {
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            Steps = [new ApprovalStep { Name = "تأیید مدیر مستقیم", Assignment = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject() }],
+        });
+        var doc = System.Xml.Linq.XDocument.Parse(BpmnWriter.Write(model));
+        (double X, double Y) Label(string flowName)
+        {
+            var id = doc.Descendants(BpmnParser.Bpmn + "sequenceFlow").Single(f => (string?)f.Attribute("name") == flowName).Attribute("id")!.Value;
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNEdge").Single(e => (string?)e.Attribute("bpmnElement") == id)
+                .Element(BpmnParser.BpmnDi + "BPMNLabel")!.Element(BpmnParser.Dc + "Bounds")!;
+            return (double.Parse(b.Attribute("x")!.Value), double.Parse(b.Attribute("y")!.Value));
+        }
+        double Row(string nodeId)
+        {
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNShape").Single(s => (string?)s.Attribute("bpmnElement") == nodeId).Element(BpmnParser.Dc + "Bounds")!;
+            return double.Parse(b.Attribute("y")!.Value) + double.Parse(b.Attribute("height")!.Value) / 2;
+        }
+        var approve = Label("تأیید");
+        var reject = Label("رد");
+        var gatewayRow = Row("Gateway_Outcome1");
+        var rejectedRow = Row("EndEvent_Rejected");
+        Assert.True(rejectedRow > gatewayRow);
+        // the reject label sits on the part of its flow that goes down to «رد شد», not on the approve row
+        Assert.InRange(reject.Y, gatewayRow + 1, rejectedRow - 1);
+        Assert.True(Math.Abs(approve.Y - reject.Y) > 20 || Math.Abs(approve.X - reject.X) > 90, $"labels overlap: {approve} {reject}");
     }
 
     [Fact]

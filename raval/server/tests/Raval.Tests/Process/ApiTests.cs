@@ -117,6 +117,44 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task OnlyDesignersReadTheExecutionSettingsOfAPublishedModel()
+    {
+        var clerkName = Uniq("xml_clerk");
+        var clerk = await app.CreateUser(clerkName);
+        var designerName = Uniq("xml_designer");
+        await app.CreateUser(designerName, admin: true);
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Service("lookup", new { connector = new { type = "http", url = "https://esb.bank/customers",
+                headers = new Dictionary<string, string> { ["Authorization"] = "Basic ZXNidXNlcjpTM2NyM3RQYXNz" } } }, "استعلام مشتری")}}
+            {{B.Script("calc", "vars.apiKey = 'K-9f8e7d';")}}
+            {{B.Xor("gw", "f_gw_small")}}{{B.User("big", B.UserTask(clerk))}}{{B.User("small", B.UserTask(clerk))}}{{B.End()}}
+            {{B.Flows("start", "lookup", "calc", "gw")}}{{B.Flow("gw", "big", "amount > 987654321")}}{{B.Flow("gw", "small", id: "f_gw_small")}}
+            {{B.Flows("big", "end")}}{{B.Flows("small", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, clerk, new { amount = 5 });
+        string[] secrets = ["ZXNidXNlcjpTM2NyM3RQYXNz", "esb.bank", "K-9f8e7d", "987654321"];
+
+        // the initiator's case page and a starter's version view: the diagram without its settings
+        var clerkC = await app.Login(clerkName);
+        var caseXml = (await clerkC.GetJson($"/api/instances/{r.InstanceId}"))["xml"]!.GetValue<string>();
+        var versionXml = (await clerkC.GetJson($"/api/processes/{p.Id}/versions/1"))["xml"]!.GetValue<string>();
+        foreach (var x in new[] { caseXml, versionXml })
+        {
+            foreach (var s in secrets) Assert.DoesNotContain(s, x);
+            Assert.Contains("id=\"lookup\"", x);
+            Assert.Contains("استعلام مشتری", x);
+            Assert.Contains("f_gw_small", x);
+        }
+        // designers get the model as published
+        var designer = await app.Login(designerName);
+        var full = (await designer.GetJson($"/api/processes/{p.Id}/versions/1"))["xml"]!.GetValue<string>();
+        foreach (var s in secrets) Assert.Contains(s, full);
+        Assert.Contains("ZXNidXNlcjpTM2NyM3RQYXNz", (await designer.GetJson($"/api/instances/{r.InstanceId}"))["xml"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task CaseListsAreSecurityTrimmed()
     {
         var aName = Uniq("trim_a");
@@ -242,6 +280,23 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(["amount", "nationalCode"], list.Select(f => f!["key"]!.GetValue<string>()).ToList());
         Assert.True(list[1]!["sensitive"]!.GetValue<bool>());
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/processes/forms/{Uniq("missing")}/fields")).StatusCode);
+
+        // the designer's helpers are trimmed like the lists: a form, a decision table and a process of a workspace the reader cannot browse
+        var wsSecurable = await app.Database.Db.Scalar<Guid>("select securable_id from core.workspaces where id = @ws", new { ws });
+        var secretForm = Uniq("salaryreview");
+        app.Forms.AddFormIn(ws, wsSecurable, secretForm, ("baseSalary", "حقوق پایهٔ مدیرعامل", "number", false, false));
+        Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync($"/api/processes/forms/{secretForm}/fields")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/api/processes/forms/{secretForm}/fields")).StatusCode);
+        var secretKey = Uniq("layoffplan");
+        var processId = (await owner.PostJson("/api/processes", new { workspaceId = ws, key = secretKey, name = "طرح تعدیل نیروی شعب" }))["id"]!.GetValue<Guid>();
+        var u = await app.CreateUser(Uniq("dmn_u2"));
+        await owner.PostJson($"/api/processes/{processId}/publish", new { xml = B.Doc($$"""{{B.Start()}}{{B.User("s", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "s", "end")}}""") });
+        var mine = await owner.GetJson("/api/processes/reference");
+        Assert.Contains(mine["decisions"]!.AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+        Assert.Contains(mine["processes"]!.AsArray(), p => p!["id"]!.GetValue<Guid>() == processId);
+        var theirs = await reader.GetJson("/api/processes/reference");
+        Assert.DoesNotContain(theirs["decisions"]!.AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+        Assert.DoesNotContain(theirs["processes"]!.AsArray(), p => p!["id"]!.GetValue<Guid>() == processId);
     }
 
     [DbFact]

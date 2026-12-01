@@ -298,8 +298,16 @@ public static class BpmnWriter
                 edge.Add(new XElement(Di + "waypoint", new XAttribute("x", Num(x)), new XAttribute("y", Num(y))));
             if (!string.IsNullOrWhiteSpace(f.Name))
             {
-                var (lx, ly) = points.Count > 1 ? points[1] : points[0];
-                edge.Add(new XElement(BDi + "BPMNLabel", Bounds(lx + 4, ly - 20, 90, 14)));
+                // on the flow's own segment: the middle of a straight flow; the vertical part of a bending one (its first
+                // corner is still on the source's row, which the straight flow of the same source shares); the bottom run of a back edge
+                var (lx, ly) = points.Count switch
+                {
+                    2 => ((points[0].Item1 + points[1].Item1) / 2 - 45, points[0].Item2 - 20),
+                    4 when layer[f.To] > layer[f.From] => (points[1].Item1 + 4, (points[1].Item2 + points[2].Item2) / 2 - 7),
+                    4 => ((points[1].Item1 + points[2].Item1) / 2 - 45, points[1].Item2 - 18),
+                    _ => (points[0].Item1 + 4, points[0].Item2 - 20),
+                };
+                edge.Add(new XElement(BDi + "BPMNLabel", Bounds(lx, ly, 90, 14)));
             }
             plane.Add(edge);
         }
@@ -383,9 +391,14 @@ public static class BpmnWriter
             }
             var cfg = new JsonObject { ["approval"] = true, ["assignment"] = s.Assignment?.DeepClone() };
             if (!string.IsNullOrWhiteSpace(s.Due)) cfg["due"] = new JsonObject { ["duration"] = s.Due, ["businessTime"] = true };
-            if (s.Form is { } form) cfg["form"] = form.DeepClone();
+            if (s.Form is { } form)
+            {
+                cfg["form"] = form.DeepClone();
+                // an approver reviews the request, not rewrites it: read-only unless the step says otherwise (the designer's default too)
+                cfg["defaultFieldState"] = string.IsNullOrWhiteSpace(s.DefaultFieldState) ? "readonly" : s.DefaultFieldState;
+            }
+            else if (!string.IsNullOrWhiteSpace(s.DefaultFieldState)) cfg["defaultFieldState"] = s.DefaultFieldState;
             if (s.FieldStates is { } fs) cfg["fieldStates"] = fs.DeepClone();
-            if (s.DefaultFieldState is { } dfs) cfg["defaultFieldState"] = dfs;
             if (s.Exclusive) cfg["exclusive"] = true;
             m.Nodes.Add(new SimpleNode { Id = taskId, Type = "userTask", Name = s.Name.Trim(), Config = cfg });
             var gw = $"Gateway_Outcome{i + 1}";

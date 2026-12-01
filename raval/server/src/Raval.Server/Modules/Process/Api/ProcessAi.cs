@@ -197,7 +197,7 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
             if (k is "tasks" or "outcome" || sensitive.Contains(k) || v is null) continue;
             vars.AppendLine($"{k}: {Truncate(v is JsonValue jv && jv.TryGetValue<string>(out var sv) ? sv : v.ToJsonString(), 200)}");
         }
-        var fallback = $"پروندهٔ {inst.Number} در فرایند «{p.Name}» در {Jalali.Format(inst.StartedAt, true, true)} " +
+        var fallback = $"{ProcessText.Case(inst.Number)} در فرایند «{p.Name}» در {Jalali.Format(inst.StartedAt, true, true)} " +
                        $"{(initiator is null ? "" : $"توسط {initiator} ")}آغاز شد. وضعیت: {StatusLabel(inst.Status)}." +
                        (open.Any() ? $" مرحلهٔ جاری: {string.Join("، ", open)}." : "") +
                        $" تعداد رویدادهای ثبت‌شده: {PersianText.ToPersianDigits(timeline.Count.ToString())}.";
@@ -256,7 +256,11 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
                   and completed_at > now() - interval '180 days' and completed_by is not null
                 group by 1 order by count(*) desc limit 20
                 """, new { p = task.ProcessId, n = task.NodeId }, ct)).ToList();
+        // never the person asking, the current holder (or the one they act for) nor anyone maker-checker keeps off this step:
+        // a forward to any of them is refused
         var excluded = task.ExcludedUsers.ToHashSet();
+        excluded.UnionWith(await engine.MakerCheckerExcluded(task, inst, ct));
+        foreach (var x in new[] { who.User?.Id, task.AssigneeId, task.DelegatedFrom }) if (x is { } id) excluded.Add(id);
         var rows = await db.Rows("""
             select u.id as user_id, u.display_name as name, ou.name as unit,
                    (select count(*) from bpm.tasks t where t.assignee_id = u.id and t.status in ('open', 'waiting')) as open_tasks,

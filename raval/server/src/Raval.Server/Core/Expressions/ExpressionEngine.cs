@@ -81,11 +81,42 @@ public sealed class ExpressionEngine
         }
     }
 
-    /// <summary>Checks syntax only (designer validation).</summary>
-    public string? SyntaxError(string expression)
+    /// <summary>Checks syntax only (designer validation): null, or a Persian message pointing into the person's own text.</summary>
+    public string? SyntaxError(string expression) => Prepare("(", expression, "\n)");
+
+    /// <summary>Checks a script task body the way <see cref="RunScript"/> runs it.</summary>
+    public string? ScriptSyntaxError(string script) => Prepare("(function(){\n", script, "\n})");
+
+    private string? Prepare(string prefix, string code, string suffix)
     {
-        try { Engine.PrepareScript("(" + expression + "\n)"); return null; }
-        catch (Exception e) { return e.Message; }
+        try { Engine.PrepareScript(prefix + code + suffix); return null; }
+        catch (Exception e)
+        {
+            if ((e as Acornima.ParseErrorException ?? e.InnerException as Acornima.ParseErrorException) is not { } p) return "خطای نگارشی در عبارت.";
+            // positions of the wrapper are taken out: the line and column in what the person wrote, or "it ends too early"
+            var line = p.LineNumber - prefix.Count(c => c == '\n');
+            var lines = code.Split('\n').Length;
+            if (line < 1 || line > lines) return "خطای نگارشی: عبارت ناتمام است.";
+            var column = (line == 1 ? p.Column - (prefix.Length - prefix.LastIndexOf('\n') - 1) : p.Column) + 1;
+            var where = lines > 1 ? $"سطر {Raval.Core.Persian.PersianText.ToPersianDigits(line.ToString())}، ستون " : "ستون ";
+            return $"خطای نگارشی در {where}{Raval.Core.Persian.PersianText.ToPersianDigits(Math.Max(1, column).ToString())}: {SyntaxText(p.Description)}";
+        }
+    }
+
+    private static string SyntaxText(string? description)
+    {
+        var d = (description ?? "").Trim().TrimEnd('.');
+        if (d.StartsWith("Unexpected token", StringComparison.Ordinal)) return $"نویسهٔ نابه‌جای «{d["Unexpected token".Length..].Trim().Trim('\'', '"')}»";
+        return d switch
+        {
+            "Unexpected end of input" => "عبارت ناتمام است",
+            "Invalid or unexpected token" => "نویسهٔ نامعتبر",
+            "Unexpected number" => "عدد نابه‌جا",
+            "Unexpected string" => "متن نابه‌جا",
+            _ when d.StartsWith("Unexpected identifier", StringComparison.Ordinal) => "نام نابه‌جا" + (d.Length > "Unexpected identifier".Length ? " " + d["Unexpected identifier".Length..].Trim() : ""),
+            _ when d.StartsWith("Unterminated string", StringComparison.Ordinal) => "متنی که بسته نشده است",
+            _ => d,
+        };
     }
 
     private static string Describe(Exception e) => e switch

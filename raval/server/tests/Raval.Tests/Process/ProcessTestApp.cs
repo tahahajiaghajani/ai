@@ -43,6 +43,8 @@ public sealed class ProcessTestApp : IAsyncLifetime
     public IServiceProvider Services => App.Services;
     public RavalOptions Options { get; private set; } = null!;
     public ProcessClock Clock => Services.GetRequiredService<ProcessClock>();
+    /// <summary>Live pushes sent to people (the real SignalR hub, recorded).</summary>
+    public RecordingHubLifetimeManager Live => Services.GetRequiredService<RecordingHubLifetimeManager>();
 
     public async Task InitializeAsync()
     {
@@ -66,6 +68,8 @@ public sealed class ProcessTestApp : IAsyncLifetime
             s.RemoveAll<IFormRecords>();
             s.AddSingleton<IFormRecords>(Forms);
             s.AddHttpClient(ExternalConnectors.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => new FakeHttpHandler(Http));
+            s.AddSingleton<RecordingHubLifetimeManager>();
+            s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
         await App.StartAsync();
         // only this fixture runs engine jobs (deterministic timers)
@@ -265,10 +269,13 @@ public sealed class ProcessTestApp : IAsyncLifetime
         public Guid? OwnerId { get; set; }
     }
 
+    /// <summary>Freezes the engine clock at a Tehran local time (SLA arithmetic exact to the second, whatever the machine load).</summary>
+    public void FreezeAt(DateTime tehranLocal) => Clock.Frozen = Raval.Core.Persian.Jalali.FromTehran(tehranLocal);
+
     /// <summary>Moves the engine clock forward and runs every engine job that is due by then (jobs they queue too).</summary>
     public async Task<int> RunJobs(TimeSpan? advance = null, int max = 500)
     {
-        if (advance is { } a) Clock.Offset += a;
+        if (advance is { } a) Clock.Advance(a);
         var until = Clock.UtcNow;
         var registry = Services.GetRequiredService<JobRegistry>();
         var n = 0;
@@ -331,7 +338,11 @@ public sealed class FakeFormRecords : IFormRecords
     public List<(Guid FormId, Guid? RecordId, JsonObject Data, IReadOnlyDictionary<string, string>? States)> Saves { get; } = [];
     private int _number;
 
-    public FormDefinition AddForm(string key, params (string Key, string Label, string Type, bool Required, bool Sensitive)[] fields)
+    public FormDefinition AddForm(string key, params (string Key, string Label, string Type, bool Required, bool Sensitive)[] fields) =>
+        AddFormIn(Seeder.DefaultWorkspaceId, Seeder.DefaultWorkspaceSecurable, key, fields);
+
+    /// <summary>A form whose permissions come from another securable (a restricted workspace).</summary>
+    public FormDefinition AddFormIn(Guid workspaceId, Guid securableId, string key, params (string Key, string Label, string Type, bool Required, bool Sensitive)[] fields)
     {
         var schema = new JsonObject
         {
@@ -340,7 +351,7 @@ public sealed class FakeFormRecords : IFormRecords
                 ["type"] = f.Type, ["key"] = f.Key, ["label"] = f.Label, ["required"] = f.Required, ["sensitive"] = f.Sensitive,
             }).ToArray()),
         };
-        var def = new FormDefinition(Guid.CreateVersion7(), key, "فرم " + key, 1, schema, Seeder.DefaultWorkspaceId, Seeder.DefaultWorkspaceSecurable, "form");
+        var def = new FormDefinition(Guid.CreateVersion7(), key, "فرم " + key, 1, schema, workspaceId, securableId, "form");
         lock (_forms) _forms[key] = def;
         return def;
     }
@@ -380,6 +391,21 @@ public sealed class FakeFormRecords : IFormRecords
         lock (_records) return Task.FromResult(_records.TryGetValue(recordId, out var r) ? (JsonObject?)r.DeepClone() : null);
     }
 
+    /// <summary>Who sees sensitive fields unmasked (the real module asks for ViewSensitive).</summary>
+    public Func<UserContext, bool> ViewsSensitive { get; set; } = who => who.IsSystem;
+
+    public Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default)
+    {
+        var o = (JsonObject)data.DeepClone();
+        if (ViewsSensitive(who)) return Task.FromResult(o);
+        FormDefinition def;
+        lock (_forms) def = _forms.Values.First(f => f.Id == formId);
+        foreach (var f in Fields(def.Schema).Where(f => f.Sensitive))
+            if (o[f.Key] is { } v && Raval.Modules.Bpm.Connectors.Templates.Text(v) is { Length: > 0 } s)
+                o[f.Key] = s.Length <= 4 ? "••••" : "••••" + s[^4..];
+        return Task.FromResult(o);
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var errors = new Dictionary<string, string[]>();
@@ -396,6 +422,30 @@ public sealed class FakeFormRecords : IFormRecords
     public IReadOnlyList<FormField> Fields(JsonObject schema) =>
         (schema["components"] as JsonArray ?? []).Select(c => new FormField(c!["key"]!.GetValue<string>(), c["label"]?.GetValue<string>() ?? "", c["type"]?.GetValue<string>() ?? "text",
             c["sensitive"]?.GetValue<bool>() == true, false, [])).ToList();
+}
+
+/// <summary>SignalR's own lifetime manager that also records which person got which live event type.</summary>
+public sealed class RecordingHubLifetimeManager(Microsoft.Extensions.Logging.ILogger<Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>> log)
+    : Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>(log)
+{
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Group, string Type)> _sent = new();
+
+    /// <summary>How many events of a type a person (group "u:{id}") got so far.</summary>
+    public int Count(Guid user, string type) => _sent.Count(x => x.Group == "u:" + user && x.Type == type);
+
+    public override Task SendGroupsAsync(IReadOnlyList<string> groupNames, string methodName, object?[] args, CancellationToken cancellationToken = default)
+    {
+        foreach (var g in groupNames) _sent.Enqueue((g, TypeOf(args)));
+        return base.SendGroupsAsync(groupNames, methodName, args, cancellationToken);
+    }
+
+    public override Task SendGroupAsync(string groupName, string methodName, object?[] args, CancellationToken cancellationToken = default)
+    {
+        _sent.Enqueue((groupName, TypeOf(args)));
+        return base.SendGroupAsync(groupName, methodName, args, cancellationToken);
+    }
+
+    private static string TypeOf(object?[] args) => args.FirstOrDefault() is { } a ? a.GetType().GetProperty("type")?.GetValue(a) as string ?? "" : "";
 }
 
 /// <summary>Canned HTTP responses for connector tests.</summary>

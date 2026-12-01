@@ -26,10 +26,10 @@ public sealed partial class ProcessEngine
             {
                 var parent = await run.Load(pid);
                 if (parent.Tokens.TryGetValue(ptid, out var call) && call.Live && call.WaitKind == "call")
-                    await run.RaiseIncident(parent, call, $"فرایند فراخوانی‌شده (پروندهٔ {inst.Row.Number}) لغو شد.", "call");
+                    await run.RaiseIncident(parent, call, $"فرایند فراخوانی‌شده ({ProcessText.Case(inst.Row.Number)}) لغو شد.", "call", phase: "enter");
             }
             if (inst.Row.InitiatorId is { } init && init != who.User?.Id)
-                await run.Notify(init, "process.cancelled", $"پروندهٔ {inst.Row.Number} لغو شد", text, $"/instances/{inst.Row.Id}");
+                await run.Notify(init, "process.cancelled", $"{ProcessText.Case(inst.Row.Number)} لغو شد", text, $"/instances/{inst.Row.Id}");
             await audit.Write(who, "process.instance_cancelled", "instance", instanceId.ToString(), new { reason = text, inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
         }, ct);
@@ -43,8 +43,9 @@ public sealed partial class ProcessEngine
             inst.Row.Status = "suspended";
             inst.Row.SuspendedAt = run.Now;
             inst.Dirty = true;
-            foreach (var id in await run.C.QueryAsync<Guid>(run.Tx.Cmd("select id from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting')", new { instanceId }, ct)))
-                await CancelJobs(run.Tx, $"bpm:sla:{id}:%", ct);
+            // open tasks' SLA jobs are parked (a task awaiting information has parked its own already)
+            foreach (var task in await run.C.QueryAsync<TaskRow>(run.Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where instance_id = @instanceId and status = 'open'", new { instanceId }, ct)))
+                await run.ParkSla(task);
             await audit.Write(who, "process.instance_suspended", "instance", instanceId.ToString(), new { reason, inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
         }, ct);
@@ -70,11 +71,17 @@ public sealed partial class ProcessEngine
                 var job = await Enqueue(run.Tx, "bpm.timer", new { timerId = timer.Id }, timer.DueAt < run.Now ? run.Now : timer.DueAt, $"bpm:timer:{timer.Id}:r{run.Now.Ticks}", ct);
                 await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.timers set job_id = @job where id = @id", new { id = timer.Id, job }, ct));
             }
+            // the open tasks' parked SLA jobs come back (what came due fires now; what had fired does not fire again)
             foreach (var task in await run.C.QueryAsync<TaskRow>(run.Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where instance_id = @instanceId and status = 'open'", new { instanceId }, ct)))
             {
                 await CancelJobs(run.Tx, $"bpm:sla:{task.Id}:%", ct);
-                await run.ScheduleSla(task);
+                await run.ResumeSla(task, null);
             }
+            // the case's own warning and due jobs that ran while it was suspended did nothing: planned again (a status only rises)
+            if (inst.Row.WarnAt is { } iw && Sla.Rank(inst.Row.SlaStatus) < Sla.Rank(Sla.AtRisk))
+                await Enqueue(run.Tx, "bpm.sla", new { instanceId, kind = "iwarn" }, iw < run.Now ? run.Now : iw, $"bpm:isla:{instanceId}:warn", ct);
+            if (inst.Row.DueAt is { } idue && inst.Row.SlaStatus != Sla.Breached)
+                await Enqueue(run.Tx, "bpm.sla", new { instanceId, kind = "idue" }, idue < run.Now ? run.Now : idue, $"bpm:isla:{instanceId}:due", ct);
             await audit.Write(who, "process.instance_resumed", "instance", instanceId.ToString(), new { inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
         }, ct);
@@ -132,6 +139,7 @@ public sealed partial class ProcessEngine
             var errors = new List<string>();
             var map = input.Mapping ?? [];
             var live = inst.Tokens.Values.Where(t => t.Live).ToList();
+            var forkKeys = new Dictionary<Guid, string>();
             string NewId(string old) => map.TryGetValue(old, out var m) && !string.IsNullOrWhiteSpace(m) ? m : old;
             foreach (var t in live)
             {
@@ -146,12 +154,26 @@ public sealed partial class ProcessEngine
                     var parentNode = t.ParentId is { } p && inst.Tokens.TryGetValue(p, out var pt) ? NewId(pt.NodeId) : null;
                     if (newNode.Scope != parentNode && !(t.IsMiChild && newNode.Id == parentNode))
                         problem = $"«{newNode.DisplayName}» در نسخهٔ مقصد در زیرفرایند دیگری است.";
+                    else if (t.WaitKind == "join" && newNode.Type == NodeTypes.ParallelGateway && t.ForkKey is { } fk && !newNode.Incoming.Contains(fk))
+                    {
+                        // a parallel join matches waiting tokens to its incoming flows: the branch this token arrived by must
+                        // map to the flow of the target version that the same branch now reaches the join by
+                        var source = inst.Model.Flows.TryGetValue(fk, out var arrived) ? NewId(arrived.Source) : null;
+                        var taken = live.Where(x => x != t && x.WaitKind == "join" && x.NodeId == t.NodeId && x.ParentId == t.ParentId)
+                            .Select(x => forkKeys.GetValueOrDefault(x.Id) ?? x.ForkKey).ToHashSet();
+                        var candidates = source is null || !target.Nodes.ContainsKey(source)
+                            ? []
+                            : newNode.Incoming.Where(f => !taken.Contains(f) && target.Flows.TryGetValue(f, out var nf) && (nf.Source == source || target.CanReach(source, nf.Source))).ToList();
+                        if (candidates.Count == 1) forkKeys[t.Id] = candidates[0];
+                        else problem = $"شاخه‌ای که پرونده با آن به دروازهٔ «{newNode.DisplayName}» رسیده در نسخهٔ {input.TargetVersion} به این دروازه نمی‌رسد؛ نسخه یا نگاشت دیگری انتخاب کنید.";
+                    }
                 }
                 if (problem is not null) errors.Add(problem);
                 steps.Add(new MigrationStep(t.Id, t.NodeId, oldNode.DisplayName, to, newNode?.DisplayName, problem));
             }
             if (errors.Count > 0 || input.DryRun) return new MigrationResult(errors.Count == 0, false, from, input.TargetVersion, steps, errors);
-            await run.Migrate(inst, targetId, target, steps.ToDictionary(s => s.TokenId, s => s.To));
+            try { await run.Migrate(inst, targetId, target, steps.ToDictionary(s => s.TokenId, s => s.To), forkKeys); }
+            catch (EngineFault f) { throw new ApiException(422, "migration", "انتقال پرونده ممکن نشد: " + f.Message); }
             await audit.Write(who, "process.instance_migrated", "instance", instanceId.ToString(),
                 new { from, to = input.TargetVersion, mapping = map.Select(kv => new { from = kv.Key, to = kv.Value }), inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return new MigrationResult(true, true, from, input.TargetVersion, steps, errors);
@@ -163,13 +185,27 @@ public sealed partial class ProcessEngine
 
 public sealed partial class EngineRun
 {
-    /// <summary>Re-points the live tokens of an instance to nodes of another version (catch timers keep their due time; boundary events are re-armed).</summary>
-    internal async Task Migrate(InstanceState inst, Guid versionId, ProcessModel target, Dictionary<Guid, string> mapping)
+    /// <summary>Re-points the live tokens of an instance to nodes of another version (catch timers keep their due time; boundary events
+    /// and the events behind event-based gateways are re-armed from the target version; join-waiting tokens get the flow they now arrive by).</summary>
+    internal async Task Migrate(InstanceState inst, Guid versionId, ProcessModel target, Dictionary<Guid, string> mapping, IReadOnlyDictionary<Guid, string> forkKeys)
     {
         foreach (var (tokenId, to) in mapping)
         {
             var t = inst.Tokens[tokenId];
             var old = t.NodeId;
+            if (forkKeys.TryGetValue(tokenId, out var fk))
+            {
+                t.ForkKey = fk;
+                t.Dirty = true;
+            }
+            if (t.WaitKind == "event")
+            {
+                // subscriptions of a gateway are keyed by the events behind it, not by the gateway
+                t.NodeId = to;
+                t.Dirty = true;
+                await ArmEventGateway(inst, t, target.Node(to), target, migrating: true);
+                continue;
+            }
             await C.ExecuteAsync(Tx.Cmd("update bpm.timers set node_id = @to where token_id = @id and status = 'waiting' and kind = 'catch'", new { id = t.Id, to }, Ct));
             await C.ExecuteAsync(Tx.Cmd("update bpm.subscriptions set node_id = @to where token_id = @id and node_id = @old", new { id = t.Id, to, old }, Ct));
             var jobs = (await C.QueryAsync<Guid?>(Tx.Cmd("update bpm.timers set status = 'cancelled' where token_id = @id and status = 'waiting' and kind = 'boundary' returning job_id", new { id = t.Id }, Ct)))
@@ -179,21 +215,11 @@ public sealed partial class EngineRun
             await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set node_id = @to where token_id = @id and status in ('open', 'waiting')", new { id = t.Id, to }, Ct));
             t.NodeId = to;
             t.Dirty = true;
-            if (t.D["armed"].B() && target.Node(to).IsActivity && !t.IsMiChild) await ArmBoundariesFor(inst, t, target.Node(to), target);
+            // the same arming as a new activity: message boundaries listen on their correlationKey, not the business key
+            if (t.D["armed"].B() && target.Node(to).IsActivity && !t.IsMiChild) await ArmBoundaries(inst, t, target.Node(to), target);
         }
         inst.Row.VersionId = versionId;
         inst.Model = target;
         inst.Dirty = true;
-    }
-
-    private async Task ArmBoundariesFor(InstanceState inst, TokenRow t, FlowNode node, ProcessModel model)
-    {
-        foreach (var b in model.BoundariesOf(node.Id))
-            switch (b.Event?.Kind)
-            {
-                case EventKinds.Timer: await CreateTimer(inst, t, b, "boundary"); break;
-                case EventKinds.Message: await Subscribe(inst, t, b.Id, "message", b.Event.MessageName ?? "", inst.Row.BusinessKey); break;
-                case EventKinds.Signal: await Subscribe(inst, t, b.Id, "signal", b.Event.SignalName ?? "", null); break;
-            }
     }
 }

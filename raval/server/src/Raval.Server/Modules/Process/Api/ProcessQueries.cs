@@ -67,13 +67,27 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 args.Add($"p{n}", procs);
                 body = $"({t}.process_id = any(@p{n}) and {body})";
             }
+            // maker-checker: a substitute who is the initiator (or an exclusive performer) of the case does not get its approvals
+            if (i > 0) body = $"({body} and not (@a{prefix}0 = any({t}.excluded_users)))";
             parts.Add(body);
         }
         return "(" + string.Join(" or ", parts) + ")";
     }
 
-    private const string TaskSelect = """
+    /// <summary>
+    /// SQL: the label of an outcome key — from the step's own outcomes (<paramref name="task"/>.config), else the engine's
+    /// built-in ones (returned, cancelled, answer …) — so pages show «تأیید» rather than "approve".
+    /// </summary>
+    public static string OutcomeLabelSql(string task, string outcome) => $"""
+        coalesce((select o->>'label' from jsonb_array_elements(case when jsonb_typeof({task}.config->'outcomes') = 'array' then {task}.config->'outcomes' else '[]'::jsonb end) o
+                  where o->>'key' = {outcome} limit 1),
+                 case {outcome} when 'returned' then 'برگشت‌خورده' when 'cancelled' then 'لغو شد' when 'answer' then 'پاسخ داده شد'
+                   when 'resubmit' then 'ارسال دوباره' when 'withdraw' then 'انصراف از درخواست' when 'error' then 'خطا' end)
+        """;
+
+    private static readonly string TaskSelect = $$"""
         select t.id, t.name, t.kind, t.status, t.priority, t.due_at, t.sla_status, t.created_at, t.claimed_at, t.completed_at, t.outcome,
+               {{OutcomeLabelSql("t", "t.outcome")}} as outcome_label,
                t.assignee_id, t.delegated_from, t.on_behalf_of, t.instance_id, t.process_id, t.node_id, t.escalation_level,
                jsonb_exists(coalesce(t.return_info, '{}'::jsonb), 'reason') as returned, t.draft_by is not null as has_draft, (t.assignee_id is null) as claimable,
                i.number, i.title, i.status as instance_status, i.initiator_id, p.name as process_name, p.key as process_key,
@@ -132,7 +146,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         }
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
-            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where += " and core.fa_normalize(t.name || ' ' || coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || p.name) like @q";
         }
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and t.process_id = @pid"; }
@@ -155,7 +169,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         args.Add("me", me);
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
-            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where += " and core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '') || ' ' || p.name) like @q";
         }
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and i.process_id = @pid"; }
@@ -353,7 +367,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         if (q.Mine == true && who.User is { } u) { args.Add("mine", u.Id); where.Add("exists (select 1 from bpm.participants mp where mp.instance_id = i.id and mp.user_id = @mine)"); }
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
-            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '')) like @q");
         }
         args.Add("size", page.SafeSize);
@@ -397,9 +411,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     // ====================================================================================== timeline
     public async Task<List<JsonObject>> Timeline(Guid instanceId, CancellationToken ct)
     {
-        var activities = await db.Rows("""
+        var activities = await db.Rows($"""
             select 'activity' as type, a.id::text as key, a.node_id, a.node_type, a.node_name, a.started_at as at, a.ended_at, a.outcome, a.task_id,
-                   u.display_name as actor_name, ob.display_name as on_behalf_of_name
+                   {OutcomeLabelSql("t", "a.outcome")} as outcome_label, u.display_name as actor_name, ob.display_name as on_behalf_of_name
             from bpm.activity_log a
             left join iam.users u on u.id = a.actor_id
             left join bpm.tasks t on t.id = a.task_id
@@ -422,7 +436,20 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             from bpm.comments c left join iam.users u on u.id = c.author_id left join bpm.tasks t on t.id = c.task_id
             where c.instance_id = @instanceId and c.deleted_at is null
             """, new { instanceId }, ct);
-        return [.. activities.Concat(actions).Concat(comments).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
+        // the initiator's corrections after «برگشت به آغازگر» are tasks, not nodes of the model: listed as steps of their own,
+        // at the time they were sent again (an open one right after the return that created it)
+        var reworks = await db.Rows($"""
+            select 'activity' as type, t.id::text as key, t.node_id, 'userTask' as node_type, t.name as node_name,
+                   case when t.status = 'open' then t.created_at + interval '1 millisecond' else coalesce(t.completed_at, t.created_at) end as at,
+                   t.completed_at as ended_at, case when t.status = 'cancelled' then 'cancelled' else t.outcome end as outcome, t.id as task_id,
+                   {OutcomeLabelSql("t", "case when t.status = 'cancelled' then 'cancelled' else t.outcome end")} as outcome_label,
+                   u.display_name as actor_name, ob.display_name as on_behalf_of_name
+            from bpm.tasks t
+            left join iam.users u on u.id = coalesce(t.completed_by, t.assignee_id)
+            left join iam.users ob on ob.id = t.on_behalf_of
+            where t.instance_id = @instanceId and t.kind = 'rework'
+            """, new { instanceId }, ct);
+        return [.. reworks.Concat(activities).Concat(actions).Concat(comments).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
     }
 
     // ====================================================================================== task detail
@@ -432,7 +459,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var task = await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
         var (inst, p, rights) = await Instance(who, task.InstanceId, ct);
         var acting = task.Open ? await engine.ActingFor(who, task, p, ct) : null;
-        var holder = acting is not null && task.Open;
+        // maker-checker: the initiator and exclusive performers (or people acting for them) see the step but hold nothing
+        var blocked = acting is not null && await engine.MakerCheckerBlocked(task, inst, acting, ct);
+        var holder = acting is not null && task.Open && !blocked;
         var model = await models.Get(inst.VersionId, ct: ct);
         var contribute = rights.View;
 
@@ -453,7 +482,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 states = ProcessEngine.EffectiveStates(task.FieldStates, task.Config?["defaultFieldState"].S(), fields);
             }
             else states = ProcessEngine.EffectiveStates(task.FieldStates, null, null);
-            if (task.DraftBy == me && task.Data is { } draft) data = draft;
+            var ownDraft = task.DraftBy == me && task.Data is not null;
+            if (ownDraft) data = task.Data!;
             else if (recordId is { } rid && Forms is { } f2 && await f2.GetRecordData(rid, ct) is { } rec) data = rec;
             else if (task.Status is "completed" && task.Data is { } done) data = done;
             else
@@ -462,21 +492,28 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 foreach (var (k, v) in inst.Variables)
                     if (k is not ("tasks" or "outcome") && (fields is null || fields.Any(x => x.Key == k))) data[k] = v?.DeepClone();
             }
+            // every viewer of the case reaches this page (CC, candidates, monitors): the data is read the way the record page
+            // reads it (sensitive values masked without ViewSensitive, fields hidden for the person removed), and fields
+            // this step hides are not sent at all — hiding them is not left to the browser
+            if (!ownDraft && Forms is { } f3 && task.FormId is { } formId) data = await f3.ForReader(who, formId, task.FormVersion, recordId, data, ct);
+            if (states is not null)
+                foreach (var (k, st) in states)
+                    if (st == "hidden") data.Remove(k);
             form = new
             {
                 formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, mode, schema, fieldStates = ProcessEngine.StatesJson(states), data, recordId,
                 readOnly = !holder || task.Status != "open", available = schema is not null || Forms is null,
             };
         }
-        var blocked = holder && await engine.MakerCheckerBlocked(task, inst, acting!, ct);
-        var hasPrevious = holder && await db.Scalar<bool>("""
-            select exists(select 1 from bpm.tasks where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and id <> @t and created_at <= @c)
-            """, new { i = inst.Id, t = task.Id, c = task.CreatedAt }, ct);
+        // the same previous step the engine would return to, offered only when returning there cannot strand the case
+        var previous = holder ? await db.One<(string? NodeId, Guid? By)>(EngineRun.PreviousStepSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct) : default;
+        var hasPrevious = previous.NodeId is { } prevId && previous.By is not null && model.Nodes.TryGetValue(prevId, out var prevNode)
+            && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.CanReturn(prevId, task.NodeId);
         var regular = task.Kind is not ("info" or "rework");
         var actions = new
         {
-            complete = holder && task.Status == "open" && !blocked && inst.Status == "active",
-            claim = task.Status == "open" && task.AssigneeId is null && acting is not null,
+            complete = holder && task.Status == "open" && inst.Status == "active",
+            claim = task.Status == "open" && task.AssigneeId is null && acting is not null && !blocked,
             unclaim = task.Status == "open" && task.AssigneeId == me && task.HasCandidates,
             forward = task.Status == "open" && regular && (holder && task.ActionAllowed("forward") || rights.Manage),
             cc = task.Open && (holder && task.ActionAllowed("cc") || rights.Manage),
@@ -515,6 +552,10 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 task.Id, task.Name, task.Description, task.Kind, task.Status, task.Priority, task.DueAt, task.WarnAt, task.SlaStatus, task.CreatedAt, task.ClaimedAt,
                 task.CompletedAt, task.Outcome, task.Comment, task.NodeId, task.AssigneeId, task.DelegatedFrom, task.EscalationLevel, task.ReturnInfo, task.PausedAt,
                 task.Approval, outcomes = task.Outcomes, note = task.Config?["note"].S(), names = names.FirstOrDefault(), candidates,
+                outcomeLabel = task.Outcome is { } key ? task.Outcomes.FirstOrDefault(o => o?["key"].S() == key)?["label"].S() ?? key switch
+                {
+                    "resubmit" => "ارسال دوباره", "withdraw" => "انصراف از درخواست", "answer" => "پاسخ داده شد", _ => null,
+                } : null,
                 nodeType = node?.Type, actingFor = acting?.OnBehalfOf is { } b && b != me ? b : (Guid?)null,
             },
             instance = new
@@ -524,7 +565,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             },
             form,
             actions,
-            makerChecker = blocked ? "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند." : null,
+            makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
             canAct = holder,
             infoRequests = info,
             history = await Timeline(inst.Id, ct),
@@ -540,10 +581,19 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             """, new { instanceId }, ct);
 
     // ====================================================================================== instance detail
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string> ViewerXmlCache = new();
+
+    /// <summary>A published version's XML as a person sees it: the whole model for designers, the bare diagram for everyone else.</summary>
+    public static async Task<string> XmlFor(UserContext who, AccessService access, ProcessRow p, Guid versionId, string xml, CancellationToken ct) =>
+        who.IsSystem || await access.Has(who, p.SecurableId, Perm.DesignProcess, ct)
+            ? xml
+            : ViewerXmlCache.GetOrAdd(versionId, _ => BpmnParser.ForViewer(xml)); // published versions never change
+
     public async Task<object> InstanceDetail(UserContext who, Guid id, CancellationToken ct)
     {
         var (inst, p, rights) = await Instance(who, id, ct);
         var version = await db.One<(int Version, string Xml)>("select version, bpmn_xml from bpm.process_versions where id = @v", new { v = inst.VersionId }, ct);
+        version.Xml = await XmlFor(who, access, p, inst.VersionId, version.Xml, ct);
         var activity = (await db.Query<(string NodeId, bool Ended, string? Outcome)>("""
             select node_id, ended_at is not null, outcome from bpm.activity_log where instance_id = @id
             """, new { id }, ct)).ToList();
@@ -552,8 +602,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             select x.id, x.node_id, x.error, x.kind, x.created_at, x.resolved_at, x.attempts, u.display_name as resolved_by_name
             from bpm.incidents x left join iam.users u on u.id = x.resolved_by where x.instance_id = @id order by x.created_at desc
             """, new { id }, ct);
-        var tasks = await db.Rows("""
-            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome,
+        var tasks = await db.Rows($"""
+            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome, {OutcomeLabelSql("t", "t.outcome")} as outcome_label,
                    au.display_name as assignee_name, cu.display_name as completed_by_name, ob.display_name as on_behalf_of_name
             from bpm.tasks t left join iam.users au on au.id = t.assignee_id left join iam.users cu on cu.id = t.completed_by left join iam.users ob on ob.id = t.on_behalf_of
             where t.instance_id = @id order by t.created_at

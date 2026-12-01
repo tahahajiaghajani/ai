@@ -270,8 +270,14 @@ public sealed partial class EngineRun
         var node = inst.Model.Node(t.NodeId);
         if (node.IsActivity && !t.IsMiChild && kind is "task" or "service" or "message" or "scope" or "mi" or "call" && !t.D["armed"].B())
         {
+            // armed only when every boundary is: a failure (an incident) leaves nothing half-armed, and the retry arms them all
+            try { await ArmBoundaries(inst, t, node); }
+            catch
+            {
+                await ClearWaits(t);
+                throw;
+            }
             t.D["armed"] = true;
-            await ArmBoundaries(inst, t, node);
         }
     }
 
@@ -320,26 +326,39 @@ public sealed partial class EngineRun
     private async Task CompleteInstance(InstanceState inst, string? reason)
     {
         if (inst.Row.Ended) return;
+        // a called instance's outputs are computed before it is marked completed: a failing mapping leaves the child
+        // open with an incident at its end (fix the variables, retry), not a completed child and a parent waiting forever
+        InstanceState? parent = null;
+        TokenRow? callToken = null;
+        JsonObject? outputs = null;
+        if (inst.Row.ParentInstanceId is { } pid && inst.Row.ParentTokenId is { } ptid)
+        {
+            parent = await Load(pid);
+            if (parent.Tokens.TryGetValue(ptid, out var pt) && pt.Live && pt.WaitKind == "call")
+            {
+                callToken = pt;
+                outputs = Outputs(inst, parent.Model.Node(pt.NodeId));
+            }
+        }
         inst.Row.Status = "completed";
         inst.Row.EndedAt = Now;
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
-        if (inst.Row.ParentInstanceId is { } pid && inst.Row.ParentTokenId is { } ptid)
+        if (parent is not null)
         {
-            var parent = await Load(pid);
-            if (parent.Tokens.TryGetValue(ptid, out var pt) && pt.Live && pt.WaitKind == "call")
+            if (callToken is not null)
             {
-                Outputs(inst, parent, pt, parent.Model.Node(pt.NodeId));
-                pt.Status = "active";
-                pt.WaitKind = null;
-                pt.Dirty = true;
-                Leave(parent, pt);
+                Merge(parent, outputs);
+                callToken.Status = "active";
+                callToken.WaitKind = null;
+                callToken.Dirty = true;
+                Leave(parent, callToken);
             }
             return;
         }
         if (inst.Row.InitiatorId is { } init)
-            await Notify(init, "process.completed", $"پروندهٔ {inst.Row.Number} به پایان رسید", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
+            await Notify(init, "process.completed", $"{ProcessText.Case(inst.Row.Number)} به پایان رسید", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
     }
 
     /// <summary>Ends an instance whose error nobody caught (and the call activities above it).</summary>
@@ -353,7 +372,7 @@ public sealed partial class EngineRun
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
         if (inst.Row.InitiatorId is { } init && inst.Row.ParentInstanceId is null)
-            await Notify(init, "process.failed", $"پروندهٔ {inst.Row.Number} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
+            await Notify(init, "process.failed", $"{ProcessText.Case(inst.Row.Number)} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
     }
 
     /// <summary>Cancels an instance and everything under it (tasks, timers, called instances).</summary>
@@ -518,14 +537,33 @@ public sealed partial class EngineRun
     private async Task EventGateway(InstanceState inst, TokenRow t, FlowNode node)
     {
         await Wait(inst, t, "event");
-        foreach (var fid in node.Outgoing)
+        await ArmEventGateway(inst, t, node, inst.Model, migrating: false);
+    }
+
+    /// <summary>Subscribes to the events behind an event-based gateway. After a migration the gateway's messages and
+    /// signals are subscribed again from the target version, and timers still behind it keep their due time.</summary>
+    internal async Task ArmEventGateway(InstanceState inst, TokenRow t, FlowNode gateway, ProcessModel model, bool migrating)
+    {
+        var targets = gateway.Outgoing.Select(f => model.Node(model.Flow(f).Target)).ToList();
+        var keep = new HashSet<string>();
+        if (migrating)
         {
-            var target = inst.Model.Node(inst.Model.Flow(fid).Target);
+            var timerTargets = targets.Where(x => x.Type != NT.ReceiveTask && x.Event?.Kind == EventKinds.Timer).Select(x => x.Id).ToArray();
+            var gone = (await C.QueryAsync<Guid?>(Tx.Cmd("""
+                update bpm.timers set status = 'cancelled' where token_id = @id and status = 'waiting' and kind = 'event' and not (node_id = any(@timerTargets)) returning job_id
+                """, new { id = t.Id, timerTargets }, Ct))).Where(j => j is not null).Select(j => j!.Value).ToArray();
+            if (gone.Length > 0)
+                await C.ExecuteAsync(Tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where id = any(@gone) and status = 'queued'", new { gone }, Ct));
+            keep = (await C.QueryAsync<string>(Tx.Cmd("select node_id from bpm.timers where token_id = @id and status = 'waiting' and kind = 'event'", new { id = t.Id }, Ct))).ToHashSet();
+            await C.ExecuteAsync(Tx.Cmd("delete from bpm.subscriptions where token_id = @id", new { id = t.Id }, Ct));
+        }
+        foreach (var target in targets)
+        {
             if (target.Type == NT.ReceiveTask)
                 await Subscribe(inst, t, target.Id, "message", target.MessageName ?? "", CorrelationKey(inst, t, target));
             else switch (target.Event?.Kind)
             {
-                case EventKinds.Timer: await CreateTimer(inst, t, target, "event"); break;
+                case EventKinds.Timer: if (!keep.Contains(target.Id)) await CreateTimer(inst, t, target, "event"); break;
                 case EventKinds.Message: await Subscribe(inst, t, target.Id, "message", target.Event.MessageName ?? "", CorrelationKey(inst, t, target)); break;
                 case EventKinds.Signal: await Subscribe(inst, t, target.Id, "signal", target.Event.SignalName ?? "", null); break;
             }
@@ -592,9 +630,10 @@ public sealed partial class EngineRun
         Leave(inst, t);
     }
 
-    private async Task ArmBoundaries(InstanceState inst, TokenRow t, FlowNode node)
+    /// <summary>Arms the boundary events of an activity (of <paramref name="model"/> when a migration re-arms them on the target version).</summary>
+    internal async Task ArmBoundaries(InstanceState inst, TokenRow t, FlowNode node, ProcessModel? model = null)
     {
-        foreach (var b in inst.Model.BoundariesOf(node.Id))
+        foreach (var b in (model ?? inst.Model).BoundariesOf(node.Id))
             switch (b.Event?.Kind)
             {
                 case EventKinds.Timer: await CreateTimer(inst, t, b, "boundary"); break;
@@ -710,36 +749,40 @@ public sealed partial class EngineRun
 
     private async Task MiChildCompleted(InstanceState inst, TokenRow child)
     {
-        Consume(child);
-        if (child.ParentId is not { } bid || !inst.Tokens.TryGetValue(bid, out var body) || !body.Live) return;
+        if (child.ParentId is not { } bid || !inst.Tokens.TryGetValue(bid, out var body) || !body.Live)
+        {
+            Consume(child);
+            return;
+        }
         var node = inst.Model.Node(body.NodeId);
         var mi = node.MultiInstance!;
         var loop = body.L;
         var n = loop["n"].I() ?? 0;
         var completed = (loop["completed"].I() ?? 0) + 1;
         var active = Math.Max(0, (loop["active"].I() ?? 1) - 1);
-        loop["completed"] = completed;
-        loop["active"] = active;
         var outcome = child.D["outcome"].S();
-        if (outcome is not null)
-        {
-            var o = loop["outcomes"] as JsonObject ?? [];
-            o[outcome] = (o[outcome].I() ?? 0) + 1;
-            loop["outcomes"] = o;
-        }
+        var outcomes = loop["outcomes"]?.DeepClone() as JsonObject ?? [];
+        if (outcome is not null) outcomes[outcome] = (outcomes[outcome].I() ?? 0) + 1;
         var index = child.Loop?["index"].I() ?? 0;
-        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
-        if (loop["results"] is not JsonArray results) loop["results"] = results = [];
-        results.Add(new JsonObject { ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(), ["comment"] = child.D["comment"]?.DeepClone() });
-        body.Dirty = true;
 
+        // the completion condition is evaluated before anything is counted: when it fails (an incident on this child,
+        // retried later) the body's counters, outcomes and results must not already include the child
         var done = completed >= n;
         if (!done && !string.IsNullOrWhiteSpace(mi.CompletionCondition))
         {
             var vars = VarsFor(inst, body, ("nrOfInstances", n), ("nrOfCompletedInstances", completed), ("nrOfActiveInstances", active),
-                ("outcomes", loop["outcomes"]?.DeepClone()), ("loopCounter", index));
+                ("outcomes", outcomes.DeepClone()), ("loopCounter", index));
             done = EvalBool(mi.CompletionCondition, vars, $"شرط پایان چندنمونه‌ای «{node.DisplayName}»");
         }
+
+        Consume(child);
+        loop["completed"] = completed;
+        loop["active"] = active;
+        loop["outcomes"] = outcomes;
+        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
+        if (loop["results"] is not JsonArray results) loop["results"] = results = [];
+        results.Add(new JsonObject { ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(), ["comment"] = child.D["comment"]?.DeepClone() });
+        body.Dirty = true;
         if (done)
         {
             foreach (var x in inst.Tokens.Values.Where(x => x.Live && x.ParentId == body.Id).ToList()) await CancelToken(inst, x, "پایان چندنمونه‌ای");
@@ -796,9 +839,7 @@ public sealed partial class EngineRun
                 var target = m?["target"].S();
                 var source = m?["source"].S();
                 if (target is null || source is null) continue;
-                result[target] = JsonVars.IsIdentifier(source) || source.Contains('.') && source.Split('.').All(JsonVars.IsIdentifier)
-                    ? JsonExt.Path(vars, source)?.DeepClone()
-                    : Eval(source, vars, $"ورودی «{target}» در «{node.DisplayName}»")?.DeepClone();
+                result[target] = Mapped(source, vars, $"ورودی «{target}» در «{node.DisplayName}»");
             }
             return result;
         }
@@ -807,10 +848,12 @@ public sealed partial class EngineRun
         return result;
     }
 
-    private void Outputs(InstanceState child, InstanceState parent, TokenRow callToken, FlowNode node)
+    /// <summary>The variables a finished called instance hands back to its parent (computed before anything changes).</summary>
+    private JsonObject Outputs(InstanceState child, FlowNode node)
     {
         var spec = node.Config["outputs"];
-        if (spec.S() == "none") return;
+        var result = new JsonObject();
+        if (spec.S() == "none") return result;
         if (spec is JsonArray list)
         {
             var vars = VarsFor(child, null);
@@ -819,12 +862,16 @@ public sealed partial class EngineRun
                 var target = m?["target"].S();
                 var source = m?["source"].S();
                 if (target is null || source is null) continue;
-                parent.Vars[target] = (JsonVars.IsIdentifier(source) ? JsonExt.Path(vars, source) : Eval(source, vars, $"خروجی «{target}»"))?.DeepClone();
+                result[target] = Mapped(source, vars, $"خروجی «{target}» در «{node.DisplayName}»");
             }
         }
-        else foreach (var (k, v) in child.Vars) if (k != "tasks") parent.Vars[k] = v?.DeepClone();
-        parent.Dirty = true;
+        else foreach (var (k, v) in child.Vars) if (k != "tasks") result[k] = v?.DeepClone();
+        return result;
     }
+
+    /// <summary>A mapping source: a variable or dotted path (missing → empty), else an expression.</summary>
+    private JsonNode? Mapped(string source, IReadOnlyDictionary<string, JsonNode?> vars, string label) =>
+        (source.Split('.').All(JsonVars.IsIdentifier) ? JsonExt.Path(vars, source) : Eval(source, vars, label))?.DeepClone();
 
     // ====================================================================================== instances
     public async Task<InstanceState> CreateInstance(ProcessRow p, Guid versionId, ProcessModel model, Guid? initiator, JsonObject vars, string? businessKey,
@@ -1000,9 +1047,10 @@ public sealed partial class EngineRun
         _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, t.NodeId, ex.Message);
     }
 
-    /// <summary>Raises an incident on a token from outside the agenda (service task out of retries).</summary>
-    public Task RaiseIncident(InstanceState inst, TokenRow t, string message, string kind) =>
-        Incident(inst, t, new EngineFault(message, kind), "service");
+    /// <summary>Raises an incident on a token from outside the agenda: a service task out of retries (phase service: a retry
+    /// calls the service again), or a called instance cancelled by an operator (phase enter: a retry enters the call activity again).</summary>
+    public Task RaiseIncident(InstanceState inst, TokenRow t, string message, string kind, string phase = "service") =>
+        Incident(inst, t, new EngineFault(message, kind), phase);
 
     // ====================================================================================== variables & expressions
     public Dictionary<string, JsonNode?> VarsFor(InstanceState inst, TokenRow? t, params (string Key, JsonNode? Value)[] extra)

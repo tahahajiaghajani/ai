@@ -92,6 +92,17 @@ public sealed class RecordStore(
     public Task<JsonObject?> GetRecordData(Guid recordId, CancellationToken ct = default) =>
         db.One<JsonObject>("select data from forms.records where id = @recordId and deleted_at is null", new { recordId }, ct);
 
+    public async Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return FormValidator.Clone(data);
+        var form = await forms.Get(formId, ct) ?? throw ApiException.NotFound("فرم پیدا نشد.");
+        var current = (await forms.Current(form, ct)).Parsed;
+        var schema = version is { } v && await forms.Version(formId, v, ct) is { } s ? s.Parsed : current;
+        var recordSecurable = recordId is { } rid ? await db.Scalar<Guid?>("select securable_id from forms.records where id = @rid", new { rid }, ct) : null;
+        var perms = await security.RecordPerms(who, form, recordSecurable, ct);
+        return RecordSecurity.ForReader(data, schema, current, perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, ct), []);
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());

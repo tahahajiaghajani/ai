@@ -26,7 +26,9 @@ public sealed class ProcessModule : IModule
         services.AddSingleton<BusinessCalendar>();
         services.AddSingleton<AssignmentResolver>();
         services.AddSingleton<ExternalConnectors>();
-        services.AddHttpClient(ExternalConnectors.HttpClientName, c => c.Timeout = Timeout.InfiniteTimeSpan);
+        // redirects are followed by the connector itself, hop by hop, against the allowed hosts (never by the handler)
+        services.AddHttpClient(ExternalConnectors.HttpClientName, c => c.Timeout = Timeout.InfiniteTimeSpan)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
         services.AddScoped<ProcessEngine>();
         services.AddScoped<ProcessQueries>();
         services.AddScoped<ProcessDefinitions>();

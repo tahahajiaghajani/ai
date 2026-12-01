@@ -163,7 +163,7 @@ public static class Linter
                 if (string.IsNullOrWhiteSpace(n.Script)) Err("script_empty", $"اسکریپت «{name}» خالی است.");
                 else if (n.ScriptFormat is { } f && !f.Equals("javascript", StringComparison.OrdinalIgnoreCase) && !f.Equals("js", StringComparison.OrdinalIgnoreCase))
                     Err("script_format", $"زبان اسکریپت «{name}» باید JavaScript باشد.");
-                else if (expr.SyntaxError("function(){\n" + n.Script + "\n}") is { } se) Err("script_syntax", $"اسکریپت «{name}»: {se}");
+                else if (expr.ScriptSyntaxError(n.Script) is { } se) Err("script_syntax", $"اسکریپت «{name}»: {se}");
                 break;
             case NodeTypes.BusinessRuleTask:
                 if (n.Str("decisionKey") is null) Err("no_decision", $"برای «{name}» جدول تصمیم انتخاب نشده است.");

@@ -221,6 +221,106 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task CallActivityOutputsReadPathsAndAFailingMappingKeepsTheChildRetryable()
+    {
+        var u = await User("callout");
+        var childKey = "cout_" + Guid.NewGuid().ToString("N")[..6];
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.Script("calc", "vars.score = 7;")}}{{B.End()}}{{B.Flows("start", "calc", "end")}}"""), childKey);
+        // a dotted path to a variable the child never set reads as empty, like the inputs do
+        var paths = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey, new { outputs = new[] { new { source = "decision.approved", target = "approved" }, new { source = "score", target = "score" } } })}}
+            {{B.User("after", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r1 = await app.Start(paths, u);
+        Assert.NotNull(await app.OneTask(r1.InstanceId, "after"));
+        Assert.Equal(7, (await app.Instance(r1.InstanceId)).Variables["score"]!.GetValue<int>());
+
+        // an expression that fails: the child stays open with an incident (not completed with the parent waiting forever)
+        var failing = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey, new { outputs = new[] { new { source = "bonus + score", target = "total" } } })}}
+            {{B.User("after", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r2 = await app.Start(failing, u);
+        var child = await app.Database.Db.Scalar<Guid>("select id from bpm.instances where parent_instance_id = @id", new { id = r2.InstanceId });
+        Assert.Equal("active", (await app.Instance(child)).Status);
+        Assert.Single(await app.Incidents(child));
+        Assert.Contains("call", (await app.Instance(r2.InstanceId)).CurrentNodes);
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.SetVariables(admin, child, new JsonObject { ["bonus"] = 3 }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, child, null, default)));
+        Assert.Equal("completed", (await app.Instance(child)).Status);
+        Assert.NotNull(await app.OneTask(r2.InstanceId, "after"));
+        Assert.Equal(10, (await app.Instance(r2.InstanceId)).Variables["total"]!.GetValue<int>());
+    }
+
+    [DbFact]
+    public async Task AUserTaskWhoseBoundaryCannotBeArmedIsNotLeftBehind()
+    {
+        var u = await User("arm");
+        var name = "cust-cancel-" + Guid.NewGuid().ToString("N")[..6];
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("approve", B.UserTask(u), "تأیید")}}
+            <bpmn:boundaryEvent id="cancel" attachedToRef="approve" cancelActivity="true">{{B.Ext(new { correlationKey = "customerId" })}}<bpmn:messageEventDefinition messageRef="m_c"/></bpmn:boundaryEvent>
+            {{B.End()}}{{B.End("cancelled", "انصراف مشتری")}}{{B.Flows("start", "approve", "end")}}{{B.Flows("cancel", "cancelled")}}
+            """, defs: B.Message("m_c", name)));
+        var r = await app.Start(p, u); // customerId is not set: the boundary cannot subscribe
+        Assert.Single(await app.Incidents(r.InstanceId));
+        Assert.Empty(await app.OpenTasks(r.InstanceId)); // no task the approver could complete without moving the case
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.SetVariables(admin, r.InstanceId, new JsonObject { ["customerId"] = "C-42" }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+        Assert.Single(await app.OpenTasks(r.InstanceId));
+        var delivered = await app.Engine(e => e.CorrelateMessage(UserContext.System(), name, "C-42", null, null, default));
+        Assert.Equal("delivered", delivered.Status); // the boundary is armed after the retry
+        Assert.Equal("انصراف مشتری", (await app.Instance(r.InstanceId)).EndReason);
+    }
+
+    [DbFact]
+    public async Task ATimerStartRunTwiceStartsOneCase()
+    {
+        var u = await User("tstart");
+        var p = await app.Deploy(B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:timerEventDefinition><bpmn:timeCycle>R3/PT1H</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent>
+            {{B.User("report", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "report", "end")}}
+            """));
+        var pid = p.Id.ToString();
+        Task<long> Cases() => app.Database.Db.Scalar<long>("select count(*) from bpm.instances where process_id = @id", new { id = p.Id });
+        Task<long> Queued() => app.Database.Db.Scalar<long>("select count(*) from core.jobs where kind = 'bpm.timer.start' and status = 'queued' and payload->>'processId' = @pid", new { pid });
+        Assert.Equal(1, await Queued());
+        await app.RunJobs(TimeSpan.FromMinutes(61));
+        Assert.Equal(1, await Cases());
+        Assert.Equal(1, await Queued()); // the next occurrence
+        // the job's finish was lost (a restart): it is queued again and runs a second time
+        var job = await app.Database.Db.Scalar<Guid>("select id from core.jobs where kind = 'bpm.timer.start' and status = 'done' and payload->>'processId' = @pid", new { pid });
+        await app.Database.Db.Exec("update core.jobs set status = 'queued', finished_at = null where id = @job", new { job });
+        await app.RunJobs(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, await Cases()); // the occurrence that already has its case starts no second one
+        Assert.Equal(1, await Queued()); // nor a second chain of occurrences
+    }
+
+    [DbFact]
+    public async Task RetryingACancelledCallStartsTheCalledProcessAgain()
+    {
+        var u = await User("recall");
+        var childKey = "rc_" + Guid.NewGuid().ToString("N")[..6];
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("approve", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "approve", "end")}}"""), childKey);
+        var parent = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey)}}{{B.User("after", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r = await app.Start(parent, u);
+        var first = await app.OneTask(r.InstanceId, "approve");
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.Cancel(admin, first.InstanceId, "اشتباهی", default));
+        Assert.Single(await app.Incidents(r.InstanceId)); // the caller learns about it
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+        Assert.Equal(0, await app.QueuedEngineJobs("bpm.service")); // not treated as a service task
+        var again = await app.OneTask(r.InstanceId, "approve");
+        Assert.NotEqual(first.InstanceId, again.InstanceId);
+        await app.Complete(u, again.Id);
+        Assert.NotNull(await app.OneTask(r.InstanceId, "after"));
+    }
+
+    [DbFact]
     public async Task ParallelMultiInstanceCompletesWithTwoOfThreeApprovals()
     {
         var a = await User("mi_a");
@@ -260,6 +360,44 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Empty(await app.OpenTasks(r2.InstanceId));
         Assert.Equal("cancelled", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = t2.Single(t => t.AssigneeId == c).Id }));
         Assert.Equal("completed", (await app.Instance(r2.InstanceId)).Status);
+    }
+
+    [DbFact]
+    public async Task AFailingCompletionConditionCountsTheChildOnceWhenRetried()
+    {
+        var a = await User("mic_a");
+        var b = await User("mic_b");
+        var c = await User("mic_c");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("vote", new { assignment = new { rule = "variable", variable = "member" }, approval = true,
+                multiInstance = new { collection = "committee", elementVariable = "member", outputCollection = "votes" } },
+                "رأی", B.Mi(false, null, "nrOfCompletedInstances >= requiredApprovals"))}}
+            {{B.End()}}{{B.Flows("start", "vote", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, await User("mic_init"), new { committee = new[] { a.ToString(), b.ToString(), c.ToString() } });
+        var tasks = await app.OpenTasks(r.InstanceId);
+        // requiredApprovals is not set: the condition fails and the vote waits as an incident
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        Assert.Single(await app.Incidents(r.InstanceId));
+        Task<JsonObject> Loop() => app.Database.Db.Scalar<string>("select loop::text from bpm.tokens where instance_id = @id and node_id = 'vote' and loop->>'child' is null",
+            new { id = r.InstanceId }).ContinueWith(x => JsonNode.Parse(x.Result ?? "{}")!.AsObject());
+        Assert.Equal(0, (await Loop())["completed"]!.GetValue<int>()); // nothing counted while the step failed
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.SetVariables(admin, r.InstanceId, new JsonObject { ["requiredApprovals"] = 3 }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+        var loop = await Loop();
+        Assert.Equal(1, loop["completed"]!.GetValue<int>());
+        Assert.Equal(1, loop["outcomes"]!["approve"]!.GetValue<int>());
+        Assert.Single(loop["results"]!.AsArray());
+        // 3 of 3 needs three real approvals: after the second, the third is still open
+        await app.Complete(b, tasks.Single(t => t.AssigneeId == b).Id, "approve");
+        Assert.Equal(c, Assert.Single(await app.OpenTasks(r.InstanceId)).AssigneeId);
+        await app.Complete(c, tasks.Single(t => t.AssigneeId == c).Id, "approve");
+        var inst = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", inst.Status);
+        Assert.Equal(3, inst.Variables["votes"]!.AsArray().Select(v => v!["index"]!.GetValue<int>()).Distinct().Count());
     }
 
     [DbFact]
@@ -308,6 +446,31 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(2_010_000_000, vars["amount"]!.GetValue<long>());
         Assert.True(vars["prepared"]!.GetValue<bool>());
         Assert.Equal("region", vars["level"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task SpreadOutputsSetsTheOutputColumnOfASingleOutputTable()
+    {
+        var u = await User("spread");
+        var key = "spread-" + u.ToString("N")[..6];
+        await app.WithScope(async sp =>
+        {
+            await sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>().CreateDecision(ProcessTestApp.Ctx(await app.AdminId()),
+                new Raval.Modules.Bpm.Api.DecisionInput(Raval.Core.Seed.Seeder.DefaultWorkspaceId, key, "ماتریس اختیارات تسهیلات", null, DmnTests.AuthorityMatrix().ToJson(), null), default);
+            return true;
+        });
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}
+            {{B.Rule("authority", new { decisionKey = key, resultVariable = "approval", spreadOutputs = true })}}
+            {{B.Service("again", new { connector = new { type = "dmn", decisionKey = key, resultVariable = "approval2", spreadOutputs = true } })}}
+            {{B.User("check", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "authority", "again", "check", "end")}}
+            """));
+        var r = await app.Start(p, u, new { amount = 600_000_000, product = "خودرو" });
+        var vars = (await app.Instance(r.InstanceId)).Variables;
+        Assert.Equal("region", vars["approval"]!.GetValue<string>());
+        Assert.Equal("region", vars["approval2"]!.GetValue<string>());
+        Assert.Equal("region", vars["level"]!.GetValue<string>()); // the output column, so gateways can test level
     }
 
     [DbFact]
@@ -434,6 +597,31 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Empty(await app.Incidents(broken.InstanceId));
         await app.RunJobs(TimeSpan.FromMinutes(1));
         Assert.Single(await app.Incidents(broken.InstanceId));
+    }
+
+    [DbFact]
+    public async Task AnUnexpectedConnectorFailureBecomesARetryableIncident()
+    {
+        var u = await User("svcerr");
+        app.Ai.Responder = _ => throw new InvalidOperationException("model server crashed");
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.Service("ask", new { connector = new { type = "ai", prompt = "خلاصهٔ پرونده", resultVariable = "summary", retries = 1 } })}}
+                {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "ask", "next", "end")}}
+                """));
+            var r = await app.Start(p, u);
+            await app.RunJobs(); // not a dead job: an incident the monitor can retry
+            var incident = Assert.Single(await app.Incidents(r.InstanceId));
+            Assert.Equal("ask", incident.Node);
+            app.Ai.Responder = _ => "پرونده کامل است.";
+            var admin = ProcessTestApp.Ctx(await app.AdminId());
+            Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+            await app.RunJobs();
+            Assert.NotNull(await app.OneTask(r.InstanceId, "next"));
+            Assert.Equal("پرونده کامل است.", (await app.Instance(r.InstanceId)).Variables["summary"]!.GetValue<string>());
+        }
+        finally { app.Ai.Responder = null; }
     }
 
     [DbFact]

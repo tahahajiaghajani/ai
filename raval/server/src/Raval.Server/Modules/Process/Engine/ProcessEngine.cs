@@ -213,7 +213,8 @@ public sealed partial class ProcessEngine(
         await db.Scalar<Guid?>("select instance_id from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
 
     // ====================================================================================== start
-    public async Task<StartResult> Start(UserContext who, ProcessRow p, StartInput input, CancellationToken ct)
+    /// <param name="alongside">Work committed in the same transaction as the new case (it gets the case id; throwing rolls the start back).</param>
+    public async Task<StartResult> Start(UserContext who, ProcessRow p, StartInput input, CancellationToken ct, Func<EngineRun, Guid, Task>? alongside = null)
     {
         if (p.CurrentVersion is null || p.Status != "published") throw ApiException.BadRequest("این فرایند هنوز منتشر نشده است.");
         if (p.DeletedAt is not null) throw ApiException.NotFound("فرایند پیدا نشد.");
@@ -234,8 +235,9 @@ public sealed partial class ProcessEngine(
             {
                 var def = await forms.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
                     ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.");
-                var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), forms.Fields(def.Schema));
-                var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, data,
+                var fields = forms.Fields(def.Schema);
+                var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
+                var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
                     new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true), ct);
                 recordId = saved.RecordId;
                 foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
@@ -247,6 +249,7 @@ public sealed partial class ProcessEngine(
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
                 await run.C.ExecuteAsync(run.Tx.Cmd("delete from bpm.drafts where id = @draft and user_id = @me", new { draft, me }, ct));
+            if (alongside is not null) await alongside(run, instanceId);
             await audit.Write(who, "process.started", "instance", instanceId.ToString(), new { process = p.Key, number = inst.Row.Number }, p.WorkspaceId, run.Tx, ct);
             return inst.Row.Number;
         }, ct);
@@ -305,13 +308,22 @@ public sealed partial class ProcessEngine(
         if (task.Status != "open") throw ApiException.Conflict("این کار قبلاً انجام یا لغو شده است.", "done");
     }
 
-    /// <summary>Maker-checker: the initiator and performers of exclusive steps may not complete an approval step.</summary>
+    public const string MakerCheckerMessage = "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند یا آن را به دیگری بسپارد.";
+
+    internal static ApiException MakerCheckerError() => new(403, "maker_checker", MakerCheckerMessage);
+
+    /// <summary>Maker-checker: the initiator and performers of exclusive steps (and anyone acting for them) may not hold an approval step.</summary>
+    internal async Task<bool> MakerCheckerExcludes(EngineRun run, InstanceState inst, TaskRow task, Acting acting, CancellationToken ct)
+    {
+        if (!task.Approval || !(await settings.Get<SecuritySettings>(ct)).MakerChecker) return false;
+        var excluded = await run.ExcludedUsers(inst);
+        return excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b);
+    }
+
+    /// <summary>Maker-checker: the initiator and performers of exclusive steps may not complete, claim or route an approval step.</summary>
     internal async Task DemandMakerChecker(EngineRun run, InstanceState inst, TaskRow task, Acting acting, CancellationToken ct)
     {
-        if (!task.Approval || !(await settings.Get<SecuritySettings>(ct)).MakerChecker) return;
-        var excluded = await run.ExcludedUsers(inst);
-        if (excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b))
-            throw new ApiException(403, "maker_checker", "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند.");
+        if (await MakerCheckerExcludes(run, inst, task, acting, ct)) throw MakerCheckerError();
     }
 
     internal async Task<bool> MakerCheckerBlocks(EngineRun run, InstanceState inst, TaskRow task, Guid user, CancellationToken ct) =>
@@ -325,6 +337,50 @@ public sealed partial class ProcessEngine(
         if (defaultState is not null && fields is not null)
             foreach (var f in fields) result.TryAdd(f.Key, defaultState);
         return result.Count == 0 ? null : result;
+    }
+
+    /// <summary>
+    /// What a person's form data may change in this step: read-only and hidden fields are dropped, and fields of type
+    /// hidden only pass when the step makes them editable — the engine saves with SkipPermissionCheck, which the forms
+    /// module treats as trusted (it would accept a hidden field from the engine, not from a person).
+    /// </summary>
+    public static JsonObject Writable(JsonObject data, IReadOnlyList<FormField> fields, IReadOnlyDictionary<string, string>? states)
+    {
+        var hiddenType = fields.Where(f => f.Type == "hidden").Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+        var result = new JsonObject();
+        foreach (var (k, v) in data)
+        {
+            var st = states?.GetValueOrDefault(k);
+            if (st is "readonly" or "hidden") continue;
+            if (hiddenType.Contains(k) && st is not ("editable" or "required")) continue;
+            result[k] = v?.DeepClone();
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The task page shows a person the form data through <see cref="IFormRecords.ForReader"/> (masked without
+    /// ViewSensitive); what comes back unchanged from that view is the real value, never the mask — also for a new record
+    /// prefilled from the case variables, where the forms module has no stored value to recognise a mask against.
+    /// </summary>
+    private static async Task<JsonObject> Unmasked(IFormRecords forms, UserContext who, FormDefinition def, Guid? recordId, InstanceState inst,
+        IReadOnlyList<FormField> fields, JsonObject data, CancellationToken ct)
+    {
+        if (who.IsSystem || data.Count == 0) return data;
+        var source = recordId is { } rid ? await forms.GetRecordData(rid, ct) : null;
+        if (source is null)
+        {
+            source = [];
+            foreach (var (k, v) in inst.Vars)
+                if (fields.Any(f => f.Key == k)) source[k] = v?.DeepClone();
+        }
+        var shown = await forms.ForReader(who, def.Id, def.Version, recordId, source, ct);
+        var result = (JsonObject)data.DeepClone();
+        foreach (var (k, v) in data)
+            if (source.TryGetPropertyValue(k, out var real) && shown.TryGetPropertyValue(k, out var masked)
+                && !JsonNode.DeepEquals(masked, real) && JsonNode.DeepEquals(v, masked))
+                result[k] = real?.DeepClone();
+        return result;
     }
 
     /// <summary>Field states for an API response (a JsonObject keeps field keys exactly as written).</summary>
@@ -356,9 +412,12 @@ public sealed partial class ProcessEngine(
         if (Forms is { } forms && task.FormId is { } formId)
         {
             var def = await forms.GetForm(formId, task.FormVersion, ct) ?? throw ApiException.BadRequest("فرم این کار پیدا نشد.");
-            var states = EffectiveStates(task.FieldStates, defaultState, forms.Fields(def.Schema));
+            var fields = forms.Fields(def.Schema);
+            var states = EffectiveStates(task.FieldStates, defaultState, fields);
             var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
-            var saved = await forms.Save(run.Tx, who, formId, def.Version, target, data, new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
+            data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
+            var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
+                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 inst.Row.RecordId = saved.RecordId;
@@ -621,15 +680,15 @@ public sealed partial class ProcessEngine(
             {
                 case "warn":
                     if (task.SlaStatus == Sla.OnTrack) await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", $"پروندهٔ {inst.Row.Number}", link);
+                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", ProcessText.Case(inst.Row.Number), link);
                     break;
                 case "due":
                     await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", $"پروندهٔ {inst.Row.Number}", link);
+                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", ProcessText.Case(inst.Row.Number), link);
                     break;
                 case "remind":
                 {
-                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", $"پروندهٔ {inst.Row.Number}", link);
+                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", ProcessText.Case(inst.Row.Number), link);
                     var index = payload["index"].I() ?? 0;
                     var left = payload["left"].I() ?? 0;
                     if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
@@ -695,12 +754,12 @@ public sealed partial class ProcessEngine(
                     """, new { id = task.Id, target, now = run.Now }, ct));
                 await run.Participant(inst.Row.Id, target, "assignee");
                 if (task.AssigneeId is { } old) run.Affected.Add(old);
-                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"پروندهٔ {inst.Row.Number} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}");
+                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}");
             }
         }
         if (action != "reassign")
             foreach (var t in targets)
-                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"پروندهٔ {inst.Row.Number} از مهلت گذشته است.", $"/tasks/{task.Id}");
+                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} از مهلت گذشته است.", $"/tasks/{task.Id}");
         await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, targets.Count > 0 ? targets[0] : null, null,
             new JsonObject { ["action"] = action, ["level"] = index + 1 });
     }
@@ -737,8 +796,15 @@ public sealed partial class ProcessEngine(
         }
     }
 
-    public async Task<JobOutcome> TimerStartJob(JsonObject payload, CancellationToken ct)
+    private sealed class OccurrenceStarted : Exception;
+
+    /// <summary>
+    /// One occurrence of a timer start event: its case, the job's record of that case and the next occurrence commit in one
+    /// transaction. A job runs at least once — a run after that commit (a lost finish, a restart) starts nothing again.
+    /// </summary>
+    public async Task<JobOutcome> TimerStartJob(Guid jobId, JsonObject payload, CancellationToken ct)
     {
+        if (payload["instanceId"].G() is { } started) return JobOutcome.Done(new JsonObject { ["instanceId"] = started.ToString(), ["result"] = "already started" });
         var processId = payload["processId"].G() ?? Guid.Empty;
         var versionId = payload["versionId"].G() ?? Guid.Empty;
         var nodeId = payload["nodeId"].S() ?? "";
@@ -746,21 +812,27 @@ public sealed partial class ProcessEngine(
         if (p is null || p.DeletedAt is not null || p.Status != "published") return JobOutcome.Done(new JsonObject { ["result"] = "process gone" });
         var current = await db.Scalar<Guid?>("select id from bpm.process_versions where process_id = @processId and version = @v", new { processId, v = p.CurrentVersion }, ct);
         if (current != versionId) return JobOutcome.Done(new JsonObject { ["result"] = "superseded" });
-        var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct);
-        // the next occurrence
         var cycle = payload["cycle"].S();
-        if (cycle is not null)
+        try
         {
-            var cal = await calendar.Snapshot(ct);
-            var model = await models.Get(versionId, ct: ct);
-            var def = model.Node(nodeId).Event!.Timer!;
-            var (due, remaining) = cycle.StartsWith("cron:")
-                ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, clock.UtcNow, cal)
-                : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, clock.UtcNow, cal);
-            if (due is not null)
-                await db.Tx(async (_, tx) =>
-                    await Enqueue(tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct), ct);
+            var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct, async (run, instanceId) =>
+            {
+                var marked = await run.C.ExecuteAsync(run.Tx.Cmd("""
+                    update core.jobs set payload = payload || jsonb_build_object('instanceId', @instanceId::text) where id = @jobId and not jsonb_exists(payload, 'instanceId')
+                    """, new { jobId, instanceId }, ct));
+                if (marked == 0) throw new OccurrenceStarted(); // another run of this job committed its case meanwhile
+                if (cycle is null) return;
+                var cal = await calendar.Snapshot(ct);
+                var model = await models.Get(versionId, run.Tx, ct);
+                var def = model.Node(nodeId).Event!.Timer!;
+                var (due, remaining) = cycle.StartsWith("cron:")
+                    ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, run.Now, cal)
+                    : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, run.Now, cal);
+                if (due is not null)
+                    await Enqueue(run.Tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct);
+            });
+            return JobOutcome.Done(new JsonObject { ["instanceId"] = r.InstanceId.ToString() });
         }
-        return JobOutcome.Done(new JsonObject { ["instanceId"] = r.InstanceId.ToString() });
+        catch (OccurrenceStarted) { return JobOutcome.Done(new JsonObject { ["result"] = "already started" }); }
     }
 }

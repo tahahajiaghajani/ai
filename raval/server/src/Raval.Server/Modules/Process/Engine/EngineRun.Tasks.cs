@@ -97,8 +97,9 @@ public sealed partial class EngineRun
             DelegatedFrom = assignment.DelegatedFrom, FieldStates = node.Obj("fieldStates")?.DeepClone() as JsonObject, Config = config,
             ReturnInfo = t.D["returnInfo"]?.DeepClone() as JsonObject, Approval = approval,
         };
-        await InsertTask(task);
+        // the boundaries first: when one cannot be armed (an incident) no task is left open in anyone's kartable
         await Wait(inst, t, "task");
+        await InsertTask(task);
         t.D.Remove("forceAssignee");
         t.D.Remove("forceNote");
         t.D.Remove("returnInfo");
@@ -130,7 +131,7 @@ public sealed partial class EngineRun
     public async Task Announce(InstanceState inst, TaskRow task)
     {
         var link = $"/tasks/{task.Id}";
-        var body = $"{inst.Process.Name} · پروندهٔ {inst.Row.Number}";
+        var body = $"{inst.Process.Name} · {ProcessText.Case(inst.Row.Number)}";
         if (task.DelegatedFrom is { } from)
         {
             var fromName = await C.ExecuteScalarAsync<string?>(Tx.Cmd("select display_name from iam.users where id = @from", new { from }, Ct));
@@ -153,26 +154,98 @@ public sealed partial class EngineRun
     }
 
     // ------------------------------------------------------------------------------------------ SLA
-    public async Task ScheduleSla(TaskRow task)
+    private static bool BusinessTime(TaskRow task) => task.Config?["businessTime"] is null || task.Config["businessTime"].B();
+
+    /// <summary>Whether a reminder/escalation counts working time (its own setting, else the task's).</summary>
+    private static bool BusinessTime(TaskRow task, string list, int index) =>
+        task.Config?[list] is JsonArray a && index < a.Count && a[index]?["businessTime"] is { } b ? b.B() : BusinessTime(task);
+
+    /// <summary>Plans the warning, due, reminder and escalation jobs of a new task. <paramref name="skipFired"/> (a task paused
+    /// before pauses parked its jobs) leaves out what already happened.</summary>
+    public async Task ScheduleSla(TaskRow task, bool skipFired = false)
     {
-        if (task.WarnAt is { } w) await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "warn" }, w, $"bpm:sla:{task.Id}:warn", Ct);
-        if (task.DueAt is { } d) await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "due" }, d, $"bpm:sla:{task.Id}:due", Ct);
+        var fired = skipFired
+            ? (await C.QueryAsync<string>(Tx.Cmd("select dedupe_key from core.jobs where kind = 'bpm.sla' and status = 'done' and dedupe_key like @p",
+                new { p = $"bpm:sla:{task.Id}:%" }, Ct))).ToHashSet()
+            : [];
+        async Task Plan(object payload, DateTime at, string key)
+        {
+            if (!fired.Contains(key)) await _e.Enqueue(Tx, "bpm.sla", payload, at, key, Ct);
+        }
+        if (task.WarnAt is { } w) await Plan(new { taskId = task.Id, kind = "warn" }, w, $"bpm:sla:{task.Id}:warn");
+        if (task.DueAt is { } d) await Plan(new { taskId = task.Id, kind = "due" }, d, $"bpm:sla:{task.Id}:due");
         var cal = await _e.Calendar.Snapshot(Ct);
-        var business = task.Config?["businessTime"] is null || task.Config["businessTime"].B();
         if (task.Config?["reminders"] is JsonArray reminders)
             for (var i = 0; i < reminders.Count; i++)
                 if (reminders[i] is JsonObject r && IsoDuration.TryParse(r["after"].S(), out var after))
-                    await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "remind", index = i, left = Math.Max(0, (r["times"].I() ?? 1) - 1) },
-                        cal.Add(task.CreatedAt, after, r["businessTime"] is null ? business : r["businessTime"].B()), $"bpm:sla:{task.Id}:remind{i}:{Math.Max(0, (r["times"].I() ?? 1) - 1)}", Ct);
+                    await Plan(new { taskId = task.Id, kind = "remind", index = i, left = Math.Max(0, (r["times"].I() ?? 1) - 1) },
+                        cal.Add(task.CreatedAt, after, BusinessTime(task, "reminders", i)), $"bpm:sla:{task.Id}:remind{i}:{Math.Max(0, (r["times"].I() ?? 1) - 1)}");
         if (task.Config?["escalations"] is JsonArray escalations)
             for (var i = 0; i < escalations.Count; i++)
             {
                 if (escalations[i] is not JsonObject e) continue;
-                DateTime? at = IsoDuration.TryParse(e["after"].S(), out var after)
-                    ? cal.Add(task.CreatedAt, after, e["businessTime"] is null ? business : e["businessTime"].B())
-                    : task.DueAt;
-                if (at is { } when) await _e.Enqueue(Tx, "bpm.sla", new { taskId = task.Id, kind = "escalate", index = i }, when, $"bpm:sla:{task.Id}:esc{i}", Ct);
+                DateTime? at = IsoDuration.TryParse(e["after"].S(), out var after) ? cal.Add(task.CreatedAt, after, BusinessTime(task, "escalations", i)) : task.DueAt;
+                if (at is { } when) await Plan(new { taskId = task.Id, kind = "escalate", index = i }, when, $"bpm:sla:{task.Id}:esc{i}");
             }
+    }
+
+    /// <summary>
+    /// Stops a task's SLA (awaiting information, the case suspended): the jobs still to come are withdrawn and kept on the
+    /// task (config.slaParked) with their times, so a resume brings back exactly those — nothing that already happened.
+    /// </summary>
+    internal async Task ParkSla(TaskRow task)
+    {
+        var parked = (await C.QueryAsync<(string Payload, DateTime RunAt, string Key)>(Tx.Cmd("""
+            update core.jobs set status = 'cancelled', finished_at = now() where status = 'queued' and dedupe_key like @p
+            returning payload::text, run_at, dedupe_key
+            """, new { p = $"bpm:sla:{task.Id}:%" }, Ct))).ToList();
+        var list = new JsonArray(parked.Select(j => (JsonNode?)new JsonObject
+        {
+            ["payload"] = JsonNode.Parse(j.Payload), ["runAt"] = DateTime.SpecifyKind(j.RunAt, DateTimeKind.Utc).ToString("O"), ["key"] = j.Key,
+        }).ToArray());
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.tasks set config = coalesce(config, '{}'::jsonb) || jsonb_build_object('slaParked', coalesce(config->'slaParked', '[]'::jsonb) || @list::jsonb), updated_at = now()
+            where id = @id
+            """, new { id = task.Id, list = list.ToJsonString() }, Ct));
+    }
+
+    /// <summary>
+    /// Brings back the jobs a pause parked: warning and due at the task's (possibly moved) times; reminders and escalations
+    /// moved by the paused time (<paramref name="pausedAt"/>: awaiting information stops the clock) or at their own time
+    /// (a suspended case: what came due fires now). A task paused before jobs were parked is planned again without what fired.
+    /// </summary>
+    internal async Task ResumeSla(TaskRow task, DateTime? pausedAt)
+    {
+        if (task.Config?["slaParked"] is not JsonArray parked)
+        {
+            await ScheduleSla(task, skipFired: true);
+            return;
+        }
+        await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set config = config - 'slaParked', updated_at = now() where id = @id", new { id = task.Id }, Ct));
+        task.Config.Remove("slaParked");
+        var cal = await _e.Calendar.Snapshot(Ct);
+        foreach (var j in parked.OfType<JsonObject>())
+        {
+            if (j["payload"] is not JsonObject payload || j["key"].S() is not { } key
+                || !DateTime.TryParse(j["runAt"].S(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var runAt)) continue;
+            var index = payload["index"].I() ?? 0;
+            DateTime? at = payload["kind"].S() switch
+            {
+                "warn" => task.WarnAt,
+                "due" => task.DueAt,
+                "escalate" when task.Config?["escalations"] is JsonArray es && index < es.Count && !IsoDuration.TryParse(es[index]?["after"].S(), out _) => task.DueAt,
+                var kind => pausedAt is { } p ? Shifted(cal, runAt.ToUniversalTime(), p, BusinessTime(task, kind == "remind" ? "reminders" : "escalations", index)) : runAt,
+            };
+            if (at is { } when) await _e.Enqueue(Tx, "bpm.sla", payload.DeepClone(), when < Now ? Now : when, key, Ct);
+        }
+    }
+
+    /// <summary>A time planned before a pause, moved by the paused time (working time when the event counts working time).</summary>
+    private DateTime Shifted(CalendarSnapshot cal, DateTime at, DateTime pausedAt, bool business)
+    {
+        var left = business ? cal.Between(pausedAt, at) : at - pausedAt;
+        if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+        return business ? cal.AddWorking(Now, left) : Now + left;
     }
 
     private async Task CancelTasksOf(TokenRow t, string reason)
@@ -246,6 +319,13 @@ public sealed partial class EngineRun
             """, new { id = Guid.CreateVersion7(), taskId, instanceId, action, actor, onBehalfOf, target, note, data = new Jsonb(data), now = Now }, Ct));
 
     // ------------------------------------------------------------------------------------------ return («برگشت»)
+    /// <summary>The step before a task (@i instance, @created the task's creation, @id the task): node and who did it.</summary>
+    public const string PreviousStepSql = """
+        select node_id, coalesce(on_behalf_of, completed_by) from bpm.tasks
+        where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and created_at <= @created and id <> @id
+        order by completed_at desc limit 1
+        """;
+
     /// <summary>Sends the case back to the step before this one (to the person who did it).</summary>
     public async Task ReturnToPrevious(InstanceState inst, TaskRow task, Guid actor, string reason)
     {
@@ -253,13 +333,11 @@ public sealed partial class EngineRun
         var node = inst.Model.Node(task.NodeId);
         if (token.IsMiChild || inst.LiveIn(token.ParentId).Any(x => x.Id != token.Id))
             throw ApiException.Conflict("در مسیرهای موازی یا چندنمونه‌ای برگشت به مرحلهٔ قبل ممکن نیست؛ به آغازگر برگردانید یا ارجاع دهید.");
-        var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd("""
-            select node_id, coalesce(on_behalf_of, completed_by) from bpm.tasks
-            where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and created_at <= @created and id <> @id
-            order by completed_at desc limit 1
-            """, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
+        var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd(PreviousStepSql, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
         if (p.NodeId is null || p.By is null || !inst.Model.Nodes.TryGetValue(p.NodeId, out var prevNode) || prevNode.Scope != node.Scope)
             throw ApiException.BadRequest("مرحلهٔ قبلی برای برگشت پیدا نشد؛ پرونده را به آغازگر برگردانید.");
+        if (!inst.Model.CanReturn(p.NodeId, node.Id))
+            throw ApiException.Conflict($"«{prevNode.DisplayName}» در شاخه‌ای موازی است که پیش‌تر به هم پیوسته است و برگشت به آن پرونده را متوقف می‌کند؛ پرونده را به آغازگر برگردانید یا ارجاع دهید.");
         await CloseReturned(inst, task, actor, reason, "previous");
         await ClearWaits(token);
         await LogEnd(token, "returned", actor);
@@ -286,11 +364,12 @@ public sealed partial class EngineRun
         var (formId, formVersion, formKey, _) = caseKey is null
             ? ((Guid?)null, (int?)null, (string?)null, "none")
             : await ResolveTaskForm(inst, node, new JsonObject { ["key"] = caseKey, ["mode"] = "case" });
+        var (states, defaultState) = caseKey is null ? (null, null) : await InitiatorStates(inst, caseKey);
         var rework = new TaskRow
         {
             Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, TokenId = token.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id,
             Name = $"اصلاح و ارسال دوباره: {inst.Process.Name}", Description = reason, Kind = "rework", FormId = formId, FormVersion = formVersion,
-            FormKey = formKey, RecordId = inst.Row.RecordId, AssigneeId = initiator, CreatedAt = Now, Priority = task.Priority,
+            FormKey = formKey, RecordId = inst.Row.RecordId, AssigneeId = initiator, CreatedAt = Now, Priority = task.Priority, FieldStates = states,
             Config = new JsonObject
             {
                 ["outcomes"] = new JsonArray(
@@ -298,11 +377,30 @@ public sealed partial class EngineRun
                     new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف از درخواست", ["type"] = "negative" }),
                 ["actions"] = new JsonArray("comment", "attach"),
                 ["formMode"] = "case",
+                ["defaultFieldState"] = defaultState,
             },
             ReturnInfo = await ReturnInfo(actor, reason, node.DisplayName),
         };
         await InsertTask(rework);
         await Announce(inst, rework);
+    }
+
+    /// <summary>
+    /// The field states the initiator had where the case record was filled in — the start event with the case form, else
+    /// the step that first saved it — so a correction never opens fields later steps decided (limits, grades, opinions).
+    /// </summary>
+    private async Task<(JsonObject? States, string? Default)> InitiatorStates(InstanceState inst, string caseKey)
+    {
+        var node = inst.Model.NoneStarts(null).FirstOrDefault(n => n.Obj("form")?["key"].S() == caseKey);
+        if (node is null)
+        {
+            var nodeId = await C.ExecuteScalarAsync<string?>(Tx.Cmd("""
+                select node_id from bpm.tasks where instance_id = @i and form_key = @caseKey and status = 'completed' and kind in ('user', 'approval', 'manual')
+                order by completed_at, id limit 1
+                """, new { i = inst.Row.Id, caseKey }, Ct));
+            node = nodeId is null ? null : inst.Model.Nodes.GetValueOrDefault(nodeId);
+        }
+        return (node?.Obj("fieldStates")?.DeepClone() as JsonObject, node?.Str("defaultFieldState"));
     }
 
     /// <summary>The initiator resubmitted or withdrew a returned case.</summary>
@@ -312,7 +410,10 @@ public sealed partial class EngineRun
         if (token is null) return;
         if (outcome == "withdraw")
         {
-            await CancelInstance(inst, "انصراف آغازگر");
+            // the initiator withdraws the request: the whole case ends, also when the return came from a called process
+            // (cancelling only the child would leave the caller waiting at its call activity forever)
+            var root = inst.Row.RootInstanceId is { } rid && rid != inst.Row.Id ? await Load(rid) : inst;
+            await CancelInstance(root, "انصراف آغازگر");
             return;
         }
         if (token.D["returner"].G() is { } returner)
@@ -354,14 +455,21 @@ public sealed partial class EngineRun
     // ------------------------------------------------------------------------------------------ awaiting information («در انتظار اطلاعات»)
     public async Task RequestInfo(InstanceState inst, TaskRow task, Guid actor, Guid from, string question)
     {
+        // the clock stops: what is left is kept in the SLA's own time base (working time, or calendar time for a 24/7 SLA)
         var cal = await _e.Calendar.Snapshot(Ct);
-        long? remaining = task.DueAt is { } d ? (long)Math.Round(cal.Between(Now, d).TotalSeconds) : null;
-        long? warnRemaining = task.WarnAt is { } w ? (long)Math.Round(cal.Between(Now, w).TotalSeconds) : null;
+        var business = BusinessTime(task);
+        long? Left(DateTime at)
+        {
+            var left = business ? cal.Between(Now, at) : at - Now;
+            return (long)Math.Round(Math.Max(0, left.TotalSeconds));
+        }
+        long? remaining = task.DueAt is { } d ? Left(d) : null;
+        long? warnRemaining = task.WarnAt is { } w ? Left(w) : null;
         await C.ExecuteAsync(Tx.Cmd("""
             update bpm.tasks set status = 'waiting', paused_at = @now, sla_remaining_seconds = @remaining, warn_remaining_seconds = @warnRemaining, updated_at = now()
             where id = @id
             """, new { id = task.Id, now = Now, remaining, warnRemaining }, Ct));
-        await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
+        await ParkSla(task);
         var info = new TaskRow
         {
             Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, ProcessId = inst.Row.ProcessId, NodeId = task.NodeId, Name = $"درخواست اطلاعات: {task.Name}",
@@ -383,18 +491,21 @@ public sealed partial class EngineRun
     {
         var cal = await _e.Calendar.Snapshot(Ct);
         var row = await C.QueryFirstAsync<TaskRow>(Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = parent.Id }, Ct));
-        DateTime? due = row.SlaRemainingSeconds is { } r ? cal.AddWorking(Now, TimeSpan.FromSeconds(Math.Max(0, r))) : row.DueAt;
-        DateTime? warn = row.WarnRemainingSeconds is { } wr ? cal.AddWorking(Now, TimeSpan.FromSeconds(Math.Max(0, wr))) : row.WarnAt;
+        var business = BusinessTime(row);
+        DateTime From(long seconds) => business ? cal.AddWorking(Now, TimeSpan.FromSeconds(Math.Max(0, seconds))) : Now + TimeSpan.FromSeconds(Math.Max(0, seconds));
+        DateTime? due = row.SlaRemainingSeconds is { } r ? From(r) : row.DueAt;
+        DateTime? warn = row.WarnRemainingSeconds is { } wr ? From(wr) : row.WarnAt;
         await C.ExecuteAsync(Tx.Cmd("""
             update bpm.tasks set status = 'open', paused_at = null, sla_remaining_seconds = null, warn_remaining_seconds = null, due_at = @due, warn_at = @warn, updated_at = now()
             where id = @id and status = 'waiting'
             """, new { id = parent.Id, due, warn }, Ct));
         if (infoTaskId is { } iid)
             await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where id = @iid and status in ('open', 'waiting')", new { iid, now = Now }, Ct));
+        var pausedAt = row.PausedAt ?? Now;
         row.DueAt = due;
         row.WarnAt = warn;
         row.Status = "open";
-        if (row.SlaStatus != Sla.Breached) await ScheduleSla(row);
+        await ResumeSla(row, pausedAt);
         if (answer is not null) await AddComment(inst.Row.Id, parent.Id, actor, "پاسخ درخواست اطلاعات: " + answer);
         await TaskAction(inst.Row.Id, parent.Id, answer is null ? "resume" : "answer_info", actor, null, null, answer);
         if (row.AssigneeId is { } a)

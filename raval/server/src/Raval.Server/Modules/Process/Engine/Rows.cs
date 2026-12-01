@@ -176,11 +176,27 @@ public sealed class EngineFault(string message, string kind = "node") : Exceptio
     public string Kind { get; } = kind;
 }
 
-/// <summary>The engine's notion of "now" (tests move it forward to fire timers).</summary>
+/// <summary>The engine's notion of "now" (tests move it forward to fire timers, or freeze it for exact SLA arithmetic).</summary>
 public sealed class ProcessClock
 {
     public TimeSpan Offset { get; set; }
-    public DateTime UtcNow => DateTime.UtcNow + Offset;
+    /// <summary>A fixed instant (tests): "now" stands still until <see cref="Advance"/> moves it, whatever the machine load.</summary>
+    public DateTime? Frozen { get; set; }
+    public DateTime UtcNow => Frozen ?? DateTime.UtcNow + Offset;
+
+    /// <summary>Moves "now" forward: the frozen instant when there is one, the offset otherwise.</summary>
+    public void Advance(TimeSpan by)
+    {
+        if (Frozen is { } f) Frozen = f + by;
+        else Offset += by;
+    }
+
+    /// <summary>Back to the machine's clock.</summary>
+    public void Reset()
+    {
+        Frozen = null;
+        Offset = TimeSpan.Zero;
+    }
 }
 
 /// <summary>Published models never change: parsed once per version.</summary>
@@ -218,6 +234,21 @@ public sealed class ProcessSettings
     public int MaxStepsPerTransaction { get; set; } = 5000;
     /// <summary>Live push to the members of candidate groups/units/roles of a new task (bounded).</summary>
     public int LivePushLimit { get; set; } = 300;
+}
+
+/// <summary>Persian texts the engine writes (notifications, incidents, summaries).</summary>
+public static class ProcessText
+{
+    /// <summary>A Latin run (a case number) inside Persian text, isolated left-to-right (LRI … PDI): after Persian letters the
+    /// bidi algorithm would otherwise lay «1405-00001» out as «00001-1405».</summary>
+    public static string Ltr(string? s) => string.IsNullOrEmpty(s) ? "" : "⁦" + s + "⁩";
+
+    /// <summary>«پروندهٔ 1405-00001», the number isolated.</summary>
+    public static string Case(string? number) => "پروندهٔ " + Ltr(number);
+
+    /// <summary>Search input without bidi controls (text copied from the messages above carries them).</summary>
+    public static string StripBidi(string s) =>
+        string.Concat(s.Where(c => c is not ('‎' or '‏' or >= '‪' and <= '‮' or >= '⁦' and <= '⁩')));
 }
 
 public static class Sla

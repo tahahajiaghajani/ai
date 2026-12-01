@@ -199,4 +199,61 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.Complete(manager, t2.Id, "reject", comment: "مدارک ناقص است");
         Assert.Equal("reject", (await app.Instance(r2.InstanceId)).Variables["outcome"]!.GetValue<string>());
     }
+
+    [DbFact]
+    public async Task MakerCheckerExcludedPeopleCannotRouteOrHandleTheApproval()
+    {
+        var unit = await app.CreateUnit("واحد چهار چشم ۲");
+        var manager = await app.CreateUser(Uniq("mcr_mgr"), orgUnitId: unit);
+        var maker = await app.CreateUser(Uniq("mcr_maker"), orgUnitId: unit, managerId: manager);
+        var checker = await app.CreateUser(Uniq("mcr_checker"));
+        var friend = await app.CreateUser(Uniq("mcr_friend"));
+        var g = await app.CreateGroup(Uniq("mcr"), maker, checker);
+        var p = await app.Deploy(OneStep(new { assignment = B.ToGroup(g), approval = true }, "approve"));
+        var r = await app.Start(p, maker);
+        var t = await app.OneTask(r.InstanceId, "approve");
+        var maker_ = ProcessTestApp.Ctx(maker);
+
+        async Task Blocked(Func<ProcessEngine, Task> action)
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => app.Engine(action));
+            Assert.Equal("maker_checker", e.Code);
+        }
+        // the initiator is a candidate through the group but may not pick the checker of her own case, nor handle the step
+        await Blocked(e => e.Forward(maker_, t.Id, new ForwardInput(friend, "user", null), default));
+        await Blocked(e => e.Forward(maker_, t.Id, new ForwardInput(g, "group", null), default));
+        await Blocked(e => e.DelegateTask(maker_, t.Id, new ForwardInput(friend, "user", null), default));
+        await Blocked(e => e.Cc(maker_, t.Id, new CcInput([friend], null), default));
+        await Blocked(e => e.Return(maker_, t.Id, new ReturnInput("initiator", "خودم اصلاح می‌کنم"), default));
+        await Blocked(e => e.RequestInfo(maker_, t.Id, new InfoInput(checker.ToString(), "?"), default));
+        await Blocked(e => e.SaveDraft(maker_, t.Id, new JsonObject { ["x"] = 1 }, default));
+        await Blocked(e => e.Claim(maker_, t.Id, default));
+        var untouched = await app.OneTask(r.InstanceId, "approve");
+        Assert.Null(untouched.AssigneeId);
+        Assert.Equal(t.CandidateGroups, untouched.CandidateGroups);
+        // the task page offers her nothing but comments and files
+        var detail = KartableTests.J(await app.WithScope<object>(async sp => await sp.GetRequiredService<ProcessQueries>().TaskDetail(maker_, t.Id, default)));
+        Assert.False(detail["canAct"]!.GetValue<bool>());
+        Assert.NotNull(detail["makerChecker"]);
+        foreach (var a in new[] { "complete", "claim", "forward", "cc", "delegate", "returnPrevious", "returnInitiator", "requestInfo", "saveDraft" })
+            Assert.False(detail["actions"]![a]!.GetValue<bool>(), a);
+        Assert.True(detail["actions"]!["comment"]!.GetValue<bool>());
+        // the checker still can
+        await app.Engine(e => e.Forward(ProcessTestApp.Ctx(checker), t.Id, new ForwardInput(friend, "user", null), default));
+        await app.Complete(friend, t.Id, "approve");
+
+        // as her manager's substitute, the initiator does not get his approval of her own case either
+        await app.Delegate(manager, maker);
+        var mine = await app.Deploy(OneStep(new { assignment = new { rule = "initiatorManager" }, approval = true }, "approve"));
+        var r2 = await app.Start(mine, maker);
+        var t2 = await app.OneTask(r2.InstanceId, "approve");
+        Assert.Equal(manager, t2.AssigneeId); // not delegated to an excluded person
+        await Blocked(e => e.Forward(maker_, t2.Id, new ForwardInput(friend, "user", null), default));
+        await Blocked(e => e.Return(maker_, t2.Id, new ReturnInput("initiator", "x"), default));
+        var e2 = await Assert.ThrowsAsync<ApiException>(() => app.Complete(maker, t2.Id, "approve"));
+        Assert.Equal("maker_checker", e2.Code);
+        Assert.Equal(manager, (await app.OneTask(r2.InstanceId, "approve")).AssigneeId);
+        Assert.Equal(0, Total(await Kartable(maker))); // not listed for her as his substitute
+        Assert.Equal(1, Total(await Kartable(manager)));
+    }
 }
