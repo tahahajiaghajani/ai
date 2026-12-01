@@ -104,25 +104,40 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         return await File.ReadAllBytesAsync(PathOf(b), ct);
     }
 
+    /// <summary>
+    /// Runs the bank's antivirus command on the uploaded file: exit code 0 is clean, anything else rejects the file.
+    /// Its output is read while it runs (a scanner that fills the pipe would otherwise block forever), a scanner that
+    /// overruns the timeout is killed with its child processes, and a scan that fails or times out refuses the upload:
+    /// nothing is accepted unscanned.
+    /// </summary>
     private async Task<string> Scan(StorageSettings s, string file, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(s.AntivirusCommand)) return "skipped";
+        Process? p = null;
         try
         {
             var cmd = s.AntivirusCommand.Replace("{file}", "\"" + file + "\"");
             var (exe, args) = SplitCommand(cmd);
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            using var p = Process.Start(psi)!;
+            p = Process.Start(psi) ?? throw new InvalidOperationException($"antivirus command did not start: {exe}");
+            var stdout = p.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            var stderr = p.StandardError.ReadToEndAsync(CancellationToken.None);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromMinutes(2));
+            cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(s.AntivirusTimeoutSeconds, 1, 3600)));
             await p.WaitForExitAsync(cts.Token);
-            return p.ExitCode == 0 ? "clean" : "infected";
+            var output = (await stdout + await stderr).Trim();
+            if (p.ExitCode == 0) return "clean";
+            log.LogWarning("antivirus rejected {File} (exit code {Code}): {Output}", Path.GetFileName(file), p.ExitCode, output.Length > 2000 ? output[..2000] : output);
+            return "infected";
         }
         catch (Exception e)
         {
-            log.LogWarning(e, "antivirus scan failed; file accepted as 'pending'");
-            return "pending";
+            try { if (p is { HasExited: false }) p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            if (ct.IsCancellationRequested) throw;
+            log.LogWarning(e, "antivirus scan failed or timed out; upload refused");
+            throw ApiException.Unavailable("بررسی ضدویروس انجام نشد و فایل پذیرفته نشد؛ کمی بعد دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.", "scan_failed");
         }
+        finally { p?.Dispose(); }
     }
 
     private static (string, string) SplitCommand(string cmd)

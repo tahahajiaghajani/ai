@@ -194,6 +194,8 @@ public sealed class StorageSettings
     /// <summary>Command run on every upload; {file} is replaced. Exit code 0 = clean. E.g. the Defender CLI:
     /// "C:\Program Files\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File {file} -DisableRemediation</summary>
     public string? AntivirusCommand { get; set; }
+    /// <summary>A scan that takes longer is stopped and the upload refused (nothing is accepted unscanned).</summary>
+    public int AntivirusTimeoutSeconds { get; set; } = 120;
 }
 
 [SettingsSection("backup", Perm.ManageBackups)]

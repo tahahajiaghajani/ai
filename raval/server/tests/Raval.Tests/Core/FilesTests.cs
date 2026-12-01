@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Settings;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -61,5 +63,68 @@ public class FilesTests(TestApp app) : IClassFixture<TestApp>
         }
         using (var r = await c.GetAsync($"/api/files/{pdf.Id}?download=true"))
             Assert.Equal("attachment", r.Content.Headers.ContentDisposition?.DispositionType);
+    }
+
+    /// <summary>A stand-in antivirus command: <paramref name="noisy"/> prints far more than a pipe holds, otherwise it hangs.</summary>
+    private string Scanner(bool noisy)
+    {
+        var dir = Path.Combine(app.Options.DataDir, "scanners");
+        Directory.CreateDirectory(dir);
+        if (OperatingSystem.IsWindows())
+        {
+            var path = Path.Combine(dir, noisy ? "noisy.cmd" : "hung.cmd");
+            File.WriteAllText(path, noisy
+                ? "@echo off\r\nfor /L %%i in (1,1,6000) do @echo scanning-member-%%i-of-a-large-archive-.................................\r\nexit /b 0\r\n"
+                : "@echo off\r\nping -n 60 127.0.0.1 >nul\r\nexit /b 0\r\n");
+            return $"\"{path}\" {{file}}";
+        }
+        var sh = Path.Combine(dir, noisy ? "noisy.sh" : "hung.sh");
+        File.WriteAllText(sh, noisy
+            ? "#!/bin/sh\nyes scanning-member-of-a-large-archive................................. | head -n 6000\nexit 0\n"
+            : "#!/bin/sh\nsleep 60\nexit 0\n");
+        File.SetUnixFileMode(sh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return $"{sh} {{file}}";
+    }
+
+    [DbFact]
+    public async Task TheAntivirusHookNeitherHangsNorWavesFilesThrough()
+    {
+        await app.CreateUser("av_user");
+        var c = await app.Login("av_user");
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        try
+        {
+            // a scanner that reports a lot (one line per archive member) finishes and its verdict counts
+            await settings.Set(new StorageSettings { AntivirusCommand = Scanner(noisy: true), AntivirusTimeoutSeconds = 30 }, null);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var clean = await Upload(c, "archive.txt", "many members", "text/plain");
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(25), $"scan took {sw.Elapsed}");
+            Assert.Equal("clean", await app.Database.Db.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = clean.Id }));
+
+            // a scanner that does not answer in time: the upload is refused (not accepted unscanned) and nothing is left behind
+            await settings.Set(new StorageSettings { AntivirusCommand = Scanner(noisy: false), AntivirusTimeoutSeconds = 2 }, null);
+            using var content = new MultipartFormDataContent();
+            content.Add(new ByteArrayContent(Encoding.UTF8.GetBytes("payload")), "file", "late.txt");
+            sw.Restart();
+            var r = await c.PostAsync("/api/files", content);
+            Assert.Equal(503, (int)r.StatusCode);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20), $"refusal took {sw.Elapsed}");
+            Assert.False(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.blobs where file_name = 'late.txt')"));
+            Assert.True(await Eventually(() => !Directory.EnumerateFiles(app.Options.TempDir, "*.upload").Any()));
+        }
+        finally
+        {
+            await settings.Set(new StorageSettings(), null);
+        }
+    }
+
+    private static async Task<bool> Eventually(Func<bool> check)
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            if (check()) return true;
+            await Task.Delay(100);
+        }
+        return check();
     }
 }
