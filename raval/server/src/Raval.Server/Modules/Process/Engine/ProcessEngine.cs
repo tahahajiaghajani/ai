@@ -213,7 +213,8 @@ public sealed partial class ProcessEngine(
         await db.Scalar<Guid?>("select instance_id from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
 
     // ====================================================================================== start
-    public async Task<StartResult> Start(UserContext who, ProcessRow p, StartInput input, CancellationToken ct)
+    /// <param name="alongside">Work committed in the same transaction as the new case (it gets the case id; throwing rolls the start back).</param>
+    public async Task<StartResult> Start(UserContext who, ProcessRow p, StartInput input, CancellationToken ct, Func<EngineRun, Guid, Task>? alongside = null)
     {
         if (p.CurrentVersion is null || p.Status != "published") throw ApiException.BadRequest("این فرایند هنوز منتشر نشده است.");
         if (p.DeletedAt is not null) throw ApiException.NotFound("فرایند پیدا نشد.");
@@ -248,6 +249,7 @@ public sealed partial class ProcessEngine(
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
                 await run.C.ExecuteAsync(run.Tx.Cmd("delete from bpm.drafts where id = @draft and user_id = @me", new { draft, me }, ct));
+            if (alongside is not null) await alongside(run, instanceId);
             await audit.Write(who, "process.started", "instance", instanceId.ToString(), new { process = p.Key, number = inst.Row.Number }, p.WorkspaceId, run.Tx, ct);
             return inst.Row.Number;
         }, ct);
@@ -794,8 +796,15 @@ public sealed partial class ProcessEngine(
         }
     }
 
-    public async Task<JobOutcome> TimerStartJob(JsonObject payload, CancellationToken ct)
+    private sealed class OccurrenceStarted : Exception;
+
+    /// <summary>
+    /// One occurrence of a timer start event: its case, the job's record of that case and the next occurrence commit in one
+    /// transaction. A job runs at least once — a run after that commit (a lost finish, a restart) starts nothing again.
+    /// </summary>
+    public async Task<JobOutcome> TimerStartJob(Guid jobId, JsonObject payload, CancellationToken ct)
     {
+        if (payload["instanceId"].G() is { } started) return JobOutcome.Done(new JsonObject { ["instanceId"] = started.ToString(), ["result"] = "already started" });
         var processId = payload["processId"].G() ?? Guid.Empty;
         var versionId = payload["versionId"].G() ?? Guid.Empty;
         var nodeId = payload["nodeId"].S() ?? "";
@@ -803,21 +812,27 @@ public sealed partial class ProcessEngine(
         if (p is null || p.DeletedAt is not null || p.Status != "published") return JobOutcome.Done(new JsonObject { ["result"] = "process gone" });
         var current = await db.Scalar<Guid?>("select id from bpm.process_versions where process_id = @processId and version = @v", new { processId, v = p.CurrentVersion }, ct);
         if (current != versionId) return JobOutcome.Done(new JsonObject { ["result"] = "superseded" });
-        var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct);
-        // the next occurrence
         var cycle = payload["cycle"].S();
-        if (cycle is not null)
+        try
         {
-            var cal = await calendar.Snapshot(ct);
-            var model = await models.Get(versionId, ct: ct);
-            var def = model.Node(nodeId).Event!.Timer!;
-            var (due, remaining) = cycle.StartsWith("cron:")
-                ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, clock.UtcNow, cal)
-                : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, clock.UtcNow, cal);
-            if (due is not null)
-                await db.Tx(async (_, tx) =>
-                    await Enqueue(tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct), ct);
+            var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct, async (run, instanceId) =>
+            {
+                var marked = await run.C.ExecuteAsync(run.Tx.Cmd("""
+                    update core.jobs set payload = payload || jsonb_build_object('instanceId', @instanceId::text) where id = @jobId and not jsonb_exists(payload, 'instanceId')
+                    """, new { jobId, instanceId }, ct));
+                if (marked == 0) throw new OccurrenceStarted(); // another run of this job committed its case meanwhile
+                if (cycle is null) return;
+                var cal = await calendar.Snapshot(ct);
+                var model = await models.Get(versionId, run.Tx, ct);
+                var def = model.Node(nodeId).Event!.Timer!;
+                var (due, remaining) = cycle.StartsWith("cron:")
+                    ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, run.Now, cal)
+                    : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, run.Now, cal);
+                if (due is not null)
+                    await Enqueue(run.Tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct);
+            });
+            return JobOutcome.Done(new JsonObject { ["instanceId"] = r.InstanceId.ToString() });
         }
-        return JobOutcome.Done(new JsonObject { ["instanceId"] = r.InstanceId.ToString() });
+        catch (OccurrenceStarted) { return JobOutcome.Done(new JsonObject { ["result"] = "already started" }); }
     }
 }

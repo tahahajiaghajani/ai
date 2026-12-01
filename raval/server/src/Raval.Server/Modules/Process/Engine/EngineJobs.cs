@@ -74,7 +74,7 @@ public sealed class TimerStartJob(ProcessEngine engine) : IJobHandler
 {
     public string Kind => "bpm.timer.start";
     public string Lane => Lanes.Engine;
-    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => engine.TimerStartJob(job.Payload, ct);
+    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => engine.TimerStartJob(job.Id, job.Payload, ct);
 }
 
 /// <summary>Files attached to a case: readable by everyone who may see the case.</summary>

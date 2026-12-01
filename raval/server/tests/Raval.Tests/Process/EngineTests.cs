@@ -276,6 +276,29 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task ATimerStartRunTwiceStartsOneCase()
+    {
+        var u = await User("tstart");
+        var p = await app.Deploy(B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:timerEventDefinition><bpmn:timeCycle>R3/PT1H</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent>
+            {{B.User("report", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "report", "end")}}
+            """));
+        var pid = p.Id.ToString();
+        Task<long> Cases() => app.Database.Db.Scalar<long>("select count(*) from bpm.instances where process_id = @id", new { id = p.Id });
+        Task<long> Queued() => app.Database.Db.Scalar<long>("select count(*) from core.jobs where kind = 'bpm.timer.start' and status = 'queued' and payload->>'processId' = @pid", new { pid });
+        Assert.Equal(1, await Queued());
+        await app.RunJobs(TimeSpan.FromMinutes(61));
+        Assert.Equal(1, await Cases());
+        Assert.Equal(1, await Queued()); // the next occurrence
+        // the job's finish was lost (a restart): it is queued again and runs a second time
+        var job = await app.Database.Db.Scalar<Guid>("select id from core.jobs where kind = 'bpm.timer.start' and status = 'done' and payload->>'processId' = @pid", new { pid });
+        await app.Database.Db.Exec("update core.jobs set status = 'queued', finished_at = null where id = @job", new { job });
+        await app.RunJobs(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, await Cases()); // the occurrence that already has its case starts no second one
+        Assert.Equal(1, await Queued()); // nor a second chain of occurrences
+    }
+
+    [DbFact]
     public async Task RetryingACancelledCallStartsTheCalledProcessAgain()
     {
         var u = await User("recall");
