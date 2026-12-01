@@ -42,6 +42,9 @@ internal static class PdfExtractor
 
     private const string Zwnj = "‌";
 
+    /// <summary>Wider than any real page in points (A0 landscape is 3370, a PDF page at most 14400).</summary>
+    private const double MaxPageWidth = 14_400;
+
     public static ExtractedText Extract(Stream s, int maxChars, CancellationToken ct)
     {
         var bytes = TextExtractor.ReadAll(s);
@@ -387,14 +390,15 @@ internal static class PdfExtractor
     }
 
     /// <summary>The widest vertical strip in the middle half of the text that at most 8% of the lines touch, if at
-    /// least a quarter of the lines have text on both sides of it.</summary>
+    /// least a quarter of the lines have text on both sides of it. Text wider than any page (a glyph drawn far off the
+    /// page) has no columns: the work here is sized by that width.</summary>
     private static (double Left, double Right)? FindGutter(List<PLine> lines)
     {
         if (lines.Count < 6) return null;
         var x0 = lines.Min(l => l.X0);
         var x1 = lines.Max(l => l.X1);
         var width = x1 - x0;
-        if (width < 100) return null;
+        if (width is < 100 or > MaxPageWidth) return null;
         const double step = 2;
         var bins = (int)Math.Ceiling(width / step) + 1;
         var cover = new int[bins];

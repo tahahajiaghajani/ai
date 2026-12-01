@@ -57,6 +57,20 @@ public class ExtractionTests
     }
 
     [Fact]
+    public void AGlyphFarOffThePageDoesNotSizeTheWork()
+    {
+        // a crafted page draws one glyph at x = 40 000 000: column detection must not allocate and scan by that span
+        var lines = Enumerable.Range(0, 8).Select(i => new PdfLine(80, 760 - i * 18, TestFiles.Visual($"سطر شماره {i} از متن آزمایشی صفحه"))).ToList();
+        lines.Add(new PdfLine(40_000_000, 500, "x"));
+        var pdf = TestFiles.Pdf(lines);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var text = AllText(Extract(pdf, "far.pdf"));
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Contains("سطر شماره 3 از متن آزمایشی صفحه", text);
+        Assert.True(allocated < 64L * 1024 * 1024, $"allocated {allocated / 1024 / 1024} MB");
+    }
+
+    [Fact]
     public void PresentationFormsAndMixedRunsAreNormalised()
     {
         // presentation-form glyphs (ﻡ ﺍ ﺩ ﻩ) as many PDFs carry them, digits glued to a word, a Latin term inside Persian
