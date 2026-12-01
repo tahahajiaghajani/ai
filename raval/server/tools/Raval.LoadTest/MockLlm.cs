@@ -69,11 +69,8 @@ public sealed class MockLlm
         await app.StartAsync();
         Console.WriteLine($"mock LLM on http://127.0.0.1:{port}/v1 — chat capacity {cfg.ChatCapacity}, embed capacity {cfg.EmbedCapacity}" +
                           $"{(cfg.SharedCapacity ? " (shared)" : "")}, {cfg.TokensPerSecond} tok/s, {cfg.AnswerTokens} tokens per answer");
-        var done = new TaskCompletionSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; done.TrySetResult(); };
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => done.TrySetResult();
-        await done.Task;
-        await app.StopAsync();
+        // the host's console lifetime stops on Ctrl+C and SIGTERM
+        await app.WaitForShutdownAsync();
         return 0;
     }
 
