@@ -1,6 +1,6 @@
 // The layout switch of the records page: table, board, calendar or timeline, each with options a saved view keeps
 // (server: ViewStore validates them against the form's fields). Old views without a layout are tables.
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Button, Drawer, Form, Input, InputNumber, Segmented, Select, Space, Switch, Tooltip, Typography } from "antd";
 import { CalendarOutlined, DeleteOutlined, FieldTimeOutlined, PlusOutlined, ProjectOutlined, SettingOutlined, TableOutlined } from "@ant-design/icons";
 import { STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
@@ -56,22 +56,31 @@ export function layoutDefinition(layout: LayoutKind, options: LayoutOptions, fie
   };
 }
 
+interface Picked {
+  /** the view these choices were made on: another view starts from its own definition */
+  view?: string;
+  layout?: LayoutKind;
+  edited: LayoutOptions;
+}
+
 /** The page's layout: the chosen view's (old views are tables) until the person picks another; options likewise. */
 export function useLayout(view?: SavedView) {
-  const [picked, setPicked] = useState<LayoutKind>();
-  const [edited, setEdited] = useState<LayoutOptions>({});
-  useEffect(() => {
-    setPicked(undefined);
-    setEdited({});
-  }, [view?.id]);
+  const [state, setState] = useState<Picked>({ edited: {} });
+  const here = (s: Picked): Picked => (s.view === view?.id ? s : { view: view?.id, edited: {} });
+  const mine = here(state);
   const def = view?.definition;
-  const layout: LayoutKind = picked ?? def?.layout ?? "table";
+  const layout: LayoutKind = mine.layout ?? def?.layout ?? "table";
   const options: LayoutOptions = {
-    board: edited.board ?? def?.board ?? null,
-    calendar: edited.calendar ?? def?.calendar ?? null,
-    timeline: edited.timeline ?? def?.timeline ?? null,
+    board: mine.edited.board ?? def?.board ?? null,
+    calendar: mine.edited.calendar ?? def?.calendar ?? null,
+    timeline: mine.edited.timeline ?? def?.timeline ?? null,
   };
-  return { layout, setLayout: setPicked, options, setOptions: (o: LayoutOptions) => setEdited((e) => ({ ...e, ...o })) };
+  return {
+    layout,
+    options,
+    setLayout: (l: LayoutKind) => setState((s) => ({ ...here(s), layout: l })),
+    setOptions: (o: LayoutOptions) => setState((s) => ({ ...here(s), edited: { ...here(s).edited, ...o } })),
+  };
 }
 
 const LAYOUT_ICONS: Record<LayoutKind, ReactNode> = {

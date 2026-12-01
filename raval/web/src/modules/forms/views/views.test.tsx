@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FieldComponent } from "@/components/forms/schema";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
+import { TimelineView } from "./TimelineView";
 import type { GroupData, LayoutRecord } from "./types";
 
 afterEach(() => {
@@ -134,6 +135,36 @@ describe("the board", () => {
     await waitFor(() => document.body.textContent!.includes("«دلیل رد» لازم است."), "the form's message");
     await waitFor(() => column(1).textContent!.includes("وام c"), "the card back in place");
     expect(column(2).textContent).not.toContain("وام c");
+    await page.unmount();
+  });
+});
+
+// ------------------------------------------------------------------------------------------ timeline
+
+describe("the timeline", () => {
+  it("draws bars over the Jalali month with today's line, and moves or stretches them from the keyboard", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:30:00Z")); // ۱۰ آذر ۱۴۰۴, noon in Tehran
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01", due: "2025-12-03" })], total: 1, pageSize: 1000 } }),
+      "PATCH /forms/f1/records/a": (body) => ({ data: { id: "a", readable: true, version: 3, record: record("a", { start: "2025-12-01", due: "2025-12-03", ...body.set }, { version: 3 }) } }),
+    });
+    const page = await render(<TimelineView formId="f1" query={{}} options={{ start: "start", end: "due" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => !!page.div.querySelector(".rv-bar"), "the bar");
+    expect(calls[0].body.window).toEqual({ field: "start", end: "due", from: "2025-11-22", to: "2025-12-21" });
+    expect(page.div.textContent).toContain("آذر ۱۴۰۴");
+    // three days of 34 px (two pixels of gap), and a today line in the scale and in the row
+    expect((page.div.querySelector(".rv-bar") as HTMLElement).style.width).toBe("100px");
+    expect(page.div.querySelectorAll(".rv-tl-today").length).toBeGreaterThanOrEqual(2);
+
+    const bar = () => page.div.querySelector(".rv-bar")!;
+    await key(bar(), "ArrowLeft"); // a day later, both ends
+    await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 1, "the move");
+    expect(calls.filter((c) => c.method === "PATCH")[0].body).toEqual({ set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); }); // the answer (version 3) is taken
+    await act(async () => { bar().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, shiftKey: true, bubbles: true })); });
+    await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 2, "the stretch");
+    expect(calls.filter((c) => c.method === "PATCH")[1].body).toEqual({ set: { due: "2025-12-05" }, expectedVersion: 3 });
     await page.unmount();
   });
 });
