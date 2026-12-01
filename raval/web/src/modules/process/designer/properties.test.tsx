@@ -1,0 +1,38 @@
+// The designer's properties panel, given a small stand-in for the bpmn-js modeler. Run: npx vitest run src/modules/process/designer
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fakeApi, renderRoutes, waitFor } from "../testing";
+import { PropertiesPanel } from "./PropertiesPanel";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+function modelerWith(elements: any[]) {
+  const services: Record<string, any> = {
+    canvas: { getRootElement: () => ({ id: "Process_1", type: "bpmn:Process", businessObject: { $type: "bpmn:Process", id: "Process_1" } }) },
+    modeling: { updateProperties: vi.fn() },
+    elementRegistry: { filter: (f: (e: any) => boolean) => elements.filter(f), get: (id: string) => elements.find((e) => e.id === id) },
+  };
+  return { get: (name: string) => services[name], on: () => {}, off: () => {} };
+}
+
+describe("properties panel", () => {
+  it("a selected external label shows the element it labels (a flow with its condition)", async () => {
+    fakeApi({ "GET /processes/reference": () => ({ roles: [], decisions: [], processes: [], unitKinds: [] }), "GET /forms": () => [] });
+    const gateway = { $type: "bpmn:ExclusiveGateway", id: "Gateway_Amount", name: "مبلغ؟" };
+    const flowBo = { $type: "bpmn:SequenceFlow", id: "Flow_Big", name: "بیش از ۵ میلیارد", sourceRef: gateway, conditionExpression: { body: "amount > 5000000000" } };
+    const flow = { id: "Flow_Big", type: "bpmn:SequenceFlow", businessObject: flowBo };
+    const label = { id: "Flow_Big_label", type: "label", businessObject: flowBo, labelTarget: flow };
+    const modeler = modelerWith([flow, label]);
+
+    const page = await renderRoutes([{ path: "/", element: <PropertiesPanel modeler={modeler} element={label} onOpenMatrix={() => {}} /> }], "/");
+    await waitFor(() => !!page.div.querySelector("h5"), "the panel");
+    expect(page.div.querySelector("h5")!.textContent).toBe("جریان — بیش از ۵ میلیارد");
+    expect(page.div.textContent).toContain("Flow_Big");
+    expect(page.div.textContent).not.toContain("Flow_Big_label");
+    expect(page.div.textContent).toContain("شرط");
+    expect(page.div.querySelector("textarea")!.value).toBe("amount > 5000000000");
+    await page.unmount();
+  }, 30_000);
+});

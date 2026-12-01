@@ -51,7 +51,8 @@ export function useFormFields(key?: string | null) {
 
 export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: any; element: BpmnElement | null; onOpenMatrix: (formKey?: string) => void }) {
   const [, force] = useReducer((x: number) => x + 1, 0);
-  const target = element ?? modeler?.get("canvas").getRootElement();
+  // an external label (of an event, a gateway or a flow) stands for the element it labels
+  const target = (element?.type === "label" ? element.labelTarget : element) ?? modeler?.get("canvas").getRootElement();
   useEffect(() => {
     if (!modeler) return;
     const h = (e: any) => { if (!target || e.element?.id === target.id) force(); };
