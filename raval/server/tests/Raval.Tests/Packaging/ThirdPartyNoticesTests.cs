@@ -75,6 +75,63 @@ public class ThirdPartyNoticesTests
     }
 
     [Fact]
+    public void Only_the_runtime_packs_of_the_frameworks_the_server_references_go_into_the_notices()
+    {
+        // On a Windows build machine the SDK also downloads the WindowsDesktop runtime pack (a framework a project
+        // reference could bring in), whose NuGet folder carries no licence files. raval.exe does not reference
+        // WindowsDesktop, so its pack is neither published nor named in the notices.
+        if (Node() is not { } node) return;
+        var dir = Path.Combine(Path.GetTempPath(), "raval-notices-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var packages = Path.Combine(dir, "packages");
+            foreach (var pack in new[] { "microsoft.netcore.app.runtime.win-x64", "microsoft.aspnetcore.app.runtime.win-x64" })
+            {
+                var folder = Path.Combine(packages, pack, "10.0.15");
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(Path.Combine(folder, "LICENSE.TXT"), $"The MIT License (MIT) of {pack}\nCopyright (c) .NET Foundation and Contributors");
+                File.WriteAllText(Path.Combine(folder, "THIRD-PARTY-NOTICES.TXT"), $"third-party notices of {pack}");
+            }
+            Directory.CreateDirectory(Path.Combine(packages, "microsoft.windowsdesktop.app.runtime.win-x64", "10.0.15", "runtimes"));
+            var tiny = Path.Combine(packages, "tiny", "1.0.0");
+            Directory.CreateDirectory(Path.Combine(tiny, "lib", "net10.0"));
+            File.WriteAllText(Path.Combine(tiny, "tiny.nuspec"),
+                "<?xml version=\"1.0\"?><package><metadata><id>Tiny</id><version>1.0.0</version><authors>someone</authors>" +
+                "<copyright>Copyright (c) 2026 Someone</copyright><license type=\"expression\">MIT</license></metadata></package>");
+            JsonObject Published() => new() { ["Tiny/1.0.0"] = new JsonObject { ["type"] = "package", ["runtime"] = new JsonObject { ["lib/net10.0/Tiny.dll"] = new JsonObject() } } };
+            JsonObject Download(string name) => new() { ["name"] = name, ["version"] = "[10.0.15, 10.0.15]" };
+            var assets = new JsonObject
+            {
+                ["targets"] = new JsonObject { ["net10.0"] = Published(), ["net10.0/win-x64"] = Published() },
+                ["packageFolders"] = new JsonObject { [packages + Path.DirectorySeparatorChar] = new JsonObject() },
+                ["project"] = new JsonObject
+                {
+                    ["frameworks"] = new JsonObject
+                    {
+                        ["net10.0"] = new JsonObject
+                        {
+                            ["frameworkReferences"] = new JsonObject { ["Microsoft.AspNetCore.App"] = new JsonObject(), ["Microsoft.NETCore.App"] = new JsonObject() },
+                            ["downloadDependencies"] = new JsonArray(Download("Microsoft.AspNetCore.App.Runtime.win-x64"),
+                                Download("Microsoft.NETCore.App.Runtime.win-x64"), Download("Microsoft.WindowsDesktop.App.Runtime.win-x64")),
+                        },
+                    },
+                },
+            };
+            var file = Path.Combine(dir, "project.assets.json");
+            File.WriteAllText(file, assets.ToJsonString());
+            var outDir = Path.Combine(dir, "out");
+            var (code, output) = Run(node, [Script, "server", "--runtime", "--assets", file, "--out", outDir]);
+            Assert.True(code == 0, output);
+            Assert.Contains("2 runtime packs", output);
+            var text = File.ReadAllText(Path.Combine(outDir, "server-packages.txt"));
+            Assert.Contains("Microsoft.NETCore.App.Runtime.win-x64", text);
+            Assert.Contains("Microsoft.AspNetCore.App.Runtime.win-x64", text);
+            Assert.DoesNotContain("WindowsDesktop", text);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
     public void Every_web_package_has_its_licence_in_the_notices()
     {
         // the web app's packages are installed by npm ci (the web build's step): checked where they are

@@ -182,8 +182,13 @@ function server(opts, problems) {
         for (const fw of Object.values(assets.project?.frameworks || {})) {
             // the base runtime first: its files are the ones the others' identical files point to
             const deps = [...(fw.downloadDependencies || [])].sort((a, b) => Number(!/^Microsoft\.NETCore\./i.test(a.name)) - Number(!/^Microsoft\.NETCore\./i.test(b.name)));
+            // On Windows the SDK also downloads the runtime packs of frameworks a project reference could bring in
+            // (WindowsDesktop); only the frameworks the project references are published into raval.exe.
+            const referenced = new Set(Object.keys(fw.frameworkReferences || {}).map((n) => n.toLowerCase()));
             for (const dep of deps) {
-                if (!/^Microsoft\.(NETCore|AspNetCore|WindowsDesktop)\.App\.Runtime\./i.test(dep.name)) continue;
+                const framework = /^(Microsoft\.(?:NETCore|AspNetCore|WindowsDesktop)\.App)\.Runtime\./i.exec(dep.name)?.[1];
+                if (!framework) continue;
+                if (referenced.size > 0 && !/^Microsoft\.NETCore\.App$/i.test(framework) && !referenced.has(framework.toLowerCase())) continue;
                 if (rid && !dep.name.toLowerCase().endsWith(`.${rid.toLowerCase()}`)) continue;
                 const version = String(dep.version).replace(/[[\]()\s]/g, '').split(',')[0];
                 const dir = packageDir(dep.name, version);
