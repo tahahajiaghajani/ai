@@ -158,7 +158,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// <summary>
     /// The watchers of a record, for its page: the person's own state, and every watcher who can still read the record,
     /// with the reasons the person may know — being in a «مسئول» field whose value is hidden or masked for them is not
-    /// shown (nor a watcher whose only reason that is), so the list never reveals such a value.
+    /// shown (nor a watcher whose only reason that is), so the list never reveals such a value; people who only chose
+    /// to watch are named to those who may browse colleagues (ViewDirectory), everyone else in the list is on the page
+    /// anyway (writer, owner, commenters, people in visible fields).
     /// </summary>
     public async Task<JsonObject> Watchers(UserContext who, FormRow form, Guid recordId, CancellationToken ct)
     {
@@ -167,14 +169,21 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var current = (await forms.Current(form, ct)).Parsed;
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         var visible = FieldVisible(schema, current, who.IsSystem || perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct));
-        bool Known((string Reason, string? Field) r) => r.Reason != Responsible || r.Field is null || visible(r.Field);
+        var directory = (await access.Global(who, ct)).Has(Perm.ViewDirectory);
+        bool Known((string Reason, string? Field) r) => r.Reason switch
+        {
+            Responsible => r.Field is null || visible(r.Field),
+            Manual => directory,
+            _ => true,
+        };
         var deleted = row.DeletedAt is not null;
         var list = new JsonArray();
         var mine = new JsonArray();
         var watching = false;
         foreach (var w in await EffectiveWatchers(null, row, schema, current, MaxListed, ct))
         {
-            var shown = w.Reasons.Where(Known).Select(r => r.Reason).Distinct().ToList();
+            // one's own choice to watch is no secret to oneself
+            var shown = w.Reasons.Where(r => Known(r) || (w.Id == me && r.Reason == Manual)).Select(r => r.Reason).Distinct().ToList();
             if (w.Id == me)
             {
                 watching = true;

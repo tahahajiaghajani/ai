@@ -371,6 +371,16 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(403, await c.GetAsync(Url(s, rid, "/mentions?q=co_")).Status());
         await c.PostJson(Url(s, rid, "/comments"), new { body = "@co_reader لطفاً ببینید." });
         Assert.Single(await Notes(s.ReaderId, "forms.mention", rid));
+
+        // nor are they told who chose to watch the record (the others in the list are on the page anyway)
+        string[] Names(JsonNode w) => w["watchers"]!.AsArray().Select(x => x!["name"]!.GetValue<string>()).ToArray();
+        await s.Reader.PostJson(Url(s, rid, "/watch"), new { });
+        Assert.Contains("خوانندهٔ پرونده", Names(await s.Clerk.GetJson(Url(s, rid, "/watchers"))));
+        var theirs = await c.GetJson(Url(s, rid, "/watchers"));
+        Assert.DoesNotContain("خوانندهٔ پرونده", Names(theirs));
+        Assert.Contains("کارشناس وام", Names(theirs));   // the writer of the record
+        await c.PostJson(Url(s, rid, "/watch"), new { });
+        Assert.Contains("manual", (await c.GetJson(Url(s, rid, "/watchers")))["reasons"]!.AsArray().Select(x => x!.GetValue<string>()));
     }
 
     // ------------------------------------------------------------------ links
