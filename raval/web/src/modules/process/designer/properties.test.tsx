@@ -35,4 +35,26 @@ describe("properties panel", () => {
     expect(page.div.querySelector("textarea")!.value).toBe("amount > 5000000000");
     await page.unmount();
   }, 30_000);
+
+  it("a step's field states read in Persian, with the fields' labels", async () => {
+    fakeApi({
+      "GET /processes/reference": () => ({ roles: [], decisions: [], processes: [], unitKinds: [] }),
+      "GET /forms": () => [],
+      "GET /processes/forms/loan/fields": () => ({
+        available: true, fields: [
+          { key: "amount", label: "مبلغ", type: "currency", sensitive: false, options: [] },
+          { key: "reviewNote", label: "یادداشت بررسی", type: "textarea", sensitive: false, options: [] },
+        ],
+      }),
+    });
+    const cfg = { form: { key: "loan" }, fieldStates: { amount: "readonly", reviewNote: "required", customerName: "hidden" } };
+    const bo = { $type: "bpmn:UserTask", id: "Activity_Review", name: "بررسی کارشناس", extensionElements: { values: [{ $type: "raval:Config", value: JSON.stringify(cfg) }] } };
+    const task = { id: "Activity_Review", type: "bpmn:UserTask", businessObject: bo };
+    const page = await renderRoutes([{ path: "/", element: <PropertiesPanel modeler={modelerWith([task])} element={task} onOpenMatrix={() => {}} /> }], "/");
+    await waitFor(() => page.div.textContent!.includes("یادداشت بررسی"), "the form's field labels");
+    const tags = [...page.div.querySelectorAll(".ant-tag")].map((t) => t.textContent);
+    expect(tags).toEqual(expect.arrayContaining(["مبلغ: فقط خواندنی", "یادداشت بررسی: الزامی", "customerName: پنهان"]));
+    expect(page.div.textContent).not.toContain("readonly");
+    await page.unmount();
+  }, 30_000);
 });
