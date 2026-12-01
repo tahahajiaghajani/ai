@@ -579,11 +579,12 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             {
                 if (!MayExport(await access.Effective(who, report.SecurableId, ct))) return null;
                 var sc = engine.Context(who);
-                var (_, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
+                var (ds, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
                 if (!scope.CanExport) return null;
                 var result = await engine.Run(sc, report.Query, ct);
                 var facts = Narrative.Facts(result, report.Query);
-                return ([new ExportSheet(report.Title, result, result.Period?.Label, Narrative.Text(facts))], report.Title);
+                // described like the interactive export: what is measured, the period and the filters
+                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts))], report.Title);
             };
         }
         else if (s.DashboardId is { } did)
@@ -607,10 +608,10 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                     {
                         var (ds, scope) = await engine.Resolve(sc, rep.Query.Dataset, ct);
                         if (!scope.CanExport) continue;
-                        // the dashboard's own filters, as its interactive export applies them
+                        // the dashboard's own filters, as its interactive export applies and describes them
                         var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
                         var result = await engine.Run(sc, spec, ct);
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, result.Period?.Label, Narrative.Text(Narrative.Facts(result, spec))));
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec))));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }

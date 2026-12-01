@@ -288,6 +288,70 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(In(new TimeRangeSpec { Preset = "last_month" }), Count(lastMonth));
     }
 
+    private async Task<JsonNode> RunSchedule(string sid)
+    {
+        using var scope = fx.App.Services.CreateScope();
+        var job = scope.ServiceProvider.GetRequiredService<ScheduleRunJob>();
+        var outcome = await job.Handle(new JobContext
+        {
+            Id = Guid.NewGuid(), Kind = ScheduleRunJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject { ["scheduleId"] = sid },
+            Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+        return outcome.Result!;
+    }
+
+    [DbFact]
+    public async Task DeliveredWorkbooksDescribeTheirReportsLikeTheExport()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var id = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "مجموع وام مسکن به تفکیک شعبه",
+            spec = new
+            {
+                dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "sum", field = "amount" } },
+                filters = new { all = new[] { new { field = "loanType", op = "eq", value = "home" } } }, timeRange = new { preset = "this_year" },
+            },
+        }))["id"]!.ToString();
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد وام مسکن",
+            layout = new object[] { new { type = "report", reportId = id, span = 12 } },
+            filters = new object[] { new { type = "time", value = new { preset = "last_n", last = 90, unit = "day" } } },
+        }))["id"]!.ToString();
+        object Daily(string? title = null) => new { schedule = new { every = "day", at = "07:00" }, recipients = new object[] { new { type = "user", id = S.Analyst } }, title };
+        var reportSchedule = (await analyst.PostJson($"/api/reports/{id}/schedules", Daily()))["id"]!.ToString();
+        var dashboardSchedule = (await analyst.PostJson($"/api/dashboards/{d}/schedules", Daily()))["id"]!.ToString();
+        Assert.Equal(1, (await RunSchedule(reportSchedule))["sent"]!.GetValue<int>());
+        Assert.Equal(1, (await RunSchedule(dashboardSchedule))["sent"]!.GetValue<int>());
+
+        // the second line of a sheet: dataset, description, then «تهیه‌شده در …» (its minute may differ)
+        static string Described(XLWorkbook wb) => wb.Worksheets.First().Cell(2, 1).GetString().Split(" · تهیه‌شده")[0];
+        async Task<string> Delivered(string key, string owner)
+        {
+            var note = (await analyst.GetJson("/api/notifications"))["items"]!.AsArray()
+                .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]![key]?.ToString() == owner)!;
+            var file = await analyst.GetAsync($"/api/files/{note["data"]!["blobId"]}?download=true");
+            Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+            using var wb = new XLWorkbook(await file.Content.ReadAsStreamAsync());
+            return Described(wb);
+        }
+        async Task<string> Exported(string path)
+        {
+            using var wb = new XLWorkbook(await (await analyst.GetAsync(path)).Content.ReadAsStreamAsync());
+            return Described(wb);
+        }
+
+        var report = await Delivered("reportId", id);
+        Assert.Contains("نوع وام: مسکن", report);
+        Assert.Contains("امسال", report);
+        Assert.Equal(await Exported($"/api/reports/{id}/export"), report);
+        var dashboard = await Delivered("dashboardId", d);
+        Assert.Contains("نوع وام: مسکن", dashboard);
+        Assert.Contains("۹۰ روز", dashboard); // the dashboard's range, as it applied it
+        Assert.Equal(await Exported($"/api/dashboards/{d}/export"), dashboard);
+    }
+
     [DbFact]
     public async Task ScheduledReportsArriveAsNotificationsWithTheirFile()
     {
