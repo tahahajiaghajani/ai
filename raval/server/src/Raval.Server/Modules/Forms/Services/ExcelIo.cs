@@ -93,7 +93,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         {
             var sb = new StringBuilder();
             sb.AppendLine(string.Join(",", columns.Select(c => Csv(Header(c)))));
-            for (var r = 0; r < items.Count; r++) sb.AppendLine(string.Join(",", columns.Select(c => Csv(Convert.ToString(Cell(r, c), CultureInfo.InvariantCulture)))));
+            for (var r = 0; r < items.Count; r++) sb.AppendLine(string.Join(",", columns.Select(c => CsvCell(Cell(r, c)))));
             bytes = [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())];
             name = form.Key + ".csv";
             type = "text/csv; charset=utf-8";
@@ -150,14 +150,25 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return (await db.Query<(Guid Id, string Name)>("select id, name from iam.org_units where id = any(@ids)", new { ids }, ct)).ToDictionary(x => x.Id, x => x.Name);
     }
 
+    /// <summary>Most characters an Excel cell holds; longer values are cut (with «…») instead of failing the export.</summary>
+    public const int MaxCellText = 32_767;
+
+    private static string Fit(string s)
+    {
+        if (s.Length <= MaxCellText) return s;
+        var cut = MaxCellText - 1;
+        if (char.IsHighSurrogate(s[cut - 1])) cut--;
+        return s[..cut] + "…";
+    }
+
     private static void SetCell(IXLCell cell, object? v)
     {
         switch (v)
         {
             case null: break;
             case double d: cell.Value = d; break;
-            case string s: cell.Value = s; break;
-            default: cell.Value = Convert.ToString(v, CultureInfo.InvariantCulture); break;
+            case string s: cell.Value = Fit(s); break;
+            default: cell.Value = Fit(Convert.ToString(v, CultureInfo.InvariantCulture) ?? ""); break;
         }
     }
 
@@ -183,9 +194,17 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return name;
     }
 
+    /// <summary>A CSV cell: numbers as they are, text through <see cref="Csv"/>.</summary>
+    private static string CsvCell(object? v) => v is double d ? d.ToString(CultureInfo.InvariantCulture) : Csv(Convert.ToString(v, CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// Quoted when needed. Text a spreadsheet would run as a formula (starting with = + - @, a tab or a line break:
+    /// =HYPERLINK(…), DDE) gets a leading apostrophe so it opens as text — the values come from whoever filled the form.
+    /// </summary>
     private static string Csv(string? s)
     {
         s ??= "";
+        if (s.Length > 0 && s[0] is '=' or '+' or '-' or '@' or '\t' or '\r' or '\n') s = "'" + s;
         return s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
     }
 
@@ -216,7 +235,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             help.Cell(i + 2, 2).Value = f.Key;
             help.Cell(i + 2, 3).Value = FieldTypes.Labels.GetValueOrDefault(f.Type, f.Type);
             help.Cell(i + 2, 4).Value = f.Required ? "بله" : "";
-            help.Cell(i + 2, 5).Value = f.Type switch
+            help.Cell(i + 2, 5).Value = Fit(f.Type switch
             {
                 "date" => "۱۴۰۵/۰۹/۱۰",
                 "datetime" => "۱۴۰۵/۰۹/۱۰ ۱۴:۳۰",
@@ -224,7 +243,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                 "user" or "users" => "نام کاربری یا نام کامل (چند مورد با ، جدا شود)",
                 "multiselect" or "checkboxes" => string.Join("، ", f.Options?.Select(o => o.Label) ?? []) + " (چند مورد با ، جدا شود)",
                 _ => string.Join("، ", f.Options?.Select(o => o.Label) ?? []),
-            };
+            });
         }
         Style(help, heads.Length, fields.Count);
         using var ms = new MemoryStream();
