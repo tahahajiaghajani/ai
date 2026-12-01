@@ -7,6 +7,7 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Realtime;
+using Raval.Core.Settings;
 
 namespace Raval.Modules.Identity;
 
@@ -19,7 +20,7 @@ public sealed record AccessDecisionInput(string? Note, Guid? PermissionLevelId, 
 /// who manage its permissions are notified and approve (an assignment is created, optionally for a limited time or a
 /// lower level) or reject. Nobody approves their own request (four eyes); everything is audited.
 /// </summary>
-public sealed class AccessRequestService(Db db, AccessService access, Securables securables, AuditService audit, Notifier notifier, PrincipalDirectory directory)
+public sealed class AccessRequestService(Db db, AccessService access, Securables securables, AuditService audit, Notifier notifier, PrincipalDirectory directory, SettingsService settings)
 {
     private sealed class RequestRow
     {
@@ -61,6 +62,8 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
     public async Task<Guid> Create(UserContext who, AccessRequestInput input, CancellationToken ct)
     {
         var me = who.Require();
+        if (!(await settings.Get<IdentitySettings>(ct)).AccessRequestsEnabled)
+            throw ApiException.BadRequest("درخواست دسترسی در این سامانه خاموش است؛ با مدیر دسترسی‌ها تماس بگیرید.", "requests_disabled");
         var s = await access.Securable(input.SecurableId, ct) ?? throw ApiException.NotFound("مورد پیدا نشد.");
         var level = await db.One<(Guid Id, string Name, long Permissions, string Scope)>(
             "select id, name, permissions, scope from iam.permission_levels where id = @id", new { id = input.PermissionLevelId }, ct);

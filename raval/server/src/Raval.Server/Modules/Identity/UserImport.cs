@@ -42,7 +42,7 @@ public sealed record ImportCommitInput(List<ImportRowInput>? Rows, string? Mode,
 /// the action it will take), then the rows the administrator accepts are applied in one transaction. Export writes
 /// the same columns, so export → edit → import round-trips. Headers may be Persian or English.
 /// </summary>
-public sealed class UserImportService(Db db, AccessService access, AuditService audit, SettingsService settings)
+public sealed class UserImportService(Db db, AccessService access, AuditService audit, SettingsService settings, SodService sod)
 {
     public const int MaxRows = 20_000;
 
@@ -371,9 +371,13 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                     await c.ExecuteAsync(tx.Cmd("update iam.users set manager_id = @mid where id = @id", new { id, mid }, ct));
                 }
                 foreach (var g in SplitList(r.Data.Groups))
+                {
+                    var gid = lookup.Groups[PersianText.Normalize(g)];
+                    await sod.Enforce(who, id, "group", gid, tx, ct);
                     await c.ExecuteAsync(tx.Cmd("""
-                        insert into iam.group_members (group_id, user_id, added_by, source) values (@g, @id, @by, 'manual') on conflict do nothing
-                        """, new { g = lookup.Groups[PersianText.Normalize(g)], id, by = who.User?.Id }, ct));
+                        insert into iam.group_members (group_id, user_id, added_by, source) values (@gid, @id, @by, 'manual') on conflict do nothing
+                        """, new { gid, id, by = who.User?.Id }, ct));
+                }
             }
             await audit.Log(who, "user.imported", "user", null, new { created, updated, rejected = results.Count - ok.Count, mode, source }, tx: tx, ct: ct);
         }, ct);

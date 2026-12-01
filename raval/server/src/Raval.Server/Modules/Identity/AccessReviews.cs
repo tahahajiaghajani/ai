@@ -125,7 +125,7 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         return id;
     }
 
-    public Task<List<JsonObject>> List(Guid? reviewerId, string? status, CancellationToken ct) => db.Rows("""
+    public Task<List<JsonObject>> List(Guid? reviewerId, string? status, CancellationToken ct, Guid? id = null) => db.Rows("""
         select r.id, r.name, r.kind, r.securable_id, s.title as securable_title, s.type as securable_type, r.group_id, g.name as group_name,
                r.reviewer_id, u.display_name as reviewer_name, r.due_at, r.status, r.created_at, r.completed_at, r.default_decision, r.auto_apply,
                cb.display_name as created_by_name, (r.status = 'open' and r.due_at < now()) as overdue,
@@ -137,17 +137,16 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         left join iam.securables s on s.id = r.securable_id
         left join iam.groups g on g.id = r.group_id
         left join iam.users cb on cb.id = r.created_by
-        where (@reviewerId::uuid is null or r.reviewer_id = @reviewerId) and (@status::text is null or r.status = @status)
+        where (@reviewerId::uuid is null or r.reviewer_id = @reviewerId) and (@status::text is null or r.status = @status) and (@id::uuid is null or r.id = @id)
         order by (r.status = 'open') desc, r.due_at nulls last, r.created_at desc
         limit 500
-        """, new { reviewerId, status }, ct);
+        """, new { reviewerId, status, id }, ct);
 
     public async Task<JsonObject> Get(UserContext who, Guid id, CancellationToken ct)
     {
         var r = await Load(id, ct);
         await DemandReviewerOrAdmin(who, r, ct);
-        var head = (await List(null, null, ct)).FirstOrDefault(x => x["id"]!.GetValue<string>() == id.ToString())
-            ?? throw ApiException.NotFound("بازبینی پیدا نشد.");
+        var head = (await List(null, null, ct, id)).FirstOrDefault() ?? throw ApiException.NotFound("بازبینی پیدا نشد.");
         head["description"] = await db.Scalar<string?>("select description from iam.access_reviews where id = @id", new { id }, ct);
         head["lines"] = new JsonArray([.. (await db.Rows("""
             select i.id, i.assignment_id, i.principal_type, i.principal_id, i.snapshot, i.decision, i.note, i.decided_at, d.display_name as decided_by_name, i.applied_at,
