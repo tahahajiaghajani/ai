@@ -201,7 +201,10 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
             where (d.from_user = @id or d.to_user = @id) and d.revoked_at is null and d.valid_to > now()
             order by d.valid_from
             """, new { id }, ct)).Cast<JsonNode>()]);
-        u["activeSessions"] = await db.Scalar<long>("select count(*) from iam.sessions where user_id = @id and revoked_at is null and expires_at > now()", new { id }, ct);
+        u["activeSessions"] = await db.Scalar<long>("""
+            select count(*) from iam.sessions
+            where user_id = @id and revoked_at is null and expires_at > now() and last_seen_at > now() - make_interval(mins => @idle)
+            """, new { id, idle = (await settings.Get<SecuritySettings>(ct)).SessionIdleMinutes }, ct);
         u["apiTokens"] = await db.Scalar<long>("select count(*) from iam.api_tokens where user_id = @id and revoked_at is null and (expires_at is null or expires_at > now())", new { id }, ct);
         u["globalPermissions"] = new JsonArray([.. Perms.Codes(await access.EffectiveFor(id, WellKnown.SystemSecurable, null, ct) & (Perm)Perms.GlobalMask).Select(c => (JsonNode)c)]);
         return u;

@@ -221,16 +221,18 @@ public static class SessionAdmin
     public static void Map(IEndpointRouteBuilder api)
     {
         var g = api.Group("/admin/sessions", "identity");
-        g.MapGet("/", async (Guid? userId, string? q, int? page, int? pageSize, UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        g.MapGet("/", async (Guid? userId, string? q, int? page, int? pageSize, UserContext who, AccessService access, Db db, SettingsService settings, CancellationToken ct) =>
         {
             await access.DemandAny(who, ct, Perm.ManageSecurity, Perm.ManageUsers);
             var p = new PageQuery(page ?? 1, pageSize ?? 50);
             var term = string.IsNullOrWhiteSpace(q) ? null : "%" + Core.Persian.PersianText.Normalize(q) + "%";
+            // sessions that still work (an idle one is refused at its next request already)
             const string where = """
-                where s.revoked_at is null and s.expires_at > now() and (@userId::uuid is null or s.user_id = @userId)
+                where s.revoked_at is null and s.expires_at > now() and s.last_seen_at > now() - make_interval(mins => @idle)
+                  and (@userId::uuid is null or s.user_id = @userId)
                   and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text || ' ' || coalesce(s.ip, '')) like @term)
                 """;
-            var args = new { userId, term, p.SafeSize, p.Offset, sid = who.User?.SessionId };
+            var args = new { userId, term, p.SafeSize, p.Offset, sid = who.User?.SessionId, idle = (await settings.Get<SecuritySettings>(ct)).SessionIdleMinutes };
             var items = await db.Rows($"""
                 select s.id, s.user_id, u.display_name, u.username::text as username, s.created_at, s.last_seen_at, s.expires_at, s.ip, s.user_agent,
                        s.mfa_passed, (s.id = @sid) as current, u.is_system_admin

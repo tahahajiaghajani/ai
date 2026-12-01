@@ -41,11 +41,14 @@ public sealed class AuthModule : IModule
         g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization().RequireRateLimiting("login");
-        g.MapGet("/sessions", async (UserContext who, Db db) =>
+        // sessions that still work: not revoked, not expired, not idle past the policy (as SessionStore.Validate decides)
+        g.MapGet("/sessions", async (UserContext who, Db db, SettingsService settings, CancellationToken ct) =>
             Results.Ok(await db.Rows("""
                 select id, created_at, last_seen_at, ip, user_agent, (id = @sid) as current
-                from iam.sessions where user_id = @uid and revoked_at is null and expires_at > now() order by last_seen_at desc
-                """, new { uid = who.Id, sid = who.Require().SessionId }))).RequireAuthorization();
+                from iam.sessions where user_id = @uid and revoked_at is null and expires_at > now()
+                  and last_seen_at > now() - make_interval(mins => @idle)
+                order by last_seen_at desc
+                """, new { uid = who.Id, sid = who.Require().SessionId, idle = (await settings.Get<SecuritySettings>(ct)).SessionIdleMinutes }, ct))).RequireAuthorization();
         g.MapDelete("/sessions/{id}", async (string id, UserContext who, Db db, SessionStore sessions) =>
         {
             var owns = await db.Scalar<bool>("select exists(select 1 from iam.sessions where id = @id and user_id = @uid)", new { id, uid = who.Id });
