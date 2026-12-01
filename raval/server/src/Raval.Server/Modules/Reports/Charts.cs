@@ -83,7 +83,9 @@ public static class ChartAdvisor
             if (measures.Count >= 3 && n is >= 3 and <= 12) return new ChartChoice("radar", "مقایسهٔ چند سنجه", Alt("radar"));
             if (measures.Count == 2 && n >= 8) return new ChartChoice("scatter", "رابطهٔ دو سنجه", Alt("scatter"));
             var negative = rows.Any(x => (ReportEngine.Num(x[measures[0].Key]) ?? 0) < 0);
-            if (additive && !negative && n is >= 2 and <= 6 && measures.Count == 1) return new ChartChoice("donut", "سهم هر گروه از کل", Alt("donut"));
+            // shares need the whole: the top groups of a ranking without a «سایر» row are not it
+            var whole = !r.Truncated || r.Rows.Count > rows.Count;
+            if (additive && !negative && whole && n is >= 2 and <= 6 && measures.Count == 1) return new ChartChoice("donut", "سهم هر گروه از کل", Alt("donut"));
             var longLabels = rows.Count > 0 && rows.Average(x => (x[d.Key + "Label"]?.ToString() ?? "").Length) > 12;
             if (n <= 12) return longLabels ? new ChartChoice("hbar", "مقایسهٔ گروه‌ها (برچسب‌های بلند)", Alt("hbar")) : new ChartChoice("bar", "مقایسهٔ گروه‌ها", Alt("bar"));
             if (n <= 40) return new ChartChoice("hbar", "رتبه‌بندی گروه‌ها", Alt("hbar"));

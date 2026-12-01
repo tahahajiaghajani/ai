@@ -258,7 +258,8 @@ public class ReportPureTests
     }
 
     // ------------------------------------------------------------------------------------------ charts & narratives
-    private static QueryResult Result(string? bucket, (string Key, string Label, double Value)[] rows, string agg = "count", string? format = "integer", double? total = null)
+    private static QueryResult Result(string? bucket, (string Key, string Label, double Value)[] rows, string agg = "count", string? format = "integer", double? total = null,
+        bool truncated = false)
     {
         var cols = new List<ResultColumn>();
         if (bucket != "none") cols.Add(new ResultColumn { Key = "d0", Label = "گروه", Role = "dimension", Bucket = bucket });
@@ -267,7 +268,7 @@ public class ReportPureTests
         {
             Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", Columns = cols,
             Rows = rows.Select(x => new JsonObject { ["d0"] = x.Key, ["d0Label"] = x.Label, ["m0"] = x.Value }).ToList(),
-            AsOf = Now,
+            AsOf = Now, Truncated = truncated,
         };
         r.Totals = new JsonObject { ["m0"] = total ?? rows.Sum(x => x.Value) };
         return r;
@@ -290,6 +291,27 @@ public class ReportPureTests
         Assert.Contains("line", ChartAdvisor.Recommend(spec, months).Alternatives);
         // a requested chart that cannot show the data is ignored
         Assert.NotEqual("heatmap", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "heatmap" }, cats).Type);
+    }
+
+    [Fact]
+    public void TheTopGroupsOfARankingAreNotDrawnAsSharesOfTheWhole()
+    {
+        // «۲ شعبهٔ برتر از نظر مجموع مبلغ» of three branches: the two rows are not the whole, so a donut's percentages would be wrong
+        var spec = new QuerySpec
+        {
+            Dataset = "x", Measures = [new() { Agg = "sum", Field = "amount" }], Dimensions = [new() { Field = "branch" }],
+            Sort = [new SortSpec { By = "m0", Dir = "desc" }], Limit = 2,
+        };
+        var top = Result(null, [("vanak", "شعبه ونک", 24_900_000_000), ("central", "شعبه مرکزی", 19_200_000_000)], "sum", "currency", 60_864_000_000, truncated: true);
+        var choice = ChartAdvisor.Recommend(spec, top);
+        Assert.Contains(choice.Type, new[] { "bar", "hbar" });
+        Assert.DoesNotContain("سهم", choice.Reason);
+        // asked for by name it is still drawn, and with a «سایر» row the slices are shares of the whole again
+        Assert.Equal("donut", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "donut", Limit = 2 }, top).Type);
+        top.Rows.Add(new JsonObject { ["d0"] = null, ["d0Label"] = "سایر", ["m0"] = 16_764_000_000, ["isOther"] = true });
+        Assert.Equal("donut", ChartAdvisor.Recommend(spec, top).Type);
+        // every group shown: shares as before
+        Assert.Equal("donut", ChartAdvisor.Recommend(spec, Result(null, [("a", "الف", 10), ("b", "ب", 5)])).Type);
     }
 
     [Fact]
