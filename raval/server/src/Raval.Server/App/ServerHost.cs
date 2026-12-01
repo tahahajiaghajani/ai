@@ -65,7 +65,7 @@ public static class ServerHost
         s.AddSingleton(options);
         s.AddSingleton(hardware);
         s.AddSingleton(profile);
-        s.AddSingleton(sp => new Db(options, profile));
+        s.AddSingleton(sp => new Db(options, profile, sp.GetRequiredService<ILogger<Db>>()));
         s.AddSingleton<SettingsService>();
         if (!string.IsNullOrWhiteSpace(options.Security.MasterKey)) s.AddSingleton<SecretProtector>();
         s.AddSingleton<AccessService>();

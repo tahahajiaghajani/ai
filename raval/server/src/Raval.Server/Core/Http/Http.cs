@@ -83,6 +83,8 @@ public static class ErrorHandling
                 ctx.Response.ContentType = "application/problem+json";
                 if (ex is ApiException { Status: 429 } a && a.Extra is not null)
                     ctx.Response.Headers.RetryAfter = JsonSerializer.SerializeToElement(a.Extra, Json.Options).GetProperty("retryAfter").ToString();
+                // the database was busy (pool timeout, statement timeout): a client may try again shortly
+                if (code is "db_unavailable" or "db_timeout") ctx.Response.Headers.RetryAfter = "5";
                 await ctx.Response.WriteAsync(JsonSerializer.Serialize(new { status, code, title, errors, extra, traceId = ctx.TraceIdentifier }, Json.Options));
             }
         });

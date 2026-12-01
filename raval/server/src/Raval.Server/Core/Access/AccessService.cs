@@ -123,24 +123,26 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (_unitPaths is { } hit && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60)) return hit.Paths;
         var paths = (await c.QueryAsync<(Guid Id, Guid[] Path)>(new CommandDefinition("select id, path from iam.org_units", cancellationToken: ct)))
             .ToDictionary(x => x.Id, x => x.Path);
-        _unitPaths = new UnitPathCache(paths, DateTime.UtcNow);
+        var epoch = Interlocked.Read(ref _principalEpoch);
+        db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _unitPaths = new UnitPathCache(paths, DateTime.UtcNow); });
         return paths;
     }
 
     // ------------------------------------------------------------------ principals
+    // The caches below keep only committed reads (Db.AfterCommit): inside a transaction the lookups run on its connection
+    // (no second pooled connection while it holds one) and so see its own writes, which a rollback takes back.
     public async Task<PrincipalSet> Principals(Guid userId, CancellationToken ct = default)
     {
         var epoch = Interlocked.Read(ref _principalEpoch);
         if (_principals.TryGetValue(userId, out var hit) && hit.Epoch == epoch && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60))
             return hit.Set;
-        var set = await LoadPrincipals(userId, ct);
-        _principals[userId] = (set, DateTime.UtcNow, epoch);
+        var set = await db.Use(c => LoadPrincipals(c, userId, ct), ct);
+        db.AfterCommit(() => _principals[userId] = (set, DateTime.UtcNow, epoch));
         return set;
     }
 
-    private async Task<PrincipalSet> LoadPrincipals(Guid userId, CancellationToken ct)
+    private async Task<PrincipalSet> LoadPrincipals(Npgsql.NpgsqlConnection c, Guid userId, CancellationToken ct)
     {
-        await using var c = await db.OpenAsync(ct);
         var u = await c.QueryFirstOrDefaultAsync<(string Username, string Status, bool IsSystemAdmin, Guid? OrgUnitId, JsonObject? Attributes, string? Title, string? DisplayName, DateTime? DeletedAt, string? EmployeeNo, Guid? ManagerId)>(
             new CommandDefinition("select username::text, status, is_system_admin, org_unit_id, attributes, title, display_name, deleted_at, employee_no, manager_id from iam.users where id = @userId", new { userId }, cancellationToken: ct));
         if (u.Username is null) return new PrincipalSet { UserId = userId, Active = false };
@@ -178,13 +180,19 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             UnitPaths = await UnitPaths(c, ct),
         };
         // dynamic groups: rules over the person's attributes (user.attributes.*, user.orgUnitId, ...)
-        _dynamicGroups ??= (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
-            "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", cancellationToken: ct))).ToList();
-        if (_dynamicGroups.Count > 0)
+        var dynamicGroups = _dynamicGroups;
+        if (dynamicGroups is null)
+        {
+            var epoch = Interlocked.Read(ref _principalEpoch);
+            var loaded = dynamicGroups = (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
+                "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", cancellationToken: ct))).ToList();
+            db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _dynamicGroups ??= loaded; });
+        }
+        if (dynamicGroups.Count > 0)
         {
             var ctx = set.Context();
             var dynamicHits = new List<Guid>();
-            foreach (var (id, rule) in _dynamicGroups)
+            foreach (var (id, rule) in dynamicGroups)
                 try { if (ConditionEvaluator.Evaluate(rule, _ => null, ctx)) dynamicHits.Add(id); }
                 catch (Exception e) { log.LogWarning(e, "dynamic group {Group} rule failed", id); }
             if (dynamicHits.Count > 0)
@@ -210,7 +218,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (_securables.TryGetValue(id, out var s)) return s;
         var epoch = Interlocked.Read(ref _securableEpoch);
         s = await db.One<SecurableRow>("select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = @id", new { id }, ct);
-        if (s is not null && Interlocked.Read(ref _securableEpoch) == epoch) _securables[id] = s;
+        if (s is { } row) db.AfterCommit(() => { if (Interlocked.Read(ref _securableEpoch) == epoch) _securables[id] = row; });
         return s;
     }
 
@@ -224,7 +232,8 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
             where ra.securable_id = @aclId
             """, new { aclId }, ct)).ToArray();
-        if (Interlocked.Read(ref _aclEpoch) == epoch) _acls[aclId] = a;
+        var rows = a;
+        db.AfterCommit(() => { if (Interlocked.Read(ref _aclEpoch) == epoch) _acls[aclId] = rows; });
         return a;
     }
 
@@ -337,9 +346,15 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         return [.. (await Acl(root.AclId, ct)).Where(a => a.Effect == "allow" && (a.ValidTo is not { } to || to > now))];
     }
 
-    private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct) =>
-        _dynamicGroups ??= (await db.Query<(Guid Id, JsonNode Rule)>(
+    private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct)
+    {
+        if (_dynamicGroups is { } hit) return hit;
+        var epoch = Interlocked.Read(ref _principalEpoch);
+        var loaded = (await db.Query<(Guid Id, JsonNode Rule)>(
             "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", ct: ct)).ToList();
+        db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _dynamicGroups ??= loaded; });
+        return loaded;
+    }
 
     /// <summary>The groups and every (non-deleted) group they are nested in.</summary>
     private async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct) =>

@@ -226,15 +226,18 @@ public sealed partial class ProcessEngine(
         var data = input.Data ?? [];
         var instanceId = Guid.CreateVersion7();
         var userId = who.User?.Id;
+        // the start form is looked up before the transaction: from its save on, the form's numbering counter stays locked until commit
+        var formKey = start.Obj("form")?["key"].S();
+        var startForm = formKey is not null && Forms is { } lookup
+            ? await lookup.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
+              ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.")
+            : null;
         var result = await InRun(who, null, async run =>
         {
             Guid? recordId = null;
             var vars = new JsonObject();
-            var formKey = start.Obj("form")?["key"].S();
-            if (formKey is not null && Forms is { } forms)
+            if (startForm is { } def && Forms is { } forms)
             {
-                var def = await forms.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
-                    ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.");
                 var fields = forms.Fields(def.Schema);
                 var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
                 var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),

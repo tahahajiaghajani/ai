@@ -408,10 +408,7 @@ public sealed class SchemaCache
 
     public bool TryGet(Guid formId, int version, out (JsonObject Raw, ParsedSchema Parsed) hit) => _versions.TryGetValue((formId, version), out hit);
 
-    public (JsonObject Raw, ParsedSchema Parsed) Put(Guid formId, int version, JsonObject raw)
-    {
-        var entry = (raw, ParsedSchema.Parse(raw));
-        _versions[(formId, version)] = entry;
-        return entry;
-    }
+    public static (JsonObject Raw, ParsedSchema Parsed) Entry(JsonObject raw) => (raw, ParsedSchema.Parse(raw));
+
+    public void Store(Guid formId, int version, (JsonObject Raw, ParsedSchema Parsed) entry) => _versions[(formId, version)] = entry;
 }

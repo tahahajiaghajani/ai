@@ -44,7 +44,8 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         var json = await db.Scalar<string>("select value::text from core.settings where key = @k", new { k = KeyOf(typeof(T)) }, ct);
         var value = json is null ? new T() : JsonSerializer.Deserialize<T>(json, Json.Options) ?? new T();
         DecryptSecrets(value);
-        _cache[typeof(T)] = value;
+        // read inside a transaction (on its connection): kept only once it committed
+        db.AfterCommit(() => _cache[typeof(T)] = value);
         return value;
     }
 
@@ -57,6 +58,8 @@ public sealed class SettingsService(Db db, IServiceProvider services)
             on conflict (key) do update set value = excluded.value, updated_at = now(), updated_by = excluded.updated_by
             """, new { k = KeyOf(typeof(T)), v = new Jsonb(JsonSerializer.Serialize(copy, Json.Options)), by }, ct);
         _cache.TryRemove(typeof(T), out _);
+        // written inside a transaction: other requests may have cached the old value until it commits
+        db.AfterCommit(() => _cache.TryRemove(typeof(T), out _));
     }
 
     public void Invalidate() => _cache.Clear();
