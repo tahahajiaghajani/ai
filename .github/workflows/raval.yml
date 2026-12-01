@@ -1,0 +1,178 @@
+# Raval «روال» (raval/) — the server's build and tests against PostgreSQL 17 + pgvector and the web app's typecheck,
+# build and tests (Linux); then the Windows installer (raval/packaging) built from pinned, SHA-256-verified binaries
+# on a Windows runner, smoke-tested as a bank's administrator would install it (silent, port 443 held by another
+# program, no Internet: first run, upgrade in place, uninstall keeping data, reinstall, purge), uploaded as an
+# artifact and published on the Releases page: raval-v<version> from main, a pre-release raval-preview-<branch>
+# from any other branch. Guide: raval/docs/INSTALL_FA.md
+name: "Raval · CI and Windows installer"
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "raval/**"
+      - ".github/workflows/raval.yml"
+  pull_request:
+    paths:
+      - "raval/**"
+      - ".github/workflows/raval.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: raval-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  linux:
+    # a pull request from this repository is already built by the push of its branch
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: raval
+          POSTGRES_PASSWORD: raval
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U raval"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      RAVAL_TEST_PG: Host=127.0.0.1;Port=5432;Username=raval;Password=raval;Database=postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Server build
+        working-directory: raval/server
+        run: dotnet build -c Release
+      - name: Server tests (PostgreSQL 17 + pgvector service)
+        working-directory: raval/server
+        run: dotnet test -c Release --no-build
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: raval/web/package-lock.json
+      - name: Web install
+        working-directory: raval/web
+        run: npm ci --no-audit --no-fund
+      - name: Web typecheck
+        working-directory: raval/web
+        run: npm run typecheck
+      - name: Web build
+        working-directory: raval/web
+        run: npm run build
+      - name: Web tests
+        working-directory: raval/web
+        # modules add their tests over time: no test file yet is not a failure
+        run: npm test -- --passWithNoTests
+
+  windows:
+    needs: [linux]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: raval/web/package-lock.json
+      - name: The packaging scripts parse under Windows PowerShell 5.1 (an administrator may run them with powershell.exe)
+        shell: powershell
+        run: |
+          $failed = 0
+          foreach ($f in Get-ChildItem raval/packaging/scripts/*.ps1) {
+            $errors = $null
+            # read as powershell.exe -File reads a script: ANSI unless it has a byte-order mark
+            [void][System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($f.FullName, [Text.Encoding]::Default), [ref]$null, [ref]$errors)
+            foreach ($e in @($errors)) { if ($e) { $failed++; Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)" } }
+          }
+          if ($failed) { exit 1 }
+      - name: The packaging scripts parse under PowerShell 7
+        run: |
+          $failed = 0
+          foreach ($f in Get-ChildItem raval/packaging/scripts/*.ps1) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
+            foreach ($e in @($errors)) { if ($e) { $failed++; Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)" } }
+          }
+          if ($failed) { exit 1 }
+      - name: Cache pinned binaries (PostgreSQL, pgvector build, llama.cpp, Inno Setup)
+        uses: actions/cache@v4
+        with:
+          path: raval/packaging/.cache
+          key: raval-deps-${{ hashFiles('raval/packaging/deps.json') }}
+      - name: Fetch and verify the pinned binaries
+        run: ./raval/packaging/scripts/fetch-deps.ps1
+      - name: Build pgvector with MSVC
+        run: ./raval/packaging/scripts/build-pgvector.ps1
+      - name: Build the installer (raval.exe, web app, Inno Setup)
+        run: ./raval/packaging/scripts/build-installer.ps1
+      - name: Smoke test (silent install with 443 held and no Internet, first run, upgrade, uninstall, reinstall, purge)
+        run: |
+          $setup = Get-ChildItem raval/packaging/out/Raval-Setup-*.exe | Select-Object -First 1
+          Write-Host "installer: $($setup.Name) $([math]::Round($setup.Length / 1MB, 1)) MB"
+          ./raval/packaging/scripts/smoke-test.ps1 -Installer $setup.FullName -AirGapped -Logs "$env:RUNNER_TEMP/raval-logs"
+      - name: Restore outbound traffic
+        if: always()
+        run: Set-NetFirewallProfile -All -DefaultOutboundAction Allow
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raval-windows-installer
+          path: |
+            raval/packaging/out/Raval-Setup-*.exe
+            raval/packaging/out/Raval-Setup-*.exe.sha256
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raval-windows-logs
+          path: |
+            ${{ runner.temp }}/raval-logs
+            raval/packaging/out/*.log
+            raval/packaging/.cache/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Publish on the Releases page
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' raval/server/src/Raval.Server/Raval.Server.csproj | head -1)
+          NOTES="فایل نصب ویندوز «روال» (Raval) ${VERSION}: فرایندساز، فرم‌ساز، اسناد و دستیار هوشمند برای سرور ویندوز بدون اینترنت. Raval-Setup را اجرا کنید؛ PostgreSQL، سرویس‌ها و HTTPS خودکار پیکربندی می‌شوند. مدل‌های هوش مصنوعی جداگانه (پوشهٔ models کنار فایل نصب). راهنما: raval/docs/INSTALL_FA.md"
+          # main publishes the version's release; every other branch only its own pre-release (deleted and created
+          # again on each run), so work in progress never replaces what people download
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAG="raval-v${VERSION}"; TITLE="روال (Raval) ${VERSION}"; PRE=""
+          else
+            TAG="raval-preview-${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}"; TITLE="روال (Raval) ${VERSION} — پیش‌نمایش (${GITHUB_REF_NAME})"; PRE="--prerelease"
+          fi
+          gh release delete "$TAG" --cleanup-tag -y 2>/dev/null || true
+          gh release create "$TAG" raval/packaging/out/Raval-Setup-*.exe raval/packaging/out/Raval-Setup-*.exe.sha256 \
+            --target "$GITHUB_SHA" --title "$TITLE" $PRE --notes "$NOTES"
+          gh release view "$TAG" --json assets --jq '.assets[].name'
