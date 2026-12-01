@@ -104,12 +104,15 @@ public static class Ets
         return best!;
     }
 
-    /// <summary>Point forecasts and 80%/95% intervals for <paramref name="h"/> steps after the last observation.</summary>
-    public static List<ForecastValue> Forecast(EtsFit fit, int n, int h, bool nonNegative = true)
+    /// <summary>
+    /// Point forecasts and 80%/95% intervals for <paramref name="h"/> steps after the last observation. For count series
+    /// (<paramref name="counts"/>) the spread is never narrower than Poisson noise (variance ≥ mean), so a near-perfect
+    /// in-sample fit, or too little history to estimate σ, does not claim certainty.
+    /// </summary>
+    public static List<ForecastValue> Forecast(EtsFit fit, int n, int h, bool nonNegative = true, bool counts = false)
     {
         var list = new List<ForecastValue>();
-        var seasonal = fit.Model.EndsWith('A') && fit.Season > 1;
-        var trend = fit.Model.StartsWith("AA", StringComparison.Ordinal);
+        var (trend, seasonal) = Shape(fit);
         double phiSum = 0, varSum = 0;
         for (var step = 1; step <= h; step++)
         {
@@ -118,17 +121,46 @@ public static class Ets
             var mean = fit.Level + (trend ? phiSum * fit.Trend : 0) + s;
             if (step > 1)
             {
-                var j = step - 1;
-                var phij = 0.0;
-                for (var k = 1; k <= j; k++) phij += Math.Pow(fit.Phi, k);
-                var c = fit.Alpha + (trend ? fit.Beta * phij : 0) + (seasonal && j % fit.Season == 0 ? fit.Gamma : 0);
+                var c = C(fit, step - 1, trend, seasonal);
                 varSum += c * c;
             }
             var sd = fit.Sigma * Math.Sqrt(1 + varSum);
+            if (counts) sd = Math.Max(sd, Math.Sqrt(Math.Max(mean, 0)));
             double Clamp(double v) => nonNegative ? Math.Max(0, v) : v;
-            list.Add(new ForecastValue(step, Clamp(mean), Clamp(mean - 1.2816 * sd), Clamp(mean + 1.2816 * sd), Clamp(mean - 1.96 * sd), Clamp(mean + 1.96 * sd)));
+            list.Add(new ForecastValue(step, Clamp(mean), Clamp(mean - Z80 * sd), Clamp(mean + Z80 * sd), Clamp(mean - Z95 * sd), Clamp(mean + Z95 * sd)));
         }
         return list;
+    }
+
+    /// <summary>
+    /// The total of the next <paramref name="h"/> steps with its intervals. Summing per-step bounds would overstate
+    /// the spread; an error at step i also moves every later step through c_j, so Var = σ²·Σᵢ (1 + c₁ + … + c_{h−i})²,
+    /// and for counts at least the Poisson variance (the total's mean).
+    /// </summary>
+    public static ForecastValue Total(EtsFit fit, int n, int h, bool counts = true)
+    {
+        var mean = Forecast(fit, n, h).Sum(v => v.Mean);
+        var (trend, seasonal) = Shape(fit);
+        var prefix = new double[Math.Max(h, 1)];
+        for (var j = 1; j < h; j++) prefix[j] = prefix[j - 1] + C(fit, j, trend, seasonal);
+        var variance = 0.0;
+        for (var i = 1; i <= h; i++) variance += Math.Pow(1 + prefix[h - i], 2);
+        var sd = fit.Sigma * Math.Sqrt(variance);
+        if (counts) sd = Math.Max(sd, Math.Sqrt(Math.Max(mean, 0)));
+        return new ForecastValue(h, mean, Math.Max(0, mean - Z80 * sd), mean + Z80 * sd, Math.Max(0, mean - Z95 * sd), mean + Z95 * sd);
+    }
+
+    private const double Z80 = 1.2816, Z95 = 1.96;
+
+    private static (bool Trend, bool Seasonal) Shape(EtsFit fit) =>
+        (fit.Model.StartsWith("AA", StringComparison.Ordinal), fit.Model.EndsWith('A') && fit.Season > 1);
+
+    /// <summary>c_j = α + β·(φ + … + φʲ) + γ·[j mod m = 0]: how much an error moves the forecast j steps later.</summary>
+    private static double C(EtsFit fit, int j, bool trend, bool seasonal)
+    {
+        var phij = 0.0;
+        for (var k = 1; k <= j; k++) phij += Math.Pow(fit.Phi, k);
+        return fit.Alpha + (trend ? fit.Beta * phij : 0) + (seasonal && j % fit.Season == 0 ? fit.Gamma : 0);
     }
 
     public static string ModelName(EtsFit f) => f.Model switch

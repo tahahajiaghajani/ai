@@ -41,6 +41,71 @@ public class AnalyticsPureTests
     }
 
     [Fact]
+    public void ForecastIntervalsMatchASimulationOfTheModel()
+    {
+        // damped trend + weekly season: simulate the model forward and compare the spread of the last step and of the total
+        double[] seasonals = [3, -2, 1, 0, -1, 2, -3];
+        var fit = new EtsFit("AAdA", 7, 0.3, 0.05, 0.1, 0.9, 2.0, 0, 0, null, 100, 1.5, seasonals, []);
+        const int n = 50, h = 14, sims = 20000;
+        var rnd = new Random(11);
+        double Gauss() => Math.Sqrt(-2 * Math.Log(1 - rnd.NextDouble())) * Math.Cos(2 * Math.PI * rnd.NextDouble());
+        var last = new double[sims];
+        var sums = new double[sims];
+        for (var k = 0; k < sims; k++)
+        {
+            double l = fit.Level, b = fit.Trend, y = 0, sum = 0;
+            var s = (double[])seasonals.Clone();
+            for (var t = 1; t <= h; t++)
+            {
+                var i = (n - 1 + t) % 7;
+                var e = fit.Sigma * Gauss();
+                y = l + fit.Phi * b + s[i] + e;
+                l = l + fit.Phi * b + fit.Alpha * e;
+                b = fit.Phi * b + fit.Beta * e;
+                s[i] += fit.Gamma * e;
+                sum += y;
+            }
+            last[k] = y;
+            sums[k] = sum;
+        }
+        static (double Mean, double Sd) Stats(double[] xs)
+        {
+            var m = xs.Average();
+            return (m, Math.Sqrt(xs.Sum(x => (x - m) * (x - m)) / (xs.Length - 1)));
+        }
+        var step = Ets.Forecast(fit, n, h, nonNegative: false)[^1];
+        var total = Ets.Total(fit, n, h, counts: false);
+        var (lastMean, lastSd) = Stats(last);
+        var (sumMean, sumSd) = Stats(sums);
+        Assert.True(Math.Abs(step.Mean - lastMean) < 0.2, $"{step.Mean} vs {lastMean}");
+        Assert.InRange((step.Upper95 - step.Mean) / 1.96 / lastSd, 0.96, 1.04);
+        Assert.True(Math.Abs(total.Mean - sumMean) < 1.5, $"{total.Mean} vs {sumMean}");
+        Assert.InRange((total.Upper95 - total.Mean) / 1.96 / sumSd, 0.96, 1.04);
+    }
+
+    [Fact]
+    public void CountForecastsNeverClaimCertainty()
+    {
+        // a perfectly periodic series is fitted exactly (σ ≈ 0); Poisson noise still widens the intervals
+        var y = Enumerable.Range(0, 70).Select(i => i % 7 is 0 or 3 ? 2.0 : 0.0).ToList();
+        var fit = Ets.Fit(y, 7);
+        Assert.True(fit.Sigma < 1e-3);
+        var steps = Ets.Forecast(fit, y.Count, 14, counts: true);
+        Assert.Contains(steps, s => s.Mean > 1 && s.Upper80 - s.Mean >= 1.28 * Math.Sqrt(s.Mean) - 1e-9);
+        var total = Ets.Total(fit, y.Count, 14);
+        Assert.Equal(8, total.Mean, 1);
+        Assert.True(total.Lower80 < total.Mean && total.Upper80 > total.Mean + 3);
+
+        // the total's spread is smaller than adding up the steps' spreads
+        var rnd = new Random(5);
+        var noisy = Enumerable.Range(0, 120).Select(t => 30 + 8 * Math.Sin(2 * Math.PI * t / 7) + rnd.NextDouble() * 10).ToList();
+        var nf = Ets.Fit(noisy, 7);
+        var perStep = Ets.Forecast(nf, noisy.Count, 14).Sum(f => f.Upper80 - f.Mean);
+        var sum = Ets.Total(nf, noisy.Count, 14, counts: false);
+        Assert.True(sum.Upper80 - sum.Mean < perStep, $"{sum.Upper80 - sum.Mean} vs {perStep}");
+    }
+
+    [Fact]
     public void AnomaliesUseRobustZOnTheSameWeekday()
     {
         var start = Jalali.ToUtc(1405, 6, 1);

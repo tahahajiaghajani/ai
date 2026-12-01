@@ -170,7 +170,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
         if (firstData > 0) history = history.Skip(firstData).ToList();
         var h = Math.Clamp(horizon ?? (bucket == "day" ? 14 : 3), 1, bucket == "day" ? 90 : 24);
         var fit = Ets.Fit(history.Select(p => p.Value).ToList(), season);
-        var values = Ets.Forecast(fit, history.Count, h);
+        var values = Ets.Forecast(fit, history.Count, h, counts: true);
+        var total = Ets.Total(fit, history.Count, h);
         var next = nowStart;
         var forecast = new List<object>();
         foreach (var v in values)
@@ -180,9 +181,6 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
                 lower95 = Math.Round(v.Lower95, 2), upper95 = Math.Round(v.Upper95, 2) });
             next = Buckets.Next(bucket, next);
         }
-        var sum = values.Sum(v => v.Mean);
-        var lo = values.Sum(v => v.Lower80);
-        var hi = values.Sum(v => v.Upper80);
         var unit = bucket == "day" ? "روز" : "ماه";
         return new
         {
@@ -191,9 +189,11 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
             rmse = Math.Round(fit.Rmse, 3), mape = fit.Mape is null ? (double?)null : Math.Round(fit.Mape.Value, 4),
             history = history.Select((p, i) => new { p.Key, p.Label, p.Value, fitted = i < fit.Fitted.Length && !double.IsNaN(fit.Fitted[i]) ? Math.Round(fit.Fitted[i], 2) : (double?)null }),
             forecast,
+            total = new { value = Math.Round(total.Mean, 2), lower80 = Math.Round(total.Lower80, 2), upper80 = Math.Round(total.Upper80, 2),
+                lower95 = Math.Round(total.Lower95, 2), upper95 = Math.Round(total.Upper95, 2) },
             summary = history.Count < 3
                 ? "دادهٔ کافی برای پیش‌بینی نیست."
-                : $"پیش‌بینی {Periods.Fa(h)} {unit} آینده: حدود {Fmt.Number(sum, 0)} ({Metrics[metric]})، بازهٔ ۸۰٪ از {Fmt.Number(lo, 0)} تا {Fmt.Number(hi, 0)}.",
+                : $"پیش‌بینی {Periods.Fa(h)} {unit} آینده: حدود {Fmt.Number(total.Mean, 0)} ({Metrics[metric]})، بازهٔ ۸۰٪ از {Fmt.Number(Math.Floor(total.Lower80), 0)} تا {Fmt.Number(Math.Ceiling(total.Upper80), 0)}.",
         };
     }
 
@@ -460,7 +460,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
 
     public static object Describe(AnomalyPoint a) => new
     {
-        a.Metric, metricLabel = Metrics.GetValueOrDefault(a.Metric, a.Metric), a.Day, day = Jalali.Format(a.Day, persianDigits: true), a.Value, a.Baseline, a.Z, a.Direction, a.Severity,
+        a.Metric, metricLabel = Metrics.GetValueOrDefault(a.Metric, a.Metric), a.Day, dayLabel = Jalali.Format(a.Day, persianDigits: true), a.Value, a.Baseline, a.Z, a.Direction, a.Severity,
         text = $"{Metrics.GetValueOrDefault(a.Metric, a.Metric)} در {Jalali.Format(a.Day, persianDigits: true)}: {Fmt.Number(a.Value, 0)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} روزهای مشابه ({(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی)",
     };
 
