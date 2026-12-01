@@ -107,7 +107,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
                 update iam.org_units set name = @name, code = @code, kind = @kind, manager_id = @ManagerId, sort = coalesce(@Sort, sort),
                   description = @d, attributes = coalesce(@attrs, attributes), updated_at = now()
                 where id = @id
-                """, new { id, name, code, kind, input.ManagerId, input.Sort, d = IdentityText.Trim(input.Description), attrs = input.Attributes is null ? null : new Jsonb(input.Attributes) }, ct));
+                """, new { id, name, code, kind, input.ManagerId, input.Sort, d = IdentityText.Trim(input.Description), attrs = new Jsonb(input.Attributes) }, ct));
             await audit.Log(who, "org.unit_updated", "org_unit", id.ToString(), new
             {
                 name = cur.Name != name ? new { from = cur.Name, to = name } : null,

@@ -168,4 +168,25 @@ public class GroupsOrgTests(AdminApp app) : IClassFixture<AdminApp>
         await admin.DeleteJson($"/api/admin/org/units/{empty}");
         Assert.DoesNotContain((await admin.GetJson("/api/admin/org/units")).AsArray(), u => u!.Str("id") == empty);
     }
+
+    [DbFact]
+    public async Task EditingAUnitWithoutAttributesKeepsThem()
+    {
+        await app.User("oe_admin", admin: true);
+        var admin = await app.Login("oe_admin");
+        var managerId = await app.User("oe_manager");
+        var unit = (await admin.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "شعبهٔ مرکزی", code = "B-OE1", kind = "branch", attributes = new { branch_code = "900" } }))["id"]!.GetValue<string>();
+
+        // the org chart's editor sends no attributes: the edit is saved and the stored attributes stay
+        await admin.PutJson($"/api/admin/org/units/{unit}", new { parentId = Seeder.RootOrgUnit, name = "شعبهٔ مرکزی تهران", code = "B-OE1", kind = "branch", managerId, sort = 0, description = (string?)null });
+        var saved = (await admin.GetJson("/api/admin/org/units")).AsArray().First(u => u!.Str("id") == unit)!;
+        Assert.Equal("شعبهٔ مرکزی تهران", saved.Str("name"));
+        Assert.Equal(managerId.ToString(), saved.Str("managerId"));
+        Assert.Equal("900", saved["attributes"]!["branch_code"]!.GetValue<string>());
+
+        // sent attributes replace the stored ones
+        await admin.PutJson($"/api/admin/org/units/{unit}", new { name = "شعبهٔ مرکزی تهران", kind = "branch", managerId, attributes = new { branch_code = "901" } });
+        saved = (await admin.GetJson("/api/admin/org/units")).AsArray().First(u => u!.Str("id") == unit)!;
+        Assert.Equal("901", saved["attributes"]!["branch_code"]!.GetValue<string>());
+    }
 }
