@@ -25,6 +25,8 @@ public sealed class PrincipalSet
     public HashSet<Guid> Groups { get; init; } = [];
     public List<RoleHolding> Roles { get; init; } = [];
     public JsonObject Attributes { get; init; } = new();
+    /// <summary>Paths of all org units (shared, cached by <see cref="AccessService"/>) for "inMyUnitTree" in memory.</summary>
+    public IReadOnlyDictionary<Guid, Guid[]>? UnitPaths { get; init; }
 
     public sealed record RoleHolding(Guid RoleId, Guid? UnitId, Guid[] UnitPath);
 
@@ -42,6 +44,7 @@ public sealed class PrincipalSet
         Attributes = Attributes,
         NowUtc = now ?? DateTime.UtcNow,
         Ip = ip,
+        UnitPaths = UnitPaths,
     };
 }
 
@@ -95,6 +98,8 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     private readonly ConcurrentDictionary<Guid, AssignmentRow[]> _acls = new();
     private readonly ConcurrentDictionary<Guid, SecurableRow> _securables = new();
     private List<(Guid Id, JsonNode Rule)>? _dynamicGroups;
+    private sealed record UnitPathCache(IReadOnlyDictionary<Guid, Guid[]> Paths, DateTime At);
+    private UnitPathCache? _unitPaths;
     private long _principalEpoch, _securableEpoch, _aclEpoch;
 
     // the epochs keep a read that raced an invalidation from storing what it read before the change (as Principals does)
@@ -109,7 +114,17 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public void InvalidatePrincipals(Guid? userId = null)
     {
         if (userId is { } u) _principals.TryRemove(u, out _);
-        else { Interlocked.Increment(ref _principalEpoch); _principals.Clear(); _dynamicGroups = null; }
+        else { Interlocked.Increment(ref _principalEpoch); _principals.Clear(); _dynamicGroups = null; _unitPaths = null; }
+    }
+
+    /// <summary>Every org unit's path (deleted ones too, as the SQL form sees them), cached for a minute.</summary>
+    private async Task<IReadOnlyDictionary<Guid, Guid[]>> UnitPaths(Npgsql.NpgsqlConnection c, CancellationToken ct)
+    {
+        if (_unitPaths is { } hit && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60)) return hit.Paths;
+        var paths = (await c.QueryAsync<(Guid Id, Guid[] Path)>(new CommandDefinition("select id, path from iam.org_units", cancellationToken: ct)))
+            .ToDictionary(x => x.Id, x => x.Path);
+        _unitPaths = new UnitPathCache(paths, DateTime.UtcNow);
+        return paths;
     }
 
     // ------------------------------------------------------------------ principals
@@ -160,6 +175,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             Groups = groups,
             Roles = roles,
             Attributes = attrs,
+            UnitPaths = await UnitPaths(c, ct),
         };
         // dynamic groups: rules over the person's attributes (user.attributes.*, user.orgUnitId, ...)
         _dynamicGroups ??= (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
@@ -389,7 +405,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         {
             UserId = p.UserId, Username = username, Title = title, EmployeeNo = employeeNo, ManagerId = managerId, Active = p.Active,
             IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = orgUnitId, OrgUnitPath = path, Groups = p.Groups, Roles = p.Roles,
-            Attributes = attributes ?? new JsonObject(),
+            Attributes = attributes ?? new JsonObject(), UnitPaths = p.UnitPaths,
         };
     }
 

@@ -4,6 +4,7 @@ using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Auth;
+using Raval.Core.Conditions;
 using Raval.Core.Http;
 using Raval.Core.Data;
 using Raval.Tests.Infrastructure;
@@ -210,6 +211,24 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
         await securables.AddAssignment(admin, item, new AssignmentInput("user", ownerId, BuiltinLevels.ReadLevel.Id));
         Assert.True(await access.Has(admin, item, Perm.ViewItems));
         Assert.Contains(item, await access.AclIdsWith(admin, Perm.ViewItems));
+    }
+
+    [DbFact]
+    public async Task APersonsContextSeesTheirSubUnits()
+    {
+        var access = app.Services.GetRequiredService<AccessService>();
+        Guid region = Guid.CreateVersion7(), branch = Guid.CreateVersion7();
+        await app.Database.Db.Exec("""
+            insert into iam.org_units (id, parent_id, name, kind) values (@region, '00000000-0000-0000-0003-000000000001', 'منطقهٔ آزمون', 'region');
+            insert into iam.org_units (id, parent_id, name, kind) values (@branch, @region, 'شعبهٔ آزمون', 'branch');
+            """, new { region, branch });
+        access.InvalidatePrincipals();
+        var userId = await app.CreateUser("tree_user", orgUnitId: region);
+        var ctx = (await access.Principals(userId)).Context();
+        var rule = JsonNode.Parse("""{"field":"unit","op":"inMyUnitTree"}""");
+        Assert.True(ConditionEvaluator.Evaluate(rule, _ => JsonValue.Create(branch.ToString()), ctx));
+        Assert.True(ConditionEvaluator.Evaluate(rule, _ => JsonValue.Create(region.ToString()), ctx));
+        Assert.False(ConditionEvaluator.Evaluate(rule, _ => JsonValue.Create("00000000-0000-0000-0003-000000000001"), ctx));
     }
 
     [DbFact]

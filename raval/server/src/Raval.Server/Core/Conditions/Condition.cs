@@ -73,6 +73,9 @@ public sealed class ConditionContext
     public JsonObject Attributes { get; init; } = new();
     public DateTime NowUtc { get; init; } = DateTime.UtcNow;
     public string? Ip { get; init; }
+    /// <summary>Path (root … unit) of every org unit, so "inMyUnitTree" on a single unit value sees sub-units the way
+    /// the SQL form does (iam.org_units.path). Without it only the person's own unit matches.</summary>
+    public IReadOnlyDictionary<Guid, Guid[]>? UnitPaths { get; init; }
 
     public JsonNode? Ref(string path)
     {
@@ -123,9 +126,15 @@ public static class ConditionEvaluator
             case "inMyGroups": return left is not null && ctx.Groups.Any(g => g.ToString() == Str(left));
             case "inMyUnit": return ctx.OrgUnitId is { } u && Str(left) == u.ToString();
             case "inMyUnitTree":
-                // the row's unit path (array) contains the person's unit, or the row's unit is the person's unit
-                if (left is JsonArray path) return ctx.OrgUnitId is { } pu && path.Any(x => Str(x) == pu.ToString());
-                return ctx.OrgUnitId is { } u2 && Str(left) == u2.ToString();
+            {
+                // the row's unit path (array) contains the person's unit, or the row's unit is the person's unit or one
+                // below it (its path in iam.org_units contains the person's unit, as the SQL form checks)
+                if (ctx.OrgUnitId is not { } mine) return false;
+                if (left is JsonArray path) return path.Any(x => Str(x) == mine.ToString());
+                var unit = Str(left);
+                return unit == mine.ToString()
+                    || (Guid.TryParse(unit, out var g) && g.ToString() == unit && ctx.UnitPaths is { } paths && paths.TryGetValue(g, out var up) && up.Contains(mine));
+            }
             case "withinLastDays":
                 return AsDate(left) is { } d1 && Num(right) is { } n1 && d1 >= ctx.NowUtc.AddDays(-(double)n1);
             case "olderThanDays":
@@ -133,7 +142,7 @@ public static class ConditionEvaluator
             case "in": return right is JsonArray ra && ra.Any(x => EqualsLoose(left, x));
             case "nin": return right is not JsonArray rn || !rn.Any(x => EqualsLoose(left, x));
             case "between":
-                return right is JsonArray { Count: 2 } b && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
+                return !IsBlank(left) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
             case "contains":
                 if (left is JsonArray la) return la.Any(x => EqualsLoose(x, right));
                 return Norm(left).Contains(Norm(right), StringComparison.Ordinal);
@@ -144,10 +153,11 @@ public static class ConditionEvaluator
             case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
             case "eq": return EqualsLoose(left, right);
             case "ne": return !EqualsLoose(left, right);
-            case "gt": return left is not null && right is not null && Compare(left, right) > 0;
-            case "gte": return left is not null && right is not null && Compare(left, right) >= 0;
-            case "lt": return left is not null && right is not null && Compare(left, right) < 0;
-            case "lte": return left is not null && right is not null && Compare(left, right) <= 0;
+            // ordering needs a value on both sides: a missing or empty value is neither smaller nor larger (as in SQL and the browser)
+            case "gt": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) > 0;
+            case "gte": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) >= 0;
+            case "lt": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) < 0;
+            case "lte": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) <= 0;
             default: return false;
         }
     }
@@ -267,6 +277,18 @@ public sealed class ConditionSql
             _ => "core.fa_normalize(" + P(ConditionEvaluator.Str(v)) + ")",
         };
         var lhs = kind is FieldKind.Text ? $"core.fa_normalize({col})" : col;
+        // ordering as the evaluator does it: a blank value on either side never compares; text holding numbers compares
+        // as numbers, other text by code points (collate "C" is the evaluator's ordinal order, whatever the database's collation)
+        string Ordered(string cmp, JsonNode? v)
+        {
+            if (ConditionEvaluator.IsBlank(v)) return "false";
+            if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
+            var present = $"coalesce({col}::text ~ '[^[:space:]]', false)";
+            var text = $"(core.fa_normalize({col}) collate \"C\" {cmp} core.fa_normalize({P(ConditionEvaluator.Str(v))}) collate \"C\")";
+            return ConditionEvaluator.Num(v) is { } n
+                ? $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)"
+                : $"({present} and {text})";
+        }
 
         switch (op)
         {
@@ -311,8 +333,8 @@ public sealed class ConditionSql
             }
             case "between":
             {
-                if (right is not JsonArray { Count: 2 } b) return "false";
-                return $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
+                if (right is not JsonArray { Count: 2 } b || ConditionEvaluator.IsBlank(b[0]) || ConditionEvaluator.IsBlank(b[1])) return "false";
+                return kind == FieldKind.Text ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
             }
             case "contains":
             case "ncontains":
@@ -335,10 +357,10 @@ public sealed class ConditionSql
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
                 return $"({lhs} is distinct from {Typed(right)})";
-            case "gt": return $"({lhs} > {Typed(right)})";
-            case "gte": return $"({lhs} >= {Typed(right)})";
-            case "lt": return $"({lhs} < {Typed(right)})";
-            case "lte": return $"({lhs} <= {Typed(right)})";
+            case "gt": return Ordered(">", right);
+            case "gte": return Ordered(">=", right);
+            case "lt": return Ordered("<", right);
+            case "lte": return Ordered("<=", right);
             default: return "false";
         }
     }
