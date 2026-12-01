@@ -13,7 +13,10 @@ public static partial class Cli
         Commands["status"] = StatusCommand.Run;
         Commands["backup"] = BackupCommand.Run;
         Commands["restore"] = RestoreCommand.Run;
-        Commands["models"] = ModelsCommand.Run;
+        // list/import (installer manifest helpers) here; verify (hash check against models.json) lives with the AI runtime
+        Commands["models"] = args => args.FirstOrDefault(a => !a.StartsWith('-'))?.ToLowerInvariant() == "verify"
+            ? Raval.Modules.Ai.Runtime.ModelCommands.Run(args)
+            : ModelsCommand.Run(args);
         Commands["service"] = ServiceCommand.Run;
         Commands["help"] = HelpCommand.Run;
     }

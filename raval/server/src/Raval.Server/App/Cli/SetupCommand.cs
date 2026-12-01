@@ -351,7 +351,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             // initdb gives up its administrator rights (a restricted token): the installing account gets its own grant
             grantedUser = WinMachine.CurrentUserSid();
             WinAcl.LockFolder(db, log, (grantedUser, "(OI)(CI)F"));
-            log.Step($"initdb: PostgreSQL {major} cluster in {db} (UTF8, locale C, SCRAM, data checksums)");
+            log.Step($"initdb: PostgreSQL {major} cluster in {db} (UTF8, ICU fa-IR collation, Unicode character classes, SCRAM, data checksums)");
             PgServer.InitCluster(bin, db, _cfg.Db.AdminUsername!, AdminPassword(), log);
         }
         else if (cluster != major)

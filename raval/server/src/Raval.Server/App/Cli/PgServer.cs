@@ -32,23 +32,61 @@ internal static partial class PgServer
         return int.TryParse(File.ReadAllText(f).Trim().Split('.')[0], NumberStyles.None, CultureInfo.InvariantCulture, out var v) ? v : null;
     }
 
-    /// <summary>initdb: UTF8, locale C, SCRAM passwords, data checksums; the superuser's password through a file only
-    /// the current account can read (never on a command line).</summary>
-    public static void InitCluster(string binDir, string dataDir, string superuser, string password, InstallLog log)
+    /// <summary>
+    /// initdb: UTF8, SCRAM passwords, data checksums; the superuser's password through a file only the current account
+    /// can read (never on a command line). Locale: ICU «fa-IR» as the default collation (Persian alphabetical order)
+    /// and a real LC_CTYPE — with LC_CTYPE=C PostgreSQL 17's pg_trgm and full-text parser treat every Persian letter
+    /// as a non-word character (show_trgm('سلام') is empty), so trigram search would find nothing in Persian. On
+    /// Windows any locale works with UTF8 (PostgreSQL converts through UTF-16). Falls back without ICU, then to C.
+    /// </summary>
+    public static string InitCluster(string binDir, string dataDir, string superuser, string password, InstallLog log)
     {
         Directory.CreateDirectory(dataDir);
         var pwfile = Path.Combine(Path.GetTempPath(), "raval-initdb-" + Guid.NewGuid().ToString("N") + ".txt");
         File.WriteAllText(pwfile, password + "\n", new UTF8Encoding(false));
         try
         {
-            Proc.Run(Exe(binDir, "initdb"),
-                ["-D", dataDir, "-U", superuser, "--pwfile=" + pwfile, "-E", "UTF8", "--locale=C", "--auth=scram-sha-256", "--data-checksums"],
-                log, new ProcOptions { Timeout = TimeSpan.FromMinutes(10) });
+            string[] common = ["-D", dataDir, "-U", superuser, "--pwfile=" + pwfile, "-E", "UTF8", "--auth=scram-sha-256", "--data-checksums"];
+            var attempts = LocaleAttempts(OperatingSystem.IsWindows());
+            for (var i = 0; i < attempts.Count; i++)
+            {
+                var (label, args) = attempts[i];
+                try
+                {
+                    Proc.Run(Exe(binDir, "initdb"), [.. common, .. args], log, new ProcOptions { Timeout = TimeSpan.FromMinutes(10) });
+                    log.Info($"initdb locale: {label}");
+                    if (i == attempts.Count - 1)
+                        log.Warn("PostgreSQL uses LC_CTYPE=C: trigram (fuzzy) search will not match Persian words; full-text and vector search still work.");
+                    return label;
+                }
+                catch (Exception e) when (i < attempts.Count - 1)
+                {
+                    log.Warn($"initdb with {label} failed ({e.Message.Split('\n')[0]}); trying the next locale setup");
+                    // initdb removes what it created in an existing folder; make sure nothing is left for the next attempt
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(dataDir))
+                    {
+                        try { if (Directory.Exists(entry)) Directory.Delete(entry, true); else File.Delete(entry); } catch { }
+                    }
+                }
+            }
+            throw new InvalidOperationException("initdb failed");
         }
         finally
         {
             try { File.Delete(pwfile); } catch { /* removed by the system's temp cleanup */ }
         }
+    }
+
+    /// <summary>The locale setups tried in order (pure, tested).</summary>
+    public static IReadOnlyList<(string Label, string[] Args)> LocaleAttempts(bool windows)
+    {
+        var ctype = windows ? "en-US" : "C.UTF-8";
+        return
+        [
+            ($"ICU fa-IR collation, LC_CTYPE {ctype}", ["--locale=C", $"--lc-ctype={ctype}", "--locale-provider=icu", "--icu-locale=fa-IR"]),
+            ($"libc C collation, LC_CTYPE {ctype}", ["--locale=C", $"--lc-ctype={ctype}"]),
+            ("libc C (no Unicode character classes)", ["--locale=C"]),
+        ];
     }
 
     /// <summary>raval-tuning.conf (rewritten), raval-local.conf (created once), the include lines of postgresql.conf and pg_hba.conf.</summary>

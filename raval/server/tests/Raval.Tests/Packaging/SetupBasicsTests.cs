@@ -178,3 +178,18 @@ public class InstallLogTests
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
 }
+
+public class InitdbLocaleTests
+{
+    [Fact]
+    public void PersianFriendlyLocalesComeFirst()
+    {
+        var w = PgServer.LocaleAttempts(windows: true);
+        Assert.Equal(3, w.Count);
+        Assert.Contains("--icu-locale=fa-IR", w[0].Args);
+        Assert.Contains("--lc-ctype=en-US", w[0].Args);
+        Assert.DoesNotContain(w[1].Args, a => a.StartsWith("--icu"));
+        Assert.Equal(["--locale=C"], w[2].Args);
+        Assert.Contains("--lc-ctype=C.UTF-8", PgServer.LocaleAttempts(windows: false)[0].Args);
+    }
+}
