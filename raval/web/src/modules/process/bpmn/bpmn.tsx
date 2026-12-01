@@ -101,7 +101,12 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
 
     useImperativeHandle(ref, () => ({
       modeler: () => modeler.current,
-      saveXml: async () => (await modeler.current.saveXML({ format: true })).xml,
+      saveXml: async () => {
+        // a label still being edited on the canvas belongs to the diagram that is saved
+        const editing = modeler.current.get("directEditing", false);
+        if (editing?.isActive()) editing.complete();
+        return (await modeler.current.saveXML({ format: true })).xml;
+      },
       importXml: async (x: string) => {
         await modeler.current.importXML(x);
         modeler.current.get("canvas").zoom("fit-viewport", "auto");

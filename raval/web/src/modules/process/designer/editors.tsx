@@ -4,6 +4,15 @@ import { Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, T
 import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 
+/**
+ * Commits what is still being typed: a LazyInput writes to the diagram only on blur, so anything that reads the diagram
+ * while one has focus (Ctrl+S, which does not move the focus) blurs it first. React runs the blur handler synchronously.
+ */
+export function flushPendingEdits() {
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.blur();
+}
+
 export function LazyInput({ value, onCommit, placeholder, ltr, textarea, rows = 3, disabled }: {
   value?: string | null;
   onCommit: (v: string) => void;

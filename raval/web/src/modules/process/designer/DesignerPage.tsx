@@ -10,6 +10,7 @@ import { BpmnModelerView, type ModelerHandle } from "../bpmn/bpmn";
 import { processApi, type LintIssue } from "../api";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { FieldStateMatrix } from "./FieldStateMatrix";
+import { flushPendingEdits } from "./editors";
 
 export function IssueList({ issues, onSelect }: { issues: LintIssue[]; onSelect?: (id: string) => void }) {
   if (issues.length === 0) return <Alert type="success" showIcon title="ایرادی پیدا نشد." />;
@@ -58,11 +59,20 @@ export function DesignerPage() {
   }, [xml]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save(); }
+      // e.code: the same key on the Persian layout (where e.key is «س»)
+      if ((e.ctrlKey || e.metaKey) && (e.code === "KeyS" || e.key.toLowerCase() === "s")) { e.preventDefault(); save(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
+
+  // edits made on the canvas so far: «ذخیره نشده» clears only if nothing changed while a save was on its way
+  const edits = useRef(0);
+  /** The diagram as it stands, with the text still being typed in a field committed first (Ctrl+S keeps the focus there). */
+  const snapshot = async () => {
+    flushPendingEdits();
+    return { xml: await canvas.current!.saveXml(), edits: edits.current };
+  };
 
   const mark = (list: LintIssue[]) =>
     canvas.current?.mark({
@@ -74,11 +84,11 @@ export function DesignerPage() {
     if (!canvas.current || !xml) return;
     setBusy("save");
     try {
-      const x = await canvas.current.saveXml();
-      const r = await api.put<{ issues: LintIssue[]; canPublish: boolean }>(`/processes/${id}/draft`, { xml: x });
+      const s = await snapshot();
+      const r = await api.put<{ issues: LintIssue[]; canPublish: boolean }>(`/processes/${id}/draft`, { xml: s.xml });
       setIssues(r.issues);
       mark(r.issues);
-      setDirty(false);
+      if (edits.current === s.edits) setDirty(false);
       message.success("پیش‌نویس ذخیره شد.");
       qc.invalidateQueries({ queryKey: ["process", id] });
     } catch (e) {
@@ -92,7 +102,7 @@ export function DesignerPage() {
     if (!canvas.current || !xml) return;
     setBusy("lint");
     try {
-      const r = await api.post<{ issues: LintIssue[] }>(`/processes/${id}/lint`, { xml: await canvas.current.saveXml() });
+      const r = await api.post<{ issues: LintIssue[] }>(`/processes/${id}/lint`, { xml: (await snapshot()).xml });
       setIssues(r.issues);
       mark(r.issues);
     } catch (e) {
@@ -106,11 +116,11 @@ export function DesignerPage() {
     if (!canvas.current || !xml) return;
     setBusy("publish");
     try {
-      const x = await canvas.current.saveXml();
-      const r = await api.post<{ version: number; warnings: LintIssue[] }>(`/processes/${id}/publish`, { xml: x, note: note || undefined });
+      const s = await snapshot();
+      const r = await api.post<{ version: number; warnings: LintIssue[] }>(`/processes/${id}/publish`, { xml: s.xml, note: note || undefined });
       setIssues(r.warnings);
       mark(r.warnings);
-      setDirty(false);
+      if (edits.current === s.edits) setDirty(false);
       setPublishOpen(false);
       setNote("");
       message.success(`نسخهٔ ${r.version} منتشر شد.`);
@@ -129,8 +139,8 @@ export function DesignerPage() {
   };
 
   const download = async () => {
-    const x = await canvas.current!.saveXml();
-    const blob = new Blob([x], { type: "application/xml" });
+    if (!canvas.current || !xml) return;
+    const blob = new Blob([(await snapshot()).xml], { type: "application/xml" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `${proc.data?.key ?? "process"}.bpmn`;
@@ -181,7 +191,7 @@ export function DesignerPage() {
         }
       />
       <div className="raval-designer">
-        <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => setDirty(true)} onError={(m) => message.error(m)} />
+        <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => { edits.current++; setDirty(true); }} onError={(m) => message.error(m)} />
         <div className="raval-props">
           {modeler && <PropertiesPanel modeler={modeler} element={selected} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
           {issues && (

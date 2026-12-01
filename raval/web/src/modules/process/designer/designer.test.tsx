@@ -1,20 +1,23 @@
 // The designer pages with the bpmn-js canvas replaced by a stub that records the diagrams it is given
 // (bpmn-js needs a real browser's SVG layout). Run: npx vitest run src/modules/process/designer
-import { forwardRef, useEffect, useImperativeHandle } from "react";
+import { act, forwardRef, useEffect, useImperativeHandle } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProcessDetail } from "../api";
-import { appQueryClient, button, click, fakeApi, renderRoutes, waitFor } from "../testing";
+import { appQueryClient, button, click, fakeApi, renderRoutes, typeInto, waitFor } from "../testing";
 import { DesignerPage } from "./DesignerPage";
 import { SimpleDesigner } from "./SimpleDesigner";
 
-const canvas = vi.hoisted(() => ({ loaded: [] as string[] }));
+// what the stub canvas was given, and a name its one properties-style field (commits on blur) writes into the diagram
+const canvas = vi.hoisted(() => ({ loaded: [] as string[], name: "" }));
 
 vi.mock("../bpmn/bpmn", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../bpmn/bpmn")>();
-  const Stub = forwardRef(function StubModeler({ xml }: { xml: string }, ref) {
-    useImperativeHandle(ref, () => ({ modeler: () => null, saveXml: async () => xml, importXml: async () => {}, select: () => {}, mark: () => {} }));
+  const { LazyInput } = await import("./editors");
+  const Stub = forwardRef(function StubModeler({ xml, onChange }: { xml: string; onChange?: () => void }, ref) {
+    const saveXml = async () => (canvas.name ? xml.replace("</definitions>", `<name>${canvas.name}</name></definitions>`) : xml);
+    useImperativeHandle(ref, () => ({ modeler: () => null, saveXml, importXml: async () => {}, select: () => {}, mark: () => {} }));
     useEffect(() => { if (xml) canvas.loaded.push(xml); }, [xml]);
-    return <div className="bpmn-host" />;
+    return <div className="bpmn-host"><LazyInput value={canvas.name} onCommit={(v) => { canvas.name = v; onChange?.(); }} /></div>;
   });
   return { ...actual, BpmnModelerView: Stub, BpmnViewerView: () => null };
 });
@@ -34,6 +37,7 @@ const routes = [
 
 afterEach(() => {
   canvas.loaded.length = 0;
+  canvas.name = "";
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
 });
@@ -75,6 +79,25 @@ describe("process designer and the simple designer's draft", () => {
     await click(button(document.querySelector(".ant-modal")!, "انتشار"));
     await waitFor(() => calls.some((c) => c.method === "POST" && c.path === "/processes/p1/publish"), "the publish request");
     expect(calls.find((c) => c.path === "/processes/p1/publish")!.body.xml).toBe(CHAIN);
+    await page.unmount();
+  }, 30_000);
+
+  it("Ctrl+S saves the text still being typed in a properties field", async () => {
+    const calls = fakeApi({
+      "GET /processes/p1": () => process(CHAIN),
+      "GET /processes/reference": () => reference,
+      "PUT /processes/p1/draft": () => ({ issues: [], canPublish: true }),
+    });
+    const page = await renderRoutes(routes, "/processes/p1/design");
+    await waitFor(() => canvas.loaded.length > 0, "the canvas to get a diagram");
+    const field = page.div.querySelector<HTMLInputElement>(".bpmn-host input")!;
+    await act(async () => { field.focus(); typeInto(field, "پایان کار"); });
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: true, cancelable: true })); });
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save request");
+    expect(calls.find((c) => c.method === "PUT")!.body.xml).toContain("<name>پایان کار</name>");
+    // what was saved is what is on the canvas: no «ذخیره نشده» once the save is back
+    await waitFor(() => !page.div.querySelector(".ant-btn-loading"), "the save to finish");
+    expect(page.div.textContent).not.toContain("ذخیره نشده");
     await page.unmount();
   }, 30_000);
 
