@@ -221,7 +221,7 @@ public sealed class AutomationTestApp : IAsyncLifetime
         {
             var job = await Database.Db.One<Claimed>("""
                 update core.jobs set status = 'running', attempts = attempts + 1, started_at = coalesce(started_at, now()), locked_by = 'test', locked_until = now() + interval '5 minutes'
-                where id = (select id from core.jobs where kind = 'automation.run' and status = 'queued' order by run_at, id limit 1 for update skip locked)
+                where id = (select id from core.jobs where kind = 'automation.run' and status = 'queued' and run_at <= now() order by run_at, id limit 1 for update skip locked)
                 returning id, kind, payload, attempts, max_attempts, owner_id
                 """);
             if (job is null) break;

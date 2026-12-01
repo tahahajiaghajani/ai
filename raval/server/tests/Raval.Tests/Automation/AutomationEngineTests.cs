@@ -65,6 +65,47 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
     // ------------------------------------------------------------------------------------------ triggers
 
     [DbFact]
+    public async Task RunsOverARulesHourlyCapWaitInsteadOfBeingLostAndItsOwnerIsTold()
+    {
+        // a busy form: more new records in an hour than the rule may run for (the cap stops loops, not work)
+        var w = await World();
+        await app.Automation(s => s.MaxRunsPerRulePerHour = 5);
+        try
+        {
+            var form = await w.Loan("capped");
+            var rule = await Create(w.Designer, new
+            {
+                workspaceId = w.Workspace, formId = form, name = "ثبت در دفتر",
+                trigger = new { type = "record.created" },
+                actions = new object[] { new { type = "comment", body = "در دفتر ثبت شد." } },
+            });
+            var records = new List<Guid>();
+            for (var i = 0; i < 8; i++) records.Add(await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری " + i, amount = 1000 + i }));
+            await app.Automate();
+            var runs = await app.Runs(rule);
+            // every record has its run: five ran, three wait for the hour to have room
+            Assert.Equal(records.Order(), runs.Select(r => r.RecordId).Order());
+            Assert.Equal(5, runs.Count(r => r.Status == "ok"));
+            var waiting = runs.Where(r => r.Status == "queued").ToList();
+            Assert.Equal(3, waiting.Count);
+            Assert.All(waiting, r => Assert.False(string.IsNullOrEmpty(r.Error))); // the run log says why
+            Assert.Equal(3, await app.Count("""
+                select count(*) from core.jobs where kind = 'automation.run' and status = 'queued' and run_at > now() + interval '50 minutes'
+                and payload->>'runId' = any(@ids)
+                """, new { ids = waiting.Select(r => r.Id.ToString()).ToArray() }));
+            // the rule's author hears about it once
+            Assert.Equal(1, await app.Count("select count(*) from core.notifications where user_id = @u and kind = 'automation.rule_limit'", new { u = w.DesignerId }));
+            // an hour later they run
+            await app.Database.Db.Exec("update core.jobs set run_at = now() where kind = 'automation.run' and status = 'queued' and payload->>'runId' = any(@ids)",
+                new { ids = waiting.Select(r => r.Id.ToString()).ToArray() });
+            await app.Automate();
+            Assert.All(await app.Runs(rule), r => Assert.Equal("ok", r.Status));
+            Assert.All(await app.Runs(rule), r => Assert.Null(r.Error));
+        }
+        finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
+    }
+
+    [DbFact]
     public async Task UpdatedTriggerHonoursFieldsPreviousValuesAndChanges()
     {
         var w = await World();
