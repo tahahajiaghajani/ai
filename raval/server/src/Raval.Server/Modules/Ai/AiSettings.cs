@@ -137,6 +137,7 @@ public sealed class AiSettings : IValidatedSettings
         ("reports.nl", "گزارش‌ساز زبان طبیعی"),
         ("reports.narrative", "روایت و پیشنهاد گزارش‌ها"),
         ("reports.insights", "پیشنهادهای بهبود از بینش‌ها"),
+        ("query.rql", "تبدیل پرسش فارسی به جست‌وجوی پیشرفته (RQL)"),
     ];
 }
 

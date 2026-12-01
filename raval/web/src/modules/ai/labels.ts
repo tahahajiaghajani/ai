@@ -65,6 +65,7 @@ export const FEATURE_LABELS: Record<string, string> = {
   "reports.nl": "گزارش‌ساز زبان طبیعی",
   "reports.narrative": "روایت و پیشنهاد گزارش‌ها",
   "reports.insights": "پیشنهادهای بهبود از بینش‌ها",
+  "query.rql": "تبدیل پرسش فارسی به جست‌وجوی پیشرفته (RQL)",
 };
 
 /** Switches saved under earlier keys (current key → earlier key; server: AiSettings.LegacyFeatureKeys). */
