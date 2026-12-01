@@ -222,7 +222,10 @@ export function DecisionEditor() {
           fields={[
             { label: "عنوان", value: out.label ?? "", onChange: (v) => change({ ...def, outputs: def.outputs.map((x, j) => (j === c ? { ...x, label: v } : x)) }) },
             { label: "نام متغیر نتیجه", ltr: true, value: out.name, onChange: (v) => change({ ...def, outputs: def.outputs.map((x, j) => (j === c ? { ...x, name: v } : x)) }) },
-            { label: "مقادیر مجاز به ترتیب اولویت (با ویرگول)", ltr: true, value: (out.values ?? []).join(", "), onChange: (v) => change({ ...def, outputs: def.outputs.map((x, j) => (j === c ? { ...x, values: v.split(/[,،]/).map((s) => s.trim()).filter(Boolean) } : x)) }) },
+            {
+              label: "مقادیر مجاز به ترتیب اولویت (با ویرگول)",
+              input: <ValueListInput values={out.values ?? []} onChange={(values) => change({ ...def, outputs: def.outputs.map((x, j) => (j === c ? { ...x, values } : x)) })} />,
+            },
           ]}
           type={out.type ?? undefined} onType={(t) => change({ ...def, outputs: def.outputs.map((x, j) => (j === c ? { ...x, type: t } : x)) })}
           sub={<span className="ltr">{out.name}</span>} />
@@ -303,9 +306,27 @@ export function DecisionEditor() {
   );
 }
 
+const splitList = (text: string) => text.split(/[,،]/).map((s) => s.trim()).filter(Boolean);
+const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/**
+ * A list typed as text («board, committee, region»; the Persian comma separates too). The text stays as typed while the
+ * list follows it on every key — re-joining it at once would swallow a trailing comma or space — and is tidied on blur
+ * or rewritten when the list changes from elsewhere.
+ */
+function ValueListInput({ values, onChange }: { values: string[]; onChange: (values: string[]) => void }) {
+  const [text, setText] = useState(values.join(", "));
+  useEffect(() => setText((t) => (sameList(splitList(t), values) ? t : values.join(", "))), [values]);
+  return (
+    <Input className="ltr" value={text} onBlur={() => setText(splitList(text).join(", "))}
+      onChange={(e) => { setText(e.target.value); onChange(splitList(e.target.value)); }} />
+  );
+}
+
 function ColumnHead({ kind, label, sub, fields, type, onType, canEdit, onRemove }: {
   kind: string; label?: string; sub: React.ReactNode; canEdit: boolean; onRemove?: () => void;
-  fields: { label: string; value: string; ltr?: boolean; onChange: (v: string) => void }[];
+  /** a text field (value, onChange) or an input of its own */
+  fields: { label: string; value?: string; ltr?: boolean; onChange?: (v: string) => void; input?: React.ReactNode }[];
   type?: string; onType: (t: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -320,7 +341,9 @@ function ColumnHead({ kind, label, sub, fields, type, onType, canEdit, onRemove 
       <Modal open={open} title={`ستون ${kind}`} onCancel={() => setOpen(false)} footer={<Space>{onRemove && <Button danger onClick={() => { onRemove(); setOpen(false); }}>حذف ستون</Button>}<Button type="primary" onClick={() => setOpen(false)}>بستن</Button></Space>}>
         <Form layout="vertical">
           {fields.map((f) => (
-            <Form.Item key={f.label} label={f.label}><Input className={f.ltr ? "ltr" : undefined} value={f.value} onChange={(e) => f.onChange(e.target.value)} /></Form.Item>
+            <Form.Item key={f.label} label={f.label}>
+              {f.input ?? <Input className={f.ltr ? "ltr" : undefined} value={f.value} onChange={(e) => f.onChange?.(e.target.value)} />}
+            </Form.Item>
           ))}
           <Form.Item label="نوع"><Select value={type ?? "string"} onChange={onType} options={TYPES} /></Form.Item>
         </Form>
