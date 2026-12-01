@@ -742,7 +742,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                 var shown = FormValidator.Empty(safe[key]) ? "" : ValueText.Shown(f, safe[key]);
                 if (f.Type == "richtext") shown = Regex.Replace(shown, "<[^>]*>", " ");
                 var value = Clip(shown, 60);
-                text = value.Length == 0 ? $"«{f.Label}» خالی شد" : $"«{f.Label}»: {value}";
+                text = value.Length == 0 ? $"«{f.Label}» خالی شد" : $"«{f.Label}»: {Isolated(f, value, RecordSecurity.LooksMasked(safe[key]))}";
             }
             if (text is null) continue;
             if (parts.Count < MaxFieldsPerLine) parts.Add(text);
@@ -751,6 +751,20 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (more > 0) parts.Add($"و {Fa(more)} فیلد دیگر");
         return parts;
     }
+
+    /// <summary>Types whose values are codes: read left to right whatever the line around them.</summary>
+    private static readonly HashSet<string> CodeTypes = ["email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode"];
+
+    /// <summary>
+    /// A value inside a Persian (right-to-left) line: masked values and codes isolated left to right (LRI … PDI) — in such
+    /// a line «••••0899» would read «0899••••», the digits taking the place of the dots — and other text holding Latin
+    /// letters or digits isolated in its own direction (FSI … PDI), so it neither reorders the line nor is reordered by
+    /// it. Persian text stays as it is.
+    /// </summary>
+    private static string Isolated(FieldDef f, string value, bool masked) =>
+        masked || CodeTypes.Contains(f.Type) ? "\u2066" + value + "\u2069"
+        : value.Any(AsciiLetterOrDigit) ? "\u2068" + value + "\u2069"
+        : value;
 }
 
 /// <summary>

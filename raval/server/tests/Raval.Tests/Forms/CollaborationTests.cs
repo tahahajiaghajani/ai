@@ -20,7 +20,7 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
     private sealed record Setup(
         HttpClient Admin, HttpClient Clerk, HttpClient Reader, HttpClient Full, HttpClient Outsider, HttpClient Other,
         Guid AdminId, Guid ClerkId, Guid ReaderId, Guid FullId, Guid OutsiderId, Guid OtherId, Guid Rev1Id, Guid Rev2Id,
-        Guid FormId, Guid VaultId);
+        Guid FormId, Guid VaultId, HttpClient ViewOnly, Guid ViewOnlyId, Guid WorkspaceId);
 
     // xUnit makes a new instance per test: the setup is shared per fixture (tests of a class run one at a time)
     private static readonly Dictionary<TestApp, Setup> Setups = [];
@@ -36,6 +36,8 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         var otherId = await app.CreateUser("co_other", displayName: "کارشناس شعبهٔ ب");
         var rev1 = await app.CreateUser("co_rev1", displayName: "بررسی‌کنندهٔ یکم");
         var rev2 = await app.CreateUser("co_rev2", displayName: "بررسی‌کنندهٔ دوم");
+        // reads the records, not their history (the built-in «فقط مشاهده» level has no ViewVersions)
+        var viewOnlyId = await app.CreateUser("co_view", displayName: "ناظر فقط‌دیدنی");
         var admin = await app.Login("co_admin");
         var ws = await FormsKit.Workspace(admin, "collab");
         var formId = await FormsKit.Form(admin, ws, "collab_loans", $$$"""
@@ -56,12 +58,14 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         await FormsKit.Grant(admin, sid, otherId, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"B"}""");
         await FormsKit.Grant(admin, sid, rev1, BuiltinLevels.ReadLevel.Id);
         await FormsKit.Grant(admin, sid, rev2, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Grant(admin, sid, viewOnlyId, BuiltinLevels.ViewOnly.Id);
         // a form only the administrator reads
         var vault = await FormsKit.Form(admin, ws, "collab_vault", """
             {"components":[{"type":"text","key":"name","label":"نام","required":true}],"settings":{"titleTemplate":"{{name}}"}}
             """);
         var s = new Setup(admin, await app.Login("co_clerk"), await app.Login("co_reader"), await app.Login("co_full"), await app.Login("co_out"),
-            await app.Login("co_other"), adminId, clerkId, readerId, fullId, outsiderId, otherId, rev1, rev2, formId, vault);
+            await app.Login("co_other"), adminId, clerkId, readerId, fullId, outsiderId, otherId, rev1, rev2, formId, vault,
+            await app.Login("co_view"), viewOnlyId, ws);
         Setups[app] = s;
         return s;
     }
@@ -274,6 +278,29 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         var notes = await Notes(s.Rev1Id, "forms.watch", rid);
         Assert.Equal(2, notes.Count);
         Assert.Contains("وضعیت: «ثبت‌شده»", notes[1].Body);
+    }
+
+    [DbFact]
+    public async Task MaskedValuesAndCodesReadLeftToRightInNotifications()
+    {
+        var s = await Init();
+        var rid = await Loan(s, "شرکت کد ملی");
+        await s.Reader.PostJson(Url(s, rid, "/watch"), new { });
+        await s.Full.PostJson(Url(s, rid, "/watch"), new { });
+        await Edit(s, s.Admin, rid, new { nationalCode = "0499370899", customer = "Pars Leasing شرکت" });
+        await SendDue();
+        // isolated (LRI … PDI): in a right-to-left line the masked «••••0899» would otherwise read «0899••••» (an ordinal
+        // comparison: a culture-aware one passes over the invisible isolates)
+        var reader = Assert.Single(await Notes(s.ReaderId, "forms.watch", rid)).Body!;
+        Assert.Contains("«کد ملی»: \u2066••••0899\u2069", reader, StringComparison.Ordinal);
+        // a code reads left to right; other text with Latin letters keeps its own direction (FSI … PDI)
+        var full = Assert.Single(await Notes(s.FullId, "forms.watch", rid)).Body!;
+        Assert.Contains("«کد ملی»: \u20660499370899\u2069", full, StringComparison.Ordinal);
+        Assert.Contains("«مشتری»: \u2068Pars Leasing شرکت\u2069", full, StringComparison.Ordinal);
+        // Persian text needs no isolate
+        await Edit(s, s.Admin, rid, new { customer = "شرکت کد ملی" });
+        await SendDue();
+        Assert.EndsWith("«مشتری»: شرکت کد ملی", (await Notes(s.FullId, "forms.watch", rid))[1].Body!, StringComparison.Ordinal);
     }
 
     [DbFact]
