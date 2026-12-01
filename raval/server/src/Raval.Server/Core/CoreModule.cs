@@ -107,23 +107,32 @@ public sealed class CoreModule : IModule
         pl.MapPost("/", async (PermissionLevelInput input, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageSecurity, ct);
-            var perms = Perms.FromCodes(input.Permissions);
-            if (input.Scope == "object") perms &= (Perm)Perms.ObjectMask;
+            var perms = LevelPerms(input.Permissions, input.Scope);
+            // a global level can only be used on the system root: nobody defines one beyond their own rights there
+            if (input.Scope == "global") await GuardLevelRights(who, access, perms, ct);
             var id = Guid.CreateVersion7();
             await db.Exec("insert into iam.permission_levels (id, code, name, description, permissions, scope, sort) values (@id, @Code, @Name, @Description, @p, @Scope, 500)",
                 new { id, input.Code, input.Name, input.Description, p = (long)perms, input.Scope }, ct);
-            await audit.Write(who, "permissions.level_created", "permission_level", id.ToString(), input, ct: ct);
+            await audit.Write(who, "permissions.level_created", "permission_level", id.ToString(), new { input.Code, input.Name, input.Scope, permissions = Perms.Codes(perms) }, ct: ct);
             return Results.Ok(new { id });
         });
         pl.MapPut("/{id:guid}", async (Guid id, PermissionLevelInput input, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageSecurity, ct);
-            var perms = Perms.FromCodes(input.Permissions);
-            var n = await db.Exec("update iam.permission_levels set name = @Name, description = @Description, permissions = @p where id = @id and not is_builtin",
+            var cur = await db.One<LevelRow>("select id, code, name, description, permissions, is_builtin, scope, sort from iam.permission_levels where id = @id", new { id }, ct)
+                ?? throw ApiException.NotFound("سطح دسترسی پیدا نشد.");
+            if (cur.IsBuiltin) throw ApiException.BadRequest("سطح‌های پیش‌ساخته تغییر نمی‌کنند؛ یک سطح جدید بسازید.");
+            var perms = LevelPerms(input.Permissions, cur.Scope);
+            // editing a level changes every assignment of it at once: where it counts on the system root (global
+            // levels, object levels assigned there) the same rule as granting or revoking it there applies
+            var onRoot = cur.Scope == "global" || await db.Scalar<bool>(
+                "select exists(select 1 from iam.role_assignments where permission_level_id = @id and securable_id = @root)", new { id, root = WellKnown.SystemSecurable }, ct);
+            if (onRoot) await GuardLevelRights(who, access, perms | (Perm)cur.Permissions, ct);
+            await db.Exec("update iam.permission_levels set name = @Name, description = @Description, permissions = @p where id = @id and not is_builtin",
                 new { id, input.Name, input.Description, p = (long)perms }, ct);
-            if (n == 0) throw ApiException.BadRequest("سطح‌های پیش‌ساخته تغییر نمی‌کنند؛ یک سطح جدید بسازید.");
             access.InvalidateAcl();
-            await audit.Write(who, "permissions.level_changed", "permission_level", id.ToString(), input, ct: ct);
+            await audit.Write(who, "permissions.level_changed", "permission_level", id.ToString(),
+                new { cur.Code, input.Name, from = Perms.Codes((Perm)cur.Permissions), to = Perms.Codes(perms) }, ct: ct);
             return Results.Ok(new { ok = true });
         });
         pl.MapDelete("/{id:guid}", async (Guid id, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
@@ -134,6 +143,28 @@ public sealed class CoreModule : IModule
             await audit.Write(who, "permissions.level_deleted", "permission_level", id.ToString(), ct: ct);
             return Results.Ok(new { ok = true });
         });
+    }
+
+    /// <summary>The bits of a level: object levels carry only object permissions, global levels only global ones.</summary>
+    private static Perm LevelPerms(IEnumerable<string>? codes, string scope)
+    {
+        var perms = Perms.FromCodes(codes ?? []);
+        return scope switch
+        {
+            "object" => perms & (Perm)Perms.ObjectMask,
+            "global" => perms & (Perm)Perms.GlobalMask,
+            _ => throw ApiException.BadRequest("نوع سطح باید «روی موارد» (object) یا «سامانه‌ای» (global) باشد."),
+        };
+    }
+
+    /// <summary>Like granting on the system root (<see cref="Securables"/>): only a system administrator defines rights
+    /// there that they do not hold themselves.</summary>
+    private static async Task GuardLevelRights(UserContext who, AccessService access, Perm levelPerms, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        var mine = await access.Effective(who, WellKnown.SystemSecurable, ct);
+        if ((levelPerms & ~mine) != Perm.None)
+            throw ApiException.Forbidden("سطحی با دسترسی‌هایی بیش از دسترسی خودتان را نمی‌توانید تعریف کنید.");
     }
 
     private sealed class LevelRow
@@ -202,14 +233,19 @@ public sealed class CoreModule : IModule
             return Results.Ok(list);
         }).DisableAntiforgery();
 
-        g.MapGet("/{id:guid}", async (Guid id, bool? download, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks, AuditService audit, CancellationToken ct) =>
+        g.MapGet("/{id:guid}", async (Guid id, bool? download, HttpContext http, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks, AuditService audit, CancellationToken ct) =>
         {
             var b = await blobs.Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             var ok = false;
             foreach (var c in checks) if (await c.CanRead(who, id, ct)) { ok = true; break; }
             if (!ok) throw ApiException.Forbidden("دسترسی به این فایل را ندارید.");
-            if (download == true) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
-            return Results.File(blobs.Open(b), b.ContentType, download == true ? b.FileName : null, enableRangeProcessing: true);
+            // uploads are other people's content: only images, PDF and text open in the browser, everything else is
+            // an attachment, and nothing served here runs scripts with this site's origin
+            var (type, inlineType) = BlobStore.Serving(b.FileName);
+            var inline = inlineType && download != true;
+            if (type != "application/pdf") http.Response.Headers.ContentSecurityPolicy = BlobStore.SandboxPolicy;
+            if (!inline) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
+            return Results.File(blobs.Open(b), type, inline ? null : b.FileName, enableRangeProcessing: true);
         });
     }
 

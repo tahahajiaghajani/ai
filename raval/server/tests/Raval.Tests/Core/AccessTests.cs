@@ -1,8 +1,10 @@
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Auth;
+using Raval.Core.Conditions;
 using Raval.Core.Http;
 using Raval.Core.Data;
 using Raval.Tests.Infrastructure;
@@ -109,6 +111,124 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
         // … but never a level carrying rights they do not hold (system administrator)
         var e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(sec, WellKnown.SystemSecurable, new AssignmentInput("user", secId, BuiltinLevels.SystemAdmin.Id)));
         Assert.Equal(403, e.Status);
+    }
+
+    [DbFact]
+    public async Task SecurityAdminCannotWidenALevelBeyondTheirOwnRights()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var secId = await app.CreateUser("lvl_sec");
+        var sysId = await app.CreateUser("lvl_sys", admin: true);
+        var sysCtx = UserContext.For(new SessionUser(sysId, "lvl_sys", "sys", null, true, true, false, "t"));
+        await securables.AddAssignment(sysCtx, WellKnown.SystemSecurable, new AssignmentInput("user", secId, BuiltinLevels.SecurityAdmin.Id));
+        access.InvalidatePrincipals();
+        var sec = await app.Login("lvl_sec");
+        var sys = await app.Login("lvl_sys");
+        string[] everything = ["directory", "manage_system", "backups", "integrations", "manage_ai", "manage_queue", "retention", "create_workspaces"];
+
+        // a global level within the security administrator's rights, assigned to themselves on the root …
+        var level = (await sec.PostJson("/api/permission-levels", new { code = "lvl_dir", name = "پوشه", permissions = new[] { "directory" }, scope = "global" }))["id"]!.GetValue<string>();
+        await sec.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new { principalType = "user", principalId = secId, permissionLevelId = level });
+        // … cannot then be widened to rights they do not hold
+        var widened = await sec.PutAsJsonAsync($"/api/permission-levels/{level}", new { code = "lvl_dir", name = "پوشه", permissions = everything, scope = "global" });
+        Assert.Equal(403, (int)widened.StatusCode);
+        access.InvalidatePrincipals();
+        Assert.False((await access.EffectiveFor(secId, WellKnown.SystemSecurable)).Has(Perm.ManageSystem));
+        // nor created with them
+        Assert.Equal(403, (int)(await sec.PostAsJsonAsync("/api/permission-levels", new { code = "lvl_all", name = "همه", permissions = everything, scope = "global" })).StatusCode);
+
+        // an object level used on the root (everything inherits from it) is guarded the same way
+        var rootObject = (await sys.PostJson("/api/permission-levels", new { code = "lvl_browse", name = "دیدن", permissions = new[] { "browse" } }))["id"]!.GetValue<string>();
+        await sys.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new { principalType = "everyone", permissionLevelId = rootObject });
+        Assert.Equal(403, (int)(await sec.PutAsJsonAsync($"/api/permission-levels/{rootObject}", new { code = "lvl_browse", name = "دیدن", permissions = new[] { "browse", "view", "edit" } })).StatusCode);
+
+        // an object level used elsewhere is the security administrator's to define; global codes are dropped from it
+        var plain = (await sec.PostJson("/api/permission-levels", new { code = "lvl_review", name = "بازبینی", permissions = new[] { "browse", "view" } }))["id"]!.GetValue<string>();
+        await sec.PutJson($"/api/permission-levels/{plain}", new { code = "lvl_review", name = "بازبینی", permissions = new[] { "browse", "view", "approve", "manage_system" } });
+        Assert.Equal((long)(Perm.BrowseStructure | Perm.ViewItems | Perm.ApproveItems),
+            await app.Database.Db.Scalar<long>("select permissions from iam.permission_levels where id = @plain::uuid", new { plain }));
+
+        // a system administrator may widen any custom level; the audit row records both rights sets
+        await sys.PutJson($"/api/permission-levels/{level}", new { code = "lvl_dir", name = "پوشه", permissions = new[] { "directory", "health" }, scope = "global" });
+        var details = JsonNode.Parse((await app.Database.Db.Scalar<string>("select details::text from core.audit_log where action = 'permissions.level_changed' and object_id = @level order by id desc limit 1", new { level }))!)!;
+        Assert.Equal(["directory"], details["from"]!.AsArray().Select(x => x!.GetValue<string>()));
+        Assert.Equal(["directory", "health"], details["to"]!.AsArray().Select(x => x!.GetValue<string>()).Order());
+        Assert.Equal(400, (int)(await sys.PostAsJsonAsync("/api/permission-levels", new { code = "lvl_odd", name = "عجیب", permissions = new[] { "view" }, scope = "planet" })).StatusCode);
+    }
+
+    [DbFact]
+    public async Task SharingIsForItemsOnly()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var sysId = await app.CreateUser("share_sys", admin: true);
+        var editorId = await app.CreateUser("share_editor");
+        var sys = UserContext.For(new SessionUser(sysId, "share_sys", "sys", null, true, true, false, "t"));
+        var editor = UserContext.For(new SessionUser(editorId, "share_editor", "editor", null, false, true, false, "t"));
+        Guid ws = default, library = default, form = default, record = default, document = default;
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            ws = await securables.Create(tx, "workspace", null, "share-ws", sysId, null);
+            library = await securables.Create(tx, "library", ws, "share-lib", sysId, ws);
+            form = await securables.Create(tx, "form", ws, "share-form", sysId, ws);
+            record = await securables.Create(tx, "record", form, "share-record", sysId, ws);
+            document = await securables.Create(tx, "document", library, "share-doc", sysId, ws);
+        });
+        access.InvalidateSecurables();
+        // "edit" carries ShareItems but not ManagePermissions
+        await securables.AddAssignment(sys, ws, new AssignmentInput("user", editorId, BuiltinLevels.Edit.Id));
+
+        // containers: the workspace, a library, a form — sharing would hand out the whole container
+        foreach (var container in new[] { ws, library, form })
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(editor, container, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id)));
+            Assert.Equal(403, e.Status);
+        }
+        Assert.True((await access.Securable(library))!.Inherits);
+        // items: a record and a document may be shared within the person's own rights
+        await securables.AddAssignment(editor, record, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id));
+        await securables.AddAssignment(editor, document, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id));
+    }
+
+    [DbFact]
+    public async Task SystemAdministratorsSeeEveryItemWithUniquePermissions()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var adminId = await app.CreateUser("uacl_admin", admin: true);
+        var ownerId = await app.CreateUser("uacl_owner");
+        var admin = UserContext.For(new SessionUser(adminId, "uacl_admin", "admin", null, true, true, false, "t"));
+        Guid ws = default, item = default;
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            ws = await securables.Create(tx, "workspace", null, "uacl-ws", adminId, null);
+            item = await securables.Create(tx, "record", ws, "uacl-item", ownerId, ws);
+        });
+        access.InvalidateSecurables();
+        // the item's own ACL names only its owner; the administrator is not mentioned (nor denied)
+        await securables.BreakInheritance(admin, item, copy: false);
+        await securables.AddAssignment(admin, item, new AssignmentInput("user", ownerId, BuiltinLevels.ReadLevel.Id));
+        Assert.True(await access.Has(admin, item, Perm.ViewItems));
+        Assert.Contains(item, await access.AclIdsWith(admin, Perm.ViewItems));
+    }
+
+    [DbFact]
+    public async Task APersonsContextSeesTheirSubUnits()
+    {
+        var access = app.Services.GetRequiredService<AccessService>();
+        Guid region = Guid.CreateVersion7(), branch = Guid.CreateVersion7();
+        await app.Database.Db.Exec("""
+            insert into iam.org_units (id, parent_id, name, kind) values (@region, '00000000-0000-0000-0003-000000000001', 'منطقهٔ آزمون', 'region');
+            insert into iam.org_units (id, parent_id, name, kind) values (@branch, @region, 'شعبهٔ آزمون', 'branch');
+            """, new { region, branch });
+        access.InvalidatePrincipals();
+        var userId = await app.CreateUser("tree_user", orgUnitId: region);
+        var ctx = (await access.Principals(userId)).Context();
+        var rule = JsonNode.Parse("""{"field":"unit","op":"inMyUnitTree"}""");
+        Assert.True(ConditionEvaluator.Evaluate(rule, _ => JsonValue.Create(branch.ToString()), ctx));
+        Assert.True(ConditionEvaluator.Evaluate(rule, _ => JsonValue.Create(region.ToString()), ctx));
+        Assert.False(ConditionEvaluator.Evaluate(rule, _ => JsonValue.Create("00000000-0000-0000-0003-000000000001"), ctx));
     }
 
     [DbFact]

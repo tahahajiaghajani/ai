@@ -14,6 +14,8 @@ export interface ConditionContext {
   groups?: string[];
   attributes?: Record<string, unknown>;
   now?: Date;
+  /** Path (root … unit) of an org unit, so "inMyUnitTree" on a single unit value sees sub-units as the server does. */
+  unitPath?: (unitId: string) => string[] | undefined;
 }
 
 export const OPERATORS: { op: string; label: string; needsValue: boolean }[] = [
@@ -65,7 +67,9 @@ const cmp = (a: unknown, b: unknown) => {
   if (x !== null && y !== null) return x - y;
   const d1 = date(a), d2 = date(b);
   if (d1 !== null && d2 !== null) return d1 - d2;
-  return normalize(str(a)).localeCompare(normalize(str(b)));
+  // code-unit order, like the server's ordinal comparison (not the browser's locale order)
+  const s1 = normalize(str(a)), s2 = normalize(str(b));
+  return s1 < s2 ? -1 : s1 > s2 ? 1 : 0;
 };
 
 function ref(path: string, ctx: ConditionContext): unknown {
@@ -92,13 +96,20 @@ export function evaluate(c: Condition | null | undefined, field: (name: string) 
     case "empty": return blank(left);
     case "notEmpty": return !blank(left);
     case "isMe": return str(left) === ctx.userId;
-    case "inMyUnit": case "inMyUnitTree": return !!ctx.orgUnitId && (Array.isArray(left) ? left.map(str).includes(ctx.orgUnitId) : str(left) === ctx.orgUnitId);
+    case "inMyUnit": return !!ctx.orgUnitId && (Array.isArray(left) ? left.map(str).includes(ctx.orgUnitId) : str(left) === ctx.orgUnitId);
+    case "inMyUnitTree": {
+      // the row's unit path contains the person's unit, or the row's unit is theirs or one below it
+      const mine = ctx.orgUnitId;
+      if (!mine) return false;
+      if (Array.isArray(left)) return left.map(str).includes(mine);
+      return str(left) === mine || (ctx.unitPath?.(str(left)) ?? []).includes(mine);
+    }
     case "inMyGroups": return (ctx.groups ?? []).includes(str(left));
     case "withinLastDays": { const d = date(left), n = num(right); return d !== null && n !== null && d >= now - n * 86400000; }
     case "olderThanDays": { const d = date(left), n = num(right); return d !== null && n !== null && d < now - n * 86400000; }
     case "in": return Array.isArray(right) && right.some((x) => eq(left, x));
     case "nin": return !Array.isArray(right) || !right.some((x) => eq(left, x));
-    case "between": return Array.isArray(right) && right.length === 2 && cmp(left, right[0]) >= 0 && cmp(left, right[1]) <= 0;
+    case "between": return !blank(left) && Array.isArray(right) && right.length === 2 && !blank(right[0]) && !blank(right[1]) && cmp(left, right[0]) >= 0 && cmp(left, right[1]) <= 0;
     case "contains": return Array.isArray(left) ? left.some((x) => eq(x, right)) : normalize(str(left)).includes(normalize(str(right)));
     case "ncontains": return Array.isArray(left) ? !left.some((x) => eq(x, right)) : !normalize(str(left)).includes(normalize(str(right)));
     case "startsWith": return normalize(str(left)).startsWith(normalize(str(right)));

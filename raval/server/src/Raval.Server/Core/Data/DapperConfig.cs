@@ -56,7 +56,11 @@ public static class DapperConfig
     }
 }
 
-/// <summary>Wraps a string so Dapper sends it as jsonb: <c>new { data = new Jsonb(json) }</c>.</summary>
+/// <summary>
+/// Wraps a string so Dapper sends it as jsonb: <c>new { data = new Jsonb(json) }</c>. For SQL NULL pass
+/// <c>new Jsonb(node)</c> with a null node, never a null <c>Jsonb</c> (<c>x is null ? null : new Jsonb(x)</c>):
+/// Dapper throws on a null custom parameter ("Member … is an ICustomQueryParameter and cannot be null").
+/// </summary>
 public sealed class Jsonb : SqlMapper.ICustomQueryParameter
 {
     private readonly string? _json;

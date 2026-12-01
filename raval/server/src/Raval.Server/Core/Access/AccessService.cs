@@ -25,6 +25,8 @@ public sealed class PrincipalSet
     public HashSet<Guid> Groups { get; init; } = [];
     public List<RoleHolding> Roles { get; init; } = [];
     public JsonObject Attributes { get; init; } = new();
+    /// <summary>Paths of all org units (shared, cached by <see cref="AccessService"/>) for "inMyUnitTree" in memory.</summary>
+    public IReadOnlyDictionary<Guid, Guid[]>? UnitPaths { get; init; }
 
     public sealed record RoleHolding(Guid RoleId, Guid? UnitId, Guid[] UnitPath);
 
@@ -42,6 +44,7 @@ public sealed class PrincipalSet
         Attributes = Attributes,
         NowUtc = now ?? DateTime.UtcNow,
         Ip = ip,
+        UnitPaths = UnitPaths,
     };
 }
 
@@ -95,14 +98,33 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     private readonly ConcurrentDictionary<Guid, AssignmentRow[]> _acls = new();
     private readonly ConcurrentDictionary<Guid, SecurableRow> _securables = new();
     private List<(Guid Id, JsonNode Rule)>? _dynamicGroups;
-    private long _principalEpoch;
+    private sealed record UnitPathCache(IReadOnlyDictionary<Guid, Guid[]> Paths, DateTime At);
+    private UnitPathCache? _unitPaths;
+    private long _principalEpoch, _securableEpoch, _aclEpoch;
 
-    public void InvalidateAcl() => _acls.Clear();
-    public void InvalidateSecurables() { _securables.Clear(); _acls.Clear(); }
+    // the epochs keep a read that raced an invalidation from storing what it read before the change (as Principals does)
+    public void InvalidateAcl() { Interlocked.Increment(ref _aclEpoch); _acls.Clear(); }
+    public void InvalidateSecurables()
+    {
+        Interlocked.Increment(ref _securableEpoch);
+        Interlocked.Increment(ref _aclEpoch);
+        _securables.Clear();
+        _acls.Clear();
+    }
     public void InvalidatePrincipals(Guid? userId = null)
     {
         if (userId is { } u) _principals.TryRemove(u, out _);
-        else { Interlocked.Increment(ref _principalEpoch); _principals.Clear(); _dynamicGroups = null; }
+        else { Interlocked.Increment(ref _principalEpoch); _principals.Clear(); _dynamicGroups = null; _unitPaths = null; }
+    }
+
+    /// <summary>Every org unit's path (deleted ones too, as the SQL form sees them), cached for a minute.</summary>
+    private async Task<IReadOnlyDictionary<Guid, Guid[]>> UnitPaths(Npgsql.NpgsqlConnection c, CancellationToken ct)
+    {
+        if (_unitPaths is { } hit && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60)) return hit.Paths;
+        var paths = (await c.QueryAsync<(Guid Id, Guid[] Path)>(new CommandDefinition("select id, path from iam.org_units", cancellationToken: ct)))
+            .ToDictionary(x => x.Id, x => x.Path);
+        _unitPaths = new UnitPathCache(paths, DateTime.UtcNow);
+        return paths;
     }
 
     // ------------------------------------------------------------------ principals
@@ -153,6 +175,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             Groups = groups,
             Roles = roles,
             Attributes = attrs,
+            UnitPaths = await UnitPaths(c, ct),
         };
         // dynamic groups: rules over the person's attributes (user.attributes.*, user.orgUnitId, ...)
         _dynamicGroups ??= (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
@@ -185,21 +208,23 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task<SecurableRow?> Securable(Guid id, CancellationToken ct = default)
     {
         if (_securables.TryGetValue(id, out var s)) return s;
+        var epoch = Interlocked.Read(ref _securableEpoch);
         s = await db.One<SecurableRow>("select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = @id", new { id }, ct);
-        if (s is not null) _securables[id] = s;
+        if (s is not null && Interlocked.Read(ref _securableEpoch) == epoch) _securables[id] = s;
         return s;
     }
 
     public async Task<AssignmentRow[]> Acl(Guid aclId, CancellationToken ct = default)
     {
         if (_acls.TryGetValue(aclId, out var a)) return a;
+        var epoch = Interlocked.Read(ref _aclEpoch);
         a = (await db.Query<AssignmentRow>("""
             select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
                    ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
             from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
             where ra.securable_id = @aclId
             """, new { aclId }, ct)).ToArray();
-        _acls[aclId] = a;
+        if (Interlocked.Read(ref _aclEpoch) == epoch) _acls[aclId] = a;
         return a;
     }
 
@@ -281,6 +306,140 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (!(await Global(who, ct)).Has(required)) throw ApiException.Forbidden();
     }
 
+    /// <summary>
+    /// The global rights a principal set can come to exercise, for privilege containment ("nobody resets, enables or
+    /// edits an account that holds more than they do"): every allow on the system root that names the set and has not
+    /// expired, whatever the account's status, the assignment's condition or start date, and before denies. A
+    /// disabled, conditional or future administrator is protected like an active one.
+    /// </summary>
+    public async Task<Perm> PotentialGlobal(PrincipalSet p, CancellationToken ct = default)
+    {
+        if (p.IsSystemAdmin) return Perms.AllGlobal;
+        var allow = Perm.None;
+        foreach (var a in await RootAllows(ct))
+            if (PrincipalMatches(a, p)) allow |= (Perm)a.Permissions;
+        return allow & (Perm)Perms.GlobalMask;
+    }
+
+    /// <inheritdoc cref="PotentialGlobal(PrincipalSet, CancellationToken)"/>
+    public async Task<Perm> PotentialGlobal(Guid userId, CancellationToken ct = default) => await PotentialGlobal(await Principals(userId, ct), ct);
+
+    // ------------------------------------------------------------------ rights that memberships and profiles carry
+    // Joining a group, a business role or an org unit, or a profile change that moves someone into a dynamic group or
+    // satisfies a condition, gives rights as surely as a grant does. These measure what such a change brings along so
+    // administrators cannot hand out (or take away) global rights they could not grant on the root directly.
+
+    /// <summary>Unexpired allow assignments on the system root (conditions and start dates count as satisfied).</summary>
+    private async Task<List<AssignmentRow>> RootAllows(CancellationToken ct)
+    {
+        var root = await Securable(WellKnown.SystemSecurable, ct) ?? throw ApiException.NotFound();
+        var now = DateTime.UtcNow;
+        return [.. (await Acl(root.AclId, ct)).Where(a => a.Effect == "allow" && (a.ValidTo is not { } to || to > now))];
+    }
+
+    private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct) =>
+        _dynamicGroups ??= (await db.Query<(Guid Id, JsonNode Rule)>(
+            "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", ct: ct)).ToList();
+
+    /// <summary>The groups and every (non-deleted) group they are nested in.</summary>
+    private async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct) =>
+        (await db.Query<Guid>("""
+            with recursive up(id) as (
+              select unnest(@ids::uuid[])
+              union
+              select gg.parent_id from iam.group_groups gg join up on gg.child_id = up.id
+              join iam.groups g on g.id = gg.parent_id and g.deleted_at is null)
+            select id from up
+            """, new { ids }, ct)).ToHashSet();
+
+    /// <summary>
+    /// Global rights a group, business role or org unit brings to whoever joins it: allow assignments on the system
+    /// root to it, to the groups it is nested in, and for a unit to its parent units granted "with sub-units".
+    /// Conditions, start dates and role scopes are not narrowed down (the measure errs on the large side).
+    /// </summary>
+    public async Task<Perm> GlobalCarriedBy(string principalType, Guid principalId, CancellationToken ct = default)
+    {
+        var grants = await RootAllows(ct);
+        if (!grants.Any(a => a.PrincipalType == principalType)) return Perm.None;
+        var carried = Perm.None;
+        switch (principalType)
+        {
+            case "group":
+                var groups = await GroupsAndParents([principalId], ct);
+                foreach (var a in grants)
+                    if (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) carried |= (Perm)a.Permissions;
+                break;
+            case "role":
+                foreach (var a in grants)
+                    if (a.PrincipalType == "role" && a.PrincipalId == principalId) carried |= (Perm)a.Permissions;
+                break;
+            case "org_unit":
+                var path = await db.Scalar<Guid[]>("select path from iam.org_units where id = @principalId", new { principalId }, ct) ?? [principalId];
+                foreach (var a in grants)
+                    if (a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == principalId || (a.IncludeDescendants && path.Contains(u))))
+                        carried |= (Perm)a.Permissions;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(principalType), principalType, null);
+        }
+        return carried & (Perm)Perms.GlobalMask;
+    }
+
+    /// <summary>Global rights granted "with sub-units" to any of <paramref name="unitIds"/>: what a subtree moved under (or away from) them gains (or loses).</summary>
+    public async Task<Perm> GlobalCarriedToSubUnits(IEnumerable<Guid> unitIds, CancellationToken ct = default)
+    {
+        var units = unitIds.ToHashSet();
+        var carried = Perm.None;
+        foreach (var a in await RootAllows(ct))
+            if (a.PrincipalType == "org_unit" && a.IncludeDescendants && a.PrincipalId is { } u && units.Contains(u)) carried |= (Perm)a.Permissions;
+        return carried & (Perm)Perms.GlobalMask;
+    }
+
+    /// <summary>The person with another profile (unit, title, attributes, …) and the same memberships and roles.</summary>
+    public async Task<PrincipalSet> WithProfile(PrincipalSet p, string username, string? title, string? employeeNo, Guid? managerId, Guid? orgUnitId,
+        JsonObject? attributes, CancellationToken ct = default)
+    {
+        var path = orgUnitId == p.OrgUnitId ? p.OrgUnitPath
+            : orgUnitId is { } ou ? await db.Scalar<Guid[]>("select path from iam.org_units where id = @ou", new { ou }, ct) ?? [] : [];
+        return new PrincipalSet
+        {
+            UserId = p.UserId, Username = username, Title = title, EmployeeNo = employeeNo, ManagerId = managerId, Active = p.Active,
+            IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = orgUnitId, OrgUnitPath = path, Groups = p.Groups, Roles = p.Roles,
+            Attributes = attributes ?? new JsonObject(), UnitPaths = p.UnitPaths,
+        };
+    }
+
+    /// <summary>
+    /// Global rights that start or stop applying when a person's profile changes from <paramref name="before"/> to
+    /// <paramref name="after"/> (see <see cref="WithProfile"/>): through dynamic groups whose rule answers differently
+    /// (with the groups they are nested in), and root grants whose unit match or condition answers differently.
+    /// </summary>
+    public async Task<Perm> GlobalChangedByProfile(PrincipalSet before, PrincipalSet after, CancellationToken ct = default)
+    {
+        var grants = await RootAllows(ct);
+        if (grants.Count == 0) return Perm.None;
+        ConditionContext cb = before.Context(), ca = after.Context();
+        static bool Eval(JsonNode rule, ConditionContext c)
+        {
+            try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
+            catch { return false; } // a broken rule matches nobody (as in LoadPrincipals)
+        }
+        var changed = Perm.None;
+        var flipped = (await DynamicGroups(ct)).Where(d => Eval(d.Rule, cb) != Eval(d.Rule, ca)).Select(d => d.Id).ToArray();
+        if (flipped.Length > 0)
+        {
+            var groups = await GroupsAndParents(flipped, ct);
+            foreach (var a in grants)
+                if (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) changed |= (Perm)a.Permissions;
+        }
+        foreach (var a in grants)
+        {
+            bool Applies(PrincipalSet p, ConditionContext c) => PrincipalMatches(a, p) && (a.Condition is null || Eval(a.Condition, c));
+            if (Applies(before, cb) != Applies(after, ca)) changed |= (Perm)a.Permissions;
+        }
+        return changed & (Perm)Perms.GlobalMask;
+    }
+
     /// <summary>Of <paramref name="ids"/>, those the person holds <paramref name="required"/> on (in memory, cached ACLs).</summary>
     public async Task<HashSet<Guid>> Filter(UserContext who, IEnumerable<Guid> ids, Perm required, CancellationToken ct = default)
     {
@@ -327,6 +486,15 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (who.User is null) return [];
         var p = await Principals(who.User.Id, ct);
         if (!p.Active) return [];
+        // a system administrator holds everything on every securable (Explain), so every ACL root counts — with
+        // separation of duties only the management bits do, on top of what their assignments give
+        var extra = Perm.None;
+        if (p.IsSystemAdmin)
+        {
+            if (!await SeparationOfDuties(ct) || Perms.AdminManagement.Has(required))
+                return (await db.Query<Guid>("select id from iam.securables where not inherits", ct: ct)).ToHashSet();
+            extra = Perms.AdminManagement;
+        }
         var ctx = p.Context(who.Ip);
         var rows = await db.Query<AssignmentRow>("""
             select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
@@ -347,11 +515,9 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             var d = a.Effect == "deny" ? deny : allow;
             d[a.SecurableId] = (d.TryGetValue(a.SecurableId, out var x) ? x : Perm.None) | (Perm)a.Permissions;
         }
-        var admin = p.IsSystemAdmin && !await SeparationOfDuties(ct);
         var result = new HashSet<Guid>();
         foreach (var (id, perms) in allow)
-            if ((perms & ~(deny.TryGetValue(id, out var dd) ? dd : Perm.None)).Has(required)) result.Add(id);
-        if (admin) foreach (var id in deny.Keys) result.Add(id);
+            if (((perms & ~(deny.TryGetValue(id, out var dd) ? dd : Perm.None)) | extra).Has(required)) result.Add(id);
         return result;
     }
 }

@@ -228,3 +228,89 @@ public class DirectoryTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Null(await dir.ResolveWindowsUser("BANK\\dir_admin", default)); // local account, never by Windows identity
     }
 }
+
+public class DirectoryIdentityTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    private async Task<Guid> Configure(string? domain = "BANK", string? upn = "bank.local", string? baseDn = "DC=bank,DC=local")
+    {
+        var vaultGroup = await app.Db.Scalar<Guid?>("select id from iam.groups where name = 'نگهبانان خزانه'");
+        if (vaultGroup is null)
+        {
+            vaultGroup = Guid.CreateVersion7();
+            await app.Db.Exec("insert into iam.groups (id, name, kind) values (@vaultGroup, 'نگهبانان خزانه', 'local')", new { vaultGroup });
+        }
+        await app.Get<SettingsService>().Set(new DirectorySettings
+        {
+            Enabled = true, Host = "dc1.bank.local", BindDn = app.Ldap.ServiceDn, BindPassword = app.Ldap.ServicePassword, BaseDn = baseDn,
+            UserBaseDn = "OU=Staff,DC=bank,DC=local", Domain = domain, UpnSuffix = upn, MapDepartments = false, CreateUsersOnLogin = true,
+            SyncEnabled = false, DisableMissingUsers = true, SsoEnabled = true,
+            GroupMappings = [new DirectoryGroupMapping { DirectoryGroup = "Vault Keepers", GroupId = vaultGroup.Value }],
+        }, null);
+        return vaultGroup.Value;
+    }
+
+    private Task<bool> Audited(string action, Guid objectId, string? userId = null) => app.Db.Scalar<bool>("""
+        select exists(select 1 from core.audit_log where action = @action and object_id = @oid
+                      and (@userId::text is null or details::text like '%' || @userId || '%'))
+        """, new { action, oid = objectId.ToString(), userId });
+
+    [DbFact]
+    public async Task AReusedAccountNameIsNotHandedToSomeoneElse()
+    {
+        var ldap = app.Ldap;
+        var vault = await Configure();
+        var keepers = ldap.AddGroup("Vault Keepers");
+        var former = ldap.AddUser("a.ahmadi", "Ali Ahmadi", "Old-Pass-1", memberOf: [keepers.Dn]);
+        await app.Login("a.ahmadi", "Old-Pass-1");
+        var account = await app.Db.One<(Guid Id, string ExternalId)>("select id, external_id from iam.users where username = 'a.ahmadi'");
+        // the directory-managed membership is audited like a manual one, in both directions
+        Assert.True(await Audited("group.members_added", vault, account.Id.ToString()));
+        ldap.SetAttribute(former.Dn, "memberOf");
+        await app.Login("a.ahmadi", "Old-Pass-1");
+        Assert.True(await Audited("group.member_removed", vault, account.Id.ToString()));
+
+        // Ali leaves; the same sAMAccountName goes to a different person (a new directory object)
+        ldap.Entries.TryRemove(former.Dn, out _);
+        ldap.AddUser("a.ahmadi", "Amir Ahmadi", "New-Pass-1");
+        Assert.Equal(401, (await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "a.ahmadi", password = "New-Pass-1" })).Status);
+        Assert.Null(await app.Get<DirectoryService>().ResolveWindowsUser("BANK\\a.ahmadi", default));
+        var stats = await app.Get<DirectoryService>().Sync("test", null, default);
+        Assert.Contains(stats["problems"]!.AsArray(), p => p!.GetValue<string>().Contains("a.ahmadi"));
+        Assert.Equal(account.ExternalId, await app.Db.Scalar<string>("select external_id from iam.users where id = @id", new { id = account.Id }));
+        Assert.Equal("disabled", await app.Db.Scalar<string>("select status from iam.users where id = @id", new { id = account.Id }));
+    }
+
+    [DbFact]
+    public async Task AnAccountDisabledInTheDirectoryIsDisabledAndAudited()
+    {
+        var ldap = app.Ldap;
+        await Configure();
+        var e = ldap.AddUser("d.off", "Dara Off", "Off-Pass-1");
+        await app.Login("d.off", "Off-Pass-1");
+        var id = await app.Db.Scalar<Guid>("select id from iam.users where username = 'd.off'");
+        ldap.SetAttribute(e.Dn, "userAccountControl", "514");
+        ldap.BindDisabledAccounts = true;
+        try { Assert.Equal(401, (await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "d.off", password = "Off-Pass-1" })).Status); }
+        finally { ldap.BindDisabledAccounts = false; }
+        Assert.Equal("disabled", await app.Db.Scalar<string>("select status from iam.users where id = @id", new { id }));
+        Assert.True(await Audited("user.disabled", id));
+    }
+
+    [DbFact]
+    public async Task WindowsNamesFromUnknownDomainsAreRefused()
+    {
+        var ldap = app.Ldap;
+        ldap.AddUser("k.karimi", "Kian Karimi", "Kk-Pass-1");
+        // no NetBIOS domain or UPN suffix: the base DN's domain is the only one accepted
+        await Configure(domain: null, upn: null);
+        var dir = app.Get<DirectoryService>();
+        var id = await dir.ResolveWindowsUser("BANK\\k.karimi", default);
+        Assert.NotNull(id);
+        Assert.Equal(id, await dir.ResolveWindowsUser("k.karimi@bank.local", default));
+        Assert.Null(await dir.ResolveWindowsUser("SUB\\k.karimi", default));
+        Assert.Null(await dir.ResolveWindowsUser("k.karimi@sub.bank.local", default));
+        // nothing to recognise at all: refused rather than mapped by the bare name
+        await Configure(domain: null, upn: null, baseDn: null);
+        Assert.Null(await dir.ResolveWindowsUser("BANK\\k.karimi", default));
+    }
+}

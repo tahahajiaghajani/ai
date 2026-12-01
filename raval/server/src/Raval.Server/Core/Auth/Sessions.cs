@@ -245,10 +245,29 @@ public static class PasswordPolicy
         if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
         if (IPAddress.IsLoopback(addr)) return true;
         foreach (var entry in s.IpAllowList)
-        {
-            if (entry.Contains('/') && IPNetwork.TryParse(entry, out var net) && net.Contains(addr)) return true;
-            if (IPAddress.TryParse(entry, out var single) && single.Equals(addr)) return true;
-        }
+            if (TryParseNetwork(entry, out var net) && net.Contains(addr)) return true;
         return false;
+    }
+
+    /// <summary>
+    /// An allow-list entry: a single address or address/prefix. Bits after the prefix are cleared
+    /// ("192.168.10.1/24" is 192.168.10.0/24) instead of making the entry unreadable, whatever the runtime's
+    /// IPNetwork.Parse does with them.
+    /// </summary>
+    public static bool TryParseNetwork(string? entry, out IPNetwork network)
+    {
+        network = default;
+        var s = entry?.Trim() ?? "";
+        var slash = s.IndexOf('/');
+        if (!IPAddress.TryParse(slash < 0 ? s : s[..slash], out var addr)) return false;
+        if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
+        var bits = addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
+        var prefix = bits;
+        if (slash >= 0 && (!int.TryParse(s[(slash + 1)..], System.Globalization.NumberStyles.None, null, out prefix) || prefix > bits)) return false;
+        var bytes = addr.GetAddressBytes();
+        for (var i = 0; i < bytes.Length; i++)
+            bytes[i] &= (byte)(0xFF << (8 - Math.Clamp(prefix - i * 8, 0, 8)));
+        network = new IPNetwork(new IPAddress(bytes), prefix);
+        return true;
     }
 }

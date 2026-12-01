@@ -38,31 +38,72 @@ public sealed class AuditService(Db db)
         else await db.Exec(sql, args, ct);
     }
 
+    /// <summary>Hash format of rows the sealer chains now (see <see cref="ComputeHash(AuditRow, long, byte[])"/>).</summary>
+    public const short CurrentHashVersion = 2;
+
+    /// <summary>The columns hashed and verified, in one place for the sealer and every verifier.</summary>
+    public const string ChainColumns = "id, seq, at, actor_id, actor_name, action, object_type, object_id, workspace_id, ip, user_agent, details::text as details, prev_hash, hash, hash_version";
+
+    /// <summary>Version 1 (rows sealed before version 2): sequence, time, actor id, action, object and details.</summary>
     public static byte[] ComputeHash(long seq, DateTime at, Guid? actor, string action, string? objectType, string? objectId, string? details, byte[]? prev)
     {
         var s = $"{seq}|{at.ToUniversalTime():O}|{actor}|{action}|{objectType}|{objectId}|{details}|{(prev is null ? "" : Convert.ToHexString(prev))}";
         return SHA256.HashData(Encoding.UTF8.GetBytes(s));
     }
 
+    /// <summary>
+    /// The chain hash of a row at <paramref name="seq"/> after <paramref name="prev"/>. Version 2 covers every column —
+    /// actor name, workspace, IP and user agent included — each length-prefixed so text cannot move between fields;
+    /// rows sealed before it (hash_version null or 1) keep the version 1 formula.
+    /// </summary>
+    public static byte[] ComputeHash(AuditRow r, long seq, byte[]? prev)
+    {
+        if (r.HashVersion is null or 1) return ComputeHash(seq, r.At, r.ActorId, r.Action, r.ObjectType, r.ObjectId, r.Details, prev);
+        var sb = new StringBuilder("v").Append(r.HashVersion);
+        void Field(string? v)
+        {
+            sb.Append('|');
+            if (v is null) sb.Append('-');
+            else sb.Append(v.Length).Append(':').Append(v);
+        }
+        Field(seq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Field(r.At.ToUniversalTime().ToString("O"));
+        Field(r.ActorId?.ToString());
+        Field(r.ActorName);
+        Field(r.Action);
+        Field(r.ObjectType);
+        Field(r.ObjectId);
+        Field(r.WorkspaceId?.ToString());
+        Field(r.Ip);
+        Field(r.UserAgent);
+        Field(r.Details);
+        Field(prev is null ? null : Convert.ToHexString(prev));
+        return SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+    }
+
     public sealed record VerifyResult(bool Ok, long Checked, long? BrokenAtSeq, string? Message);
 
-    /// <summary>Recomputes the chain (in batches) and reports the first row whose hash does not match.</summary>
+    /// <summary>Recomputes the chain (in batches) and reports the first row whose hash does not match. The chain starts
+    /// after the latest retention checkpoint (older rows were archived and removed; the checkpoint keeps their last hash).</summary>
     public async Task<VerifyResult> Verify(CancellationToken ct = default)
     {
         await using var c = await db.OpenAsync(ct);
-        long last = 0, count = 0;
-        byte[]? prev = null;
+        var checkpoint = await c.ExecuteScalarAsync<bool>(new CommandDefinition("select to_regclass('core.audit_checkpoints') is not null", cancellationToken: ct))
+            ? await c.QueryFirstOrDefaultAsync<(long Seq, byte[]? Hash)>(new CommandDefinition("select seq, hash from core.audit_checkpoints order by seq desc limit 1", cancellationToken: ct))
+            : default;
+        long last = checkpoint.Seq, count = 0;
+        byte[]? prev = checkpoint.Seq == 0 ? null : checkpoint.Hash;
         while (true)
         {
             var rows = (await c.QueryAsync<AuditRow>(new CommandDefinition(
-                "select seq, at, actor_id, action, object_type, object_id, details::text as details, prev_hash, hash from core.audit_log where seq > @last order by seq limit 5000",
+                $"select {ChainColumns} from core.audit_log where seq > @last order by seq limit 5000",
                 new { last }, cancellationToken: ct))).ToList();
             if (rows.Count == 0) break;
             foreach (var r in rows)
             {
                 if (r.Seq != last + 1) return new(false, count, r.Seq, $"ردیف {last + 1} حذف شده است.");
                 if (!(r.PrevHash ?? []).AsSpan().SequenceEqual(prev ?? [])) return new(false, count, r.Seq, "پیوند زنجیره شکسته است.");
-                var h = ComputeHash(r.Seq, r.At, r.ActorId, r.Action, r.ObjectType, r.ObjectId, r.Details, r.PrevHash);
+                var h = ComputeHash(r, r.Seq, r.PrevHash);
                 if (!h.AsSpan().SequenceEqual(r.Hash ?? [])) return new(false, count, r.Seq, "محتوای رویداد تغییر کرده است.");
                 prev = r.Hash; last = r.Seq; count++;
             }
@@ -70,18 +111,23 @@ public sealed class AuditService(Db db)
         return new(true, count, null, null);
     }
 
-    internal sealed class AuditRow
+    public sealed class AuditRow
     {
+        public long Id { get; set; }
         public long Seq { get; set; }
         public DateTime At { get; set; }
         public Guid? ActorId { get; set; }
+        public string? ActorName { get; set; }
         public string Action { get; set; } = "";
         public string? ObjectType { get; set; }
         public string? ObjectId { get; set; }
+        public Guid? WorkspaceId { get; set; }
+        public string? Ip { get; set; }
+        public string? UserAgent { get; set; }
         public string? Details { get; set; }
         public byte[]? PrevHash { get; set; }
         public byte[]? Hash { get; set; }
-        public long Id { get; set; }
+        public short? HashVersion { get; set; }
     }
 }
 
@@ -110,14 +156,15 @@ public sealed class AuditSealer(Db db, ILogger<AuditSealer> log) : BackgroundSer
         long seq = tail?.Seq ?? 0;
         byte[]? prev = tail?.Hash;
         var rows = (await c.QueryAsync<AuditService.AuditRow>(tx.Cmd(
-            "select id, at, actor_id, action, object_type, object_id, details::text as details from core.audit_log where seq is null order by id limit 2000 for update",
+            $"select {AuditService.ChainColumns} from core.audit_log where seq is null order by id limit 2000 for update",
             null, ct))).ToList();
         foreach (var r in rows)
         {
             seq++;
-            var h = AuditService.ComputeHash(seq, r.At, r.ActorId, r.Action, r.ObjectType, r.ObjectId, r.Details, prev);
-            await c.ExecuteAsync(tx.Cmd("update core.audit_log set seq = @seq, prev_hash = @prev, hash = @h where id = @id",
-                new { seq, prev, h, id = r.Id }, ct));
+            r.HashVersion = AuditService.CurrentHashVersion;
+            var h = AuditService.ComputeHash(r, seq, prev);
+            await c.ExecuteAsync(tx.Cmd("update core.audit_log set seq = @seq, prev_hash = @prev, hash = @h, hash_version = @v where id = @id",
+                new { seq, prev, h, v = r.HashVersion, id = r.Id }, ct));
             prev = h;
         }
         await tx.CommitAsync(ct);

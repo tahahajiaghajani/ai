@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using ClosedXML.Excel;
 using Dapper;
 using Raval.Core.Access;
+using Raval.Core.Seed;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Admin;
@@ -129,6 +130,111 @@ public class UsersTests(AdminApp app) : IClassFixture<AdminApp>
         // the system-administrator flag is only given by a system administrator
         var sec = await app.Login("pc_sec");
         Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/users/{plainId}", new { username = "pc_plain", displayName = "pc_plain", isSystemAdmin = true }));
+    }
+
+    [DbFact]
+    public async Task ContainmentProtectsDisabledConditionalAndFutureAdministrators()
+    {
+        // M manages users and resets passwords, nothing more
+        var desk = Guid.CreateVersion7();
+        await app.Db.Exec("insert into iam.permission_levels (id, code, name, permissions, scope, sort) values (@desk, 'cc_users_desk', 'میز کاربران', @p, 'global', 900)",
+            new { desk, p = (long)(Perm.ManageUsers | Perm.ResetPasswords | Perm.ViewDirectory) });
+        var mId = await app.User("cc_manager");
+        async Task Grant(Guid user, Guid level, string? condition = null, string? from = null) =>
+            await app.Db.Exec($"""
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, condition, valid_from)
+                values (gen_random_uuid(), @root, 'user', @user, @level, @condition::jsonb, {from ?? "null"})
+                """, new { root = WellKnown.SystemSecurable, user, level, condition });
+        await Grant(mId, desk);
+
+        // security administrators: one on leave (disabled), one only from the security office's address, one from tomorrow
+        var onLeave = await app.User("cc_sec_leave", levels: [BuiltinLevels.SecurityAdmin]);
+        await app.Db.Exec("update iam.users set status = 'disabled' where id = @onLeave", new { onLeave });
+        var officeOnly = await app.User("cc_sec_office");
+        await Grant(officeOnly, BuiltinLevels.SecurityAdmin.Id, """{"field":"env.ip","op":"eq","value":"203.0.113.9"}""");
+        var tomorrow = await app.User("cc_sec_later");
+        await Grant(tomorrow, BuiltinLevels.SecurityAdmin.Id, from: "now() + interval '1 day'");
+        var ordinary = await app.User("cc_plain_leave");
+        await app.Db.Exec("update iam.users set status = 'disabled' where id = @ordinary", new { ordinary });
+        app.Get<AccessService>().InvalidatePrincipals();
+        app.Get<AccessService>().InvalidateSecurables();
+        var m = await app.Login("cc_manager");
+
+        foreach (var target in new[] { onLeave, officeOnly, tomorrow })
+        {
+            Assert.Equal(403, await m.Status(HttpMethod.Post, $"/api/admin/users/{target}/reset-password", new { password = "Known-Pass-12345", mustChange = false }));
+            Assert.Equal(403, await m.Status(HttpMethod.Post, $"/api/admin/users/{target}/enable", new { }));
+            Assert.Equal(403, await m.Status(HttpMethod.Post, $"/api/admin/users/{target}/disable", new { }));
+            Assert.Equal(403, await m.Status(HttpMethod.Put, $"/api/admin/users/{target}/attributes", new { attributes = new { branch_code = "1" } }));
+            Assert.Equal(403, await m.Status(HttpMethod.Delete, $"/api/admin/users/{target}"));
+        }
+        Assert.Equal("disabled", await app.Db.Scalar<string>("select status from iam.users where id = @onLeave", new { onLeave }));
+        // an ordinary account on leave is still the manager's to handle
+        Assert.Equal(200, await m.Status(HttpMethod.Post, $"/api/admin/users/{ordinary}/enable", new { }));
+        Assert.Equal(200, await m.Status(HttpMethod.Post, $"/api/admin/users/{ordinary}/reset-password", new { }));
+    }
+
+    [DbFact]
+    public async Task ImportFollowsTheRulesOfTheUserAndGroupPages()
+    {
+        await app.User("ir_sys", admin: true);
+        var sys = await app.Login("ir_sys");
+        var usersOnly = Guid.CreateVersion7();
+        await app.Db.Exec("insert into iam.permission_levels (id, code, name, permissions, scope, sort) values (@usersOnly, 'ir_users_only', 'فقط کاربران', @p, 'global', 900)",
+            new { usersOnly, p = (long)(Perm.ManageUsers | Perm.ViewDirectory) });
+        var mId = await app.User("ir_manager");
+        await app.Db.Exec("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @root, 'user', @mId, @usersOnly)",
+            new { root = WellKnown.SystemSecurable, mId, usersOnly });
+        var secId = await app.User("ir_sec", levels: [BuiltinLevels.SecurityAdmin]);
+        await app.User("ir_plain");
+        var admins = (await sys.PostJson("/api/admin/groups", new { name = "مدیران واردات" })).Str("id");
+        await sys.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new { principalType = "group", principalId = admins, permissionLevelId = BuiltinLevels.SystemAdmin.Id });
+        await sys.PostJson("/api/admin/groups", new { name = "کارکنان واردات" });
+        var aiUnit = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "واحد مدل‌ها", code = "IR-AI", kind = "department" })).Str("id");
+        await sys.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new { principalType = "org_unit", principalId = aiUnit, permissionLevelId = BuiltinLevels.AiAdmin.Id });
+        app.Get<AccessService>().InvalidatePrincipals();
+        var m = await app.Login("ir_manager");
+
+        var csv = new StringBuilder();
+        csv.AppendLine("نام کاربری,نام نمایشی,وضعیت,کد واحد,گروه‌ها");
+        csv.AppendLine("ir_manager,,,,مدیران واردات");    // joins the administrators' group
+        csv.AppendLine("ir_sec,,غیرفعال,,");               // disables a security administrator
+        csv.AppendLine("ir_plain,,,,کارکنان واردات");     // a membership without "manage groups"
+        csv.AppendLine("ir_new_ai,تازه,,IR-AI,");          // a unit granted rights on the root
+        csv.AppendLine("ir_new,کاربر تازه,,,");            // nothing special
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(csv.ToString())), "file", "users.csv");
+        var preview = await (await m.PostAsync("/api/admin/users/import/preview?mode=upsert", form)).Json();
+        var actions = preview["rows"]!.AsArray().ToDictionary(r => r!["data"]!.Str("username"), r => r!.Str("action"));
+        Assert.Equal("error", actions["ir_manager"]);
+        Assert.Equal("error", actions["ir_sec"]);
+        Assert.Equal("error", actions["ir_plain"]);
+        Assert.Equal("error", actions["ir_new_ai"]);
+        Assert.Equal("create", actions["ir_new"]);
+
+        // committing the whole file anyway applies only the allowed row
+        var rows = preview["rows"]!.AsArray().Select(r => r!["data"]).ToList();
+        var result = await m.PostJson("/api/admin/users/import", new { rows, mode = "upsert", generatePasswords = false, source = "local" });
+        Assert.Equal(1, result["created"]!.GetValue<int>());
+        Assert.Equal(0, result["updated"]!.GetValue<int>());
+        Assert.Equal(4, result["rejected"]!.AsArray().Count);
+        Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_members where user_id in (@mId, (select id from iam.users where username = 'ir_plain')))", new { mId }));
+        Assert.Equal("active", await app.Db.Scalar<string>("select status from iam.users where id = @secId", new { secId }));
+        Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.users where username = 'ir_new_ai')"));
+
+        // a system administrator imports memberships; each one is audited like a membership added by hand
+        csv.Clear();
+        csv.AppendLine("نام کاربری,گروه‌ها");
+        csv.AppendLine("ir_plain,کارکنان واردات");
+        using var form2 = new MultipartFormDataContent();
+        form2.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(csv.ToString())), "file", "users.csv");
+        var ok = await (await sys.PostAsync("/api/admin/users/import/preview?mode=upsert", form2)).Json();
+        var okRows = ok["rows"]!.AsArray().Select(r => r!["data"]).ToList();
+        Assert.Equal(1, (await sys.PostJson("/api/admin/users/import", new { rows = okRows, mode = "upsert", source = "local" }))["updated"]!.GetValue<int>());
+        var plainId = await app.Db.Scalar<Guid>("select id from iam.users where username = 'ir_plain'");
+        Assert.True(await app.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'group.members_added' and details->>'via' = 'import' and details->'users' ? @plain)
+            """, new { plain = plainId.ToString() }));
     }
 
     [DbFact]

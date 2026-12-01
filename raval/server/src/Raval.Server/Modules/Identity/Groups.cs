@@ -208,6 +208,8 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (errors.Count > 0) throw ApiException.Validation(errors);
         var name = PersianText.Clean(input.Name);
         await CheckName(name, id, ct);
+        // a new rule changes who is in the group, and so who holds what the group carries
+        if (g.Kind == "dynamic" && !JsonNode.DeepEquals(g.Rule, input.Rule)) await access.DemandGrantable(who, "group", id, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.groups set name = @name, description = @d, rule = @rule, updated_at = now() where id = @id",
@@ -244,6 +246,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     public async Task Delete(UserContext who, Guid id, CancellationToken ct)
     {
         var g = await Load(id, ct);
+        await access.DemandGrantable(who, "group", id, ct);
         await db.Tx(async (c, tx) =>
         {
             var grants = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where principal_type = 'group' and principal_id = @id", new { id }, ct));
@@ -266,6 +269,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (expires is { } e && e <= DateTime.UtcNow) throw ApiException.BadRequest("تاریخ پایان عضویت گذشته است.");
         var ids = userIds.Distinct().ToArray();
         if (ids.Length == 0) throw ApiException.BadRequest("کاربری انتخاب نشده است.");
+        await access.DemandGrantable(who, "group", id, ct);
         await db.Tx(async (c, tx) =>
         {
             var found = (await c.QueryAsync<Guid>(tx.Cmd("select id from iam.users where id = any(@ids) and deleted_at is null", new { ids }, ct))).ToHashSet();
@@ -288,8 +292,11 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         var g = await Load(id, ct);
         if (g.Kind != "local") throw ApiException.Conflict("اعضای این گروه فقط‌خواندنی است.", "read_only");
         var expires = Dates.Utc(expiresAt, endOfDay: true);
+        await access.DemandGrantable(who, "group", id, ct);
         await db.Tx(async (c, tx) =>
         {
+            // renewing or extending a membership is holding the group again: the same separation-of-duties check as adding
+            if (expires is null || expires > DateTime.UtcNow) await sod.Enforce(who, userId, "group", id, tx, ct);
             var n = await c.ExecuteAsync(tx.Cmd("update iam.group_members set expires_at = @expires where group_id = @id and user_id = @userId", new { id, userId, expires }, ct));
             if (n == 0) throw ApiException.NotFound("این کاربر عضو گروه نیست.");
             await audit.Log(who, "group.member_changed", "group", id.ToString(), new { user = userId, expiresAt = expires }, tx: tx, ct: ct);
@@ -301,6 +308,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     {
         var g = await Load(id, ct);
         if (g.Kind != "local") throw ApiException.Conflict("اعضای این گروه فقط‌خواندنی است.", "read_only");
+        await access.DemandGrantable(who, "group", id, ct);
         await db.Tx(async (c, tx) =>
         {
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where group_id = @id and user_id = @userId", new { id, userId }, ct));
@@ -317,6 +325,8 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (parentId == childId) throw ApiException.BadRequest("گروه نمی‌تواند عضو خودش باشد.");
         if (parent.Kind != "local") throw ApiException.Conflict("فقط گروه محلی گروه زیرمجموعه می‌پذیرد.", "read_only");
         if (child.Kind == "dynamic") throw ApiException.BadRequest("گروه پویا عضو گروه دیگر نمی‌شود؛ قاعدهٔ آن را در گروه پویای والد بنویسید.");
+        // every member of the child becomes a member of the parent and of the groups above it
+        await access.DemandGrantable(who, "group", parentId, ct);
         await db.Tx(async (c, tx) =>
         {
             // cycle: the parent must not already be inside the child's subtree
@@ -325,6 +335,8 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
                 select exists(select 1 from d where id = @parentId)
                 """, new { childId, parentId }, ct));
             if (cycle) throw ApiException.BadRequest($"«{parent.Name}» خودش زیرمجموعهٔ «{child.Name}» است؛ این کار حلقه می‌سازد.");
+            // separation of duties: each of the child's people now also holds the parent and the groups above it
+            await sod.EnforceMany(who, await directory.GroupMembers(childId, ct), "group", parentId, tx, ct);
             await c.ExecuteAsync(tx.Cmd("insert into iam.group_groups (parent_id, child_id) values (@parentId, @childId) on conflict do nothing", new { parentId, childId }, ct));
             await audit.Log(who, "group.child_added", "group", parentId.ToString(), new { parent = parent.Name, child = child.Name, childId }, tx: tx, ct: ct);
         }, ct);
@@ -335,6 +347,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     {
         var parent = await Load(parentId, ct);
         if (parent.Kind == "ldap") throw ApiException.Conflict("ساختار گروه‌های Active Directory از دامنه همگام می‌شود.", "read_only");
+        await access.DemandGrantable(who, "group", parentId, ct);
         await db.Tx(async (c, tx) =>
         {
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = @parentId and child_id = @childId", new { parentId, childId }, ct));

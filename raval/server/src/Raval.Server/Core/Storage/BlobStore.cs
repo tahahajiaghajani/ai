@@ -32,10 +32,12 @@ public interface IBlobAccess
 /// <summary>
 /// Content-addressed files on disk (data\blobs\ab\cd\abcd…): identical content is stored once. Uploads stream to a
 /// temp file while hashing, are checked against the size limit and blocked extensions, optionally scanned by the
-/// bank's antivirus command line, then moved into place.
+/// bank's antivirus command line, then moved into place. The stored type comes from the file's extension
+/// (<see cref="Mime"/>), never from the uploader, so a file cannot pose as a page or a script of this site.
 /// </summary>
 public sealed class BlobStore(Db db, RavalOptions options, SettingsService settings, ILogger<BlobStore> log)
 {
+    /// <param name="contentType">What the sender claimed; not trusted (the stored type follows the extension).</param>
     public async Task<BlobInfo> Save(Stream content, string fileName, string? contentType, Guid? userId, CancellationToken ct = default)
     {
         var s = await settings.Get<StorageSettings>(ct);
@@ -74,7 +76,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
             }
             var info = new BlobInfo
             {
-                Id = Guid.CreateVersion7(), Sha256 = sha, Size = size, ContentType = string.IsNullOrWhiteSpace(contentType) ? Mime(ext) : contentType!,
+                Id = Guid.CreateVersion7(), Sha256 = sha, Size = size, ContentType = Mime(ext),
                 FileName = fileName, StoragePath = rel, ScanStatus = scan, CreatedBy = userId, CreatedAt = DateTime.UtcNow,
             };
             await db.Exec("""
@@ -102,25 +104,45 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         return await File.ReadAllBytesAsync(PathOf(b), ct);
     }
 
+    /// <summary>
+    /// Runs the bank's antivirus command on the uploaded file: exit code 0 is clean, anything else rejects the file.
+    /// Its output is read while it runs (a scanner that fills the pipe would otherwise block forever), a scanner that
+    /// overruns the timeout is killed with its child processes, and a scan that fails or times out refuses the upload:
+    /// nothing is accepted unscanned.
+    /// </summary>
     private async Task<string> Scan(StorageSettings s, string file, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(s.AntivirusCommand)) return "skipped";
+        Process? p = null;
         try
         {
             var cmd = s.AntivirusCommand.Replace("{file}", "\"" + file + "\"");
             var (exe, args) = SplitCommand(cmd);
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            using var p = Process.Start(psi)!;
+            p = Process.Start(psi) ?? throw new InvalidOperationException($"antivirus command did not start: {exe}");
+            var stdout = p.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            var stderr = p.StandardError.ReadToEndAsync(CancellationToken.None);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromMinutes(2));
+            cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(s.AntivirusTimeoutSeconds, 1, 3600)));
             await p.WaitForExitAsync(cts.Token);
-            return p.ExitCode == 0 ? "clean" : "infected";
+            var output = (await stdout + await stderr).Trim();
+            if (p.ExitCode == 0) return "clean";
+            log.LogWarning("antivirus rejected {File} (exit code {Code}): {Output}", Path.GetFileName(file), p.ExitCode, output.Length > 2000 ? output[..2000] : output);
+            return "infected";
         }
         catch (Exception e)
         {
-            log.LogWarning(e, "antivirus scan failed; file accepted as 'pending'");
-            return "pending";
+            try
+            {
+                // killed and waited for, so the scanner lets go of the temp file before it is deleted
+                if (p is { HasExited: false }) { p.Kill(entireProcessTree: true); p.WaitForExit(TimeSpan.FromSeconds(10)); }
+            }
+            catch { /* already gone */ }
+            if (ct.IsCancellationRequested) throw;
+            log.LogWarning(e, "antivirus scan failed or timed out; upload refused");
+            throw ApiException.Unavailable("بررسی ضدویروس انجام نشد و فایل پذیرفته نشد؛ کمی بعد دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.", "scan_failed");
         }
+        finally { p?.Dispose(); }
     }
 
     private static (string, string) SplitCommand(string cmd)
@@ -143,6 +165,8 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         return string.IsNullOrWhiteSpace(name) ? "file" : name;
     }
 
+    /// <summary>The type of a file by its extension (lower case, with the dot); unknown extensions, scripts and
+    /// style sheets are application/octet-stream, which browsers never run.</summary>
     public static string Mime(string ext) => ext switch
     {
         ".pdf" => "application/pdf",
@@ -151,21 +175,50 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         ".doc" => "application/msword",
         ".xls" => "application/vnd.ms-excel",
-        ".txt" => "text/plain; charset=utf-8",
+        ".ppt" => "application/vnd.ms-powerpoint",
+        ".rtf" => "application/rtf",
+        ".odt" => "application/vnd.oasis.opendocument.text",
+        ".ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        ".txt" or ".log" => "text/plain; charset=utf-8",
         ".md" => "text/markdown; charset=utf-8",
         ".csv" => "text/csv; charset=utf-8",
         ".html" or ".htm" => "text/html; charset=utf-8",
         ".json" => "application/json",
         ".xml" => "application/xml",
         ".png" => "image/png",
-        ".jpg" or ".jpeg" => "image/jpeg",
+        ".jpg" or ".jpeg" or ".jfif" => "image/jpeg",
         ".gif" => "image/gif",
         ".webp" => "image/webp",
+        ".bmp" => "image/bmp",
+        ".tif" or ".tiff" => "image/tiff",
+        ".heic" => "image/heic",
         ".svg" => "image/svg+xml",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".mp4" => "video/mp4",
         ".zip" => "application/zip",
+        ".7z" => "application/x-7z-compressed",
+        ".rar" => "application/vnd.rar",
+        ".eml" => "message/rfc822",
+        ".msg" => "application/vnd.ms-outlook",
         ".bpmn" => "application/xml",
         _ => "application/octet-stream",
     };
+
+    /// <summary>
+    /// How <c>GET /api/files/{id}</c> sends a file: raster images, PDF and plain text may open in the browser; every
+    /// other type (HTML, SVG, XML, scripts, office files, …) is an attachment, so an upload never renders as a page
+    /// of this origin. The type is derived from the name again because older rows kept the uploader's claim.
+    /// </summary>
+    public static (string ContentType, bool Inline) Serving(string fileName)
+    {
+        var ext = Path.GetExtension(fileName).ToLowerInvariant();
+        return (Mime(ext), ext is ".png" or ".jpg" or ".jpeg" or ".jfif" or ".gif" or ".webp" or ".bmp" or ".pdf" or ".txt" or ".log");
+    }
+
+    /// <summary>Policy for served uploads other than PDF (the browser's PDF viewer does not run sandboxed): no
+    /// scripts, plugins, forms or same-origin access even when a browser shows the file.</summary>
+    public const string SandboxPolicy = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
 }
 
 public sealed class UploaderBlobAccess(Db db) : IBlobAccess

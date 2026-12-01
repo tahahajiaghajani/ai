@@ -28,19 +28,6 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
 {
     public sealed record ChainResult(bool Ok, long Checked, long FromSeq, long? BrokenAtSeq, string? Message, long DurationMs);
 
-    private sealed class Row
-    {
-        public long Seq { get; set; }
-        public DateTime At { get; set; }
-        public Guid? ActorId { get; set; }
-        public string Action { get; set; } = "";
-        public string? ObjectType { get; set; }
-        public string? ObjectId { get; set; }
-        public string? Details { get; set; }
-        public byte[]? PrevHash { get; set; }
-        public byte[]? Hash { get; set; }
-    }
-
     public async Task<ChainResult> Verify(CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -50,15 +37,15 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
         await using var c = await db.OpenAsync(ct);
         while (true)
         {
-            var rows = (await c.QueryAsync<Row>(new CommandDefinition(
-                "select seq, at, actor_id, action, object_type, object_id, details::text as details, prev_hash, hash from core.audit_log where seq > @last order by seq limit 5000",
+            var rows = (await c.QueryAsync<AuditService.AuditRow>(new CommandDefinition(
+                $"select {AuditService.ChainColumns} from core.audit_log where seq > @last order by seq limit 5000",
                 new { last }, cancellationToken: ct))).ToList();
             if (rows.Count == 0) break;
             foreach (var r in rows)
             {
                 if (r.Seq != last + 1) return new(false, count, cp.Seq, r.Seq, $"ردیف {PersianText.ToPersianDigits((last + 1).ToString())} حذف شده است.", sw.ElapsedMilliseconds);
                 if (!(r.PrevHash ?? []).AsSpan().SequenceEqual(prev ?? [])) return new(false, count, cp.Seq, r.Seq, "پیوند زنجیره شکسته است.", sw.ElapsedMilliseconds);
-                var h = AuditService.ComputeHash(r.Seq, r.At, r.ActorId, r.Action, r.ObjectType, r.ObjectId, r.Details, r.PrevHash);
+                var h = AuditService.ComputeHash(r, r.Seq, r.PrevHash);
                 if (!h.AsSpan().SequenceEqual(r.Hash ?? [])) return new(false, count, cp.Seq, r.Seq, "محتوای رویداد تغییر کرده است.", sw.ElapsedMilliseconds);
                 prev = r.Hash; last = r.Seq; count++;
             }
@@ -126,7 +113,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             {
                 var batch = await db.Rows("""
                     select id, seq, at, actor_id, actor_name, action, object_type, object_id, workspace_id, ip, user_agent, details,
-                           encode(prev_hash, 'hex') as prev_hash, encode(hash, 'hex') as hash
+                           encode(prev_hash, 'hex') as prev_hash, encode(hash, 'hex') as hash, hash_version
                     from core.audit_log where seq > @start and seq <= @last order by seq limit 5000
                     """, new { start, last }, ct);
                 if (batch.Count == 0) break;

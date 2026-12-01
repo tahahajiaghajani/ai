@@ -44,19 +44,43 @@ public static class AdminGuard
 
     /// <summary>
     /// Privilege containment: nobody resets, disables, edits or acts as a person who holds global permissions they
-    /// do not hold themselves (a help-desk operator cannot take over a security administrator's account).
+    /// do not hold themselves (a help-desk operator cannot take over a security administrator's account). The
+    /// target's rights are counted whatever the account's status and the grants' conditions or start dates
+    /// (<see cref="AccessService.PotentialGlobal(Guid, CancellationToken)"/>): a disabled administrator is not fair game.
     /// </summary>
     public static async Task DemandContains(this AccessService access, UserContext who, Guid targetUserId, CancellationToken ct)
     {
         if (who.IsSystem) return;
         var me = who.Require();
+        if (targetUserId == me.Id) return;
         var target = await access.Principals(targetUserId, ct);
         if (target.IsSystemAdmin && !me.IsSystemAdmin)
             throw ApiException.Forbidden("این کار روی حساب مدیر سامانه فقط از مدیر سامانه برمی‌آید.");
         var mine = await access.Global(who, ct);
-        var theirs = await access.EffectiveFor(targetUserId, WellKnown.SystemSecurable, null, ct) & (Perm)Perms.GlobalMask;
+        var theirs = await access.PotentialGlobal(target, ct);
         if ((theirs & ~mine) != Perm.None)
             throw ApiException.Forbidden("این کاربر دسترسی‌های سامانه‌ای بیشتری از شما دارد؛ این کار را مدیری با همان سطح انجام دهد.");
+    }
+
+    /// <summary>
+    /// Memberships and profiles are grants too: like granting or revoking on the system root, only a system
+    /// administrator brings anyone (themselves included) global rights through a group, business role, org unit,
+    /// attribute or dynamic rule — or takes them away — when the administrator does not hold those rights.
+    /// <paramref name="rights"/> comes from <see cref="AccessService.GlobalCarriedBy"/> and its siblings.
+    /// </summary>
+    public static async Task DemandGrantable(this AccessService access, UserContext who, Perm rights, CancellationToken ct)
+    {
+        if (rights == Perm.None || who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        var mine = await access.Global(who, ct);
+        if ((rights & ~mine) != Perm.None)
+            throw ApiException.Forbidden("این تغییر دسترسی‌هایی سامانه‌ای را می‌دهد یا می‌گیرد که خودتان ندارید؛ آن را مدیر سامانه انجام دهد.");
+    }
+
+    /// <summary>Joining or leaving this group, business role or org unit (see <see cref="DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>).</summary>
+    public static async Task DemandGrantable(this AccessService access, UserContext who, string principalType, Guid principalId, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        await access.DemandGrantable(who, await access.GlobalCarriedBy(principalType, principalId, ct), ct);
     }
 }
 

@@ -233,6 +233,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (input.IsSystemAdmin == true && !(who.User?.IsSystemAdmin ?? who.IsSystem))
             throw ApiException.Forbidden("فقط مدیر سامانه می‌تواند مدیر سامانهٔ دیگری تعیین کند.");
+        await DemandProfileGrantable(who, null, p, input.ManagerId, input.OrgUnitId, MergeAttributes(input.Attributes, p), ct);
 
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
@@ -278,6 +279,16 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         public JsonObject? Attributes { get; set; }
     }
 
+    /// <summary>The global rights the profile change brings along (or removes) must be the actor's own (<see cref="AdminGuard.DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>).
+    /// A new person (<paramref name="id"/> null) starts from an empty profile.</summary>
+    internal async Task DemandProfileGrantable(UserContext who, Guid? id, UserProfile p, Guid? managerId, Guid? orgUnitId, JsonObject attrs, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        var before = id is { } uid ? await access.Principals(uid, ct) : new PrincipalSet();
+        var after = await access.WithProfile(before, p.Username, p.Title, p.EmployeeNo, managerId, orgUnitId, attrs, ct);
+        await access.DemandGrantable(who, await access.GlobalChangedByProfile(before, after, ct), ct);
+    }
+
     private Task<CurrentRow?> Current(Guid id, CancellationToken ct) => db.One<CurrentRow>("""
         select id, username::text as username, display_name, email::text as email, mobile, national_code, employee_no, title, org_unit_id, manager_id,
                source, status, is_service, is_system_admin, attributes
@@ -313,6 +324,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         if (adminFlag != cur.IsSystemAdmin) changed.Add("isSystemAdmin");
         if (!JsonNode.DeepEquals(cur.Attributes ?? new JsonObject(), attrs)) changed.Add("attributes");
         if (changed.Count == 0) return;
+        // a unit, title or attribute can bring rights along (unit grants, dynamic groups, conditions)
+        if (changed.Intersect(["username", "title", "employeeNo", "orgUnitId", "managerId", "attributes"]).Any())
+            await DemandProfileGrantable(who, id, p, input.ManagerId, input.OrgUnitId, attrs, ct);
 
         await db.Tx(async (c, tx) =>
         {
@@ -345,6 +359,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         if (errs.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["attributes"] = [.. errs] });
         var p = new UserProfile(cur.Username, cur.DisplayName, cur.Email, cur.Mobile, cur.NationalCode, cur.EmployeeNo, cur.Title);
         var attrs = MergeAttributes(attributes, p, cur.Attributes?["department"]?.GetValue<string>());
+        await DemandProfileGrantable(who, id, p, cur.ManagerId, cur.OrgUnitId, attrs, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.users set attributes = @attrs, updated_at = now() where id = @id", new { id, attrs = new Jsonb(attrs) }, ct));

@@ -101,13 +101,20 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
 
             if (DisabledInDirectory(entry))
             {
-                await db.Exec("update iam.users set status = 'disabled', status_reason = @r, status_changed_at = now() where source = 'ldap' and username = @username and status = 'active'",
-                    new { username, r = DisabledBySync }, ct);
+                await db.Tx(async (c, tx) =>
+                {
+                    foreach (var off in await c.QueryAsync<Guid>(tx.Cmd("""
+                        update iam.users set status = 'disabled', status_reason = @r, status_changed_at = now()
+                        where source = 'ldap' and username = @username and status = 'active' returning id
+                        """, new { username, r = DisabledBySync }, ct)))
+                        await audit.Log(UserContext.System(), "user.disabled", "user", off.ToString(), new { reason = DisabledBySync, source = "ldap", at = "sign-in" }, tx: tx, ct: ct);
+                }, ct);
                 return null;
             }
             var existing = await db.Scalar<bool>("select exists(select 1 from iam.users where username = @username and source = 'ldap' and deleted_at is null)", new { username }, ct);
             if (!existing && !s.CreateUsersOnLogin) return null;
             var result = await Upsert(entry, s, ct);
+            if (result.Problem is not null) log.LogWarning("directory sign-in of {User} refused: {Problem}", username, result.Problem);
             if (result.Id is { } id)
             {
                 await SyncUserGroups(id, entry.All(s.Attributes.MemberOf), s, ct);
@@ -132,35 +139,59 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
         else if (user.Contains('@')) { domain = user[(user.IndexOf('@') + 1)..]; user = user[..user.IndexOf('@')]; }
         if (domain.Length > 0)
         {
-            var known = new[] { s.Domain, s.UpnSuffix, s.UpnSuffix?.Split('.')[0] }.Where(x => !string.IsNullOrWhiteSpace(x));
-            if (known.Any() && !known.Any(k => string.Equals(k!.Trim().TrimStart('@'), domain, StringComparison.OrdinalIgnoreCase)))
+            // fail closed: a name from a domain we cannot recognise is never mapped by its bare user name (a trusted
+            // domain's "SUB\a.karimi" is not this bank's a.karimi)
+            var known = KnownDomains(s);
+            if (known.Count == 0 || !known.Contains(domain))
             {
-                log.LogWarning("windows sign-in from unknown domain {Domain}", domain);
+                log.LogWarning("windows sign-in from unknown domain {Domain} refused", domain);
                 return null;
             }
         }
         // only directory accounts: a local account with the same name is never taken over by a Windows identity
         var id = await db.Scalar<Guid?>("select id from iam.users where username = @user and source = 'ldap' and deleted_at is null and status = 'active'", new { user }, ct);
-        if (id is not null) return id;
-        if (!s.CreateUsersOnLogin || string.IsNullOrWhiteSpace(s.BindDn)) return null;
+        // without a service account the directory cannot be searched: the known account, as before
+        if (string.IsNullOrWhiteSpace(s.BindDn)) return id;
         try
         {
             using var session = BindService(s);
             var entry = session.Search(s.UserBase, UserFilter(s, user), UserAttributes(s), 2).FirstOrDefault();
-            if (entry is null || DisabledInDirectory(entry)) return null;
+            if (entry is null) return id;
+            if (DisabledInDirectory(entry) || (id is null && !s.CreateUsersOnLogin)) return null;
+            // like a password sign-in: refreshes the account, and refuses an account that belonged to another directory object
             var r = await Upsert(entry, s, ct);
             if (r.Id is { } nid)
             {
                 await SyncUserGroups(nid, entry.All(s.Attributes.MemberOf), s, ct);
                 access.InvalidatePrincipals(nid);
             }
+            else if (r.Problem is not null) log.LogWarning("windows sign-in of {User} refused: {Problem}", user, r.Problem);
             return r.Id;
         }
         catch (Exception e) when (e is LdapUnavailableException or LdapBindException)
         {
             log.LogWarning(e, "directory lookup for windows sign-in failed");
-            return null;
+            return id;
         }
+    }
+
+    /// <summary>
+    /// Domain names a Windows identity may carry: the NetBIOS domain and UPN suffix of the settings (and its first
+    /// label); with neither set, the DNS domain of the base DN (DC=bank,DC=local → bank.local, bank).
+    /// </summary>
+    public static HashSet<string> KnownDomains(DirectorySettings s)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string? n) { if (!string.IsNullOrWhiteSpace(n)) names.Add(n.Trim().TrimStart('@')); }
+        Add(s.Domain);
+        Add(s.UpnSuffix);
+        Add(s.UpnSuffix?.Trim().TrimStart('@').Split('.')[0]);
+        if (names.Count == 0 && !string.IsNullOrWhiteSpace(s.BaseDn))
+        {
+            var dcs = s.BaseDn.Split(',').Select(p => p.Trim()).Where(p => p.StartsWith("DC=", StringComparison.OrdinalIgnoreCase)).Select(p => p[3..]).ToArray();
+            if (dcs.Length > 0) { Add(string.Join('.', dcs)); Add(dcs[0]); }
+        }
+        return names;
     }
 
     // ------------------------------------------------------------------------------------------ mapping
@@ -204,6 +235,9 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
         public JsonObject? Attributes { get; set; }
     }
 
+    /// <summary>The DN stands in for the unique id when the directory has none (<see cref="MapEntry"/>); it changes when the object moves.</summary>
+    private static bool IsDnId(string externalId) => externalId.Contains('=');
+
     public enum UpsertKind { Created, Updated, Unchanged, Skipped }
     public sealed record UpsertResult(Guid? Id, UpsertKind Kind, string? Problem = null);
 
@@ -238,6 +272,11 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                 """, new { ext = m.ExternalId, u = m.Username }, ct))).FirstOrDefault();
             if (cur is not null && cur.Source != "ldap")
                 return new UpsertResult(null, UpsertKind.Skipped, $"حساب محلی «{m.Username}» با همین نام وجود دارد و با دامنه یکی نمی‌شود.");
+            // the name matched an account of another directory object (a former employee's sAMAccountName given to
+            // someone new): its groups, roles, grants and tokens must not pass to them, and it is not re-enabled here
+            if (cur is not null && cur.ExternalId is { } known && known != m.ExternalId && !IsDnId(known) && !IsDnId(m.ExternalId))
+                return new UpsertResult(null, UpsertKind.Skipped,
+                    $"نام کاربری «{m.Username}» پیش‌تر به حساب دامنهٔ دیگری (با شناسهٔ متفاوت) تعلق داشته است؛ مدیر باید دربارهٔ حساب قبلی تصمیم بگیرد (حذف یا تغییر نام) تا این حساب ساخته شود.");
             // identifiers already used by someone else are not copied
             var emp = m.EmployeeNo is not null && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from iam.users where employee_no = @e and deleted_at is null and id is distinct from @id)",
                 new { e = m.EmployeeNo, id = cur?.Id }, ct)) ? null : m.EmployeeNo;
@@ -312,14 +351,20 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
             }
             if (managed.Count == 0) return;
             var current = (await c.QueryAsync<Guid>(tx.Cmd("select group_id from iam.group_members where user_id = @userId and source = 'ldap'", new { userId }, ct))).ToHashSet();
+            // memberships can carry any grant (a mapped local group may hold system rights): audited like manual ones
             foreach (var g in desired.Except(current))
-                await c.ExecuteAsync(tx.Cmd("""
-                    insert into iam.group_members (group_id, user_id, source) select @g, @userId, 'ldap'
-                    where exists(select 1 from iam.groups where id = @g and deleted_at is null) on conflict do nothing
-                    """, new { g, userId }, ct));
+                if (await c.ExecuteAsync(tx.Cmd("""
+                        insert into iam.group_members (group_id, user_id, source) select @g, @userId, 'ldap'
+                        where exists(select 1 from iam.groups where id = @g and deleted_at is null) on conflict do nothing
+                        """, new { g, userId }, ct)) > 0)
+                    await audit.Log(UserContext.System(), "group.members_added", "group", g.ToString(), new { users = new[] { userId }, source = "ldap" }, tx: tx, ct: ct);
             var stale = current.Where(g => managed.Contains(g) && !desired.Contains(g)).ToArray();
             if (stale.Length > 0)
+            {
                 await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where user_id = @userId and source = 'ldap' and group_id = any(@stale)", new { userId, stale }, ct));
+                foreach (var g in stale)
+                    await audit.Log(UserContext.System(), "group.member_removed", "group", g.ToString(), new { user = userId, source = "ldap" }, tx: tx, ct: ct);
+            }
         }, ct);
     }
 
@@ -437,13 +482,24 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
             var current = (await db.Query<Guid>("select user_id from iam.group_members where group_id = @groupId and source = 'ldap'", new { groupId }, ct)).ToHashSet();
             var add = users.Except(current).ToArray();
             var remove = current.Except(users).ToArray();
-            if (add.Length > 0)
-                await db.Exec("""
-                    insert into iam.group_members (group_id, user_id, source) select @groupId, u, 'ldap' from unnest(@add) u
-                    on conflict (group_id, user_id) do nothing
-                    """, new { groupId, add }, ct);
-            if (remove.Length > 0)
-                await db.Exec("delete from iam.group_members where group_id = @groupId and source = 'ldap' and user_id = any(@remove)", new { groupId, remove }, ct);
+            if (add.Length == 0 && remove.Length == 0) return (0, 0);
+            await db.Tx(async (c, tx) =>
+            {
+                if (add.Length > 0)
+                {
+                    var added = (await c.QueryAsync<Guid>(tx.Cmd("""
+                        insert into iam.group_members (group_id, user_id, source) select @groupId, u, 'ldap' from unnest(@add) u
+                        on conflict (group_id, user_id) do nothing returning user_id
+                        """, new { groupId, add }, ct))).ToArray();
+                    if (added.Length > 0)
+                        await audit.Log(UserContext.System(), "group.members_added", "group", groupId.ToString(), new { users = added, source = "ldap" }, tx: tx, ct: ct);
+                }
+                if (remove.Length > 0)
+                {
+                    await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where group_id = @groupId and source = 'ldap' and user_id = any(@remove)", new { groupId, remove }, ct));
+                    await audit.Log(UserContext.System(), "group.member_removed", "group", groupId.ToString(), new { users = remove, source = "ldap" }, tx: tx, ct: ct);
+                }
+            }, ct);
             return (add.Length, remove.Length);
         }
 

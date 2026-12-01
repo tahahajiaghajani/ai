@@ -36,7 +36,7 @@ public sealed class AuthModule : IModule
         g.MapPost("/change-password", ChangePassword).RequireAuthorization();
         g.MapPost("/mfa/setup", MfaSetup).RequireAuthorization();
         g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization();
-        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization();
+        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization();
         g.MapGet("/sessions", async (UserContext who, Db db) =>
             Results.Ok(await db.Rows("""
@@ -84,22 +84,14 @@ public sealed class AuthModule : IModule
 
         async Task<IResult> Fail(string reason, Guid? uid)
         {
-            if (uid is { } id)
-            {
-                var n = await db.Scalar<int>("update iam.users set failed_logins = failed_logins + 1 where id = @id returning failed_logins", new { id }, ct);
-                if (s.LockoutThreshold > 0 && n >= s.LockoutThreshold)
-                {
-                    await db.Exec("update iam.users set locked_until = now() + make_interval(mins => @m) where id = @id", new { id, m = s.LockoutMinutes }, ct);
-                    await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: ct);
-                }
-            }
+            if (uid is { } id && await CountFailure(db, s, id, ct))
+                await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: ct);
             await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
             await Task.Delay(Random.Shared.Next(200, 600), ct);
             throw ApiException.Unauthorized("نام کاربری یا گذرواژه درست نیست.");
         }
 
-        if (u is not null && u.LockedUntil > DateTime.UtcNow)
-            throw new ApiException(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
+        if (u is not null && u.LockedUntil > DateTime.UtcNow) throw Locked();
         if (u is not null && u.Status != "active") return await Fail("disabled", u.Id);
 
         Guid? userId = null;
@@ -134,6 +126,20 @@ public sealed class AuthModule : IModule
         await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "") },
             "auth.login", "user", u.Id.ToString(), new { method = u.Source }, ct: ct);
         return Results.Ok(new { status = mfaPassed ? "ok" : "mfa_setup_required" });
+    }
+
+    private static ApiException Locked() => new(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
+
+    /// <summary>
+    /// Counts a failed sign-in step (password or two-step code). At the threshold the account locks for the policy's
+    /// minutes and the count starts over, so once the lock ends one typo does not lock it again. True when it locked.
+    /// </summary>
+    private static async Task<bool> CountFailure(Db db, SecuritySettings s, Guid id, CancellationToken ct)
+    {
+        var n = await db.Scalar<int>("update iam.users set failed_logins = failed_logins + 1 where id = @id returning failed_logins", new { id }, ct);
+        if (s.LockoutThreshold <= 0 || n < s.LockoutThreshold) return false;
+        await db.Exec("update iam.users set locked_until = now() + make_interval(mins => @m), failed_logins = 0 where id = @id", new { id, m = s.LockoutMinutes }, ct);
+        return true;
     }
 
     private static async Task<IResult> Me(UserContext who, Db db, AccessService access, SettingsService settings, CancellationToken ct)
@@ -196,12 +202,23 @@ public sealed class AuthModule : IModule
         return Results.Ok(new { ok = true });
     }
 
-    private static async Task<IResult> MfaVerify(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions, CancellationToken ct)
+    /// <summary>The code a session still owes (Windows sign-in of an enrolled person). Wrong codes count like wrong
+    /// passwords, so the code cannot be guessed past the lockout threshold.</summary>
+    private static async Task<IResult> MfaVerify(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions,
+        SettingsService settings, AuditService audit, CancellationToken ct)
     {
         var u = who.Require();
-        var stored = await db.Scalar<string>("select mfa_secret from iam.users where id = @id and mfa_enabled", new { id = u.Id }, ct)
-            ?? throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
-        if (!Totp.Verify(protector.Unprotect(stored), req.Code, DateTime.UtcNow)) throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        var row = await db.One<(string? Secret, DateTime? LockedUntil)>("select mfa_secret, locked_until from iam.users where id = @id and mfa_enabled", new { id = u.Id }, ct);
+        if (row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        if (!Totp.Verify(protector.Unprotect(row.Secret), req.Code, DateTime.UtcNow))
+        {
+            var s = await settings.Get<SecuritySettings>(ct);
+            if (await CountFailure(db, s, u.Id, ct)) await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip }, ct: ct);
+            await audit.Write(who, "auth.login_failed", "user", u.Id.ToString(), new { username = u.Username, reason = "bad_mfa_code", ip = who.Ip }, ct: ct);
+            throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        }
+        await db.Exec("update iam.users set failed_logins = 0 where id = @id", new { id = u.Id }, ct);
         await sessions.MarkMfaPassed(u.SessionId, ct);
         return Results.Ok(new { ok = true });
     }
@@ -219,16 +236,36 @@ public sealed class AuthModule : IModule
     }
 
     /// <summary>Windows single sign-on: the browser authenticates with Kerberos/NTLM here once, then gets a normal session.</summary>
-    private static async Task<IResult> Sso(HttpContext http, SessionStore sessions, AuditService audit, UserContext who, IServiceProvider sp, CancellationToken ct)
+    private static async Task<IResult> Sso(HttpContext http, IServiceProvider sp, CancellationToken ct)
     {
-        var name = http.User.Identity?.Name;
-        var dir = sp.GetService<IDirectoryAuthenticator>();
-        if (name is null || dir is null || !await dir.Enabled(ct)) throw ApiException.Unauthorized("ورود یکپارچهٔ ویندوز فعال نیست.");
-        var userId = await dir.ResolveWindowsUser(name, ct) ?? throw ApiException.Forbidden("این حساب ویندوز در سامانه تعریف نشده است.");
-        var token = await sessions.Create(userId, true, http.Connection.RemoteIpAddress?.ToString(), http.Request.Headers.UserAgent.ToString(), ct);
+        var (token, _) = await WindowsSignIn(http.User.Identity?.Name, http.Connection.RemoteIpAddress?.ToString(), http.Request.Headers.UserAgent.ToString(), sp, ct);
         http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
-        await audit.Write(who, "auth.login", "user", userId.ToString(), new { method = "windows", name }, ct: ct);
         return Results.Redirect("/");
+    }
+
+    /// <summary>
+    /// The session a Windows identity gets, under the same rules as a password sign-in: the network allow list, the
+    /// account lock, and two-step sign-in (an enrolled person still enters the code through /api/auth/mfa/verify; a
+    /// policy without enrolment leaves only the setup endpoints open). Kerberos/NTLM replaces the password only.
+    /// </summary>
+    internal static async Task<(string Token, bool MfaPassed)> WindowsSignIn(string? windowsName, string? ip, string? userAgent, IServiceProvider sp, CancellationToken ct)
+    {
+        var dir = sp.GetService<IDirectoryAuthenticator>();
+        if (windowsName is null || dir is null || !await dir.Enabled(ct)) throw ApiException.Unauthorized("ورود یکپارچهٔ ویندوز فعال نیست.");
+        var s = await sp.GetRequiredService<SettingsService>().Get<SecuritySettings>(ct);
+        if (!PasswordPolicy.IpAllowed(s, ip)) throw ApiException.Forbidden("ورود از این نشانی شبکه مجاز نیست.");
+        var userId = await dir.ResolveWindowsUser(windowsName, ct) ?? throw ApiException.Forbidden("این حساب ویندوز در سامانه تعریف نشده است.");
+        var u = await sp.GetRequiredService<Db>().One<LoginRow>(
+            "select id, username::text as username, source, status, locked_until, mfa_enabled, is_system_admin, failed_logins from iam.users where id = @userId and deleted_at is null",
+            new { userId }, ct);
+        if (u is null || u.Status != "active") throw ApiException.Forbidden("این حساب ویندوز در سامانه فعال نیست.");
+        if (u.LockedUntil > DateTime.UtcNow) throw Locked();
+        var mustHaveMfa = s.MfaRequired == "all" || (s.MfaRequired == "admins" && u.IsSystemAdmin);
+        var mfaPassed = !u.MfaEnabled && !mustHaveMfa;
+        var token = await sp.GetRequiredService<SessionStore>().Create(u.Id, mfaPassed, ip, userAgent, ct);
+        await sp.GetRequiredService<AuditService>().Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, mfaPassed, false, "") },
+            "auth.login", "user", u.Id.ToString(), new { method = "windows", name = windowsName, mfaPending = !mfaPassed }, ct: ct);
+        return (token, mfaPassed);
     }
 
     private static async Task<IResult> Meta(Db db, SettingsService settings, RavalOptions options, IServiceProvider sp, CancellationToken ct)

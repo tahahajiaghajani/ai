@@ -155,7 +155,11 @@ public sealed class JobWorker(
               order by priority desc, run_at
               limit 200
             ), pick as (
+              -- the status is checked again here: under the row lock PostgreSQL re-evaluates only this query's own
+              -- conditions on the newest row version, so a job cancelled (or claimed by another server) after the
+              -- statement's snapshot is skipped instead of being set back to running
               select j.id from core.jobs j join cand on cand.id = j.id
+              where j.status = 'queued' and j.run_at <= now()
               order by cand.rn, cand.priority desc, cand.run_at
               limit @n
               for update of j skip locked
@@ -163,7 +167,7 @@ public sealed class JobWorker(
             update core.jobs j
                set status = 'running', locked_by = @worker, locked_until = now() + @lease, attempts = j.attempts + 1,
                    started_at = coalesce(j.started_at, now())
-              from pick where j.id = pick.id
+              from pick where j.id = pick.id and j.status = 'queued'
             returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.owner_id
             """, new { lane, n, bulk, worker = _worker, lease = Lease }, cancellationToken: ct))).ToList();
     }

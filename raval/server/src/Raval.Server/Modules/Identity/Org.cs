@@ -107,7 +107,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
                 update iam.org_units set name = @name, code = @code, kind = @kind, manager_id = @ManagerId, sort = coalesce(@Sort, sort),
                   description = @d, attributes = coalesce(@attrs, attributes), updated_at = now()
                 where id = @id
-                """, new { id, name, code, kind, input.ManagerId, input.Sort, d = IdentityText.Trim(input.Description), attrs = input.Attributes is null ? null : new Jsonb(input.Attributes) }, ct));
+                """, new { id, name, code, kind, input.ManagerId, input.Sort, d = IdentityText.Trim(input.Description), attrs = new Jsonb(input.Attributes) }, ct));
             await audit.Log(who, "org.unit_updated", "org_unit", id.ToString(), new
             {
                 name = cur.Name != name ? new { from = cur.Name, to = name } : null,
@@ -124,6 +124,10 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (unit.ParentId is null) throw ApiException.BadRequest("ریشهٔ سازمان جابه‌جا نمی‌شود.");
         var parent = await Unit(input.ParentId, ct);
         if (parent.Path.Contains(id)) throw ApiException.BadRequest($"«{parent.Name}» زیرمجموعهٔ «{unit.Name}» است؛ واحد را نمی‌توان زیر زیرمجموعهٔ خودش برد.");
+        // the subtree's people gain what the new parents grant "with sub-units" and lose what the old ones did
+        var oldParents = unit.Path.Where(u => u != id).ToHashSet();
+        var newParents = parent.Path.ToHashSet();
+        await access.DemandGrantable(who, await access.GlobalCarriedToSubUnits(oldParents.Union(newParents).Except(oldParents.Intersect(newParents)), ct), ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.org_units set parent_id = @p, sort = coalesce(@s, sort), updated_at = now() where id = @id",
@@ -228,6 +232,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
 
     public async Task DeleteRole(UserContext who, Guid id, CancellationToken ct)
     {
+        await access.DemandGrantable(who, "role", id, ct);
         await db.Tx(async (c, tx) =>
         {
             var role = await c.QueryFirstOrDefaultAsync<(string Code, string Name)>(tx.Cmd("select code, name from iam.roles where id = @id for update", new { id }, ct));
@@ -261,6 +266,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
     {
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
         if (validTo is { } v && v <= DateTime.UtcNow) throw ApiException.BadRequest("تاریخ پایان گذشته است.");
+        await access.DemandGrantable(who, "role", input.RoleId, ct);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
@@ -284,12 +290,20 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         return id;
     }
 
+    private async Task<Guid> HoldingRole(Guid holdingId, CancellationToken ct) =>
+        await db.Scalar<Guid?>("select role_id from iam.user_roles where id = @holdingId", new { holdingId }, ct) ?? throw ApiException.NotFound();
+
     public async Task UpdateHolder(UserContext who, Guid id, HolderUpdateInput input, CancellationToken ct)
     {
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
+        var roleId = await HoldingRole(id, ct);
+        await access.DemandGrantable(who, "role", roleId, ct);
         Guid userId = default;
         await db.Tx(async (c, tx) =>
         {
+            // renewing or extending a holding is holding the role again: the same separation-of-duties check as assigning
+            var holder = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select user_id from iam.user_roles where id = @id for update", new { id }, ct)) ?? throw ApiException.NotFound();
+            if (validTo is null || validTo > DateTime.UtcNow) await sod.Enforce(who, holder, "role", roleId, tx, ct);
             userId = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("update iam.user_roles set valid_to = @validTo, note = @note where id = @id returning user_id",
                 new { id, validTo, note = IdentityText.Trim(input.Note) }, ct)) ?? throw ApiException.NotFound();
             await audit.Log(who, "org.role_holding_changed", "user", userId.ToString(), new { holding = id, validTo, input.Note }, tx: tx, ct: ct);
@@ -299,6 +313,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
 
     public async Task RemoveHolder(UserContext who, Guid id, CancellationToken ct)
     {
+        await access.DemandGrantable(who, "role", await HoldingRole(id, ct), ct);
         Guid userId = default;
         await db.Tx(async (c, tx) =>
         {
