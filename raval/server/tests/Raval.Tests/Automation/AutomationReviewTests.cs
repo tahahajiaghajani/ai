@@ -886,10 +886,18 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
             Assert.DoesNotContain("hooks.bank.local", forSubmitter.ToJsonString());
             Assert.Null(forSubmitter["ruleSecurableId"]);
             Assert.Equal("failed", Str(Assert.Single(forSubmitter["actions"]!.AsArray())!["status"]));
+
+            // an answer that is not a success: its status in Persian digits
+            app.Webhooks.Fail = null;
+            app.Webhooks.Status = System.Net.HttpStatusCode.BadGateway;
+            var second = await AutomationWorld.Record(submitter, form, new { customer = "شرکت اپسیلون", amount = 2000 });
+            await app.Automate();
+            Assert.Equal("«hooks.bank.local»: سرویس مقصد پاسخ ۵۰۲ داد.", (await app.Runs(rule)).Single(r => r.RecordId == second).Error);
         }
         finally
         {
             app.Webhooks.Fail = null;
+            app.Webhooks.Status = System.Net.HttpStatusCode.OK;
         }
     }
 

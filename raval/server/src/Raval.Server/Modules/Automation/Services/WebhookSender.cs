@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Raval.Core.Persian;
 using Raval.Core.Security;
 using Raval.Core.Settings;
 using Raval.Modules.Bpm.Engine;
@@ -80,12 +81,12 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
             using var resp = await http.CreateClient(AutomationModule.HttpClientName).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             var status = (int)resp.StatusCode;
             return status is >= 200 and < 300
-                ? new Delivery(true, status, $"تحویل شد (پاسخ {status}).")
-                : new Delivery(false, status, $"سرویس مقصد پاسخ {status} داد.");
+                ? new Delivery(true, status, $"تحویل شد (پاسخ {Fa(status)}).")
+                : new Delivery(false, status, $"سرویس مقصد پاسخ {Fa(status)} داد.");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return new Delivery(false, null, $"مهلت {AutomationSettings.WebhookTimeoutSeconds} ثانیه‌ای پاسخ سرویس مقصد به پایان رسید.");
+            return new Delivery(false, null, $"مهلت {Fa(AutomationSettings.WebhookTimeoutSeconds)} ثانیه‌ای پاسخ سرویس مقصد به پایان رسید.");
         }
         catch (HttpRequestException e)
         {
@@ -105,6 +106,8 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
             => "پاسخ سرویس مقصد خوانده نشد.",
         _ => "ارتباط با سرویس مقصد برقرار نشد.",
     };
+
+    private static string Fa(int n) => PersianText.ToPersianDigits(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
     public static string Signature(string secret, string body) =>
         Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
