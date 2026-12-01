@@ -478,6 +478,53 @@ public static class GgufFiles
     }
 }
 
+/// <summary>Keeps a file from being deleted for a while, the way a model file can be on a server: held open without
+/// FILE_SHARE_DELETE on Windows (the background SHA-256 does that), a read-only folder for a normal Unix user, the
+/// immutable flag for root (who ignores folder permissions). Null when this machine offers none of these.</summary>
+public static class Undeletable
+{
+    public static IDisposable? Hold(string path)
+    {
+        if (OperatingSystem.IsWindows()) return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var dir = Path.GetDirectoryName(path)!;
+        var mode = File.GetUnixFileMode(dir);
+        File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        if (!MayWrite(dir)) return new Undo(() => File.SetUnixFileMode(dir, mode));
+        File.SetUnixFileMode(dir, mode);
+        return Run("chattr", "+i", path) ? new Undo(() => Run("chattr", "-i", path)) : null;
+    }
+
+    private static bool MayWrite(string dir)
+    {
+        var probe = Path.Combine(dir, ".probe-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            File.WriteAllText(probe, "");
+            File.Delete(probe);
+            return true;
+        }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static bool Run(string exe, params string[] args)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(exe) { RedirectStandardError = true, RedirectStandardOutput = true };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            p.WaitForExit(10_000);
+            return p.HasExited && p.ExitCode == 0;
+        }
+        catch { return false; }
+    }
+
+    private sealed class Undo(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+}
+
 public static class Wait
 {
     public static async Task Until(Func<bool> condition, int timeoutMs = 5000, string? what = null)

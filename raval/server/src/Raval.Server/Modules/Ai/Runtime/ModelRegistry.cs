@@ -386,6 +386,8 @@ public sealed partial class ModelRegistry
         _manifestWrite = System.IO.File.GetLastWriteTimeUtc(ManifestPath);
     }
 
+    /// <summary>Runs a change of the list and saves it — all or nothing: when the change or the save fails, the list in
+    /// memory goes back to what it was (it is not read again while models.json keeps its timestamp).</summary>
     private async Task<T> Change<T>(Func<T> change, CancellationToken ct)
     {
         T result;
@@ -394,8 +396,17 @@ public sealed partial class ModelRegistry
         {
             LoadIfChanged();
             if (_manifestError is { } unreadable) throw ApiException.Conflict(unreadable, "models_manifest_unreadable");
-            result = change();
-            Save();
+            var before = new ModelsManifest { Version = _manifest.Version, Models = _manifest.Models.Select(Clone).ToList() };
+            try
+            {
+                result = change();
+                Save();
+            }
+            catch
+            {
+                _manifest = before;
+                throw;
+            }
         }
         finally { _lock.Release(); }
         Changed?.Invoke();
@@ -567,22 +578,36 @@ public sealed partial class ModelRegistry
     public Task<ModelEntry> Remove(string name, bool deleteFile, CancellationToken ct = default) => Change(() =>
     {
         var m = Find(name);
+        // the files first: one that cannot be deleted leaves the model listed, and the delete can be tried again
+        if (deleteFile) DeleteFiles(PathOf(m));
         _manifest.Models.Remove(m);
-        if (deleteFile)
-        {
-            var path = PathOf(m);
-            try
-            {
-                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
-                var shard = ShardRegex().Match(Path.GetFileName(path));
-                if (shard.Success)
-                    foreach (var other in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path)[..shard.Index] + "-*-of-" + shard.Groups[2].Value + ".gguf"))
-                        System.IO.File.Delete(other);
-            }
-            catch (IOException e) { throw ApiException.Conflict("فایل مدل در حال استفاده است؛ ابتدا موتور را متوقف کنید. (" + e.Message + ")"); }
-        }
         return m;
     }, ct);
+
+    /// <summary>Deletes a model file and the other shards of a split model.</summary>
+    private static void DeleteFiles(string path)
+    {
+        try
+        {
+            var files = new List<string>();
+            if (System.IO.File.Exists(path)) files.Add(path);
+            var shard = ShardRegex().Match(Path.GetFileName(path));
+            if (shard.Success)
+                files.AddRange(Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path)[..shard.Index] + "-*-of-" + shard.Groups[2].Value + ".gguf")
+                    .Where(f => !string.Equals(Path.GetFullPath(f), path, StringComparison.OrdinalIgnoreCase)));
+            foreach (var file in files)
+            {
+                // copied from read-only media a model keeps the read-only attribute, which stops a delete on Windows
+                var attributes = System.IO.File.GetAttributes(file);
+                if (attributes.HasFlag(FileAttributes.ReadOnly)) System.IO.File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+                System.IO.File.Delete(file);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw ApiException.Conflict("فایل مدل پاک نشد: در حال استفاده است (مثلاً محاسبهٔ SHA-256 یا موتور) یا اجازهٔ پاک کردن آن نیست؛ کمی بعد دوباره تلاش کنید. (" + e.Message + ")");
+        }
+    }
 
     /// <summary>Registers every unlisted GGUF file in the folder (roles guessed; hashed in the background).</summary>
     public async Task<int> RegisterUnlisted(CancellationToken ct = default)

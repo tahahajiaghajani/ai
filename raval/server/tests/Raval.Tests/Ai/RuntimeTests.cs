@@ -347,6 +347,44 @@ public class ModelRegistryTests : IDisposable
     }
 
     [Fact]
+    public async Task FailedFileDeleteKeepsTheModelListed()
+    {
+        var path = Path.Combine(_options.ModelsDir, "locked", "m.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, Model());
+        await _registry.RegisterExisting("locked/m.gguf", new ModelImport("m1", null, "chat", null, null, null, null, true));
+        await Wait.Until(() => _registry.List().Result.Single().Sha256 is not null, what: "hashed");
+        using (var hold = Undeletable.Hold(path))
+        {
+            if (hold is null) return; // nothing on this machine keeps a file from being deleted
+            var e = await Assert.ThrowsAsync<ApiException>(() => _registry.Remove("m1", deleteFile: true));
+            Assert.Equal(409, e.Status);
+            Assert.True(File.Exists(path));
+            // still listed, here and for the next reader, and the delete can be tried again
+            Assert.Equal("m1", Assert.Single(await _registry.List()).Name);
+            Assert.Equal("m1", _registry.Active(ModelRoles.Chat)?.Name);
+            Assert.Equal("m1", Assert.Single(await new ModelRegistry(_options).List()).Name);
+        }
+        await _registry.Remove("m1", deleteFile: true);
+        Assert.False(File.Exists(path));
+        Assert.Empty(await _registry.List());
+    }
+
+    [Fact]
+    public async Task ChangeThatCannotBeSavedIsUndoneInMemory()
+    {
+        await _registry.SaveUpload(new MemoryStream(Model()), "a.gguf", new ModelImport("a", null, "chat", null, null, null, null, true), null);
+        await _registry.SaveUpload(new MemoryStream(Model()), "b.gguf", new ModelImport("b", null, "chat", null, null, null, null, false), null);
+        // models.json cannot be written (here its temporary file's name is taken by a folder)
+        Directory.CreateDirectory(_registry.ManifestPath + ".tmp");
+        await Assert.ThrowsAnyAsync<Exception>(() => _registry.Activate("b"));
+        Assert.Equal("a", _registry.Active(ModelRoles.Chat)?.Name); // the list in memory agrees with the file
+        Directory.Delete(_registry.ManifestPath + ".tmp");
+        await _registry.Activate("b");
+        Assert.Equal("b", _registry.Active(ModelRoles.Chat)?.Name);
+    }
+
+    [Fact]
     public async Task HandWrittenManifestIsAccepted()
     {
         Directory.CreateDirectory(_options.ModelsDir);
