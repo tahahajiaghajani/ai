@@ -32,6 +32,65 @@ public class ViewsReviewTests(TestApp app) : IClassFixture<TestApp>
         return JsonNode.Parse(data!);
     }
 
+    // ------------------------------------------------------------------------------------------ sensitive values the rules lock
+
+    [DbFact]
+    public async Task AMoveIsNoOracleOnASensitiveValueTheFormsRulesLock()
+    {
+        await app.CreateUser("rv_admin", admin: true);
+        var userId = await app.CreateUser("rv_user", displayName: "کارشناس");
+        var admin = await app.Login("rv_admin");
+        var ws = await FormsKit.Workspace(admin, "rv-oracle");
+        var form = await FormsKit.Form(admin, ws, "rv-secret", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"status","label":"وضعیت","options":[{"value":"new","label":"ثبت‌شده"},{"value":"approved","label":"تأییدشده"}]},
+              {"type":"text","key":"secret","label":"کد محرمانه","sensitive":true,"mask":"all","readOnlyIf":"status == 'approved'"},
+              {"type":"text","key":"pin","label":"رمز پرونده","sensitive":true,"mask":"all","readOnlyIf":"pin == 'K-1'"}
+            ]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, form), userId, BuiltinLevels.ContributeLevel.Id);
+        var user = await app.Login("rv_user");
+
+        var id = await NewRecord(admin, form, new { customer = "مشتری", status = "new", secret = "S-4821" });
+        var v = await Version(admin, form, id);
+        (await Patch(admin, form, id, new { status = "approved" }, v)).EnsureSuccessStatusCode();          // the code is locked from now on
+
+        var page = await user.GetJson($"/api/forms/{form}/records/{id}");
+        Assert.Equal("••••••", page["record"]!["data"]!["secret"]!.GetValue<string>());
+        Assert.True(page["permissions"]!["edit"]!.GetValue<bool>());
+        Assert.False(page["permissions"]!["viewSensitive"]!.GetValue<bool>());
+
+        // the record page's full edit answers alike for the stored value and another one
+        foreach (var guess in new[] { "S-0000", "S-4821" })
+        {
+            var put = await user.PutAsJsonAsync($"/api/forms/{form}/records/{id}",
+                new { data = new { customer = "مشتری", status = "approved", secret = guess }, version = await Version(user, form, id) });
+            Assert.True((int)put.StatusCode == 200, await Text(put));
+        }
+
+        // a move of the locked code: refused alike, whether or not the value is the stored one, and nothing changes
+        var before = await Version(user, form, id);
+        var wrong = await Patch(user, form, id, new { secret = "S-0000" }, before);
+        var right = await Patch(user, form, id, new { secret = "S-4821" }, before);
+        Assert.True((int)wrong.StatusCode == (int)right.StatusCode, $"wrong guess → {await Text(wrong)}; right guess → {await Text(right)}");
+        Assert.Equal(422, (int)right.StatusCode);
+        Assert.Equal("«کد محرمانه» در این وضعیت رکورد قابل ویرایش نیست.", (await FormsKit.ErrorBody(right))["title"]!.GetValue<string>());
+        Assert.Equal(before, await Version(user, form, id));
+        Assert.Equal("S-4821", (await Stored(id))!["secret"]!.GetValue<string>());
+
+        // a rule that reads the sensitive value itself («رمز پرونده» is locked while it is K-1): the answer to a value is the
+        // same whatever is stored — it depends on the value asked for, never on the one the person may not read
+        var locked = await NewRecord(admin, form, new { customer = "قفل", status = "new", pin = "K-1" });
+        var open = await NewRecord(admin, form, new { customer = "باز", status = "new", pin = "Z-9" });
+        foreach (var guess in new[] { "K-1", "K-7" })
+        {
+            var a = await Patch(user, form, locked, new { pin = guess }, await Version(user, form, locked));
+            var b = await Patch(user, form, open, new { pin = guess }, await Version(user, form, open));
+            Assert.True((int)a.StatusCode == (int)b.StatusCode, $"{guess}: stored K-1 → {await Text(a)}; stored Z-9 → {await Text(b)}");
+        }
+    }
+
     // ------------------------------------------------------------------------------------------ days and times that do not exist
 
     [DbFact]

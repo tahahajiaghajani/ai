@@ -28,10 +28,14 @@ public sealed record RecordPatchInput(JsonObject? Set, int? ExpectedVersion);
 /// step's states also take part in the save, as the kartable's saves: a field it requires cannot be emptied.</item>
 /// <item>The owner ($owner, on its own) changes with list design rights on the record, as automation's setOwner.</item>
 /// </list>
+/// Nothing in the answer depends on whether a value the person may not read (sensitive, without ViewSensitive) equals the
+/// stored one: such a write always makes a new version, and whether a field is locked is decided by the form's rules on the
+/// values asked for, never by comparing them with the stored ones.
 /// The answer is the record as the person may now read it (masked, hidden fields removed), or <c>readable: false</c> when
 /// the change took it out of the records they may read.
 /// </summary>
-public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, RecordSecurity security, AuditService audit, IEnumerable<ICaseSteps> caseSteps)
+public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, RecordSecurity security, FormValidator validator, AuditService audit,
+    IEnumerable<ICaseSteps> caseSteps)
 {
     private const string Conflict = "این رکورد را شخص دیگری در این فاصله تغییر داده است؛ صفحه را دوباره بارگذاری کنید.";
 
@@ -81,28 +85,43 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
             fields.Add(f);
         }
 
+        // a stale card learns it is stale before anything else is decided on data it has not seen (the save checks again)
+        if (row.Version != expected) throw new ApiException(409, "version_conflict", Conflict) { Extra = new { version = row.Version } };
         var nextStatus = status ?? row.Status;
-        // a sensitive value the person may not read is always written, as a full edit writes it: whether it equals the
-        // stored one must not show (a move that changes nothing keeps the version)
-        var blind = !who.IsSystem && fields.Any(f => f.Sensitive || current.Field(f.Key)?.Sensitive == true)
-                    && !(await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ViewSensitive);
-        if (!blind && nextStatus == row.Status && fields.All(f => Same(f, ValueNormalizer.Normalize(f, data[f.Key]), row.Data[f.Key])))
-        {
-            // nothing changes: no new version, no history — but a stale card still learns it is stale
-            if (row.Version != expected) throw new ApiException(409, "version_conflict", Conflict) { Extra = new { version = row.Version } };
-            return await Answer(who, form, recordId, current, ct);
-        }
+        var states = RecordSecurity.MergeStates(step, fieldAccess);
+        // the form's own rules may keep a field read-only or hidden in the record's new state: such a move is refused, not
+        // ignored. Decided by the rules on the new state — the stored data with the values asked for, as the save decides
+        // first — for every field asked for, also when its value is the stored one: comparing values would tell a person who
+        // may not read a sensitive value whether their value equals it (a locked field keeps it either way)
+        var asked = FormValidator.Clone(row.Data);
+        foreach (var f in fields) asked[f.Key] = ValueNormalizer.Normalize(f, data[f.Key]);
+        var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, asked));
+        RefuseLocked(fields.Where(f => !validator.Mode(schema.ByKey[f.Key], scope, states).Editable).ToList());
+
+        // the values asked for that the person may not read (sensitive, without ViewSensitive on the record)
+        var sensitive = fields.Where(f => f.Sensitive || current.Field(f.Key)?.Sensitive == true).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+        var blind = sensitive.Count > 0 && !who.IsSystem && !(await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ViewSensitive)
+            ? sensitive : [];
+        // such a value is always written, as a full edit writes it: whether it equals the stored one must not show (a move
+        // that changes nothing keeps the version)
+        if (blind.Count == 0 && nextStatus == row.Status && fields.All(f => Same(f, asked[f.Key], row.Data[f.Key])))
+            return await Answer(who, form, recordId, current, ct);     // nothing changes: no new version, no history
         await db.Tx(async (c, tx) =>
         {
             var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
                 new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected), ct);
-            // the form's own rules may keep a value as it was (read-only or hidden in the record's new state): refused, not ignored
-            var kept = fields.Where(f => !Same(f, ValueNormalizer.Normalize(f, data[f.Key]), saved.Data[f.Key])).ToList();
-            if (kept.Count > 0)
-                throw ApiException.Validation(kept.ToDictionary(f => f.Key, f => new[] { $"«{f.Label}» در این وضعیت رکورد قابل ویرایش نیست." }),
-                    kept.Count == 1 ? $"«{kept[0].Label}» در این وضعیت رکورد قابل ویرایش نیست." : "این فیلدها در این وضعیت رکورد قابل ویرایش نیستند.");
+            // the save decides with the same rules and states, so it keeps nothing asked for; should it still keep a value the
+            // person reads, the move is refused rather than half done (values they may not read are never compared)
+            RefuseLocked(fields.Where(f => !blind.Contains(f.Key) && !Same(f, asked[f.Key], saved.Data[f.Key])).ToList());
         }, ct);
         return await Answer(who, form, recordId, current, ct);
+    }
+
+    private static void RefuseLocked(List<FieldDef> locked)
+    {
+        if (locked.Count == 0) return;
+        throw ApiException.Validation(locked.ToDictionary(f => f.Key, f => new[] { $"«{f.Label}» در این وضعیت رکورد قابل ویرایش نیست." }),
+            locked.Count == 1 ? $"«{locked[0].Label}» در این وضعیت رکورد قابل ویرایش نیست." : "این فیلدها در این وضعیت رکورد قابل ویرایش نیستند.");
     }
 
     private static ApiException Invalid(string key, string message) =>
