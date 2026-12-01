@@ -37,7 +37,10 @@ internal static class PdfExtractor
         public List<PLine> Lines = [];
     }
 
-    private readonly record struct Glyph(string Value, double X0, double X1, double Y, double Size);
+    /// <summary>A glyph on the page; <see cref="Index"/> is its place in the content stream (ties of x keep that order).</summary>
+    private readonly record struct Glyph(string Value, double X0, double X1, double Y, double Size, int Index);
+
+    private const string Zwnj = "‌";
 
     public static ExtractedText Extract(Stream s, int maxChars, CancellationToken ct)
     {
@@ -102,7 +105,7 @@ internal static class PdfExtractor
             if (x1 < x0) (x0, x1) = (x1, x0);
             var y = l.StartBaseLine.X * vx + l.StartBaseLine.Y * vy;
             var size = l.PointSize > 0.5 ? l.PointSize : Math.Max(Math.Abs(l.BoundingBox.Height), 8);
-            glyphs.Add(new Glyph(l.Value, x0, Math.Max(x1, x0 + 0.01), y, size));
+            glyphs.Add(new Glyph(l.Value, x0, Math.Max(x1, x0 + 0.01), y, size, glyphs.Count));
         }
 
         // lines: glyphs whose baselines are within a fraction of the font size
@@ -124,25 +127,30 @@ internal static class PdfExtractor
 
         foreach (var (y, _, row) in rows)
         {
-            row.Sort((a, b) => a.X0.CompareTo(b.X0));
-            var sizes = row.Where(g => !string.IsNullOrWhiteSpace(g.Value)).Select(g => g.Size).OrderBy(z => z).ToList();
-            if (sizes.Count == 0) continue;
-            var size = sizes[sizes.Count / 2];
+            // glyphs with ink in visual order (ties in content order: List.Sort is not stable); space glyphs take no part
+            // in that order, they only say where words break (Separators)
+            var ink = row.Where(g => !string.IsNullOrWhiteSpace(g.Value)).OrderBy(g => g.X0).ThenBy(g => g.Index).ToList();
+            if (ink.Count == 0) continue;
+            var size = ink.Select(g => g.Size).OrderBy(z => z).ElementAt(ink.Count / 2);
+            var (breaks, joins) = Separators(row, ink, size);
             var line = new PLine { Y = y, Size = size };
-            // words: split at space glyphs and at gaps wider than a tenth of the font size
+            // words: split at space glyphs and at gaps wider than a tenth of the font size, measured from the right edge
+            // of the ink so far (a mark drawn inside its letter is no gap)
             var word = new List<Glyph>();
-            Glyph? prev = null;
-            foreach (var g in row)
+            var right = double.NegativeInfinity;
+            for (var i = 0; i < ink.Count; i++)
             {
-                var blank = string.IsNullOrWhiteSpace(g.Value);
-                if (blank || (prev is { } p && g.X0 - p.X1 > 0.12 * size))
+                var g = ink[i];
+                if (i > 0 && (breaks[i] || g.X0 - right > 0.12 * size))
                 {
                     if (word.Count > 0) line.Words.Add(MakeWord(word));
                     word = [];
+                    right = double.NegativeInfinity;
                 }
+                else if (joins[i] && word.Count > 0) word.Add(g with { Value = Zwnj, X1 = g.X0 });
                 // combining marks drawn as separate glyphs (tanwin, shadda) would land on the wrong letter once reordered
-                if (!blank && !g.Value.All(ch => char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.NonSpacingMark)) word.Add(g);
-                prev = g;
+                if (!g.Value.All(ch => char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.NonSpacingMark)) word.Add(g);
+                right = Math.Max(right, g.X1);
             }
             if (word.Count > 0) line.Words.Add(MakeWord(word));
             if (line.Words.Count == 0) continue;
@@ -154,6 +162,36 @@ internal static class PdfExtractor
         pp.Rtl = rtl > 0 && rtl >= ltr;
         foreach (var l in pp.Lines) Finish(l, pp.Rtl);
         return pp;
+    }
+
+    /// <summary>
+    /// What the space glyphs of a line mean, as flags on the glyph with ink that follows each: a word break, or — a
+    /// space drawn without advance (the next letter starts where it starts) between two right-to-left letters — a
+    /// zero-width non-joiner. Chromium (Skia) prints «‌» that way, so «می‌شود» stays one word instead of «م یشود».
+    /// </summary>
+    private static (bool[] Breaks, bool[] Joins) Separators(List<Glyph> row, List<Glyph> ink, double size)
+    {
+        var breaks = new bool[ink.Count];
+        var joins = new bool[ink.Count];
+        var tol = Math.Max(0.05, 0.02 * size);
+        foreach (var b in row)
+        {
+            if (!string.IsNullOrWhiteSpace(b.Value)) continue;
+            // the first glyph with ink that starts where the blank starts or after it
+            int lo = 0, hi = ink.Count;
+            while (lo < hi)
+            {
+                var mid = (lo + hi) / 2;
+                if (ink[mid].X0 < b.X0 - tol) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == 0 || lo == ink.Count) continue; // before or after the ink of the line
+            if (ink[lo].X0 - b.X0 <= tol && Rtl(ink[lo - 1]) && Rtl(ink[lo])) joins[lo] = true;
+            else breaks[lo] = true;
+        }
+        return (breaks, joins);
+
+        static bool Rtl(Glyph g) => g.Value.Length > 0 && DocText.IsRtl(g.Value[0]);
     }
 
     private static bool Direction(List<PWord> words, bool pageRtl)

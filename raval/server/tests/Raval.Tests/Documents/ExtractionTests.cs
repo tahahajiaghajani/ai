@@ -32,6 +32,31 @@ public class ExtractionTests
     }
 
     [Fact]
+    public void ZeroWidthNonJoinersPrintedByChromiumKeepTheirWords()
+    {
+        // Chromium (Skia) prints «‌» as a space glyph without advance at the x of the next letter: neither a sort tie nor
+        // that space may split the word one letter off («کوتا همدت», «م یشود»); a mark inside its letter is no gap either
+        string[] logical =
+        [
+            "ماده ۱ - نرخ سود سپرده کوتاه‌مدت عادی پنج درصد در سال تعیین می‌شود.",
+            "ماده ۲ - نرخ سود سپرده سرمایه‌گذاری یک‌ساله بیست و دو درصد است.",
+            "تبصره - پرداخت سود به‌صورت ماهانه و به حساب مشتری انجام می‌شود.",
+            "ماده ۳ - این بخشنامه از ابتدای فروردین‌ماه لازم‌الاجرا است و به همهٔ شعب ابلاغ می‌شود.",
+        ];
+        var lines = new List<PdfLine> { new(300, 780, TestFiles.Visual("بخشنامهٔ نرخ سود سپرده‌ها"), 18, Chromium: true) };
+        lines.AddRange(logical.Select((t, i) => new PdfLine(80, 740 - i * 22, TestFiles.Visual(t), Chromium: true)));
+        var x = Extract(TestFiles.Pdf(lines), "rates.pdf");
+        var text = AllText(x);
+        Assert.Contains(x.Blocks, b => b.Kind == BlockKind.Heading && b.Text == "بخشنامه نرخ سود سپرده‌ها");
+        foreach (var t in logical) Assert.Contains(t.Replace("ٔ", ""), text);
+
+        // words written with «‌» are found typed either way
+        var index = DocText.IndexNormalize(text);
+        Assert.Contains(DocText.IndexNormalize("سرمایه گذاری یک ساله"), index);
+        Assert.Contains(DocText.IndexNormalize("لازم الاجرا"), index);
+    }
+
+    [Fact]
     public void PresentationFormsAndMixedRunsAreNormalised()
     {
         // presentation-form glyphs (ﻡ ﺍ ﺩ ﻩ) as many PDFs carry them, digits glued to a word, a Latin term inside Persian
