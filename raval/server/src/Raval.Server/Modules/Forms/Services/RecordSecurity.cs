@@ -1,0 +1,295 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Validation;
+
+namespace Raval.Modules.Forms.Services;
+
+/// <summary>
+/// Who may read or change which records (docs/spec/ACCESS.md, applied to forms.records):
+/// <list type="bullet">
+/// <item>records without unique permissions follow the form's ACL — <see cref="AccessService.Rows"/> gives "all" or the row
+/// filters of the assignments that grant the permission (compiled to SQL with <see cref="ConditionSql"/>), narrowed by
+/// the form setting itemLevel (read own / edit own / none) for people who do not design the list;</item>
+/// <item>people who may submit (AddItems) always read their own records and edit or delete their own drafts;</item>
+/// <item>records with unique permissions follow their own ACL (row filters of that ACL included).</item>
+/// </list>
+/// The same SQL predicate serves lists, counts, search, exports, suggestions and single-record checks, so a record is
+/// never visible in one place and hidden in another. Queries join <c>iam.securables rs on rs.id = r.securable_id</c>.
+/// </summary>
+public sealed class RecordSecurity(Db db, AccessService access)
+{
+    public const string Join = "left join iam.securables rs on rs.id = r.securable_id";
+
+    private static int _seq;
+
+    /// <summary>SQL boolean over r (forms.records) and rs (its securable) for <paramref name="perm"/> (ViewItems, EditItems, DeleteItems).</summary>
+    public async Task<string> Predicate(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return "true";
+        if (who.User is null) return "false";
+        var p = "s" + Interlocked.Increment(ref _seq) % 100000 + "_";
+        var me = who.User.Id;
+        args.Add(p + "me", me);
+        var settings = form.LiveSettings;
+        var formPerms = await access.Effective(who, form.SecurableId, ct);
+        var manage = formPerms.Has(Perm.ManageLists);
+        var rows = await access.Rows(who, form.SecurableId, perm, ct);
+        var ctx = rows.Principals?.Context(who.Ip) ?? new ConditionContext { UserId = me };
+        var compiler = new ConditionSql(f => Resolve(schema, f, allowSensitive: true), ctx, args, p + "c");
+
+        string container = !rows.Allowed ? "false"
+            : rows.All ? "true"
+            : "(" + string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f))) + ")";
+        var own = $"(r.owner_id = @{p}me)";
+        if (!manage && container != "false")
+        {
+            if (perm == Perm.ViewItems && settings.ItemRead == "own") container = $"({container} and {own})";
+            if (perm is Perm.EditItems or Perm.DeleteItems)
+                container = settings.ItemEdit switch { "own" => $"({container} and {own})", "none" => "false", _ => container };
+        }
+        string? ownerPart = null;
+        if (formPerms.Has(Perm.AddItems))
+        {
+            if (perm == Perm.ViewItems) ownerPart = own;
+            else if (manage || settings.ItemEdit != "none") ownerPart = $"({own} and r.status = 'draft')";
+        }
+        var unique = await UniquePart(who, form, schema, perm, args, ctx, p, ct);
+        var inherit = $"(({container}){(ownerPart is null ? "" : " or " + ownerPart)})";
+        return $"(((r.securable_id is null or rs.inherits) and {inherit}) or (rs.inherits = false and {unique}))";
+    }
+
+    private async Task<string> UniquePart(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, ConditionContext ctx, string p, CancellationToken ct)
+    {
+        var acls = (await db.Query<Guid>("""
+            select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
+            where r.form_id = @formId and r.securable_id is not null and not s.inherits
+            """, new { formId = form.Id }, ct)).ToList();
+        if (acls.Count == 0) return "false";
+        if (acls.Count > 300)
+        {
+            // very many unique ACLs: decide by ACL only (row filters of item ACLs are not applied)
+            args.Add(p + "uacl", (await access.AclIdsWith(who, perm, ct)).ToArray());
+            return $"(rs.acl_id = any(@{p}uacl))";
+        }
+        var compiler = new ConditionSql(f => Resolve(schema, f, allowSensitive: true), ctx, args, p + "u");
+        var all = new List<Guid>();
+        var parts = new List<string>();
+        var i = 0;
+        foreach (var acl in acls)
+        {
+            var ra = await access.Rows(who, acl, perm, ct);
+            if (!ra.Allowed) continue;
+            if (ra.All) { all.Add(acl); continue; }
+            var name = $"{p}ua{i++}";
+            args.Add(name, acl);
+            parts.Add($"(rs.acl_id = @{name} and ({string.Join(" or ", ra.Filters.Select(f => compiler.Compile(f)))}))");
+        }
+        if (all.Count > 0)
+        {
+            args.Add(p + "uall", all.ToArray());
+            parts.Insert(0, $"rs.acl_id = any(@{p}uall)");
+        }
+        return parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
+    }
+
+    /// <summary>Whether the person holds <paramref name="perm"/> on one record (same predicate as lists).</summary>
+    public async Task<bool> Can(UserContext who, FormRow form, ParsedSchema schema, Guid recordId, Perm perm, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return true;
+        var args = new DynamicParameters();
+        var pred = await Predicate(who, form, schema, perm, args, ct);
+        args.Add("rid", recordId);
+        args.Add("fid", form.Id);
+        var sql = $"select exists(select 1 from forms.records r {Join} where r.id = @rid and r.form_id = @fid and {pred})";
+        if (tx is not null) return await tx.Connection!.ExecuteScalarAsync<bool>(tx.Cmd(sql, args, ct));
+        return await db.Scalar<bool>(sql, args, ct);
+    }
+
+    /// <summary>Creating records: AddItems on the form, unless the list is closed for edits (itemLevel edit = none) for non-designers.</summary>
+    public async Task DemandCreate(UserContext who, FormRow form, CancellationToken ct = default)
+    {
+        who.Require();
+        var p = await access.Effective(who, form.SecurableId, ct);
+        if (!p.Has(Perm.AddItems)) throw ApiException.Forbidden("اجازهٔ ثبت در این فرم را ندارید.");
+        if (form.LiveSettings.ItemEdit == "none" && !p.Has(Perm.ManageLists)) throw ApiException.Forbidden("ثبت مورد جدید در این فهرست بسته است.");
+    }
+
+    /// <summary>Effective permissions on a record: its own ACL when it has unique permissions, otherwise the form's.</summary>
+    public async Task<Perm> RecordPerms(UserContext who, FormRow form, Guid? recordSecurableId, CancellationToken ct = default)
+    {
+        if (recordSecurableId is { } sid && await access.Securable(sid, ct) is { Inherits: false }) return await access.Effective(who, sid, ct);
+        return await access.Effective(who, form.SecurableId, ct);
+    }
+
+    // ------------------------------------------------------------------ field resolution (conditions, sorting)
+
+    /// <summary>SQL of a field or system column for conditions; null when unknown or (for people without ViewSensitive) sensitive.</summary>
+    public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive)
+    {
+        if (SystemFields.ByKey.TryGetValue(name, out var s)) return (s.Sql, s.Kind);
+        var f = schema.Field(name);
+        if (f is null || (f.Sensitive && !allowSensitive)) return null;
+        return FieldSql(f, "r.data");
+    }
+
+    /// <summary>A field key as an SQL string literal (keys are identifiers once linted; drafts are not, so always quote).</summary>
+    public static string Lit(string key) => "'" + key.Replace("'", "''") + "'";
+
+    public static (string Sql, FieldKind Kind) FieldSql(FieldDef f, string col)
+    {
+        var k = Lit(f.Key);
+        string Arr(string elem) => $"array(select {elem} from jsonb_array_elements(case when jsonb_typeof({col}->{k}) = 'array' then {col}->{k} else '[]'::jsonb end) x)";
+        return f.Type switch
+        {
+            "user" or "group" or "orgUnit" => ($"({col}->{k}->>'id')", FieldKind.Text),
+            "users" => (Arr("x->>'id'"), FieldKind.TextArray),
+            "files" => (Arr("x->>'name'"), FieldKind.TextArray),
+            "grid" => (Arr("x::text"), FieldKind.TextArray),
+            "file" or "image" or "signature" => ($"({col}->{k}->>'name')", FieldKind.Text),
+            "lookup" => ($"(case when jsonb_typeof({col}->{k}) = 'object' then {col}->{k}->>'value' else {col}->>{k} end)", FieldKind.Text),
+            // date-only values are UTC midnight, as ConditionEvaluator.AsDate reads "yyyy-mm-dd"
+            "date" => ($"core.try_timestamptz(case when length({col}->>{k}) = 10 then ({col}->>{k}) || 'T00:00:00Z' else {col}->>{k} end)", FieldKind.Date),
+            _ => (ConditionSql.JsonField(col, f.Key, FieldTypes.Kind(f.Type)), FieldTypes.Kind(f.Type)),
+        };
+    }
+
+    /// <summary>Expression an ORDER BY uses for a field (and the expression index of "indexed" fields).</summary>
+    public static string SortSql(FieldDef f, string col = "r.data")
+    {
+        var k = Lit(f.Key);
+        return f.Type switch
+        {
+            "number" or "currency" or "percent" or "rating" or "slider" => $"core.try_numeric({col}->>{k})",
+            "user" or "group" or "orgUnit" => $"({col}->{k}->>'name')",
+            "lookup" => $"({col}->{k}->>'label')",
+            "date" or "datetime" or "time" or "checkbox" or "switch" or "select" or "radio" => $"({col}->>{k})",
+            _ => $"core.fa_normalize({col}->>{k})",
+        };
+    }
+
+    /// <summary>Conditions typed by people: Jalali dates of date fields become ISO dates (the stored form).</summary>
+    public static JsonNode? NormalizeCondition(JsonNode? cond, ParsedSchema schema)
+    {
+        if (cond is not JsonObject o) return cond?.DeepClone();
+        var copy = new JsonObject();
+        foreach (var (k, v) in o)
+        {
+            if (k is "all" or "any" && v is JsonArray arr) copy[k] = new JsonArray(arr.Select(x => NormalizeCondition(x, schema)).ToArray());
+            else if (k == "not") copy[k] = NormalizeCondition(v, schema);
+            else copy[k] = v?.DeepClone();
+        }
+        if (J.Str(copy, "field") is { } field && schema.Field(field) is { Type: "date" } && copy["value"] is { } value)
+            copy["value"] = value is JsonArray va ? new JsonArray(va.Select(JalaliToIso).ToArray()) : JalaliToIso(value);
+        return copy;
+    }
+
+    private static JsonNode? JalaliToIso(JsonNode? x)
+    {
+        if (x is not JsonValue || J.Text(x) is not { } s) return x?.DeepClone();
+        var t = PersianText.ToLatinDigits(s).Trim();
+        if (t.Length >= 8 && int.TryParse(t[..4], out var y) && y is >= 1200 and <= 1600 && Jalali.TryParse(t, out var j))
+            return JsonValue.Create(Jalali.ToTehran(j).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+        return x.DeepClone();
+    }
+
+    // ------------------------------------------------------------------ field access by principal
+
+    /// <summary>Fields hidden or read-only for this person (schema "access" of each field).</summary>
+    public async Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (who.IsSystem || who.User is null) return result;
+        var fields = schema.Fields.Where(f => f.Access is { } a && (a.HiddenFor.Count > 0 || a.ReadOnlyFor.Count > 0)).ToList();
+        if (fields.Count == 0) return result;
+        var p = await access.Principals(who.User.Id, ct);
+        foreach (var f in fields)
+        {
+            if (f.Access!.HiddenFor.Any(x => Matches(x, p))) result[f.Key] = "hidden";
+            else if (f.Access.ReadOnlyFor.Any(x => Matches(x, p))) result[f.Key] = "readonly";
+        }
+        return result;
+    }
+
+    private static bool Matches(PrincipalRefDef r, PrincipalSet p) => r.Type switch
+    {
+        "everyone" => true,
+        "user" => r.Id == p.UserId,
+        "group" => r.Id is { } g && p.Groups.Contains(g),
+        "org_unit" => r.Id is { } u && (p.OrgUnitId == u || p.OrgUnitPath.Contains(u)),
+        "role" => r.Id is { } ro && p.Roles.Any(h => h.RoleId == ro),
+        _ => false,
+    };
+
+    /// <summary>Process states and field access combined: hidden beats readonly beats the step's own state.</summary>
+    public static Dictionary<string, string> MergeStates(IReadOnlyDictionary<string, string>? step, IReadOnlyDictionary<string, string> access)
+    {
+        var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (step is not null) foreach (var (k, v) in step) merged[k] = v;
+        foreach (var (k, v) in access)
+        {
+            if (v == "hidden" || merged.GetValueOrDefault(k) != "hidden") merged[k] = v;
+        }
+        return merged;
+    }
+
+    // ------------------------------------------------------------------ masking
+
+    public const string MaskAll = "••••••";
+
+    public static JsonNode Mask(FieldDef f, JsonNode? v)
+    {
+        if (f.Mask == "all" || v is not JsonValue) return JsonValue.Create(MaskAll);
+        var s = J.Text(v) ?? "";
+        return JsonValue.Create(s.Length <= 4 ? "••••" : "••••" + s[^4..]);
+    }
+
+    /// <summary>The masked form of a stored value, as the person saw it (a masked value sent back means "unchanged").</summary>
+    public static bool IsMaskOf(FieldDef f, JsonNode? sent, JsonNode? stored) =>
+        sent is JsonValue && !FormValidator.Empty(stored) && J.Text(sent) == J.Text(Mask(f, stored));
+
+    /// <summary>
+    /// Data as this reader may see it: fields hidden for the person removed, sensitive fields (of the record's version or
+    /// of the current one) masked without ViewSensitive. Returns the masked keys.
+    /// </summary>
+    public static JsonObject ForReader(JsonObject data, ParsedSchema schema, ParsedSchema? current, bool canViewSensitive,
+        IReadOnlyDictionary<string, string> fieldAccess, List<string> masked)
+    {
+        var o = (JsonObject)data.DeepClone();
+        foreach (var (k, v) in fieldAccess) if (v == "hidden") o.Remove(k);
+        if (canViewSensitive) return o;
+        foreach (var key in o.Select(x => x.Key).ToList())
+        {
+            var f = schema.Field(key);
+            var cf = current?.Field(key);
+            var sensitive = f?.Sensitive == true ? f : cf?.Sensitive == true ? cf : null;
+            if (sensitive is not null && !FormValidator.Empty(o[key]))
+            {
+                o[key] = Mask(sensitive, o[key]);
+                masked.Add(key);
+                continue;
+            }
+            var grid = f?.Type == "grid" ? f : cf?.Type == "grid" ? cf : null;
+            if (grid?.Components is { } cols && cols.Any(c => c.Sensitive) && o[key] is JsonArray rows)
+            {
+                var any = false;
+                foreach (var row in rows.OfType<JsonObject>())
+                    foreach (var c in cols.Where(c => c.Sensitive))
+                        if (!FormValidator.Empty(row[c.Key])) { row[c.Key] = Mask(c, row[c.Key]); any = true; }
+                if (any) masked.Add(key);
+            }
+        }
+        return o;
+    }
+
+    public static HashSet<string> SensitiveKeys(ParsedSchema schema) =>
+        schema.Fields.Where(f => f.Sensitive).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+}

@@ -1,0 +1,493 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Raval.Core.Access;
+using Raval.Core.Ai;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Core.Storage;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Validation;
+
+namespace Raval.Modules.Forms.Services;
+
+public sealed record GenerateInput(Guid WorkspaceId, string Description);
+public sealed record ExtractInput(Guid? BlobId, string? Text);
+
+/// <summary>
+/// AI helpers of the form designer and the fill page, each with a non-AI path:
+/// <list type="bullet">
+/// <item>generate a form from a Persian description — the model answers a JSON schema-constrained outline that is
+/// validated and normalised here (keys, types, options, validators suggested from field names); without a model the
+/// description is split into fields by rules;</item>
+/// <item>fill a form from a document — rules find Iranian identifiers, e-mails and dates; the model (when available)
+/// reads the text for the other fields. Fields marked sensitive are never described to the model, and identifiers of
+/// sensitive types are removed from the text it gets.</item>
+/// </list>
+/// </summary>
+public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms)
+{
+    // ================================================================== generate
+
+    private static readonly string[] GenTypes =
+    [
+        "text", "textarea", "number", "currency", "percent", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card",
+        "postalCode", "date", "datetime", "time", "select", "multiselect", "radio", "checkbox", "checkboxes", "switch", "rating",
+        "user", "orgUnit", "file", "files", "image", "signature",
+    ];
+
+    private static JsonNode GenSchema() => JsonNode.Parse($$"""
+        {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string" },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "title": { "type": "string" },
+                  "fields": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": { "type": "string" },
+                        "key": { "type": "string" },
+                        "type": { "type": "string", "enum": [{{string.Join(",", GenTypes.Select(t => "\"" + t + "\""))}}] },
+                        "required": { "type": "boolean" },
+                        "options": { "type": "array", "items": { "type": "string" } },
+                        "help": { "type": "string" }
+                      },
+                      "required": ["label", "type"]
+                    }
+                  }
+                },
+                "required": ["fields"]
+              }
+            }
+          },
+          "required": ["title", "sections"]
+        }
+        """)!;
+
+    private const string GenPrompt = """
+        تو طراح فرم‌های اداری یک بانک ایرانی هستی. از توصیف کاربر یک فرم بساز و فقط JSON مطابق ساختار خواسته‌شده برگردان.
+        - عنوان فیلدها فارسی، کوتاه و رسمی باشد؛ key با حروف لاتین به سبک camelCase (مثل nationalCode، loanAmount).
+        - برای کد ملی نوع nationalCode، شناسهٔ ملی legalId، شبا sheba، شمارهٔ کارت card، موبایل mobile، کد پستی postalCode،
+          ایمیل email، تاریخ date، مبلغ‌ها currency و توضیحات طولانی textarea را به کار ببر.
+        - برای فیلدهای چندگزینه‌ای (select، radio، multiselect، checkboxes) گزینه‌ها را فارسی در options بنویس.
+        - فیلدهای مرتبط را در بخش‌ها (sections) با عنوان مناسب گروه کن؛ فیلدهای ضروری را required بگذار.
+        """;
+
+    public async Task<JsonObject> Generate(UserContext who, GenerateInput input, CancellationToken ct = default)
+    {
+        var ws = await db.One<(Guid Id, Guid SecurableId)>("select id, securable_id from core.workspaces where id = @id", new { id = input.WorkspaceId }, ct);
+        if (ws.Id == Guid.Empty) throw ApiException.NotFound("فضای کاری پیدا نشد.");
+        await access.Demand(who, ws.SecurableId, Perm.ManageLists, ct, "برای ساخت فرم در این فضای کاری دسترسی طراحی لازم است.");
+        var description = (input.Description ?? "").Trim();
+        if (description.Length < 3) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["توصیف فرم را بنویسید."] });
+        if (description.Length > 4000) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["توصیف حداکثر ۴۰۰۰ نویسه است."] });
+
+        var warnings = new List<string>();
+        JsonNode? outline = null;
+        var source = "rules";
+        if (ai.IsAvailable(AiCapability.Chat))
+        {
+            try
+            {
+                outline = await ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(description)], GenSchema(),
+                    new AiCaller(who.Id, "forms.generate", AiPriority.Interactive), maxTokens: 3000, ct: ct);
+                source = "ai";
+            }
+            catch (AiUnavailableException) { warnings.Add("هوش مصنوعی در دسترس نبود؛ فرم با قواعد ساده از توصیف ساخته شد."); }
+            catch (AiBusyException) { warnings.Add("صف هوش مصنوعی پر بود؛ فرم با قواعد ساده از توصیف ساخته شد."); }
+            catch (ApiException e) when (e.Code == "ai_bad_output") { warnings.Add("پاسخ مدل قابل استفاده نبود؛ فرم با قواعد ساده ساخته شد."); }
+        }
+        else warnings.Add("هوش مصنوعی راه‌اندازی نشده است؛ فرم با قواعد ساده از توصیف ساخته شد.");
+
+        (string Title, JsonObject Schema) result;
+        if (outline is JsonObject o && FromOutline(o) is { } built && CountFields(built.Schema) > 0) result = built;
+        else
+        {
+            if (source == "ai")
+            {
+                warnings.Add("پاسخ مدل فیلد قابل استفاده‌ای نداشت؛ فرم با قواعد ساده از توصیف ساخته شد.");
+                source = "rules";
+            }
+            result = FromRules(description);
+        }
+        var (title, schema) = result;
+        var issues = FormLinter.Lint(schema);
+        warnings.AddRange(issues.Select(i => i.Message));
+        await audit.Write(who, "forms.ai_generate", "workspace", ws.Id.ToString(), new { source, fields = CountFields(schema), length = description.Length }, ws.Id, ct: ct);
+        return new JsonObject
+        {
+            ["title"] = title,
+            ["schema"] = schema,
+            ["source"] = source,
+            ["warnings"] = new JsonArray(warnings.Distinct().Select(w => (JsonNode?)w).ToArray()),
+        };
+    }
+
+    private static int CountFields(JsonObject schema) => ParsedSchema.Parse((JsonObject)schema.DeepClone()).Entries.Count;
+
+    /// <summary>The model's outline → a schema (sections, keys, types, options), every value checked.</summary>
+    public static (string Title, JsonObject Schema)? FromOutline(JsonObject outline)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var sections = new JsonArray();
+        var n = 0;
+        foreach (var s in (outline["sections"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            var comps = new JsonArray();
+            foreach (var f in (s["fields"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                var label = PersianText.Clean(J.Str(f, "label"));
+                if (label.Length == 0) continue;
+                var type = J.Str(f, "type") is { } t && GenTypes.Contains(t) ? t : "text";
+                var options = (f["options"] as JsonArray ?? []).Select(J.Text).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => PersianText.Clean(x)).Distinct().ToList();
+                comps.Add(Field(label, type, J.Str(f, "key"), J.Bool(f, "required"), options, J.Str(f, "help"), keys));
+                if (++n >= 80) break;
+            }
+            if (comps.Count == 0) continue;
+            sections.Add(new JsonObject
+            {
+                ["type"] = "section",
+                ["key"] = UniqueKey("section" + (sections.Count + 1), keys),
+                ["label"] = PersianText.Clean(J.Str(s, "title")) is { Length: > 0 } st ? st : "اطلاعات",
+                ["components"] = comps,
+            });
+        }
+        if (sections.Count == 0) return null;
+        var components = sections.Count == 1 && sections[0] is JsonObject only ? (JsonArray)only["components"]!.DeepClone() : sections;
+        var title = PersianText.Clean(J.Str(outline, "title"));
+        return (title.Length == 0 ? "فرم جدید" : title, new JsonObject { ["components"] = components });
+    }
+
+    [GeneratedRegex(@"^\s*(?:[-*•·]|\d+[.)\-]|[۰-۹]+[.)\-])\s*")] private static partial Regex Bullet();
+    [GeneratedRegex(@"\s*(?:شامل|با فیلدهای|با موارد|دارای|که باید|با اطلاعات)\s*[:：]?\s*", RegexOptions.None)] private static partial Regex Includes();
+
+    /// <summary>Rules when no model answers: each line or «،»-separated item of the description becomes a field.</summary>
+    public static (string Title, JsonObject Schema) FromRules(string description)
+    {
+        var text = description.Replace('\r', '\n');
+        var title = "فرم جدید";
+        var m = Includes().Match(text);
+        if (m.Success && m.Index > 0 && m.Index < 120)
+        {
+            title = PersianText.Clean(text[..m.Index].Trim(' ', ':', '：', '.'));
+            text = text[(m.Index + m.Length)..];
+        }
+        else if (text.IndexOf(':') is var colon and > 0 and < 120)
+        {
+            title = PersianText.Clean(text[..colon]);
+            text = text[(colon + 1)..];
+        }
+        var items = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .SelectMany(line => line.Split(['،', ',', '؛', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .Select(x => PersianText.Clean(Bullet().Replace(x, "")).Trim('.', ' ', '-'))
+            .Where(x => x.Length is > 0 and <= 80)
+            .Distinct()
+            .Take(60)
+            .ToList();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var comps = new JsonArray();
+        foreach (var label in items) comps.Add(Field(label, "text", null, false, [], null, keys));
+        return (title.Length == 0 ? "فرم جدید" : title, new JsonObject { ["components"] = comps });
+    }
+
+    private static JsonObject Field(string label, string type, string? key, bool required, List<string> options, string? help, HashSet<string> keys)
+    {
+        var (suggested, sensitive, defaultOptions) = Suggest(label);
+        if (suggested is not null && type is "text" or "number") type = suggested;
+        if (type is "select" or "radio" or "multiselect" or "checkboxes" && options.Count == 0) options = defaultOptions ?? ["گزینهٔ ۱", "گزینهٔ ۲"];
+        if (type is "text" && defaultOptions is not null) { type = "radio"; options = defaultOptions; }
+        var k = key is { } kk && FormLinter.KeyRe().IsMatch(kk) && !ExprRunner.Reserved.Contains(kk) ? kk : KeyFrom(label);
+        var f = new JsonObject { ["type"] = type, ["key"] = UniqueKey(k, keys), ["label"] = label };
+        if (required) f["required"] = true;
+        if (!string.IsNullOrWhiteSpace(help)) f["help"] = PersianText.Clean(help);
+        if (sensitive) { f["sensitive"] = true; f["mask"] = "last4"; }
+        if (type is "select" or "radio" or "multiselect" or "checkboxes")
+            f["options"] = new JsonArray(options.Select((o, i) => (JsonNode?)new JsonObject { ["value"] = OptionValue(o, i), ["label"] = o }).ToArray());
+        if (type == "currency") f["showWords"] = true;
+        if (type is "image" or "signature") f["accept"] = "image/*";
+        return f;
+    }
+
+    private static string OptionValue(string label, int index)
+    {
+        var k = KeyFrom(label);
+        return k.StartsWith("field") ? "o" + (index + 1) : k;
+    }
+
+    /// <summary>Validators and types suggested by a field's Persian name («کد ملی» → nationalCode, sensitive).</summary>
+    public static (string? Type, bool Sensitive, List<string>? Options) Suggest(string label)
+    {
+        var s = " " + PersianText.Normalize(label).Replace("‌", " ") + " ";
+        // short patterns («سن») match whole words only; longer ones also as a word prefix («توضیح» → «توضیحات»)
+        bool Has(params string[] words) => words.Select(PersianText.Normalize).Any(w => w.Length <= 2 ? s.Contains(" " + w + " ") : s.Contains(" " + w));
+        if (Has("کد ملی", "شماره ملی", "کدملی")) return ("nationalCode", true, null);
+        if (Has("شناسه ملی", "شناسهٔ ملی")) return ("legalId", false, null);
+        if (Has("شبا")) return ("sheba", true, null);
+        if (Has("شماره کارت", "کارت بانکی", "شمارهٔ کارت")) return ("card", true, null);
+        if (Has("موبایل", "تلفن همراه", "شماره همراه", "همراه")) return ("mobile", false, null);
+        if (Has("کد پستی", "کدپستی")) return ("postalCode", false, null);
+        if (Has("ایمیل", "پست الکترونیک", "رایانامه")) return ("email", false, null);
+        if (Has("تلفن", "تماس")) return ("phone", false, null);
+        if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", false, null);
+        if (Has("تاریخ")) return ("date", false, null);
+        if (Has("ساعت")) return ("time", false, null);
+        if (Has("مبلغ", "ریال", "تومان", "قیمت", "حقوق", "درآمد", "اقساط", "قسط", "هزینه", "بها")) return ("currency", false, null);
+        if (Has("درصد", "نرخ")) return ("percent", false, null);
+        if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", false, null);
+        if (Has("امضا")) return ("signature", false, null);
+        if (Has("تصویر", "عکس")) return ("image", false, null);
+        if (Has("پیوست", "فایل", "مدرک", "اسکن")) return ("file", false, null);
+        if (Has("توضیح", "شرح", "نشانی", "آدرس", "دلیل", "علت", "یادداشت")) return ("textarea", false, null);
+        if (Has("جنسیت")) return (null, false, ["مرد", "زن"]);
+        if (Has("وضعیت تاهل", "وضعیت تأهل")) return (null, false, ["مجرد", "متأهل"]);
+        if (Has("واحد سازمانی", "شعبه")) return ("orgUnit", false, null);
+        return (null, false, null);
+    }
+
+    private static readonly Dictionary<string, string> KnownKeys = new()
+    {
+        ["نام"] = "firstName", ["نام خانوادگی"] = "lastName", ["نام و نام خانوادگی"] = "fullName", ["کد ملی"] = "nationalCode",
+        ["شماره ملی"] = "nationalCode", ["تاریخ تولد"] = "birthDate", ["نام پدر"] = "fatherName", ["شماره همراه"] = "mobile",
+        ["تلفن همراه"] = "mobile", ["موبایل"] = "mobile", ["تلفن"] = "phone", ["ایمیل"] = "email", ["نشانی"] = "address",
+        ["آدرس"] = "address", ["کد پستی"] = "postalCode", ["مبلغ"] = "amount", ["مبلغ وام"] = "loanAmount", ["شبا"] = "sheba",
+        ["شماره شبا"] = "sheba", ["شماره کارت"] = "cardNumber", ["توضیحات"] = "description", ["توضیح"] = "description",
+        ["تاریخ"] = "date", ["شعبه"] = "branch", ["جنسیت"] = "gender", ["سمت"] = "position", ["شماره حساب"] = "accountNumber",
+        ["شناسه ملی"] = "legalId", ["نام شرکت"] = "companyName", ["پیوست"] = "attachment", ["امضا"] = "signature",
+        ["مدت"] = "duration", ["تعداد اقساط"] = "installments", ["علت"] = "reason", ["دلیل"] = "reason",
+    };
+
+    private static readonly Dictionary<char, string> Translit = new()
+    {
+        ['ا'] = "a", ['آ'] = "a", ['أ'] = "a", ['إ'] = "e", ['ب'] = "b", ['پ'] = "p", ['ت'] = "t", ['ث'] = "s", ['ج'] = "j", ['چ'] = "ch",
+        ['ح'] = "h", ['خ'] = "kh", ['د'] = "d", ['ذ'] = "z", ['ر'] = "r", ['ز'] = "z", ['ژ'] = "zh", ['س'] = "s", ['ش'] = "sh", ['ص'] = "s",
+        ['ض'] = "z", ['ط'] = "t", ['ظ'] = "z", ['ع'] = "a", ['غ'] = "gh", ['ف'] = "f", ['ق'] = "gh", ['ک'] = "k", ['ك'] = "k", ['گ'] = "g",
+        ['ل'] = "l", ['م'] = "m", ['ن'] = "n", ['و'] = "v", ['ه'] = "h", ['ة'] = "h", ['ی'] = "i", ['ي'] = "i", ['ى'] = "i", ['ئ'] = "e", ['ء'] = "",
+    };
+
+    /// <summary>A Latin camelCase key from a Persian label («مبلغ وام» → loanAmount, otherwise transliterated).</summary>
+    public static string KeyFrom(string label)
+    {
+        var clean = PersianText.Clean(label).Replace('ي', 'ی').Replace('ك', 'ک');
+        if (KnownKeys.TryGetValue(clean, out var known)) return known;
+        var words = Regex.Split(PersianText.ToLatinDigits(clean), @"[\s‌_\-/()«»:،,.]+").Where(w => w.Length > 0).Take(4).ToList();
+        var sb = new StringBuilder();
+        foreach (var w in words)
+        {
+            var latin = new StringBuilder();
+            foreach (var ch in w)
+            {
+                if (char.IsAsciiLetterOrDigit(ch)) latin.Append(char.ToLowerInvariant(ch));
+                else if (Translit.TryGetValue(ch, out var t)) latin.Append(t);
+            }
+            if (latin.Length == 0) continue;
+            var part = latin.ToString();
+            sb.Append(sb.Length == 0 ? part : char.ToUpperInvariant(part[0]) + part[1..]);
+        }
+        var key = sb.ToString();
+        if (key.Length == 0 || !char.IsAsciiLetter(key[0])) key = "field" + key;
+        if (key.Length > 40) key = key[..40];
+        return ExprRunner.Reserved.Contains(key) ? key + "Field" : key;
+    }
+
+    private static string UniqueKey(string key, HashSet<string> keys)
+    {
+        if (!FormLinter.KeyRe().IsMatch(key)) key = "field";
+        var k = key;
+        for (var i = 2; !keys.Add(k); i++) k = key + i;
+        return k;
+    }
+
+    // ================================================================== extract
+
+    [GeneratedRegex(@"(?<!\d)\d{10}(?!\d)")] private static partial Regex TenDigits();
+    [GeneratedRegex(@"(?<!\d)\d{11}(?!\d)")] private static partial Regex ElevenDigits();
+    [GeneratedRegex(@"(?<!\d)(?:\d[ -]?){15}\d(?!\d)")] private static partial Regex CardRe();
+    [GeneratedRegex(@"IR\s?(?:\d\s?){24}", RegexOptions.IgnoreCase)] private static partial Regex ShebaRe();
+    [GeneratedRegex(@"(?<!\d)(?:\+98|0098|0)?9\d{9}(?!\d)")] private static partial Regex MobileRe();
+    [GeneratedRegex(@"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")] private static partial Regex EmailRe();
+    [GeneratedRegex(@"(?<!\d)(1[34]\d{2})[/\-.](\d{1,2})[/\-.](\d{1,2})(?!\d)")] private static partial Regex JalaliRe();
+
+    public async Task<JsonObject> Extract(UserContext who, FormRow form, ExtractInput input, CancellationToken ct = default)
+    {
+        who.Require();
+        var perms = await access.Effective(who, form.SecurableId, ct);
+        if (!perms.Has(Perm.AddItems) && !perms.Has(Perm.EditItems)) throw ApiException.Forbidden("اجازهٔ ثبت در این فرم را ندارید.");
+        if (form.CurrentVersion is not { } v || await forms.Version(form.Id, v, ct) is not { } current) throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
+        var schema = current.Parsed;
+        var warnings = new List<string>();
+
+        string? text = input.Text;
+        string? fileName = null;
+        if (input.BlobId is { } blobId)
+        {
+            var blob = await blobs.Get(blobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
+            if (blob.CreatedBy != who.User!.Id) throw ApiException.Forbidden("فقط فایلی را که خودتان بارگذاری کرده‌اید می‌توان خواند.");
+            fileName = blob.FileName;
+            text = DocumentText.Extract(await blobs.ReadAll(blobId, ct), blob.FileName, blob.ContentType);
+            if (text is null)
+            {
+                warnings.Add(blob.ContentType.StartsWith("image/")
+                    ? "خواندن متن از تصویر (OCR) هنوز پشتیبانی نمی‌شود؛ نسخهٔ PDF یا Word سند را بارگذاری کنید."
+                    : "متن این نوع فایل خوانده نمی‌شود؛ PDF، Word یا متن ساده بارگذاری کنید.");
+                return Result([], "none", warnings, []);
+            }
+        }
+        text = (text ?? "").Trim();
+        if (text.Length == 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["text"] = ["متن یا فایل سند را بفرستید."] });
+        if (text.Length > DocumentText.MaxChars) text = text[..DocumentText.MaxChars];
+
+        var fillable = schema.Fields.Where(f => !FieldTypes.Computed.Contains(f.Type) && f.Type is not ("hidden" or "grid" or "lookup")
+            && !FieldTypes.Files.Contains(f.Type) && !FieldTypes.Principals.Contains(f.Type)).ToList();
+        var values = new JsonObject();
+        var sources = new HashSet<string>();
+
+        // ---- rules (no model): identifiers, e-mail, dates — sensitive fields included, nothing leaves the server
+        foreach (var (key, value) in RuleExtract(text, fillable)) { values[key] = value; sources.Add("rules"); }
+
+        // ---- model: non-sensitive fields only, sensitive identifiers removed from the text
+        var forModel = fillable.Where(f => !f.Sensitive).ToList();
+        if (forModel.Count > 0)
+        {
+            if (!perms.Has(Perm.UseAi)) warnings.Add("اجازهٔ استفاده از هوش مصنوعی در این فرم را ندارید؛ فقط شناسه‌ها و تاریخ‌ها با قواعد خوانده شد.");
+            else if (!ai.IsAvailable(AiCapability.Chat)) warnings.Add("هوش مصنوعی در دسترس نیست؛ فقط شناسه‌ها و تاریخ‌ها با قواعد خوانده شد.");
+            else
+            {
+                try
+                {
+                    var answer = await ai.ChatJson(
+                        [ChatMessage.System(ExtractPrompt(forModel)), ChatMessage.User(Redact(text, schema))],
+                        ExtractSchema(forModel), new AiCaller(who.Id, "forms.extract", AiPriority.Interactive), maxTokens: 2000, ct: ct);
+                    if (answer is JsonObject o)
+                        foreach (var f in forModel)
+                            if (o.TryGetPropertyValue(f.Key, out var x) && !FormValidator.Empty(x) && !values.ContainsKey(f.Key))
+                            {
+                                values[f.Key] = FromModel(f, x);
+                                sources.Add("ai");
+                            }
+                }
+                catch (AiUnavailableException) { warnings.Add("هوش مصنوعی در دسترس نبود؛ فقط شناسه‌ها و تاریخ‌ها با قواعد خوانده شد."); }
+                catch (AiBusyException) { warnings.Add("صف هوش مصنوعی پر است؛ فقط شناسه‌ها و تاریخ‌ها با قواعد خوانده شد."); }
+                catch (ApiException e) when (e.Code == "ai_bad_output") { warnings.Add("پاسخ مدل قابل استفاده نبود؛ فقط قواعد به کار رفت."); }
+            }
+        }
+
+        // ---- keep only values valid for their field
+        var result = new JsonObject();
+        foreach (var (key, value) in values)
+        {
+            var f = schema.Field(key)!;
+            var normalized = ValueNormalizer.Normalize(f, value);
+            if (normalized is null) continue;
+            if (FormValidator.CheckType(f, normalized) is { } err) { warnings.Add($"«{f.Label}»: مقدار خوانده‌شده پذیرفته نشد ({err})"); continue; }
+            result[key] = normalized;
+        }
+        var source = sources.Count == 2 ? "ai+rules" : sources.FirstOrDefault() ?? "none";
+        await audit.Write(who, "forms.ai_extract", "form", form.Id.ToString(),
+            new { source, file = fileName, fields = result.Select(x => x.Key).ToArray(), length = text.Length }, form.WorkspaceId, ct: ct);
+        return Result(result, source, warnings, result.Select(x => x.Key).ToList());
+    }
+
+    private static JsonObject Result(JsonObject values, string source, List<string> warnings, List<string> filled) => new()
+    {
+        ["values"] = values,
+        ["source"] = source,
+        ["warnings"] = new JsonArray(warnings.Distinct().Select(w => (JsonNode?)w).ToArray()),
+        ["filled"] = new JsonArray(filled.Select(f => (JsonNode?)f).ToArray()),
+    };
+
+    private static string ExtractPrompt(List<FieldDef> fields)
+    {
+        var sb = new StringBuilder("""
+            از متن سندی که کاربر می‌فرستد مقدار فیلدهای زیر را استخراج کن و فقط JSON برگردان. اگر مقداری در متن نیست null بگذار؛
+            چیزی را حدس نزن. تاریخ‌ها را به شکل ۱۴۰۵/۰۹/۱۰ (شمسی) و عددها را بدون جداکننده بنویس. برای فیلدهای گزینه‌ای یکی از
+            گزینه‌های داده‌شده را عیناً بنویس.
+            فیلدها:
+            """);
+        sb.AppendLine();
+        foreach (var f in fields)
+        {
+            sb.Append("- ").Append(f.Key).Append(": ").Append(f.Label).Append(" (").Append(FieldTypes.Labels.GetValueOrDefault(f.Type, f.Type)).Append(')');
+            if (f.Options is { Count: > 0 } o) sb.Append(" گزینه‌ها: ").Append(string.Join("، ", o.Select(x => x.Label)));
+            sb.AppendLine();
+        }
+        return sb.ToString();
+    }
+
+    private static JsonNode ExtractSchema(List<FieldDef> fields)
+    {
+        var props = new JsonObject();
+        foreach (var f in fields)
+            props[f.Key] = f.Type switch
+            {
+                "number" or "currency" or "percent" or "rating" or "slider" => new JsonObject { ["type"] = new JsonArray("number", "null") },
+                "checkbox" or "switch" => new JsonObject { ["type"] = new JsonArray("boolean", "null") },
+                "multiselect" or "checkboxes" => new JsonObject { ["type"] = new JsonArray("array", "null"), ["items"] = new JsonObject { ["type"] = "string" } },
+                _ => new JsonObject { ["type"] = new JsonArray("string", "null") },
+            };
+        return new JsonObject { ["type"] = "object", ["properties"] = props, ["additionalProperties"] = false };
+    }
+
+    /// <summary>Option labels answered by the model → option values.</summary>
+    private static JsonNode? FromModel(FieldDef f, JsonNode? x)
+    {
+        string? Option(string? s) =>
+            s is null ? null : f.Options?.FirstOrDefault(o => o.Value == s || PersianText.Normalize(o.Label) == PersianText.Normalize(s))?.Value ?? s;
+        return f.Type switch
+        {
+            "select" or "radio" => J.Text(x) is { } s ? JsonValue.Create(Option(s)) : x?.DeepClone(),
+            "multiselect" or "checkboxes" when x is JsonArray a => new JsonArray(a.Select(i => (JsonNode?)JsonValue.Create(Option(J.Text(i)))).ToArray()),
+            _ => x?.DeepClone(),
+        };
+    }
+
+    /// <summary>Identifiers of the types that are sensitive in this form are removed before the text reaches a model.</summary>
+    private static string Redact(string text, ParsedSchema schema)
+    {
+        var types = schema.Fields.Where(f => f.Sensitive).Select(f => f.Type).ToHashSet();
+        if (types.Count == 0) return text;
+        var t = PersianText.ToLatinDigits(text);
+        if (types.Contains("sheba")) t = ShebaRe().Replace(t, "[محرمانه]");
+        if (types.Contains("card")) t = CardRe().Replace(t, m => IranValidators.CardNumber(m.Value) ? "[محرمانه]" : m.Value);
+        if (types.Contains("nationalCode")) t = TenDigits().Replace(t, m => IranValidators.NationalCode(m.Value) ? "[محرمانه]" : m.Value);
+        if (types.Contains("legalId")) t = ElevenDigits().Replace(t, m => IranValidators.LegalNationalId(m.Value) ? "[محرمانه]" : m.Value);
+        if (types.Contains("mobile")) t = MobileRe().Replace(t, "[محرمانه]");
+        if (types.Contains("email")) t = EmailRe().Replace(t, "[محرمانه]");
+        if (types.Contains("postalCode")) t = TenDigits().Replace(t, m => IranValidators.PostalCode(m.Value) ? "[محرمانه]" : m.Value);
+        return t;
+    }
+
+    /// <summary>Values found by patterns with checksums: a type with exactly one field gets the first valid match.</summary>
+    public static Dictionary<string, JsonNode?> RuleExtract(string text, IReadOnlyList<FieldDef> fields)
+    {
+        var t = PersianText.ToLatinDigits(text);
+        var found = new Dictionary<string, JsonNode?>();
+        FieldDef? Single(string type) { var l = fields.Where(f => f.Type == type).ToList(); return l.Count == 1 ? l[0] : null; }
+        void Take(string type, IEnumerable<string> candidates, Func<string, bool> valid)
+        {
+            if (Single(type) is not { } f) return;
+            var hit = candidates.FirstOrDefault(valid);
+            if (hit is not null) found[f.Key] = hit;
+        }
+        Take("sheba", ShebaRe().Matches(t).Select(m => m.Value.Replace(" ", "").ToUpperInvariant()), IranValidators.Sheba);
+        Take("card", CardRe().Matches(t).Select(m => m.Value.Replace(" ", "").Replace("-", "")), IranValidators.CardNumber);
+        Take("legalId", ElevenDigits().Matches(t).Select(m => m.Value), IranValidators.LegalNationalId);
+        Take("nationalCode", TenDigits().Matches(t).Select(m => m.Value), IranValidators.NationalCode);
+        Take("mobile", MobileRe().Matches(t).Select(m => m.Value), IranValidators.Mobile);
+        Take("postalCode", TenDigits().Matches(t).Select(m => m.Value).Where(v => !IranValidators.NationalCode(v)), IranValidators.PostalCode);
+        Take("email", EmailRe().Matches(t).Select(m => m.Value), _ => true);
+        if (Single("date") is { } df && JalaliRe().Match(t) is { Success: true } jm)
+            found[df.Key] = $"{jm.Groups[1].Value}/{jm.Groups[2].Value.PadLeft(2, '0')}/{jm.Groups[3].Value.PadLeft(2, '0')}";
+        return found;
+    }
+}

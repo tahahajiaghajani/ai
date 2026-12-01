@@ -1,0 +1,795 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Forms;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Core.Realtime;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Validation;
+
+namespace Raval.Modules.Forms.Services;
+
+public sealed class RecordRow
+{
+    public Guid Id { get; set; }
+    public Guid FormId { get; set; }
+    public int FormVersion { get; set; }
+    public string? Number { get; set; }
+    public JsonObject Data { get; set; } = new();
+    public string Status { get; set; } = "submitted";
+    public Guid? SecurableId { get; set; }
+    public Guid? OwnerId { get; set; }
+    public Guid? OrgUnitId { get; set; }
+    public Guid? ProcessInstanceId { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public DateTime UpdatedAt { get; set; }
+    public int Version { get; set; }
+    public DateTime? DeletedAt { get; set; }
+    public string? Title { get; set; }
+    public DateTime? SubmittedAt { get; set; }
+    public string? CreatedByName { get; set; }
+    public string? UpdatedByName { get; set; }
+    public string? OwnerName { get; set; }
+    public bool UniquePermissions { get; set; }
+}
+
+public sealed record RecordInput(JsonObject? Data, string? Status, int? Version);
+public sealed record CommentInput(string Body);
+
+/// <summary>
+/// Records of forms: the <see cref="IFormRecords"/> contract other modules use (the process engine saves task forms
+/// through <see cref="Save"/> inside its own transaction) and the operations behind /api/forms/{id}/records.
+/// </summary>
+public sealed class RecordStore(
+    Db db,
+    FormStore forms,
+    RecordSecurity security,
+    FormValidator validator,
+    AccessService access,
+    AuditService audit,
+    Securables securables) : IFormRecords
+{
+    public const string Cols = """
+        r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
+        r.created_by, r.created_at, r.updated_by, r.updated_at, r.version, r.deleted_at, r.title, r.submitted_at
+        """;
+
+    public const string NamedCols = Cols + """
+        , cu.display_name as created_by_name, uu.display_name as updated_by_name, ou.display_name as owner_name,
+        (rs.id is not null and not rs.inherits) as unique_permissions
+        """;
+
+    public const string NamedJoins = """
+        left join iam.securables rs on rs.id = r.securable_id
+        left join iam.users cu on cu.id = r.created_by
+        left join iam.users uu on uu.id = r.updated_by
+        left join iam.users ou on ou.id = r.owner_id
+        """;
+
+    // ================================================================== IFormRecords
+
+    public async Task<FormDefinition?> GetForm(Guid formId, int? version = null, CancellationToken ct = default) =>
+        await forms.Get(formId, ct) is { } f ? await Definition(f, version, ct) : null;
+
+    public async Task<FormDefinition?> GetFormByKey(string key, int? version = null, CancellationToken ct = default) =>
+        await forms.GetByKey(key, ct) is { } f ? await Definition(f, version, ct) : null;
+
+    private async Task<FormDefinition?> Definition(FormRow f, int? version, CancellationToken ct)
+    {
+        var v = version ?? f.CurrentVersion;
+        if (v is null || await forms.Version(f.Id, v.Value, ct) is not { } s) return null;
+        return new FormDefinition(f.Id, f.Key, f.Title, v.Value, (JsonObject)s.Raw.DeepClone(), f.WorkspaceId, f.SecurableId, f.Kind);
+    }
+
+    public Task<JsonObject?> GetRecordData(Guid recordId, CancellationToken ct = default) =>
+        db.One<JsonObject>("select data from forms.records where id = @recordId and deleted_at is null", new { recordId }, ct);
+
+    public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
+    {
+        var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());
+        var normalized = FormValidator.Clone(data);
+        foreach (var f in parsed.Fields)
+            if (data.TryGetPropertyValue(f.Key, out var v) && !FieldTypes.Computed.Contains(f.Type)) normalized[f.Key] = ValueNormalizer.Normalize(f, v);
+        normalized = validator.ApplyCalcs(parsed, normalized);
+        return validator.Validate(parsed, normalized, fieldStates);
+    }
+
+    public IReadOnlyList<FormField> Fields(JsonObject schema) =>
+        ParsedSchema.Parse((JsonObject)schema.DeepClone()).Fields
+            .Select(f => new FormField(f.Key, f.Label, f.Type, f.Sensitive, f.IsMultiple, (f.Options ?? []).Select(o => (o.Value, o.Label)).ToList()))
+            .ToList();
+
+    public async Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
+        RecordSaveOptions options, CancellationToken ct = default)
+    {
+        var c = tx.Connection!;
+        var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
+        RecordRow? existing = null;
+        if (recordId is { } rid)
+        {
+            existing = await c.QueryFirstOrDefaultAsync<RecordRow>(tx.Cmd($"select {Cols} from forms.records r where r.id = @rid and r.form_id = @formId for update", new { rid, formId }, ct));
+            if (existing is null || existing.DeletedAt is not null) throw ApiException.NotFound("رکورد پیدا نشد.");
+            if (options.ExpectedVersion is { } ev && ev != existing.Version)
+                throw new ApiException(409, "version_conflict", "این رکورد را شخص دیگری در این فاصله تغییر داده است؛ صفحه را دوباره بارگذاری کنید.")
+                { Extra = new { version = existing.Version } };
+            version = existing.FormVersion;
+        }
+        var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
+        var trusted = who.IsSystem || options.SkipPermissionCheck;
+
+        var status = options.Status is "draft" or "submitted" or "archived" ? options.Status : "submitted";
+        if (existing is not null && existing.Status != "draft" && status == "draft")
+            throw ApiException.BadRequest("رکورد ثبت‌شده به پیش‌نویس برنمی‌گردد.");
+
+        Perm perms = Perms.All;
+        if (!who.IsSystem) perms = await security.RecordPerms(who, form, existing?.SecurableId, ct);
+        if (!options.SkipPermissionCheck && !who.IsSystem)
+        {
+            if (existing is null) await security.DemandCreate(who, form, ct);
+            else
+            {
+                var current = (await forms.Current(form, ct)).Parsed;
+                if (!await security.Can(who, form, current, existing.Id, Perm.EditItems, tx, ct))
+                    throw ApiException.Forbidden("اجازهٔ ویرایش این رکورد را ندارید.");
+                if (existing.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists))
+                    throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و از کارتابل ویرایش می‌شود.");
+            }
+        }
+        var canViewSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
+        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var states = RecordSecurity.MergeStates(options.FieldStates, fieldAccess);
+
+        // ---- values: normalize what the person may change, keep the rest
+        var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        var baseData = existing is null ? Defaults(schema) : FormValidator.Clone(existing.Data);
+        var candidate = FormValidator.Clone(baseData);
+        var maskedKept = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in schema.Fields)
+        {
+            if (!data.TryGetPropertyValue(f.Key, out var incoming) || FieldTypes.Computed.Contains(f.Type)) continue;
+            if (f.Type == "hidden" && !trusted) continue;
+            if (!canViewSensitive && existing is not null)
+            {
+                if (f.Sensitive && RecordSecurity.IsMaskOf(f, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
+                if (f.Type == "grid") incoming = KeepMaskedCells(f, incoming, baseData[f.Key]);
+            }
+            candidate[f.Key] = ValueNormalizer.Normalize(f, incoming);
+        }
+        candidate = validator.ApplyCalcs(schema, candidate);
+        var scope = FormValidator.Scope(schema, candidate);
+        foreach (var e in schema.Entries)
+        {
+            var f = e.Field;
+            if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
+            if (!validator.Mode(e, scope, states).Editable) Restore(candidate, baseData, f.Key);
+        }
+        var final = validator.ApplyCalcs(schema, candidate);
+        foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
+        if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
+
+        var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
+            .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
+        await ResolveReferences(tx, who, trusted, schema, final, existing?.Id, changedKeys, errors, ct);
+        if (status != "draft")
+            foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
+        if (errors.Count == 0 && status != "draft") await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct);
+        if (errors.Count > 0) throw ApiException.Validation(errors);
+
+        // ---- number, title, search
+        string? number = existing?.Number;
+        if (number is null && status != "draft") number = await NextNumber(tx, form, ct);
+        if (number is not null)
+            foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) final[f.Key] = number;
+        var title = ValueText.Title(schema.Settings.TitleTemplate, schema, final, number);
+        var search = ValueText.Search(schema, final, number, title);
+
+        // ---- write
+        var id = existing?.Id ?? Guid.CreateVersion7();
+        var by = who.User?.Id;
+        int newVersion;
+        if (existing is null)
+        {
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.records (id, form_id, form_version, number, data, status, owner_id, org_unit_id, process_instance_id,
+                  created_by, updated_by, title, search, submitted_at)
+                values (@id, @formId, @version, @number, @data, @status, @by, @unit, @pid, @by, @by, @title, core.fa_tsv(@search),
+                  case when @status <> 'draft' then now() end)
+                """, new { id, formId, version, number, data = new Jsonb(final), status, by, unit = who.User?.OrgUnitId, pid = options.ProcessInstanceId, title, search }, ct));
+            newVersion = 1;
+        }
+        else
+        {
+            newVersion = await c.ExecuteScalarAsync<int>(tx.Cmd("""
+                update forms.records set data = @data, status = @status, number = coalesce(number, @number), title = @title,
+                  search = core.fa_tsv(@search), updated_by = @by, updated_at = now(), version = version + 1,
+                  process_instance_id = coalesce(process_instance_id, @pid),
+                  submitted_at = coalesce(submitted_at, case when @status <> 'draft' then now() end)
+                where id = @id returning version
+                """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId }, ct));
+        }
+        await SyncFiles(tx, id, schema, final, ct);
+
+        // ---- history and audit
+        var changes = Diff(existing?.Data, final);
+        if (existing is not null && existing.Status != status) changes["$status"] = new JsonObject { ["from"] = existing.Status, ["to"] = status };
+        if (existing is null || changes.Count > 0)
+        {
+            var action = existing is null ? "create" : changes.Count == 1 && changes.ContainsKey("$status") ? "status" : "update";
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.record_history (record_id, version, action, changes, changed_by) values (@id, @newVersion, @action, @changes, @by)
+                """, new { id, newVersion, action, changes = new Jsonb(changes), by }, ct));
+            await audit.Write(who, existing is null ? "record.created" : "record." + (action == "status" ? "status_changed" : "updated"), "record", id.ToString(),
+                new { form = form.Key, number, status, version = newVersion, fields = changes.Select(x => x.Key).ToArray(), process = options.ProcessInstanceId },
+                form.WorkspaceId, tx, ct);
+        }
+        return new RecordSaveResult(id, number, newVersion, final);
+    }
+
+    // ================================================================== save helpers
+
+    private static JsonObject Defaults(ParsedSchema schema)
+    {
+        var o = new JsonObject();
+        foreach (var f in schema.Fields)
+            if (f.Default is not null && !FieldTypes.Computed.Contains(f.Type)) o[f.Key] = ValueNormalizer.Normalize(f, f.Default);
+        return o;
+    }
+
+    private static void Restore(JsonObject target, JsonObject source, string key)
+    {
+        if (source.TryGetPropertyValue(key, out var v)) target[key] = v?.DeepClone();
+        else target.Remove(key);
+    }
+
+    /// <summary>Grid rows sent back with masked sensitive cells keep the stored cells (same row position).</summary>
+    private static JsonNode? KeepMaskedCells(FieldDef grid, JsonNode? incoming, JsonNode? stored)
+    {
+        if (incoming is not JsonArray rows || stored is not JsonArray old) return incoming;
+        var copy = (JsonArray)rows.DeepClone();
+        for (var i = 0; i < copy.Count && i < old.Count; i++)
+        {
+            if (copy[i] is not JsonObject row || old[i] is not JsonObject before) continue;
+            foreach (var c in (grid.Components ?? []).Where(c => c.Sensitive))
+                if (RecordSecurity.IsMaskOf(c, row[c.Key], before[c.Key])) row[c.Key] = before[c.Key]?.DeepClone();
+        }
+        return copy;
+    }
+
+    private static JsonObject Diff(JsonObject? before, JsonObject after)
+    {
+        var changes = new JsonObject();
+        var keys = new HashSet<string>(after.Select(x => x.Key), StringComparer.Ordinal);
+        if (before is not null) foreach (var (k, _) in before) keys.Add(k);
+        foreach (var k in keys.Order(StringComparer.Ordinal))
+        {
+            var from = before?[k];
+            var to = after[k];
+            if (FormValidator.Empty(from) && FormValidator.Empty(to)) continue;
+            if (JsonNode.DeepEquals(from, to)) continue;
+            changes[k] = new JsonObject { ["from"] = from?.DeepClone(), ["to"] = to?.DeepClone() };
+        }
+        return changes;
+    }
+
+    private async Task<string?> NextNumber(NpgsqlTransaction tx, FormRow form, CancellationToken ct)
+    {
+        var n = form.LiveSettings.Numbering;
+        if (!n.Enabled) return null;
+        var (jy, _, _) = Jalali.Parts(DateTime.UtcNow);
+        var scope = n.Yearly ? $"form:{form.Id}:{jy}" : $"form:{form.Id}";
+        var seq = await tx.Connection!.ExecuteScalarAsync<long>(tx.Cmd("""
+            insert into core.counters (scope, value) values (@scope, 1)
+            on conflict (scope) do update set value = core.counters.value + 1
+            returning value
+            """, new { scope }, ct));
+        return n.Prefix + (n.Yearly ? jy + "-" : "") + seq.ToString().PadLeft(n.Digits, '0');
+    }
+
+    /// <summary>Text compared for uniqueness and lookups (ids of people, values of lookups).</summary>
+    public static string? KeyText(FieldDef f, JsonNode? v) => f.Type switch
+    {
+        "user" or "group" or "orgUnit" => v is JsonObject o ? J.Str(o, "id") : null,
+        "lookup" => v is JsonObject l ? J.Text(l["value"]) : J.Text(v),
+        _ => J.Text(v),
+    };
+
+    private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
+        Dictionary<string, string[]> errors, CancellationToken ct)
+    {
+        foreach (var f in schema.Fields.Where(f => f.Unique))
+        {
+            var text = KeyText(f, data[f.Key]);
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            var norm = PersianText.Normalize(text);
+            var (sql, _) = RecordSecurity.FieldSql(f, "r.data");
+            var valueSql = f.Type is "user" or "group" or "orgUnit" or "lookup" ? sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})";
+            await tx.Connection!.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = $"{formId}:{f.Key}:{norm}" }, ct));
+            var dup = await tx.Connection!.ExecuteScalarAsync<bool>(tx.Cmd($"""
+                select exists(select 1 from forms.records r where r.form_id = @formId and r.id <> @id and r.deleted_at is null
+                  and r.status <> 'draft' and core.fa_normalize({valueSql}) = core.fa_normalize(@text))
+                """, new { formId, id = recordId ?? Guid.Empty, text }, ct));
+            if (dup) errors[f.Key] = [$"«{f.Label}» تکراری است؛ این مقدار پیش‌تر ثبت شده است."];
+        }
+    }
+
+    private static IEnumerable<(FieldDef Field, JsonObject Holder, string ErrorKey, string Prefix)> Slots(ParsedSchema schema, JsonObject data)
+    {
+        foreach (var f in schema.Fields)
+        {
+            if (f.Type != "grid") { yield return (f, data, f.Key, ""); continue; }
+            if (data[f.Key] is not JsonArray rows) continue;
+            for (var i = 0; i < rows.Count; i++)
+                if (rows[i] is JsonObject row)
+                    foreach (var c in f.Components ?? []) yield return (c, row, f.Key, $"ردیف {FormValidator.FaNum(i + 1)}: ");
+        }
+    }
+
+    /// <summary>People, groups, units, files and lookups refer to rows of the database: check they exist (and that files
+    /// belong to the person), and take names and labels from the database rather than from the browser.</summary>
+    private async Task ResolveReferences(NpgsqlTransaction tx, UserContext who, bool trusted, ParsedSchema schema, JsonObject data, Guid? recordId,
+        IReadOnlySet<string> changed, Dictionary<string, string[]> errors, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        // values the person did not change are kept as stored (a since-deleted user does not block editing other fields)
+        var slots = Slots(schema, data).Where(s => changed.Contains(s.ErrorKey)).ToList();
+        void Error(string key, string message) => errors.TryAdd(key, [message]);
+
+        // ---- people, groups, units
+        var ids = new Dictionary<string, HashSet<Guid>> { ["user"] = [], ["group"] = [], ["org_unit"] = [] };
+        IEnumerable<JsonObject> Principals(JsonNode? v) => v is JsonArray a ? a.OfType<JsonObject>() : v is JsonObject o ? [o] : [];
+        foreach (var s in slots.Where(s => FieldTypes.Principals.Contains(s.Field.Type)))
+            foreach (var p in Principals(s.Holder[s.Field.Key]))
+                if (Guid.TryParse(J.Str(p, "id"), out var g) && ids.TryGetValue(J.Str(p, "type") ?? "", out var set)) set.Add(g);
+        var names = new Dictionary<Guid, string>();
+        if (ids["user"].Count > 0)
+            foreach (var (id, name) in await c.QueryAsync<(Guid, string)>(tx.Cmd("select id, display_name from iam.users where id = any(@ids) and deleted_at is null", new { ids = ids["user"].ToArray() }, ct))) names[id] = name;
+        if (ids["group"].Count > 0)
+            foreach (var (id, name) in await c.QueryAsync<(Guid, string)>(tx.Cmd("select id, name from iam.groups where id = any(@ids) and deleted_at is null", new { ids = ids["group"].ToArray() }, ct))) names[id] = name;
+        if (ids["org_unit"].Count > 0)
+            foreach (var (id, name) in await c.QueryAsync<(Guid, string)>(tx.Cmd("select id, name from iam.org_units where id = any(@ids) and deleted_at is null", new { ids = ids["org_unit"].ToArray() }, ct))) names[id] = name;
+        foreach (var s in slots.Where(s => FieldTypes.Principals.Contains(s.Field.Type)))
+        {
+            var v = s.Holder[s.Field.Key];
+            if (FormValidator.Empty(v)) continue;
+            foreach (var p in Principals(v))
+            {
+                if (Guid.TryParse(J.Str(p, "id"), out var g) && names.TryGetValue(g, out var name)) p["name"] = name;
+                else Error(s.ErrorKey, $"{s.Prefix}مورد انتخاب‌شده در «{s.Field.Label}» پیدا نشد.");
+            }
+            if (v is not JsonObject && v is not JsonArray) Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست.");
+        }
+
+        // ---- files
+        IEnumerable<JsonObject> FileRefs(JsonNode? v) => v is JsonArray a ? a.OfType<JsonObject>() : v is JsonObject o ? [o] : [];
+        var blobIds = slots.Where(s => FieldTypes.Files.Contains(s.Field.Type))
+            .SelectMany(s => FileRefs(s.Holder[s.Field.Key])).Select(o => Guid.TryParse(J.Str(o, "id"), out var g) ? g : Guid.Empty)
+            .Where(g => g != Guid.Empty).Distinct().ToArray();
+        if (blobIds.Length > 0 || slots.Any(s => FieldTypes.Files.Contains(s.Field.Type) && !FormValidator.Empty(s.Holder[s.Field.Key])))
+        {
+            var blobs = (await c.QueryAsync<BlobRow>(tx.Cmd("select id, file_name, size, content_type, created_by from core.blobs where id = any(@blobIds)", new { blobIds }, ct)))
+                .ToDictionary(b => b.Id);
+            var attached = recordId is { } rid
+                ? (await c.QueryAsync<Guid>(tx.Cmd("select blob_id from forms.record_files where record_id = @rid", new { rid }, ct))).ToHashSet()
+                : [];
+            foreach (var s in slots.Where(s => FieldTypes.Files.Contains(s.Field.Type)))
+            {
+                var v = s.Holder[s.Field.Key];
+                if (FormValidator.Empty(v)) continue;
+                if (v is not JsonObject && v is not JsonArray) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
+                foreach (var o in FileRefs(v))
+                {
+                    if (!Guid.TryParse(J.Str(o, "id"), out var bid) || !blobs.TryGetValue(bid, out var b)) { Error(s.ErrorKey, $"{s.Prefix}فایل «{s.Field.Label}» پیدا نشد."); continue; }
+                    if (!trusted && !attached.Contains(bid) && b.CreatedBy != who.User?.Id) { Error(s.ErrorKey, $"{s.Prefix}فایل «{b.FileName}» را شما بارگذاری نکرده‌اید."); continue; }
+                    if (!attached.Contains(bid) && !Accepts(s.Field, b)) { Error(s.ErrorKey, $"{s.Prefix}نوع فایل «{b.FileName}» برای «{s.Field.Label}» پذیرفته نیست."); continue; }
+                    if (!attached.Contains(bid) && s.Field.MaxSizeMb is { } mb && b.Size > mb * 1024 * 1024)
+                    { Error(s.ErrorKey, $"{s.Prefix}حجم فایل «{b.FileName}» بیش از {FormValidator.FaNum(mb)} مگابایت است."); continue; }
+                    o["id"] = b.Id.ToString();
+                    o["name"] = b.FileName;
+                    o["size"] = b.Size;
+                    o["contentType"] = b.ContentType;
+                }
+            }
+        }
+
+        // ---- lookups and options from other forms
+        foreach (var s in slots.Where(s => s.Field.OptionsSource is not null && (s.Field.Type == "lookup" || FieldTypes.Choice.Contains(s.Field.Type))))
+        {
+            var v = s.Holder[s.Field.Key];
+            if (FormValidator.Empty(v)) continue;
+            var src = s.Field.OptionsSource!;
+            var values = s.Field.Type == "lookup" ? [KeyText(s.Field, v)]
+                : v is JsonArray arr ? arr.Select(J.Text).ToList() : [J.Text(v)];
+            if (values.Any(x => x is null)) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
+            var depends = src.DependsOnField is { Length: > 0 } df ? KeyText(schema.Field(df) ?? new FieldDef { Key = df }, s.Holder[df] ?? data[df]) : null;
+            var found = await SourceOptions(c, tx, who, src, values!, depends, null, 0, ct);
+            if (found is null) { Error(s.ErrorKey, $"{s.Prefix}فهرست مرجع «{src.FormKey}» در دسترس نیست."); continue; }
+            var byValue = found.GroupBy(o => o.Value).ToDictionary(g => g.Key, g => g.First());
+            if (values.Any(x => !byValue.ContainsKey(x!))) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» در فهرست مرجع پیدا نشد."); continue; }
+            if (s.Field.Type == "lookup")
+            {
+                var hit = byValue[values[0]!];
+                s.Holder[s.Field.Key] = new JsonObject { ["value"] = hit.Value, ["label"] = hit.Label, ["recordId"] = hit.RecordId.ToString() };
+            }
+        }
+    }
+
+    private sealed class BlobRow
+    {
+        public Guid Id { get; set; }
+        public string FileName { get; set; } = "";
+        public long Size { get; set; }
+        public string ContentType { get; set; } = "";
+        public Guid? CreatedBy { get; set; }
+    }
+
+    private static bool Accepts(FieldDef f, BlobRow b)
+    {
+        var accept = f.Accept ?? (f.Type is "image" or "signature" ? "image/*" : null);
+        if (string.IsNullOrWhiteSpace(accept)) return true;
+        var ext = Path.GetExtension(b.FileName).ToLowerInvariant();
+        foreach (var raw in accept.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var a = raw.ToLowerInvariant();
+            if (a.StartsWith('.') && a == ext) return true;
+            if (a.EndsWith("/*") && b.ContentType.StartsWith(a[..^1], StringComparison.OrdinalIgnoreCase)) return true;
+            if (a.Contains('/') && string.Equals(a, b.ContentType.Split(';')[0].Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    public sealed record SourceOption(string Value, string Label, Guid RecordId);
+
+    /// <summary>jsonb scalar as text (#>> '{}').</summary>
+    private const string AsText = "#>> '{}'";
+
+    /// <summary>
+    /// Options taken from the records of another form (lookups, cascading selects). With <paramref name="values"/> only
+    /// those values are looked up (saving: existence; display: labels); with <paramref name="reader"/> the records the
+    /// person may read (security-trimmed), filtered by <paramref name="q"/>. Null when the source form is missing.
+    /// </summary>
+    public async Task<List<SourceOption>?> SourceOptions(NpgsqlConnection? conn, NpgsqlTransaction? tx, UserContext? reader, OptionsSourceDef src,
+        IReadOnlyList<string>? values, string? dependsValue, string? q, int limit, CancellationToken ct)
+    {
+        var form = await forms.GetByKey(src.FormKey, ct);
+        if (form?.CurrentVersion is null) return null;
+        var schema = (await forms.Current(form, ct)).Parsed;
+        string? Text(string key) => key switch
+        {
+            "$number" => "r.number",
+            "$title" => "r.title",
+            "$id" => "r.id::text",
+            _ => schema.Field(key) is { } f ? (f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})") : null,
+        };
+        var valueSql = Text(src.ValueField);
+        var labelField = schema.Field(src.LabelField);
+        if (valueSql is null || (src.LabelField is { Length: > 0 } lf && lf[0] != '$' && labelField is null)) return null;
+        if (schema.Field(src.ValueField)?.Sensitive == true || labelField?.Sensitive == true) return null;
+        var labelSql = src.LabelField switch
+        {
+            "$number" => "to_jsonb(r.number)",
+            "$title" => "to_jsonb(r.title)",
+            _ when labelField is not null => $"(r.data->{RecordSecurity.Lit(labelField.Key)})",
+            _ => "to_jsonb(" + valueSql + ")",
+        };
+        var args = new DynamicParameters();
+        args.Add("formId", form.Id);
+        var where = new List<string> { "r.form_id = @formId", "r.deleted_at is null", "r.status <> 'draft'", $"{valueSql} is not null" };
+        if (values is not null) { args.Add("values", values.ToArray()); where.Add($"{valueSql} = any(@values)"); }
+        var ctx = new ConditionContext { UserId = reader?.User?.Id ?? Guid.Empty };
+        if (reader?.User is { } u) ctx = (await access.Principals(u.Id, ct)).Context(reader.Ip);
+        if (src.Filter is not null && !Condition.IsEmpty(src.Filter))
+            where.Add(new ConditionSql(f => RecordSecurity.Resolve(schema, f, allowSensitive: true), ctx, args, "sf").Compile(RecordSecurity.NormalizeCondition(src.Filter, schema)));
+        if (src.DependsOnTarget is { Length: > 0 } target)
+        {
+            if (string.IsNullOrWhiteSpace(dependsValue)) return [];
+            var targetSql = Text(target);
+            if (targetSql is null) return null;
+            args.Add("dep", dependsValue);
+            where.Add($"core.fa_normalize({targetSql}) = core.fa_normalize(@dep)");
+        }
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            args.Add("q", "%" + PersianText.Normalize(q.Trim()) + "%");
+            where.Add($"core.fa_normalize(coalesce({labelSql} {AsText}, '') || ' ' || coalesce({valueSql}, '')) like @q");
+        }
+        // a person only sees options (and labels of given values) of records they may read; saving checks existence only
+        if (reader is not null)
+            where.Add(await security.Predicate(reader, form, schema, Perm.ViewItems, args, ct));
+        var sql = $"""
+            select r.id as record_id, {valueSql} as value, {labelSql} as label from forms.records r {RecordSecurity.Join}
+            where {string.Join(" and ", where)}
+            order by {labelSql} {AsText} nulls last
+            {(limit > 0 ? "limit " + limit : "")}
+            """;
+        IEnumerable<(Guid RecordId, string Value, JsonNode? Label)> rows = tx is not null
+            ? await tx.Connection!.QueryAsync<(Guid, string, JsonNode?)>(tx.Cmd(sql, args, ct))
+            : await db.Query<(Guid, string, JsonNode?)>(sql, args, ct);
+        return rows.Select(r => new SourceOption(r.Value, labelField is not null ? ValueText.Display(labelField, r.Label) : J.Text(r.Label) ?? r.Value, r.RecordId))
+            .GroupBy(o => o.Value).Select(g => g.First()).ToList();
+    }
+
+    private static async Task SyncFiles(NpgsqlTransaction tx, Guid recordId, ParsedSchema schema, JsonObject data, CancellationToken ct)
+    {
+        var refs = new List<(string Key, Guid Blob)>();
+        foreach (var s in Slots(schema, data).Where(s => FieldTypes.Files.Contains(s.Field.Type)))
+        {
+            var v = s.Holder[s.Field.Key];
+            IEnumerable<JsonObject> items = v is JsonArray a ? a.OfType<JsonObject>() : v is JsonObject o ? [o] : [];
+            foreach (var item in items)
+                if (Guid.TryParse(J.Str(item, "id"), out var g)) refs.Add((s.ErrorKey == s.Field.Key ? s.Field.Key : $"{s.ErrorKey}.{s.Field.Key}", g));
+        }
+        await tx.Connection!.ExecuteAsync(tx.Cmd("delete from forms.record_files where record_id = @recordId", new { recordId }, ct));
+        if (refs.Count > 0)
+            await tx.Connection!.ExecuteAsync(tx.Cmd("""
+                insert into forms.record_files (record_id, field_key, blob_id)
+                select @recordId, k, b from unnest(@keys::text[], @blobs::uuid[]) as t(k, b) on conflict do nothing
+                """, new { recordId, keys = refs.Select(r => r.Key).ToArray(), blobs = refs.Select(r => r.Blob).ToArray() }, ct));
+    }
+
+    // ================================================================== API operations
+
+    public async Task<RecordRow?> Find(Guid formId, Guid recordId, bool includeDeleted = false, CancellationToken ct = default) =>
+        await db.One<RecordRow>($"select {NamedCols} from forms.records r {NamedJoins} where r.id = @recordId and r.form_id = @formId {(includeDeleted ? "" : "and r.deleted_at is null")}",
+            new { formId, recordId }, ct);
+
+    /// <summary>The record if the person may read it (404 otherwise, so existence is not revealed).</summary>
+    public async Task<(RecordRow Row, ParsedSchema Schema, JsonObject Raw)> Readable(UserContext who, FormRow form, Guid recordId, bool includeDeleted = false, CancellationToken ct = default)
+    {
+        var row = await Find(form.Id, recordId, includeDeleted, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
+        var current = (await forms.Current(form, ct)).Parsed;
+        var perm = row.DeletedAt is null ? Perm.ViewItems : Perm.DeleteItems;
+        if (!await security.Can(who, form, current, recordId, perm, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
+        var (raw, schema) = await forms.Version(form.Id, row.FormVersion, ct) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
+        return (row, schema, raw);
+    }
+
+    public async Task<RecordSaveResult> SaveFromApi(UserContext who, FormRow form, Guid? recordId, RecordInput input, CancellationToken ct = default)
+    {
+        who.Require();
+        var data = input.Data ?? new JsonObject();
+        if (recordId is null)
+        {
+            if (form.CurrentVersion is not { } v) throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
+            var status = input.Status ?? "submitted";
+            if (status == "draft" && !form.LiveSettings.AllowDraft) throw ApiException.BadRequest("ذخیرهٔ پیش‌نویس در این فرم مجاز نیست.");
+            if (status is not ("draft" or "submitted")) throw ApiException.BadRequest("وضعیت باید پیش‌نویس یا ثبت باشد.");
+            return await db.Tx((c, tx) => Save(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status), ct), ct);
+        }
+        var row = await Find(form.Id, recordId.Value, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
+        var next = input.Status ?? row.Status;
+        if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
+        return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+    }
+
+    public async Task Delete(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        var row = await Find(form.Id, recordId, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
+        var current = (await forms.Current(form, ct)).Parsed;
+        if (!await security.Can(who, form, current, recordId, Perm.ViewItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
+        if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.Forbidden("اجازهٔ حذف این رکورد را ندارید.");
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و حذف نمی‌شود.");
+        await db.Tx(async (c, tx) =>
+        {
+            var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = now(), updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
+                new { recordId, by = who.Id }, ct));
+            await c.ExecuteAsync(tx.Cmd("insert into forms.record_history (record_id, version, action, changes, changed_by) values (@recordId, @v, 'delete', '{}'::jsonb, @by)",
+                new { recordId, v, by = who.Id }, ct));
+            await audit.Write(who, "record.deleted", "record", recordId.ToString(), new { form = form.Key, row.Number }, form.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    public async Task Restore(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        var row = await Find(form.Id, recordId, includeDeleted: true, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
+        if (row.DeletedAt is null) return;
+        var current = (await forms.Current(form, ct)).Parsed;
+        if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
+        await db.Tx(async (c, tx) =>
+        {
+            var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = null, updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
+                new { recordId, by = who.Id }, ct));
+            await c.ExecuteAsync(tx.Cmd("insert into forms.record_history (record_id, version, action, changes, changed_by) values (@recordId, @v, 'restore', '{}'::jsonb, @by)",
+                new { recordId, v, by = who.Id }, ct));
+            await audit.Write(who, "record.restored", "record", recordId.ToString(), new { form = form.Key, row.Number }, form.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    /// <summary>The record page: data as this person may see it, the schema of its version and what they may do.</summary>
+    public async Task<JsonObject> View(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        var (row, schema, raw) = await Readable(who, form, recordId, includeDeleted: true, ct);
+        var current = (await forms.Current(form, ct)).Parsed;
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        var canSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
+        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var masked = new List<string>();
+        var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, fieldAccess, masked);
+        var deleted = row.DeletedAt is not null;
+        var manage = perms.Has(Perm.ManageLists);
+        var canEdit = !deleted && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        var canDelete = !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        var mine = who.User is { } u && row.OwnerId == u.Id;
+        return new JsonObject
+        {
+            ["record"] = RecordJson(row, data),
+            ["form"] = new JsonObject { ["id"] = form.Id, ["key"] = form.Key, ["title"] = form.Title, ["kind"] = form.Kind, ["securableId"] = form.SecurableId, ["currentVersion"] = form.CurrentVersion },
+            ["schema"] = raw.DeepClone(),
+            ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
+            ["fieldAccess"] = StatesJson(fieldAccess),
+            ["permissions"] = new JsonObject
+            {
+                ["edit"] = canEdit,
+                ["delete"] = canDelete,
+                ["restore"] = deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
+                ["comment"] = !deleted && (perms.Has(Perm.Comment) || mine),
+                ["history"] = perms.Has(Perm.ViewVersions) || mine,
+                ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),
+                ["managePermissions"] = perms.Has(Perm.ManagePermissions),
+                ["export"] = perms.Has(Perm.ExportData),
+                ["viewSensitive"] = canSensitive,
+                ["design"] = manage,
+            },
+        };
+    }
+
+    public static JsonObject StatesJson(IReadOnlyDictionary<string, string> states)
+    {
+        var o = new JsonObject();
+        foreach (var (k, v) in states) o[k] = v;
+        return o;
+    }
+
+    public static JsonObject RecordJson(RecordRow r, JsonObject data) => new()
+    {
+        ["id"] = r.Id,
+        ["formId"] = r.FormId,
+        ["formVersion"] = r.FormVersion,
+        ["number"] = r.Number,
+        ["title"] = r.Title,
+        ["status"] = r.Status,
+        ["version"] = r.Version,
+        ["data"] = data,
+        ["ownerId"] = r.OwnerId,
+        ["ownerName"] = r.OwnerName,
+        ["createdBy"] = r.CreatedBy,
+        ["createdByName"] = r.CreatedByName,
+        ["createdAt"] = r.CreatedAt,
+        ["updatedBy"] = r.UpdatedBy,
+        ["updatedByName"] = r.UpdatedByName,
+        ["updatedAt"] = r.UpdatedAt,
+        ["submittedAt"] = r.SubmittedAt,
+        ["deletedAt"] = r.DeletedAt,
+        ["processInstanceId"] = r.ProcessInstanceId,
+        ["securableId"] = r.SecurableId,
+        ["uniquePermissions"] = r.UniquePermissions,
+    };
+
+    /// <summary>Per-field history (from → to), masked and trimmed like the record itself.</summary>
+    public async Task<List<JsonObject>> History(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        var (row, schema, _) = await Readable(who, form, recordId, includeDeleted: true, ct);
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        if (!perms.Has(Perm.ViewVersions) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ دیدن تاریخچه را ندارید.");
+        var current = (await forms.Current(form, ct)).Parsed;
+        var canSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
+        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var items = await db.Rows("""
+            select h.id, h.version, h.action, h.changes, h.changed_by, u.display_name as changed_by_name, h.changed_at
+            from forms.record_history h left join iam.users u on u.id = h.changed_by
+            where h.record_id = @recordId order by h.id desc limit 500
+            """, new { recordId }, ct);
+        foreach (var h in items)
+        {
+            if (h["changes"] is not JsonObject changes) continue;
+            var from = new JsonObject();
+            var to = new JsonObject();
+            foreach (var (k, v) in changes) { from[k] = v?["from"]?.DeepClone(); to[k] = v?["to"]?.DeepClone(); }
+            var mf = new List<string>();
+            var mt = new List<string>();
+            var safeFrom = RecordSecurity.ForReader(from, schema, current, canSensitive, fieldAccess, mf);
+            var safeTo = RecordSecurity.ForReader(to, schema, current, canSensitive, fieldAccess, mt);
+            var result = new JsonObject();
+            foreach (var (k, _) in changes)
+            {
+                if (fieldAccess.GetValueOrDefault(k) == "hidden") continue;
+                var f = schema.Field(k) ?? current.Field(k);
+                result[k] = new JsonObject
+                {
+                    ["label"] = k == "$status" ? "وضعیت" : f?.Label ?? k,
+                    ["type"] = k == "$status" ? "status" : f?.Type,
+                    ["from"] = safeFrom[k]?.DeepClone(),
+                    ["to"] = safeTo[k]?.DeepClone(),
+                    ["masked"] = mf.Contains(k) || mt.Contains(k),
+                };
+            }
+            h["changes"] = result;
+        }
+        return items;
+    }
+
+    // ------------------------------------------------------------------ comments
+
+    public async Task<List<JsonObject>> Comments(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        await Readable(who, form, recordId, includeDeleted: true, ct);
+        return await db.Rows("""
+            select c.id, c.author_id, u.display_name as author_name, c.body, c.created_at, (c.author_id = @me) as mine
+            from forms.record_comments c left join iam.users u on u.id = c.author_id
+            where c.record_id = @recordId and c.deleted_at is null order by c.created_at
+            """, new { recordId, me = who.Id }, ct);
+    }
+
+    public async Task<Guid> AddComment(UserContext who, FormRow form, Guid recordId, string body, Notifier notifier, CancellationToken ct = default)
+    {
+        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        if (!perms.Has(Perm.Comment) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
+        body = (body ?? "").Trim();
+        if (body.Length == 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["body"] = ["متن نظر خالی است."] });
+        if (body.Length > 4000) throw ApiException.Validation(new Dictionary<string, string[]> { ["body"] = ["نظر حداکثر ۴۰۰۰ نویسه است."] });
+        var id = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body) values (@id, @recordId, @by, @body)",
+                new { id, recordId, by = who.Id, body }, ct));
+            await audit.Write(who, "record.commented", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = id }, form.WorkspaceId, tx, ct);
+            if (row.OwnerId is { } owner && owner != who.Id)
+                await notifier.Add(tx, new NotificationInput(owner, "forms.comment", $"نظر تازه روی «{row.Title ?? row.Number ?? form.Title}»",
+                    body.Length > 200 ? body[..200] + "…" : body, $"/forms/{form.Id}/records/{recordId}"), ct);
+        }, ct);
+        return id;
+    }
+
+    public async Task DeleteComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CancellationToken ct = default)
+    {
+        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        var author = await db.Scalar<Guid?>("select author_id from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null",
+            new { commentId, recordId }, ct) ?? throw ApiException.NotFound("نظر پیدا نشد.");
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        if (author != who.User?.Id && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را حذف کند.");
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("update forms.record_comments set deleted_at = now() where id = @commentId", new { commentId }, ct));
+            await audit.Write(who, "record.comment_deleted", "record", recordId.ToString(), new { comment = commentId }, form.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    // ------------------------------------------------------------------ item-level permissions
+
+    /// <summary>Gives the record a securable (inheriting from the form) so it can get unique permissions in PermissionsPanel.</summary>
+    public async Task<Guid> EnsureSecurable(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        if (row.SecurableId is { } existing) return existing;
+        var perms = await access.Effective(who, form.SecurableId, ct);
+        if (!perms.Has(Perm.ManagePermissions) && !perms.Has(Perm.ShareItems)) throw ApiException.Forbidden("اجازهٔ تعیین دسترسی این رکورد را ندارید.");
+        Guid sid = Guid.Empty;
+        await db.Tx(async (c, tx) =>
+        {
+            var current = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select securable_id from forms.records where id = @recordId for update", new { recordId }, ct));
+            if (current is { } cur) { sid = cur; return; }
+            sid = await securables.Create(tx, "record", form.SecurableId, row.Title ?? row.Number ?? form.Title, row.OwnerId, form.WorkspaceId, ct: ct);
+            await c.ExecuteAsync(tx.Cmd("update forms.records set securable_id = @sid where id = @recordId", new { sid, recordId }, ct));
+            await audit.Write(who, "record.securable_created", "record", recordId.ToString(), new { form = form.Key, row.Number, securable = sid }, form.WorkspaceId, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+        return sid;
+    }
+
+    public async Task Printed(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    {
+        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        if (!perms.Has(Perm.ExportData) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ چاپ این رکورد را ندارید.");
+        await audit.Write(who, "record.printed", "record", recordId.ToString(), new { form = form.Key, row.Number }, form.WorkspaceId, ct: ct);
+    }
+}

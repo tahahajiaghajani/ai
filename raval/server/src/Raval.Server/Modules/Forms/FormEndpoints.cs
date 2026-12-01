@@ -1,0 +1,417 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Forms;
+using Raval.Core.Http;
+using Raval.Core.Modules;
+using Raval.Core.Realtime;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
+using Raval.Modules.Forms.Validation;
+
+namespace Raval.Modules.Forms;
+
+public sealed record LintRequest(JsonNode? Schema);
+public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId);
+public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine);
+
+/// <summary>/api/forms: forms, versions, records, history, comments, views, export/import and AI helpers.</summary>
+public static class FormEndpoints
+{
+    public static void Map(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/forms", "forms");
+        MapForms(g);
+        MapRecords(g);
+        MapViews(g);
+        MapData(g);
+    }
+
+    private static async Task<FormRow> Visible(FormStore forms, UserContext who, Guid id, CancellationToken ct, Perm need = Perm.BrowseStructure)
+    {
+        var form = await forms.Require(id, ct);
+        var p = await forms.Perms(who, form, ct);
+        if (!p.Has(Perm.BrowseStructure)) throw ApiException.NotFound("فرم پیدا نشد.");
+        if (!p.Has(need)) throw ApiException.Forbidden();
+        return form;
+    }
+
+    private static JsonNode? ParseFilter(string? filter)
+    {
+        if (string.IsNullOrWhiteSpace(filter)) return null;
+        try { return JsonNode.Parse(filter); }
+        catch (JsonException) { throw ApiException.BadRequest("فیلتر باید JSON باشد."); }
+    }
+
+    // ================================================================== forms
+
+    private static void MapForms(RouteGroupBuilder g)
+    {
+        g.MapGet("/", async (Guid? workspaceId, string? q, string? kind, bool? published, UserContext who, FormStore forms, CancellationToken ct) =>
+            Results.Ok((await forms.Visible(who, workspaceId, q, kind, published == true, ct)).Select(x => FormStore.Summary(x.Form, x.Perms))));
+
+        // «فرم‌های من»: forms the person may submit, their drafts and latest submissions
+        g.MapGet("/mine", async (UserContext who, FormStore forms, Db db, CancellationToken ct) =>
+        {
+            who.Require();
+            var visible = await forms.Visible(who, null, null, null, false, ct);
+            var submit = visible.Where(x => x.Form.CurrentVersion is not null && x.Perms.Has(Perm.AddItems)
+                                            && (x.Form.LiveSettings.ItemEdit != "none" || x.Perms.Has(Perm.ManageLists))).ToList();
+            var allowed = visible.Select(x => x.Form.Id).ToHashSet();
+            var mine = await db.Rows("""
+                select r.id, r.form_id, f.key as form_key, f.title as form_title, f.kind as form_kind, r.number, r.title, r.status,
+                       r.created_at, r.updated_at, r.submitted_at
+                from forms.records r join forms.forms f on f.id = r.form_id and f.deleted_at is null
+                where r.owner_id = @me and r.deleted_at is null
+                order by r.updated_at desc limit 200
+                """, new { me = who.Id }, ct);
+            mine = mine.Where(r => Guid.TryParse(J.Text(r["formId"]), out var fid) && allowed.Contains(fid)).ToList();
+            return Results.Ok(new
+            {
+                forms = submit.Select(x => FormStore.Summary(x.Form, x.Perms)),
+                drafts = mine.Where(r => J.Text(r["status"]) == "draft").Take(50),
+                recent = mine.Where(r => J.Text(r["status"]) != "draft").Take(30),
+            });
+        });
+
+        g.MapPost("/", async (FormInput input, UserContext who, FormStore forms, CancellationToken ct) =>
+            Results.Ok(new { id = await forms.Create(who, input, ct) }));
+
+        g.MapPost("/lint", async (LintRequest req, UserContext who, FormStore forms, CancellationToken ct) =>
+        {
+            who.Require();
+            return Results.Ok(new { issues = await forms.Lint(req.Schema, ct) });
+        });
+
+        g.MapPost("/ai/generate", async (GenerateInput input, UserContext who, FormAi ai, CancellationToken ct) =>
+            Results.Ok(await ai.Generate(who, input, ct)));
+
+        g.MapGet("/by-key/{key}", async (string key, int? version, UserContext who, FormStore forms, RecordSecurity security, CancellationToken ct) =>
+        {
+            var form = await forms.GetByKey(key, ct) ?? throw ApiException.NotFound("فرم پیدا نشد.");
+            var p = await forms.Perms(who, form, ct);
+            if (!p.Has(Perm.BrowseStructure)) throw ApiException.NotFound("فرم پیدا نشد.");
+            var v = version ?? form.CurrentVersion ?? throw ApiException.NotFound("این فرم هنوز منتشر نشده است.");
+            var s = await forms.Version(form.Id, v, ct) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
+            var canSubmit = p.Has(Perm.AddItems) && (form.LiveSettings.ItemEdit != "none" || p.Has(Perm.ManageLists)) && v == form.CurrentVersion;
+            return Results.Ok(new
+            {
+                form = FormStore.Summary(form, p),
+                version = v,
+                schema = s.Raw,
+                fieldAccess = await security.FieldAccess(who, s.Parsed, ct),
+                canSubmit,
+                allowDraft = form.LiveSettings.AllowDraft,
+            });
+        });
+
+        g.MapGet("/{id:guid}", async (Guid id, UserContext who, FormStore forms, Db db, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            var p = await forms.Perms(who, form, ct);
+            var design = p.Has(Perm.ManageLists);
+            var versions = await db.Scalar<int>("select count(*) from forms.form_versions where form_id = @id", new { id }, ct);
+            var published = form.CurrentVersion is { } v ? (await forms.Version(id, v, ct))?.Raw : null;
+            return Results.Ok(new
+            {
+                form = FormStore.Summary(form, p),
+                draftSchema = design ? form.DraftSchema : null,
+                draftRev = design ? form.DraftRev : (int?)null,
+                schema = published,
+                settings = form.Settings,
+                versions,
+                draftChanged = design && published is not null && !JsonNode.DeepEquals(published, form.DraftSchema),
+            });
+        });
+
+        g.MapPut("/{id:guid}", async (Guid id, FormUpdate input, UserContext who, FormStore forms, CancellationToken ct) =>
+            Results.Ok(new { rev = await forms.Update(who, id, input, ct) }));
+
+        g.MapDelete("/{id:guid}", async (Guid id, UserContext who, FormStore forms, CancellationToken ct) =>
+        {
+            await forms.Delete(who, id, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapPost("/{id:guid}/publish", async (Guid id, PublishInput? input, UserContext who, FormStore forms, CancellationToken ct) =>
+            Results.Ok(new { version = await forms.Publish(who, id, input?.Note, ct) }));
+
+        g.MapGet("/{id:guid}/versions", async (Guid id, UserContext who, FormStore forms, Db db, CancellationToken ct) =>
+        {
+            await Visible(forms, who, id, ct);
+            return Results.Ok(await db.Rows("""
+                select v.version, v.published_at, v.published_by, u.display_name as published_by_name, v.note,
+                       jsonb_array_length(coalesce(v.schema->'components', '[]'::jsonb)) as components
+                from forms.form_versions v left join iam.users u on u.id = v.published_by
+                where v.form_id = @id order by v.version desc
+                """, new { id }, ct));
+        });
+
+        g.MapGet("/{id:guid}/schema", async (Guid id, string? version, UserContext who, FormStore forms, RecordSecurity security, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            JsonObject raw;
+            ParsedSchema parsed;
+            int? v;
+            if (version == "draft")
+            {
+                var p = await forms.Perms(who, form, ct);
+                if (!p.Has(Perm.ManageLists)) throw ApiException.Forbidden("پیش‌نویس فقط برای طراحان فرم است.");
+                (raw, parsed, v) = (form.DraftSchema, ParsedSchema.Parse(form.DraftSchema), null);
+            }
+            else
+            {
+                v = int.TryParse(version, out var n) ? n : form.CurrentVersion ?? throw ApiException.NotFound("این فرم هنوز منتشر نشده است.");
+                var s = await forms.Version(id, v.Value, ct) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
+                (raw, parsed) = (s.Raw, s.Parsed);
+            }
+            return Results.Ok(new { formId = id, form.Key, form.Title, version = v, schema = raw, fieldAccess = await security.FieldAccess(who, parsed, ct) });
+        });
+
+        g.MapPost("/{id:guid}/versions/{version:int}/restore", async (Guid id, int version, UserContext who, FormStore forms, CancellationToken ct) =>
+            Results.Ok(new { rev = await forms.RestoreVersion(who, id, version, ct) }));
+
+        // fields for filters, columns, row filters (PermissionsPanel) and lookups: current schema + system columns
+        g.MapGet("/{id:guid}/fields", async (Guid id, UserContext who, FormStore forms, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            var p = await forms.Perms(who, form, ct);
+            var schema = (await forms.Current(form, ct)).Parsed;
+            var fields = schema.Fields.Select(f => new
+            {
+                f.Key, f.Label, f.Type, f.Sensitive, system = false,
+                filterable = !f.Sensitive || p.Has(Perm.ViewSensitive),
+                options = f.Options?.Select(o => new { value = o.Value, label = o.Label }),
+            }).ToList<object>();
+            fields.AddRange(SystemFields.All.Select(s => new
+            {
+                s.Key, s.Label, s.Type, Sensitive = false, system = true, filterable = true,
+                options = s.Key == "$status" ? SystemFields.StatusLabels.Select(x => new { value = x.Key, label = x.Value }) : null,
+            }));
+            return Results.Ok(fields);
+        });
+
+        g.MapGet("/{id:guid}/indexes", async (Guid id, UserContext who, FormStore forms, Db db, CancellationToken ct) =>
+        {
+            await Visible(forms, who, id, ct, Perm.ManageLists);
+            return Results.Ok(await db.Rows("select field_key, index_name, status, error, updated_at from forms.field_indexes where form_id = @id order by field_key", new { id }, ct));
+        });
+
+        // options of a lookup / choice field from another form (security-trimmed); field "grid.column" for grid columns
+        g.MapGet("/{id:guid}/options/{field}", async (Guid id, string field, string? q, string? depends, string? values, string? version, int? limit,
+            UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            ParsedSchema schema;
+            if (version == "draft")
+            {
+                if (!(await forms.Perms(who, form, ct)).Has(Perm.ManageLists)) throw ApiException.Forbidden();
+                schema = ParsedSchema.Parse(form.DraftSchema);
+            }
+            else if (int.TryParse(version, out var v) && await forms.Version(id, v, ct) is { } s) schema = s.Parsed;
+            else schema = (await forms.Current(form, ct)).Parsed;
+            var parts = field.Split('.', 2);
+            var f = schema.Field(parts[0]);
+            if (f is not null && parts.Length > 1) f = f.Components?.FirstOrDefault(c => c.Key == parts[1]);
+            if (f?.OptionsSource is not { } src) throw ApiException.NotFound("این فیلد منبع گزینه ندارد.");
+            var list = values is { Length: > 0 }
+                ? await records.SourceOptions(null, null, who, src, values.Split(',', StringSplitOptions.RemoveEmptyEntries), depends, null, 0, ct)
+                : await records.SourceOptions(null, null, who, src, null, depends, q, Math.Clamp(limit ?? 50, 1, 200), ct);
+            if (list is null) throw ApiException.NotFound("فهرست مرجع در دسترس نیست.");
+            return Results.Ok(list.Select(o => new { value = o.Value, label = o.Label, recordId = o.RecordId }));
+        });
+
+        g.MapGet("/{id:guid}/suggest", async (Guid id, string field, string? q, string? scope, int? limit, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await query.Suggest(who, form, field, q, scope == "mine" ? "mine" : "all", limit ?? 8, ct));
+        });
+
+        // server-side check of data without saving (same pipeline as saving, rolled back)
+        g.MapPost("/{id:guid}/validate", async (Guid id, ValidateRequest req, UserContext who, FormStore forms, RecordStore records, Db db, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await using var c = await db.OpenAsync(ct);
+            await using var tx = await c.BeginTransactionAsync(ct);
+            try
+            {
+                var version = req.RecordId is { } rid
+                    ? await c.ExecuteScalarAsync<int>(tx.Cmd("select form_version from forms.records where id = @rid and form_id = @id", new { rid, id }, ct))
+                    : form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
+                var r = await records.Save(tx, who, id, version, req.RecordId, req.Data ?? new JsonObject(), new RecordSaveOptions(Status: req.Status ?? "submitted"), ct);
+                return Results.Ok(new { valid = true, errors = new Dictionary<string, string[]>(), data = r.Data });
+            }
+            catch (ApiException e) when (e.Errors is not null)
+            {
+                return Results.Ok(new { valid = false, errors = e.Errors, data = (JsonObject?)null });
+            }
+            finally
+            {
+                await tx.RollbackAsync(CancellationToken.None);
+            }
+        });
+    }
+
+    // ================================================================== records
+
+    private static ListQuery ToQuery(QueryRequest r) => new(r.Filter, r.Q, r.Sort, r.Page ?? 1, r.PageSize, r.ViewId, r.Status, r.GroupBy, r.Deleted == true, r.Mine == true);
+
+    private static void MapRecords(RouteGroupBuilder g)
+    {
+        g.MapGet("/{id:guid}/records", async (Guid id, string? filter, string? q, string? sort, int? page, int? pageSize, Guid? viewId, string? status,
+            string? groupBy, bool? deleted, bool? mine, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await query.List(who, form, new ListQuery(ParseFilter(filter), q, sort, page ?? 1, pageSize, viewId, status, groupBy, deleted == true, mine == true), ct));
+        });
+
+        g.MapPost("/{id:guid}/records/query", async (Guid id, QueryRequest req, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await query.List(who, form, ToQuery(req), ct));
+        });
+
+        g.MapPost("/{id:guid}/records", async (Guid id, RecordInput input, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            var r = await records.SaveFromApi(who, form, null, input, ct);
+            return Results.Ok(new { id = r.RecordId, number = r.Number, version = r.Version });
+        });
+
+        g.MapGet("/{id:guid}/records/{rid:guid}", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.View(who, form, rid, ct));
+        });
+
+        g.MapPut("/{id:guid}/records/{rid:guid}", async (Guid id, Guid rid, RecordInput input, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.Readable(who, form, rid, ct: ct);
+            var r = await records.SaveFromApi(who, form, rid, input, ct);
+            return Results.Ok(new { id = r.RecordId, number = r.Number, version = r.Version });
+        });
+
+        g.MapDelete("/{id:guid}/records/{rid:guid}", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.Delete(who, form, rid, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapPost("/{id:guid}/records/{rid:guid}/restore", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.Restore(who, form, rid, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapGet("/{id:guid}/records/{rid:guid}/history", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.History(who, form, rid, ct));
+        });
+
+        g.MapGet("/{id:guid}/records/{rid:guid}/comments", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.Comments(who, form, rid, ct));
+        });
+
+        g.MapPost("/{id:guid}/records/{rid:guid}/comments", async (Guid id, Guid rid, CommentInput input, UserContext who, FormStore forms, RecordStore records,
+            Notifier notifier, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(new { id = await records.AddComment(who, form, rid, input.Body, notifier, ct) });
+        });
+
+        g.MapDelete("/{id:guid}/records/{rid:guid}/comments/{cid:guid}", async (Guid id, Guid rid, Guid cid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.DeleteComment(who, form, rid, cid, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapPost("/{id:guid}/records/{rid:guid}/securable", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(new { securableId = await records.EnsureSecurable(who, form, rid, ct) });
+        });
+
+        g.MapPost("/{id:guid}/records/{rid:guid}/printed", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.Printed(who, form, rid, ct);
+            return Results.Ok(new { ok = true });
+        });
+    }
+
+    // ================================================================== views
+
+    private static void MapViews(RouteGroupBuilder g)
+    {
+        g.MapGet("/{id:guid}/views", async (Guid id, UserContext who, FormStore forms, ViewStore views, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok((await views.List(who, form, ct)).Select(ViewStore.Json));
+        });
+        g.MapPost("/{id:guid}/views", async (Guid id, ViewInput input, UserContext who, FormStore forms, ViewStore views, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(new { id = await views.Create(who, form, input, ct) });
+        });
+        g.MapPut("/{id:guid}/views/{vid:guid}", async (Guid id, Guid vid, ViewInput input, UserContext who, FormStore forms, ViewStore views, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await views.Update(who, form, vid, input, ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapDelete("/{id:guid}/views/{vid:guid}", async (Guid id, Guid vid, UserContext who, FormStore forms, ViewStore views, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await views.Delete(who, form, vid, ct);
+            return Results.Ok(new { ok = true });
+        });
+    }
+
+    // ================================================================== export, import, AI
+
+    private static void MapData(RouteGroupBuilder g)
+    {
+        g.MapGet("/{id:guid}/export", async (Guid id, string? format, string? filter, string? q, string? sort, Guid? viewId, string? status, bool? mine,
+            UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            var (bytes, name, type) = await excel.Export(who, form, new ListQuery(ParseFilter(filter), q, sort, 1, null, viewId, status, null, false, mine == true), format, ct);
+            return Results.File(bytes, type, name);
+        });
+
+        g.MapGet("/{id:guid}/import/template", async (Guid id, UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            var (bytes, name, type) = await excel.Template(who, form, ct);
+            return Results.File(bytes, type, name);
+        });
+
+        g.MapPost("/{id:guid}/import/preview", async (Guid id, ImportPreviewInput input, UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await excel.Preview(who, form, input, ct));
+        });
+
+        g.MapPost("/{id:guid}/import", async (Guid id, ImportInput input, UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await excel.Import(who, form, input, ct));
+        });
+
+        g.MapPost("/{id:guid}/ai/extract", async (Guid id, ExtractInput input, UserContext who, FormStore forms, FormAi ai, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await ai.Extract(who, form, input, ct));
+        });
+    }
+}
