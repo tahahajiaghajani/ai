@@ -123,6 +123,29 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     private static Raval.Core.Auth.UserContext Ctx(Guid id) => ProcessTestApp.Ctx(id);
 
     [DbFact]
+    public async Task WithdrawingInsideACalledProcessEndsTheWholeCase()
+    {
+        var approver = await app.CreateUser(Uniq("wd_appr"));
+        var init = await app.CreateUser(Uniq("wd_init"));
+        var childKey = Uniq("wdchild").ToLowerInvariant();
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("approve", B.UserTask(approver))}}{{B.End()}}{{B.Flows("start", "approve", "end")}}"""), childKey);
+        var parent = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey)}}{{B.User("after", B.UserTask(approver))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r = await app.Start(parent, init);
+        var t = await app.OneTask(r.InstanceId, "approve");
+        Assert.NotEqual(r.InstanceId, t.InstanceId);
+        await app.Engine(e => e.Return(Ctx(approver), t.Id, new ReturnInput("initiator", "مدارک ناقص است"), default));
+        var rework = Assert.Single(await app.OpenTasks(r.InstanceId));
+        Assert.Equal(init, rework.AssigneeId);
+        await app.Complete(init, rework.Id, "withdraw");
+        Assert.Equal("cancelled", (await app.Instance(t.InstanceId)).Status);
+        Assert.Equal("cancelled", (await app.Instance(r.InstanceId)).Status); // not active at the call activity forever
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.tokens where instance_id = @id and status in ('active', 'waiting')", new { id = r.InstanceId }));
+    }
+
+    [DbFact]
     public async Task BusinessTimeDueDatesAndAwaitingInformationPausesTheSla()
     {
         var a = await app.CreateUser(Uniq("sla_a"));

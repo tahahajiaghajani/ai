@@ -332,7 +332,10 @@ public sealed partial class EngineRun
         if (token is null) return;
         if (outcome == "withdraw")
         {
-            await CancelInstance(inst, "انصراف آغازگر");
+            // the initiator withdraws the request: the whole case ends, also when the return came from a called process
+            // (cancelling only the child would leave the caller waiting at its call activity forever)
+            var root = inst.Row.RootInstanceId is { } rid && rid != inst.Row.Id ? await Load(rid) : inst;
+            await CancelInstance(root, "انصراف آغازگر");
             return;
         }
         if (token.D["returner"].G() is { } returner)
