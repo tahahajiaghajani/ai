@@ -29,7 +29,7 @@ public sealed class FormBlobAccess(Db db, FormStore forms, RecordSecurity securi
             var parts = fieldKey.Split('.', 2);
             var field = schema.Field(parts[0]) ?? current.Field(parts[0]);
             var column = parts.Length > 1 ? field?.Components?.FirstOrDefault(c => c.Key == parts[1]) : null;
-            if ((await security.FieldAccess(who, schema, ct)).GetValueOrDefault(parts[0]) == "hidden") continue;
+            if ((await security.FieldAccess(who, schema, current, ct)).GetValueOrDefault(parts[0]) == "hidden") continue;
             if (field?.Sensitive == true || column?.Sensitive == true || current.Field(parts[0])?.Sensitive == true)
             {
                 var perms = await security.RecordPerms(who, form, securableId, ct);

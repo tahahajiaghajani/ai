@@ -48,21 +48,32 @@ public static class ValueText
         }
     }
 
-    /// <summary>Text of a grid for search and history: "column: value" of each row.</summary>
-    public static string GridText(FieldDef grid, JsonNode? v)
+    /// <summary>Text of a grid for search and history: "column: value" of each row; sensitive columns (of this grid or of
+    /// its <paramref name="current"/> definition) left out.</summary>
+    public static string GridText(FieldDef grid, JsonNode? v, FieldDef? current = null)
     {
         if (v is not JsonArray rows) return "";
+        var secret = (current?.Components ?? []).Where(c => c.Sensitive).Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
         var sb = new StringBuilder();
         foreach (var row in rows.OfType<JsonObject>())
             foreach (var c in grid.Components ?? [])
-                if (!c.Sensitive && Display(c, row[c.Key]) is { Length: > 0 } t) sb.Append(t).Append(' ');
+                if (!c.Sensitive && !secret.Contains(c.Key) && Display(c, row[c.Key]) is { Length: > 0 } t) sb.Append(t).Append(' ');
         return sb.ToString();
     }
 
     private static readonly Regex Template = new(@"\{\{\s*([A-Za-z$][A-Za-z0-9_]*)\s*\}\}", RegexOptions.Compiled);
 
-    /// <summary>"{{fullName}} — {{amount}}": sensitive fields masked, system values $number/$status.</summary>
-    public static string? Title(string? template, ParsedSchema schema, JsonObject data, string? number)
+    /// <summary>The field's definition when it is sensitive in the record's version or in <paramref name="current"/>.</summary>
+    private static FieldDef? SensitiveDef(FieldDef f, ParsedSchema? current) =>
+        f.Sensitive ? f : current?.Field(f.Key) is { Sensitive: true } cf ? cf : null;
+
+    /// <summary>Hidden from some people in the record's version or in <paramref name="current"/>.</summary>
+    private static bool HiddenForSome(FieldDef f, ParsedSchema? current) =>
+        f.Access?.HiddenFor.Count > 0 || current?.Field(f.Key)?.Access?.HiddenFor.Count > 0;
+
+    /// <summary>"{{fullName}} — {{amount}}": sensitive fields masked, system values $number/$status. A record of an older
+    /// version also follows <paramref name="current"/> (a field made sensitive or hidden later is so in its title).</summary>
+    public static string? Title(string? template, ParsedSchema schema, JsonObject data, string? number, ParsedSchema? current = null)
     {
         if (string.IsNullOrWhiteSpace(template)) return null;
         var s = Template.Replace(template, m =>
@@ -70,16 +81,17 @@ public static class ValueText
             var key = m.Groups[1].Value;
             if (key == "$number") return number ?? "";
             var f = schema.Field(key);
-            if (f is null || f.Access?.HiddenFor.Count > 0) return "";
-            if (f.Sensitive) return FormValidator.Empty(data[key]) ? "" : J.Text(Services.RecordSecurity.Mask(f, data[key])) ?? "";
+            if (f is null || HiddenForSome(f, current)) return "";
+            if (SensitiveDef(f, current) is { } sf) return FormValidator.Empty(data[key]) ? "" : J.Text(Services.RecordSecurity.Mask(sf, data[key])) ?? "";
             return Display(f, data[key]);
         }).Trim();
         s = Regex.Replace(s, @"\s{2,}", " ");
         return s.Length == 0 ? null : s.Length > 300 ? s[..300] : s;
     }
 
-    /// <summary>Text indexed for full-text search: number, title and every non-sensitive value.</summary>
-    public static string Search(ParsedSchema schema, JsonObject data, string? number, string? title)
+    /// <summary>Text indexed for full-text search: number, title and every non-sensitive value (by the record's version
+    /// and by <paramref name="current"/>).</summary>
+    public static string Search(ParsedSchema schema, JsonObject data, string? number, string? title, ParsedSchema? current = null)
     {
         var sb = new StringBuilder();
         if (number is not null) sb.Append(number).Append(' ');
@@ -87,8 +99,8 @@ public static class ValueText
         foreach (var f in schema.Fields)
         {
             // sensitive values and fields hidden from some people are not searchable (search would reveal them)
-            if (f.Sensitive || f.Type is "hidden" || f.Access?.HiddenFor.Count > 0) continue;
-            var t = f.Type == "grid" ? GridText(f, data[f.Key]) : Display(f, data[f.Key]);
+            if (SensitiveDef(f, current) is not null || f.Type is "hidden" || HiddenForSome(f, current)) continue;
+            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key)) : Display(f, data[f.Key]);
             if (t.Length > 0) sb.Append(t).Append(' ');
             if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) sb.Append(raw).Append(' ');
             if (sb.Length > 100_000) break;

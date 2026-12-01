@@ -231,6 +231,17 @@ public sealed class RecordSecurity(Db db, AccessService access)
         return result;
     }
 
+    /// <summary>Field access of a record saved under <paramref name="schema"/> (its version): that version's rules and the
+    /// current version's together — a field hidden or made read-only later is so for old records too (hidden wins).</summary>
+    public async Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, ParsedSchema? current, CancellationToken ct = default)
+    {
+        var result = await FieldAccess(who, schema, ct);
+        if (current is null || ReferenceEquals(current, schema)) return result;
+        foreach (var (k, v) in await FieldAccess(who, current, ct))
+            if (v == "hidden" || !result.ContainsKey(k)) result[k] = v;
+        return result;
+    }
+
     private static bool Matches(PrincipalRefDef r, PrincipalSet p) => r.Type switch
     {
         "everyone" => true,

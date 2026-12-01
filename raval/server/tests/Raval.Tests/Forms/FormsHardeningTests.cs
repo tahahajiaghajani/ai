@@ -13,10 +13,14 @@ namespace Raval.Tests.Forms;
 /// <summary>Defects found by the review and end-to-end rounds: saving, masking and trimming of records.</summary>
 public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
 {
+    // one signed-in administrator per fixture: sign-ins are rate-limited (20 a minute) and the tests of a class share the app
+    private static readonly Dictionary<TestApp, HttpClient> Admins = [];
+
     private async Task<HttpClient> Admin()
     {
-        try { await app.CreateUser("hard_admin", admin: true); } catch (Npgsql.PostgresException) { /* created by an earlier test */ }
-        return await app.Login("hard_admin");
+        if (Admins.TryGetValue(app, out var signedIn)) return signedIn;
+        await app.CreateUser("hard_admin", admin: true);
+        return Admins[app] = await app.Login("hard_admin");
     }
 
     /// <summary>A new signed-in person (names are unique per test).</summary>
@@ -394,6 +398,79 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         using var wb = new ClosedXML.Excel.XLWorkbook(new MemoryStream(await xlsx.Content.ReadAsByteArrayAsync()));
         var longest = wb.Worksheets.First().CellsUsed().Max(c => c.GetString().Length);
         Assert.Equal(32_767, longest);
+    }
+
+    [DbFact]
+    public async Task ListsMaskRecordsWithUniquePermissionsByTheirOwnAcl()
+    {
+        var admin = await Admin();
+        var (officer, officerId) = await User("vip_officer");
+        var ws = await FormsKit.Workspace(admin, "vip");
+        var formId = await FormsKit.Form(admin, ws, "vip-accounts", """
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"nationalCode","key":"nationalCode","label":"کد ملی","sensitive":true,"mask":"last4"}]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), officerId, BuiltinLevels.FullControl.Id);
+        await FormsKit.Create(admin, formId, new { name = "عادی", nationalCode = "0499370899" });
+        var vip = (await FormsKit.Create(admin, formId, new { name = "ویژه", nationalCode = "0012345679" }))["id"]!.GetValue<string>();
+        // the VIP record gets its own permissions: the officer may only read it (no ViewSensitive there)
+        var sid = (await admin.PostJson($"/api/forms/{formId}/records/{vip}/securable", new { }))["securableId"]!.GetValue<string>();
+        await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = false });
+        await FormsKit.Grant(admin, Guid.Parse(sid), officerId, BuiltinLevels.ReadLevel.Id);
+
+        Assert.Equal("••••5679", (await Data(officer, formId, vip))["nationalCode"]!.GetValue<string>());
+        var items = (await FormsKit.List(officer, formId))["items"]!.AsArray();
+        Assert.Equal("••••5679", items.Single(i => i!["id"]!.GetValue<string>() == vip)!["data"]!["nationalCode"]!.GetValue<string>());
+        Assert.Equal("0499370899", items.Single(i => i!["id"]!.GetValue<string>() != vip)!["data"]!["nationalCode"]!.GetValue<string>());
+        var csv = System.Text.Encoding.UTF8.GetString(await (await officer.GetAsync($"/api/forms/{formId}/export?format=csv")).Content.ReadAsByteArrayAsync());
+        Assert.DoesNotContain("0012345679", csv);
+        Assert.Contains("0499370899", csv);
+        // filters, sorts and groups on the sensitive field only see records whose values the officer may read
+        Assert.Equal(0, Total(await FormsKit.List(officer, formId, new { filter = JsonNode.Parse("""{"field":"nationalCode","op":"eq","value":"0012345679"}""") })));
+        Assert.Equal(1, Total(await FormsKit.List(officer, formId, new { filter = JsonNode.Parse("""{"field":"nationalCode","op":"eq","value":"0499370899"}""") })));
+        Assert.DoesNotContain("0012345679", (await FormsKit.List(officer, formId, new { groupBy = "nationalCode" })).ToJsonString());
+        Assert.Equal(2, Total(await FormsKit.List(officer, formId)));
+    }
+
+    [DbFact]
+    public async Task RestrictionsOfANewerVersionApplyToOlderRecords()
+    {
+        var admin = await Admin();
+        var (teller, tellerId) = await User("ver_teller");
+        var ws = await FormsKit.Workspace(admin, "versions-r");
+        const string v1 = """
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"nationalCode","key":"nationalCode","label":"کد ملی"},
+              {"type":"number","key":"salary","label":"حقوق"}],
+             "settings":{"titleTemplate":"{{name}} - {{nationalCode}}"}}
+            """;
+        var formId = await FormsKit.Form(admin, ws, "staff-r", v1);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), tellerId, BuiltinLevels.ContributeLevel.Id);
+        var rid = (await FormsKit.Create(admin, formId, new { name = "علی", nationalCode = "0499370899", salary = 100 }))["id"]!.GetValue<string>();
+        Assert.Equal(1, Total(await FormsKit.List(teller, formId, new { q = "0499370899" })));
+
+        // version 2 hides the salary from the teller and makes the national code sensitive
+        var v2 = JsonNode.Parse(v1)!.AsObject();
+        var fields = v2["components"]!.AsArray();
+        fields[1]!["sensitive"] = true;
+        fields[2]!["access"] = JsonNode.Parse($$"""{"hiddenFor":[{"type":"user","id":"{{tellerId}}","name":"t"}]}""");
+        var rev = (await admin.GetJson($"/api/forms/{formId}"))["draftRev"]!.GetValue<int>();
+        await admin.PutJson($"/api/forms/{formId}", new { schema = v2, rev });
+        await admin.PostJson($"/api/forms/{formId}/publish", new { });
+        await FormsKit.WaitJobs(app, "forms.retitle");
+
+        var view = await teller.GetJson($"/api/forms/{formId}/records/{rid}");
+        Assert.Equal(1, view["record"]!["formVersion"]!.GetValue<int>());
+        Assert.Null(view["record"]!["data"]!["salary"]);
+        Assert.Equal("hidden", view["fieldAccess"]!["salary"]!.GetValue<string>());
+        Assert.Equal("علی - ••••0899", view["record"]!["title"]!.GetValue<string>());
+        var listed = (await FormsKit.List(teller, formId))["items"]![0]!;
+        Assert.Null(listed["data"]!["salary"]);
+        Assert.DoesNotContain("0499370899", listed.ToJsonString());
+        Assert.Equal(0, Total(await FormsKit.List(teller, formId, new { q = "0499370899" })));
+        // nor can the teller change it
+        await Put(teller, formId, rid, new { salary = 5, name = "علی" });
+        Assert.Equal(100, (await Data(admin, formId, rid))["salary"]!.GetValue<long>());
+        var history = (await teller.GetJson($"/api/forms/{formId}/records/{rid}/history")).AsArray();
+        Assert.All(history, h => Assert.Null(h!["changes"]!["salary"]));
     }
 
     [DbFact]

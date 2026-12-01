@@ -141,6 +141,7 @@ public sealed class RecordStore(
         if (existing is not null && existing.Status != "draft" && status == "draft")
             throw ApiException.BadRequest("رکورد ثبت‌شده به پیش‌نویس برنمی‌گردد.");
 
+        var current = (await forms.Current(form, ct)).Parsed;
         Perm perms = Perms.All;
         if (!who.IsSystem) perms = await security.RecordPerms(who, form, existing?.SecurableId, ct);
         if (!options.SkipPermissionCheck && !who.IsSystem)
@@ -148,7 +149,6 @@ public sealed class RecordStore(
             if (existing is null) await security.DemandCreate(who, form, ct);
             else
             {
-                var current = (await forms.Current(form, ct)).Parsed;
                 if (!await security.Can(who, form, current, existing.Id, Perm.EditItems, tx, ct))
                     throw ApiException.Forbidden("اجازهٔ ویرایش این رکورد را ندارید.");
                 if (existing.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists))
@@ -156,7 +156,7 @@ public sealed class RecordStore(
             }
         }
         var canViewSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
-        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var states = RecordSecurity.MergeStates(options.FieldStates, fieldAccess);
 
         // ---- values: normalize what the person may change, keep the rest
@@ -223,12 +223,12 @@ public sealed class RecordStore(
             foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) final[f.Key] = number;
         if (mode == SaveMode.Check)
         {
-            var current = (await forms.Current(form, ct)).Parsed;
             var shown = RecordSecurity.ForReader(final, schema, current, canViewSensitive, fieldAccess, []);
             return new RecordSaveResult(existing?.Id ?? Guid.Empty, number, existing?.Version ?? 0, shown);
         }
-        var title = ValueText.Title(schema.Settings.TitleTemplate, schema, final, number);
-        var search = ValueText.Search(schema, final, number, title);
+        // a record of an older version: what the current version made sensitive or hidden stays out of title and search
+        var title = ValueText.Title(schema.Settings.TitleTemplate, schema, final, number, current);
+        var search = ValueText.Search(schema, final, number, title, current);
 
         // ---- write
         var id = existing?.Id ?? Guid.CreateVersion7();
@@ -676,7 +676,7 @@ public sealed class RecordStore(
         var current = (await forms.Current(form, ct)).Parsed;
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         var canSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
-        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var masked = new List<string>();
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, fieldAccess, masked);
         var deleted = row.DeletedAt is not null;
@@ -747,7 +747,7 @@ public sealed class RecordStore(
         if (!perms.Has(Perm.ViewVersions) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ دیدن تاریخچه را ندارید.");
         var current = (await forms.Current(form, ct)).Parsed;
         var canSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
-        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var items = await db.Rows("""
             select h.id, h.version, h.action, h.changes, h.changed_by, u.display_name as changed_by_name, h.changed_at
             from forms.record_history h left join iam.users u on u.id = h.changed_by
