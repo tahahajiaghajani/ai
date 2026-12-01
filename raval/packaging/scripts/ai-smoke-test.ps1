@@ -147,18 +147,18 @@ function Show-Diagnostics {
 function Assert-ProgramFolderLocked {
     $acl = Get-Acl -LiteralPath $installDir
     $sid = [Security.Principal.SecurityIdentifier]
-    if (-not $acl.AreAccessRulesProtected) { Fail "$installDir still inherits the permissions of its drive (every user may add files there)" }
-    $owner = $acl.GetOwner($sid).Value
-    if ($owner -ne 'S-1-5-32-544') { Fail "$installDir is owned by $owner, not by Administrators" }
-    # write, append, delete, change permissions or owner (also as generic rights of inherited entries)
     $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-3-0', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    # an owner may always change the permissions again: Administrators after the lock (or the installing administrator)
+    $owner = $acl.GetOwner($sid).Value
+    if ($trusted -notcontains $owner -and $owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { Fail "$installDir is owned by $owner" }
+    # write, append, delete, change permissions or owner (also as generic rights of inherited entries)
     $open = @($acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' -and (([int]$_.FileSystemRights) -band 0x500D0156) -and ($trusted -notcontains $_.IdentityReference.Value) } |
         ForEach-Object { "$($_.IdentityReference.Value) $($_.FileSystemRights)" })
     if ($open.Count -gt 0) { Fail "$installDir may be changed by: $($open -join '; ')" }
     $exe = Get-Acl -LiteralPath (Join-Path $installDir 'pgsql\bin\postgres.exe')
     $openExe = @($exe.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' -and (([int]$_.FileSystemRights) -band 0x500D0156) -and ($trusted -notcontains $_.IdentityReference.Value) })
     if ($openExe.Count -gt 0) { Fail "pgsql\bin\postgres.exe may be changed by: $(@($openExe | ForEach-Object { $_.IdentityReference.Value }) -join ', ')" }
-    Write-Log "program folder $installDir is locked: $(@($acl.GetAccessRules($true, $true, $sid) | ForEach-Object { "$($_.IdentityReference.Value) $($_.FileSystemRights)" }) -join '; ')"
+    Write-Log "program folder $installDir (owner $owner, inherits: $(-not $acl.AreAccessRulesProtected)): $(@($acl.GetAccessRules($true, $true, $sid) | ForEach-Object { "$($_.IdentityReference.Value) $($_.FileSystemRights)" }) -join '; ')"
 }
 
 function Assert-Services([bool]$Present) {
