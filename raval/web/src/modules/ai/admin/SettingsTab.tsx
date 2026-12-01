@@ -183,17 +183,20 @@ function PromptsCard() {
   const [edit, setEdit] = useState<PromptInfo | null>(null);
   const [text, setText] = useState("");
   const save = async () => {
+    const p = edit!;
     try {
-      await api.put(`/ai/admin/prompts/${edit!.key}`, { template: text });
+      await api.put(`/ai/admin/prompts/${p.key}`, { template: text });
       setEdit(null);
+      message.success(`«${p.title}» ذخیره شد.`);
       await qc.invalidateQueries({ queryKey: ["ai-prompts"] });
     } catch (e) {
       message.error(errorMessage(e));
     }
   };
-  const reset = async (key: string) => {
+  const reset = async (p: PromptInfo) => {
     try {
-      await api.del(`/ai/admin/prompts/${key}`);
+      await api.del(`/ai/admin/prompts/${p.key}`);
+      message.success(`«${p.title}» به متن پیش‌فرض بازگشت.`);
       await qc.invalidateQueries({ queryKey: ["ai-prompts"] });
     } catch (e) {
       message.error(errorMessage(e));
@@ -215,7 +218,7 @@ function PromptsCard() {
             render: (_, p) => (
               <Space size={4}>
                 <Button size="small" icon={<EditOutlined />} onClick={() => { setEdit(p); setText(p.override ?? p.default); }}>ویرایش</Button>
-                {p.override && <Button size="small" icon={<UndoOutlined />} onClick={() => reset(p.key)}>بازگشت به پیش‌فرض</Button>}
+                {p.override && <Button size="small" icon={<UndoOutlined />} onClick={() => reset(p)}>بازگشت به پیش‌فرض</Button>}
               </Space>
             ),
           },
