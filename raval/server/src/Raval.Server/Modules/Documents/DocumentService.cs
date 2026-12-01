@@ -588,10 +588,17 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             case "number" or "currency" or "percent" or "rating" or "slider":
                 return ConditionEvaluator.Num(raw) is { } n ? (JsonValue.Create(n), null) : (null, "عدد معتبر نیست.");
-            case "date" or "datetime":
+            case "date":
             {
-                if (Jalali.TryParse(str, out var j)) return (JsonValue.Create(col.Type == "date" ? j.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") : j.ToString("O")), null);
-                return DateTime.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var g)
+                // as JalaliDateInput keeps it: the Gregorian day "yyyy-mm-dd" (Jalali «۱۴۰۵/۰۱/۰۱» accepted too)
+                if (Jalali.TryParse(str, out var j) && !str.Contains('T')) return (JsonValue.Create(Jalali.ToTehran(j).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), null);
+                return DateTime.TryParse(PersianText.ToLatinDigits(str), CultureInfo.InvariantCulture, DateTimeStyles.None, out var g)
+                    ? (JsonValue.Create(g.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), null) : (null, "تاریخ معتبر نیست.");
+            }
+            case "datetime":
+            {
+                if (Jalali.TryParse(str, out var j) && !str.Contains('T')) return (JsonValue.Create(j.ToString("O")), null);
+                return DateTime.TryParse(PersianText.ToLatinDigits(str), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var g)
                     ? (JsonValue.Create(g.ToString("O")), null) : (null, "تاریخ معتبر نیست.");
             }
             case "time":
@@ -608,12 +615,12 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                 return (new JsonArray(list.Distinct().Select(v => (JsonNode?)JsonValue.Create(v)).ToArray()), null);
             }
             case "user" or "group" or "orgUnit":
-                return Guid.TryParse(str, out var g2) ? (JsonValue.Create(g2.ToString()), null) : (null, "شناسه معتبر نیست.");
+                return Principal(raw, col.Type) is { } one ? (one, null) : (null, "شناسه معتبر نیست.");
             case "users":
             {
-                var list = raw is JsonArray arr ? arr.Select(x => ConditionEvaluator.Str(x)).ToList() : [str];
-                if (list.Any(v => !Guid.TryParse(v, out _))) return (null, "شناسه معتبر نیست.");
-                return (new JsonArray(list.Distinct().Select(v => (JsonNode?)JsonValue.Create(v)).ToArray()), null);
+                var items = (raw is JsonArray arr ? arr.ToList() : [raw]).Select(x => Principal(x, "user")).ToList();
+                if (items.Any(x => x is null)) return (null, "شناسه معتبر نیست.");
+                return (new JsonArray(items.DistinctBy(x => x!["id"]!.GetValue<string>()).Select(x => (JsonNode?)x).ToArray()), null);
             }
             case "email":
                 return str.Contains('@') && str.Length <= 200 ? (JsonValue.Create(str), null) : (null, "ایمیل معتبر نیست.");
@@ -632,6 +639,21 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             default:
                 return str.Length > 4000 ? (null, "متن بیش از حد طولانی است.") : (JsonValue.Create(str), null);
         }
+    }
+
+    /// <summary>A person/group/unit value as the form renderer's PrincipalPicker keeps it ({type, id, name}); a bare id is accepted.</summary>
+    private static JsonObject? Principal(JsonNode? raw, string columnType)
+    {
+        var type = columnType switch { "group" => "group", "orgUnit" => "org_unit", _ => "user" };
+        string? id = raw is JsonObject o ? o["id"]?.ToString() : ConditionEvaluator.Str(raw);
+        if (!Guid.TryParse(id, out var g)) return null;
+        return new JsonObject
+        {
+            ["type"] = type,
+            ["id"] = g.ToString(),
+            ["name"] = raw is JsonObject o2 ? o2["name"]?.ToString() ?? "" : "",
+            ["detail"] = raw is JsonObject o3 ? o3["detail"]?.ToString() : null,
+        };
     }
 
     // ------------------------------------------------------------------------------------------ lists

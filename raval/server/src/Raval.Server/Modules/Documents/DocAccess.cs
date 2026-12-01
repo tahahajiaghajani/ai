@@ -168,10 +168,20 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         "extension" => ("d.extension", FieldKind.Text),
         "size" => ("d.size", FieldKind.Number),
         "folderId" => ("d.folder_id", FieldKind.Uuid),
-        _ => s.Columns.FirstOrDefault(c => c.Key == name) is { } col
-            ? (ConditionSql.JsonField("d.metadata", col.Key, KindOf(col.Type)), KindOf(col.Type))
-            : null,
+        _ => s.Columns.FirstOrDefault(c => c.Key == name) is { } col ? ColumnSql(col) : null,
     };
+
+    /// <summary>A metadata column in SQL; people/groups/units are stored as {type, id, name} objects (PrincipalPicker).</summary>
+    private static (string Sql, FieldKind Kind) ColumnSql(ColumnDef col)
+    {
+        var k = "'" + col.Key.Replace("'", "''") + "'";
+        return col.Type switch
+        {
+            "user" or "group" or "orgUnit" => ($"core.try_uuid(d.metadata->{k}->>'id')", FieldKind.Uuid),
+            "users" => ($"array(select core.try_uuid(e->>'id') from jsonb_array_elements(case when jsonb_typeof(d.metadata->{k}) = 'array' then d.metadata->{k} else '[]'::jsonb end) e)", FieldKind.UuidArray),
+            _ => (ConditionSql.JsonField("d.metadata", col.Key, KindOf(col.Type)), KindOf(col.Type)),
+        };
+    }
 
     public static FieldKind KindOf(string type) => type switch
     {
@@ -199,7 +209,12 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         "extension" => d.Extension,
         "size" => d.Size,
         "folderId" => d.FolderId?.ToString(),
-        _ => d.Metadata?[name]?.DeepClone(),
+        _ => d.Metadata?[name] switch
+        {
+            JsonObject o when o["id"] is not null => o["id"]!.DeepClone(),
+            JsonArray a when a.All(x => x is JsonObject { } xo && xo["id"] is not null) => new JsonArray(a.Select(x => x!["id"]!.DeepClone()).ToArray()),
+            var v => v?.DeepClone(),
+        },
     };
 
     // ------------------------------------------------------------------------------------------ single items
