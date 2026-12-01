@@ -189,8 +189,14 @@ public static class ServerHost
         return app;
     }
 
+    /// <summary>The HTTPS certificate among the keyed services.</summary>
+    internal const string CertificateKey = "raval.https-certificate";
+
     private static void ConfigureKestrel(WebApplicationBuilder builder, RavalOptions options)
     {
+        // owned by the host, which disposes it when the service stops: disposing deletes the copy of the private key
+        // that MachineKeySet puts into the machine key store, otherwise one more stays there after every start
+        if (options.Server.HttpsPort > 0) builder.Services.AddKeyedSingleton(CertificateKey, (_, _) => LoadCertificate(options));
         builder.WebHost.ConfigureKestrel(k =>
         {
             k.AddServerHeader = false;
@@ -206,7 +212,7 @@ public static class ServerHost
             if (options.Server.HttpPort > 0) Listen(options.Server.HttpPort);
             if (options.Server.HttpsPort > 0)
             {
-                var cert = LoadCertificate(options);
+                var cert = k.ApplicationServices.GetRequiredKeyedService<X509Certificate2>(CertificateKey);
                 Listen(options.Server.HttpsPort, o =>
                 {
                     o.Protocols = HttpProtocols.Http1AndHttp2;

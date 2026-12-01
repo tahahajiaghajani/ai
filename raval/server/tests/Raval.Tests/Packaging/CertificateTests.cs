@@ -46,7 +46,7 @@ public class CertificateTests
             using var back = TlsCertificates.LoadForCheck(pfx, "pfx-password-123");
             Assert.Equal(cert.Thumbprint, back.Thumbprint);
             Assert.True(back.HasPrivateKey);
-            // the server loads it the way ServerHost does
+            // a key that is not stored loads too (ServerHost uses MachineKeySet: Schannel on Windows needs a stored key)
             using var served = X509CertificateLoader.LoadPkcs12FromFile(pfx, "pfx-password-123", X509KeyStorageFlags.EphemeralKeySet);
             Assert.True(served.HasPrivateKey);
             var e = Assert.Throws<SetupException>(() => TlsCertificates.LoadForCheck(pfx, "wrong"));
