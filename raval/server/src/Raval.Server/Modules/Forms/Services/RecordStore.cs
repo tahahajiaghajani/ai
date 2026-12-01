@@ -133,9 +133,11 @@ public sealed class RecordStore(
             version = existing.FormVersion;
         }
         var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
-        // only the system's own data (service tasks, scripts) writes hidden fields and attaches files others uploaded;
-        // SkipPermissionCheck says the engine authorised a person to write this record, the data is still theirs
+        // only the system's own data (service tasks, scripts) writes hidden fields: SkipPermissionCheck says the engine
+        // authorised a person to write this record, the data is still theirs. Files others uploaded may still be attached
+        // in the engine's saves (a task form shows the case's files from the process variables).
         var trusted = who.IsSystem;
+        var engine = who.IsSystem || options.SkipPermissionCheck;
 
         var status = options.Status is "draft" or "submitted" or "archived" ? options.Status : "submitted";
         if (existing is not null && existing.Status != "draft" && status == "draft")
@@ -208,7 +210,7 @@ public sealed class RecordStore(
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
-        await ResolveReferences(tx, who, trusted, schema, final, existing?.Id, changedKeys, errors, ct);
+        await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct);
         if (status != "draft")
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
         // a check does not answer for sensitive values the person may not read (no silent oracle on them)
