@@ -190,7 +190,12 @@ public sealed class RequestGuardMiddleware(RequestDelegate next)
         if (path.StartsWithSegments("/api"))
         {
             var safe = HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method) || HttpMethods.IsOptions(ctx.Request.Method);
-            var bearer = ctx.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal);
+            // exempt: a request its API token authenticated (no cookie involved), or one carrying a token that
+            // authenticated nobody (it is refused as not signed in). A cookie session needs the header whatever
+            // Authorization says: the handler falls back to the cookie for a value that is not an API token.
+            var bearer = who.User is { } signedIn
+                ? signedIn.SessionId.StartsWith("api:", StringComparison.Ordinal)
+                : ctx.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal);
             if (!safe && !bearer && !ctx.Request.Headers.ContainsKey(AppInfo.CsrfHeader))
             {
                 ctx.Response.StatusCode = 403;
