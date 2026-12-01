@@ -256,23 +256,30 @@ export function DashboardPage() {
 }
 
 function AddWidget({ open, onClose, reports, onAdd }: { open: boolean; onClose: () => void; reports: { value: string; label: string }[]; onAdd: (w: Widget) => void }) {
+  return (
+    <Modal title="افزودن بخش" open={open} onCancel={onClose} footer={null} destroyOnHidden>
+      {/* the form lives as long as the dialog is open: the previous widget's title and report never carry over */}
+      <AddWidgetForm reports={reports} onAdd={onAdd} />
+    </Modal>
+  );
+}
+
+function AddWidgetForm({ reports, onAdd }: { reports: { value: string; label: string }[]; onAdd: (w: Widget) => void }) {
   const [form] = Form.useForm();
   const type = Form.useWatch("type", form);
   return (
-    <Modal title="افزودن بخش" open={open} onCancel={onClose} footer={null} destroyOnHidden>
-      <Form form={form} layout="vertical" initialValues={{ type: "report", span: 12 }}
-        onFinish={(v) => onAdd({ id: Math.random().toString(36).slice(2, 10), type: v.type, reportId: v.reportId, span: v.span, title: v.title || null, text: v.text || null })}>
-        <Form.Item name="type" label="نوع"><Segmented options={WIDGET_TYPES} /></Form.Item>
-        {type !== "text" && (
-          <Form.Item name="reportId" label="گزارش" rules={[{ required: true }]} extra={reports.length === 0 ? "ابتدا در «گزارش‌ساز هوشمند» گزارشی بسازید و در همین فضای کاری ذخیره کنید." : undefined}>
-            <Select showSearch optionFilterProp="label" options={reports} />
-          </Form.Item>
-        )}
-        {type === "text" && <Form.Item name="text" label="متن" rules={[{ required: true }]}><Input.TextArea rows={4} /></Form.Item>}
-        <Form.Item name="title" label="عنوان (اختیاری)"><Input /></Form.Item>
-        <Form.Item name="span" label="پهنا"><Select options={SPANS} /></Form.Item>
-        <Button type="primary" htmlType="submit" block>افزودن</Button>
-      </Form>
-    </Modal>
+    <Form form={form} layout="vertical" initialValues={{ type: "report", span: 12 }}
+      onFinish={(v) => onAdd({ id: Math.random().toString(36).slice(2, 10), type: v.type, reportId: v.reportId, span: v.span, title: v.title || null, text: v.text || null })}>
+      <Form.Item name="type" label="نوع"><Segmented options={WIDGET_TYPES} /></Form.Item>
+      {type !== "text" && (
+        <Form.Item name="reportId" label="گزارش" rules={[{ required: true }]} extra={reports.length === 0 ? "ابتدا در «گزارش‌ساز هوشمند» گزارشی بسازید و در همین فضای کاری ذخیره کنید." : undefined}>
+          <Select showSearch optionFilterProp="label" options={reports} />
+        </Form.Item>
+      )}
+      {type === "text" && <Form.Item name="text" label="متن" rules={[{ required: true }]}><Input.TextArea rows={4} /></Form.Item>}
+      <Form.Item name="title" label="عنوان (اختیاری)"><Input /></Form.Item>
+      <Form.Item name="span" label="پهنا"><Select options={SPANS} /></Form.Item>
+      <Button type="primary" htmlType="submit" block>افزودن</Button>
+    </Form>
   );
 }

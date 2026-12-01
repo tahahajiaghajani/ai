@@ -72,3 +72,42 @@ describe("a scheduled delivery's link", () => {
     await page.unmount();
   });
 });
+
+describe("«افزودن بخش»", () => {
+  it("starts empty every time: a widget without a title does not take the previous one's", async () => {
+    const calls = fakeApi({
+      "GET /dashboards/d1": () => dashboard(),
+      "POST /dashboards/d1/run": () => ({ id: "d1", widgets: [] }),
+      "GET /reports": () => [
+        { id: "r1", title: "میانگین مبلغ ۳۰ روز اخیر", securableId: "x1", source: "manual", updatedAt: "2026-11-20T08:00:00Z", permissions: [] },
+        { id: "r2", title: "سهم انواع وام از مبلغ", securableId: "x2", source: "manual", updatedAt: "2026-11-20T08:00:00Z", permissions: [] },
+      ],
+      "PUT /dashboards/d1": () => ({ ok: true }),
+    });
+    const page = await renderRoutes(routes, "/dashboards/d1?edit=1");
+    await waitFor(() => !!page.div.querySelector("button") && page.div.textContent!.includes("افزودن بخش"), "the editor");
+    // the dialog's form, while it is shown (a closed dialog keeps no content: destroyOnHidden)
+    const dialog = () => document.querySelector<HTMLElement>(".ant-modal .ant-form");
+
+    const add = async (report: string, title?: string) => {
+      await click(button(page.div, "افزودن بخش"));
+      await waitFor(() => !!dialog(), "the dialog");
+      const titleInput = dialog()!.querySelector<HTMLInputElement>("input#title")!;
+      expect(titleInput.value).toBe(""); // nothing left from the widget added before
+      const reportSelect = dialog()!.querySelector(".ant-form-item .ant-select")!;
+      expect(reportSelect.textContent).not.toContain("میانگین");
+      await pick(reportSelect, report);
+      if (title) await act(async () => typeInto(titleInput, title));
+      await click(button(dialog()!, "افزودن"));
+      await waitFor(() => !dialog(), "the dialog closing");
+    };
+    await add("میانگین مبلغ ۳۰ روز اخیر", "میانگین مبلغ");
+    await add("سهم انواع وام از مبلغ");
+
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    const layout = calls.find((c) => c.method === "PUT")!.body.layout;
+    expect(layout.map((w: any) => [w.reportId, w.title])).toEqual([["r1", "میانگین مبلغ"], ["r2", null]]);
+    await page.unmount();
+  });
+});
