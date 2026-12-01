@@ -334,6 +334,45 @@ public class ReportPureTests
     }
 
     [Fact]
+    public void NarrativesNeverAverageAveragesOrReadEmptyMonthsAsZero()
+    {
+        // average duration by month and unit: a month's value is not the mean of its units' means (1 case of 100h, 99 of 1h)
+        var cols = new List<ResultColumn>
+        {
+            new() { Key = "d0", Label = "ماه", Role = "dimension", Bucket = "jalali_month" },
+            new() { Key = "d1", Label = "واحد", Role = "dimension" },
+            new() { Key = "m0", Label = "میانگین مدت پرونده", Role = "measure", Agg = "avg", Format = "hours", Type = "number" },
+        };
+        JsonObject Row(int month, string unit, double? hours) => new()
+        {
+            ["d0"] = $"1405-{month:00}", ["d0Label"] = Buckets.KeyLabel("jalali_month", $"1405-{month:00}"), ["d1"] = unit, ["d1Label"] = unit, ["m0"] = hours,
+        };
+        var byUnit = new QueryResult
+        {
+            Dataset = "instances", DatasetLabel = "پرونده‌ها", Noun = "پرونده", Columns = cols, AsOf = Now,
+            Rows = [Row(1, "الف", 100), Row(1, "ب", 1), Row(1, "ج", null), Row(2, "الف", 2), Row(2, "ب", 4), Row(3, "الف", 3), Row(3, "ب", 5)],
+            Totals = new JsonObject { ["m0"] = 2.1 },
+        };
+        var spec = new QuerySpec
+        {
+            Dataset = "instances", Measures = [new() { Agg = "avg", Field = "durationHours" }],
+            Dimensions = [new() { Field = "startedAt", Bucket = "jalali_month" }, new() { Field = "orgUnit" }],
+        };
+        var facts = Narrative.Facts(byUnit, spec);
+        Assert.DoesNotContain(facts, f => f.Kind is "change" or "trend" or "last" or "partial");
+        Assert.DoesNotContain(facts, f => f.Text.Contains("۳۳٫۷") || f.Text.Contains("۳٫۷ ساعت")); // (100 + 1 + 0) / 3, (2 + 4 + 3 + 5) / 4 …
+        Assert.Contains(facts, f => f.Kind == "max" && f.Text.Contains("«فروردین ۱۴۰۵ / الف»") && f.Text.Contains("۴٫۲ روز"));
+        Assert.Contains(facts, f => f.Kind == "total" && f.Text.Contains("۲٫۱ ساعت"));
+
+        // one dimension: a month without cases has no average, not an average of zero
+        var monthly = Result("jalali_month", [("1405-01", "فروردین ۱۴۰۵", 10), ("1405-02", "اردیبهشت ۱۴۰۵", 12), ("1405-03", "خرداد ۱۴۰۵", 14)], "avg", "hours", 12);
+        monthly.Rows.Add(new JsonObject { ["d0"] = "1405-04", ["d0Label"] = "تیر ۱۴۰۵", ["m0"] = null });
+        var mf = Narrative.Facts(monthly, new QuerySpec { Dataset = "x", Measures = [new() { Agg = "avg", Field = "durationHours" }], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.Contains(mf, f => f.Kind == "change" && f.Text.Contains("خرداد ۱۴۰۵") && f.Text.Contains("افزایش"));
+        Assert.DoesNotContain(mf, f => f.Text.Contains("کاهش") || f.Text.Contains("تیر"));
+    }
+
+    [Fact]
     public async Task PolishFallsBackWhenTheModelInventsNumbers()
     {
         var cats = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 250)]);
