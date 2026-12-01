@@ -6,8 +6,9 @@ namespace Raval.Tests.Infrastructure;
 
 /// <summary>
 /// Deterministic AI for tests. Chat answers come from <see cref="Responder"/> (default: echoes the last user
-/// message, or "{}" when a JSON schema is requested); embeddings are hashed bag-of-words vectors (64 dims), so
-/// texts sharing words are close.
+/// message, or "{}" when a JSON schema is requested), with reasoning hidden as the real gateway hides it
+/// (<c>ThinkFilter</c> of AiExecutor); embeddings are hashed bag-of-words vectors (64 dims), so texts sharing words
+/// are close.
 /// </summary>
 public sealed class FakeAiGateway : IAiGateway
 {
@@ -23,6 +24,7 @@ public sealed class FakeAiGateway : IAiGateway
         if (!Available) throw new AiUnavailableException();
         lock (Requests) Requests.Add(request);
         var text = Responder?.Invoke(request) ?? (request.JsonSchema is not null ? "{}" : request.Messages.LastOrDefault(m => m.Role == "user")?.Content ?? "");
+        text = Raval.Modules.Ai.Providers.ThinkFilter.Strip(text);
         return Task.FromResult(new ChatResult(text, 10, text.Length / 4, "fake", "fake", TimeSpan.Zero, TimeSpan.FromMilliseconds(1)));
     }
 

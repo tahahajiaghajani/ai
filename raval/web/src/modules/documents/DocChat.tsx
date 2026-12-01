@@ -64,6 +64,7 @@ export function CitationList({ citations, onOpen }: { citations: Citation[]; onO
             <Typography.Text strong>{c.title}</Typography.Text>
             {c.page ? <span className="muted">صفحهٔ {faNum(c.page)}{c.pageEnd && c.pageEnd !== c.page ? `–${faNum(c.pageEnd)}` : ""}</span> : null}
             {c.heading ? <span className="muted">— {c.heading}</span> : null}
+            {c.matched ? <Tooltip title="مدل شمارهٔ منبع را ننوشت؛ این منبع با مقایسهٔ متن پاسخ پیدا شد."><Tag>منبع مرتبط</Tag></Tooltip> : null}
           </Space>
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{c.snippet}</div>
         </div>

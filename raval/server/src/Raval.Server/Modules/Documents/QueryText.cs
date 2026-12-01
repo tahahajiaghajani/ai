@@ -132,6 +132,35 @@ public static partial class QueryText
             return valid.Count == 0 ? "" : string.Concat(valid.Select(n => $"[{n}]"));
         });
 
+    [GeneratedRegex(@"[.!?؟؛;\n]+")] private static partial Regex SentenceEnd();
+
+    /// <summary>
+    /// Sources an answer rests on when the model wrote no citation markers (small local models often answer from the
+    /// sources without them): for each sentence with at least three significant words, the passage that holds the most
+    /// of them (stems, numbers exact), if it holds at least <paramref name="min"/> of them. 1-based source numbers in
+    /// order of first match. Deterministic and local: only what the passages literally support is attributed.
+    /// </summary>
+    public static List<int> MatchSources(string answer, IReadOnlyList<string> passages, double min = 0.6)
+    {
+        var result = new List<int>();
+        if (passages.Count == 0 || string.IsNullOrWhiteSpace(answer)) return result;
+        var normalized = passages.Select(p => DocText.IndexNormalize(p)).ToList();
+        foreach (var sentence in SentenceEnd().Split(answer))
+        {
+            var terms = Terms(sentence);
+            if (terms.Count < 3) continue;
+            var best = -1;
+            var bestCoverage = 0.0;
+            for (var i = 0; i < normalized.Count; i++)
+            {
+                var c = Coverage(terms, normalized[i]);
+                if (c > bestCoverage) { bestCoverage = c; best = i; }
+            }
+            if (best >= 0 && bestCoverage >= min && !result.Contains(best + 1)) result.Add(best + 1);
+        }
+        return result;
+    }
+
     public const string NotFound = "پاسخ در اسناد پیدا نشد";
 
     /// <summary>The model said the sources do not contain the answer.</summary>

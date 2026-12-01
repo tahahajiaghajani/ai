@@ -175,8 +175,16 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         if (mode == "ai")
         {
             text = QueryText.CleanCitations(text, sources.Count);
-            if (QueryText.SaysNotFound(text) && QueryText.Citations(text).Count == 0) { mode = "not_found"; citations = []; }
-            else citations = QueryText.Citations(text).Select(n => Citation(sources[n - 1])).ToList();
+            var cited = QueryText.Citations(text);
+            if (QueryText.SaysNotFound(text) && cited.Count == 0) { mode = "not_found"; citations = []; }
+            else if (cited.Count > 0) citations = cited.Select(n => Citation(sources[n - 1])).ToList();
+            else
+            {
+                // no markers (common with small local models): the passages that literally hold the answer's sentences,
+                // flagged so the page shows them as related sources rather than the model's own citations
+                citations = QueryText.MatchSources(text, sources.Select(x => x.P.Content).ToList())
+                    .Select(n => { var c = Citation(sources[n - 1]); c["matched"] = true; return c; }).ToList();
+            }
         }
         else if (mode == "search") citations = sources.Select(Citation).ToList();
         else citations = [];

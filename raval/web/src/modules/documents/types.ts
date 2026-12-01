@@ -143,6 +143,8 @@ export interface Citation {
   pageEnd?: number | null;
   heading?: string | null;
   snippet: string;
+  /** found by matching the answer's sentences to the passages (the model wrote no «[n]» marker) */
+  matched?: boolean;
 }
 
 export interface ChatMessage {
