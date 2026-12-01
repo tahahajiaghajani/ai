@@ -261,6 +261,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 | «port ... is already in use» | درگاهی که صریحاً داده شده اشغال است؛ برنامهٔ اشغال‌کننده را پیدا کنید (`netstat -ano \| findstr :443`) یا `auto` بدهید. |
 | سرویس `RavalDB` اجرا نمی‌شود | آخرین فایل `<data>\db\log\postgresql-*.log` و Event Viewer (Application، منبع PostgreSQL). کمبود فضای دیسک، ضدویروس و تغییر دستی `raval-local.conf` شایع‌ترین علت‌ها هستند. |
 | سرویس `Raval` اجرا نمی‌شود | `<data>\logs\raval-<تاریخ>.log` و Event Viewer؛ `raval status`. |
+| پوشهٔ داده‌ها جابه‌جا شده یا حرف درایوش عوض شده | `raval setup --data-dir E:\RavalData` (یا نصب‌کننده با `/DATADIR`) را اجرا کنید: پایگاه داده (`db`) همراه پوشه پیدا و سرویس‌ها به آن متصل می‌شوند. اگر پوشهٔ `db` همراهش نباشد، setup متوقف می‌شود و هرگز پایگاه دادهٔ خالی به جای آن نمی‌سازد. |
 | «marked for deletion» هنگام نصب دوباره | پنجرهٔ Services (services.msc) را ببندید یا سرور را دوباره راه‌اندازی کنید و دوباره نصب کنید. |
 | هشدار گواهی در مرورگر | گواهی خودامضا: `raval.cer` را با GPO توزیع کنید؛ یا گواهی بانک را نصب کنید (بخش ۵). نام واردشده در مرورگر باید در گواهی باشد. |
 | هوش مصنوعی در دسترس نیست | `raval models list` (مدل فعال برای نقش `chat` و `embed`)، صفحهٔ «مدیریت ← هوش مصنوعی» و گزارش‌های `llama-*.log` در پوشهٔ logs. |

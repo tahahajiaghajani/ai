@@ -259,7 +259,8 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             Profile = o.Profile,
             Ai = o.Ai,
             PgBinDir = Windows ? Path.Combine(_installDir, _names.PgsqlFolder, "bin") : null,
-            PgDataDir = Windows && string.IsNullOrWhiteSpace(_existing?.Db.PgDataDir) ? Path.Combine(_dataDir, "db") : null,
+            // raval.json stores it as an absolute path: a data folder now elsewhere takes its cluster along
+            PgDataDir = Windows ? ConfigMerge.ClusterDir(_existing?.Db.PgDataDir, _existing?.DataDir, _dataDir) : null,
             LlamaDir = Windows ? Path.Combine(_installDir, _names.LlamaFolder) : null,
             DbHost = Windows ? "127.0.0.1" : o.DbHost,
             DbName = o.Dev ? o.DbName : null,
@@ -270,6 +271,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         };
         _cfg = ConfigMerge.Apply(_existing, input, _names, NewPassword, SecretProtector.NewKey);
         if (Windows) ConfigMerge.EnsureAdmin(_cfg, _names, NewPassword);
+        if (Windows && _existing is not null) CheckExistingCluster();
         log.Secret(_cfg.Security.MasterKey);
         log.Secret(_cfg.Db.Password);
         log.Secret(ConfigMerge.Reveal(_cfg, _cfg.Db.AdminPassword));
@@ -278,6 +280,18 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         var gpus = _hw.Gpus.Count == 0 ? "no NVIDIA GPU found" : string.Join(", ", _hw.Gpus.Select(g => $"{g.Name} {g.TotalMb} MB"));
         log.Info($"hardware: {_hw.TotalRamMb} MB memory, {_hw.LogicalCores} logical / {_hw.PhysicalCores} physical cores, {gpus}; " +
                  $"profile {_profile.Tier} (database pool {_profile.DbPoolSize}, AI slots {_profile.AiSlots}, model tier {_profile.ModelTier}); local AI {_cfg.Ai.Runtime}");
+    }
+
+    /// <summary>An existing installation's database cluster (raval.json's db.pgDataDir) is never replaced by an empty
+    /// new one: when it is missing from a data folder that came from elsewhere, or from a place outside the data
+    /// folder, setup stops before raval.json is rewritten, so every run stops until the cluster is back.</summary>
+    private void CheckExistingCluster()
+    {
+        var db = _cfg.Db.PgDataDir!;
+        if (_existing!.Db.PgDataDir is { Length: > 0 } was && !was.Equals(db, StringComparison.OrdinalIgnoreCase))
+            log.Info($"{ConfigFile} was written for the data folder {_existing.DataDir}: the database cluster is now {db} (was {was})");
+        if (ConfigMerge.MissingClusterProblem(_existing.DataDir, _dataDir, db, PgServer.ClusterMajor(db) is not null) is { } problem)
+            throw new SetupException($"{ConfigFile} {problem}");
     }
 
     private void Save()

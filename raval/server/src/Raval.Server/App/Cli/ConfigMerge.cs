@@ -94,6 +94,44 @@ internal static class ConfigMerge
         return o;
     }
 
+    /// <summary>
+    /// The PostgreSQL cluster of this run (Windows): &lt;data&gt;\db on a first installation; on an upgrade the folder
+    /// raval.json names (<paramref name="storedCluster"/>, an absolute path) - moved along when it lay inside the data
+    /// folder raval.json was written for (<paramref name="storedDataDir"/>) and that folder is now elsewhere (copied,
+    /// moved, or a volume mounted under another drive letter). A cluster placed outside the data folder stays.
+    /// </summary>
+    public static string ClusterDir(string? storedCluster, string? storedDataDir, string dataDir)
+    {
+        if (string.IsNullOrWhiteSpace(storedCluster)) return Path.Combine(dataDir, "db");
+        if (string.IsNullOrWhiteSpace(storedDataDir) || !IsInside(storedCluster, storedDataDir)) return storedCluster;
+        return Path.Combine(dataDir, Path.GetRelativePath(storedDataDir, storedCluster));
+    }
+
+    /// <summary>
+    /// Why setup must stop instead of creating an empty cluster for an existing raval.json, or null: the cluster it
+    /// names is missing although the data folder came from elsewhere (<paramref name="writtenFor"/>, raval.json's
+    /// dataDir, differs) or the cluster lies outside the data folder. A missing &lt;data&gt;\db of the same folder is
+    /// an earlier setup that stopped before initdb, which may go on.
+    /// </summary>
+    public static string? MissingClusterProblem(string? writtenFor, string dataDir, string cluster, bool clusterExists)
+    {
+        if (clusterExists) return null;
+        var movedFrom = !string.IsNullOrWhiteSpace(writtenFor) && !InstallPaths.Normalize(writtenFor).Equals(InstallPaths.Normalize(dataDir),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ? writtenFor : null;
+        if (movedFrom is null && IsInside(cluster, dataDir)) return null;
+        return $"{(movedFrom is null ? "" : $"was written for the data folder {movedFrom} and ")}names the database cluster {cluster}, which holds no " +
+               "PostgreSQL cluster (PG_VERSION is missing): bring the cluster (or its volume) back there, or set db.pgDataDir in raval.json to the folder " +
+               $"that holds it, and run setup again. To start over with an empty database, move raval.json (and its master key) out of {dataDir} first.";
+    }
+
+    /// <summary><paramref name="path"/> lies below <paramref name="folder"/> (not the folder itself; case-insensitive on Windows).</summary>
+    public static bool IsInside(string path, string folder)
+    {
+        var relative = Path.GetRelativePath(folder, path);
+        return relative != "." && !Path.IsPathRooted(relative) && relative != ".." &&
+               !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !relative.StartsWith("../", StringComparison.Ordinal);
+    }
+
     /// <summary>What the installer's wizard shows on the next upgrade or reinstallation (HKLM\SOFTWARE\Raval, written by
     /// every `raval setup`): host, ports and the hardware and AI profile as the wizard names it (auto, laptop, server,
     /// off). The installer passes a value back to setup only when it is changed there, so raval.json stays the truth.</summary>

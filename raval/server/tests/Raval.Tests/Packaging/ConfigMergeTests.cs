@@ -136,6 +136,49 @@ public class ConfigMergeTests
     }
 
     [Fact]
+    public void The_database_cluster_moves_with_a_moved_data_folder()
+    {
+        var root = Path.GetTempPath();
+        var oldData = Path.Combine(root, "D-RavalData");
+        var newData = Path.Combine(root, "E-RavalData");
+        // a first installation: <data>\db
+        Assert.Equal(Path.Combine(newData, "db"), ConfigMerge.ClusterDir(null, null, newData));
+        // an upgrade in place keeps it
+        Assert.Equal(Path.Combine(oldData, "db"), ConfigMerge.ClusterDir(Path.Combine(oldData, "db"), oldData, oldData));
+        // the same data folder at another path (moved, copied, a SAN volume under another drive letter): raval.json's
+        // absolute cluster path follows it instead of pointing at the old place (where setup ran initdb for an empty
+        // database, or kept serving the old copy)
+        Assert.Equal(Path.Combine(newData, "db"), ConfigMerge.ClusterDir(Path.Combine(oldData, "db"), oldData, newData));
+        Assert.Equal(Path.Combine(newData, "pg", "17"), ConfigMerge.ClusterDir(Path.Combine(oldData, "pg", "17"), oldData, newData));
+        // a cluster raval.json places outside the data folder stays where it is
+        var elsewhere = Path.Combine(root, "F-pgdata");
+        Assert.Equal(elsewhere, ConfigMerge.ClusterDir(elsewhere, oldData, newData));
+        Assert.Equal(elsewhere, ConfigMerge.ClusterDir(elsewhere, null, newData));
+        Assert.Equal(Path.Combine(root, "D-RavalData-db"), ConfigMerge.ClusterDir(Path.Combine(root, "D-RavalData-db"), oldData, newData));
+
+        Assert.True(ConfigMerge.IsInside(Path.Combine(newData, "db"), newData));
+        Assert.False(ConfigMerge.IsInside(newData, newData));
+        Assert.False(ConfigMerge.IsInside(elsewhere, newData));
+        Assert.False(ConfigMerge.IsInside(newData + "-db", newData));
+    }
+
+    [Fact]
+    public void An_existing_installations_missing_cluster_is_never_replaced_by_an_empty_one()
+    {
+        var root = Path.GetTempPath();
+        var oldData = Path.Combine(root, "D-RavalData");
+        var newData = Path.Combine(root, "E-RavalData");
+        // there: nothing to say
+        Assert.Null(ConfigMerge.MissingClusterProblem(oldData, newData, Path.Combine(newData, "db"), clusterExists: true));
+        // the same folder, <data>\db missing: an earlier setup stopped before initdb - it may go on
+        Assert.Null(ConfigMerge.MissingClusterProblem(newData, newData, Path.Combine(newData, "db"), clusterExists: false));
+        // the data folder came from elsewhere without its cluster: stop (an empty database would replace the bank's)
+        Assert.Contains($"was written for the data folder {oldData}", ConfigMerge.MissingClusterProblem(oldData, newData, Path.Combine(newData, "db"), clusterExists: false));
+        // a cluster placed outside the data folder that is gone (a volume not mounted): stop
+        Assert.Contains("PG_VERSION is missing", ConfigMerge.MissingClusterProblem(newData, newData, Path.Combine(root, "F-pgdata"), clusterExists: false));
+    }
+
+    [Fact]
     public void The_installer_is_told_the_installation_values()
     {
         // HKLM\SOFTWARE\Raval: the installer's wizard shows these on an upgrade (and passes only what is changed there)
