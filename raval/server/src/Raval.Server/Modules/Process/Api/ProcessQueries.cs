@@ -480,9 +480,10 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 readOnly = !holder || task.Status != "open", available = schema is not null || Forms is null,
             };
         }
-        var hasPrevious = holder && await db.Scalar<bool>("""
-            select exists(select 1 from bpm.tasks where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and id <> @t and created_at <= @c)
-            """, new { i = inst.Id, t = task.Id, c = task.CreatedAt }, ct);
+        // the same previous step the engine would return to, offered only when returning there cannot strand the case
+        var previous = holder ? await db.One<(string? NodeId, Guid? By)>(EngineRun.PreviousStepSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct) : default;
+        var hasPrevious = previous.NodeId is { } prevId && previous.By is not null && model.Nodes.TryGetValue(prevId, out var prevNode)
+            && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.CanReturn(prevId, task.NodeId);
         var regular = task.Kind is not ("info" or "rework");
         var actions = new
         {

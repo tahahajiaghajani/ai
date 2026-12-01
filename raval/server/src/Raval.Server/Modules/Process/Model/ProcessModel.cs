@@ -121,6 +121,42 @@ public sealed class ProcessModel
     public static ProcessModel FromJson(JsonNode node) => node.Deserialize<ProcessModel>(JsonOptions) ?? new ProcessModel();
 
     /// <summary>Nodes reachable from <paramref name="from"/> following sequence flows and boundary events, within the scope.</summary>
+    /// <summary>
+    /// Whether a token moved back to <paramref name="from"/> reaches <paramref name="to"/> again without arriving alone at a
+    /// parallel join (whose other branches are gone, so it would wait forever): every parallel join on the way must come
+    /// after a parallel split on the way. True when no sequence flow leads there (link events …): no join waits then.
+    /// </summary>
+    public bool CanReturn(string from, string to)
+    {
+        if (!CanReach(from, to)) return true;
+        var seen = new HashSet<(string, int)>();
+        var stack = new Stack<(string Node, int Open)>();
+        stack.Push((from, 0));
+        while (stack.Count > 0)
+        {
+            var (id, open) = stack.Pop();
+            if (!seen.Add((id, open)) || !Nodes.TryGetValue(id, out var n)) continue;
+            foreach (var next in n.Outgoing.Select(f => Flows.TryGetValue(f, out var flow) ? flow.Target : null).Concat(n.Boundaries))
+            {
+                if (next is null) continue;
+                if (next == to) return true;
+                if (!Nodes.TryGetValue(next, out var t)) continue;
+                var o = open;
+                if (t.Type == NodeTypes.ParallelGateway)
+                {
+                    if (t.Incoming.Count > 1)
+                    {
+                        if (o == 0) continue; // a join reached by this token alone
+                        o--;
+                    }
+                    if (t.Outgoing.Count > 1) o = Math.Min(o + 1, 20);
+                }
+                stack.Push((next, o));
+            }
+        }
+        return false;
+    }
+
     public bool CanReach(string from, string target, string? avoid = null)
     {
         var seen = new HashSet<string>();

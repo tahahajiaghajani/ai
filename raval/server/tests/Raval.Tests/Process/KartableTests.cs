@@ -109,6 +109,44 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task ReturnToPreviousNeverStrandsATokenAtAParallelJoin()
+    {
+        var a = await app.CreateUser(Uniq("rj_a"));
+        var b = await app.CreateUser(Uniq("rj_b"));
+        var c = await app.CreateUser(Uniq("rj_c"));
+        var d = await app.CreateUser(Uniq("rj_d"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("A", B.UserTask(a))}}{{B.And("split")}}{{B.User("B", B.UserTask(b))}}{{B.User("C", B.UserTask(c))}}{{B.And("join")}}
+            {{B.User("D", B.UserTask(d))}}{{B.End()}}
+            {{B.Flows("start", "A", "split")}}{{B.Flows("split", "B", "join")}}{{B.Flows("split", "C", "join")}}{{B.Flows("join", "D", "end")}}
+            """));
+        var r = await app.Start(p, a);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "A")).Id);
+        await app.Complete(b, (await app.OneTask(r.InstanceId, "B")).Id);
+        await app.Complete(c, (await app.OneTask(r.InstanceId, "C")).Id);
+        var dTask = await app.OneTask(r.InstanceId, "D");
+        // the previous step (C) is inside a branch that has joined: redone, it would wait at the join forever
+        Assert.False(J(await Q(q => q.TaskDetail(Ctx(d), dTask.Id, default)))["actions"]!["returnPrevious"]!.GetValue<bool>());
+        var e = await Assert.ThrowsAsync<ApiException>(() => app.Engine(x => x.Return(Ctx(d), dTask.Id, new ReturnInput("previous", "دوباره بررسی شود"), default)));
+        Assert.Equal(409, e.Status);
+        Assert.Equal("open", (await app.OneTask(r.InstanceId, "D")).Status);
+
+        // before the split is fine: the split starts both branches again and the join gets both
+        var q = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("A", B.UserTask(a))}}{{B.And("split")}}{{B.Script("s1", "vars.x = 1;")}}{{B.Script("s2", "vars.y = 2;")}}{{B.And("join")}}
+            {{B.User("D", B.UserTask(d))}}{{B.End()}}
+            {{B.Flows("start", "A", "split")}}{{B.Flows("split", "s1", "join")}}{{B.Flows("split", "s2", "join")}}{{B.Flows("join", "D", "end")}}
+            """));
+        var r2 = await app.Start(q, a);
+        await app.Complete(a, (await app.OneTask(r2.InstanceId, "A")).Id);
+        var d2 = await app.OneTask(r2.InstanceId, "D");
+        Assert.True(J(await Q(q => q.TaskDetail(Ctx(d), d2.Id, default)))["actions"]!["returnPrevious"]!.GetValue<bool>());
+        await app.Engine(x => x.Return(Ctx(d), d2.Id, new ReturnInput("previous", "مبلغ اشتباه است"), default));
+        await app.Complete(a, (await app.OneTask(r2.InstanceId, "A")).Id);
+        Assert.NotNull(await app.OneTask(r2.InstanceId, "D"));
+    }
+
+    [DbFact]
     public async Task ReworkKeepsTheInitiatorsFieldStates()
     {
         var credit = await app.CreateUser(Uniq("rw_credit"));

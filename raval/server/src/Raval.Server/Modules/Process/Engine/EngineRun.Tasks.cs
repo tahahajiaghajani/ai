@@ -318,6 +318,13 @@ public sealed partial class EngineRun
             """, new { id = Guid.CreateVersion7(), taskId, instanceId, action, actor, onBehalfOf, target, note, data = new Jsonb(data), now = Now }, Ct));
 
     // ------------------------------------------------------------------------------------------ return («برگشت»)
+    /// <summary>The step before a task (@i instance, @created the task's creation, @id the task): node and who did it.</summary>
+    public const string PreviousStepSql = """
+        select node_id, coalesce(on_behalf_of, completed_by) from bpm.tasks
+        where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and created_at <= @created and id <> @id
+        order by completed_at desc limit 1
+        """;
+
     /// <summary>Sends the case back to the step before this one (to the person who did it).</summary>
     public async Task ReturnToPrevious(InstanceState inst, TaskRow task, Guid actor, string reason)
     {
@@ -325,13 +332,11 @@ public sealed partial class EngineRun
         var node = inst.Model.Node(task.NodeId);
         if (token.IsMiChild || inst.LiveIn(token.ParentId).Any(x => x.Id != token.Id))
             throw ApiException.Conflict("در مسیرهای موازی یا چندنمونه‌ای برگشت به مرحلهٔ قبل ممکن نیست؛ به آغازگر برگردانید یا ارجاع دهید.");
-        var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd("""
-            select node_id, coalesce(on_behalf_of, completed_by) from bpm.tasks
-            where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and created_at <= @created and id <> @id
-            order by completed_at desc limit 1
-            """, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
+        var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd(PreviousStepSql, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
         if (p.NodeId is null || p.By is null || !inst.Model.Nodes.TryGetValue(p.NodeId, out var prevNode) || prevNode.Scope != node.Scope)
             throw ApiException.BadRequest("مرحلهٔ قبلی برای برگشت پیدا نشد؛ پرونده را به آغازگر برگردانید.");
+        if (!inst.Model.CanReturn(p.NodeId, node.Id))
+            throw ApiException.Conflict($"«{prevNode.DisplayName}» در شاخه‌ای موازی است که پیش‌تر به هم پیوسته است و برگشت به آن پرونده را متوقف می‌کند؛ پرونده را به آغازگر برگردانید یا ارجاع دهید.");
         await CloseReturned(inst, task, actor, reason, "previous");
         await ClearWaits(token);
         await LogEnd(token, "returned", actor);
