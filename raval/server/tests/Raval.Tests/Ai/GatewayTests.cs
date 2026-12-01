@@ -107,10 +107,13 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         await Reset();
         var (_, server) = await app.Provider("llm-embed", chat: null, embed: "embed-model", maxConcurrency: 1);
         Assert.Equal("embed-model", app.Ai.EmbeddingModel);
+        // the router asks for the vector size of a new embedding model on its own (one request, outside the queue)
+        await Wait.Until(() => app.Ai.EmbeddingDimensions == 8, what: "embedding size known");
+        var before = server.EmbedRequests.Count;
         server.EmbedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var system = new AiCaller(null, "docs.embed", AiPriority.Background);
         var first = app.Ai.Embed(["الف", "ب"], system);
-        await Wait.Until(() => server.EmbedRequests.Count == 1, what: "first batch sent");
+        await Wait.Until(() => server.EmbedRequests.Count == before + 1, what: "first batch sent");
         var calls = new[]
         {
             app.Ai.Embed(["پ", "ت"], system),
@@ -118,11 +121,11 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
             app.Ai.Embed(["ج"], system),
         };
         await Task.Delay(200);
-        Assert.Single(server.EmbedRequests); // the others wait for the slot
+        Assert.Equal(before + 1, server.EmbedRequests.Count); // the others wait for the slot
         server.EmbedGate.SetResult();
         var results = await Task.WhenAll(calls);
         await first;
-        var second = server.EmbedRequests.Skip(1).ToList();
+        var second = server.EmbedRequests.Skip(before + 1).ToList();
         Assert.Single(second);
         var inputs = second[0]["input"]!.AsArray().Select(x => x!.GetValue<string>()).ToList();
         Assert.Equal(4, inputs.Count); // merged, the shared text once
@@ -131,6 +134,19 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.Equal(FakeLlm.Vector("ت", 8), results[0][1]);
         Assert.Equal(results[0][1], results[1][0]);
         Assert.Equal(8, app.Ai.EmbeddingDimensions);
+    }
+
+    [DbFact]
+    public async Task EmbeddingSizeOfAProviderModelIsLearnedBeforeAnyoneEmbeds()
+    {
+        await Reset();
+        var server = app.Network.Get("llm-dims") ?? app.Network.Add("llm-dims");
+        server.Dims = 12;
+        await app.Provider("llm-dims", chat: null, embed: "dims-model");
+        Assert.Equal("dims-model", app.Ai.EmbeddingModel);
+        // documents embed (and RAG embeds the question) only once the size is known: it must not wait for a first call
+        await Wait.Until(() => app.Ai.EmbeddingDimensions == 12, what: "embedding size learned");
+        await Wait.Until(() => app.Database.Db.Scalar<int?>("select dims from ai.model_dims where model = 'dims-model'").Result == 12, what: "size stored");
     }
 
     [DbFact]
