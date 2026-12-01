@@ -484,6 +484,11 @@ function Test-StopHoldsQueuedRestart {
     Invoke-Raval @('service', 'start') | Out-Null
     Assert-Services 'running'
     Assert-DbServiceCommand
+    $deadline = (Get-Date).AddMinutes(2)
+    while ((Get-Date) -lt $deadline) {
+        try { if ((Invoke-WebRequest -Uri "https://$($HostName):$https/api/health" -SkipCertificateCheck -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200) { break } } catch { }
+        Start-Sleep -Seconds 3
+    }
     Assert-Health $https $http
     Assert-SignIn | Out-Null
 }
