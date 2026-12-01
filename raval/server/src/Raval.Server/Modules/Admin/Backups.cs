@@ -252,6 +252,9 @@ public sealed class BackupJob(BackupService backups, SettingsService settings, D
         {
             var s = await settings.Get<BackupSettings>(ct);
             if (!s.Enabled) return JobOutcome.Done(new JsonObject { ["skipped"] = "disabled" });
+            // a fresh installation (no accounts yet) has nothing to protect; the next night backs it up
+            if (!await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)", ct: ct))
+                return JobOutcome.Done(new JsonObject { ["skipped"] = "empty" });
             // the scheduler catches up a missed night; a recent good backup is enough
             if (await db.Scalar<bool>("select exists(select 1 from core.backups where status = 'ok' and started_at > now() - interval '20 hours')", ct: ct))
                 return JobOutcome.Done(new JsonObject { ["skipped"] = "recent" });
