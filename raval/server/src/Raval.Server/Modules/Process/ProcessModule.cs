@@ -34,6 +34,7 @@ public sealed class ProcessModule : IModule
         services.AddScoped<ProcessDefinitions>();
         services.AddScoped<ProcessAi>();
         services.AddScoped<IBlobAccess, ProcessBlobAccess>();
+        services.AddSingleton<Raval.Core.Forms.ICaseSteps, CaseSteps>();
         services.AddJobHandler<TimerJob>();
         services.AddJobHandler<AsyncContinuationJob>();
         services.AddJobHandler<ServiceTaskJob>();

@@ -377,7 +377,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             select i.id, i.number, i.title, i.status, i.sla_status, i.started_at, i.ended_at, i.due_at, i.business_key, i.end_reason, i.current_nodes,
                    i.parent_instance_id, p.id as process_id, p.name as process_name, p.key as process_key, v.version, u.display_name as initiator_name,
                    (select count(*) from bpm.incidents x where x.instance_id = i.id and x.resolved_at is null) as incidents,
-                   (select string_agg(distinct t.name, '، ') from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_steps
+                   (select string_agg(distinct t.name, '، ') from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_steps,
+                   array(select distinct t.name from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting') order by 1) as current_step_names
             from bpm.instances i join bpm.processes p on p.id = i.process_id join bpm.process_versions v on v.id = i.version_id
             left join iam.users u on u.id = i.initiator_id
             where {sql} order by i.started_at desc limit @size offset @offset

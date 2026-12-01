@@ -30,6 +30,7 @@ public sealed class FormsModule : IModule
         services.AddSingleton<RecordStore>();
         services.AddSingleton<IFormRecords>(sp => sp.GetRequiredService<RecordStore>());
         services.AddSingleton<ViewStore>();
+        services.AddSingleton<RecordPatch>();
         services.AddSingleton<RecordQuery>();
         services.AddSingleton<ExcelIo>();
         services.AddSingleton<FormAi>();

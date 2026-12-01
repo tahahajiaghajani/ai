@@ -56,3 +56,15 @@ public interface IFormRecords
 
     IReadOnlyList<FormField> Fields(JsonObject schema);
 }
+
+/// <summary>
+/// The open steps of process cases, as the forms module needs them when a case's record changes outside the kartable
+/// (a board move: docs/spec/WORK.md §A). Implemented by the process module.
+/// </summary>
+public interface ICaseSteps
+{
+    /// <summary>Null when the case is not open (completed, cancelled, failed or unknown); otherwise field key → state
+    /// (hidden | readonly | editable | required) of the form's fields in the case's open user tasks on that form (the most
+    /// restrictive state when parallel tasks disagree), empty when no open task shows the form.</summary>
+    Task<IReadOnlyDictionary<string, string>?> OpenFieldStates(Guid instanceId, Guid formId, CancellationToken ct = default);
+}
