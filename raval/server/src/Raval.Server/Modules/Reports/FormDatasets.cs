@@ -272,7 +272,7 @@ public static class FormDatasets
     {
         var acls = (await sc.Db.Query<Guid>("""
             select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
-            where r.form_id = @form and r.deleted_at is null and r.status <> 'draft' and not s.inherits
+            where r.form_id = @form and r.securable_id is not null and r.deleted_at is null and r.status <> 'draft' and not s.inherits
             """, new { form = form.Id }, ct)).ToList();
         if (acls.Count == 0) return null;
         string decided;
