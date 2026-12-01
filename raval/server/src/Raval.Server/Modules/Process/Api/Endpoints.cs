@@ -188,11 +188,13 @@ public static class ProcessEndpoints
         });
 
         // fields of a form (field-state matrix, condition builder) through the forms module's contract
-        g.MapGet("/forms/{key}/fields", async (string key, int? version, IServiceProvider sp, CancellationToken ct) =>
+        g.MapGet("/forms/{key}/fields", async (string key, int? version, UserContext who, AccessService access, IServiceProvider sp, CancellationToken ct) =>
         {
             var forms = sp.GetService<IFormRecords>();
             if (forms is null) return Results.Ok(new { available = false, fields = Array.Empty<object>() });
             var def = await forms.GetFormByKey(key, version, ct) ?? throw ApiException.NotFound("فرم پیدا نشد یا منتشر نشده است.");
+            // trimmed like /api/forms/by-key: a form the person may not browse does not exist for them
+            if (!(await access.Effective(who, def.SecurableId, ct)).Has(Perm.BrowseStructure)) throw ApiException.NotFound("فرم پیدا نشد یا منتشر نشده است.");
             return Results.Ok(new
             {
                 available = true, formId = def.Id, def.Title, def.Version,
@@ -202,10 +204,25 @@ public static class ProcessEndpoints
 
         g.MapGet("/reference", async (UserContext who, Db db, AccessService access, CancellationToken ct) =>
         {
-            // pickers of the properties panel: roles, decision tables and processes (for call activities)
+            // pickers of the properties panel: roles, decision tables and processes (for call activities) — the tables and
+            // processes trimmed exactly like their lists (/api/decisions, /api/processes)
             var roles = await db.Rows("select id, code, name from iam.roles order by name", ct: ct);
-            var decisions = await db.Rows("select id, key, name from bpm.decisions order by name", ct: ct);
-            var processes = await db.Rows("select id, key, name, current_version from bpm.processes where deleted_at is null and status = 'published' order by name", ct: ct);
+            var decisions = new List<object>();
+            foreach (var d in await db.Query<(Guid Id, string Key, string Name, Guid? WsSecurable)>("""
+                select d.id, d.key, d.name, w.securable_id from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id order by d.name
+                """, ct: ct))
+            {
+                var perms = d.WsSecurable is { } s ? await access.Effective(who, s, ct) : Perm.None;
+                if (perms.Has(Perm.BrowseStructure) || perms.Has(Perm.DesignProcess)) decisions.Add(new { d.Id, d.Key, d.Name });
+            }
+            var processes = new List<object>();
+            foreach (var p in await db.Query<(Guid Id, string Key, string Name, int? CurrentVersion, Guid SecurableId)>("""
+                select id, key, name, current_version, securable_id from bpm.processes where deleted_at is null and status = 'published' order by name
+                """, ct: ct))
+            {
+                var perms = await access.Effective(who, p.SecurableId, ct);
+                if (perms.Has(Perm.BrowseStructure) || perms.Has(Perm.StartProcess)) processes.Add(new { p.Id, p.Key, p.Name, p.CurrentVersion });
+            }
             var unitKinds = await db.Rows("select distinct kind from iam.org_units where deleted_at is null order by kind", ct: ct);
             return Results.Ok(new { roles, decisions, processes, unitKinds });
         });

@@ -334,7 +334,11 @@ public sealed class FakeFormRecords : IFormRecords
     public List<(Guid FormId, Guid? RecordId, JsonObject Data, IReadOnlyDictionary<string, string>? States)> Saves { get; } = [];
     private int _number;
 
-    public FormDefinition AddForm(string key, params (string Key, string Label, string Type, bool Required, bool Sensitive)[] fields)
+    public FormDefinition AddForm(string key, params (string Key, string Label, string Type, bool Required, bool Sensitive)[] fields) =>
+        AddFormIn(Seeder.DefaultWorkspaceId, Seeder.DefaultWorkspaceSecurable, key, fields);
+
+    /// <summary>A form whose permissions come from another securable (a restricted workspace).</summary>
+    public FormDefinition AddFormIn(Guid workspaceId, Guid securableId, string key, params (string Key, string Label, string Type, bool Required, bool Sensitive)[] fields)
     {
         var schema = new JsonObject
         {
@@ -343,7 +347,7 @@ public sealed class FakeFormRecords : IFormRecords
                 ["type"] = f.Type, ["key"] = f.Key, ["label"] = f.Label, ["required"] = f.Required, ["sensitive"] = f.Sensitive,
             }).ToArray()),
         };
-        var def = new FormDefinition(Guid.CreateVersion7(), key, "فرم " + key, 1, schema, Seeder.DefaultWorkspaceId, Seeder.DefaultWorkspaceSecurable, "form");
+        var def = new FormDefinition(Guid.CreateVersion7(), key, "فرم " + key, 1, schema, workspaceId, securableId, "form");
         lock (_forms) _forms[key] = def;
         return def;
     }

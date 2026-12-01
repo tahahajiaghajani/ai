@@ -280,6 +280,23 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(["amount", "nationalCode"], list.Select(f => f!["key"]!.GetValue<string>()).ToList());
         Assert.True(list[1]!["sensitive"]!.GetValue<bool>());
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/processes/forms/{Uniq("missing")}/fields")).StatusCode);
+
+        // the designer's helpers are trimmed like the lists: a form, a decision table and a process of a workspace the reader cannot browse
+        var wsSecurable = await app.Database.Db.Scalar<Guid>("select securable_id from core.workspaces where id = @ws", new { ws });
+        var secretForm = Uniq("salaryreview");
+        app.Forms.AddFormIn(ws, wsSecurable, secretForm, ("baseSalary", "حقوق پایهٔ مدیرعامل", "number", false, false));
+        Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync($"/api/processes/forms/{secretForm}/fields")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/api/processes/forms/{secretForm}/fields")).StatusCode);
+        var secretKey = Uniq("layoffplan");
+        var processId = (await owner.PostJson("/api/processes", new { workspaceId = ws, key = secretKey, name = "طرح تعدیل نیروی شعب" }))["id"]!.GetValue<Guid>();
+        var u = await app.CreateUser(Uniq("dmn_u2"));
+        await owner.PostJson($"/api/processes/{processId}/publish", new { xml = B.Doc($$"""{{B.Start()}}{{B.User("s", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "s", "end")}}""") });
+        var mine = await owner.GetJson("/api/processes/reference");
+        Assert.Contains(mine["decisions"]!.AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+        Assert.Contains(mine["processes"]!.AsArray(), p => p!["id"]!.GetValue<Guid>() == processId);
+        var theirs = await reader.GetJson("/api/processes/reference");
+        Assert.DoesNotContain(theirs["decisions"]!.AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+        Assert.DoesNotContain(theirs["processes"]!.AsArray(), p => p!["id"]!.GetValue<Guid>() == processId);
     }
 
     [DbFact]
