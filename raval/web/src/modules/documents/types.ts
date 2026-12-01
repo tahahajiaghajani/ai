@@ -1,0 +1,192 @@
+// Types and small helpers of the documents module (server: Modules/Documents).
+import type { FieldType } from "@/components/forms/schema";
+import { faNum } from "@/lib/persian";
+
+export type Versioning = "none" | "major" | "major_minor";
+
+export interface ColumnDef {
+  key: string;
+  label: string;
+  type: FieldType;
+  required?: boolean;
+  options?: { value: string; label: string }[] | null;
+  help?: string | null;
+  showInList?: boolean;
+}
+
+export interface LibrarySettings {
+  versioning: Versioning;
+  maxVersions: number;
+  requireCheckout: boolean;
+  contentApproval: boolean;
+  aiEnabled: boolean;
+  autoSummary: boolean;
+  columns: ColumnDef[];
+  allowedExtensions: string[];
+}
+
+export interface Library {
+  id: string;
+  workspaceId: string;
+  securableId: string;
+  key: string;
+  name: string;
+  description?: string | null;
+  settings: LibrarySettings;
+  createdAt: string;
+  permissions: string[];
+  documents?: number;
+  workspace?: { id: string; name: string; key: string };
+  uniquePermissions?: boolean;
+  stats?: { documents: number; pending: number; indexing: number; failed: number; size: number };
+}
+
+export interface Folder {
+  id: string;
+  parentId: string | null;
+  name: string;
+  securableId: string | null;
+  unique: boolean;
+}
+
+export type DocStatus = "draft" | "pending_approval" | "published" | "rejected";
+export type IndexStatus = "pending" | "indexing" | "indexed" | "failed" | "skipped";
+
+export interface DocItem {
+  id: string;
+  libraryId: string;
+  folderId: string | null;
+  name: string;
+  title?: string | null;
+  extension?: string | null;
+  status: DocStatus;
+  versionLabel: string;
+  metadata: Record<string, any>;
+  tags: string[];
+  contentType?: string | null;
+  size?: number | null;
+  indexStatus: IndexStatus;
+  checkedOutBy?: string | null;
+  checkedOutByName?: string | null;
+  checkedOutAt?: string | null;
+  createdAt: string;
+  createdBy?: string | null;
+  createdByName?: string | null;
+  updatedAt: string;
+  updatedByName?: string | null;
+  uniquePermissions?: boolean;
+  seesCurrent?: boolean;
+  securableId?: string | null;
+}
+
+export interface VersionInfo {
+  id: string;
+  label: string;
+  status: DocStatus;
+  fileName?: string | null;
+  contentType?: string | null;
+  size: number;
+  comment?: string | null;
+  createdAt: string;
+  createdByName?: string | null;
+  indexStatus: IndexStatus;
+  indexError?: string | null;
+  pages?: number | null;
+  approvalComment?: string | null;
+  approvedAt?: string | null;
+  approvedByName?: string | null;
+  chunks?: number;
+  embedded?: number;
+}
+
+export interface DocDetail extends DocItem {
+  visibleVersionId: string;
+  currentVersionId?: string;
+  publishedVersionId?: string | null;
+  version: VersionInfo;
+  indexError?: string | null;
+  summary?: string | null;
+  summaryAt?: string | null;
+  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings };
+  folderPath: { id: string; name: string }[];
+  permissions: string[];
+  effectiveSecurableId: string;
+  preview: "pdf" | "image" | "text" | "content";
+}
+
+export interface VersionRow extends VersionInfo {
+  major: number;
+  minor: number;
+  isCurrent: boolean;
+  isPublished: boolean;
+  restoredFromLabel?: string | null;
+}
+
+export interface UploadItem {
+  name: string;
+  outcome: "created" | "versioned" | "error";
+  documentId?: string | null;
+  version?: string | null;
+  status?: DocStatus | null;
+  error?: string | null;
+}
+
+export interface Citation {
+  n: number;
+  documentId: string;
+  versionId?: string;
+  chunkId?: number;
+  title: string;
+  library?: string;
+  version?: string | null;
+  page?: number | null;
+  pageEnd?: number | null;
+  heading?: string | null;
+  snippet: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations?: Citation[] | null;
+  mode?: "ai" | "search" | "not_found" | "error" | "cancelled" | null;
+  feedback?: number | null;
+  createdAt?: string;
+  hiddenCitations?: number;
+}
+
+export interface Conversation {
+  id: string;
+  title?: string | null;
+  scope?: { workspaceId?: string | null; libraryIds?: string[] | null; folderId?: string | null; documentId?: string | null };
+  createdAt: string;
+  updatedAt: string;
+  questions?: number;
+  messages?: ChatMessage[];
+}
+
+export interface RagStatus {
+  chat: boolean;
+  embed: boolean;
+  rerank: boolean;
+  embeddingModel?: string | null;
+}
+
+/** 1536000 → «۱٫۵ مگابایت» */
+export function fileSize(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return "";
+  if (bytes < 1024) return `${faNum(bytes)} بایت`;
+  if (bytes < 1024 * 1024) return `${faNum(bytes / 1024, 1)} کیلوبایت`;
+  if (bytes < 1024 * 1024 * 1024) return `${faNum(bytes / 1024 / 1024, 1)} مگابایت`;
+  return `${faNum(bytes / 1024 / 1024 / 1024, 1)} گیگابایت`;
+}
+
+export const can = (permissions: string[] | undefined, code: string) => !!permissions?.includes(code);
+
+/** The column types a library may use (same names as the form schema). */
+export const COLUMN_TYPES: FieldType[] = [
+  "text", "textarea", "number", "currency", "percent", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card",
+  "postalCode", "date", "datetime", "time", "select", "multiselect", "radio", "checkbox", "checkboxes", "switch", "rating",
+  "user", "users", "group", "orgUnit",
+];
