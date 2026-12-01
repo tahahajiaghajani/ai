@@ -16,6 +16,14 @@ internal static class ProcessTools
         return Select(all, installDir, names, Environment.ProcessId, OperatingSystem.IsWindows());
     }
 
+    /// <summary>Why the process <paramref name="pid"/> whose program is now <paramref name="image"/> is not one of the
+    /// installation's (any more), or null when it is (pure, tested): checked through the handle that ends it, after
+    /// Windows may have given the ID of a process that ended to another program.</summary>
+    internal static string? NotOfInstallation(int pid, string? image, string installDir, InstallNames names, int self, bool windows) =>
+        image is null ? "its program path cannot be read"
+        : Select([new ProcessImage(pid, image)], installDir, names, self, windows).Count == 1 ? null
+        : $"its ID now belongs to {image}";
+
     /// <summary>The installation's processes among <paramref name="processes"/> (pure, tested): raval.exe of the program
     /// folder, anything below its pgsql and llama folders; not <paramref name="self"/>.</summary>
     internal static List<(int Pid, string Path)> Select(IEnumerable<ProcessImage> processes, string installDir, InstallNames names, int self, bool windows)
@@ -76,30 +84,60 @@ internal static class ProcessTools
             log.Warn($"still running from {installDir}: {Describe(left)}");
             return false;
         }
-        log.Warn($"ending processes still running from {installDir}: {Describe(left)}");
-        foreach (var (pid, _) in left)
+        if (OperatingSystem.IsWindows()) EndOnWindows(left, installDir, names, log);
+        else
         {
-            if (OperatingSystem.IsWindows())
+            log.Warn($"ending processes still running from {installDir}: {Describe(left)}");
+            foreach (var (pid, _) in left)
             {
-                if (WinProcesses.Terminate(pid, TimeSpan.FromSeconds(10)) is { } reason) log.Warn($"process {pid} could not be ended: {reason}");
-                continue;
+                try
+                {
+                    using var p = Process.GetProcessById(pid);
+                    p.Kill(entireProcessTree: true);
+                    p.WaitForExit(10_000);
+                }
+                catch { /* exited meanwhile */ }
             }
-            try
-            {
-                using var p = Process.GetProcessById(pid);
-                p.Kill(entireProcessTree: true);
-                p.WaitForExit(10_000);
-            }
-            catch { /* exited meanwhile */ }
         }
         var still = FromInstallation(installDir, names);
         if (still.Count > 0) log.Warn($"still running from {installDir} after ending them: {Describe(still)}");
         return still.Count == 0;
     }
 
+    /// <summary>Each process is opened once, its program path checked again through that handle, and ended through it:
+    /// one that ended since it was found and whose ID Windows gave to another program is left alone (with
+    /// SeDebugPrivilege, ending by a fresh lookup of the ID could hit any process).</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void EndOnWindows(List<(int Pid, string Path)> left, string installDir, InstallNames names, InstallLog log)
+    {
+        var self = Environment.ProcessId;
+        var ended = new List<string>();
+        foreach (var (pid, path) in left)
+        {
+            var r = WinProcesses.End(pid, h => NotOfInstallation(pid, WinProcesses.ImagePath(h), installDir, names, self, windows: true),
+                TimeSpan.FromSeconds(10), withCommandLine: IsPostgres(path));
+            switch (r.Outcome)
+            {
+                case ProcessEndOutcome.Ended:
+                    ended.Add(r.Description);
+                    break;
+                case ProcessEndOutcome.NotIt:
+                    log.Info($"process {pid} ({Path.GetFileName(path)}) has ended meanwhile: {r.Reason}, left alone");
+                    break;
+                case ProcessEndOutcome.Failed:
+                    log.Warn($"{r.Description} could not be ended: {r.Reason}");
+                    break;
+            }
+        }
+        if (ended.Count > 0) log.Warn($"ended {ended.Count} process(es) still running from {installDir}: {string.Join("; ", ended)}");
+    }
+
+    /// <summary>Command lines are logged for PostgreSQL only: another raval.exe's may carry a password (raval setup
+    /// --db-password) that this run's log does not know to mask.</summary>
+    private static bool IsPostgres(string path) => Path.GetFileName(path).Equals("postgres.exe", StringComparison.OrdinalIgnoreCase);
+
     private static string Describe(List<(int Pid, string Path)> list) =>
         OperatingSystem.IsWindows()
-            // command lines of PostgreSQL only: another raval.exe's may carry a password (raval setup --db-password)
-            ? string.Join("; ", list.Select(p => WinProcesses.Describe(p.Pid, withCommandLine: Path.GetFileName(p.Path).Equals("postgres.exe", StringComparison.OrdinalIgnoreCase))))
+            ? string.Join("; ", list.Select(p => WinProcesses.Describe(p.Pid, withCommandLine: IsPostgres(p.Path))))
             : string.Join(", ", list.Select(p => $"{Path.GetFileName(p.Path)} ({p.Pid})"));
 }

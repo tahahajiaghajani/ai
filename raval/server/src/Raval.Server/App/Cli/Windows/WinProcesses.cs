@@ -7,11 +7,29 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Raval.App.Install;
 
+/// <summary>What <see cref="WinProcesses.End"/> did with a process.</summary>
+internal enum ProcessEndOutcome
+{
+    /// <summary>It was ended (or ended by itself in that moment).</summary>
+    Ended,
+    /// <summary>It had ended before it could be opened: nothing was done.</summary>
+    Gone,
+    /// <summary>Its ID names a process that is not the one meant (the check said why): it was left alone.</summary>
+    NotIt,
+    /// <summary>It could not be opened or ended.</summary>
+    Failed,
+}
+
+/// <summary>The outcome, the process as described for the logs, and the reason for <see cref="ProcessEndOutcome.NotIt"/>
+/// and <see cref="ProcessEndOutcome.Failed"/>.</summary>
+internal readonly record struct ProcessEnd(ProcessEndOutcome Outcome, string Description, string? Reason);
+
 /// <summary>
 /// Processes by the full path of their program (QueryFullProcessImageName with PROCESS_QUERY_LIMITED_INFORMATION). Unlike
 /// Process.MainModule this also sees a process that was created suspended and never ran (it has no loaded modules
 /// yet): exactly the PostgreSQL child that outlives its killed server process and keeps the cluster's shared memory and
-/// port.
+/// port. A process found that way is ended only through a handle that checks it again (<see cref="End"/>), never by a
+/// fresh lookup of its ID.
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal static class WinProcesses
@@ -66,10 +84,16 @@ internal static class WinProcesses
     /// <paramref name="withCommandLine"/> (another program's may carry a password).</summary>
     public static string Describe(int pid, bool withCommandLine = true)
     {
+        using var h = Open(pid, Win32.PROCESS_QUERY_LIMITED_INFORMATION);
+        return h is null ? $"process {pid} (not readable: {new Win32Exception(Marshal.GetLastPInvokeError()).Message})" : Describe(h, pid, withCommandLine);
+    }
+
+    /// <summary><see cref="Describe(int, bool)"/> through a handle that is open already (with at least
+    /// PROCESS_QUERY_LIMITED_INFORMATION).</summary>
+    public static string Describe(SafeProcessHandle h, int pid, bool withCommandLine = true)
+    {
         try
         {
-            using var h = Open(pid, Win32.PROCESS_QUERY_LIMITED_INFORMATION);
-            if (h is null) return $"process {pid} (not readable: {new Win32Exception(Marshal.GetLastPInvokeError()).Message})";
             var image = ImagePath(h);
             var name = image is null ? $"process {pid}" : $"{Path.GetFileName(image)} {pid}";
             var details = new List<string>();
@@ -142,24 +166,38 @@ internal static class WinProcesses
         catch { return ""; }
     }
 
-    /// <summary>Ends the process (any state, also never resumed) and waits up to <paramref name="wait"/> for it; the
-    /// reason when it could not be ended.</summary>
-    public static string? Terminate(int pid, TimeSpan wait, uint exitCode = 1)
+    /// <summary>
+    /// Ends process <paramref name="pid"/> (any state, also never resumed) only when <paramref name="check"/> confirms
+    /// through the handle this opens once (query, terminate, wait) that it is the process meant - its program path, or
+    /// the process ID the service control manager names - and waits up to <paramref name="wait"/> on that handle. An
+    /// open handle keeps Windows from giving the ID to another process, so what was checked is what is ended: a process
+    /// that ended after it was chosen and whose ID went to a new, unrelated one (with SeDebugPrivilege nearly any) is
+    /// never hit. <paramref name="check"/> returns null to confirm, else why the process is not the one meant.
+    /// </summary>
+    public static ProcessEnd End(int pid, Func<SafeProcessHandle, string?> check, TimeSpan wait, bool withCommandLine = true, uint exitCode = 1)
     {
-        using var h = Open(pid, Win32.PROCESS_TERMINATE | Win32.SYNCHRONIZE);
+        using var h = Open(pid, Win32.PROCESS_QUERY_LIMITED_INFORMATION | Win32.PROCESS_TERMINATE | Win32.SYNCHRONIZE);
         if (h is null)
         {
             var error = Marshal.GetLastPInvokeError();
-            return error == 87 ? null : new Win32Exception(error).Message; // ERROR_INVALID_PARAMETER: it has ended already
+            return error == Win32.ERROR_INVALID_PARAMETER // no such process: it has ended already
+                ? new ProcessEnd(ProcessEndOutcome.Gone, $"process {pid}", null)
+                : new ProcessEnd(ProcessEndOutcome.Failed, $"process {pid}", new Win32Exception(error).Message);
         }
+        if (Win32.WaitForSingleObject(h, 0) == Win32.WAIT_OBJECT_0) return new ProcessEnd(ProcessEndOutcome.Gone, $"process {pid}", null);
+        var other = check(h);
+        // another program's command line may carry a password: only the process meant is described with it
+        var description = Describe(h, pid, withCommandLine && other is null);
+        if (other is not null) return new ProcessEnd(ProcessEndOutcome.NotIt, description, other);
         if (!Win32.TerminateProcess(h, exitCode))
         {
             var error = Marshal.GetLastPInvokeError();
-            if (Win32.WaitForSingleObject(h, 0) == Win32.WAIT_OBJECT_0) return null; // ended meanwhile
-            return new Win32Exception(error).Message;
+            return Win32.WaitForSingleObject(h, 0) == Win32.WAIT_OBJECT_0 // ended meanwhile
+                ? new ProcessEnd(ProcessEndOutcome.Ended, description, null)
+                : new ProcessEnd(ProcessEndOutcome.Failed, description, new Win32Exception(error).Message);
         }
         Win32.WaitForSingleObject(h, (uint)Math.Clamp(wait.TotalMilliseconds, 0, int.MaxValue));
-        return null;
+        return new ProcessEnd(ProcessEndOutcome.Ended, description, null);
     }
 
     /// <summary>Runs <paramref name="action"/> with SeDebugPrivilege enabled when this (elevated) account has it: the

@@ -119,6 +119,23 @@ public class DbServiceTests
         Assert.Equal([1, 2], unix.Select(p => p.Pid));
     }
 
+    [Fact]
+    public void A_process_is_ended_only_while_its_handle_still_shows_a_program_of_the_installation()
+    {
+        var names = new InstallNames();
+        const string install = @"C:\Program Files\Raval";
+        // the path read again through the handle that ends it: still the installation's
+        Assert.Null(ProcessTools.NotOfInstallation(1396, @"\\?\C:\Program Files\Raval\pgsql\bin\postgres.exe", install, names, self: 99, windows: true));
+        Assert.Null(ProcessTools.NotOfInstallation(10, @"C:\Program Files\Raval\raval.exe", install, names, self: 99, windows: true));
+        // the process ended after it was found and Windows gave its ID to another program: left alone
+        Assert.Equal(@"its ID now belongs to C:\Windows\System32\svchost.exe",
+            ProcessTools.NotOfInstallation(1396, @"C:\Windows\System32\svchost.exe", install, names, self: 99, windows: true));
+        Assert.NotNull(ProcessTools.NotOfInstallation(1396, @"C:\Program Files\PostgreSQL\17\bin\postgres.exe", install, names, self: 99, windows: true));
+        // a path that cannot be read through the handle is no confirmation, and this setup never ends itself
+        Assert.NotNull(ProcessTools.NotOfInstallation(1396, null, install, names, self: 99, windows: true));
+        Assert.NotNull(ProcessTools.NotOfInstallation(99, @"C:\Program Files\Raval\raval.exe", install, names, self: 99, windows: true));
+    }
+
     // ----- readiness -------------------------------------------------------------------------------------------------
 
     /// <summary>postmaster.pid as PostgreSQL 17 writes it on Windows (no socket directory, no shared memory key).</summary>

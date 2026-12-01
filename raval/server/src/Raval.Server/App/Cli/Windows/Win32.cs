@@ -54,6 +54,7 @@ internal static class Win32
 
     public const int ERROR_FILE_NOT_FOUND = 2;
     public const int ERROR_ACCESS_DENIED = 5;
+    public const int ERROR_INVALID_PARAMETER = 87;
     public const int ERROR_BROKEN_PIPE = 109;
     public const int ERROR_BAD_PIPE = 230;
     public const int ERROR_SERVICE_ALREADY_RUNNING = 1056;

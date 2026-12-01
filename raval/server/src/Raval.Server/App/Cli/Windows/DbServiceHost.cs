@@ -334,7 +334,8 @@ internal sealed class DbServiceHost : ServiceBase
         [.. pids.Select(pid => WinProcesses.Describe(pid)).Where(d => !d.StartsWith("conhost.exe ", StringComparison.OrdinalIgnoreCase))];
 
     /// <summary>Ends postgres.exe processes of this installation that are still there (never another installation's:
-    /// the program path must be this installation's pgsql\bin\postgres.exe).</summary>
+    /// the program path must be this installation's pgsql\bin\postgres.exe, read again through the handle that ends the
+    /// process, so an ID Windows gave to another program in between is never hit).</summary>
     private void EndLeftovers(string when = "before the start")
     {
         var leftovers = DbServicePlan.Leftovers(WinProcesses.Images("postgres"), _postgresExe);
@@ -344,9 +345,10 @@ internal sealed class DbServiceHost : ServiceBase
         foreach (var pid in leftovers)
         {
             Extend(DbServicePlan.StartWaitHint(TimeSpan.FromSeconds(30)));
-            var described = WinProcesses.Describe(pid);
-            if (WinProcesses.Terminate(pid, TimeSpan.FromSeconds(10)) is { } reason) failed.Add($"{described}: {reason}");
-            else ended.Add(described);
+            var r = WinProcesses.End(pid, h => WinProcesses.ImagePath(h) is { } image && DbServicePlan.SameWindowsPath(image, _postgresExe) ? null : "it is no longer this installation's postgres.exe",
+                TimeSpan.FromSeconds(10));
+            if (r.Outcome == ProcessEndOutcome.Ended) ended.Add(r.Description);
+            else if (r.Outcome == ProcessEndOutcome.Failed) failed.Add($"{r.Description}: {r.Reason}");
         }
         if (ended.Count > 0)
             _log.Warn($"ended {ended.Count} postgres.exe process(es) of this installation {when} (left over, they keep the cluster's shared memory and port, so no server could start): {string.Join("; ", ended)}");
