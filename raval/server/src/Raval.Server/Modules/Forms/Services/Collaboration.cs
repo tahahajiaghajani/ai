@@ -40,7 +40,8 @@ public sealed record DigestResult(int Records, int Notifications, bool More);
 /// read permission on the other one; the other end is described only to people who can read it.</item>
 /// </list>
 /// </summary>
-public sealed class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AuditService audit, ILogger<Collaboration> log)
+public sealed class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
+    ILogger<Collaboration> log)
 {
     /// <summary>A record's watchers hear of it once it has been quiet this long (three quick edits, one notification).</summary>
     public static readonly TimeSpan Debounce = TimeSpan.FromMinutes(2);
@@ -241,8 +242,10 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     }
 
     /// <summary>
-    /// People to suggest after «@» in the comment box: active people (by name or username) who can read the record.
-    /// Only for people who may comment on this record, so it says nothing about records the person cannot read.
+    /// People to suggest after «@» in the comment box: active people (by name or username) who can read the record —
+    /// those the record page already shows in the conversation (its writer, its owner, people who commented) first.
+    /// Only for people who may comment on this record (so it says nothing about records the person cannot read) and
+    /// who may search colleagues at all (ViewDirectory, as every people picker).
     /// </summary>
     public async Task<List<JsonObject>> MentionSuggestions(UserContext who, FormRow form, Guid recordId, string? q, CancellationToken ct)
     {
@@ -250,15 +253,19 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (!perms.Has(Perm.Comment) && row.OwnerId != me) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
+        if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی همکاران برای شما باز نیست؛ نام کاربری را کامل بنویسید.");
         var current = (await forms.Current(form, ct)).Parsed;
         var text = (q ?? "").Trim().TrimStart('@');
         var term = text.Length == 0 ? null : "%" + PersianText.Normalize(text) + "%";
         var candidates = await db.Query<(Guid Id, string Username, string Name)>("""
-            select id, username::text, display_name from iam.users
-            where status = 'active' and deleted_at is null and id <> @me
-              and (@term::text is null or core.fa_normalize(display_name || ' ' || username::text) like @term)
-            order by display_name, username limit @n
-            """, new { me, term, n = SuggestionScan }, ct);
+            select u.id, u.username::text, u.display_name from iam.users u
+            where u.status = 'active' and u.deleted_at is null and u.id <> @me
+              and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text) like @term)
+            order by coalesce(u.id = @creator or u.id = @owner
+                      or exists (select 1 from forms.record_comments c where c.record_id = @recordId and c.author_id = u.id and c.deleted_at is null), false) desc,
+                     u.display_name, u.username
+            limit @n
+            """, new { me, term, n = SuggestionScan, creator = row.CreatedBy, owner = row.OwnerId, recordId }, ct);
         var result = new List<JsonObject>();
         foreach (var c in candidates)
         {

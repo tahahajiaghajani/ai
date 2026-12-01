@@ -12,6 +12,7 @@ export function CommentComposer({ formId, recordId, onSent }: { formId: string; 
   const [body, setBody] = useState("");
   const [options, setOptions] = useState<MentionSuggestion[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string>();
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -25,9 +26,10 @@ export function CommentComposer({ formId, recordId, onSent }: { formId: string; 
     timer.current = setTimeout(async () => {
       try {
         const list = await collabApi.mentions(formId, recordId, text);
-        if (n === latest.current) setOptions(list);
-      } catch {
-        if (n === latest.current) setOptions([]);
+        if (n === latest.current) { setOptions(list); setSearchError(undefined); }
+      } catch (e) {
+        // e.g. no permission to search colleagues: the server says so; a full username can still be typed
+        if (n === latest.current) { setOptions([]); setSearchError(errorMessage(e)); }
       } finally {
         if (n === latest.current) setSearching(false);
       }
@@ -65,7 +67,7 @@ export function CommentComposer({ formId, recordId, onSent }: { formId: string; 
           value: o.username,
           label: <Space size={6}><span>{o.name}</span><span className="ltr muted" style={{ fontSize: 12 }}>@{o.username}</span></Space>,
         }))}
-        notFoundContent={searching ? "در حال جستجو…" : "همکاری با دسترسی به این رکورد پیدا نشد"}
+        notFoundContent={searching ? "در حال جستجو…" : searchError ?? "همکاری با دسترسی به این رکورد پیدا نشد"}
         placeholder="نظر خود را بنویسید؛ با @ همکاری را که به این رکورد دسترسی دارد نام ببرید"
         autoSize={{ minRows: 2, maxRows: 8 }}
         maxLength={4000}

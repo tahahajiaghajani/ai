@@ -349,6 +349,30 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(2, (await s.Clerk.GetJson(Url(s, rid, "/comments"))).AsArray().Count);
     }
 
+    [DbFact]
+    public async Task SuggestionsNeedTheDirectoryAndPutTheConversationFirst()
+    {
+        var s = await Init();
+        var rid = await Loan(s, "شرکت پیشنهاد");
+        string First(JsonNode list) => list.AsArray()[0]!["username"]!.GetValue<string>();
+        // by name «مدیر اعتبارات» comes after «بررسی‌کننده…» and «خوانندهٔ…»; once they have commented, they come first
+        Assert.NotEqual("co_full", First(await s.Clerk.GetJson(Url(s, rid, "/mentions"))));
+        await s.Full.PostJson(Url(s, rid, "/comments"), new { body = "دیدم." });
+        Assert.Equal("co_full", First(await s.Clerk.GetJson(Url(s, rid, "/mentions"))));
+
+        // someone who may not search colleagues (no directory permission) gets no suggestions, and may still name a reader
+        var noDirectory = await app.CreateUser("co_nodir", displayName: "همکار بی‌فهرست");
+        await FormsKit.Grant(s.Admin, await FormsKit.SecurableOf(s.Admin, s.FormId), noDirectory, BuiltinLevels.ContributeLevel.Id);
+        await s.Admin.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new
+        {
+            principalType = "user", principalId = noDirectory, permissionLevelId = BuiltinLevels.Member.Id, effect = "deny",
+        });
+        var c = await app.Login("co_nodir");
+        Assert.Equal(403, await c.GetAsync(Url(s, rid, "/mentions?q=co_")).Status());
+        await c.PostJson(Url(s, rid, "/comments"), new { body = "@co_reader لطفاً ببینید." });
+        Assert.Single(await Notes(s.ReaderId, "forms.mention", rid));
+    }
+
     // ------------------------------------------------------------------ links
 
     [DbFact]
