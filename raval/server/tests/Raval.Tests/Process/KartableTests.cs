@@ -87,6 +87,42 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task ReworkKeepsTheInitiatorsFieldStates()
+    {
+        var credit = await app.CreateUser(Uniq("rw_credit"));
+        var head = await app.CreateUser(Uniq("rw_head"));
+        var init = await app.CreateUser(Uniq("rw_init"));
+        var formKey = Uniq("rwform");
+        app.Forms.AddForm(formKey, ("amount", "مبلغ", "number", true, false), ("approvedLimit", "سقف مصوب", "number", false, false),
+            ("riskGrade", "درجهٔ ریسک", "text", false, false), ("channel", "کانال", "hidden", false, false));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start("start", new { form = new { key = formKey }, fieldStates = new { approvedLimit = "readonly", riskGrade = "readonly" } })}}
+            {{B.User("credit", B.UserTask(credit, new { form = new { key = formKey }, defaultFieldState = "readonly", fieldStates = new { approvedLimit = "editable", riskGrade = "editable" } }))}}
+            {{B.User("head", B.UserTask(head, new { form = new { key = formKey }, defaultFieldState = "readonly", approval = true }))}}
+            {{B.End()}}{{B.Flows("start", "credit", "head", "end")}}
+            """));
+        var r = await app.Start(p, init, new { amount = 1000, channel = "branch" });
+        await app.Complete(credit, (await app.OneTask(r.InstanceId, "credit")).Id, data: new { approvedLimit = 500, riskGrade = "B" });
+        var h = await app.OneTask(r.InstanceId, "head");
+        await app.Engine(e => e.Return(Ctx(head), h.Id, new ReturnInput("initiator", "فیش حقوقی را پیوست کنید"), default));
+        var rework = Assert.Single(await app.OpenTasks(r.InstanceId));
+        Assert.Equal("readonly", rework.FieldStates!["approvedLimit"]!.GetValue<string>());
+        var page = J(await Q(q => q.TaskDetail(Ctx(init), rework.Id, default)));
+        Assert.Equal("readonly", page["form"]!["fieldStates"]!["riskGrade"]!.GetValue<string>());
+
+        // the initiator corrects what she entered, nothing the credit step decided, and no hidden field
+        await app.Complete(init, rework.Id, "resubmit", new { amount = 2000, approvedLimit = 5_000_000_000, riskGrade = "A", channel = "forged" });
+        var record = app.Forms.Saves.Last().Data;
+        Assert.Equal(2000, record["amount"]!.GetValue<long>());
+        Assert.Equal(500, record["approvedLimit"]!.GetValue<long>());
+        Assert.Equal("B", record["riskGrade"]!.GetValue<string>());
+        Assert.Null(record["channel"]); // hidden fields are never written by people (the forms module trusts what the engine saves)
+        Assert.Equal(head, (await app.OneTask(r.InstanceId, "head")).AssigneeId);
+    }
+
+    private static Raval.Core.Auth.UserContext Ctx(Guid id) => ProcessTestApp.Ctx(id);
+
+    [DbFact]
     public async Task BusinessTimeDueDatesAndAwaitingInformationPausesTheSla()
     {
         var a = await app.CreateUser(Uniq("sla_a"));

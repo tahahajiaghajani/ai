@@ -286,11 +286,12 @@ public sealed partial class EngineRun
         var (formId, formVersion, formKey, _) = caseKey is null
             ? ((Guid?)null, (int?)null, (string?)null, "none")
             : await ResolveTaskForm(inst, node, new JsonObject { ["key"] = caseKey, ["mode"] = "case" });
+        var (states, defaultState) = caseKey is null ? (null, null) : await InitiatorStates(inst, caseKey);
         var rework = new TaskRow
         {
             Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, TokenId = token.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id,
             Name = $"اصلاح و ارسال دوباره: {inst.Process.Name}", Description = reason, Kind = "rework", FormId = formId, FormVersion = formVersion,
-            FormKey = formKey, RecordId = inst.Row.RecordId, AssigneeId = initiator, CreatedAt = Now, Priority = task.Priority,
+            FormKey = formKey, RecordId = inst.Row.RecordId, AssigneeId = initiator, CreatedAt = Now, Priority = task.Priority, FieldStates = states,
             Config = new JsonObject
             {
                 ["outcomes"] = new JsonArray(
@@ -298,11 +299,30 @@ public sealed partial class EngineRun
                     new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف از درخواست", ["type"] = "negative" }),
                 ["actions"] = new JsonArray("comment", "attach"),
                 ["formMode"] = "case",
+                ["defaultFieldState"] = defaultState,
             },
             ReturnInfo = await ReturnInfo(actor, reason, node.DisplayName),
         };
         await InsertTask(rework);
         await Announce(inst, rework);
+    }
+
+    /// <summary>
+    /// The field states the initiator had where the case record was filled in — the start event with the case form, else
+    /// the step that first saved it — so a correction never opens fields later steps decided (limits, grades, opinions).
+    /// </summary>
+    private async Task<(JsonObject? States, string? Default)> InitiatorStates(InstanceState inst, string caseKey)
+    {
+        var node = inst.Model.NoneStarts(null).FirstOrDefault(n => n.Obj("form")?["key"].S() == caseKey);
+        if (node is null)
+        {
+            var nodeId = await C.ExecuteScalarAsync<string?>(Tx.Cmd("""
+                select node_id from bpm.tasks where instance_id = @i and form_key = @caseKey and status = 'completed' and kind in ('user', 'approval', 'manual')
+                order by completed_at, id limit 1
+                """, new { i = inst.Row.Id, caseKey }, Ct));
+            node = nodeId is null ? null : inst.Model.Nodes.GetValueOrDefault(nodeId);
+        }
+        return (node?.Obj("fieldStates")?.DeepClone() as JsonObject, node?.Str("defaultFieldState"));
     }
 
     /// <summary>The initiator resubmitted or withdrew a returned case.</summary>

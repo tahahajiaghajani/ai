@@ -234,8 +234,9 @@ public sealed partial class ProcessEngine(
             {
                 var def = await forms.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
                     ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.");
-                var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), forms.Fields(def.Schema));
-                var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, data,
+                var fields = forms.Fields(def.Schema);
+                var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
+                var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
                     new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true), ct);
                 recordId = saved.RecordId;
                 foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
@@ -336,6 +337,25 @@ public sealed partial class ProcessEngine(
         return result.Count == 0 ? null : result;
     }
 
+    /// <summary>
+    /// What a person's form data may change in this step: read-only and hidden fields are dropped, and fields of type
+    /// hidden only pass when the step makes them editable — the engine saves with SkipPermissionCheck, which the forms
+    /// module treats as trusted (it would accept a hidden field from the engine, not from a person).
+    /// </summary>
+    public static JsonObject Writable(JsonObject data, IReadOnlyList<FormField> fields, IReadOnlyDictionary<string, string>? states)
+    {
+        var hiddenType = fields.Where(f => f.Type == "hidden").Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+        var result = new JsonObject();
+        foreach (var (k, v) in data)
+        {
+            var st = states?.GetValueOrDefault(k);
+            if (st is "readonly" or "hidden") continue;
+            if (hiddenType.Contains(k) && st is not ("editable" or "required")) continue;
+            result[k] = v?.DeepClone();
+        }
+        return result;
+    }
+
     /// <summary>Field states for an API response (a JsonObject keeps field keys exactly as written).</summary>
     public static JsonObject? StatesJson(IReadOnlyDictionary<string, string>? states) =>
         states is null ? null : new JsonObject(states.Select(kv => new KeyValuePair<string, JsonNode?>(kv.Key, kv.Value)));
@@ -365,9 +385,11 @@ public sealed partial class ProcessEngine(
         if (Forms is { } forms && task.FormId is { } formId)
         {
             var def = await forms.GetForm(formId, task.FormVersion, ct) ?? throw ApiException.BadRequest("فرم این کار پیدا نشد.");
-            var states = EffectiveStates(task.FieldStates, defaultState, forms.Fields(def.Schema));
+            var fields = forms.Fields(def.Schema);
+            var states = EffectiveStates(task.FieldStates, defaultState, fields);
             var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
-            var saved = await forms.Save(run.Tx, who, formId, def.Version, target, data, new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
+            var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
+                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 inst.Row.RecordId = saved.RecordId;
