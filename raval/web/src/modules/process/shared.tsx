@@ -58,6 +58,23 @@ export function CaseNumber({ value, fallback = "—" }: { value?: string | null;
 /** The same isolation for plain-text strings (titles, toasts): LRI … PDI around the code. */
 export const ltrText = (value?: string | null) => (value ? `⁦${value}⁩` : "");
 
+/** The engine's own outcome keys (default outcomes of tasks, returns, corrections, answers), for rows without a label. */
+export const OUTCOME_LABEL: Record<string, string> = {
+  approve: "تأیید", reject: "رد", done: "انجام شد", returned: "برگشت‌خورده", resubmit: "ارسال دوباره", withdraw: "انصراف از درخواست",
+  answer: "پاسخ داده شد", cancelled: "لغو شد", error: "خطا",
+};
+
+/** What a person reads for an outcome: the server's label, else the step's own outcome, else the built-in label, else the key. */
+export function outcomeText(key?: string | null, label?: string | null, outcomes?: { key: string; label?: string }[]): string {
+  if (!key) return "";
+  return label || outcomes?.find((o) => o.key === key)?.label || OUTCOME_LABEL[key] || key;
+}
+
+export function OutcomeTag({ outcome, label, outcomes }: { outcome?: string | null; label?: string | null; outcomes?: { key: string; label?: string }[] }) {
+  if (!outcome) return null;
+  return <Tag>{outcomeText(outcome, label, outcomes)}</Tag>;
+}
+
 export function StatusTag({ status }: { status: string }) {
   const s = INSTANCE_STATUS[status] ?? { label: status, color: "default" };
   return <Tag color={s.color}>{s.label}</Tag>;
@@ -110,7 +127,7 @@ export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
                   {e.onBehalfOfName && <span className="muted"> به جانشینی از {e.onBehalfOfName}</span>}
                 </div>
               )}
-              {e.outcome && e.outcome !== "cancelled" && <Tag>{e.outcome}</Tag>}
+              {e.outcome && e.outcome !== "cancelled" && <OutcomeTag outcome={e.outcome} label={e.outcomeLabel} />}
               {e.outcome === "cancelled" && <Tag>لغو شد</Tag>}
               {!e.endedAt && <Tag color="blue">در جریان</Tag>}
             </>

@@ -11,7 +11,7 @@ import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { formatJalali } from "@/lib/jalali";
 import { processApi, useKartable, useKartableCounts, useKartableLive, type TaskListItem } from "./api";
-import { CaseNumber, DateText, SlaTag, StatusTag, TASK_KIND } from "./shared";
+import { CaseNumber, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND } from "./shared";
 
 const FOLDERS = [
   { key: "current", label: "کارتابل جاری" },
@@ -95,7 +95,7 @@ export function KartablePage() {
     },
     { title: "آغازگر", dataIndex: "initiatorName", key: "init" },
     folder === "done"
-      ? { title: "انجام", key: "done", render: (t: TaskListItem) => <><DateText value={t.completedAt} /> {t.outcome && <Tag>{t.outcome}</Tag>}</> }
+      ? { title: "انجام", key: "done", render: (t: TaskListItem) => <><DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} /></> }
       : { title: "مهلت", key: "due", render: (t: TaskListItem) => <SlaTag status={t.slaStatus} dueAt={t.dueAt} /> },
     { title: "رسیدن", key: "created", render: (t: TaskListItem) => <DateText value={t.createdAt} /> },
   ];

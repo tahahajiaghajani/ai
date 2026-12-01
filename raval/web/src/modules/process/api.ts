@@ -55,6 +55,8 @@ export interface TaskListItem {
   claimedAt?: string;
   completedAt?: string;
   outcome?: string;
+  /** the outcome's label, when the server knows it (the step's outcomes or the engine's own) */
+  outcomeLabel?: string | null;
   assigneeId?: string;
   assigneeName?: string;
   delegatedFromName?: string;
@@ -80,6 +82,7 @@ export interface TimelineEntry {
   nodeType?: string;
   nodeName?: string;
   outcome?: string;
+  outcomeLabel?: string | null;
   action?: string;
   note?: string;
   data?: any;
@@ -116,6 +119,7 @@ export interface TaskDetail {
     claimedAt?: string;
     completedAt?: string;
     outcome?: string;
+    outcomeLabel?: string | null;
     comment?: string;
     nodeId: string;
     nodeType?: string;
@@ -197,7 +201,7 @@ export interface InstanceDetail {
   tokens?: any[] | null;
   tasks: {
     id: string; name: string; kind: string; status: string; nodeId: string; createdAt: string; completedAt?: string; dueAt?: string;
-    slaStatus: string; outcome?: string; assigneeName?: string; completedByName?: string; onBehalfOfName?: string;
+    slaStatus: string; outcome?: string; outcomeLabel?: string | null; assigneeName?: string; completedByName?: string; onBehalfOfName?: string;
   }[];
   timers: { id: string; nodeId: string; kind: string; dueAt: string; status: string }[];
   incidents?: { id: string; nodeId?: string; error: string; kind?: string; createdAt: string; resolvedAt?: string; attempts: number; resolvedByName?: string }[] | null;

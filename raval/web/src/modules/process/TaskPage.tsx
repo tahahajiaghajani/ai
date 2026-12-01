@@ -14,7 +14,7 @@ import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/
 import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { useKartableLive, type Outcome, type TaskDetail } from "./api";
-import { AttachmentList, CaseNumber, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
 
 type Dialog = null | "forward" | "cc" | "delegate" | "return" | "info" | "reassign" | "comment" | { outcome: Outcome };
 
@@ -178,7 +178,7 @@ export function TaskPage() {
               { key: "d", label: "مهلت", children: t.dueAt ? <><DateText value={t.dueAt} /> <SlaTag status={t.slaStatus} /></> : "—" },
               { key: "c", label: "رسیدن", children: <DateText value={t.createdAt} /> },
               { key: "i", label: "آغازگر", children: t.names?.initiator ?? "—" },
-              ...(t.completedAt ? [{ key: "done", label: "انجام", children: <>{t.names?.completedBy}{t.names?.onBehalfOf && ` (به جانشینی از ${t.names.onBehalfOf})`} · <DateText value={t.completedAt} /> {t.outcome && <Tag>{t.outcome}</Tag>}</> }] : []),
+              ...(t.completedAt ? [{ key: "done", label: "انجام", children: <>{t.names?.completedBy}{t.names?.onBehalfOf && ` (به جانشینی از ${t.names.onBehalfOf})`} · <DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} outcomes={t.outcomes} /></> }] : []),
             ]} />
           </Card>
           <Card size="small" style={{ marginTop: 12 }}>

@@ -1,9 +1,9 @@
 // Pages of the process module as people see them: case numbers, labels and filters. Run: npx vitest run src/modules/process
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { TaskListItem } from "./api";
+import type { TaskListItem, TimelineEntry } from "./api";
 import { CasesPage } from "./CasesPage";
 import { KartablePage } from "./KartablePage";
-import { CaseNumber, ltrText } from "./shared";
+import { CaseNumber, CaseTimeline, ltrText } from "./shared";
 import { click, fakeApi, renderRoutes, waitFor } from "./testing";
 
 vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
@@ -40,6 +40,36 @@ describe("case numbers in Persian text", () => {
     await waitFor(() => page.div.textContent!.includes("تأیید مدیر مستقیم"), "the kartable rows");
     const bdi = [...page.div.querySelectorAll("bdi")].find((b) => b.textContent === "1405-00001");
     expect(bdi?.getAttribute("dir")).toBe("ltr");
+    await page.unmount();
+  }, 30_000);
+});
+
+describe("outcomes in Persian", () => {
+  const at = "2026-12-01T08:00:00Z";
+  it("the case history shows outcome labels, not keys (done, approve, returned, resubmit)", async () => {
+    const items: TimelineEntry[] = [
+      { type: "activity", key: "1", at, endedAt: at, nodeType: "userTask", nodeName: "بررسی کارشناس", outcome: "done" },
+      { type: "activity", key: "2", at, endedAt: at, nodeType: "userTask", nodeName: "تأیید مدیر مستقیم", outcome: "returned" },
+      { type: "activity", key: "3", at, endedAt: at, nodeType: "userTask", nodeName: "اصلاح درخواست", outcome: "resubmit" },
+      { type: "activity", key: "4", at, endedAt: at, nodeType: "userTask", nodeName: "تأیید مدیر مستقیم", outcome: "approve", outcomeLabel: "موافقت" },
+    ];
+    const page = await renderRoutes([{ path: "/", element: <CaseTimeline items={items} /> }], "/");
+    const tags = [...page.div.querySelectorAll(".ant-tag")].map((t) => t.textContent);
+    expect(tags).toEqual(["انجام شد", "برگشت‌خورده", "ارسال دوباره", "موافقت"]);
+    await page.unmount();
+  });
+
+  it("the kartable's done folder shows the outcome label", async () => {
+    fakeApi({
+      "GET /kartable/counts": () => counts,
+      "GET /kartable": () => ({ items: [task({ status: "completed", completedAt: "2026-12-01T09:00:00Z", outcome: "reject" })], total: 1, page: 1, pageSize: 20 }),
+      "GET /processes/startable": () => [],
+    });
+    const page = await renderRoutes([{ path: "/kartable", element: <KartablePage /> }], "/kartable?folder=done");
+    await waitFor(() => page.div.textContent!.includes("تأیید مدیر مستقیم"), "the done folder");
+    const tags = [...page.div.querySelectorAll("tbody .ant-tag")].map((t) => t.textContent);
+    expect(tags).toContain("رد");
+    expect(tags).not.toContain("reject");
     await page.unmount();
   }, 30_000);
 });

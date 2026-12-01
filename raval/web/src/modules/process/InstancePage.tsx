@@ -12,7 +12,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { BpmnViewerView } from "./bpmn/bpmn";
 import { useKartableLive, type InstanceDetail } from "./api";
-import { AttachmentList, CaseNumber, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt, ltrText } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt, ltrText } from "./shared";
 
 const json = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
 
@@ -125,7 +125,7 @@ export function InstancePage() {
                       columns={[
                         { title: "کار", key: "n", render: (t: any) => <a onClick={() => nav(`/tasks/${t.id}`)}>{t.name}</a> },
                         { title: "نوع", dataIndex: "kind", render: (k: string) => TASK_KIND[k] ?? k },
-                        { title: "وضعیت", key: "s", render: (t: any) => <><TaskStatusTag status={t.status} />{t.outcome && <Tag>{t.outcome}</Tag>}</> },
+                        { title: "وضعیت", key: "s", render: (t: any) => <><TaskStatusTag status={t.status} /><OutcomeTag outcome={t.outcome} label={t.outcomeLabel} /></> },
                         { title: "انجام‌دهنده", key: "a", render: (t: any) => t.completedByName ? <>{t.completedByName}{t.onBehalfOfName && <span className="muted"> (به جانشینی از {t.onBehalfOfName})</span>}</> : t.assigneeName ?? <span className="muted">صف گروهی</span> },
                         { title: "رسیدن", dataIndex: "createdAt", render: (v: string) => <DateText value={v} /> },
                         { title: "مهلت", key: "d", render: (t: any) => t.status === "open" || t.status === "waiting" ? <><DateText value={t.dueAt} /> <SlaTag status={t.slaStatus} /></> : <DateText value={t.completedAt} /> },
