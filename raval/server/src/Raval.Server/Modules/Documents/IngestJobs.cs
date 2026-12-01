@@ -5,6 +5,7 @@ using Raval.Core.Ai;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
@@ -319,11 +320,18 @@ public sealed class RecyclePurgeJob(Db db, SettingsService settings, AuditServic
         if (days <= 0) return JobOutcome.Done(new JsonObject { ["skipped"] = "kept forever" });
         var cutoff = DateTime.UtcNow.AddDays(-days);
         var batches = (await db.Query<Guid>("select distinct delete_batch from docs.folders where deleted_at < @cutoff and delete_batch is not null", new { cutoff }, ct)).ToList();
-        foreach (var b in batches) await db.Tx(async (_, tx) => await LibraryService.PurgeBatch(tx, b, ct), ct);
+        var kept = new List<Guid>();
+        foreach (var b in batches)
+        {
+            // a deleted tree that still holds something live is left for a person to sort out (PurgeBatch says what)
+            try { await db.Tx(async (_, tx) => await LibraryService.PurgeBatch(tx, b, ct), ct); }
+            catch (ApiException e) when (e.Status == 409) { kept.Add(b); }
+        }
         var docs = (await db.Query<Guid>("select id from docs.documents where deleted_at < @cutoff", new { cutoff }, ct)).ToArray();
         foreach (var part in docs.Chunk(200)) await db.Tx(async (_, tx) => await LibraryService.PurgeDocuments(tx, part, ct), ct);
-        if (batches.Count + docs.Length > 0)
-            await audit.Write(UserContext.System(), "documents.recycle_purged", "library", null, new { folders = batches.Count, documents = docs.Length, days }, ct: ct);
-        return JobOutcome.Done(new JsonObject { ["folders"] = batches.Count, ["documents"] = docs.Length });
+        var purged = batches.Count - kept.Count;
+        if (purged + docs.Length > 0 || kept.Count > 0)
+            await audit.Write(UserContext.System(), "documents.recycle_purged", "library", null, new { folders = purged, documents = docs.Length, days, kept }, ct: ct);
+        return JobOutcome.Done(new JsonObject { ["folders"] = purged, ["documents"] = docs.Length, ["kept"] = kept.Count });
     }
 }

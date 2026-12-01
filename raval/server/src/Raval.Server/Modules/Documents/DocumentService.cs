@@ -159,6 +159,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                if (folderId is { } target) await LibraryService.LockLiveFolder(tx, target, ct);
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into docs.documents (id, library_id, folder_id, name, title, extension, current_version_id, published_version_id, version_label, status,
                       metadata, tags, scope_securable_id, content_type, size, index_status, created_by, updated_by)
@@ -505,6 +506,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                if (folderId is { } into) await LibraryService.LockLiveFolder(tx, into, ct);
                 var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
                 await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
                 await c.ExecuteAsync(tx.Cmd("""

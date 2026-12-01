@@ -190,6 +190,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
 
     internal static async Task InsertFolder(NpgsqlTransaction tx, Guid id, LibraryRow lib, FolderRow? parent, string name, UserContext who, CancellationToken ct)
     {
+        if (parent is not null) await LockLiveFolder(tx, parent.Id, ct);
         var exists = await tx.Connection!.ExecuteScalarAsync<bool>(tx.Cmd("""
             select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null)
             """, new { lib = lib.Id, parent = parent?.Id, name }, ct));
@@ -199,6 +200,20 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             values (@id, @lib, @parent, @name, @path, @by)
             """, new { id, lib = lib.Id, parent = parent?.Id, name, path = (parent?.Path ?? []).Append(id).ToArray(), by = who.User?.Id }, ct));
     }
+
+    /// <summary>
+    /// Inside a transaction that puts something into a folder (upload, move, new folder, restore): the folder is not
+    /// deleted, and stays so until the commit — a concurrent delete of the folder waits and then takes the new item
+    /// into the recycle bin with the rest, instead of leaving it live inside a deleted folder.
+    /// </summary>
+    internal static async Task LockLiveFolder(NpgsqlTransaction tx, Guid folderId, CancellationToken ct)
+    {
+        if (!await LiveFolder(tx, folderId, ct)) throw ApiException.NotFound("پوشه پیدا نشد.");
+    }
+
+    /// <summary>Is the folder not deleted? Locks it (for share) until the transaction ends when it is not.</summary>
+    internal static async Task<bool> LiveFolder(NpgsqlTransaction tx, Guid folderId, CancellationToken ct) =>
+        await tx.Connection!.ExecuteScalarAsync<Guid?>(tx.Cmd("select id from docs.folders where id = @folderId and deleted_at is null for share", new { folderId }, ct)) is not null;
 
     public async Task UpdateFolder(UserContext who, Guid libraryId, Guid id, FolderUpdate input, CancellationToken ct = default)
     {
@@ -219,6 +234,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var parentId = moving ? target?.Id : folder.ParentId;
         await db.Tx(async (c, tx) =>
         {
+            if (target is not null) await LockLiveFolder(tx, target.Id, ct);
             var clash = await c.ExecuteScalarAsync<bool>(tx.Cmd("""
                 select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null and id <> @id)
                 """, new { lib = libraryId, parent = parentId, name, id }, ct));
@@ -324,20 +340,14 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var folders = (await db.Query<FolderRow>("select * from docs.folders where library_id = @id and deleted_at is null order by name", new { id = lib.Id }, ct)).ToList();
         if (folders.Count == 0) return [];
         var byId = folders.ToDictionary(f => f.Id);
-        var bypass = await docAccess.Bypass(who, ct);
-        var libRead = bypass || (await access.Rows(who, lib.SecurableId, Perm.ViewItems, ct)).Allowed;
-        var cache = new Dictionary<Guid, bool>();
+        var reads = await FolderReader(who, lib, ct);
         var visible = new HashSet<Guid>();
         foreach (var f in folders)
         {
             Guid? sec = null;
             for (var i = f.Path.Length - 1; i >= 0 && sec is null; i--)
                 if (byId.TryGetValue(f.Path[i], out var a) && a.SecurableId is not null) sec = a.SecurableId;
-            bool ok;
-            if (bypass) ok = true;
-            else if (sec is null) ok = libRead;
-            else if (!cache.TryGetValue(sec.Value, out ok)) cache[sec.Value] = ok = await access.Has(who, sec.Value, Perm.ViewItems, ct) || await access.Has(who, sec.Value, Perm.BrowseStructure, ct);
-            if (ok) visible.Add(f.Id);
+            if (await reads(sec)) visible.Add(f.Id);
         }
         // folders holding documents the person can see through unique permissions
         var scope = await docAccess.Scope(who, [lib], ct: ct);
@@ -356,22 +366,37 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         return result;
     }
 
+    /// <summary>Whether a person may see a folder whose scope (its nearest securable; null = the library's) is given:
+    /// «مشاهده» or «مرور ساختار» on that scope, or read rights on the library. The folder tree and the recycle bin
+    /// use the same test.</summary>
+    private async Task<Func<Guid?, Task<bool>>> FolderReader(UserContext who, LibraryRow lib, CancellationToken ct)
+    {
+        var bypass = await docAccess.Bypass(who, ct);
+        var libRead = bypass || (await access.Rows(who, lib.SecurableId, Perm.ViewItems, ct)).Allowed;
+        var cache = new Dictionary<Guid, bool>();
+        return async sec =>
+        {
+            if (bypass) return true;
+            if (sec is null) return libRead;
+            if (!cache.TryGetValue(sec.Value, out var ok))
+                cache[sec.Value] = ok = await access.Has(who, sec.Value, Perm.ViewItems, ct) || await access.Has(who, sec.Value, Perm.BrowseStructure, ct);
+            return ok;
+        };
+    }
+
     // ------------------------------------------------------------------------------------------ delete, recycle bin
 
     public async Task DeleteFolder(UserContext who, Guid libraryId, Guid id, CancellationToken ct = default)
     {
         var lib = await Library(libraryId, ct);
         var folder = await Folder(id, libraryId, ct);
-        var sec = await docAccess.FolderSecurable(folder.Id, lib, ct);
-        await access.Demand(who, sec, Perm.DeleteItems, ct, "برای حذف این پوشه دسترسی «حذف» لازم است.");
-        // every unique-permission scope inside must allow deleting too
-        var scopes = await db.Query<Guid>("""
-            select distinct securable_id from docs.folders where @id = any(path) and deleted_at is null and securable_id is not null
-            union select distinct d.securable_id from docs.documents d join docs.folders f on f.id = d.folder_id
-            where @id = any(f.path) and d.deleted_at is null and d.securable_id is not null
-            """, new { id }, ct);
-        foreach (var s in scopes)
-            if (!await access.Has(who, s, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+        var folderSecurables = (await db.Query<Guid>("""
+            select securable_id from docs.folders where @id = any(path) and deleted_at is null and securable_id is not null
+            """, new { id }, ct)).ToList();
+        var docs = (await db.Query<DocumentRow>("""
+            select d.* from docs.documents d join docs.folders f on f.id = d.folder_id where @id = any(f.path) and d.deleted_at is null
+            """, new { id }, ct)).ToList();
+        await DemandDeleteTree(who, lib, folder, folderSecurables, docs, ct);
         var locked = await db.Scalar<string?>("""
             select u.display_name from docs.documents d join docs.folders f on f.id = d.folder_id join iam.users u on u.id = d.checked_out_by
             where @id = any(f.path) and d.deleted_at is null and d.checked_out_by is not null and d.checked_out_by <> @me limit 1
@@ -390,8 +415,24 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }, ct);
     }
 
+    /// <summary>
+    /// Deleting or purging a folder tree needs «حذف» on the folder's scope, on every folder inside that has its own
+    /// securable, and on every document inside — read with the row filters of the granting assignments, so a right
+    /// limited to some documents never takes the others with the folder.
+    /// </summary>
+    private async Task DemandDeleteTree(UserContext who, LibraryRow lib, FolderRow root, IReadOnlyCollection<Guid> folderSecurables, IReadOnlyCollection<DocumentRow> docs,
+        CancellationToken ct)
+    {
+        await access.Demand(who, await docAccess.FolderSecurable(root.Id, lib, ct), Perm.DeleteItems, ct, "برای حذف این پوشه دسترسی «حذف» لازم است.");
+        foreach (var s in folderSecurables.Distinct())
+            if (!await access.Has(who, s, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+        foreach (var d in docs)
+            if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+    }
+
     /// <summary>Recycle-bin entries of a library: deleted documents (not inside a deleted folder) and deleted folder
-    /// trees, those the person deleted or may delete.</summary>
+    /// trees, those the person deleted or may delete — trimmed like the live library: a folder only when its scope
+    /// may be seen (as in the folder tree), with the count of the documents inside that the person may read.</summary>
     public async Task<List<JsonObject>> RecycleBin(UserContext who, LibraryRow lib, CancellationToken ct = default)
     {
         var scope = await docAccess.Scope(who, [lib], ct: ct);
@@ -404,15 +445,24 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
               and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
             order by d.deleted_at desc limit 500
             """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
-        var folders = await db.Rows("""
-            select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name,
-                   (select count(*) from docs.documents d where d.delete_batch = f.delete_batch) as documents
+        var folders = await db.Rows($"""
+            select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name, docs.folder_scope(f.id) as scope_securable_id,
+                   (select count(*) from docs.documents d {scope.Joins}
+                    where d.delete_batch = f.delete_batch and l.deleted_at is null and vis.vid is not null and {scope.AccessSql}) as documents
             from docs.folders f left join iam.users u on u.id = f.deleted_by
             where f.library_id = @lib and f.deleted_at is not null and (f.deleted_by = @me or @all)
               and not exists (select 1 from docs.folders p where p.id = f.parent_id and p.delete_batch = f.delete_batch)
             order by f.deleted_at desc limit 200
-            """, new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }, ct);
-        return [.. folders, .. docs];
+            """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
+        var reads = await FolderReader(who, lib, ct);
+        var shown = new List<JsonObject>();
+        foreach (var f in folders)
+        {
+            var sec = f["scopeSecurableId"]?.GetValue<Guid>();
+            f.Remove("scopeSecurableId");
+            if (await reads(sec)) shown.Add(f);
+        }
+        return [.. shown, .. docs];
     }
 
     public async Task Restore(UserContext who, Guid libraryId, RecycleRequest req, CancellationToken ct = default)
@@ -429,6 +479,21 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     private async Task<bool> MayRestore(UserContext who, LibraryRow lib, Guid? deletedBy, Guid securable, CancellationToken ct) =>
         (deletedBy is { } d && d == who.User?.Id) || await access.Has(who, securable, Perm.DeleteItems, ct);
 
+    /// <summary>
+    /// An item whose folder is deleted too goes back to the library root — only when that changes nobody's access
+    /// (its permissions are its own, or its folders had the library's) and the person may add there; otherwise its
+    /// folder has to be restored first, so a restore never widens (or narrows) who reads it.
+    /// </summary>
+    private async Task DemandRestoreAtRoot(UserContext who, LibraryRow lib, Guid? ownSecurable, Guid? scopeSecurable, CancellationToken ct)
+    {
+        var unique = ownSecurable is { } own && await access.Securable(own, ct) is { Inherits: false };
+        var scopeAcl = (await access.Securable(scopeSecurable ?? lib.SecurableId, ct))?.AclId;
+        var libAcl = (await access.Securable(lib.SecurableId, ct))?.AclId;
+        if (!unique && scopeAcl != libAcl)
+            throw ApiException.Conflict("پوشهٔ این مورد هم حذف شده است و دسترسی‌های آن با ریشهٔ کتابخانه فرق دارد؛ ابتدا پوشه را از سطل بازیافت بازگردانید.", "folder_deleted");
+        await access.Demand(who, lib.SecurableId, Perm.AddItems, ct, "پوشهٔ این مورد حذف شده است و در ریشهٔ کتابخانه دسترسی «افزودن» ندارید؛ ابتدا پوشه را بازگردانید.");
+    }
+
     private async Task RestoreDocument(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
     {
         var d = await db.One<DocumentRow>("select * from docs.documents where id = @id and library_id = @lib and deleted_at is not null", new { id, lib = lib.Id }, ct)
@@ -437,8 +502,8 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         if (!await MayRestore(who, lib, d.DeletedBy, DocAccess.EffectiveSecurable(d, lib), ct)) throw ApiException.Forbidden();
         await db.Tx(async (c, tx) =>
         {
-            // the folder is gone: back to the library root
-            var folderAlive = d.FolderId is { } f && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from docs.folders where id = @f and deleted_at is null)", new { f }, ct));
+            var folderAlive = d.FolderId is { } f && await LiveFolder(tx, f, ct);
+            if (d.FolderId is not null && !folderAlive) await DemandRestoreAtRoot(who, lib, d.SecurableId, d.ScopeSecurableId, ct);
             var folder = folderAlive ? d.FolderId : null;
             var name = await FreeName(tx, lib.Id, folder, d.Name, d.Id, ct);
             await c.ExecuteAsync(tx.Cmd("""
@@ -452,14 +517,30 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }, ct);
     }
 
+    /// <summary>A deleted folder the person may see that is a recycle-bin entry: the top of its delete batch (the
+    /// folders below it are restored and purged with it, never by their own id).</summary>
+    private async Task<FolderRow> BinFolder(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
+    {
+        var f = await db.One<FolderRow>("""
+            select f.* from docs.folders f
+            where f.id = @id and f.library_id = @lib and f.deleted_at is not null
+              and not exists (select 1 from docs.folders p where p.id = f.parent_id and p.delete_batch = f.delete_batch)
+            """, new { id, lib = lib.Id }, ct);
+        if (f is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        var scope = await db.Scalar<Guid?>("select docs.folder_scope(@id)", new { id = f.Id }, ct);
+        if (!await (await FolderReader(who, lib, ct))(scope)) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        return f;
+    }
+
     private async Task RestoreFolder(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
     {
-        var f = await db.One<FolderRow>("select * from docs.folders where id = @id and library_id = @lib and deleted_at is not null", new { id, lib = lib.Id }, ct)
-                ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        var f = await BinFolder(who, lib, id, ct);
         if (!await MayRestore(who, lib, f.DeletedBy, await docAccess.FolderSecurable(f.Id, lib, ct), ct)) throw ApiException.Forbidden();
         await db.Tx(async (c, tx) =>
         {
-            var parentAlive = f.ParentId is { } p && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from docs.folders where id = @p and deleted_at is null)", new { p }, ct));
+            var parentAlive = f.ParentId is { } p && await LiveFolder(tx, p, ct);
+            if (f.ParentId is not null && !parentAlive)
+                await DemandRestoreAtRoot(who, lib, f.SecurableId, await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select docs.folder_scope(@id)", new { id }, ct)), ct);
             var parent = parentAlive ? await c.QueryFirstAsync<FolderRow>(tx.Cmd("select * from docs.folders where id = @p", new { p = f.ParentId }, ct)) : null;
             var name = f.Name;
             for (var i = 2; await c.ExecuteScalarAsync<bool>(tx.Cmd("""
@@ -488,7 +569,8 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         return candidate;
     }
 
-    /// <summary>Deletes recycle-bin entries for good (rows, versions, chunks, unique securables; files stay in the content store).</summary>
+    /// <summary>Deletes recycle-bin entries for good (rows, versions, chunks, unique securables; files stay in the content
+    /// store). A folder entry takes its whole deleted tree, so it needs «حذف» over everything in it, as deleting it did.</summary>
     public async Task Purge(UserContext who, Guid libraryId, RecycleRequest req, CancellationToken ct = default)
     {
         var lib = await Library(libraryId, ct);
@@ -496,12 +578,13 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         {
             if (item.Type == "folder")
             {
-                var f = await db.One<FolderRow>("select * from docs.folders where id = @id and library_id = @lib and deleted_at is not null", new { id = item.Id, lib = lib.Id }, ct)
-                        ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
-                if (!await access.Has(who, await docAccess.FolderSecurable(f.Id, lib, ct), Perm.DeleteItems, ct)) throw ApiException.Forbidden();
+                var f = await BinFolder(who, lib, item.Id, ct);
+                var batch = f.DeleteBatch!.Value;
+                var (folders, docs) = await BatchContent(batch, ct);
+                await DemandDeleteTree(who, lib, f, folders.Where(x => x.SecurableId is not null).Select(x => x.SecurableId!.Value).ToList(), docs, ct);
                 await db.Tx(async (c, tx) =>
                 {
-                    await PurgeBatch(tx, f.DeleteBatch!.Value, ct);
+                    await PurgeBatch(tx, batch, ct);
                     await audit.Write(who, "documents.folder_purged", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
                 }, ct);
             }
@@ -521,22 +604,51 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         access.InvalidateSecurables();
     }
 
+    /// <summary>What purging a delete batch removes: the deleted folders of its tree and the deleted documents in them
+    /// (or deleted with it).</summary>
+    private async Task<(List<FolderRow> Folders, List<DocumentRow> Docs)> BatchContent(Guid batch, CancellationToken ct)
+    {
+        var folders = (await db.Query<FolderRow>("""
+            select * from docs.folders where deleted_at is not null and path && array(select id from docs.folders where delete_batch = @batch)
+            """, new { batch }, ct)).ToList();
+        var docs = (await db.Query<DocumentRow>("""
+            select * from docs.documents where deleted_at is not null and (folder_id = any(@folders) or delete_batch = @batch)
+            """, new { folders = folders.Select(f => f.Id).ToArray(), batch }, ct)).ToList();
+        return (folders, docs);
+    }
+
+    /// <summary>Deletes deleted documents for good (a document restored meanwhile stays).</summary>
     internal static async Task PurgeDocuments(NpgsqlTransaction tx, Guid[] ids, CancellationToken ct)
     {
         var c = tx.Connection!;
-        var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.documents where id = any(@ids) and securable_id is not null", new { ids }, ct))).ToArray();
-        await c.ExecuteAsync(tx.Cmd("delete from docs.documents where id = any(@ids)", new { ids }, ct));
+        var secs = (await c.QueryAsync<Guid?>(tx.Cmd("delete from docs.documents where id = any(@ids) and deleted_at is not null returning securable_id", new { ids }, ct)))
+            .Where(s => s is not null).Select(s => s!.Value).ToArray();
         if (secs.Length > 0) await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
     }
 
-    /// <summary>Deletes a deleted folder tree for good: every folder and document under it (whatever recycle-bin entry
-    /// they belong to), then the unique securables.</summary>
+    /// <summary>
+    /// Deletes a deleted folder tree for good: every deleted folder and document under it (whatever recycle-bin entry
+    /// they belong to), then the unique securables. Something live inside (left by an upload that raced the delete
+    /// before uploads locked their folder) is never purged with it: the purge stops with a message instead.
+    /// </summary>
     internal static async Task PurgeBatch(NpgsqlTransaction tx, Guid batch, CancellationToken ct)
     {
         var c = tx.Connection!;
-        var roots = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where delete_batch = @batch", new { batch }, ct))).ToArray();
-        var folders = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where path && @roots", new { roots }, ct))).ToArray();
-        var docs = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.documents where folder_id = any(@folders) or delete_batch = @batch", new { folders, batch }, ct))).ToArray();
+        var roots = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where delete_batch = @batch for update", new { batch }, ct))).ToArray();
+        if (roots.Length == 0) return;
+        var live = await c.ExecuteScalarAsync<string?>(tx.Cmd("""
+            select name from (
+              select f.name from docs.folders f where f.path && @roots and f.deleted_at is null
+              union all
+              select d.name from docs.documents d join docs.folders f on f.id = d.folder_id where f.path && @roots and d.deleted_at is null) x
+            limit 1
+            """, new { roots }, ct));
+        if (live is not null)
+            throw ApiException.Conflict($"«{live}» درون این پوشهٔ حذف‌شده هنوز حذف نشده است؛ آن را به پوشهٔ دیگری منتقل یا حذف کنید.", "live_items");
+        var folders = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where path && @roots and deleted_at is not null", new { roots }, ct))).ToArray();
+        var docs = (await c.QueryAsync<Guid>(tx.Cmd("""
+            select id from docs.documents where (folder_id = any(@folders) or delete_batch = @batch) and deleted_at is not null
+            """, new { folders, batch }, ct))).ToArray();
         await PurgeDocuments(tx, docs, ct);
         var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.folders where id = any(@folders) and securable_id is not null", new { folders }, ct))).ToArray();
         await c.ExecuteAsync(tx.Cmd("delete from docs.folders where id = any(@folders)", new { folders }, ct));
