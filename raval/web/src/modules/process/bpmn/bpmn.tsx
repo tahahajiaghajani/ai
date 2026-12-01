@@ -7,6 +7,7 @@ import NavigatedViewer from "bpmn-js/lib/NavigatedViewer";
 import "bpmn-js/dist/assets/diagram-js.css";
 import "bpmn-js/dist/assets/bpmn-js.css";
 import "bpmn-js/dist/assets/bpmn-font/css/bpmn.css";
+import { faNum } from "@/lib/persian";
 import ravalModdle from "./ravalModdle.json";
 
 export type BpmnElement = any;
@@ -55,6 +56,21 @@ export function formalExpression(modeler: any, body: string | undefined | null) 
   return modeler.get("moddle").create("bpmn:FormalExpression", { body: body.trim() });
 }
 
+/**
+ * Why bpmn-js could not open a diagram, in Persian: its own messages are the XML parser's English («unparsable content …
+ * nested error: missing start tag»). The parser counts lines and columns from zero.
+ */
+export function importErrorMessage(e: unknown): string {
+  const raw = String((e as any)?.message ?? e ?? "");
+  if (raw.includes("failed to parse document as <bpmn:Definitions>")) return "این فایل یک نمودار BPMN 2.0 نیست.";
+  if (raw.includes("no diagram to display")) return "این فایل نمودار قابل نمایشی ندارد (بخش BPMN DI در آن نیست).";
+  if (raw.includes("unparsable content")) {
+    const at = /line: (\d+)\s+column: (\d+)/.exec(raw);
+    return `فایل XML خوانا نیست یا ناقص است${at ? ` (سطر ${faNum(+at[1] + 1)}، ستون ${faNum(+at[2] + 1)})` : ""}.`;
+  }
+  return "فایل BPMN درست نیست.";
+}
+
 export const elementType = (e: BpmnElement): string => (e?.type ?? "").replace(/^bpmn:/, "").replace(/^\w/, (c: string) => c.toLowerCase());
 
 export interface ModelerHandle {
@@ -96,7 +112,10 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
       if (!m || !xml) return;
       m.importXML(xml)
         .then(() => m.get("canvas").zoom("fit-viewport", "auto"))
-        .catch((e: any) => callbacks.current.onError?.(`نمودار باز نشد: ${e?.message ?? e}`));
+        .catch((e: any) => {
+          console.warn("bpmn import:", e); // the parser's own text, for support
+          callbacks.current.onError?.(`نمودار باز نشد: ${importErrorMessage(e)}`);
+        });
     }, [xml]);
 
     useImperativeHandle(ref, () => ({
