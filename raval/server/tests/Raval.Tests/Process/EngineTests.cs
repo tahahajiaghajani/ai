@@ -263,6 +263,44 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AFailingCompletionConditionCountsTheChildOnceWhenRetried()
+    {
+        var a = await User("mic_a");
+        var b = await User("mic_b");
+        var c = await User("mic_c");
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("vote", new { assignment = new { rule = "variable", variable = "member" }, approval = true,
+                multiInstance = new { collection = "committee", elementVariable = "member", outputCollection = "votes" } },
+                "رأی", B.Mi(false, null, "nrOfCompletedInstances >= requiredApprovals"))}}
+            {{B.End()}}{{B.Flows("start", "vote", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        var r = await app.Start(p, await User("mic_init"), new { committee = new[] { a.ToString(), b.ToString(), c.ToString() } });
+        var tasks = await app.OpenTasks(r.InstanceId);
+        // requiredApprovals is not set: the condition fails and the vote waits as an incident
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        Assert.Single(await app.Incidents(r.InstanceId));
+        Task<JsonObject> Loop() => app.Database.Db.Scalar<string>("select loop::text from bpm.tokens where instance_id = @id and node_id = 'vote' and loop->>'child' is null",
+            new { id = r.InstanceId }).ContinueWith(x => JsonNode.Parse(x.Result)!.AsObject());
+        Assert.Equal(0, (await Loop())["completed"]!.GetValue<int>()); // nothing counted while the step failed
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.SetVariables(admin, r.InstanceId, new JsonObject { ["requiredApprovals"] = 3 }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+        var loop = await Loop();
+        Assert.Equal(1, loop["completed"]!.GetValue<int>());
+        Assert.Equal(1, loop["outcomes"]!["approve"]!.GetValue<int>());
+        Assert.Single(loop["results"]!.AsArray());
+        // 3 of 3 needs three real approvals: after the second, the third is still open
+        await app.Complete(b, tasks.Single(t => t.AssigneeId == b).Id, "approve");
+        Assert.Equal(c, Assert.Single(await app.OpenTasks(r.InstanceId)).AssigneeId);
+        await app.Complete(c, tasks.Single(t => t.AssigneeId == c).Id, "approve");
+        var inst = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", inst.Status);
+        Assert.Equal(3, inst.Variables["votes"]!.AsArray().Select(v => v!["index"]!.GetValue<int>()).Distinct().Count());
+    }
+
+    [DbFact]
     public async Task SequentialMultiInstanceRunsOneAfterAnother()
     {
         var u = await User("seq");

@@ -710,36 +710,40 @@ public sealed partial class EngineRun
 
     private async Task MiChildCompleted(InstanceState inst, TokenRow child)
     {
-        Consume(child);
-        if (child.ParentId is not { } bid || !inst.Tokens.TryGetValue(bid, out var body) || !body.Live) return;
+        if (child.ParentId is not { } bid || !inst.Tokens.TryGetValue(bid, out var body) || !body.Live)
+        {
+            Consume(child);
+            return;
+        }
         var node = inst.Model.Node(body.NodeId);
         var mi = node.MultiInstance!;
         var loop = body.L;
         var n = loop["n"].I() ?? 0;
         var completed = (loop["completed"].I() ?? 0) + 1;
         var active = Math.Max(0, (loop["active"].I() ?? 1) - 1);
-        loop["completed"] = completed;
-        loop["active"] = active;
         var outcome = child.D["outcome"].S();
-        if (outcome is not null)
-        {
-            var o = loop["outcomes"] as JsonObject ?? [];
-            o[outcome] = (o[outcome].I() ?? 0) + 1;
-            loop["outcomes"] = o;
-        }
+        var outcomes = loop["outcomes"]?.DeepClone() as JsonObject ?? [];
+        if (outcome is not null) outcomes[outcome] = (outcomes[outcome].I() ?? 0) + 1;
         var index = child.Loop?["index"].I() ?? 0;
-        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
-        if (loop["results"] is not JsonArray results) loop["results"] = results = [];
-        results.Add(new JsonObject { ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(), ["comment"] = child.D["comment"]?.DeepClone() });
-        body.Dirty = true;
 
+        // the completion condition is evaluated before anything is counted: when it fails (an incident on this child,
+        // retried later) the body's counters, outcomes and results must not already include the child
         var done = completed >= n;
         if (!done && !string.IsNullOrWhiteSpace(mi.CompletionCondition))
         {
             var vars = VarsFor(inst, body, ("nrOfInstances", n), ("nrOfCompletedInstances", completed), ("nrOfActiveInstances", active),
-                ("outcomes", loop["outcomes"]?.DeepClone()), ("loopCounter", index));
+                ("outcomes", outcomes.DeepClone()), ("loopCounter", index));
             done = EvalBool(mi.CompletionCondition, vars, $"شرط پایان چندنمونه‌ای «{node.DisplayName}»");
         }
+
+        Consume(child);
+        loop["completed"] = completed;
+        loop["active"] = active;
+        loop["outcomes"] = outcomes;
+        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
+        if (loop["results"] is not JsonArray results) loop["results"] = results = [];
+        results.Add(new JsonObject { ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(), ["comment"] = child.D["comment"]?.DeepClone() });
+        body.Dirty = true;
         if (done)
         {
             foreach (var x in inst.Tokens.Values.Where(x => x.Live && x.ParentId == body.Id).ToList()) await CancelToken(inst, x, "پایان چندنمونه‌ای");
