@@ -50,6 +50,28 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task CcOnlyFromOpenTasks()
+    {
+        var a = await app.CreateUser(Uniq("cco_a"));
+        var b = await app.CreateUser(Uniq("cco_b"));
+        var x = await app.CreateUser(Uniq("cco_x"));
+        var p = await app.Deploy(TwoSteps(a, b));
+        var r = await app.Start(p, a);
+        var s1 = await app.OneTask(r.InstanceId, "s1");
+        await app.Complete(a, s1.Id);
+        // a former assignee cannot hand the case to someone else through a task that is done
+        var e1 = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Cc(Ctx(a), s1.Id, new CcInput([x], null), default)));
+        Assert.Equal(409, e1.Status);
+        var s2 = await app.OneTask(r.InstanceId, "s2");
+        await app.Complete(b, s2.Id);
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+        var e2 = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Cc(Ctx(b), s2.Id, new CcInput([x], null), default)));
+        Assert.Equal(409, e2.Status);
+        Assert.False(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.participants where instance_id = @id and user_id = @x)", new { id = r.InstanceId, x }));
+        await Assert.ThrowsAsync<ApiException>(() => Q(q => q.TaskDetail(Ctx(x), s2.Id, default)));
+    }
+
+    [DbFact]
     public async Task ReturnToPreviousStepAndToInitiator()
     {
         var a = await app.CreateUser(Uniq("rt_a"));

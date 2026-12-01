@@ -208,6 +208,9 @@ public sealed partial class ProcessEngine
     public Task Cc(UserContext who, Guid taskId, CcInput input, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         var me = who.Require().Id;
+        // a CC makes people participants (case page, files, task forms): only from a task that is still in someone's hands
+        if (inst.Row.Ended) throw ApiException.Conflict("این پرونده بسته شده است.", "closed");
+        if (!task.Open) throw ApiException.Conflict("این کار انجام یا لغو شده است؛ رونوشت فقط از کارهای باز ممکن است.", "done");
         var acting = await HolderOrManager(run, who, task, inst, ct);
         if (acting is not null) Allowed(task, "cc", "رونوشت");
         var users = input.UserIds.Distinct().Where(u => u != me).ToArray();
