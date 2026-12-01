@@ -265,10 +265,13 @@ public sealed class ProcessTestApp : IAsyncLifetime
         public Guid? OwnerId { get; set; }
     }
 
+    /// <summary>Freezes the engine clock at a Tehran local time (SLA arithmetic exact to the second, whatever the machine load).</summary>
+    public void FreezeAt(DateTime tehranLocal) => Clock.Frozen = Raval.Core.Persian.Jalali.FromTehran(tehranLocal);
+
     /// <summary>Moves the engine clock forward and runs every engine job that is due by then (jobs they queue too).</summary>
     public async Task<int> RunJobs(TimeSpan? advance = null, int max = 500)
     {
-        if (advance is { } a) Clock.Offset += a;
+        if (advance is { } a) Clock.Advance(a);
         var until = Clock.UtcNow;
         var registry = Services.GetRequiredService<JobRegistry>();
         var n = 0;

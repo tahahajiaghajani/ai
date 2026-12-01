@@ -176,11 +176,27 @@ public sealed class EngineFault(string message, string kind = "node") : Exceptio
     public string Kind { get; } = kind;
 }
 
-/// <summary>The engine's notion of "now" (tests move it forward to fire timers).</summary>
+/// <summary>The engine's notion of "now" (tests move it forward to fire timers, or freeze it for exact SLA arithmetic).</summary>
 public sealed class ProcessClock
 {
     public TimeSpan Offset { get; set; }
-    public DateTime UtcNow => DateTime.UtcNow + Offset;
+    /// <summary>A fixed instant (tests): "now" stands still until <see cref="Advance"/> moves it, whatever the machine load.</summary>
+    public DateTime? Frozen { get; set; }
+    public DateTime UtcNow => Frozen ?? DateTime.UtcNow + Offset;
+
+    /// <summary>Moves "now" forward: the frozen instant when there is one, the offset otherwise.</summary>
+    public void Advance(TimeSpan by)
+    {
+        if (Frozen is { } f) Frozen = f + by;
+        else Offset += by;
+    }
+
+    /// <summary>Back to the machine's clock.</summary>
+    public void Reset()
+    {
+        Frozen = null;
+        Offset = TimeSpan.Zero;
+    }
 }
 
 /// <summary>Published models never change: parsed once per version.</summary>

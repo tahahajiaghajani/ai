@@ -91,42 +91,44 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     {
         var a = await app.CreateUser(Uniq("sla_a"));
         var init = await app.CreateUser(Uniq("sla_i"));
-        // "now" = Wednesday 10:00 Tehran of a week without holidays
-        var wed = new DateTime(2026, 11, 4, 10, 0, 0);
-        app.Clock.Offset = Jalali.FromTehran(wed) - DateTime.UtcNow;
-        var p = await app.Deploy(B.Doc($$"""
-            {{B.Start()}}{{B.User("s1", B.UserTask(a, new { due = new { duration = "P1D", businessTime = true, warnBefore = "PT2H" } }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
-            """));
-        var r = await app.Start(p, init);
-        var t = await app.OneTask(r.InstanceId);
-        var due = Jalali.ToTehran(t.DueAt!.Value);
-        Assert.Equal(DayOfWeek.Saturday, due.DayOfWeek); // Thursday and Friday are not working days
-        Assert.Equal((10, 0), (due.Hour, due.Minute));
-        var warn = Jalali.ToTehran(t.WarnAt!.Value);
-        Assert.Equal((8, 0), (warn.Hour, warn.Minute));
+        // "now" = Wednesday 10:00 Tehran of a week without holidays, frozen: the arithmetic below is exact to the second
+        app.FreezeAt(new DateTime(2026, 11, 4, 10, 0, 0));
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new { due = new { duration = "P1D", businessTime = true, warnBefore = "PT2H" } }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            var due = Jalali.ToTehran(t.DueAt!.Value);
+            Assert.Equal(DayOfWeek.Saturday, due.DayOfWeek); // Thursday and Friday are not working days
+            Assert.Equal((10, 0), (due.Hour, due.Minute));
+            var warn = Jalali.ToTehran(t.WarnAt!.Value);
+            Assert.Equal((8, 0), (warn.Hour, warn.Minute));
 
-        // one working hour later the assignee asks the initiator for information: the clock stops
-        await app.RunJobs(TimeSpan.FromHours(1));
-        await app.Engine(e => e.RequestInfo(ProcessTestApp.Ctx(a), t.Id, new InfoInput("initiator", "لطفاً فیش حقوقی را بفرستید"), default));
-        var paused = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
-        Assert.NotNull(paused);
-        Assert.Equal("waiting", paused.Status);
-        Assert.InRange(paused.SlaRemainingSeconds!.Value, 7 * 3600 - 5, 7 * 3600 + 5); // 8 working hours minus the one used
-        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from core.jobs where status = 'queued' and dedupe_key like @k", new { k = $"bpm:sla:{t.Id}:%" }));
-        await Assert.ThrowsAsync<ApiException>(() => app.Complete(a, t.Id));
-        var info = (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info");
-        Assert.Equal(init, info.AssigneeId);
-        // the answer comes three calendar days later (Saturday 09:00 → resumes with 7 h left)
-        app.Clock.Offset = Jalali.FromTehran(new DateTime(2026, 11, 7, 9, 0, 0)) - DateTime.UtcNow;
-        await app.Complete(init, info.Id, "answer", comment: "فیش پیوست شد");
-        var resumed = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
-        Assert.NotNull(resumed);
-        Assert.Equal("open", resumed.Status);
-        var newDue = Jalali.ToTehran(resumed.DueAt!.Value);
-        Assert.Equal(DayOfWeek.Sunday, newDue.DayOfWeek); // 6.5 h on Saturday, the last half hour on Sunday
-        Assert.Equal((8, 0), (newDue.Hour, newDue.Minute));
-        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.comments where task_id = @id and body like '%فیش پیوست شد%')", new { id = t.Id }));
-        app.Clock.Offset = TimeSpan.Zero;
+            // one working hour later the assignee asks the initiator for information: the clock stops
+            await app.RunJobs(TimeSpan.FromHours(1));
+            await app.Engine(e => e.RequestInfo(ProcessTestApp.Ctx(a), t.Id, new InfoInput("initiator", "لطفاً فیش حقوقی را بفرستید"), default));
+            var paused = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+            Assert.NotNull(paused);
+            Assert.Equal("waiting", paused.Status);
+            Assert.Equal(7 * 3600, paused.SlaRemainingSeconds); // 8 working hours minus the one used
+            Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from core.jobs where status = 'queued' and dedupe_key like @k", new { k = $"bpm:sla:{t.Id}:%" }));
+            await Assert.ThrowsAsync<ApiException>(() => app.Complete(a, t.Id));
+            var info = (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info");
+            Assert.Equal(init, info.AssigneeId);
+            // the answer comes three calendar days later (Saturday 09:00 → resumes with 7 h left)
+            app.FreezeAt(new DateTime(2026, 11, 7, 9, 0, 0));
+            await app.Complete(init, info.Id, "answer", comment: "فیش پیوست شد");
+            var resumed = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+            Assert.NotNull(resumed);
+            Assert.Equal("open", resumed.Status);
+            var newDue = Jalali.ToTehran(resumed.DueAt!.Value);
+            Assert.Equal(DayOfWeek.Sunday, newDue.DayOfWeek); // 6.5 h on Saturday, the last half hour on Sunday
+            Assert.Equal((8, 0, 0), (newDue.Hour, newDue.Minute, newDue.Second));
+            Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.comments where task_id = @id and body like '%فیش پیوست شد%')", new { id = t.Id }));
+        }
+        finally { app.Clock.Reset(); }
     }
 
     [DbFact]
@@ -136,31 +138,35 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var boss = await app.CreateUser(Uniq("esc_boss"), orgUnitId: unit);
         var a = await app.CreateUser(Uniq("esc_a"), orgUnitId: unit, managerId: boss);
         var init = await app.CreateUser(Uniq("esc_i"));
-        app.Clock.Offset = TimeSpan.Zero;
-        var p = await app.Deploy(B.Doc($$"""
-            {{B.Start()}}
-            {{B.User("s1", B.UserTask(a, new
-            {
-                due = new { duration = "PT2H", businessTime = false },
-                reminders = new[] { new { after = "PT30M", businessTime = false, repeat = "PT30M", times = 2 } },
-                escalation = new { after = "PT3H", businessTime = false, action = "reassign" },
-            }))}}
-            {{B.End()}}{{B.Flows("start", "s1", "end")}}
-            """));
-        var r = await app.Start(p, init);
-        var t = await app.OneTask(r.InstanceId);
-        await app.RunJobs(TimeSpan.FromMinutes(31));
-        await app.RunJobs(TimeSpan.FromMinutes(31));
-        Assert.Equal(2, await app.Database.Db.Scalar<long>("select count(*) from core.notifications where user_id = @a and kind = 'task.reminder'", new { a }));
-        await app.RunJobs(TimeSpan.FromMinutes(70));
-        Assert.Equal("breached", await app.Database.Db.Scalar<string>("select sla_status from bpm.tasks where id = @id", new { id = t.Id }));
-        Assert.Equal("breached", (await app.Instance(r.InstanceId)).SlaStatus);
-        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.notifications where user_id = @a and kind = 'task.overdue')", new { a }));
-        await app.RunJobs(TimeSpan.FromHours(1));
-        var escalated = await app.OneTask(r.InstanceId);
-        Assert.Equal(boss, escalated.AssigneeId);
-        Assert.Equal(1, escalated.EscalationLevel);
-        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.task_actions where task_id = @id and action = 'escalate')", new { id = t.Id }));
+        app.Clock.Frozen = DateTime.UtcNow;
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}
+                {{B.User("s1", B.UserTask(a, new
+                {
+                    due = new { duration = "PT2H", businessTime = false },
+                    reminders = new[] { new { after = "PT30M", businessTime = false, repeat = "PT30M", times = 2 } },
+                    escalation = new { after = "PT3H", businessTime = false, action = "reassign" },
+                }))}}
+                {{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            await app.RunJobs(TimeSpan.FromMinutes(31));
+            await app.RunJobs(TimeSpan.FromMinutes(31));
+            Assert.Equal(2, await app.Database.Db.Scalar<long>("select count(*) from core.notifications where user_id = @a and kind = 'task.reminder'", new { a }));
+            await app.RunJobs(TimeSpan.FromMinutes(70));
+            Assert.Equal("breached", await app.Database.Db.Scalar<string>("select sla_status from bpm.tasks where id = @id", new { id = t.Id }));
+            Assert.Equal("breached", (await app.Instance(r.InstanceId)).SlaStatus);
+            Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.notifications where user_id = @a and kind = 'task.overdue')", new { a }));
+            await app.RunJobs(TimeSpan.FromHours(1));
+            var escalated = await app.OneTask(r.InstanceId);
+            Assert.Equal(boss, escalated.AssigneeId);
+            Assert.Equal(1, escalated.EscalationLevel);
+            Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.task_actions where task_id = @id and action = 'escalate')", new { id = t.Id }));
+        }
+        finally { app.Clock.Reset(); }
     }
 
     [DbFact]
