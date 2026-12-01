@@ -230,7 +230,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 | `raval backup [--out DIR]` | پشتیبان کامل |
 | `raval restore <پشتیبان> --yes` | بازیابی |
 | `raval models list` و `raval models import <file.gguf>` | مدل‌های هوش مصنوعی |
-| `raval service start\|stop\|restart` | سرویس‌ها به ترتیب درست (اول پایگاه داده) |
+| `raval service start\|stop\|restart` | سرویس‌ها به ترتیب درست (اول پایگاه داده). `stop` آن‌ها را نگه می‌دارد: تا `raval service start` یا اجرای setup متوقف می‌مانند، حتی پس از راه‌اندازی دوبارهٔ ویندوز (نوع شروعشان در این مدت Disabled است)، تا راه‌اندازی دوباره‌ای که بازیابی سرویس ویندوز پیش‌تر برنامه‌ریزی کرده، آن‌ها را در میانهٔ نگهداری یا به‌روزرسانی اجرا نکند |
 | `raval uninstall [--purge]` | حذف سرویس‌ها (و داده‌ها با `--purge`) |
 | `raval reset-admin <نام کاربری>` | گذرواژهٔ موقت برای یک حساب محلی |
 | `raval hw` | سخت‌افزار و نمایهٔ انتخاب‌شده |
@@ -261,6 +261,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 | «port ... is already in use» | درگاهی که صریحاً داده شده اشغال است؛ برنامهٔ اشغال‌کننده را پیدا کنید (`netstat -ano \| findstr :443`) یا `auto` بدهید. |
 | سرویس `RavalDB` اجرا نمی‌شود | `<data>\db\log\db-service.log` (چرا سرویس متوقف شد و پیام‌های آغاز PostgreSQL)، آخرین فایل `<data>\db\log\postgresql-*.log` و Event Viewer (Application، منبع `RavalDB`). کمبود فضای دیسک، ضدویروس و تغییر دستی `raval-local.conf` شایع‌ترین علت‌ها هستند. `raval service restart` پردازه‌های باقی‌ماندهٔ PostgreSQL این نصب را هم می‌بندد. |
 | سرویس `Raval` اجرا نمی‌شود | `<data>\logs\raval-<تاریخ>.log` و Event Viewer؛ `raval status`. |
+| سرویس‌ها پس از راه‌اندازی دوبارهٔ ویندوز شروع نشدند | اگر `raval status` می‌گوید «held»، سرویس‌ها با `raval service stop` (که نصب‌کننده هم پیش از به‌روزرسانی اجرا می‌کند) نگه داشته شده‌اند: `raval service start`، یا اگر به‌روزرسانی نیمه‌کاره مانده، نصب‌کننده را دوباره اجرا کنید. |
 | پوشهٔ داده‌ها جابه‌جا شده یا حرف درایوش عوض شده | `raval setup --data-dir E:\RavalData` (یا نصب‌کننده با `/DATADIR`) را اجرا کنید: پایگاه داده (`db`) همراه پوشه پیدا و سرویس‌ها به آن متصل می‌شوند. اگر پوشهٔ `db` همراهش نباشد، setup متوقف می‌شود و هرگز پایگاه دادهٔ خالی به جای آن نمی‌سازد. |
 | «marked for deletion» هنگام نصب دوباره | پنجرهٔ Services (services.msc) را ببندید یا سرور را دوباره راه‌اندازی کنید و دوباره نصب کنید. |
 | هشدار گواهی در مرورگر | گواهی خودامضا: `raval.cer` را با GPO توزیع کنید؛ یا گواهی بانک را نصب کنید (بخش ۵). نام واردشده در مرورگر باید در گواهی باشد. |

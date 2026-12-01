@@ -51,6 +51,9 @@ internal static class UninstallCommand
         {
             var installDir = InstallPaths.Normalize(Cli.Option(args, "--install-dir") ?? WinMachine.RegistryValue(names, "InstallDir") ?? AppContext.BaseDirectory);
             log.Step($"uninstall {names.Product}: program {installDir}, data {dataDir}");
+            // both held before either is stopped: a restart Windows' recovery has queued must not start one meanwhile
+            WinServices.Hold(names.AppService, log);
+            WinServices.Hold(names.DbService, log);
             WinServices.Delete(names.AppService, log);
             WinServices.Delete(names.DbService, log, DbServicePlan.StopWait);
             WinEventLog.Remove(names.DbService, log);
@@ -123,7 +126,9 @@ internal static class ServiceCommand
     public const string Usage = """
         raval service start|stop|restart [--data-dir DIR]
           Windows services: RavalDB then Raval (stop: the reverse, and processes left over from the program folder,
-          PostgreSQL's included, are ended).
+          PostgreSQL's included, are ended). stop also holds them: they stay stopped, after a restart of Windows too,
+          until `raval service start` or setup (their start type is disabled meanwhile), so that a restart Windows'
+          service recovery had already planned cannot start them in the middle of maintenance or an upgrade.
           Without services (setup --no-service): PostgreSQL with pg_ctl; the application is `raval serve`.
         """;
 
@@ -143,6 +148,11 @@ internal static class ServiceCommand
                 var installDir = InstallPaths.Normalize(WinMachine.RegistryValue(names, "InstallDir") ?? AppContext.BaseDirectory);
                 if (action is "stop" or "restart")
                 {
+                    // held before they are stopped: a restart Windows' recovery has already queued (RavalDB stops with an
+                    // error after a crash or a failed start) would start them again, also while an upgrade, whose
+                    // installer stops them with this command, replaces their files
+                    WinServices.Hold(names.AppService, log);
+                    WinServices.Hold(names.DbService, log);
                     WinServices.Stop(names.AppService, log, TimeSpan.FromMinutes(2));
                     WinServices.Stop(names.DbService, log, DbServicePlan.StopWait);
                     // PostgreSQL processes left from a crash (also one that never ran) keep the cluster's shared memory
@@ -151,9 +161,12 @@ internal static class ServiceCommand
                 }
                 if (action is "start" or "restart")
                 {
+                    WinServices.Release(names.DbService, ServiceStartPlan.SetupMode(delayed: false), log, enable: true);
+                    if (WinServices.Exists(names.AppService)) WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: true);
                     WinServices.Start(names.DbService, log, DbServicePlan.StartWait, () => o.Db.PgDataDir is { } cluster ? PgServer.TailLog(cluster) : null);
                     if (WinServices.Exists(names.AppService)) WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3));
                 }
+                else log.Info($"{names.AppService} and {names.DbService} stay stopped, after a restart of Windows too, until `raval service start` (or setup)");
                 return Task.FromResult(0);
             }
             if (o.Db.PgBinDir is not { } bin || o.Db.PgDataDir is not { } pgData || !File.Exists(PgServer.Exe(bin, "pg_ctl")))

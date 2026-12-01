@@ -58,6 +58,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
 
     private readonly InstallNames _names = InstallNames.Current;
     private readonly List<string> _wasRunning = [];
+    /// <summary>The services this run held (<see cref="WinServices.Hold"/>): configured again by it, or given their
+    /// start types back when it fails.</summary>
+    private readonly List<string> _held = [];
     private string _dataDir = "";
     private string _installDir = "";
     private RavalOptions? _existing;
@@ -199,6 +202,11 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         foreach (var s in new[] { _names.AppService, _names.DbService })
             if (WinServices.Status(s) is { } st && st != ServiceControllerStatus.Stopped) _wasRunning.Add(s);
         if (_wasRunning.Count > 0) log.Step("stopping " + string.Join(" and ", _wasRunning));
+        // held until this run configures them again (or gives them back when it fails): a restart Windows' recovery
+        // has already queued (RavalDB stops with an error after a crash or a failed start) would otherwise start them in
+        // the middle of the setup, with the old configuration, or while processes of the installation are ended
+        foreach (var s in new[] { _names.AppService, _names.DbService })
+            if (WinServices.Hold(s, log)) _held.Add(s);
         WinServices.Stop(_names.AppService, log, TimeSpan.FromMinutes(2));
         WinServices.Stop(_names.DbService, log, DbServicePlan.StopWait);
         if (o.NoService && _existing?.Db.PgBinDir is { } bin && _existing.Db.PgDataDir is { } pgData && File.Exists(Path.Combine(pgData, "postmaster.pid")))
@@ -749,16 +757,28 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Step($"{_names.Product} {AppInfo.Version} is {state}: {url}{next}{warned}");
     }
 
-    /// <summary>A failed run: the reason where people find it (logs\setup-error.txt), and services that ran before
-    /// started again.</summary>
+    /// <summary>A failed run: the reason where people find it (logs\setup-error.txt), the services this run held given
+    /// their start types back, and services that ran before started again.</summary>
     public void OnFailure(string reason)
     {
+        var stillHeld = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (var s in _held)
+            {
+                try { WinServices.Release(s, ServiceStartPlan.SetupMode(delayed: s == _names.AppService), log, enable: false); }
+                catch (Exception e) { log.Warn($"{s} is still held: {e.Message}"); }
+            }
+            // held before this run (`raval service stop`, which the installer runs before it replaces the files)
+            stillHeld.AddRange(new[] { _names.DbService, _names.AppService }.Where(s => WinServices.HeldMode(s) is not null));
+        }
         try
         {
             if (_dataDir.Length > 0 && Directory.Exists(Path.Combine(_dataDir, "logs")))
             {
                 var text = $"{_names.Product} setup failed ({DateTime.Now:yyyy-MM-dd HH:mm:ss}).\r\n\r\nReason: {log.Mask(reason)}\r\n\r\n" +
-                           $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n";
+                           $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n" +
+                           (stillHeld.Count > 0 ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held); `raval service start` starts them as they are.\r\n" : "");
                 File.WriteAllText(Path.Combine(_dataDir, "logs", "setup-error.txt"), text, new UTF8Encoding(false));
             }
         }

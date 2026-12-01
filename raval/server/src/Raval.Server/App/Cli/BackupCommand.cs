@@ -200,6 +200,7 @@ internal static class RestoreCommand
         using var log = Backups.OpenLog(dataDir, "restore", $"raval restore {AppInfo.Version} {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         var serviceMode = OperatingSystem.IsWindows() && WinServices.Exists(names.AppService);
         var appWasRunning = false;
+        var appHeld = false;
         try
         {
             if (OperatingSystem.IsWindows() && !WinMachine.IsElevated()) throw new SetupException("run `raval restore` from an elevated prompt");
@@ -214,8 +215,16 @@ internal static class RestoreCommand
             if (serviceMode && OperatingSystem.IsWindows())
             {
                 appWasRunning = WinServices.Status(names.AppService) == System.ServiceProcess.ServiceControllerStatus.Running;
+                // held while the database is replaced: a restart Windows' recovery has queued (Raval crashed) would start
+                // it against a half-restored database
+                appHeld = WinServices.Hold(names.AppService, log);
                 WinServices.Stop(names.AppService, log, TimeSpan.FromMinutes(2));
-                if (WinServices.Exists(names.DbService)) WinServices.Start(names.DbService, log, DbServicePlan.StartWait);
+                if (WinServices.Exists(names.DbService))
+                {
+                    // the database must run, also after `raval service stop` held it
+                    WinServices.Release(names.DbService, ServiceStartPlan.SetupMode(delayed: false), log, enable: true);
+                    WinServices.Start(names.DbService, log, DbServicePlan.StartWait);
+                }
             }
             var (user, password, superuser) = Backups.Credentials(o);
             log.Secret(password);
@@ -279,6 +288,8 @@ internal static class RestoreCommand
             }
             if (serviceMode && OperatingSystem.IsWindows())
             {
+                WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: true);
+                appHeld = false;
                 WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3));
                 appWasRunning = false;
             }
@@ -288,6 +299,11 @@ internal static class RestoreCommand
         catch (Exception e)
         {
             log.Error("RESTORE FAILED: " + (e is SetupException ? e.Message : e.ToString()));
+            if (appHeld && OperatingSystem.IsWindows())
+            {
+                try { WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: false); }
+                catch (Exception s) { log.Warn($"{names.AppService} is still held: {s.Message}"); }
+            }
             if (appWasRunning && OperatingSystem.IsWindows())
             {
                 try { WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3)); } catch (Exception s) { log.Warn($"{names.AppService} not started again: {s.Message}"); }

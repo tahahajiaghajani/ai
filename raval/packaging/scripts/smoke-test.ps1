@@ -10,7 +10,8 @@
 #      an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data and makes RavalDB
 #      raval.exe db-service again; then PostgreSQL's server process is killed, alone and with its whole tree (children
 #      first, the case where a child that never ran kept the shared memory and the port), and Windows' service recovery
-#      must bring RavalDB back each time with nothing of the old PostgreSQL left, Raval answering and signing in
+#      must bring RavalDB back each time with nothing of the old PostgreSQL left, Raval answering and signing in; a last
+#      crash is followed by `raval service stop` before Windows' queued restart, which must not start RavalDB (held)
 #   3. uninstall: services and firewall rule removed, the data folder kept
 #   4. install again without parameters: the kept data folder is found (the administrator signs in as before), then
 #      uninstall with /PURGE=1
@@ -164,6 +165,8 @@ function Assert-Services([string]$Want) {
         if (-not $svc -or $svc.Status -ne 'Running') { Show-Logs; Fail "service $s is not running ($(if ($svc) { $svc.Status } else { 'missing' }))" }
         $cim = Get-CimInstance Win32_Service -Filter "Name='$s'"
         if ($cim.StartName -ne "NT SERVICE\$s") { Fail "service $s runs as $($cim.StartName), expected the virtual account NT SERVICE\$s" }
+        # setup and `raval service start` give back the start type `raval service stop` held as Disabled
+        if ($cim.StartMode -ne 'Auto') { Fail "service $s has start mode $($cim.StartMode), expected Auto" }
         Write-Log "service $s running as $($cim.StartName), start mode $($cim.StartMode)$(if ($cim.DelayedAutoStart) { ' (delayed)' })"
     }
     if ($Want -ne 'absent') {
@@ -348,6 +351,55 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree) {
     Assert-SignIn | Out-Null
 }
 
+# PostgreSQL ends again, and the administrator (or the installer, before it replaces the files of an upgrade) runs
+# `raval service stop` while Windows' recovery has the restart of RavalDB queued: the stop holds both services (start
+# type Disabled), so that restart fails instead of starting raval.exe and PostgreSQL from the program folder, and
+# `raval service start` gives them their start types back. Run after the crashes above: from RavalDB's third failure of
+# the day on, Windows waits 60 s before it restarts it, time enough to stop the services first.
+function Test-StopHoldsQueuedRestart {
+    Write-Step "PostgreSQL crashes and raval service stop comes before Windows' queued restart of $dbService, which must not start it"
+    $svc = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    $postmaster = Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$svc.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
+    if (-not $postmaster) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "$dbService (process $($svc.ProcessId)) runs no PostgreSQL server process" }
+    $killedAt = Get-Date
+    Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Seconds 1
+        $db = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    } while ($db.State -ne 'Stopped' -and (Get-Date) -lt $deadline)
+    if ($db.State -ne 'Stopped' -or [int]$db.ExitCode -ne 1067) {
+        Show-RecoveryDiagnostics $killedAt
+        Fail "$dbService is $($db.State) (exit code $($db.ExitCode)) after its server process ended, expected Stopped with exit code 1067 (so that Windows' recovery restarts it)"
+    }
+    Write-Log "$dbService stopped with exit code $($db.ExitCode) $([int]((Get-Date) - $killedAt).TotalSeconds) s after the kill: Windows' recovery has its restart queued"
+    Invoke-Raval @('service', 'stop') | Out-Null
+    foreach ($s in @($dbService, $appService)) {
+        $w = Get-CimInstance Win32_Service -Filter "Name='$s'"
+        if ($w.State -ne 'Stopped' -or $w.StartMode -ne 'Disabled') { Show-RecoveryDiagnostics $killedAt; Fail "after raval service stop $s is $($w.State) with start mode $($w.StartMode), expected Stopped and Disabled" }
+    }
+    $status = (Invoke-Raval @('status', '--json') -OkCodes @(0, 1)) -join "`n" | ConvertFrom-Json
+    if (-not (@($status.problems) | Where-Object { "$_" -match 'held' })) { Fail "raval status does not say that the services are held: $(@($status.problems) -join '; ')" }
+    # past Windows' longest restart delay (60 s) after the crash
+    $until = $killedAt.AddSeconds(85)
+    while ((Get-Date) -lt $until) {
+        Start-Sleep -Seconds 5
+        foreach ($s in @($dbService, $appService)) {
+            $w = Get-CimInstance Win32_Service -Filter "Name='$s'"
+            if ($w.State -ne 'Stopped') { Show-RecoveryDiagnostics $killedAt; Fail "$s is $($w.State) again after raval service stop: the restart Windows' recovery had queued started it" }
+        }
+    }
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $killedAt } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -match [regex]::Escape($dbService) } | Sort-Object TimeCreated |
+        ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
+    Write-Log "$dbService and $appService stayed stopped and held $([int]((Get-Date) - $killedAt).TotalSeconds) s after the crash"
+    Invoke-Raval @('service', 'start') | Out-Null
+    Assert-Services 'running'
+    Assert-DbServiceCommand
+    Assert-Health $https $http
+    Assert-SignIn | Out-Null
+}
+
 try {
     Write-Step "ports and host name ($HostName -> 127.0.0.1; 443 held like on a server that already runs a web site)"
     Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`r`n127.0.0.1 $HostName" -Encoding ASCII
@@ -483,6 +535,8 @@ try {
     Save-Logs 'recovery'
     Test-CrashRecovery 'the whole process tree, children first' -Tree
     Save-Logs 'recovery-tree'
+    Test-StopHoldsQueuedRestart
+    Save-Logs 'recovery-held'
 
     # ----- 3. uninstall, data kept -----------------------------------------------------------------------------------
     Write-Step '3. uninstall (the data folder is kept)'

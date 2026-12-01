@@ -77,6 +77,95 @@ internal static class WinServices
         catch (Exception e) when (e is InvalidOperationException or Win32Exception) { return null; }
     }
 
+    /// <summary>
+    /// Keeps Windows from starting the service until <see cref="Release"/> or setup configures it again: its start type
+    /// becomes disabled, and the one it had is recorded in the service's Parameters key. A restart Windows' recovery has
+    /// already queued then fails with ERROR_SERVICE_DISABLED (System event 7032) instead of running raval.exe and
+    /// PostgreSQL from the program folder in the middle of an upgrade, a setup or maintenance: RavalDB stops with an error
+    /// after every crash and every failed start, Windows starts it again 5 s, 15 s or 60 s later, and neither stopping it
+    /// nor changing its recovery actions cancels that restart (starting Raval starts RavalDB too, so both are held).
+    /// True when this call disabled the service; false when there is none or it is disabled already.
+    /// </summary>
+    public static bool Hold(string name, InstallLog log)
+    {
+        var current = StartMode(name);
+        if (!ServiceStartPlan.Disable(current)) return false;
+        try { SetHeldMode(name, ServiceStartPlan.Record(current, HeldMode(name))); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            log.Warn($"the start type of {name} ({current}) could not be recorded ({e.Message}): `raval service start` gives it setup's");
+        }
+        var r = Proc.Run(Sc, ["config", name, "start=", ServiceStartPlan.Disabled], log, new ProcOptions { Quiet = true, Check = false });
+        if (r.ExitCode != 0)
+        {
+            ClearHold(name, log);
+            log.Warn($"service {name} could not be held (sc config start= disabled exited with code {r.ExitCode}: {r.Tail(3)}): a restart Windows' recovery has already planned may still start it");
+            return false;
+        }
+        log.Info($"service {name} is held (start type disabled, was {current}): Windows starts it again only after `raval service start` or setup");
+        return true;
+    }
+
+    /// <summary>Undoes <see cref="Hold"/>: a service that is still disabled gets the start type recorded then; with
+    /// <paramref name="enable"/> (`raval service start`, which must be able to start it) a disabled one without a record
+    /// gets setup's, <paramref name="setupMode"/>. A service someone gave another start type meanwhile keeps it.</summary>
+    public static void Release(string name, string setupMode, InstallLog log, bool enable)
+    {
+        var current = StartMode(name);
+        if (current is null) return;
+        var recorded = HeldMode(name);
+        if (ServiceStartPlan.OnRelease(current, recorded, setupMode, enable) is { } mode)
+        {
+            var r = Proc.Run(Sc, ["config", name, "start=", ServiceStartPlan.ScWord(mode)], log, new ProcOptions { Quiet = true, Check = false });
+            if (r.ExitCode != 0)
+            {
+                log.Warn($"service {name} stays disabled: its start type could not be set to {mode} (sc config exited with code {r.ExitCode}: {r.Tail(3)})");
+                return;
+            }
+            log.Info(ServiceStartPlan.Valid(recorded)
+                ? $"service {name} is no longer held (start type {mode} again)"
+                : $"service {name} was disabled: it gets setup's start type {mode}, so that it can start");
+        }
+        if (recorded is not null) ClearHold(name, log);
+    }
+
+    /// <summary>The start type <see cref="Hold"/> recorded, or null when the service is not held.</summary>
+    public static string? HeldMode(string name)
+    {
+        try
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(ParametersKey(name));
+            return k?.GetValue(HeldValue) as string;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return null; }
+    }
+
+    /// <summary>The hold's record lives with the service (its Parameters key goes when the service is deleted).</summary>
+    private const string HeldValue = "StartTypeBeforeHold";
+
+    private static string ParametersKey(string name) => $@"SYSTEM\CurrentControlSet\Services\{name}\Parameters";
+
+    private static void SetHeldMode(string name, string? mode)
+    {
+        if (mode is null)
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(ParametersKey(name), writable: true);
+            k?.DeleteValue(HeldValue, throwOnMissingValue: false);
+            return;
+        }
+        using var key = Registry.LocalMachine.CreateSubKey(ParametersKey(name), writable: true);
+        key.SetValue(HeldValue, mode, RegistryValueKind.String);
+    }
+
+    private static void ClearHold(string name, InstallLog log)
+    {
+        try { SetHeldMode(name, null); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            log.Warn($"the record of the start type {name} had before it was held could not be removed: {e.Message}");
+        }
+    }
+
     /// <summary>Whether this account may start the service (OpenService with SERVICE_START); null when that cannot be
     /// told (no such service, or the service control manager cannot be reached).</summary>
     public static bool? CanStart(string name)
@@ -213,13 +302,15 @@ internal static class WinServices
     }
 
     /// <summary>Creates the service, or updates an existing one in place (never deleted and recreated: a deletion
-    /// stays pending while any program holds a handle to it) - also one pg_ctl register created.</summary>
+    /// stays pending while any program holds a handle to it) - also one pg_ctl register created. Its start type is
+    /// setup's again, so a hold ends here.</summary>
     public static void CreateOrUpdate(string name, string binPath, string account, bool delayedStart, string? dependsOn, string displayName, string description, InstallLog log)
     {
         var exists = Exists(name);
-        var args = new List<string> { exists ? "config" : "create", name, "binPath=", binPath, "start=", delayedStart ? "delayed-auto" : "auto", "obj=", account, "DisplayName=", displayName };
+        var args = new List<string> { exists ? "config" : "create", name, "binPath=", binPath, "start=", ServiceStartPlan.SetupMode(delayedStart), "obj=", account, "DisplayName=", displayName };
         if (dependsOn is not null) args.AddRange(["depend=", dependsOn]);
         Proc.Run(Sc, args, log);
+        if (exists && HeldMode(name) is not null) ClearHold(name, log);
         Describe(name, displayName, description, log);
         SetRecovery(name, log);
     }
@@ -269,6 +360,7 @@ internal static class WinServices
     public static void Delete(string name, InstallLog log, TimeSpan? stopTimeout = null)
     {
         if (!Exists(name)) return;
+        Hold(name, log); // a restart Windows has queued must not start it while it is being removed
         Stop(name, log, stopTimeout ?? TimeSpan.FromSeconds(120));
         Proc.Run(Sc, ["delete", name], log, new ProcOptions { OkCodes = [0, 1060, 1072] });
         var until = DateTime.UtcNow.AddSeconds(30);
@@ -312,6 +404,37 @@ internal static class WinEventLog
             log.Warn($"event log source {source} not removed: {e.Message}");
         }
     }
+}
+
+/// <summary>The start types of the installation's services around a hold (any operating system, so they are tested
+/// anywhere): <see cref="WinServices.Hold"/> disables a service and records the start type it had,
+/// <see cref="WinServices.Release"/> gives it back. Start types as <see cref="WinServices.StartMode"/> reads them: auto,
+/// delayed-auto, manual, disabled.</summary>
+internal static class ServiceStartPlan
+{
+    public const string Disabled = "disabled";
+
+    /// <summary>The start type setup gives a service: RavalDB starts with Windows, Raval (which depends on it) delayed.</summary>
+    public static string SetupMode(bool delayed) => delayed ? "delayed-auto" : "auto";
+
+    /// <summary>A hold disables a service that exists and is not disabled yet.</summary>
+    public static bool Disable(string? current) => current is not null && current != Disabled;
+
+    /// <summary>The start type a hold records: the current one; a service that is disabled already keeps the record it
+    /// has (a second `raval service stop` must not record "disabled").</summary>
+    public static string? Record(string? current, string? recorded) => Disable(current) ? current : recorded;
+
+    /// <summary>The start type a release sets, or null for none. Only a service that is still disabled gets one: the
+    /// recorded type, or with <paramref name="enable"/> (`raval service start`, which must be able to start it) setup's
+    /// <paramref name="setupMode"/>; a service someone gave another start type meanwhile keeps that.</summary>
+    public static string? OnRelease(string? current, string? recorded, string setupMode, bool enable) =>
+        current != Disabled ? null : Valid(recorded) ? recorded : enable ? setupMode : null;
+
+    /// <summary>A start type a hold may record and a release may set.</summary>
+    public static bool Valid(string? mode) => mode is "auto" or "delayed-auto" or "manual";
+
+    /// <summary>sc.exe's word for a start type ("demand" for manual).</summary>
+    public static string ScWord(string mode) => mode == "manual" ? "demand" : mode;
 }
 
 /// <summary>Security descriptors of services in SDDL (any operating system, so the edit is tested anywhere).</summary>
