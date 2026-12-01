@@ -201,6 +201,8 @@ public sealed class FakeLdap : ILdapGateway
     public string ServiceDn { get; set; } = "CN=svc-raval,OU=Service,DC=bank,DC=local";
     public string ServicePassword { get; set; } = "Svc-Pass-1";
     public bool Down { get; set; }
+    /// <summary>Some directories let a disabled account bind; Raval must then notice userAccountControl itself.</summary>
+    public bool BindDisabledAccounts { get; set; }
     public ConcurrentDictionary<string, LdapEntry> Entries { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<string, string> Passwords { get; } = new(StringComparer.OrdinalIgnoreCase);
     public int Binds;
@@ -267,7 +269,7 @@ public sealed class FakeLdap : ILdapGateway
             || string.Equals(e.First("userPrincipalName"), user, StringComparison.OrdinalIgnoreCase)
             || (user.Contains('\\') && string.Equals(e.First("sAMAccountName"), user[(user.IndexOf('\\') + 1)..], StringComparison.OrdinalIgnoreCase)));
         if (entry is null || !Passwords.TryGetValue(entry.Dn, out var pw) || pw != password) throw new LdapBindException("نام کاربری یا گذرواژه در دامنه درست نیست.");
-        if (entry.First("userAccountControl") == "514") throw new LdapBindException("حساب در دامنه غیرفعال است.", "disabled");
+        if (entry.First("userAccountControl") == "514" && !BindDisabledAccounts) throw new LdapBindException("حساب در دامنه غیرفعال است.", "disabled");
         return new Session(this);
     }
 
