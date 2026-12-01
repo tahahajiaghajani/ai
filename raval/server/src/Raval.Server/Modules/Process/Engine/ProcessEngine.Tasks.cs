@@ -29,8 +29,23 @@ public sealed partial class ProcessEngine
         }, ct);
     }
 
-    private async Task<Acting> Holder(UserContext who, TaskRow task, InstanceState inst, CancellationToken ct) =>
-        await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
+    /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing).</summary>
+    private async Task<Acting> Holder(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
+    {
+        var acting = await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
+        await DemandMakerChecker(run, inst, task, acting, ct);
+        return acting;
+    }
+
+    /// <summary>Actions a case manager may take too (forward, CC): the holder (maker-checker applied), else a manager of the case (null).</summary>
+    private async Task<Acting?> HolderOrManager(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
+    {
+        var acting = await ActingFor(who, task, inst.Process, ct);
+        if (acting is not null && !await MakerCheckerExcludes(run, inst, task, acting, ct)) return acting;
+        if (await CanManage(who, inst.Row, inst.Process, ct)) return null;
+        if (acting is not null) throw MakerCheckerError();
+        throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
+    }
 
     /// <summary>ManageInstances on the case (its own ACL, or the process's with row filters).</summary>
     public Task<bool> CanManage(UserContext who, InstanceRow i, ProcessRow p, CancellationToken ct) => RowGrant(who, i, p, Perm.ManageInstances, ct);
@@ -113,8 +128,7 @@ public sealed partial class ProcessEngine
         var me = who.Require().Id;
         if (task.AssigneeId == me) return;
         if (task.AssigneeId is not null) throw ApiException.Conflict("این کار را همکار دیگری برداشته است.", "claimed");
-        var acting = await Holder(who, task, inst, ct);
-        await DemandMakerChecker(run, inst, task, acting, ct);
+        var acting = await Holder(run, who, task, inst, ct);
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @me, claimed_at = @now, delegated_from = @behalf, updated_at = now() where id = @id",
             new { id = task.Id, me, now = run.Now, behalf = acting.OnBehalfOf }, ct));
         await run.Participant(inst.Row.Id, me, "assignee");
@@ -139,8 +153,7 @@ public sealed partial class ProcessEngine
     {
         EnsureWorkable(inst, task);
         var me = who.Require().Id;
-        var acting = await ActingFor(who, task, inst.Process, ct);
-        if (acting is null && !await CanManage(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
+        var acting = await HolderOrManager(run, who, task, inst, ct);
         if (acting is not null) Allowed(task, "forward", "ارجاع");
         if (task.Kind is "info" or "rework") throw ApiException.BadRequest("این کار قابل ارجاع نیست.");
         var type = input.TargetType ?? "user";
@@ -195,8 +208,7 @@ public sealed partial class ProcessEngine
     public Task Cc(UserContext who, Guid taskId, CcInput input, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         var me = who.Require().Id;
-        var acting = await ActingFor(who, task, inst.Process, ct);
-        if (acting is null && !await CanManage(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
+        var acting = await HolderOrManager(run, who, task, inst, ct);
         if (acting is not null) Allowed(task, "cc", "رونوشت");
         var users = input.UserIds.Distinct().Where(u => u != me).ToArray();
         if (users.Length == 0) throw ApiException.BadRequest("گیرندهٔ رونوشت را انتخاب کنید.");
@@ -218,7 +230,7 @@ public sealed partial class ProcessEngine
     {
         EnsureWorkable(inst, task);
         var me = who.Require().Id;
-        var acting = await Holder(who, task, inst, ct);
+        var acting = await Holder(run, who, task, inst, ct);
         Allowed(task, "delegate", "تفویض");
         if (input.TargetId == me) throw ApiException.BadRequest("نمی‌توانید کار را به خودتان تفویض کنید.");
         var name = await UserName(run, input.TargetId, ct);
@@ -240,7 +252,7 @@ public sealed partial class ProcessEngine
     public Task Return(UserContext who, Guid taskId, ReturnInput input, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         EnsureWorkable(inst, task);
-        var acting = await Holder(who, task, inst, ct);
+        var acting = await Holder(run, who, task, inst, ct);
         Allowed(task, "return", "برگشت");
         if (task.Kind is "info" or "rework") throw ApiException.BadRequest("این کار قابل برگشت نیست.");
         var reason = input.Reason?.Trim();
@@ -254,7 +266,7 @@ public sealed partial class ProcessEngine
     public Task RequestInfo(UserContext who, Guid taskId, InfoInput input, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         EnsureWorkable(inst, task);
-        var acting = await Holder(who, task, inst, ct);
+        var acting = await Holder(run, who, task, inst, ct);
         Allowed(task, "requestInfo", "درخواست اطلاعات");
         if (task.Kind is "info" or "rework") throw ApiException.BadRequest("برای این کار درخواست اطلاعات ممکن نیست.");
         var question = input.Question?.Trim();
@@ -271,7 +283,7 @@ public sealed partial class ProcessEngine
     public Task CancelInfo(UserContext who, Guid taskId, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         if (task.Status != "waiting") throw ApiException.Conflict("این کار در انتظار اطلاعات نیست.");
-        var acting = await Holder(who, task, inst, ct);
+        var acting = await Holder(run, who, task, inst, ct);
         var info = await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("select id from bpm.tasks where parent_task_id = @id and status = 'open' order by created_at desc limit 1", new { id = task.Id }, ct));
         if (info is { } i)
         {
@@ -285,7 +297,7 @@ public sealed partial class ProcessEngine
     public Task SaveDraft(UserContext who, Guid taskId, JsonObject data, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         if (!task.Open) throw ApiException.Conflict("این کار بسته شده است.");
-        var acting = await Holder(who, task, inst, ct);
+        var acting = await Holder(run, who, task, inst, ct);
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set data = @data, draft_by = @me, draft_saved_at = @now, updated_at = now() where id = @id",
             new { id = task.Id, data = new Jsonb(data), me = acting.UserId, now = run.Now }, ct));
         run.Affected.Add(acting.UserId);

@@ -67,6 +67,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 args.Add($"p{n}", procs);
                 body = $"({t}.process_id = any(@p{n}) and {body})";
             }
+            // maker-checker: a substitute who is the initiator (or an exclusive performer) of the case does not get its approvals
+            if (i > 0) body = $"({body} and not (@a{prefix}0 = any({t}.excluded_users)))";
             parts.Add(body);
         }
         return "(" + string.Join(" or ", parts) + ")";
@@ -432,7 +434,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var task = await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
         var (inst, p, rights) = await Instance(who, task.InstanceId, ct);
         var acting = task.Open ? await engine.ActingFor(who, task, p, ct) : null;
-        var holder = acting is not null && task.Open;
+        // maker-checker: the initiator and exclusive performers (or people acting for them) see the step but hold nothing
+        var blocked = acting is not null && await engine.MakerCheckerBlocked(task, inst, acting, ct);
+        var holder = acting is not null && task.Open && !blocked;
         var model = await models.Get(inst.VersionId, ct: ct);
         var contribute = rights.View;
 
@@ -468,15 +472,14 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 readOnly = !holder || task.Status != "open", available = schema is not null || Forms is null,
             };
         }
-        var blocked = holder && await engine.MakerCheckerBlocked(task, inst, acting!, ct);
         var hasPrevious = holder && await db.Scalar<bool>("""
             select exists(select 1 from bpm.tasks where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and id <> @t and created_at <= @c)
             """, new { i = inst.Id, t = task.Id, c = task.CreatedAt }, ct);
         var regular = task.Kind is not ("info" or "rework");
         var actions = new
         {
-            complete = holder && task.Status == "open" && !blocked && inst.Status == "active",
-            claim = task.Status == "open" && task.AssigneeId is null && acting is not null,
+            complete = holder && task.Status == "open" && inst.Status == "active",
+            claim = task.Status == "open" && task.AssigneeId is null && acting is not null && !blocked,
             unclaim = task.Status == "open" && task.AssigneeId == me && task.HasCandidates,
             forward = task.Status == "open" && regular && (holder && task.ActionAllowed("forward") || rights.Manage),
             cc = task.Open && (holder && task.ActionAllowed("cc") || rights.Manage),
@@ -524,7 +527,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             },
             form,
             actions,
-            makerChecker = blocked ? "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند." : null,
+            makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
             canAct = holder,
             infoRequests = info,
             history = await Timeline(inst.Id, ct),

@@ -305,13 +305,22 @@ public sealed partial class ProcessEngine(
         if (task.Status != "open") throw ApiException.Conflict("این کار قبلاً انجام یا لغو شده است.", "done");
     }
 
-    /// <summary>Maker-checker: the initiator and performers of exclusive steps may not complete an approval step.</summary>
+    public const string MakerCheckerMessage = "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند یا آن را به دیگری بسپارد.";
+
+    internal static ApiException MakerCheckerError() => new(403, "maker_checker", MakerCheckerMessage);
+
+    /// <summary>Maker-checker: the initiator and performers of exclusive steps (and anyone acting for them) may not hold an approval step.</summary>
+    internal async Task<bool> MakerCheckerExcludes(EngineRun run, InstanceState inst, TaskRow task, Acting acting, CancellationToken ct)
+    {
+        if (!task.Approval || !(await settings.Get<SecuritySettings>(ct)).MakerChecker) return false;
+        var excluded = await run.ExcludedUsers(inst);
+        return excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b);
+    }
+
+    /// <summary>Maker-checker: the initiator and performers of exclusive steps may not complete, claim or route an approval step.</summary>
     internal async Task DemandMakerChecker(EngineRun run, InstanceState inst, TaskRow task, Acting acting, CancellationToken ct)
     {
-        if (!task.Approval || !(await settings.Get<SecuritySettings>(ct)).MakerChecker) return;
-        var excluded = await run.ExcludedUsers(inst);
-        if (excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b))
-            throw new ApiException(403, "maker_checker", "طبق اصل چهار چشم، آغازگر پرونده یا انجام‌دهندهٔ مرحلهٔ انحصاری نمی‌تواند این مرحله را تأیید کند.");
+        if (await MakerCheckerExcludes(run, inst, task, acting, ct)) throw MakerCheckerError();
     }
 
     internal async Task<bool> MakerCheckerBlocks(EngineRun run, InstanceState inst, TaskRow task, Guid user, CancellationToken ct) =>
