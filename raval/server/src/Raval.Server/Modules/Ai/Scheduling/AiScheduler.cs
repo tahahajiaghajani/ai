@@ -181,7 +181,8 @@ internal sealed class AiScheduler : IDisposable
     public void Enqueue(WorkItem item)
     {
         item.CallerToken.ThrowIfCancellationRequested();
-        Action? wake = null;
+        var wakes = new List<Action>(2);
+        Exception? refused = null;
         lock (_gate)
         {
             if (_disposed) throw new AiUnavailableException("سرویس هوش مصنوعی در حال توقف است.");
@@ -193,19 +194,33 @@ internal sealed class AiScheduler : IDisposable
                 throw Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
             if (!item.IsSystem && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
                 throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
+            // the preferred model starts loading now, also when this call goes to another model or is refused below:
+            // nothing else wakes a model no call waits for, so a slow loader would otherwise never load
+            if (target.Availability().State == TargetState.Unloaded && target.Spec.Wake is { } wakePreferred) wakes.Add(wakePreferred);
             if (item.Priority == AiPriority.Interactive && p.MaxInteractiveWaitSeconds > 0)
             {
                 var eta = EstimateIfAdded(target, item);
                 if (eta > p.MaxInteractiveWaitSeconds)
-                    throw Busy(target, item, "هوش مصنوعی اکنون بسیار شلوغ است؛ چند دقیقهٔ دیگر دوباره تلاش کنید.", eta);
+                {
+                    // a later candidate that answers in time (the normal chat model while the large one loads)
+                    var quicker = Choose(item, t => EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
+                    if (quicker is null) refused = Busy(target, item, "هوش مصنوعی اکنون بسیار شلوغ است؛ چند دقیقهٔ دیگر دوباره تلاش کنید.", eta);
+                    else target = quicker;
+                }
             }
-            item.EnqueuedAt = now;
-            item.Target = target;
-            item.State = WorkState.Waiting;
-            AddWaiting(target, item, front: false);
-            _items[item.Id] = item;
-            if (target.Availability().State == TargetState.Unloaded) wake = target.Spec.Wake;
+            if (refused is null)
+            {
+                item.EnqueuedAt = now;
+                item.Target = target;
+                item.State = WorkState.Waiting;
+                AddWaiting(target, item, front: false);
+                _items[item.Id] = item;
+                if (target.Availability().State == TargetState.Unloaded && target.Spec.Wake is { } wakeTarget && !wakes.Contains(wakeTarget)) wakes.Add(wakeTarget);
+            }
         }
+        foreach (var w in wakes)
+            try { w(); } catch (Exception e) { _log.LogWarning(e, "AI target wake-up failed"); }
+        if (refused is not null) throw refused;
         // outside the lock: the callback may run at once when the token is already cancelled
         item.CancelRegistration = item.Token.Register(static s => { var (sch, it) = ((AiScheduler, WorkItem))s!; sch.OnCancelled(it); }, (this, item));
         if (item.Timeout > TimeSpan.Zero && item.Timeout != System.Threading.Timeout.InfiniteTimeSpan)
@@ -215,7 +230,6 @@ internal sealed class AiScheduler : IDisposable
                 it.TimedOut = true;
                 try { it.RunCts.Cancel(); } catch (ObjectDisposedException) { }
             }, item, item.Timeout, System.Threading.Timeout.InfiniteTimeSpan);
-        try { wake?.Invoke(); } catch (Exception e) { _log.LogWarning(e, "AI target wake-up failed"); }
         Pump();
     }
 
@@ -226,8 +240,9 @@ internal sealed class AiScheduler : IDisposable
         return new AiBusyException(retry, message) { Extra = new { retryAfter = retry, eta = wait } };
     }
 
-    /// <summary>The usable candidate with the least load inside the most preferred provider group.</summary>
-    private (SchedTarget? Target, string? Unavailable) Choose(WorkItem item)
+    /// <summary>The usable candidate with the least load inside the most preferred provider group (that has a
+    /// candidate <paramref name="accept"/> takes, when given).</summary>
+    private (SchedTarget? Target, string? Unavailable) Choose(WorkItem item, Func<SchedTarget, bool>? accept = null)
     {
         SchedTarget? best = null;
         var bestGroup = int.MaxValue;
@@ -243,6 +258,7 @@ internal sealed class AiScheduler : IDisposable
                 unavailable ??= a.Message;
                 continue;
             }
+            if (accept is not null && !accept(t)) continue;
             var limit = Math.Max(1, t.Limiter.Limit);
             var load = (t.Waiting + t.Running) / (double)limit + (a.State == TargetState.Ready ? 0 : 1 + a.EtaSeconds / t.ServiceEstimate(item.Kind));
             if (best is null || load < bestLoad)

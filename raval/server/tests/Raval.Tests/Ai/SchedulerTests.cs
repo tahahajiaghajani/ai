@@ -473,6 +473,44 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task SlowLoadingModelIsWokenEvenWhenAnInteractiveCallIsRefused()
+    {
+        _s.Policy = _s.Policy with { MaxInteractiveWaitSeconds = 120 };
+        // the model's last load took 150 s and it was unloaded since: too long for a person to wait on screen
+        var state = TargetState.Unloaded;
+        var woken = 0;
+        Targets(Target("big", availability: () => new TargetAvailability(state, null, 150), wake: () => { Interlocked.Increment(ref woken); state = TargetState.Loading; }));
+        var e = Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(1, target: "big")));
+        Assert.InRange(e.RetryAfterSeconds, 121, 600);
+        Assert.Equal(1, woken); // it loads now, so the person's retry finds it ready
+        state = TargetState.Ready;
+        var retry = Chat(1, target: "big");
+        _s.Enqueue(retry);
+        await Wait.Until(() => _exec.IsRunning(retry), what: "retry served once loaded");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task InteractiveCallUsesTheNextModelWhileThePreferredOneLoadsTooLong()
+    {
+        _s.Policy = _s.Policy with { MaxInteractiveWaitSeconds = 120 };
+        var large = TargetState.Unloaded;
+        var woken = 0;
+        Targets(Target("large", availability: () => new TargetAvailability(large, null, 300), wake: () => { Interlocked.Increment(ref woken); large = TargetState.Loading; }),
+            Target("chat", group: 1));
+        var w = Chat(1, target: "large", fallback: ["chat"]);
+        _s.Enqueue(w);
+        Assert.Equal("chat", w.Target!.Id); // the normal model answers now
+        Assert.Equal(1, woken);              // the large one gets ready for later calls
+        await Wait.Until(() => _exec.IsRunning(w), what: "served by the normal model");
+        // work that may wait still waits for the preferred model
+        var report = Chat(2, AiPriority.Standard, target: "large", fallback: ["chat"]);
+        _s.Enqueue(report);
+        Assert.Equal("large", report.Target!.Id);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task QueuePositionsArePushedToWaiters()
     {
         Targets(Target(capacity: 1));
