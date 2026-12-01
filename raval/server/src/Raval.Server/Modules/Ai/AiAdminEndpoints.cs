@@ -62,7 +62,7 @@ internal static class AiAdminEndpoints
                 case "devices": await runtime.RefreshDevices(ct); break;
                 default: throw ApiException.BadRequest("کار باید start، stop، restart یا devices باشد.");
             }
-            await audit.Write(who, "ai.runtime_" + action, "ai_runtime", role ?? "all", ct: ct);
+            await audit.Write(who, "ai.runtime_" + action, "ai_runtime", role ?? "all", new { action, role }, ct: ct);
             return Results.Ok(runtime.Snapshot());
         });
 
@@ -180,7 +180,7 @@ internal static class AiAdminEndpoints
         g.MapDelete("/providers/{id:guid}", async (Guid id, UserContext who, ProviderStore store, ProviderRouter router, AuditService audit, CancellationToken ct) =>
         {
             await store.Delete(id, ct);
-            await audit.Write(who, "ai.provider_deleted", "ai_provider", id.ToString(), ct: ct);
+            await audit.Write(who, "ai.provider_deleted", "ai_provider", id.ToString(), new { id }, ct: ct);
             await router.Reload(ct);
             return Results.Ok(new { ok = true });
         });
@@ -231,7 +231,7 @@ internal static class AiAdminEndpoints
         g.MapPost("/queue/{id:long}/cancel", async (long id, UserContext who, AiScheduler scheduler, AuditService audit, CancellationToken ct) =>
         {
             if (!scheduler.Cancel(id)) throw ApiException.NotFound("این درخواست دیگر در صف نیست.");
-            await audit.Write(who, "ai.call_cancelled", "ai_call", id.ToString(), ct: ct);
+            await audit.Write(who, "ai.call_cancelled", "ai_call", id.ToString(), new { id }, ct: ct);
             return Results.Ok(new { ok = true });
         });
 
@@ -296,7 +296,7 @@ internal static class AiAdminEndpoints
         g.MapDelete("/prompts/{key}", async (string key, UserContext who, AiPrompts prompts, AuditService audit, CancellationToken ct) =>
         {
             await prompts.Reset(key, ct);
-            await audit.Write(who, "ai.prompt_reset", "ai_prompt", key, ct: ct);
+            await audit.Write(who, "ai.prompt_reset", "ai_prompt", key, new { key }, ct: ct);
             return Results.Ok(new { ok = true });
         });
     }

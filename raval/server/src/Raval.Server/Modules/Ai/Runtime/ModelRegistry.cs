@@ -235,13 +235,20 @@ public sealed partial class ModelRegistry
 
     public static string SuggestName(string file)
     {
-        var baseName = Path.GetFileNameWithoutExtension(file);
-        var shard = ShardRegex().Match(file);
-        if (shard.Success) baseName = Path.GetFileName(file)[..shard.Index];
-        var s = Regex.Replace(baseName.ToLowerInvariant(), "[^a-z0-9._-]+", "-").Trim('-', '.', '_');
+        var baseName = Path.GetFileName(file);
+        var shard = ShardRegex().Match(baseName);
+        baseName = shard.Success ? baseName[..shard.Index]
+            : baseName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ? baseName[..^5] : baseName;
+        return CleanName(baseName);
+    }
+
+    /// <summary>A valid model id from any text: lower case, [a-z0-9._-], at most 80 characters.</summary>
+    public static string CleanName(string text)
+    {
+        var s = Regex.Replace(text.ToLowerInvariant(), "[^a-z0-9._-]+", "-").Trim('-', '.', '_');
         if (s.Length == 0) s = "model";
         if (!char.IsAsciiLetterOrDigit(s[0])) s = "m" + s;
-        return s.Length > 80 ? s[..80] : s;
+        return s.Length > 80 ? s[..80].TrimEnd('-', '.', '_') : s;
     }
 
     private void LoadIfChanged()
@@ -264,7 +271,8 @@ public sealed partial class ModelRegistry
         foreach (var m in manifest.Models)
         {
             m.File = m.File.Replace('\\', '/');
-            if (string.IsNullOrWhiteSpace(m.Name) || !NameRegex().IsMatch(m.Name)) m.Name = SuggestName(m.File);
+            if (string.IsNullOrWhiteSpace(m.Name)) m.Name = SuggestName(m.File);
+            else if (!NameRegex().IsMatch(m.Name)) m.Name = CleanName(m.Name);
             if (!ModelRoles.Valid(m.Role)) m.Role = ModelRoles.Chat;
         }
         // names unique; one active per role

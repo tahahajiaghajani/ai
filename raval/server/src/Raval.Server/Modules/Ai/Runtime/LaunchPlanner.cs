@@ -227,10 +227,26 @@ public static class LaunchPlanner
         {
             var budget = FreeVram(gpu) - input.VramUsedByOthersMb - ReserveVramMb;
             var perLayer = weightsMb / (double)(layers + 1);
-            var kvPerLayer = KvMb(ctx, parallel) / layers;
+            bool FitsAll(int c) => weightsMb + KvMb(c, parallel) + ComputeOverheadMb <= budget;
             if (o.GpuLayers >= 0) ngl = Math.Min(o.GpuLayers, layers + 1);
-            else if (weightsMb + KvMb(ctx, parallel) + ComputeOverheadMb <= budget) ngl = layers + 1;
-            else ngl = (int)Math.Clamp(Math.Floor((budget - ComputeOverheadMb) / (perLayer + kvPerLayer)), 0, layers);
+            else
+            {
+                if (!FitsAll(ctx) && !embedLike && weightsMb + ComputeOverheadMb <= budget)
+                {
+                    // a shorter context that keeps every layer on the GPU is much faster than splitting the model
+                    var floor = Math.Min(ctx, 4096);
+                    var c = ctx;
+                    while (!FitsAll(c) && c > floor) c = Math.Max(floor, c / 2 / 256 * 256);
+                    if (FitsAll(c))
+                    {
+                        warnings.Add($"برای اجرای کامل روی GPU، طول متن هر slot از {ctx} به {c} کاهش یافت.");
+                        ctx = c;
+                    }
+                }
+                ngl = FitsAll(ctx) ? layers + 1
+                    : (int)Math.Clamp(Math.Floor((budget - ComputeOverheadMb) / (perLayer + KvMb(ctx, parallel) / layers)), 0, layers);
+            }
+            var kvPerLayer = KvMb(ctx, parallel) / layers;
             full = ngl > layers;
             if (ngl == 0 && forced is null)
             {
