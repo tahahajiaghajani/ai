@@ -214,6 +214,37 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task DecisionTablesAreTrimmedAndFormFieldsComeFromTheFormsContract()
+    {
+        var ownerName = Uniq("dmn_owner");
+        await app.CreateUser(ownerName, admin: true);
+        var owner = await app.Login(ownerName);
+        var ws = (await owner.PostJson("/api/workspaces", new { name = "فضای اعتبارات", key = Uniq("credit") }))["id"]!.GetValue<Guid>();
+        var def = System.Text.Json.JsonSerializer.SerializeToNode(DmnTests.AuthorityMatrix(), Raval.Modules.Process.Model.ProcessModel.JsonOptions);
+        var id = (await owner.PostJson("/api/decisions", new { workspaceId = ws, key = Uniq("private_matrix"), name = "ماتریس محرمانه", definition = def }))["id"]!.GetValue<Guid>();
+        Assert.Single((await owner.GetJson($"/api/decisions/{id}/versions")).AsArray());
+
+        // someone without rights on that workspace: the table does not exist for them
+        var readerName = Uniq("dmn_reader");
+        await app.CreateUser(readerName);
+        var reader = await app.Login(readerName);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/api/decisions/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/api/decisions/{id}/versions")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.PostAsJsonAsync($"/api/decisions/{id}/test", new { inputs = new { amount = 1 } })).StatusCode);
+        Assert.DoesNotContain((await reader.GetJson("/api/decisions")).AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+
+        // fields of a form for the field-state matrix and condition builders
+        var formKey = Uniq("fieldsform");
+        app.Forms.AddForm(formKey, ("amount", "مبلغ", "number", true, false), ("nationalCode", "کد ملی", "nationalCode", true, true));
+        var fields = await owner.GetJson($"/api/processes/forms/{formKey}/fields");
+        Assert.True(fields["available"]!.GetValue<bool>());
+        var list = fields["fields"]!.AsArray();
+        Assert.Equal(["amount", "nationalCode"], list.Select(f => f!["key"]!.GetValue<string>()).ToList());
+        Assert.True(list[1]!["sensitive"]!.GetValue<bool>());
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/processes/forms/{Uniq("missing")}/fields")).StatusCode);
+    }
+
+    [DbFact]
     public async Task AiProcessGenerationAndCaseSummaryDegrade()
     {
         var name = Uniq("ai_user");

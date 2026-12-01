@@ -109,6 +109,7 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.RunJobs(TimeSpan.FromHours(1));
         await app.Engine(e => e.RequestInfo(ProcessTestApp.Ctx(a), t.Id, new InfoInput("initiator", "لطفاً فیش حقوقی را بفرستید"), default));
         var paused = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+        Assert.NotNull(paused);
         Assert.Equal("waiting", paused.Status);
         Assert.InRange(paused.SlaRemainingSeconds!.Value, 7 * 3600 - 5, 7 * 3600 + 5); // 8 working hours minus the one used
         Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from core.jobs where status = 'queued' and dedupe_key like @k", new { k = $"bpm:sla:{t.Id}:%" }));
@@ -119,6 +120,7 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         app.Clock.Offset = Jalali.FromTehran(new DateTime(2026, 11, 7, 9, 0, 0)) - DateTime.UtcNow;
         await app.Complete(init, info.Id, "answer", comment: "فیش پیوست شد");
         var resumed = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+        Assert.NotNull(resumed);
         Assert.Equal("open", resumed.Status);
         var newDue = Jalali.ToTehran(resumed.DueAt!.Value);
         Assert.Equal(DayOfWeek.Sunday, newDue.DayOfWeek); // 6.5 h on Saturday, the last half hour on Sunday

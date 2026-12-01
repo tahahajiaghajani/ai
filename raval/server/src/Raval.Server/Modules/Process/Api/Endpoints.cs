@@ -185,6 +185,19 @@ public static class ProcessEndpoints
             return Results.Ok(new { delivered = await engine.BroadcastSignal(who, input.Name.Trim(), input.Variables, ct) });
         });
 
+        // fields of a form (field-state matrix, condition builder) through the forms module's contract
+        g.MapGet("/forms/{key}/fields", async (string key, int? version, IServiceProvider sp, CancellationToken ct) =>
+        {
+            var forms = sp.GetService<IFormRecords>();
+            if (forms is null) return Results.Ok(new { available = false, fields = Array.Empty<object>() });
+            var def = await forms.GetFormByKey(key, version, ct) ?? throw ApiException.NotFound("فرم پیدا نشد یا منتشر نشده است.");
+            return Results.Ok(new
+            {
+                available = true, formId = def.Id, def.Title, def.Version,
+                fields = forms.Fields(def.Schema).Select(f => new { f.Key, f.Label, f.Type, f.Sensitive, options = f.Options.Select(o => new { value = o.Value, label = o.Label }) }),
+            });
+        });
+
         g.MapGet("/reference", async (UserContext who, Db db, AccessService access, CancellationToken ct) =>
         {
             // pickers of the properties panel: roles, decision tables and processes (for call activities)
@@ -451,11 +464,14 @@ public static class DecisionEndpoints
             return Results.Ok(row);
         });
 
-        g.MapGet("/{id:guid}/versions", async (Guid id, Db db, CancellationToken ct) =>
-            Results.Ok(await db.Rows("""
+        g.MapGet("/{id:guid}/versions", async (Guid id, UserContext who, Db db, AccessService access, CancellationToken ct) =>
+        {
+            await Readable(id, who, db, access, ct);
+            return Results.Ok(await db.Rows("""
                 select v.version, v.saved_at, v.note, u.display_name as saved_by_name from bpm.decision_versions v left join iam.users u on u.id = v.saved_by
                 where v.decision_id = @id order by v.version desc
-                """, new { id }, ct)));
+                """, new { id }, ct));
+        });
 
         g.MapPost("/", async (DecisionInput input, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
             Results.Ok(new { id = await defs.CreateDecision(who, input, ct) }));
@@ -473,11 +489,22 @@ public static class DecisionEndpoints
         g.MapPost("/test", (DecisionTestRequest input, ProcessDefinitions defs, ExpressionEngine expressions) =>
             Results.Ok(Test(input.Definition ?? throw ApiException.BadRequest("جدول تصمیم ارسال نشده است."), input.Inputs, defs, expressions)));
 
-        g.MapPost("/{id:guid}/test", async (Guid id, DecisionTestRequest input, Db db, ProcessDefinitions defs, ExpressionEngine expressions, CancellationToken ct) =>
+        g.MapPost("/{id:guid}/test", async (Guid id, DecisionTestRequest input, UserContext who, Db db, AccessService access, ProcessDefinitions defs, ExpressionEngine expressions, CancellationToken ct) =>
         {
+            await Readable(id, who, db, access, ct);
             var json = await db.Scalar<string?>("select definition::text from bpm.decisions where id = @id", new { id }, ct) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             return Results.Ok(Test(JsonNode.Parse(json)!, input.Inputs, defs, expressions));
         });
+    }
+
+    /// <summary>A saved table is readable with browse or design rights on its workspace (otherwise it does not exist for the caller).</summary>
+    private static async Task Readable(Guid id, UserContext who, Db db, AccessService access, CancellationToken ct)
+    {
+        var ws = await db.Scalar<Guid?>("""
+            select w.securable_id from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id
+            """, new { id }, ct);
+        var perms = ws is { } s ? await access.Effective(who, s, ct) : Perm.None;
+        if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.DesignProcess)) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
     }
 
     private static object Test(JsonNode definition, JsonObject? inputs, ProcessDefinitions defs, ExpressionEngine expressions)

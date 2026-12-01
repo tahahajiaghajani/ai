@@ -54,7 +54,7 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var r = await app.Start(p, a);
         Assert.Equal(2, (await app.OpenTasks(r.InstanceId)).Count);
         await app.Complete(a, (await app.OneTask(r.InstanceId, "ta")).Id);
-        Assert.Empty((await app.OpenTasks(r.InstanceId)).Where(t => t.NodeId == "after"));
+        Assert.DoesNotContain(await app.OpenTasks(r.InstanceId), t => t.NodeId == "after");
         await app.Complete(b, (await app.OneTask(r.InstanceId, "tb")).Id);
         var after = await app.OneTask(r.InstanceId, "after");
         await app.Complete(a, after.Id);

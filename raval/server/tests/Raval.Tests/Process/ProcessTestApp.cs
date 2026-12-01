@@ -168,9 +168,14 @@ public sealed class ProcessTestApp : IAsyncLifetime
 
     public static UserContext Ctx(Guid userId, string? name = null) => UserContext.For(new SessionUser(userId, name ?? "u", name ?? "u", null, false, true, false, "test"));
 
+    private int _clients;
+
     public async Task<HttpClient> Login(string username)
     {
-        var handler = App.GetTestServer().CreateHandler();
+        // every signed-in person gets their own address: the login rate limit is per IP (20 a minute), people are not one machine
+        var n = Interlocked.Increment(ref _clients);
+        var ip = new IPAddress([10, 77, (byte)(n / 250 % 250), (byte)(n % 250 + 1)]);
+        var handler = App.GetTestServer().CreateHandler(ctx => ctx.Connection.RemoteIpAddress = ip);
         var cookies = new CookieHandler { InnerHandler = handler };
         var c = new HttpClient(cookies) { BaseAddress = new Uri("http://localhost") };
         c.DefaultRequestHeaders.Add("X-Raval-Request", "1");
