@@ -381,7 +381,7 @@ internal static class DocumentEndpoints
         json["visibleVersionId"] = visible;
         json["seesCurrent"] = seesCurrent;
         var version = await db.Row("""
-            select v.id, v.label, v.status, v.file_name, v.content_type, v.size, v.comment, v.created_at, u.display_name as created_by_name,
+            select v.id, v.label, v.status, v.file_name, v.content_type, v.size, v.comment, v.created_at, v.created_by, u.display_name as created_by_name,
                    v.index_status, v.index_error, v.pages, v.approval_comment, v.approved_at, a.display_name as approved_by_name,
                    (select count(*) from docs.chunks c where c.version_id = v.id) as chunks,
                    (select count(*) from docs.chunks c where c.version_id = v.id and c.embedding is not null) as embedded
@@ -391,11 +391,16 @@ internal static class DocumentEndpoints
         json["version"] = version;
         if (!seesCurrent)
         {
-            // readers see the published version: its label, status and index state
+            // readers see the published version: its label, status, index state, file and author's time (not the draft's)
             json["versionLabel"] = version?["label"]?.DeepClone();
             json["status"] = version?["status"]?.DeepClone();
             json["indexStatus"] = version?["indexStatus"]?.DeepClone();
             json["indexError"] = version?["indexError"]?.DeepClone();
+            json["size"] = version?["size"]?.DeepClone();
+            json["contentType"] = version?["contentType"]?.DeepClone();
+            json["updatedAt"] = version?["createdAt"]?.DeepClone();
+            json["updatedBy"] = version?["createdBy"]?.DeepClone();
+            json["updatedByName"] = version?["createdByName"]?.DeepClone();
             json.Remove("currentVersionId");
         }
         if (d.SummaryVersionId != visible) { json["summary"] = null; json["summaryAt"] = null; }

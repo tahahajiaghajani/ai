@@ -57,6 +57,31 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ReadersGetTheFileDetailsOfTheVersionTheyRead()
+    {
+        var (admin, ws) = await Setup("meta");
+        var lib = await Library(admin, ws, "forms", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("meta_reader");
+        await Grant(admin, libSec, readerId, Read);
+        var published = TestFiles.Utf8("نسخهٔ منتشرشده");
+        var doc = (await Upload(admin, lib, "فرم.txt", published, query: "&publish=true"))["documentId"].G();
+        (await NewVersion(admin, doc, "فرم.txt", TestFiles.Utf8("پیش‌نویس تازه با متنی بلندتر از نسخهٔ منتشرشده"))).EnsureSuccessStatusCode();
+
+        var d = await reader.GetJson($"/api/documents/{doc}");
+        Assert.Equal("1.0", d["versionLabel"].S());
+        Assert.Equal(published.Length, d["size"]!.GetValue<long>());
+        Assert.Equal(d["version"]!["createdAt"]!.ToJsonString(), d["updatedAt"]!.ToJsonString());
+        var row = (await reader.GetJson($"/api/documents?libraryId={lib}"))["items"]![0]!;
+        Assert.Equal(published.Length, row["size"]!.GetValue<long>());
+        Assert.Equal(d["updatedAt"]!.ToJsonString(), row["updatedAt"]!.ToJsonString());
+        Assert.Null(row["visibleSize"]);
+        Assert.Equal(published.Length, (await reader.GetJson($"/api/libraries/{lib}"))["stats"]!["size"]!.GetValue<long>());
+        // the editor sees the draft's
+        Assert.NotEqual(published.Length, (await admin.GetJson($"/api/documents/{doc}"))["size"]!.GetValue<long>());
+    }
+
+    [DbFact]
     public async Task StoredAnswersDropWhatThePersonCanNoLongerRead()
     {
         var (admin, ws) = await Setup("conv");

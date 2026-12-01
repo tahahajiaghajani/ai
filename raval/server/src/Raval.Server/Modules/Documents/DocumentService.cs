@@ -739,22 +739,34 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                    d.index_status, d.checked_out_by, co.display_name as checked_out_by_name, d.checked_out_at, d.created_at, d.created_by,
                    cu.display_name as created_by_name, d.updated_at, d.updated_by, uu.display_name as updated_by_name, d.securable_id,
                    (d.securable_id is not null and ds.acl_id = ds.id) as unique_permissions,
-                   vis.vid as visible_version_id, vv.label as visible_label, vv.status as visible_status, (vis.vid = d.current_version_id) as sees_current
+                   vis.vid as visible_version_id, vv.label as visible_label, vv.status as visible_status, (vis.vid = d.current_version_id) as sees_current,
+                   vv.size as visible_size, vv.content_type as visible_content_type, vv.index_status as visible_index_status,
+                   vv.created_at as visible_created_at, vv.created_by as visible_created_by, vu.display_name as visible_created_by_name
             from docs.documents d {scope.Joins}
-            left join docs.document_versions vv on vv.id = vis.vid
+            left join docs.document_versions vv on vv.id = vis.vid left join iam.users vu on vu.id = vv.created_by
             left join iam.users co on co.id = d.checked_out_by left join iam.users cu on cu.id = d.created_by left join iam.users uu on uu.id = d.updated_by
             where {sqlWhere}
             order by {order}, d.id
             limit @limit offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from docs.documents d {scope.Joins} where {sqlWhere}", args, ct);
-        // readers who see the published version get its label and status
+        // readers who see the published version get its label, status, file and author's time (not the draft's)
+        string[] versionFields = ["visibleSize", "visibleContentType", "visibleIndexStatus", "visibleCreatedAt", "visibleCreatedBy", "visibleCreatedByName"];
         foreach (var it in items)
+        {
             if (it["seesCurrent"]?.GetValue<bool>() == false)
             {
                 it["versionLabel"] = it["visibleLabel"]?.DeepClone();
                 it["status"] = it["visibleStatus"]?.DeepClone();
+                it["size"] = it["visibleSize"]?.DeepClone();
+                it["contentType"] = it["visibleContentType"]?.DeepClone();
+                it["indexStatus"] = it["visibleIndexStatus"]?.DeepClone();
+                it["updatedAt"] = it["visibleCreatedAt"]?.DeepClone();
+                it["updatedBy"] = it["visibleCreatedBy"]?.DeepClone();
+                it["updatedByName"] = it["visibleCreatedByName"]?.DeepClone();
             }
+            foreach (var k in versionFields) it.Remove(k);
+        }
         return new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize);
     }
 
@@ -764,9 +776,10 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var scope = await docAccess.Scope(who, [lib], ct: ct);
         var r = await db.Row($"""
             select count(*) as documents, count(*) filter (where d.status = 'pending_approval' and vis.vid = d.current_version_id) as pending,
-                   count(*) filter (where d.index_status in ('pending','indexing')) as indexing, count(*) filter (where d.index_status = 'failed') as failed,
-                   coalesce(sum(d.size), 0) as size
-            from docs.documents d {scope.Joins} where d.library_id = @lib and {scope.Where}
+                   count(*) filter (where vv.index_status in ('pending','indexing')) as indexing, count(*) filter (where vv.index_status = 'failed') as failed,
+                   coalesce(sum(vv.size), 0) as size
+            from docs.documents d {scope.Joins} left join docs.document_versions vv on vv.id = vis.vid
+            where d.library_id = @lib and {scope.Where}
             """, scope.Args(new { lib = lib.Id }), ct);
         return r ?? new JsonObject();
     }
