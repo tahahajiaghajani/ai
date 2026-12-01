@@ -15,6 +15,7 @@ import { faNum } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
 import { AttributesEditor } from "../components/AttributesEditor";
 import { canActOn } from "../containment";
+import { usersExportUrl } from "../usersExport";
 import { ErrorAlert, GROUP_KINDS, GROUP_KIND_COLORS, Ltr, OrgUnitSelect, UserStatusTags, When, run, showSecret, useRefresh } from "../shared";
 
 const STATUS_FILTERS = [
@@ -48,7 +49,7 @@ export default function UsersPage() {
     else p.delete("user");
     setParams(p, { replace: true });
   };
-  const exportUrl = (format: string) => `/api/admin/users/export?${new URLSearchParams({ format, q, status: status === "active" || status === "disabled" ? status : "", ...(unit ? { orgUnitId: unit, subtree: String(subtree) } : {}) })}`;
+  const exportUrl = (format: "xlsx" | "csv") => usersExportUrl(format, { q, status, unit, subtree });
 
   return (
     <div className="page">

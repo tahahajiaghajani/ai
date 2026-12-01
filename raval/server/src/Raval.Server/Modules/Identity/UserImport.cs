@@ -508,6 +508,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     public async Task<(byte[] Content, string ContentType, string FileName)> Export(string format, string? q, string? status, Guid? orgUnitId, bool subtree, CancellationToken ct)
     {
         var term = string.IsNullOrWhiteSpace(q) ? null : "%" + PersianText.Normalize(q.Trim()) + "%";
+        status = IdentityText.Trim(status); // an empty filter (?status=) is no filter, not "status = ''"
         var rows = (await db.Query<ExportRow>("""
             select u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.national_code, u.employee_no, u.title,
                    coalesce(ou.code, ou.name) as org_unit, m.username::text as manager, u.status, u.source, u.attributes,

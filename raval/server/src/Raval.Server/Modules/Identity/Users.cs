@@ -137,6 +137,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     {
         var p = new PageQuery(page, pageSize);
         var term = string.IsNullOrWhiteSpace(q) ? null : "%" + PersianText.Normalize(q.Trim()) + "%";
+        // empty filters (?status=&source=) are no filters
+        status = IdentityText.Trim(status);
+        source = IdentityText.Trim(source);
         const string where = """
             where u.deleted_at is null
               and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text || ' ' || coalesce(u.employee_no, '') || ' ' ||
