@@ -170,7 +170,7 @@ public sealed partial class ProcessEngine
                     update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
                     """, new { id = task.Id, target = input.TargetId, now = run.Now }, ct));
                 await run.Participant(inst.Row.Id, input.TargetId, "assignee");
-                await run.Notify(input.TargetId, "task.forwarded", $"ارجاع: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? $"پروندهٔ {inst.Row.Number}" : input.Note, $"/tasks/{task.Id}");
+                await run.Notify(input.TargetId, "task.forwarded", $"ارجاع: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}");
                 break;
             }
             case "group":
@@ -222,7 +222,7 @@ public sealed partial class ProcessEngine
                 insert into bpm.task_cc (id, task_id, instance_id, user_id, from_user, note, created_at) values (@id, @task, @inst, @u, @me, @note, @now)
                 """, new { id = Guid.CreateVersion7(), task = task.Id, inst = inst.Row.Id, u, me, note = input.Note?.Trim(), now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "cc");
-            await run.Notify(u, "task.cc", $"رونوشت: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? $"پروندهٔ {inst.Row.Number}" : input.Note, $"/tasks/{task.Id}");
+            await run.Notify(u, "task.cc", $"رونوشت: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}");
         }
         await run.TaskAction(inst.Row.Id, task.Id, "cc", me, acting?.OnBehalfOf, null, input.Note?.Trim(),
             new JsonObject { ["users"] = new JsonArray(active.Select(u => (JsonNode?)u.ToString()).ToArray()) });
@@ -246,7 +246,7 @@ public sealed partial class ProcessEngine
         await run.Participant(inst.Row.Id, input.TargetId, "assignee");
         await run.Participant(inst.Row.Id, me, "delegator");
         await run.TaskAction(inst.Row.Id, task.Id, "delegate", me, acting.OnBehalfOf, input.TargetId, input.Note?.Trim(), new JsonObject { ["targetName"] = name });
-        await run.Notify(input.TargetId, "task.delegated", $"تفویض: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? $"پروندهٔ {inst.Row.Number}" : input.Note, $"/tasks/{task.Id}");
+        await run.Notify(input.TargetId, "task.delegated", $"تفویض: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}");
         run.Affected.Add(me);
         await audit.Write(who, "process.task_delegated", "task", task.Id.ToString(), new { to = name, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
     }, ct);
@@ -368,7 +368,7 @@ public sealed partial class ProcessEngine
             await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @u, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id",
                 new { id = task.Id, u, now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "assignee");
-            await run.Notify(u, "task.assigned", $"کار جدید: {task.Name}", input.Note ?? $"پروندهٔ {inst.Row.Number}", $"/tasks/{task.Id}");
+            await run.Notify(u, "task.assigned", $"کار جدید: {task.Name}", input.Note ?? ProcessText.Case(inst.Row.Number), $"/tasks/{task.Id}");
         }
         else
         {

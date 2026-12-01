@@ -236,6 +236,21 @@ public sealed class ProcessSettings
     public int LivePushLimit { get; set; } = 300;
 }
 
+/// <summary>Persian texts the engine writes (notifications, incidents, summaries).</summary>
+public static class ProcessText
+{
+    /// <summary>A Latin run (a case number) inside Persian text, isolated left-to-right (LRI … PDI): after Persian letters the
+    /// bidi algorithm would otherwise lay «1405-00001» out as «00001-1405».</summary>
+    public static string Ltr(string? s) => string.IsNullOrEmpty(s) ? "" : "⁦" + s + "⁩";
+
+    /// <summary>«پروندهٔ 1405-00001», the number isolated.</summary>
+    public static string Case(string? number) => "پروندهٔ " + Ltr(number);
+
+    /// <summary>Search input without bidi controls (text copied from the messages above carries them).</summary>
+    public static string StripBidi(string s) =>
+        string.Concat(s.Where(c => c is not ('‎' or '‏' or >= '‪' and <= '‮' or >= '⁦' and <= '⁩')));
+}
+
 public static class Sla
 {
     public const string OnTrack = "on_track";

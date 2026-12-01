@@ -358,7 +358,7 @@ public sealed partial class EngineRun
             return;
         }
         if (inst.Row.InitiatorId is { } init)
-            await Notify(init, "process.completed", $"پروندهٔ {inst.Row.Number} به پایان رسید", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
+            await Notify(init, "process.completed", $"{ProcessText.Case(inst.Row.Number)} به پایان رسید", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
     }
 
     /// <summary>Ends an instance whose error nobody caught (and the call activities above it).</summary>
@@ -372,7 +372,7 @@ public sealed partial class EngineRun
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
         if (inst.Row.InitiatorId is { } init && inst.Row.ParentInstanceId is null)
-            await Notify(init, "process.failed", $"پروندهٔ {inst.Row.Number} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
+            await Notify(init, "process.failed", $"{ProcessText.Case(inst.Row.Number)} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
     }
 
     /// <summary>Cancels an instance and everything under it (tasks, timers, called instances).</summary>

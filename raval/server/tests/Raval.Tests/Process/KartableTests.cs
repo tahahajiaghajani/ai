@@ -438,6 +438,15 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal($"LN-{jy}-0001", r1.Number);
         Assert.Equal($"LN-{jy}-0002", r2.Number);
         Assert.Equal("وام سارا", (await app.Instance(r2.InstanceId)).Title);
+
+        // in Persian text the number is isolated left-to-right, or «1405-00001» would read «00001-1405»
+        await app.Complete(u, (await app.OneTask(r1.InstanceId)).Id);
+        var title = await app.Database.Db.Scalar<string>("select title from core.notifications where user_id = @u and kind = 'process.completed' and link = @l",
+            new { u, l = $"/instances/{r1.InstanceId}" });
+        Assert.Equal($"پروندهٔ ⁦{r1.Number}⁩ به پایان رسید", title);
+        // a number copied from such a text still finds the case
+        var found = await Q(q => q.Instances(Ctx(u), new InstanceQuery(null, null, $"⁦{r1.Number}⁩", null, null, null, null, null), default));
+        Assert.Equal(r1.InstanceId, Assert.Single(found.Items)["id"]!.GetValue<Guid>());
     }
 
     [DbFact]

@@ -197,7 +197,7 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
             if (k is "tasks" or "outcome" || sensitive.Contains(k) || v is null) continue;
             vars.AppendLine($"{k}: {Truncate(v is JsonValue jv && jv.TryGetValue<string>(out var sv) ? sv : v.ToJsonString(), 200)}");
         }
-        var fallback = $"پروندهٔ {inst.Number} در فرایند «{p.Name}» در {Jalali.Format(inst.StartedAt, true, true)} " +
+        var fallback = $"{ProcessText.Case(inst.Number)} در فرایند «{p.Name}» در {Jalali.Format(inst.StartedAt, true, true)} " +
                        $"{(initiator is null ? "" : $"توسط {initiator} ")}آغاز شد. وضعیت: {StatusLabel(inst.Status)}." +
                        (open.Any() ? $" مرحلهٔ جاری: {string.Join("، ", open)}." : "") +
                        $" تعداد رویدادهای ثبت‌شده: {PersianText.ToPersianDigits(timeline.Count.ToString())}.";

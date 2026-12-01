@@ -678,15 +678,15 @@ public sealed partial class ProcessEngine(
             {
                 case "warn":
                     if (task.SlaStatus == Sla.OnTrack) await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", $"پروندهٔ {inst.Row.Number}", link);
+                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", ProcessText.Case(inst.Row.Number), link);
                     break;
                 case "due":
                     await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", $"پروندهٔ {inst.Row.Number}", link);
+                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", ProcessText.Case(inst.Row.Number), link);
                     break;
                 case "remind":
                 {
-                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", $"پروندهٔ {inst.Row.Number}", link);
+                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", ProcessText.Case(inst.Row.Number), link);
                     var index = payload["index"].I() ?? 0;
                     var left = payload["left"].I() ?? 0;
                     if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
@@ -752,12 +752,12 @@ public sealed partial class ProcessEngine(
                     """, new { id = task.Id, target, now = run.Now }, ct));
                 await run.Participant(inst.Row.Id, target, "assignee");
                 if (task.AssigneeId is { } old) run.Affected.Add(old);
-                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"پروندهٔ {inst.Row.Number} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}");
+                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}");
             }
         }
         if (action != "reassign")
             foreach (var t in targets)
-                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"پروندهٔ {inst.Row.Number} از مهلت گذشته است.", $"/tasks/{task.Id}");
+                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} از مهلت گذشته است.", $"/tasks/{task.Id}");
         await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, targets.Count > 0 ? targets[0] : null, null,
             new JsonObject { ["action"] = action, ["level"] = index + 1 });
     }

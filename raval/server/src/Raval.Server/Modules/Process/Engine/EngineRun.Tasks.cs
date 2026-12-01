@@ -131,7 +131,7 @@ public sealed partial class EngineRun
     public async Task Announce(InstanceState inst, TaskRow task)
     {
         var link = $"/tasks/{task.Id}";
-        var body = $"{inst.Process.Name} · پروندهٔ {inst.Row.Number}";
+        var body = $"{inst.Process.Name} · {ProcessText.Case(inst.Row.Number)}";
         if (task.DelegatedFrom is { } from)
         {
             var fromName = await C.ExecuteScalarAsync<string?>(Tx.Cmd("select display_name from iam.users where id = @from", new { from }, Ct));

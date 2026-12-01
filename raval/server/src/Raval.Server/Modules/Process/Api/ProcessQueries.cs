@@ -134,7 +134,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         }
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
-            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where += " and core.fa_normalize(t.name || ' ' || coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || p.name) like @q";
         }
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and t.process_id = @pid"; }
@@ -157,7 +157,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         args.Add("me", me);
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
-            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where += " and core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '') || ' ' || p.name) like @q";
         }
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and i.process_id = @pid"; }
@@ -355,7 +355,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         if (q.Mine == true && who.User is { } u) { args.Add("mine", u.Id); where.Add("exists (select 1 from bpm.participants mp where mp.instance_id = i.id and mp.user_id = @mine)"); }
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
-            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(q.Q.Trim()) + "%");
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '')) like @q");
         }
         args.Add("size", page.SafeSize);

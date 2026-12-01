@@ -26,10 +26,10 @@ public sealed partial class ProcessEngine
             {
                 var parent = await run.Load(pid);
                 if (parent.Tokens.TryGetValue(ptid, out var call) && call.Live && call.WaitKind == "call")
-                    await run.RaiseIncident(parent, call, $"فرایند فراخوانی‌شده (پروندهٔ {inst.Row.Number}) لغو شد.", "call", phase: "enter");
+                    await run.RaiseIncident(parent, call, $"فرایند فراخوانی‌شده ({ProcessText.Case(inst.Row.Number)}) لغو شد.", "call", phase: "enter");
             }
             if (inst.Row.InitiatorId is { } init && init != who.User?.Id)
-                await run.Notify(init, "process.cancelled", $"پروندهٔ {inst.Row.Number} لغو شد", text, $"/instances/{inst.Row.Id}");
+                await run.Notify(init, "process.cancelled", $"{ProcessText.Case(inst.Row.Number)} لغو شد", text, $"/instances/{inst.Row.Id}");
             await audit.Write(who, "process.instance_cancelled", "instance", instanceId.ToString(), new { reason = text, inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
         }, ct);
