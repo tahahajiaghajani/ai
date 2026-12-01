@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Primitives;
 using Npgsql;
 
 namespace Raval.Core.Http;
@@ -61,6 +62,33 @@ public class ApiException : Exception
     public static ApiException Unavailable(string message, string code = "unavailable") => new(503, code, message);
 }
 
+/// <summary>
+/// The security headers of every answer: pages, API answers and errors alike. An endpoint may change one for its own
+/// answer (a document preview shown in a frame, a sandboxed file); an error answer always carries these defaults.
+/// </summary>
+public static class SecurityHeaders
+{
+    public const string ContentSecurityPolicy =
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; " +
+        "font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+
+    public static void Apply(IHeaderDictionary h)
+    {
+        h.XContentTypeOptions = "nosniff";
+        h.XFrameOptions = "DENY";
+        h["Referrer-Policy"] = "same-origin";
+        h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+        h.ContentSecurityPolicy = ContentSecurityPolicy;
+    }
+
+    /// <summary>The middleware: right inside the error handler, so that everything after it answers with the headers.</summary>
+    public static Task Middleware(HttpContext ctx, Func<Task> next)
+    {
+        Apply(ctx.Response.Headers);
+        return next();
+    }
+}
+
 public static class ErrorHandling
 {
     /// <summary>Turns exceptions into problem+json. Expected errors (ApiException, 4xx) are not logged as failures.</summary>
@@ -78,7 +106,13 @@ public static class ErrorHandling
                 else if (status == 503)
                     ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
                         .LogWarning("unavailable [{TraceId}] {Path}: {Message}", ctx.TraceIdentifier, ctx.Request.Path, ex.Message);
+                // Clear() drops what the failing endpoint set for its own answer (a file name, a frame policy for a
+                // preview) and every other header with it: the security headers go back on, as the defaults, and the
+                // HSTS policy the request already had stays
+                var hsts = ctx.Response.Headers.StrictTransportSecurity;
                 ctx.Response.Clear();
+                SecurityHeaders.Apply(ctx.Response.Headers);
+                if (!StringValues.IsNullOrEmpty(hsts)) ctx.Response.Headers.StrictTransportSecurity = hsts;
                 ctx.Response.StatusCode = status == 499 ? 400 : status;
                 ctx.Response.ContentType = "application/problem+json";
                 if (ex is ApiException { Status: 429 } a && a.Extra is not null)

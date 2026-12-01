@@ -127,7 +127,7 @@ public static class ServerHost
         var app = builder.Build();
         app.UseRavalErrors();
         app.UseResponseCompression();
-        app.Use(SecurityHeaders);
+        app.Use(SecurityHeaders.Middleware);
         if (options.Server.HttpsPort > 0)
         {
             app.UseHsts();
@@ -234,18 +234,6 @@ public static class ServerHost
         if (password is not null && password.StartsWith("v1:") && !string.IsNullOrEmpty(options.Security.MasterKey))
             password = new SecretProtector(options).Unprotect(password);
         return X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.MachineKeySet);
-    }
-
-    private static async Task SecurityHeaders(HttpContext ctx, Func<Task> next)
-    {
-        var h = ctx.Response.Headers;
-        h["X-Content-Type-Options"] = "nosniff";
-        h["X-Frame-Options"] = "DENY";
-        h["Referrer-Policy"] = "same-origin";
-        h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
-        h["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; " +
-                                       "font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
-        await next();
     }
 }
 
