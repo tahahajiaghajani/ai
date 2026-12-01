@@ -216,7 +216,7 @@ public class SchedulerTests
         foreach (var w in bg) _s.Enqueue(w);
         await StartedItems(1);
         await Task.Delay(50);
-        Assert.Equal(1, _exec.Started.Count); // the second slot stays free for interactive work
+        Assert.Single(_exec.Started); // the second slot stays free for interactive work
         var person = Chat(5, AiPriority.Interactive);
         _s.Enqueue(person);
         await Wait.Until(() => _exec.IsRunning(person), what: "interactive in the reserved slot");

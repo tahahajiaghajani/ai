@@ -296,7 +296,7 @@ public class ModelRegistryTests : IDisposable
         var other = chats.Single(m => !m.Active);
         await _registry.Activate(other.Name);
         Assert.Equal(other.Name, _registry.Active(ModelRoles.Chat)!.Name);
-        Assert.Single((await _registry.List()).Where(m => m.Role == ModelRoles.Chat && m.Active));
+        Assert.Single(await _registry.List(), m => m.Role == ModelRoles.Chat && m.Active);
         // background hashing fills in the SHA-256
         await Wait.Until(() => _registry.List().Result.All(m => m.Sha256 is not null), 10_000, "hashes");
     }
