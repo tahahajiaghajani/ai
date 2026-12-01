@@ -261,9 +261,92 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         return result;
     }
 
-    public async Task<object> Preview(List<ImportRowInput> rows, string mode, CancellationToken ct)
+    private sealed class CurrentUser
+    {
+        public Guid Id { get; set; }
+        public string Username { get; set; } = "";
+        public string? DisplayName { get; set; }
+        public string? Email { get; set; }
+        public string? Mobile { get; set; }
+        public string? NationalCode { get; set; }
+        public string? EmployeeNo { get; set; }
+        public string? Title { get; set; }
+        public Guid? OrgUnitId { get; set; }
+        public Guid? ManagerId { get; set; }
+        public string Status { get; set; } = "";
+        public JsonObject? Attributes { get; set; }
+    }
+
+    private const string CurrentSql = """
+        select id, username::text as username, display_name, email::text as email, mobile, national_code, employee_no, title, org_unit_id, manager_id, status, attributes
+        from iam.users where id = any(@ids)
+        """;
+
+    private static Guid? UnitOf(ImportRowInput d, Lookup lookup) =>
+        d.OrgUnit is null ? null : lookup.UnitsByCode.TryGetValue(d.OrgUnit, out var byCode) ? byCode : lookup.UnitsByName[PersianText.Normalize(d.OrgUnit)];
+
+    /// <summary>The attributes a row leaves the person with: the file's over the stored ones, profile fields mirrored.</summary>
+    private static JsonObject AttributesAfter(ImportRowInput d, UserProfile p, CurrentUser? cur)
+    {
+        if (cur is null) return UserService.MergeAttributes(d.Attributes?.DeepClone().AsObject(), p);
+        var merged = cur.Attributes?.DeepClone().AsObject() ?? new JsonObject();
+        if (d.Attributes is not null) foreach (var (k, v) in d.Attributes) merged[k] = v?.DeepClone();
+        var profile = p with { Title = d.Title is null ? cur.Title : p.Title, EmployeeNo = d.EmployeeNo is null ? cur.EmployeeNo : p.EmployeeNo };
+        return UserService.MergeAttributes(merged, profile, merged["department"] is JsonValue dv && dv.TryGetValue<string>(out var dep) ? dep : null);
+    }
+
+    /// <summary>
+    /// The rules of the user and group pages, row by row: no changes to an account with more global rights than the
+    /// importing person (DemandContains), group memberships only with "manage groups" or as the group's owner, and no
+    /// group, unit or attribute that brings global rights the person does not hold (DemandGrantable). Rows that break
+    /// them become errors, in the preview and again at commit.
+    /// </summary>
+    private async Task Authorize(UserContext who, List<RowResult> results, Lookup lookup, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        var global = await access.Global(who, ct);
+        var manageGroups = global.Has(Perm.ManageGroups);
+        var owned = (await db.Query<Guid>("select group_id from iam.group_owners where user_id = @u", new { u = who.Id }, ct)).ToHashSet();
+        var ids = results.Where(r => r.Action == "update").Select(r => lookup.Users[r.Data.Username!].Id).ToArray();
+        var current = (await db.Query<CurrentUser>(CurrentSql, new { ids }, ct)).ToDictionary(x => x.Id);
+        var carried = new Dictionary<Guid, Perm>();
+        for (var i = 0; i < results.Count; i++)
+        {
+            var r = results[i];
+            if (r.Action is not ("create" or "update")) continue;
+            var d = r.Data;
+            var errors = new List<string>();
+            CurrentUser? cur = r.Action == "update" ? current[lookup.Users[d.Username!].Id] : null;
+            if (cur is not null)
+                try { await access.DemandContains(who, cur.Id, ct); }
+                catch (ApiException e) { errors.Add(e.Message); }
+            foreach (var g in SplitList(d.Groups))
+            {
+                var gid = lookup.Groups[PersianText.Normalize(g)];
+                if (!manageGroups && !owned.Contains(gid)) errors.Add($"افزودن به گروه «{g}» دسترسی مدیریت گروه‌ها یا مالکیت آن گروه را می‌خواهد.");
+                if (!carried.TryGetValue(gid, out var c)) carried[gid] = c = await access.GlobalCarriedBy("group", gid, ct);
+                if ((c & ~global) != Perm.None) errors.Add($"گروه «{g}» دسترسی‌هایی سامانه‌ای می‌دهد که خودتان ندارید.");
+            }
+            // the unit, title and attributes the row leaves: unit grants, dynamic groups and conditions
+            UserService.Validate(new UserInput
+            {
+                Username = d.Username, DisplayName = d.DisplayName ?? "x", Email = d.Email, Mobile = d.Mobile, NationalCode = d.NationalCode,
+                EmployeeNo = d.EmployeeNo, Title = d.Title,
+            }, out var p);
+            var before = cur is null ? new PrincipalSet() : await access.Principals(cur.Id, ct);
+            Guid? manager = d.Manager is { } mgr && lookup.Users.TryGetValue(mgr, out var m) ? m.Id : cur?.ManagerId;
+            var after = await access.WithProfile(before, cur?.Username ?? p.Username, d.Title is null && cur is not null ? cur.Title : p.Title,
+                d.EmployeeNo is null && cur is not null ? cur.EmployeeNo : p.EmployeeNo, manager, UnitOf(d, lookup) ?? cur?.OrgUnitId, AttributesAfter(d, p, cur), ct);
+            if (((await access.GlobalChangedByProfile(before, after, ct)) & ~global) != Perm.None)
+                errors.Add("واحد، سمت یا ویژگی‌های این سطر دسترسی‌هایی سامانه‌ای می‌دهد که خودتان ندارید.");
+            if (errors.Count > 0) results[i] = r with { Action = "error", Errors = [.. r.Errors, .. errors] };
+        }
+    }
+
+    public async Task<object> Preview(UserContext who, List<ImportRowInput> rows, string mode, CancellationToken ct)
     {
         var results = await Validate(rows, mode, ct);
+        await Authorize(who, results, await LoadLookup(ct), ct);
         return new
         {
             rows = results,
@@ -286,9 +369,10 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         if (rows.Count == 0) throw ApiException.BadRequest("سطری برای ورود نیست.");
         if (rows.Count > MaxRows) throw ApiException.BadRequest("تعداد سطرها بیش از حد است.");
         var results = await Validate(rows, mode, ct);
+        var lookup = await LoadLookup(ct);
+        await Authorize(who, results, lookup, ct);
         var ok = results.Where(r => r.Action != "error").ToList();
         var security = await settings.Get<SecuritySettings>(ct);
-        var lookup = await LoadLookup(ct);
 
         // passwords: hashing is deliberately slow, so it runs in parallel before the transaction
         var passwords = new Dictionary<int, (string? Plain, string Hash, bool Generated)>();
@@ -312,7 +396,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                     Username = d.Username, DisplayName = d.DisplayName ?? "x", Email = d.Email, Mobile = d.Mobile, NationalCode = d.NationalCode,
                     EmployeeNo = d.EmployeeNo, Title = d.Title,
                 }, out var p);
-                Guid? unit = d.OrgUnit is null ? null : lookup.UnitsByCode.TryGetValue(d.OrgUnit, out var byCode) ? byCode : lookup.UnitsByName[PersianText.Normalize(d.OrgUnit)];
+                var unit = UnitOf(d, lookup);
                 var status = NormalizeStatus(d.Status);
                 var attrs = d.Attributes?.DeepClone().AsObject();
                 if (r.Action == "create")
@@ -338,10 +422,18 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 else
                 {
                     var id = lookup.Users[d.Username!].Id;
-                    var cur = await c.QueryFirstAsync<(string? Title, string? EmployeeNo, JsonObject? Attributes)>(tx.Cmd("select title, employee_no, attributes from iam.users where id = @id", new { id }, ct));
-                    var merged = cur.Attributes?.DeepClone().AsObject() ?? new JsonObject();
-                    if (attrs is not null) foreach (var (k, v) in attrs) merged[k] = v?.DeepClone();
-                    var profile = p with { Title = d.Title is null ? cur.Title : p.Title, EmployeeNo = d.EmployeeNo is null ? cur.EmployeeNo : p.EmployeeNo };
+                    var cur = await c.QueryFirstAsync<CurrentUser>(tx.Cmd(CurrentSql + " for update", new { ids = new[] { id } }, ct));
+                    var newAttrs = AttributesAfter(d, p, cur);
+                    var changed = new List<string>();
+                    if (d.DisplayName is not null && PersianText.Clean(d.DisplayName) != cur.DisplayName) changed.Add("displayName");
+                    if (d.Email is not null && p.Email != cur.Email) changed.Add("email");
+                    if (d.Mobile is not null && p.Mobile != cur.Mobile) changed.Add("mobile");
+                    if (d.NationalCode is not null && p.NationalCode != cur.NationalCode) changed.Add("nationalCode");
+                    if (d.EmployeeNo is not null && p.EmployeeNo != cur.EmployeeNo) changed.Add("employeeNo");
+                    if (d.Title is not null && p.Title != cur.Title) changed.Add("title");
+                    if (unit is not null && unit != cur.OrgUnitId) changed.Add("orgUnitId");
+                    if (status is not null && status != cur.Status) changed.Add("status");
+                    if (!JsonNode.DeepEquals(cur.Attributes ?? new JsonObject(), newAttrs)) changed.Add("attributes");
                     await c.ExecuteAsync(tx.Cmd("""
                         update iam.users set display_name = coalesce(@DisplayName, display_name), email = coalesce(@Email, email), mobile = coalesce(@Mobile, mobile),
                           national_code = coalesce(@NationalCode, national_code), employee_no = coalesce(@EmployeeNo, employee_no), title = coalesce(@Title, title),
@@ -353,15 +445,22 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                         id, DisplayName = d.DisplayName is null ? null : PersianText.Clean(d.DisplayName), Email = d.Email is null ? null : p.Email,
                         Mobile = d.Mobile is null ? null : p.Mobile, NationalCode = d.NationalCode is null ? null : p.NationalCode,
                         EmployeeNo = d.EmployeeNo is null ? null : p.EmployeeNo, Title = d.Title is null ? null : p.Title, unit, status,
-                        attrs = new Jsonb(UserService.MergeAttributes(merged, profile, merged["department"] is JsonValue dv && dv.TryGetValue<string>(out var dep) ? dep : null)),
+                        attrs = new Jsonb(newAttrs),
                     }, ct));
-                    await audit.Log(who, "user.updated", "user", id.ToString(), new { via = "import", row = r.Row }, tx: tx, ct: ct);
+                    await audit.Log(who, "user.updated", "user", id.ToString(), new
+                    {
+                        via = "import", row = r.Row, changed,
+                        orgUnit = changed.Contains("orgUnitId") ? new { from = cur.OrgUnitId, to = unit } : null,
+                        status = changed.Contains("status") ? new { from = cur.Status, to = status } : null,
+                        attributes = changed.Contains("attributes") ? new { from = cur.Attributes, to = newAttrs } : null,
+                    }, tx: tx, ct: ct);
                     ids[d.Username!] = id;
                     updated++;
                     touched.Add(id);
                 }
             }
             // second pass: managers (may be in the same file) and group memberships
+            var added = new Dictionary<Guid, (string Name, List<Guid> Users)>();
             foreach (var r in ok)
             {
                 var id = ids[r.Data.Username!];
@@ -374,11 +473,17 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 {
                     var gid = lookup.Groups[PersianText.Normalize(g)];
                     await sod.Enforce(who, id, "group", gid, tx, ct);
-                    await c.ExecuteAsync(tx.Cmd("""
+                    var n = await c.ExecuteAsync(tx.Cmd("""
                         insert into iam.group_members (group_id, user_id, added_by, source) values (@gid, @id, @by, 'manual') on conflict do nothing
                         """, new { gid, id, by = who.User?.Id }, ct));
+                    if (n == 0) continue;
+                    if (!added.TryGetValue(gid, out var a)) added[gid] = a = (g, []);
+                    a.Users.Add(id);
                 }
             }
+            // memberships are grants: audited per group like those added on the group page
+            foreach (var (gid, (name, users)) in added)
+                await audit.Log(who, "group.members_added", "group", gid.ToString(), new { group = name, users, via = "import" }, tx: tx, ct: ct);
             await audit.Log(who, "user.imported", "user", null, new { created, updated, rejected = results.Count - ok.Count, mode, source }, tx: tx, ct: ct);
         }, ct);
         foreach (var id in touched) access.InvalidatePrincipals(id);
@@ -504,7 +609,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             try { rows = Parse(buffer, file.FileName); }
             catch (ApiException) { throw; }
             catch (Exception) { throw ApiException.BadRequest("فایل خوانده نشد؛ قالب آن را بررسی کنید."); }
-            return Results.Ok(await svc.Preview(rows, mode == "upsert" ? "upsert" : "create", ct));
+            return Results.Ok(await svc.Preview(who, rows, mode == "upsert" ? "upsert" : "create", ct));
         }).DisableAntiforgery();
         g.MapPost("/import", async (ImportCommitInput input, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
         {
