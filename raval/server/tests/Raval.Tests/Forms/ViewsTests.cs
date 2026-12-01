@@ -507,6 +507,27 @@ public class ViewsTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task MovesAreNoOracleOnSensitiveValues()
+    {
+        var w = await Init();
+        var id = await NewMove(w, new { customer = "انتقال ۷", amount = 7000, status = "new", branch = "A", nationalCode = "0499370899" });
+        var v = await Version(w.U1, w.Moves, id);
+        // u1 may not read the national code: writing the stored value and writing another look the same (a new version)
+        var same = await (await Patch(w.U1, w.Moves, id, new { nationalCode = "0499370899" }, v)).Json();
+        Assert.Equal(v + 1, same["version"]!.GetValue<int>());
+        Assert.Equal("••••0899", same["record"]!["data"]!["nationalCode"]!.GetValue<string>());
+        var other = await (await Patch(w.U1, w.Moves, id, new { nationalCode = "0012345679" }, v + 1)).Json();
+        Assert.Equal(v + 2, other["version"]!.GetValue<int>());
+        Assert.Equal("••••5679", other["record"]!["data"]!["nationalCode"]!.GetValue<string>());
+        // the administrator reads it: the same value again changes nothing
+        Assert.Equal(v + 2, (await (await Patch(w.Admin, w.Moves, id, new { nationalCode = "0012345679" }, v + 2)).Json())["version"]!.GetValue<int>());
+        // a mask is not a value
+        var (status, error) = await Fail(Patch(w.U1, w.Moves, id, new { nationalCode = "••••5679" }, v + 2));
+        Assert.Equal(422, status);
+        Assert.Contains("کد ملی", error["title"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task StaleMovesGetTheCurrentVersion()
     {
         var w = await Init();

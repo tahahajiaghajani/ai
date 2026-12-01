@@ -81,7 +81,11 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         }
 
         var nextStatus = status ?? row.Status;
-        if (nextStatus == row.Status && fields.All(f => Same(f, ValueNormalizer.Normalize(f, data[f.Key]), row.Data[f.Key])))
+        // a sensitive value the person may not read is always written, as a full edit writes it: whether it equals the
+        // stored one must not show (a move that changes nothing keeps the version)
+        var blind = !who.IsSystem && fields.Any(f => f.Sensitive || current.Field(f.Key)?.Sensitive == true)
+                    && !(await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ViewSensitive);
+        if (!blind && nextStatus == row.Status && fields.All(f => Same(f, ValueNormalizer.Normalize(f, data[f.Key]), row.Data[f.Key])))
         {
             // nothing changes: no new version, no history — but a stale card still learns it is stale
             if (row.Version != expected) throw new ApiException(409, "version_conflict", Conflict) { Extra = new { version = row.Version } };
