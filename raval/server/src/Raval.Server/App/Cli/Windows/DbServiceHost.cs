@@ -133,7 +133,7 @@ internal sealed class DbServiceHost : ServiceBase
             lock (_gate)
             {
                 _ended = true;
-                CloseJob();
+                CloseJob(DbServicePlan.JobDrain);
             }
             throw;
         }
@@ -232,7 +232,8 @@ internal sealed class DbServiceHost : ServiceBase
                 ExitCode = 0;
                 StopPostgres(DbServicePlan.FastShutdownLimit, DbServicePlan.ImmediateShutdownLimit, extend: true);
             }
-            CloseJob();
+            Extend(DbServicePlan.JobDrain + TimeSpan.FromSeconds(15)); // the drain, then up to 10 s for the job's end
+            CloseJob(DbServicePlan.JobDrain);
         }
         if (ExitCode == 0) _log.Info($"{ServiceName} stopped", eventLog: true);
         else _log.Info($"{ServiceName} stopped with exit code {ExitCode}");
@@ -249,7 +250,7 @@ internal sealed class DbServiceHost : ServiceBase
                 ExitCode = 0;
                 StopPostgres(DbServicePlan.SystemShutdownLimit, DbServicePlan.SystemShutdownImmediateLimit, extend: false);
             }
-            CloseJob();
+            CloseJob(DbServicePlan.SystemShutdownJobDrain);
         }
         _log.Info($"{ServiceName} stopped for Windows' shutdown");
     }
@@ -319,10 +320,14 @@ internal sealed class DbServiceHost : ServiceBase
         if (left.Count > 0) _log.Warn($"ended with the job: {string.Join("; ", left)}");
     }
 
-    /// <summary>Closing the job ends whatever is still in it.</summary>
-    private void CloseJob()
+    /// <summary>Closing the job ends whatever is still in it. After a clean shutdown PostgreSQL's last processes (the
+    /// logging collector writes the final lines when the server process is gone) and the console host end within
+    /// moments: they get <paramref name="drain"/> before anything is ended, and only what still runs then is reported.</summary>
+    private void CloseJob(TimeSpan drain)
     {
         if (_job is null) return;
+        var until = DateTime.UtcNow + drain;
+        while (_job.Active() > 0 && DateTime.UtcNow < until) Thread.Sleep(100);
         var left = Report(_job.ProcessIds());
         if (left.Count > 0)
         {
@@ -333,9 +338,11 @@ internal sealed class DbServiceHost : ServiceBase
         _job = null;
     }
 
-    /// <summary>The processes of the job, described for the log (the console host Windows gives PostgreSQL is left out).</summary>
+    /// <summary>The processes of the job that still run, described for the log (the console host Windows gives PostgreSQL
+    /// is left out, and so is a process that ended between the job's list and its description).</summary>
     private static List<string> Report(List<int> pids) =>
-        [.. pids.Select(pid => WinProcesses.Describe(pid)).Where(d => !d.StartsWith("conhost.exe ", StringComparison.OrdinalIgnoreCase))];
+        [.. pids.Where(WinProcesses.StillRunning).Select(pid => WinProcesses.Describe(pid))
+            .Where(d => !d.StartsWith("conhost.exe ", StringComparison.OrdinalIgnoreCase))];
 
     /// <summary>Ends postgres.exe processes of this installation that are still there (never another installation's:
     /// the program path must be this installation's pgsql\bin\postgres.exe, read again through the handle that ends the

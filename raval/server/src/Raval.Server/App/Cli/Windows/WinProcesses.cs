@@ -113,6 +113,17 @@ internal static class WinProcesses
         return h is not null && Win32.WaitForSingleObject(h, 0) != Win32.WAIT_OBJECT_0;
     }
 
+    /// <summary>False once the process has ended: Windows refuses an ID that no process holds any more
+    /// (ERROR_INVALID_PARAMETER), and the handle of one that ended while someone still holds it is signalled. A process
+    /// that cannot be opened for another reason counts as running.</summary>
+    public static bool StillRunning(int pid)
+    {
+        var raw = Win32.OpenProcess(Win32.SYNCHRONIZE, false, pid);
+        if (raw == IntPtr.Zero) return Marshal.GetLastPInvokeError() != Win32.ERROR_INVALID_PARAMETER;
+        using var h = new SafeProcessHandle(raw, ownsHandle: true);
+        return Win32.WaitForSingleObject(h, 0) != Win32.WAIT_OBJECT_0;
+    }
+
     /// <summary>The process that created it (it may have ended, and Windows may have given its ID to another one).</summary>
     public static int? ParentId(SafeProcessHandle h)
     {

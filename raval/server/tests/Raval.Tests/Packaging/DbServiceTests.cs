@@ -213,8 +213,11 @@ public class DbServiceTests
         Assert.Equal(StopStep.Kill, DbServicePlan.StopNext(fast + immediate, false, fast, immediate));
         // setup and `raval service` wait longer than the service's own stop, so they never end it half-way
         Assert.True(DbServicePlan.StopWait > fast + immediate + TimeSpan.FromSeconds(15));
-        // Windows gives a service about 20 s when it shuts down
-        Assert.True(DbServicePlan.SystemShutdownLimit + DbServicePlan.SystemShutdownImmediateLimit < TimeSpan.FromSeconds(20));
+        // ... also when PostgreSQL's last processes take their drain before the job ends them (then up to 10 s for that)
+        Assert.True(DbServicePlan.JobDrain > TimeSpan.Zero);
+        Assert.True(DbServicePlan.StopWait > fast + immediate + DbServicePlan.JobDrain + TimeSpan.FromSeconds(10));
+        // Windows gives a service about 20 s when it shuts down, drain included
+        Assert.True(DbServicePlan.SystemShutdownLimit + DbServicePlan.SystemShutdownImmediateLimit + DbServicePlan.SystemShutdownJobDrain < TimeSpan.FromSeconds(20));
         Assert.True(DbServicePlan.StartWait >= TimeSpan.FromMinutes(10));
     }
 

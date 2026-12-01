@@ -58,6 +58,11 @@ internal static class DbServicePlan
     /// <summary>Windows' shutdown gives a service about 20 s (its own stop request is not extendable).</summary>
     public static readonly TimeSpan SystemShutdownLimit = TimeSpan.FromSeconds(12);
     public static readonly TimeSpan SystemShutdownImmediateLimit = TimeSpan.FromSeconds(3);
+    /// <summary>After the server process ended, PostgreSQL's last processes (the logging collector writes the final
+    /// lines once the server process is gone) and the console host get this long to end by themselves before the job
+    /// object ends them; within Windows' shutdown <see cref="SystemShutdownJobDrain"/>, which fits its 20 s.</summary>
+    public static readonly TimeSpan JobDrain = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan SystemShutdownJobDrain = TimeSpan.FromSeconds(2);
 
     /// <summary>How long the installation commands wait for RavalDB to run: a start after a crash replays the
     /// write-ahead log first, which can take minutes on a large server.</summary>
