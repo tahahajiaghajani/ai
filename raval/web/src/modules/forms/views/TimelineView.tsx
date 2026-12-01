@@ -72,8 +72,11 @@ export function TimelineView({ formId, query, options, fields, onOpen }: {
     if (Object.keys(set).length === 0) return;
     const before = items;
     setItems(items.map((x) => (x.id === r.id ? { ...x, data: { ...x.data, ...set } } : x)));
-    const res = await move(r, set);
-    if (!res) { setItems(before); return; }
+    const o = await move(r, set);
+    if (o.kind === "refused") { setItems(before); return; }
+    // a later move of the bar is on its way (its answer shows), or this one was never sent (an earlier one was refused)
+    if (o.kind !== "done" || !o.latest) return;
+    const res = o.result;
     if (res.readable && res.record) setItems((xs) => xs.map((x) => (x.id === r.id ? res.record! : x)));
     else setItems((xs) => xs.filter((x) => x.id !== r.id));
   };

@@ -53,8 +53,11 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
     const before = groups;
     const column = columns.find((c) => c.key === to.column);
     setGroups(moveCard(groups, card, from, to, { label: column?.label ?? "", laneLabel: lanes.find((l) => l.key === to.lane)?.label }));
-    const r = await move(card, moveSet(field, from, to, lane));
-    if (!r) { setGroups(before); return; }
+    const o = await move(card, moveSet(field, from, to, lane));
+    if (o.kind === "refused") { setGroups(before); return; }
+    // a later move of the card is on its way (its answer shows), or this one was never sent (an earlier one was refused)
+    if (o.kind !== "done" || !o.latest) return;
+    const r = o.result;
     if (r.readable && r.record) setGroups((gs) => replaceCard(gs, r.record!));
     else setGroups((gs) => gs.map((g) => ({ ...g, count: g.records.some((x) => x.id === card.id) ? g.count - 1 : g.count, records: g.records.filter((x) => x.id !== card.id) })));
   };

@@ -21,8 +21,9 @@ afterEach(() => {
 // ------------------------------------------------------------------------------------------ a page with a fake /api
 
 interface Call { method: string; path: string; body?: any }
+type Answer = { status?: number; data: unknown };
 
-function fakeApi(routes: Record<string, (body: any) => { status?: number; data: unknown }>): Call[] {
+function fakeApi(routes: Record<string, (body: any) => Answer | Promise<Answer>>): Call[] {
   const calls: Call[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://raval.test");
@@ -31,7 +32,7 @@ function fakeApi(routes: Record<string, (body: any) => { status?: number; data: 
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, body });
     const handler = routes[`${method} ${path}`];
-    const r = handler ? handler(body) : { status: 404, data: { status: 404, code: "not_found", title: "پیدا نشد." } };
+    const r = handler ? await handler(body) : { status: 404, data: { status: 404, code: "not_found", title: "پیدا نشد." } };
     const status = r.status ?? 200;
     return { ok: status < 400, status, text: async () => JSON.stringify(r.data) };
   }));
@@ -74,6 +75,22 @@ async function key(el: Element, k: string) {
 /** Lets fetches answer and React settle. */
 async function settle(ms = 50) {
   await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+}
+
+/** An HTML5 drag of a card onto a cell (jsdom has no DragEvent: plain events carrying a dataTransfer). */
+async function dragTo(card: Element, target: Element) {
+  const data: Record<string, string> = {};
+  const transfer = { setData: (t: string, v: string) => { data[t] = v; }, getData: (t: string) => data[t] ?? "", effectAllowed: "all", dropEffect: "none" };
+  const fire = async (el: Element, type: string) => {
+    const e = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "dataTransfer", { value: transfer });
+    await act(async () => { el.dispatchEvent(e); });
+  };
+  await fire(card, "dragstart");
+  await fire(target, "dragenter");
+  await fire(target, "dragover");
+  await fire(target, "drop");
+  await fire(card, "dragend");
 }
 
 const record = (id: string, data: Record<string, unknown>, extra: Partial<LayoutRecord> = {}): LayoutRecord => ({
@@ -182,6 +199,43 @@ describe("the board", () => {
     expect(shown()).toHaveLength(26);
     await page.unmount();
   });
+
+  it("sends a second move made before the first one's answer with the version that answer gave", async () => {
+    // the server answers after 150 ms and keeps the record's version as RecordPatch does (409 for a stale one)
+    let version = 2;
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }),
+      "PATCH /forms/f1/records/a": async (body) => {
+        await new Promise((r) => setTimeout(r, 150));
+        if (body.expectedVersion !== version)
+          return { status: 409, data: { status: 409, code: "version_conflict", title: "این رکورد را شخص دیگری در این فاصله تغییر داده است.", extra: { version } } };
+        version += 1;
+        return { data: { id: "a", readable: true, version, record: record("a", { status: body.set.status, amount: 5000 }, { version }) } };
+      },
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const cells = () => [...page.div.querySelectorAll(".rv-cell")];
+    const cardIn = (i: number) => [...cells()[i].querySelectorAll(".rv-card")].find((x) => x.textContent!.includes("وام a"));
+    const patches = () => calls.filter((c) => c.method === "PATCH").map((c) => c.body);
+
+    await dragTo(cardIn(0)!, cells()[1]);
+    await waitFor(() => !!cardIn(1), "the card in «در حال بررسی»");
+    expect(patches()).toHaveLength(1);
+    await dragTo(cardIn(1)!, cells()[2]); // on to «ردشده» before the first answer
+    await waitFor(() => !!cardIn(2), "the card in «ردشده»");
+    await waitFor(() => patches().length === 2, "the second move");
+    await settle(250);
+    const message = document.body.textContent!.includes("شخص دیگری") ? "a conflict" : "";
+    expect({ first: patches()[0], second: patches()[1], message }).toEqual({
+      first: { set: { status: "review" }, expectedVersion: 2 },
+      second: { set: { status: "rejected" }, expectedVersion: 3 },
+      message: "",
+    });
+    expect(version).toBe(4);
+    expect(cardIn(2)).toBeDefined();
+    await page.unmount();
+  });
 });
 
 // ------------------------------------------------------------------------------------------ timeline
@@ -210,6 +264,34 @@ describe("the timeline", () => {
     await act(async () => { bar().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, shiftKey: true, bubbles: true })); });
     await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 2, "the stretch");
     expect(calls.filter((c) => c.method === "PATCH")[1].body).toEqual({ set: { due: "2025-12-05" }, expectedVersion: 3 });
+    await page.unmount();
+  });
+
+  it("sends a second move of a bar made before the first one's answer after it, with that answer's version", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:30:00Z"));
+    let version = 2;
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01", due: "2025-12-03" })], total: 1, pageSize: 1000 } }),
+      "PATCH /forms/f1/records/a": async (body) => {
+        await new Promise((r) => setTimeout(r, 150));
+        if (body.expectedVersion !== version) return { status: 409, data: { status: 409, code: "version_conflict", title: "تعارض", extra: { version } } };
+        version += 1;
+        return { data: { id: "a", readable: true, version, record: record("a", body.set, { version }) } };
+      },
+    });
+    const page = await render(<TimelineView formId="f1" query={{}} options={{ start: "start", end: "due" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => !!page.div.querySelector(".rv-bar"), "the bar");
+    await key(page.div.querySelector(".rv-bar")!, "ArrowLeft");
+    await key(page.div.querySelector(".rv-bar")!, "ArrowLeft"); // a day more, before the first answer
+    await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 2, "the second move");
+    await settle(250);
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 },
+      { set: { start: "2025-12-03", due: "2025-12-05" }, expectedVersion: 3 },
+    ]);
+    expect(version).toBe(4);
+    expect(document.body.textContent).not.toContain("شخص دیگری");
     await page.unmount();
   });
 });

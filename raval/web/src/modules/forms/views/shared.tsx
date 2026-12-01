@@ -1,4 +1,5 @@
 // Pieces the board, calendar and timeline share: moves (PATCH) with the server's Persian messages, the card's body.
+import { useCallback, useRef } from "react";
 import { App } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "@/app/api";
@@ -17,26 +18,53 @@ export function moveError(e: unknown): string {
 }
 
 /**
- * Moves of a layout: PATCH /forms/{id}/records/{rid} with the version the person saw. A refused move shows why and loads
- * the layout again (the caller puts the card back first); a done one marks the other lists of the form stale.
+ * What became of a move. done: the server's answer; latest says no later move of the record waits for it, so the layout
+ * shows it (a later one's answer replaces it otherwise). refused: the person read why and the layout loads again (the
+ * caller puts the card back). dropped: never sent, as an earlier move of the record was refused or took it out of what
+ * the person may read (that move's caller has put the layout right).
+ */
+export type MoveOutcome = { kind: "done"; result: PatchResult; latest: boolean } | { kind: "refused" } | { kind: "dropped" };
+
+/**
+ * Moves of a layout: PATCH /forms/{id}/records/{rid} with the version of the record the person moved. Moves of one record
+ * run one after another, each with the newest version an answer gave, so a second drag before the first answer is no
+ * conflict with oneself. A refused move shows why and loads the layout again; a done one marks the other lists of the
+ * form stale.
  */
 export function useMove(formId: string) {
   const { message } = App.useApp();
   const qc = useQueryClient();
-  return async (record: LayoutRecord, set: Record<string, unknown>): Promise<PatchResult | null> => {
-    if (Object.keys(set).length === 0) return null;
-    try {
-      const r = await api.patch<PatchResult>(`/forms/${formId}/records/${record.id}`, { set, expectedVersion: record.version });
-      qc.invalidateQueries({ queryKey: ["records", formId], refetchType: "none" });
-      qc.invalidateQueries({ queryKey: ["record", record.id] });
-      qc.invalidateQueries({ queryKey: ["record-history", record.id] });
-      return r;
-    } catch (e) {
-      message.error(moveError(e));
-      qc.invalidateQueries({ queryKey: ["records", formId] });
-      return null;
-    }
-  };
+  const queues = useRef(new Map<string, { tail: Promise<boolean>; waiting: number }>());
+  const versions = useRef(new Map<string, number>());
+  return useCallback((record: LayoutRecord, set: Record<string, unknown>): Promise<MoveOutcome> => {
+    if (Object.keys(set).length === 0) return Promise.resolve({ kind: "dropped" });
+    const queue = queues.current.get(record.id) ?? { tail: Promise.resolve(true), waiting: 0 };
+    queues.current.set(record.id, queue);
+    queue.waiting += 1;
+    const outcome = queue.tail.then(async (go): Promise<MoveOutcome> => {
+      try {
+        if (!go) return { kind: "dropped" };
+        const expectedVersion = Math.max(record.version, versions.current.get(record.id) ?? 0);
+        try {
+          const r = await api.patch<PatchResult>(`/forms/${formId}/records/${record.id}`, { set, expectedVersion });
+          if (typeof r.version === "number") versions.current.set(record.id, r.version);
+          qc.invalidateQueries({ queryKey: ["records", formId], refetchType: "none" });
+          qc.invalidateQueries({ queryKey: ["record", record.id] });
+          qc.invalidateQueries({ queryKey: ["record-history", record.id] });
+          return { kind: "done", result: r, latest: !r.readable || queue.waiting === 1 };
+        } catch (e) {
+          message.error(moveError(e));
+          qc.invalidateQueries({ queryKey: ["records", formId] });
+          return { kind: "refused" };
+        }
+      } finally {
+        queue.waiting -= 1;
+        if (queue.waiting === 0 && queues.current.get(record.id) === queue) queues.current.delete(record.id);
+      }
+    });
+    queue.tail = outcome.then((o) => o.kind === "done" && o.result.readable);
+    return outcome;
+  }, [formId, message, qc]);
 }
 
 /** The face of a card: title, number, the chosen fields (values as the person may read them). */
