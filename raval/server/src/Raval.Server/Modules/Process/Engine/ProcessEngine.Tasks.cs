@@ -286,6 +286,9 @@ public sealed partial class ProcessEngine
     public Task CancelInfo(UserContext who, Guid taskId, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         if (task.Status != "waiting") throw ApiException.Conflict("این کار در انتظار اطلاعات نیست.");
+        // the SLA jobs it would bring back must not fire into a suspended case (they would be dropped there)
+        if (inst.Row.Status == "suspended") throw ApiException.Conflict("این پرونده معلق است؛ پس از ازسرگیری می‌توانید ادامه دهید.", "suspended");
+        if (inst.Row.Ended) throw ApiException.Conflict("این پرونده بسته شده است.", "closed");
         var acting = await Holder(run, who, task, inst, ct);
         var info = await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("select id from bpm.tasks where parent_task_id = @id and status = 'open' order by created_at desc limit 1", new { id = task.Id }, ct));
         if (info is { } i)

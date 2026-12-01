@@ -289,6 +289,105 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AnInformationPauseShiftsEscalationsInsteadOfRepeatingThem()
+    {
+        var unit = await app.CreateUnit("واحد مکث");
+        var top = await app.CreateUser(Uniq("pz_top"), orgUnitId: unit);
+        var boss = await app.CreateUser(Uniq("pz_boss"), orgUnitId: unit, managerId: top);
+        var a = await app.CreateUser(Uniq("pz_a"), orgUnitId: unit, managerId: boss);
+        var init = await app.CreateUser(Uniq("pz_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new
+                {
+                    due = new { duration = "P3D", businessTime = false },
+                    escalation = new { after = "P1D", businessTime = false, action = "reassign" },
+                }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            var created = app.Clock.UtcNow;
+            await app.RunJobs(TimeSpan.FromDays(1) + TimeSpan.FromMinutes(1)); // day 1: escalated to a's manager
+            Assert.Equal(boss, (await app.OneTask(r.InstanceId, "s1")).AssigneeId);
+            await app.RunJobs(TimeSpan.FromDays(1)); // day 2: the manager asks the initiator for information
+            await app.Engine(e => e.RequestInfo(Ctx(boss), t.Id, new InfoInput("initiator", "قرارداد کجاست؟"), default));
+            await app.RunJobs(TimeSpan.FromDays(1)); // day 3: answered
+            var info = (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info");
+            await app.Complete(init, info.Id, "answer", comment: "پیوست شد");
+            await app.RunJobs(TimeSpan.FromMinutes(1));
+            var after = await app.OneTask(r.InstanceId, "s1");
+            Assert.Equal(boss, after.AssigneeId); // not escalated again to the manager's manager
+            Assert.Equal(1, after.EscalationLevel);
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(*) from bpm.task_actions where task_id = @id and action = 'escalate'", new { id = t.Id }));
+            // calendar time: the clock stood still for exactly the day the answer took, so the due date moved by a day
+            Assert.Equal(created + TimeSpan.FromDays(4), after.DueAt);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
+    public async Task TheInformationPauseKeepsACalendarTimeSlaInCalendarTime()
+    {
+        var a = await app.CreateUser(Uniq("pc_a"));
+        var init = await app.CreateUser(Uniq("pc_i"));
+        app.FreezeAt(new DateTime(2026, 11, 4, 14, 0, 0)); // Wednesday 14:00, work ends 15:30
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new { due = new { duration = "PT4H", businessTime = false } }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            Assert.Equal(Jalali.FromTehran(new DateTime(2026, 11, 4, 18, 0, 0)), t.DueAt);
+            app.FreezeAt(new DateTime(2026, 11, 4, 14, 30, 0));
+            await app.Engine(e => e.RequestInfo(Ctx(a), t.Id, new InfoInput("initiator", "?"), default));
+            var paused = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+            Assert.Equal(3 * 3600 + 1800, paused!.SlaRemainingSeconds); // calendar time, not the one working hour left on Wednesday
+            app.FreezeAt(new DateTime(2026, 11, 4, 14, 40, 0));
+            await app.Complete(init, (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info").Id, "answer", comment: "بفرمایید");
+            Assert.Equal(Jalali.FromTehran(new DateTime(2026, 11, 4, 18, 10, 0)), (await app.OneTask(r.InstanceId, "s1")).DueAt);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
+    public async Task SuspendAndResumeFireWhatCameDueOnceAndKeepTheCaseSla()
+    {
+        var a = await app.CreateUser(Uniq("sr_a"));
+        var init = await app.CreateUser(Uniq("sr_i"));
+        var admin = Ctx(await app.AdminId());
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new
+                {
+                    due = new { duration = "PT1H", businessTime = false },
+                    reminders = new[] { new { after = "PT30M", businessTime = false } },
+                }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """), settings: new { due = new { duration = "PT2H", businessTime = false } });
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            Task<long> Reminders() => app.Database.Db.Scalar<long>("select count(*) from bpm.task_actions where task_id = @id and action = 'remind'", new { id = t.Id });
+            await app.RunJobs(TimeSpan.FromMinutes(31));
+            Assert.Equal(1, await Reminders());
+            await app.Engine(e => e.Suspend(admin, r.InstanceId, "بررسی", default));
+            await app.RunJobs(TimeSpan.FromHours(3)); // nothing happens while suspended
+            Assert.Equal("on_track", (await app.Instance(r.InstanceId)).SlaStatus);
+            await app.Engine(e => e.Resume(admin, r.InstanceId, default));
+            await app.RunJobs(TimeSpan.FromMinutes(1));
+            Assert.Equal(1, await Reminders()); // the reminder that had fired is not sent again
+            Assert.Equal("breached", await app.Database.Db.Scalar<string>("select sla_status from bpm.tasks where id = @id", new { id = t.Id }));
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(*) from core.notifications where user_id = @a and kind = 'task.overdue' and link = @l",
+                new { a, l = $"/tasks/{t.Id}" }));
+            Assert.Equal("breached", (await app.Instance(r.InstanceId)).SlaStatus); // the case's own due date passed during the suspension
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
     public async Task CaseNumbersCarryTheJalaliYear()
     {
         app.Clock.Offset = TimeSpan.Zero;

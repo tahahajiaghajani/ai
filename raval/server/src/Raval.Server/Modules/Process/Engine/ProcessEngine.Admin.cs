@@ -43,8 +43,9 @@ public sealed partial class ProcessEngine
             inst.Row.Status = "suspended";
             inst.Row.SuspendedAt = run.Now;
             inst.Dirty = true;
-            foreach (var id in await run.C.QueryAsync<Guid>(run.Tx.Cmd("select id from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting')", new { instanceId }, ct)))
-                await CancelJobs(run.Tx, $"bpm:sla:{id}:%", ct);
+            // open tasks' SLA jobs are parked (a task awaiting information has parked its own already)
+            foreach (var task in await run.C.QueryAsync<TaskRow>(run.Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where instance_id = @instanceId and status = 'open'", new { instanceId }, ct)))
+                await run.ParkSla(task);
             await audit.Write(who, "process.instance_suspended", "instance", instanceId.ToString(), new { reason, inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
         }, ct);
@@ -70,11 +71,17 @@ public sealed partial class ProcessEngine
                 var job = await Enqueue(run.Tx, "bpm.timer", new { timerId = timer.Id }, timer.DueAt < run.Now ? run.Now : timer.DueAt, $"bpm:timer:{timer.Id}:r{run.Now.Ticks}", ct);
                 await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.timers set job_id = @job where id = @id", new { id = timer.Id, job }, ct));
             }
+            // the open tasks' parked SLA jobs come back (what came due fires now; what had fired does not fire again)
             foreach (var task in await run.C.QueryAsync<TaskRow>(run.Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where instance_id = @instanceId and status = 'open'", new { instanceId }, ct)))
             {
                 await CancelJobs(run.Tx, $"bpm:sla:{task.Id}:%", ct);
-                await run.ScheduleSla(task);
+                await run.ResumeSla(task, null);
             }
+            // the case's own warning and due jobs that ran while it was suspended did nothing: planned again (a status only rises)
+            if (inst.Row.WarnAt is { } iw && Sla.Rank(inst.Row.SlaStatus) < Sla.Rank(Sla.AtRisk))
+                await Enqueue(run.Tx, "bpm.sla", new { instanceId, kind = "iwarn" }, iw < run.Now ? run.Now : iw, $"bpm:isla:{instanceId}:warn", ct);
+            if (inst.Row.DueAt is { } idue && inst.Row.SlaStatus != Sla.Breached)
+                await Enqueue(run.Tx, "bpm.sla", new { instanceId, kind = "idue" }, idue < run.Now ? run.Now : idue, $"bpm:isla:{instanceId}:due", ct);
             await audit.Write(who, "process.instance_resumed", "instance", instanceId.ToString(), new { inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
         }, ct);
