@@ -91,9 +91,18 @@ public sealed class AiSettings
     {
         if (!Enabled) return false;
         if (Features.TryGetValue(feature, out var on)) return on;
+        if (LegacyFeatureKeys.TryGetValue(feature, out var legacy) && Features.TryGetValue(legacy, out var saved)) return saved;
         var dot = feature.IndexOf('.');
         return dot <= 0 || !Features.TryGetValue(feature[..dot], out var area) || area;
     }
+
+    /// <summary>Switches the settings page saved under earlier keys, which no call sent (current key → earlier key):
+    /// an administrator who turned one off meant the feature it was labelled with.</summary>
+    public static readonly IReadOnlyDictionary<string, string> LegacyFeatureKeys = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["process.case_summary"] = "process.summary",
+        ["process.ai_task"] = "process.task",
+    };
 
     public TimeSpan TimeoutFor(Core.Ai.AiPriority p) => TimeSpan.FromSeconds(Math.Max(5, p switch
     {
@@ -103,19 +112,23 @@ public sealed class AiSettings
         _ => BulkTimeoutSeconds,
     }));
 
-    /// <summary>Features other modules use (shown in the admin page; unknown keys still work).</summary>
+    /// <summary>Every feature AI calls are made for — the exact key of its <c>AiCaller</c> (switches on the admin page,
+    /// web <c>FEATURE_LABELS</c>; <c>FeatureKeyTests</c> checks the calls against this list).</summary>
     public static readonly IReadOnlyList<(string Key, string Title)> KnownFeatures =
     [
         ("assistant", "دستیار هوشمند (گفتگو)"),
         ("forms.generate", "ساخت فرم از توضیح"),
         ("forms.extract", "پرکردن فرم از سند"),
         ("process.generate", "ساخت فرایند از توضیح"),
-        ("process.summary", "خلاصهٔ پرونده"),
-        ("process.task", "وظیفهٔ هوش مصنوعی در فرایند"),
+        ("process.case_summary", "خلاصهٔ پرونده"),
+        ("process.ai_task", "وظیفهٔ هوش مصنوعی در فرایند"),
         ("docs.ask", "پرسش از اسناد"),
+        ("docs.search", "جست‌وجوی معنایی اسناد"),
+        ("docs.rerank", "رتبه‌بندی دوبارهٔ نتایج جست‌وجوی اسناد"),
         ("docs.embed", "نمایه‌سازی معنایی اسناد"),
         ("docs.summary", "خلاصهٔ اسناد"),
         ("reports.nl", "گزارش‌ساز زبان طبیعی"),
         ("reports.narrative", "روایت و پیشنهاد گزارش‌ها"),
+        ("reports.insights", "پیشنهادهای بهبود از بینش‌ها"),
     ];
 }

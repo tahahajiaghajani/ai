@@ -4,7 +4,7 @@ import { EditOutlined, SaveOutlined, UndoOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali } from "@/lib/jalali";
-import { FEATURE_LABELS } from "../labels";
+import { FEATURE_LABELS, featureOn } from "../labels";
 import type { AiSettings, PromptInfo } from "../types";
 
 const num = (label: string, name: keyof AiSettings, extra?: string, min = 0, max?: number) => (
@@ -75,7 +75,7 @@ export function SettingsTab() {
           <Row gutter={16}>
             {features.map((f) => (
               <Col xs={24} md={12} xl={8} key={f}>
-                <Form.Item name={["features", f]} label={FEATURE_LABELS[f]} valuePropName="checked" initialValue={settings.data!.features[f] ?? true}>
+                <Form.Item name={["features", f]} label={FEATURE_LABELS[f]} valuePropName="checked" initialValue={featureOn(settings.data!.features, f)}>
                   <Switch />
                 </Form.Item>
               </Col>

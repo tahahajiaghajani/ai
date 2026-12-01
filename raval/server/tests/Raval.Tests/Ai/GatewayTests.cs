@@ -314,6 +314,21 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task FeatureSwitchesStopTheCallsTheyName()
+    {
+        await Reset();
+        await app.Provider("llm-switch");
+        // what an administrator saves from the settings page
+        await app.Settings(s =>
+        {
+            foreach (var (key, _) in AiSettings.KnownFeatures) s.Features[key] = !key.StartsWith("process.", StringComparison.Ordinal);
+        });
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "process.ai_task", AiPriority.Background)));
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "process.case_summary")));
+        await app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant"));
+    }
+
+    [DbFact]
     public async Task UsageRowsAreWritten()
     {
         await Reset();
