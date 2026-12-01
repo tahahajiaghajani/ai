@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import {
-  Alert, Avatar, Button, Card, Empty, Input, List, Modal, Popconfirm, Space, Spin, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
+  Alert, Button, Card, Empty, List, Modal, Popconfirm, Space, Spin, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
 } from "antd";
 import {
-  DeleteOutlined, EditOutlined, FileSearchOutlined, LockOutlined, PaperClipOutlined, PrinterOutlined, RollbackOutlined, SaveOutlined, SendOutlined, UserOutlined,
+  DeleteOutlined, EditOutlined, FileSearchOutlined, LockOutlined, PaperClipOutlined, PrinterOutlined, RollbackOutlined, SaveOutlined, SendOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
@@ -19,8 +19,10 @@ import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { conditionFields, fieldErrors, recordFiles, useFormFields, type RecordView } from "./api";
 import { ExtractModal } from "./FillPage";
+import { ActivityStream, collabKeys, LinksPanel, WatchButton } from "./collab";
 
-/** A record: its data (edit, submit a draft), history, comments, files and item-level permissions. */
+/** A record: its data (edit, submit a draft), activity (comments, history, links, automation, case steps), links, history,
+ * files, watchers and item-level permissions. */
 export function RecordPage() {
   const { id, rid } = useParams();
   const nav = useNavigate();
@@ -34,6 +36,10 @@ export function RecordPage() {
   const [permOpen, setPermOpen] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
   const fields = useFormFields(permOpen ? id : undefined);
+  // a mention's link (?comment=…) opens the activity tab, also when the record is already open
+  const focusComment = params.get("comment");
+  const [tab, setTab] = useState(focusComment ? "activity" : "data");
+  useEffect(() => { if (focusComment) setTab("activity"); }, [focusComment]);
 
   useEffect(() => {
     if (view.data) setData(view.data.record.data);
@@ -51,6 +57,7 @@ export function RecordPage() {
     qc.invalidateQueries({ queryKey: ["records", id] });
     qc.invalidateQueries({ queryKey: ["record-history", rid] });
     qc.invalidateQueries({ queryKey: ["forms-mine"] });
+    qc.invalidateQueries({ queryKey: collabKeys.watchers(rid!) });
   };
 
   const save = async (status?: "submitted") => {
@@ -120,6 +127,7 @@ export function RecordPage() {
             </>
           ) : (
             <>
+              {!deleted && <WatchButton formId={id!} recordId={rid!} />}
               {p.edit && <Button type="primary" icon={<EditOutlined />} onClick={() => setEditing(true)}>ویرایش</Button>}
               {!deleted && <Button icon={<PrinterOutlined />} onClick={() => window.open(`/forms/${id}/records/${rid}/print`, "_blank")}>چاپ</Button>}
               {(p.share || p.managePermissions) && !deleted && <Button icon={<LockOutlined />} onClick={openPermissions}>دسترسی‌ها</Button>}
@@ -136,6 +144,8 @@ export function RecordPage() {
         </>}
       />
       <Tabs
+        activeKey={tab}
+        onChange={setTab}
         items={[
           {
             key: "data",
@@ -152,8 +162,9 @@ export function RecordPage() {
               </Card>
             ),
           },
+          { key: "activity", label: "فعالیت‌ها و نظرها", children: <ActivityStream formId={id!} recordId={rid!} view={v} /> },
+          { key: "links", label: "پیوندها", children: <LinksPanel formId={id!} recordId={rid!} /> },
           ...(p.history ? [{ key: "history", label: "تاریخچه", children: <History formId={id!} recordId={rid!} schemaFields={v} /> }] : []),
-          { key: "comments", label: "نظرها", children: <Comments formId={id!} recordId={rid!} canComment={p.comment} /> },
           { key: "files", label: "پیوست‌ها", children: <Files view={v} /> },
         ]}
       />
@@ -214,53 +225,6 @@ function History({ formId, recordId, schemaFields }: { formId: string; recordId:
           ),
         }))}
       />
-    </Card>
-  );
-}
-
-interface CommentItem { id: string; authorId: string; authorName?: string; body: string; createdAt: string; mine: boolean }
-
-function Comments({ formId, recordId, canComment }: { formId: string; recordId: string; canComment: boolean }) {
-  const qc = useQueryClient();
-  const c = useQuery({ queryKey: ["record-comments", recordId], queryFn: () => api.get<CommentItem[]>(`/forms/${formId}/records/${recordId}/comments`) });
-  const [body, setBody] = useState("");
-  const [sending, setSending] = useState(false);
-  const send = async () => {
-    setSending(true);
-    try {
-      await api.post(`/forms/${formId}/records/${recordId}/comments`, { body });
-      setBody("");
-      qc.invalidateQueries({ queryKey: ["record-comments", recordId] });
-    } catch (e) {
-      message.error(errorMessage(e));
-    } finally {
-      setSending(false);
-    }
-  };
-  return (
-    <Card>
-      <List
-        loading={c.isLoading}
-        dataSource={c.data ?? []}
-        locale={{ emptyText: "نظری ثبت نشده است" }}
-        renderItem={(x) => (
-          <List.Item actions={x.mine ? [
-            <Popconfirm key="d" title="نظر حذف شود؟" onConfirm={async () => {
-              try { await api.del(`/forms/${formId}/records/${recordId}/comments/${x.id}`); qc.invalidateQueries({ queryKey: ["record-comments", recordId] }); }
-              catch (e) { message.error(errorMessage(e)); }
-            }}><Button size="small" type="text" danger icon={<DeleteOutlined />} /></Popconfirm>,
-          ] : []}>
-            <List.Item.Meta avatar={<Avatar icon={<UserOutlined />} />} title={<Space>{x.authorName}<span className="muted" style={{ fontSize: 12 }}>{relativeTime(x.createdAt)}</span></Space>}
-              description={<div style={{ whiteSpace: "pre-wrap", color: "inherit" }}>{x.body}</div>} />
-          </List.Item>
-        )}
-      />
-      {canComment && (
-        <Space.Compact style={{ width: "100%", marginTop: 12 }}>
-          <Input.TextArea rows={2} value={body} onChange={(e) => setBody(e.target.value)} placeholder="نظر خود را بنویسید" maxLength={4000} />
-          <Button type="primary" disabled={!body.trim()} loading={sending} onClick={send} style={{ height: "auto" }}>ارسال</Button>
-        </Space.Compact>
-      )}
     </Card>
   );
 }

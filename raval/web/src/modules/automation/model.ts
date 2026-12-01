@@ -61,6 +61,7 @@ export const SPECIAL_RECIPIENTS = [
   { value: "actor", label: "انجام‌دهندهٔ رویداد" },
   { value: "unitManager", label: "مدیر واحد ثبت‌کننده" },
   { value: "ownerManager", label: "مدیر مستقیم مالک" },
+  { value: "watchers", label: "دنبال‌کنندگان رکورد" },
 ];
 
 export const OWNER_SOURCES = [

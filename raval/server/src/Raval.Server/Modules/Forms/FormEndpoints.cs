@@ -325,10 +325,12 @@ public static class FormEndpoints
         });
 
         g.MapPost("/{id:guid}/records/{rid:guid}/comments", async (Guid id, Guid rid, CommentInput input, UserContext who, FormStore forms, RecordStore records,
-            Notifier notifier, CancellationToken ct) =>
+            Notifier notifier, Collaboration collab, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            return Results.Ok(new { id = await records.AddComment(who, form, rid, input.Body, notifier, ct) });
+            // @mentions (refused unless each person can read the record) and watchers: CollabEndpoints / Collaboration
+            return Results.Ok(new { id = await records.AddComment(who, form, rid, input.Body, notifier, ct,
+                (tx, row, cid, body) => collab.Commented(tx, who, form, row, cid, body, notifier, ct)) });
         });
 
         g.MapDelete("/{id:guid}/records/{rid:guid}/comments/{cid:guid}", async (Guid id, Guid rid, Guid cid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
