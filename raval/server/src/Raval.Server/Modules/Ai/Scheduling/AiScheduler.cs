@@ -494,6 +494,9 @@ internal sealed class AiScheduler : IDisposable
                     if (batch[0].StartedAt is { } s0) t.ObserveService((now - s0).TotalSeconds);
                     if (r.Sample is { } sample && t.Spec.Adaptive && _policy.Adaptive)
                         t.Limiter.OnSample(sample, runningAtStart, t.Waiting > 0, now, _policy.Aimd);
+                    // no latency-based limit here (embeddings, rerank, adaptive concurrency switched off), but "overloaded"
+                    // answers still cut it: answered calls grow it back while work waits (idle, the tick resets it)
+                    else t.Limiter.OnSuccess(t.Waiting > 0);
                     foreach (var item in batch)
                     {
                         if (item.HasResult) Finish(item, WorkOutcome.Ok, null, now, finished);

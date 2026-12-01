@@ -641,6 +641,23 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task LimitCutByOverloadGrowsBackWhileTheTargetStaysBusy()
+    {
+        // an embedding provider (no latency-based limit) answered 429 three times during a re-index
+        Targets(Target("e1", capacity: 4, kind: WorkKind.Embed));
+        var t = _s.Target("e1")!;
+        var now = _time.GetUtcNow();
+        for (var i = 0; i < 3; i++) t.Limiter.OnOverload(now.AddSeconds(6 * i), _s.Policy.Aimd);
+        Assert.Equal(1, t.Limiter.Limit);
+        // the re-index goes on: work keeps waiting, so the target is never idle at a tick
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        var parts = Enumerable.Range(0, 40).Select(i => Embed(i % 10, 1)).ToList();
+        foreach (var w in parts) _s.Enqueue(w);
+        await Wait.Until(() => parts.All(w => w.IsFinished), what: "re-index done");
+        Assert.Equal(4, t.Limiter.Limit);
+    }
+
+    [Fact]
     public async Task AdaptiveLimitCapsDispatch()
     {
         Targets(Target(capacity: 3) with { Adaptive = true });

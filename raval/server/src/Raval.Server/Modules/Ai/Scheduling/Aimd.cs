@@ -80,6 +80,16 @@ internal sealed class AimdLimiter
         }
     }
 
+    /// <summary>A call answered on a target without latency samples: additive increase back towards the slots after
+    /// "overloaded" answers cut the limit, while work is waiting.</summary>
+    public void OnSuccess(bool workWaiting)
+    {
+        lock (_gate)
+        {
+            if (workWaiting && _limit < _capacity) _limit = Math.Min(_capacity, _limit + 1.0 / Math.Max(1, _limit));
+        }
+    }
+
     /// <summary>The provider itself said it is overloaded (HTTP 429).</summary>
     public void OnOverload(DateTimeOffset now, AimdPolicy p)
     {
