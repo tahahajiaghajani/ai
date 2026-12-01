@@ -7,6 +7,7 @@ import { faNum } from "@/lib/persian";
 import { downloadPost, reportsApi, saveDataUrl, type NarrativeResult, type ReportOutput, type Visual } from "./api";
 import { CHART_NAMES, measures as measuresOf } from "./format";
 import { fittingTypes } from "./charts/options";
+import { chartPng } from "./charts/png";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
 
 /** Facts as a short list, or the model's rewrite once its numbers were checked against the data. */
@@ -75,7 +76,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   const exportPng = () => {
     const inst = chartRef.current?.getEchartsInstance();
     if (!inst) return message.info("برای این نمایش تصویر نمودار ساخته نمی‌شود؛ نوع نمودار را عوض کنید.");
-    saveDataUrl(inst.getDataURL({ type: "png", pixelRatio: 2, backgroundColor: "#fff" }), `${title ?? "report"}.png`);
+    saveDataUrl(chartPng(inst), `${title ?? "report"}.png`);
   };
   const exportExcel = async () => {
     try {

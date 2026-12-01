@@ -17,6 +17,7 @@ import { reportsApi, saveDataUrl, type Dashboard, type TimeRange, type Widget, t
 import { CHART_NAMES, PRESETS } from "./format";
 import { KpiTiles, ReportChart } from "./charts/ReportChart";
 import { fittingTypes } from "./charts/options";
+import { chartPng } from "./charts/png";
 import { NarrativeBox } from "./ReportView";
 import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
 import { useReportWorkspaces } from "./ReportsPage";
@@ -101,7 +102,7 @@ function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRu
     <Card className="rpt-widget" size="small" title={title}
       extra={type !== "table" && type !== "pivot" && type !== "kpi" && (
         <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />}
-          onClick={() => { const inst = ref.current?.getEchartsInstance(); if (inst) saveDataUrl(inst.getDataURL({ type: "png", pixelRatio: 2, backgroundColor: "#fff" }), `${title}.png`); }} />
+          onClick={() => { const inst = ref.current?.getEchartsInstance(); if (inst) saveDataUrl(chartPng(inst), `${title}.png`); }} />
       )}>
       {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
       <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked }} />
