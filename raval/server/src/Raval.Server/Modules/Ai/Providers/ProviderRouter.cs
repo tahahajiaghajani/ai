@@ -34,7 +34,11 @@ internal sealed class ProviderRouter
     private readonly Func<HttpClient> _proxied;
     private readonly ConcurrentDictionary<string, CircuitBreaker> _breakers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, ProviderCaps> _caps = new();
+    /// <summary>The provider version (updated_at) its learned capabilities belong to.</summary>
+    private readonly ConcurrentDictionary<Guid, DateTime> _capsOf = new();
     private readonly ConcurrentDictionary<string, int> _dims = new(StringComparer.Ordinal);
+    /// <summary>Embedding models whose size is being asked for, and when a failed question may be asked again.</summary>
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _dimsProbe = new(StringComparer.Ordinal);
     private readonly object _rebuild = new();
     private volatile IReadOnlyList<ProviderConfig> _providers = [];
     private volatile State _state = State.Empty;
@@ -61,6 +65,12 @@ internal sealed class ProviderRouter
     public async Task Reload(CancellationToken ct = default)
     {
         _providers = await _store.List(ct);
+        // an edited provider (another server, another model, another JSON setting) learns its capabilities afresh
+        foreach (var p in _providers)
+        {
+            if (_capsOf.TryGetValue(p.Id, out var seen) && seen != p.UpdatedAt) _caps.TryRemove(p.Id, out _);
+            _capsOf[p.Id] = p.UpdatedAt;
+        }
         try
         {
             foreach (var (model, dims) in await _db.Query<(string, int)>("select model, dims from ai.model_dims", ct: ct))
@@ -138,6 +148,7 @@ internal sealed class ProviderRouter
             _state = new State(specs, specs.ToDictionary(t => t.Id, StringComparer.Ordinal), embedModel);
         }
         try { Changed?.Invoke(); } catch (Exception e) { _log.LogWarning(e, "router change listener failed"); }
+        ProbeEmbeddingDimensions();
     }
 
     /// <summary>Targets that may serve <paramref name="capability"/>, in fallback order (group ascending).</summary>
@@ -209,6 +220,42 @@ internal sealed class ProviderRouter
             var managed = _runtime.View(ModelRoles.Embed).Model;
             return managed?.Name == model && managed.Dims is > 0 ? managed.Dims.Value : 0;
         }
+    }
+
+    /// <summary>
+    /// The vector size of a provider's embedding model is not in any metadata (the bundled runtime reads it from the
+    /// GGUF file), and consumers embed only once it is known — so it is asked for right away with a one-text request
+    /// instead of waiting for a first call that would never come. A failed question is asked again after a minute
+    /// (the router reloads every ten seconds).
+    /// </summary>
+    private void ProbeEmbeddingDimensions()
+    {
+        var st = _state;
+        if (st.EmbeddingModel is not { } model || EmbeddingDimensions > 0) return;
+        var now = _time.GetUtcNow();
+        if (_dimsProbe.TryGetValue(model, out var after) && now < after) return;
+        TargetConnection? conn = null;
+        foreach (var spec in st.Specs.Where(t => t.Role == ModelRoles.Embed && t.Model == model))
+            if (Connection(spec.Id) is { Managed: false } c)
+            {
+                conn = c;
+                break;
+            }
+        if (conn is null) return;
+        // a question in flight blocks others until it ends (then: known, or retried after a minute)
+        _dimsProbe[model] = now + TimeSpan.FromMinutes(10);
+        _ = Task.Run(async () =>
+        {
+            var retry = _time.GetUtcNow() + TimeSpan.FromMinutes(1);
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                var (vectors, _) = await conn.Client.Embed(conn.Model, ["اندازهٔ بردار"], cts.Token);
+                if (vectors.Length > 0) LearnDims(model, vectors[0].Length);
+            }
+            catch (Exception e) { _log.LogInformation("embedding size of {Model} on {Provider} not learned yet: {Error}", model, conn.ProviderName, e.Message); }
+            finally { _dimsProbe[model] = retry; }
+        });
     }
 
     /// <summary>Remembers the size of a model's vectors (first answer, or a size change after a model swap).</summary>

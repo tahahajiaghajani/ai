@@ -102,15 +102,74 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task ARefusedJsonCallDoesNotTurnOffStructuredOutput()
+    {
+        await Reset();
+        var schema = JsonNode.Parse("""{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}""")!;
+        var (_, tgi) = await app.Provider("llm-tgi");
+        tgi.Reply = _ => """{"title":"فرم"}""";
+
+        // TGI's length error is "too long", not "the server does not know response_format"
+        tgi.FailStatus = System.Net.HttpStatusCode.UnprocessableEntity;
+        tgi.FailMessage = "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 500 `max_new_tokens`";
+        tgi.FailChat = 1;
+        var tooLong = await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.ChatJson([ChatMessage.User("فرم بلند")], schema, new AiCaller(Person, "forms.generate")));
+        Assert.Contains("طولانی", tooLong.Message);
+        Assert.Single(tgi.ChatRequests); // not asked again with instructions
+
+        // a request the server refuses for another reason: asked again with instructions, refused again — that was not
+        // about response_format, so the next call still uses it
+        tgi.FailStatus = System.Net.HttpStatusCode.BadRequest;
+        tgi.FailMessage = "temperature must be between 0 and 1";
+        tgi.FailChat = 2;
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate")));
+        var json = await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم", json["title"]!.GetValue<string>());
+        Assert.NotNull(tgi.ChatRequests.Last()["response_format"]);
+
+        // a real refusal of response_format is learned — until the provider is edited (e.g. its server was upgraded)
+        tgi.RejectResponseFormat = true;
+        await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Null(tgi.ChatRequests.Last()["response_format"]);
+        tgi.RejectResponseFormat = false;
+        var store = app.Services.GetRequiredService<ProviderStore>();
+        var p = (await store.List()).Single(x => x.Name == "llm-tgi");
+        await store.Update(p.Id, new ProviderInput(p.Name, p.BaseUrl, null, p.Models, p.Enabled, p.Priority, p.MaxConcurrency, p.Options), null);
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.NotNull(tgi.ChatRequests.Last()["response_format"]);
+    }
+
+    [DbFact]
+    public async Task ReasoningOpenedByTheTemplateNeverReachesAStoredAnswer()
+    {
+        await Reset();
+        var (_, thinking) = await app.Provider("llm-thinking");
+        // vLLM without a reasoning parser serving a model whose template opens <think> in the prompt
+        thinking.Reply = _ => "The user wants a short summary. Let me check the facts first.\n</think>\n\nخلاصهٔ پرونده";
+        var summary = await app.Ai.Chat(Ask("خلاصه"), new AiCaller(Person, "process.case_summary"));
+        Assert.Equal("خلاصهٔ پرونده", summary.Content);
+
+        thinking.Reply = _ => "I must answer with JSON only.</think>\n{\"title\":\"فرم وام\"}";
+        var schema = JsonNode.Parse("""{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}""")!;
+        var json = await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم وام", json["title"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task EmbeddingsOfSeveralCallersGoInOneRequest()
     {
         await Reset();
         var (_, server) = await app.Provider("llm-embed", chat: null, embed: "embed-model", maxConcurrency: 1);
         Assert.Equal("embed-model", app.Ai.EmbeddingModel);
+        // the router asks for the vector size of a new embedding model on its own (one request, outside the queue)
+        await Wait.Until(() => app.Ai.EmbeddingDimensions == 8, what: "embedding size known");
+        var before = server.EmbedRequests.Count;
         server.EmbedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var system = new AiCaller(null, "docs.embed", AiPriority.Background);
         var first = app.Ai.Embed(["الف", "ب"], system);
-        await Wait.Until(() => server.EmbedRequests.Count == 1, what: "first batch sent");
+        await Wait.Until(() => server.EmbedRequests.Count == before + 1, what: "first batch sent");
         var calls = new[]
         {
             app.Ai.Embed(["پ", "ت"], system),
@@ -118,11 +177,11 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
             app.Ai.Embed(["ج"], system),
         };
         await Task.Delay(200);
-        Assert.Single(server.EmbedRequests); // the others wait for the slot
+        Assert.Equal(before + 1, server.EmbedRequests.Count); // the others wait for the slot
         server.EmbedGate.SetResult();
         var results = await Task.WhenAll(calls);
         await first;
-        var second = server.EmbedRequests.Skip(1).ToList();
+        var second = server.EmbedRequests.Skip(before + 1).ToList();
         Assert.Single(second);
         var inputs = second[0]["input"]!.AsArray().Select(x => x!.GetValue<string>()).ToList();
         Assert.Equal(4, inputs.Count); // merged, the shared text once
@@ -131,6 +190,19 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.Equal(FakeLlm.Vector("ت", 8), results[0][1]);
         Assert.Equal(results[0][1], results[1][0]);
         Assert.Equal(8, app.Ai.EmbeddingDimensions);
+    }
+
+    [DbFact]
+    public async Task EmbeddingSizeOfAProviderModelIsLearnedBeforeAnyoneEmbeds()
+    {
+        await Reset();
+        var server = app.Network.Get("llm-dims") ?? app.Network.Add("llm-dims");
+        server.Dims = 12;
+        await app.Provider("llm-dims", chat: null, embed: "dims-model");
+        Assert.Equal("dims-model", app.Ai.EmbeddingModel);
+        // documents embed (and RAG embeds the question) only once the size is known: it must not wait for a first call
+        await Wait.Until(() => app.Ai.EmbeddingDimensions == 12, what: "embedding size learned");
+        await Wait.Until(() => app.Database.Db.Scalar<int?>("select dims from ai.model_dims where model = 'dims-model'").Result == 12, what: "size stored");
     }
 
     [DbFact]
@@ -154,6 +226,41 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         var status = app.Ai.Status().Capabilities.Single(c => c.Capability == AiCapability.Chat);
         Assert.True(status.Available);
         Assert.Equal("llm-good", status.Provider);
+    }
+
+    [DbFact]
+    public async Task AProviderThatNeverAnswersFallsBackAfterTheStallTimeout()
+    {
+        await Reset();
+        var (_, silent) = await app.Provider("llm-silent", priority: 0);
+        var (_, good) = await app.Provider("llm-awake", priority: 10);
+        await app.Settings(s => { s.StallTimeoutSeconds = 10; s.InteractiveTimeoutSeconds = 40; });
+        silent.ChatGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); // takes the request, sends nothing
+        try
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var r = await app.Ai.Chat(Ask("سلام"), new AiCaller(Person, "assistant"));
+            Assert.Equal("llm-awake", r.Provider);
+            Assert.InRange(watch.Elapsed.TotalSeconds, 9, 35); // after the stall timeout, not at the call's deadline
+            var router = app.Services.GetRequiredService<ProviderRouter>();
+            Assert.NotNull(router.Breaker(router.Specs.Single(t => t.ProviderName == "llm-silent").Id).LastFailureAt);
+        }
+        finally { silent.ChatGate.TrySetResult(); }
+    }
+
+    [DbFact]
+    public async Task ARateLimitedProviderTellsTheCallerWhenToTryAgain()
+    {
+        await Reset();
+        var (_, limited) = await app.Provider("llm-limited");
+        limited.FailChat = 1000;
+        limited.FailStatus = System.Net.HttpStatusCode.TooManyRequests;
+        limited.FailRetryAfter = TimeSpan.FromSeconds(2);
+        var e = await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+        Assert.Equal(2, e.RetryAfterSeconds); // the provider's Retry-After, not a guess
+        // rate limiting is not a fault: the circuit stays closed
+        var router = app.Services.GetRequiredService<ProviderRouter>();
+        Assert.Equal(BreakerState.Closed, router.Breaker(router.Specs.Single(t => t.ProviderName == "llm-limited").Id).State);
     }
 
     [DbFact]
@@ -190,6 +297,44 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         await app.FlushUsage();
         var status = await app.Database.Db.Scalar<string>("select status from ai.usage where provider = 'llm-slow' order by id desc limit 1");
         Assert.Equal("cancelled", status);
+    }
+
+    [DbFact]
+    public async Task StoppedAndTimedOutAnswersCountAgainstTheQuota()
+    {
+        await Reset();
+        var (_, slow) = await app.Provider("llm-stop");
+        slow.ChunkDelay = TimeSpan.FromMilliseconds(60);
+        slow.Reply = _ => string.Join(' ', Enumerable.Range(1, 60).Select(i => "واژه" + i));
+        var quota = app.Services.GetRequiredService<AiQuota>();
+
+        // the person reads part of the answer and presses «توقف»
+        var stopper = Guid.CreateVersion7();
+        using (var cts = new CancellationTokenSource())
+        {
+            var texts = 0;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                await foreach (var d in app.Ai.ChatStream(Ask("طولانی"), new AiCaller(stopper, "assistant"), cts.Token))
+                    if (d.Text is not null && ++texts == 3) cts.Cancel();
+            });
+        }
+        await Wait.Until(() => quota.Used(stopper).Result > 0, what: "stopped answer charged");
+
+        // the deadline ends the answer
+        var waiter = Guid.CreateVersion7();
+        var request = Ask("طولانی");
+        await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(new ChatRequest
+        {
+            Messages = request.Messages, MaxTokens = request.MaxTokens, Timeout = TimeSpan.FromMilliseconds(500),
+        }, new AiCaller(waiter, "assistant")));
+        await Wait.Until(() => quota.Used(waiter).Result > 0, what: "timed-out answer charged");
+
+        await app.FlushUsage();
+        var rows = (await app.Database.Db.Query<(string Status, int? TokensIn, int? TokensOut)>(
+            "select status, tokens_in, tokens_out from ai.usage where user_id = any(@ids) order by status", new { ids = new[] { stopper, waiter } })).ToList();
+        Assert.Equal(["cancelled", "timeout"], rows.Select(r => r.Status));
+        Assert.All(rows, r => Assert.True(r.TokensIn > 0 && r.TokensOut >= 3, $"{r.Status}: {r.TokensIn}/{r.TokensOut}"));
     }
 
     [DbFact]
@@ -295,6 +440,21 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.False(app.Ai.IsAvailable(AiCapability.Chat));
         Assert.False(app.Ai.Status().Enabled);
         await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+    }
+
+    [DbFact]
+    public async Task FeatureSwitchesStopTheCallsTheyName()
+    {
+        await Reset();
+        await app.Provider("llm-switch");
+        // what an administrator saves from the settings page
+        await app.Settings(s =>
+        {
+            foreach (var (key, _) in AiSettings.KnownFeatures) s.Features[key] = !key.StartsWith("process.", StringComparison.Ordinal);
+        });
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "process.ai_task", AiPriority.Background)));
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "process.case_summary")));
+        await app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant"));
     }
 
     [DbFact]

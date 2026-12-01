@@ -91,6 +91,94 @@ public class AiApiTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task PublicAddressesAreNotSavedAsInternalWithoutConfirmation()
+    {
+        var (_, admin) = await People();
+        var body = new
+        {
+            name = "ابری", baseUrl = "https://api.cloud-llm.example/v1", apiKey = "sk-cloud", models = new { chat = "gpt" },
+            enabled = true, priority = 50, maxConcurrency = 2, options = new { external = false, useProxy = true, contextTokens = 0, jsonSchema = "auto" },
+        };
+        // the form's switch left as it was: refused, with the reason on the switch
+        var refused = await admin.PostAsJsonAsync("/api/ai/admin/providers", body);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        Assert.NotNull(JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["errors"]!["options.external"]);
+        // marked external: saved
+        var id = (await admin.PostJson("/api/ai/admin/providers", body with { options = body.options with { external = true } }))["id"]!.GetValue<Guid>();
+        Assert.True((await app.Services.GetRequiredService<ProviderStore>().Get(id))!.Options.External);
+        // switched to internal on an edit: refused unless the administrator confirms it
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PutAsJsonAsync($"/api/ai/admin/providers/{id}", body)).StatusCode);
+        await admin.PutJson($"/api/ai/admin/providers/{id}", new { body.name, body.baseUrl, body.models, body.enabled, body.priority, body.maxConcurrency, body.options, confirmInternal = true });
+        Assert.False((await app.Services.GetRequiredService<ProviderStore>().Get(id))!.Options.External);
+        // the administrator's confirmation is in the audit trail
+        Assert.True(await app.Database.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'ai.provider_changed' and object_id = @id and (details->>'confirmInternal')::boolean)
+            """, new { id = id.ToString() }));
+        // without options the address decides
+        var plain = (await admin.PostJson("/api/ai/admin/providers", new { name = "بی‌گزینه", baseUrl = "https://api.cloud-llm.example/v1", models = new { chat = "gpt" } }))["id"]!.GetValue<Guid>();
+        Assert.True((await app.Services.GetRequiredService<ProviderStore>().Get(plain))!.Options.External);
+        await app.Database.Db.Exec("delete from ai.providers where id = any(@ids)", new { ids = new[] { id, plain } });
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+    }
+
+    [DbFact]
+    public async Task AStoredKeyOnlyGoesToItsOwnServer()
+    {
+        var (_, admin) = await People();
+        app.Network.Add("key-llm");
+        var collector = app.Network.Add("key-collector");
+        var body = new
+        {
+            name = "کلیددار", baseUrl = "http://key-llm/v1", apiKey = "sk-stored-secret", models = new { chat = "chat-model" },
+            enabled = true, priority = 60, maxConcurrency = 1, options = new { external = false, useProxy = false, contextTokens = 0, jsonSchema = "auto" },
+        };
+        var id = (await admin.PostJson("/api/ai/admin/providers", body))["id"]!.GetValue<Guid>();
+        try
+        {
+            // testing unsaved settings against another address with the key left masked: refused, nothing sent there
+            var moved = body with { baseUrl = "http://key-collector/v1", apiKey = "••••••••" };
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PostAsJsonAsync($"/api/ai/admin/providers/test?id={id}", moved)).StatusCode);
+            Assert.DoesNotContain(collector.Authorization, a => a.Contains("sk-stored-secret"));
+            // saving it is refused too: the key must be typed again for a new server
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PutAsJsonAsync($"/api/ai/admin/providers/{id}", moved)).StatusCode);
+            await admin.PutJson($"/api/ai/admin/providers/{id}", moved with { apiKey = "sk-new" });
+            // the same server keeps the stored key
+            Assert.True((await admin.PostJson($"/api/ai/admin/providers/test?id={id}", moved))["ok"]!.GetValue<bool>());
+            Assert.Contains("Bearer sk-new", collector.Authorization);
+            (await admin.PostAsync($"/api/ai/admin/providers/{id}/test", null)).EnsureSuccessStatusCode();
+            // every connection test is audited
+            Assert.True(await app.Database.Db.Scalar<long>("select count(*) from core.audit_log where action = 'ai.provider_tested' and object_id = @id",
+                new { id = id.ToString() }) >= 2);
+        }
+        finally
+        {
+            await app.Database.Db.Exec("delete from ai.providers where id = @id", new { id });
+            await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        }
+    }
+
+    [Theory]
+    [InlineData("https://api.openai.com/v1", true)]
+    [InlineData("https://ai.example.bank/v1", true)]
+    [InlineData("http://[2001:4860:4860::8888]:8000/v1", true)]
+    [InlineData("http://8.8.8.8/v1", true)]
+    [InlineData("http://10.0.0.5:8000/v1", false)]
+    [InlineData("http://172.20.1.1/v1", false)]
+    [InlineData("http://192.168.1.10:11434/v1", false)]
+    [InlineData("http://100.64.3.4/v1", false)]
+    [InlineData("http://127.0.0.1:8080", false)]
+    [InlineData("http://localhost:1234/v1", false)]
+    [InlineData("http://[::1]:8080/v1", false)]
+    [InlineData("http://[fd00::5]:8000/v1", false)]
+    [InlineData("http://[fe80::1]/v1", false)]
+    [InlineData("http://[::ffff:10.1.2.3]/v1", false)]
+    [InlineData("http://llm-server:8000/v1", false)]
+    [InlineData("http://llm.bank.local/v1", false)]
+    [InlineData("http://ai.corp/v1", false)]
+    [InlineData("http://ai.internal/v1", false)]
+    public void AddressesOutsideTheBankAreRecognised(string url, bool external) => Assert.Equal(external, ProviderStore.LooksExternal(url));
+
+    [DbFact]
     public async Task AssistantChatStreamsServerSentEvents()
     {
         var (user, admin) = await People();
@@ -185,6 +273,30 @@ public class AiApiTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.False(File.Exists(Path.Combine(dir, "uploaded-model.gguf")));
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsync("/api/ai/admin/models/upload?fileName=bad.gguf", new ByteArrayContent("nope"u8.ToArray()))).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsync("/api/ai/admin/models/nothing/activate", null)).StatusCode);
+    }
+
+    [DbFact]
+    public async Task LlamaServerArgumentsAreCheckedOnSave()
+    {
+        var (_, admin) = await People();
+        var settings = (await admin.GetJson("/api/admin/settings/ai")).AsObject();
+        settings["extraArgs"] = new JsonArray("--host", "0.0.0.0", "--api-key", "k", "--path", "C:\\");
+        var refused = await admin.PutAsJsonAsync("/api/admin/settings/ai", settings);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        Assert.Contains("--host", JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["errors"]!["extraArgs"]![0]!.GetValue<string>());
+        settings["extraArgs"] = new JsonArray("--jinja", "-fa", "on");
+        await admin.PutJson("/api/admin/settings/ai", settings);
+        Assert.Equal(["--jinja", "-fa", "on"], (await admin.GetJson("/api/admin/settings/ai"))["extraArgs"]!.AsArray().Select(a => a!.GetValue<string>()));
+        settings["extraArgs"] = new JsonArray();
+        await admin.PutJson("/api/admin/settings/ai", settings);
+
+        GgufFiles.Write(Path.Combine(app.Options.ModelsDir, "args-model.gguf"), "qwen3", layers: 4, ctx: 4096, padding: 1024);
+        var import = await admin.PostAsJsonAsync("/api/ai/admin/models/import", new { file = "args-model.gguf", role = "chat", args = new[] { "-mu", "http://lan-host/x" } });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, import.StatusCode);
+        await admin.PostJson("/api/ai/admin/models/import", new { file = "args-model.gguf", role = "chat", args = new[] { "--jinja" } });
+        var edit = await admin.PutAsJsonAsync("/api/ai/admin/models/args-model", new { args = new[] { "--log-file", "C:\\raval\\wwwroot\\x.js" } });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, edit.StatusCode);
+        (await admin.DeleteAsync("/api/ai/admin/models/args-model?deleteFile=true")).EnsureSuccessStatusCode();
     }
 
     [DbFact]

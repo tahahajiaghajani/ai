@@ -4,16 +4,24 @@ import { EditOutlined, SaveOutlined, UndoOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali } from "@/lib/jalali";
-import { FEATURE_LABELS } from "../labels";
+import { FEATURE_LABELS, featureOn } from "../labels";
 import type { AiSettings, PromptInfo } from "../types";
+import { settingsBody } from "./settingsBody";
 
 const num = (label: string, name: keyof AiSettings, extra?: string, min = 0, max?: number) => (
   <Col xs={24} md={12} xl={8} key={name}>
-    <Form.Item name={name} label={label} extra={extra}>
+    <Form.Item name={name} label={label} extra={extra} rules={[{ required: true, message: `«${label}» را وارد کنید.` }]}>
       <InputNumber min={min} max={max} style={{ width: "100%" }} />
     </Form.Item>
   </Col>
 );
+
+/** Fields inside the collapsed panels (an error there opens its panel). */
+const PANEL_FIELDS: Record<string, string[]> = {
+  timeouts: ["interactiveTimeoutSeconds", "standardTimeoutSeconds", "backgroundTimeoutSeconds", "bulkTimeoutSeconds", "stallTimeoutSeconds",
+    "brownoutMaxTokens", "brownoutContextTokens", "assistantMaxTokens", "assistantMaxInputChars"],
+  runtime: ["backend", "slots", "contextPerSlot", "threads", "gpuLayers", "loadTimeoutSeconds", "idleUnloadMinutes", "unloadIdleOnlyUnderPressure", "preloadChat", "extraArgs"],
+};
 
 /** The "ai" settings section (/api/admin/settings/ai) and prompt overrides. */
 export function SettingsTab() {
@@ -21,6 +29,7 @@ export function SettingsTab() {
   const settings = useQuery({ queryKey: ["ai-settings"], queryFn: () => api.get<AiSettings>("/admin/settings/ai") });
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
+  const [open, setOpen] = useState<string[]>([]);
 
   useEffect(() => {
     if (settings.data) form.setFieldsValue({ ...settings.data, extraArgs: settings.data.extraArgs.join(" ") });
@@ -30,15 +39,21 @@ export function SettingsTab() {
   if (settings.error || !settings.data) return <Alert type="error" showIcon title={errorMessage(settings.error)} />;
 
   const save = async () => {
-    const v = await form.validateFields();
+    try {
+      await form.validateFields();
+    } catch (e) {
+      // a field of a collapsed panel: open it and say which field
+      const first = (e as { errorFields?: { name: (string | number)[]; errors: string[] }[] }).errorFields?.[0];
+      if (!first) return;
+      const panel = Object.keys(PANEL_FIELDS).find((k) => PANEL_FIELDS[k].includes(String(first.name[0])));
+      if (panel) setOpen((o) => (o.includes(panel) ? o : [...o, panel]));
+      message.error(first.errors[0]);
+      return;
+    }
     setSaving(true);
     try {
-      const body: AiSettings = {
-        ...settings.data!,
-        ...v,
-        extraArgs: String(v.extraArgs ?? "").split(/\s+/).filter(Boolean),
-        features: { ...settings.data!.features, ...(v.features ?? {}) },
-      };
+      // the whole store: fields of panels never opened are not in validateFields' result
+      const body = settingsBody(settings.data!, form.getFieldsValue(true));
       await api.put("/admin/settings/ai", body);
       message.success("تنظیمات ذخیره شد؛ بخش موتور محلی پس از راه‌اندازی دوبارهٔ مدل اعمال می‌شود.");
       await qc.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("ai-") });
@@ -75,7 +90,7 @@ export function SettingsTab() {
           <Row gutter={16}>
             {features.map((f) => (
               <Col xs={24} md={12} xl={8} key={f}>
-                <Form.Item name={["features", f]} label={FEATURE_LABELS[f]} valuePropName="checked" initialValue={settings.data!.features[f] ?? true}>
+                <Form.Item name={["features", f]} label={FEATURE_LABELS[f]} valuePropName="checked" initialValue={featureOn(settings.data!.features, f)}>
                   <Switch />
                 </Form.Item>
               </Col>
@@ -101,10 +116,13 @@ export function SettingsTab() {
           </Row>
           <Collapse
             ghost
+            activeKey={open}
+            onChange={(keys) => setOpen(Array.isArray(keys) ? keys.map(String) : [String(keys)])}
             items={[
               {
                 key: "timeouts",
                 label: "مهلت‌ها و حالت اضطرار حافظه",
+                forceRender: true,
                 children: (
                   <Row gutter={16}>
                     {num("مهلت تعاملی (ثانیه)", "interactiveTimeoutSeconds", undefined, 5)}
@@ -122,6 +140,7 @@ export function SettingsTab() {
               {
                 key: "runtime",
                 label: "موتور محلی (llama.cpp)",
+                forceRender: true,
                 children: (
                   <Row gutter={16}>
                     <Col xs={24} md={12} xl={8}>

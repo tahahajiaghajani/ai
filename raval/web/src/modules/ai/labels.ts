@@ -49,19 +49,35 @@ export const PRESSURE_LABELS: Record<string, { label: string; color: string }> =
   critical: { label: "بحرانی", color: "red" },
 };
 
+/** Every feature AI calls are made for, by the exact key the call sends (server: AiSettings.KnownFeatures). */
 export const FEATURE_LABELS: Record<string, string> = {
   assistant: "دستیار هوشمند (گفتگو)",
   "forms.generate": "ساخت فرم از توضیح",
   "forms.extract": "پرکردن فرم از سند",
   "process.generate": "ساخت فرایند از توضیح",
-  "process.summary": "خلاصهٔ پرونده",
-  "process.task": "وظیفهٔ هوش مصنوعی در فرایند",
+  "process.case_summary": "خلاصهٔ پرونده",
+  "process.ai_task": "وظیفهٔ هوش مصنوعی در فرایند",
   "docs.ask": "پرسش از اسناد",
+  "docs.search": "جست‌وجوی معنایی اسناد",
+  "docs.rerank": "رتبه‌بندی دوبارهٔ نتایج جست‌وجوی اسناد",
   "docs.embed": "نمایه‌سازی معنایی اسناد",
   "docs.summary": "خلاصهٔ اسناد",
   "reports.nl": "گزارش‌ساز زبان طبیعی",
   "reports.narrative": "روایت و پیشنهاد گزارش‌ها",
+  "reports.insights": "پیشنهادهای بهبود از بینش‌ها",
 };
+
+/** Switches saved under earlier keys (current key → earlier key; server: AiSettings.LegacyFeatureKeys). */
+export const LEGACY_FEATURE_KEYS: Record<string, string> = {
+  "process.case_summary": "process.summary",
+  "process.ai_task": "process.task",
+};
+
+/** Is a feature switched on in saved settings (missing = on; a switch saved under its earlier key still counts). */
+export function featureOn(features: Record<string, boolean>, key: string): boolean {
+  return features[key] ?? (LEGACY_FEATURE_KEYS[key] ? features[LEGACY_FEATURE_KEYS[key]] : undefined) ?? true;
+}
+
 export const featureLabel = (f: string) => FEATURE_LABELS[f] ?? f;
 
 export const STATUS_LABELS: Record<string, string> = {

@@ -40,7 +40,9 @@ public sealed record ProviderInput(
     bool Enabled = true,
     int Priority = 10,
     int MaxConcurrency = 4,
-    ProviderOptions? Options = null);
+    ProviderOptions? Options = null,
+    /// <summary>The administrator confirmed that an address which looks public is inside the bank's network.</summary>
+    bool ConfirmInternal = false);
 
 /// <summary>A provider as the router uses it (key decrypted).</summary>
 public sealed record ProviderConfig(
@@ -130,24 +132,74 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
         if (errors.Count > 0) throw ApiException.Validation(errors);
     }
 
-    /// <summary>A host outside private, loopback and single-label/intranet names counts as external.</summary>
+    /// <summary>Names that never resolve on the internet (single-label names count too); ".bank" is a public TLD.</summary>
+    private static readonly string[] IntranetSuffixes = [".local", ".lan", ".internal", ".intranet", ".corp", ".home.arpa", ".localhost"];
+
+    /// <summary>A host outside private, loopback, link-local and single-label/intranet names counts as external (IPv4
+    /// and IPv6 literals by their address range). Mirrored in web/src/modules/ai/admin/network.ts.</summary>
     public static bool LooksExternal(string? baseUrl)
     {
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var u)) return false;
-        var host = u.IdnHost;
-        if (u.IsLoopback || !host.Contains('.')) return false;
-        if (host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".lan", StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".intranet", StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith(".corp", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".bank", StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            var b = ip.MapToIPv4().GetAddressBytes();
-            if (b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)) return false;
-            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal) return false;
-        }
-        return true;
+        if (u.IsLoopback) return false;
+        if (u.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 && IPAddress.TryParse(u.DnsSafeHost, out var ip))
+            return !IsPrivate(ip);
+        var host = u.IdnHost.TrimEnd('.');
+        if (!host.Contains('.')) return false;
+        return !IntranetSuffixes.Any(s => host.EndsWith(s, StringComparison.OrdinalIgnoreCase));
     }
+
+    private static bool IsPrivate(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip)) return true;
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            return b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 100 && b[1] is >= 64 and <= 127); // shared address space (RFC 6598), never routed on the internet
+        }
+        return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal;
+    }
+
+    /// <summary>
+    /// The options a provider is stored with. Without options the address decides; an address that looks public is
+    /// stored as internal only when the administrator confirmed it — "internal" turns off the masking of personal
+    /// identifiers and the switch that keeps external providers unused.
+    /// </summary>
+    private static ProviderOptions OptionsFor(ProviderInput input)
+    {
+        var options = input.Options ?? new ProviderOptions(External: LooksExternal(input.BaseUrl));
+        if (!options.External && !input.ConfirmInternal && LooksExternal(input.BaseUrl))
+        {
+            var host = Uri.TryCreate(input.BaseUrl?.Trim(), UriKind.Absolute, out var u) ? u.Host : input.BaseUrl;
+            throw ApiException.Validation(new Dictionary<string, string[]>
+            {
+                ["options.external"] = [$"نشانی «{host}» بیرون از شبکهٔ بانک به نظر می‌رسد. اگر سرویس بیرونی است «بیرون از شبکهٔ بانک» را روشن کنید؛ اگر درون شبکهٔ بانک است، درون‌سازمانی بودن آن را تأیید کنید."],
+            });
+        }
+        return options;
+    }
+
+    /// <summary>
+    /// The API key an input means for a connection test: a masked or empty key stands for the stored one — but only
+    /// for the stored provider's own server (scheme, host and port). The stored key is never sent to an address the
+    /// administrator just typed (the browser never sees the key, and must not be able to have it sent elsewhere).
+    /// </summary>
+    public static string? KeyFor(ProviderInput input, ProviderConfig? stored)
+    {
+        if (input.ApiKey is not (null or "" or SettingsService.Mask)) return input.ApiKey == "-" ? null : input.ApiKey;
+        if (stored?.ApiKey is not { Length: > 0 } key) return null;
+        return SameServer(stored.BaseUrl, input.BaseUrl) ? key : throw KeyNeeded();
+    }
+
+    private static bool SameServer(string? a, string? b) =>
+        Uri.TryCreate(a?.Trim(), UriKind.Absolute, out var x) && Uri.TryCreate(b?.Trim(), UriKind.Absolute, out var y)
+        && Uri.Compare(x, y, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
+
+    private static ApiException KeyNeeded() => ApiException.Validation(new Dictionary<string, string[]>
+    {
+        ["apiKey"] = ["نشانی سرویس عوض شده است؛ کلید API را دوباره وارد کنید (کلید ذخیره‌شده فقط به سرور خودش فرستاده می‌شود). برای سرویس بدون کلید «-» بنویسید."],
+    });
 
     private string? Protect(string? key)
     {
@@ -160,7 +212,7 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
     {
         Validate(input, null);
         var id = Guid.CreateVersion7();
-        var options = input.Options ?? new ProviderOptions(External: LooksExternal(input.BaseUrl));
+        var options = OptionsFor(input);
         await db.Exec("""
             insert into ai.providers (id, name, kind, base_url, api_key, models, enabled, priority, max_concurrency, settings, created_by, updated_by)
             values (@id, @name, @kind, @url, @key, @models, @enabled, @priority, @max, @settings, @by, @by)
@@ -186,7 +238,10 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
                 """, new { id, name = input.Name.Trim(), enabled = input.Enabled, priority = input.Priority, settings = Jsonb.From((input.Options ?? new()) with { External = false, UseProxy = false }), by }, ct);
             return;
         }
-        // the key: masked value or empty keeps the stored key; "-" clears it
+        var options = OptionsFor(input);
+        // the key: masked value or empty keeps the stored key (for the same server only); "-" clears it
+        if (input.ApiKey is null or "" or SettingsService.Mask && !string.IsNullOrEmpty(current.ApiKey) && !SameServer(current.BaseUrl, input.BaseUrl))
+            throw KeyNeeded();
         var key = input.ApiKey switch
         {
             null or "" or SettingsService.Mask => (string?)null,
@@ -200,7 +255,7 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
             """, new
         {
             id, name = input.Name.Trim(), url = input.BaseUrl!.Trim(), key, models = Jsonb.From(Clean(input.Models)), enabled = input.Enabled,
-            priority = input.Priority, max = input.MaxConcurrency, settings = Jsonb.From(input.Options ?? new ProviderOptions(LooksExternal(input.BaseUrl))), by,
+            priority = input.Priority, max = input.MaxConcurrency, settings = Jsonb.From(options), by,
         }, ct);
     }
 

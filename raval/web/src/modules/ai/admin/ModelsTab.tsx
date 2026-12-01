@@ -2,10 +2,11 @@ import { useState } from "react";
 import { Alert, Button, Card, Form, Input, Modal, Popconfirm, Progress, Select, Space, Spin, Switch, Table, Tag, Tooltip, Typography, message } from "antd";
 import { CheckCircleOutlined, CloudUploadOutlined, DeleteOutlined, EditOutlined, SafetyCertificateOutlined, SearchOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError, errorMessage } from "@/app/api";
+import { api, errorMessage } from "@/app/api";
 import { formatJalali } from "@/lib/jalali";
 import { CAPABILITY_LABELS, TIER_LABELS, bytesText } from "../labels";
 import type { ModelEntry, ModelFile, ModelRole, ModelsResponse } from "../types";
+import { modelPatch, trackModelUpload, uploadModel, useModelUpload } from "./models";
 
 const ROLE_OPTIONS = (Object.keys(CAPABILITY_LABELS) as ModelRole[]).map((r) => ({ value: r, label: CAPABILITY_LABELS[r] }));
 const STATUS: Record<string, { label: string; color: string }> = {
@@ -17,35 +18,14 @@ const STATUS: Record<string, { label: string; color: string }> = {
   invalid: { label: "GGUF نامعتبر", color: "red" },
 };
 
-/** Streams a model file to the server (gigabytes: XMLHttpRequest for the progress bar). */
-function uploadModel(file: File, params: Record<string, string>, onProgress: (percent: number) => void): Promise<ModelEntry> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const query = new URLSearchParams({ fileName: file.name, ...params }).toString();
-    xhr.open("POST", `/api/ai/admin/models/upload?${query}`);
-    xhr.setRequestHeader("X-Raval-Request", "1");
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.floor((e.loaded * 100) / e.total));
-    xhr.onload = () => {
-      let data: any;
-      try {
-        data = JSON.parse(xhr.responseText);
-      } catch {
-        data = undefined;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new ApiError(xhr.status, data?.code ?? "error", data?.title ?? `خطای ${xhr.status}`, data?.errors, data?.extra));
-    };
-    xhr.onerror = () => reject(new ApiError(0, "network", "ارتباط با سرور قطع شد."));
-    xhr.send(file);
-  });
-}
-
 export function ModelsTab() {
   const qc = useQueryClient();
   const models = useQuery({ queryKey: ["ai-models"], queryFn: () => api.get<ModelsResponse>("/ai/admin/models"), refetchInterval: 10_000 });
-  const [uploading, setUploading] = useState<{ name: string; percent: number } | null>(null);
+  // the upload outlives this tab (switching tabs unmounts it): its progress comes from the page-wide tracker
+  const uploading = useModelUpload();
   const [uploadOpen, setUploadOpen] = useState(false);
+  // a fresh dialog (file, role, title, licence, activate) every time it opens
+  const [uploadKey, setUploadKey] = useState(0);
   const [edit, setEdit] = useState<ModelEntry | null>(null);
   const [register, setRegister] = useState<ModelFile | null>(null);
 
@@ -66,7 +46,6 @@ export function ModelsTab() {
 
   const upload = async (v: { file: File; role?: ModelRole; name?: string; title?: string; licence?: string; activate?: boolean }) => {
     setUploadOpen(false);
-    setUploading({ name: v.file.name, percent: 0 });
     try {
       const params: Record<string, string> = {};
       if (v.role) params.role = v.role;
@@ -74,13 +53,11 @@ export function ModelsTab() {
       if (v.title) params.title = v.title;
       if (v.licence) params.licence = v.licence;
       if (v.activate !== undefined) params.activate = String(v.activate);
-      const entry = await uploadModel(v.file, params, (percent) => setUploading({ name: v.file.name, percent }));
+      const entry = await trackModelUpload(v.file.name, (onProgress) => uploadModel(v.file, params, onProgress));
       message.success(`مدل «${entry.name}» افزوده شد.`);
       await refresh();
     } catch (e) {
       message.error(errorMessage(e));
-    } finally {
-      setUploading(null);
     }
   };
 
@@ -91,7 +68,7 @@ export function ModelsTab() {
         title="مدل‌های محلی"
         extra={
           <Space>
-            <Button icon={<CloudUploadOutlined />} type="primary" onClick={() => setUploadOpen(true)} disabled={!!uploading}>بارگذاری مدل</Button>
+            <Button icon={<CloudUploadOutlined />} type="primary" onClick={() => { setUploadKey((k) => k + 1); setUploadOpen(true); }} disabled={!!uploading}>بارگذاری مدل</Button>
           </Space>
         }
       >
@@ -193,7 +170,7 @@ export function ModelsTab() {
         </Card>
       )}
 
-      <UploadModal open={uploadOpen} onCancel={() => setUploadOpen(false)} onOk={upload} />
+      <UploadModal key={uploadKey} open={uploadOpen} onCancel={() => setUploadOpen(false)} onOk={upload} />
       <ModelForm
         open={!!register}
         title="ثبت فایل مدل"
@@ -245,7 +222,7 @@ function ModelForm({ open, title, initial, editing, onCancel, onOk }: { open: bo
   const [form] = Form.useForm();
   return (
     <Modal title={title} open={open} onCancel={onCancel} destroyOnHidden okText="ذخیره"
-      onOk={() => form.validateFields().then((v) => onOk({ ...v, args: typeof v.args === "string" ? v.args.split(/\s+/).filter(Boolean) : v.args, ctx: v.ctx ? Number(v.ctx) : undefined }))}>
+      onOk={() => form.validateFields().then((v) => onOk(modelPatch(v, !!editing)))}>
       <Form form={form} layout="vertical" initialValues={initial} preserve={false}>
         {!editing && (
           <Form.Item name="name" label="شناسه" rules={[{ pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/, message: "حروف کوچک لاتین، عدد، نقطه، - و _" }]}>
@@ -260,7 +237,9 @@ function ModelForm({ open, title, initial, editing, onCancel, onOk }: { open: bo
             <Form.Item name="tier" label="سخت‌افزار مناسب">
               <Select allowClear options={Object.entries(TIER_LABELS).map(([value, label]) => ({ value, label }))} />
             </Form.Item>
-            <Form.Item name="ctx" label="بیشینهٔ طول متن هر slot" extra={`خالی: طول آموزش مدل`}><Input className="ltr" inputMode="numeric" /></Form.Item>
+            <Form.Item name="ctx" label="بیشینهٔ طول متن هر slot" extra={`خالی: طول آموزش مدل`} rules={[{ pattern: /^\s*\d*\s*$/, message: "عدد صحیح وارد کنید." }]}>
+              <Input className="ltr" inputMode="numeric" />
+            </Form.Item>
             <Form.Item name="args" label="آرگومان‌های اضافی llama-server" extra="مثلاً --jinja"><Input className="ltr" /></Form.Item>
           </>
         )}

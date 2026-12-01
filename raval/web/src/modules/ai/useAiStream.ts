@@ -34,6 +34,8 @@ export function useAiStream() {
   const ctrl = useRef<AbortController | null>(null);
   const buffer = useRef("");
   const frame = useRef<number | null>(null);
+  // the current call: a call that reset() or a newer start() replaced keeps its own result but no longer writes state
+  const run = useRef(0);
 
   const flush = useCallback(() => {
     frame.current = null;
@@ -41,17 +43,26 @@ export function useAiStream() {
     setState((s) => (s.text === text ? s : { ...s, text, status: s.status === "waiting" ? "streaming" : s.status }));
   }, []);
 
+  const stopFrame = () => {
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = null;
+  };
+
   const start = useCallback(
     async (path: string, body: unknown, handlers?: AiStreamHandlers): Promise<AiStreamState> => {
       ctrl.current?.abort();
+      const id = ++run.current;
+      const current = () => run.current === id;
       const ac = new AbortController();
       ctrl.current = ac;
+      stopFrame();
       buffer.current = "";
-      let result: AiStreamState = { status: "waiting", text: "" };
+      let text = "";
+      let result: AiStreamState = { status: "waiting", text };
       setState(result);
       const update = (patch: Partial<AiStreamState>) => {
-        result = { ...result, ...patch, text: buffer.current };
-        setState(result);
+        result = { ...result, ...patch, text };
+        if (current()) setState(result);
       };
       try {
         await streamSse(
@@ -62,17 +73,20 @@ export function useAiStream() {
             handlers?.onEvent?.(e);
             switch (e.type) {
               case "queue":
-                update({ queue: e, status: e.state === "running" ? (buffer.current ? "streaming" : "waiting") : "waiting" });
+                update({ queue: e, status: e.state === "running" ? (text ? "streaming" : "waiting") : "waiting" });
                 break;
               case "delta":
-                buffer.current += e.text;
-                result = { ...result, status: "streaming", text: buffer.current };
-                handlers?.onDelta?.(e.text, buffer.current);
-                if (frame.current === null) frame.current = requestAnimationFrame(flush);
+                text += e.text;
+                result = { ...result, status: "streaming", text };
+                handlers?.onDelta?.(e.text, text);
+                if (current()) {
+                  buffer.current = text;
+                  if (frame.current === null) frame.current = requestAnimationFrame(flush);
+                }
                 break;
               case "final":
                 update({ status: "done", final: e });
-                handlers?.onFinal?.(e, buffer.current);
+                handlers?.onFinal?.(e, text);
                 break;
               case "error":
                 update({ status: "error", error: { title: e.title, code: e.code, status: e.status, retryAfter: e.retryAfter } });
@@ -93,8 +107,7 @@ export function useAiStream() {
           handlers?.onError?.(error);
         }
       } finally {
-        if (frame.current !== null) cancelAnimationFrame(frame.current);
-        frame.current = null;
+        if (current()) stopFrame();
         if (ctrl.current === ac) ctrl.current = null;
       }
       return result;
@@ -105,7 +118,10 @@ export function useAiStream() {
   const cancel = useCallback(() => ctrl.current?.abort(), []);
 
   const reset = useCallback(() => {
+    run.current++;
     ctrl.current?.abort();
+    ctrl.current = null;
+    stopFrame();
     buffer.current = "";
     setState(idle);
   }, []);

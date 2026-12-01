@@ -309,8 +309,10 @@ public static class LaunchPlanner
         // spend most of a CPU's time and of max_tokens on hidden reasoning before the first visible word. A model's own
         // args (["--reasoning-budget", "-1"]) come later on the command line and turn it back on.
         if (role is ModelRoles.Chat or ModelRoles.ChatLarge) args.AddRange(["--reasoning-budget", "0"]);
-        if (m.Args is { Count: > 0 } extra) args.AddRange(extra);
-        if (o.ExtraArgs is { Count: > 0 } global) args.AddRange(global);
+        // only tuning options: never another address, key, model or file (also when stored before they were checked)
+        var (extraArgs, refused) = LlamaServerArgs.Split([.. m.Args ?? [], .. o.ExtraArgs ?? []]);
+        args.AddRange(extraArgs);
+        if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
 
         return new LaunchPlan(role, build.Backend, build.Executable, args, gpu is null ? 0 : ngl, full, threads, parallel, ctx, ctx * parallel,
             input.Port, ramMb, vramMb, warnings);

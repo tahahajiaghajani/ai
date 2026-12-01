@@ -128,15 +128,22 @@ internal sealed class ThinkFilter
 
 /// <summary>
 /// Masks personal identifiers before text leaves for a provider outside the bank (settings "sensitiveData"):
-/// national codes, legal national ids, bank cards, Sheba numbers, mobile numbers (checksums validated, so ordinary
-/// numbers stay) and e-mail addresses. Fields marked sensitive are never sent at all — this is a second line.
+/// national codes (also with their leading zeros lost), legal national ids, bank cards, Sheba numbers, mobile
+/// numbers (checksums validated, so ordinary numbers stay) and e-mail addresses. Fields marked sensitive are never
+/// sent at all — this is a second line.
+/// <para>A run of digit groups separated by single spaces or hyphens ("6037-9912-3456-7893", but also a table row
+/// "12 0012345679 09121234567 1500000") is searched for identifiers group by group: every span of consecutive groups
+/// that validates is masked, longest first, so an identifier next to a row number, an amount or a date is still found.</para>
 /// </summary>
 internal static partial class Redactor
 {
     public const string Mask = "[محرمانه]";
 
-    [GeneratedRegex(@"(?<![0-9۰-۹٠-٩A-Za-z])(?:(?:IR|ir)\s?)?(?:\+98|0098)?[0-9۰-۹٠-٩](?:[0-9۰-۹٠-٩]|[ \-](?=[0-9۰-۹٠-٩])){7,31}(?![0-9۰-۹٠-٩])")]
-    private static partial Regex NumberLike();
+    /// <summary>The longest identifier without separators: "IR" + 24 digits (Sheba), "0098" + 10 digits (mobile).</summary>
+    private const int MaxIdentifierChars = 26;
+
+    [GeneratedRegex(@"(?<![0-9۰-۹٠-٩A-Za-z])(?:(?:IR|ir)\s?)?\+?[0-9۰-۹٠-٩]+(?:[ \-][0-9۰-۹٠-٩]+)*")]
+    private static partial Regex NumberRun();
 
     [GeneratedRegex(@"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")]
     private static partial Regex Email();
@@ -145,16 +152,82 @@ internal static partial class Redactor
     {
         if (string.IsNullOrEmpty(text)) return text ?? "";
         var s = Email().Replace(text, Mask);
-        return NumberLike().Replace(s, m => IsIdentifier(m.Value) ? Mask : m.Value);
+        return NumberRun().Replace(s, m => MaskRun(m.Value));
     }
 
-    private static bool IsIdentifier(string raw)
+    /// <summary>Masks every identifier inside one run of digit groups (an "IR" prefix belongs to the first group).</summary>
+    private static string MaskRun(string run)
     {
-        var v = PersianText.ToLatinDigits(raw).Replace(" ", "").Replace("-", "");
+        var prefix = 0;
+        if (run.Length > 2 && run[0] is 'I' or 'i' && run[1] is 'R' or 'r')
+            prefix = char.IsWhiteSpace(run[2]) ? 3 : 2;
+        var groups = new List<(int Start, int End)>();
+        for (var i = prefix; i < run.Length;)
+        {
+            var start = i;
+            while (i < run.Length && run[i] is not (' ' or '-')) i++;
+            groups.Add((start, i));
+            i++; // the separator
+        }
+        List<(int Start, int End)>? masks = null;
+        for (var g = 0; g < groups.Count;)
+        {
+            // the longest span of groups starting here that is an identifier
+            var last = g;
+            for (var chars = 0; last < groups.Count; last++)
+            {
+                chars += groups[last].End - groups[last].Start;
+                if (chars > MaxIdentifierChars) break;
+            }
+            var found = -1;
+            var from = groups[g].Start;
+            for (var j = last - 1; j >= g && found < 0; j--)
+            {
+                var digits = Joined(run, groups, g, j);
+                if (g == 0 && prefix > 0 && IsIdentifier("IR" + digits, single: false))
+                {
+                    found = j;
+                    from = 0;
+                }
+                else if (IsIdentifier(digits, single: g == j)) found = j;
+            }
+            if (found < 0)
+            {
+                g++;
+                continue;
+            }
+            (masks ??= []).Add((from, groups[found].End));
+            g = found + 1;
+        }
+        if (masks is null) return run;
+        var sb = new StringBuilder(run.Length);
+        var at = 0;
+        foreach (var (start, end) in masks)
+        {
+            sb.Append(run, at, start - at).Append(Mask);
+            at = end;
+        }
+        return sb.Append(run, at, run.Length - at).ToString();
+    }
+
+    private static string Joined(string run, List<(int Start, int End)> groups, int first, int last)
+    {
+        var sb = new StringBuilder();
+        for (var k = first; k <= last; k++) sb.Append(run, groups[k].Start, groups[k].End - groups[k].Start);
+        return sb.ToString();
+    }
+
+    /// <param name="single">One group without separators: only then can 8-9 digits be a national code whose leading
+    /// zeros were lost (exported spreadsheets); a hyphenated date such as 1403-05-12 is not one.</param>
+    private static bool IsIdentifier(string raw, bool single)
+    {
+        var v = PersianText.ToLatinDigits(raw);
         if (v.StartsWith("IR", StringComparison.OrdinalIgnoreCase)) return IranValidators.Sheba(v);
         var digits = v.TrimStart('+');
+        if (digits.Length == 0 || !digits.All(char.IsAsciiDigit)) return false;
         return digits.Length switch
         {
+            8 or 9 => single && IranValidators.NationalCode(digits),
             10 => IranValidators.NationalCode(digits),
             11 => IranValidators.Mobile(digits) || IranValidators.LegalNationalId(digits),
             12 or 13 or 14 => IranValidators.Mobile(v),

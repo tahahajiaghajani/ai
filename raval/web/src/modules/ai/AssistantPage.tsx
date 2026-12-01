@@ -3,10 +3,12 @@ import { Alert, Avatar, Button, Card, Empty, Input, Segmented, Space, Spin, Tool
 import { CopyOutlined, PlusOutlined, RobotOutlined, SendOutlined, StopOutlined, UserOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
+import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
 import { AiFinalMeta, AiStreamOutput } from "./AiStreamView";
 import { AiText } from "./AiText";
+import { loadConversation, saveConversation } from "./assistantStore";
 import type { AiFinalEvent, AiStatusResponse } from "./types";
 import { useAiStream } from "./useAiStream";
 
@@ -17,16 +19,6 @@ interface Turn {
   failed?: boolean;
 }
 
-const STORE = "raval.ai.assistant";
-
-function loadTurns(): Turn[] {
-  try {
-    return JSON.parse(sessionStorage.getItem(STORE) ?? "[]");
-  } catch {
-    return [];
-  }
-}
-
 export function useAiStatus() {
   return useQuery({ queryKey: ["ai-status"], queryFn: () => api.get<AiStatusResponse>("/ai/status"), refetchInterval: 30_000 });
 }
@@ -35,18 +27,16 @@ export function useAiStatus() {
 export function AssistantPage() {
   const status = useAiStatus();
   const stream = useAiStream();
-  const [turns, setTurns] = useState<Turn[]>(loadTurns);
+  const userId = useAuth().me.user.id;
+  // this person's conversation only (the tab may have been someone else's before)
+  const [turns, setTurns] = useState<Turn[]>(() => loadConversation<Turn>(userId));
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<"chat" | "chatLarge">("chat");
   const bottom = useRef<HTMLDivElement>(null);
+  // «گفتگوی تازه» starts a new conversation: an answer of the old one that ends later must not bring it back
+  const conversation = useRef(0);
 
-  useEffect(() => {
-    try {
-      sessionStorage.setItem(STORE, JSON.stringify(turns.slice(-40)));
-    } catch {
-      /* private mode */
-    }
-  }, [turns]);
+  useEffect(() => saveConversation(userId, turns), [userId, turns]);
 
   // a block body: scrollIntoView returns a Promise in current browsers, which React would take for a cleanup
   useEffect(() => {
@@ -65,11 +55,13 @@ export function AssistantPage() {
     setTurns(next);
     setInput("");
     const messages = next.filter((t) => !t.failed && t.content).map((t) => ({ role: t.role, content: t.content }));
+    const asked = conversation.current;
     const result = await stream.start("/ai/chat", { messages, capability: hasLarge ? mode : "chat" });
+    void status.refetch();
+    if (asked !== conversation.current) return;
     if (result.status === "done") setTurns([...next, { role: "assistant", content: result.text, final: result.final }]);
     else if (result.status === "cancelled" && result.text) setTurns([...next, { role: "assistant", content: result.text + " …" }]);
     else if (result.status === "error") setTurns([...next.slice(0, -1), { ...next[next.length - 1], failed: true }]);
-    void status.refetch();
   };
 
   const retry = () => {
@@ -80,6 +72,7 @@ export function AssistantPage() {
   };
 
   const clear = () => {
+    conversation.current++;
     stream.reset();
     setTurns([]);
   };

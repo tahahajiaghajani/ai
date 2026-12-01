@@ -43,6 +43,14 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             _ => conn.External,
         };
 
+    /// <summary>A model that sends nothing for this long is treated as failed (breaker and fallback to the next provider).</summary>
+    private TimeSpan Stall => TimeSpan.FromSeconds(Math.Max(10, settings.Current.StallTimeoutSeconds));
+
+    /// <summary>How long a provider may take before its first byte: the stall timeout for other servers; none for the
+    /// bundled runtime, whose llama.cpp answers only after reading the whole prompt (minutes on a CPU) and whose
+    /// process the runtime supervises.</summary>
+    private TimeSpan? FirstByte(TargetConnection conn) => conn.Managed ? null : Stall;
+
     private ExecResult OnError(ProviderException e, TargetConnection conn, IReadOnlyList<WorkItem> batch, bool visibleTextSent)
     {
         if (e.IsProviderFault) conn.Breaker.Failure(e.Message);
@@ -55,7 +63,12 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         if (visibleTextSent)
             return ExecResult.Failed(new AiUnavailableException("ارتباط با مدل در میانهٔ پاسخ قطع شد؛ دوباره تلاش کنید."));
         if (e.Kind == ProviderErrorKind.RateLimited)
-            return ExecResult.Retry(new AiBusyException(10, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+        {
+            // the provider's own Retry-After (the scheduler waits that long before the next attempt; the caller hears it
+            // when the attempts run out)
+            var wait = e.RetryAfter is { } ra ? (int)Math.Clamp(Math.Ceiling(ra.TotalSeconds), 1, 600) : 10;
+            return ExecResult.Retry(new AiBusyException(wait, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+        }
         return ExecResult.Fallback(new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."));
     }
 
@@ -63,7 +76,6 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
 
     private async Task<ExecResult> Chat(TargetConnection conn, ChatWork item, CancellationToken ct)
     {
-        var s = settings.Current;
         item.Provider = conn.ProviderName;
         item.Model = conn.Model;
         var request = item.Request;
@@ -85,15 +97,20 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         TimeSpan? first = null;
         var think = new ThinkFilter();
         var text = new StringBuilder();
+        var generated = new StringBuilder(); // everything the model wrote, hidden reasoning included
         int tokensIn = 0, tokensOut = 0;
+        var answered = false;
+        var completed = false;
         try
         {
-            await foreach (var ev in conn.Client.ChatStream(call, conn.Caps, TimeSpan.FromSeconds(Math.Max(10, s.StallTimeoutSeconds)), ct))
+            await foreach (var ev in conn.Client.ChatStream(call, conn.Caps, Stall, ct, FirstByte(conn)))
             {
+                answered = true;
                 switch (ev)
                 {
                     case TextEvent t:
                         first ??= time.GetElapsedTime(started);
+                        generated.Append(t.Text);
                         if (t.Reasoning) break;
                         var visible = think.Push(t.Text);
                         if (visible.Length == 0) break;
@@ -112,20 +129,38 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
                 text.Append(rest);
                 item.EmitText(rest);
             }
+            completed = true;
         }
         catch (ProviderException e) when (!ct.IsCancellationRequested)
         {
             return OnError(e, conn, [item], item.Visible && item.EmittedText);
         }
+        finally
+        {
+            // a call that ends early still used the model (quota and ai.usage): the prompt once the provider worked on
+            // it — it answered, or the caller or the deadline gave up waiting — and what it wrote until then
+            if (!completed && (answered || ct.IsCancellationRequested))
+            {
+                item.TokensIn += tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
+                item.TokensOut += tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(generated.ToString());
+            }
+        }
         conn.Breaker.Success();
         var total = time.GetElapsedTime(started);
         var content = text.ToString();
-        item.TokensIn = tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
-        item.TokensOut = tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(content);
+        // nobody watched this answer arrive: reasoning whose opening tag the chat template put in the prompt
+        // ("…</think>answer", servers without a reasoning parser) is cut from the whole text, so it never reaches a stored
+        // summary or the JSON parser (a stream shows text as it comes; its filter cannot take it back)
+        if (!item.Visible) content = ThinkFilter.Strip(content);
+        var promptTokens = tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
+        var answerTokens = tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(generated.ToString());
+        // attempts on other providers before this one count too (they also used a model)
+        item.TokensIn += promptTokens;
+        item.TokensOut += answerTokens;
         item.FirstToken = first ?? total;
         var queue = (item.StartedAt ?? time.GetUtcNow()) - item.EnqueuedAt;
-        item.Complete(new ChatResult(content, item.TokensIn, item.TokensOut, conn.Model, conn.ProviderName, queue, total));
-        return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, item.TokensIn, item.TokensOut));
+        item.Complete(new ChatResult(content, promptTokens, answerTokens, conn.Model, conn.ProviderName, queue, total));
+        return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, promptTokens, answerTokens));
     }
 
     // ------------------------------------------------------------------------------------------------ embeddings
@@ -147,7 +182,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         var started = time.GetTimestamp();
         float[][] vectors;
         int tokens;
-        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct); }
+        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct, FirstByte(conn)); }
         catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, batch, false); }
         conn.Breaker.Success();
         var dims = vectors[0].Length;
@@ -187,7 +222,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         var docs = item.Documents.Select(d => Prepare(d, redact, limit > 0 ? Math.Max(32, limit - TokenEstimator.Estimate(query) - 8) : 0)).ToList();
         var started = time.GetTimestamp();
         double[] scores;
-        try { scores = await conn.Client.Rerank(conn.Model, query, docs, conn.Caps, ct); }
+        try { scores = await conn.Client.Rerank(conn.Model, query, docs, conn.Caps, ct, FirstByte(conn)); }
         catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, [item], false); }
         conn.Breaker.Success();
         var total = time.GetElapsedTime(started);

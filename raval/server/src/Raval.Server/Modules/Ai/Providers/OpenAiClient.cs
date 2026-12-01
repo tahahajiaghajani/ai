@@ -21,6 +21,8 @@ public sealed class ProviderException(ProviderErrorKind kind, string message, in
 {
     public ProviderErrorKind Kind { get; } = kind;
     public int? Status { get; } = status;
+    /// <summary>When the provider asked to be called again (Retry-After of a 429 or 503).</summary>
+    public TimeSpan? RetryAfter { get; init; }
     public bool IsProviderFault => Kind is not (ProviderErrorKind.BadRequest or ProviderErrorKind.ContextLength or ProviderErrorKind.RateLimited);
 }
 
@@ -97,9 +99,14 @@ internal sealed class OpenAiClient
         return req;
     }
 
-    private async Task<HttpResponseMessage> Send(HttpRequestMessage req, HttpCompletionOption option, CancellationToken ct)
+    /// <param name="firstByteTimeout">Longest wait for the response (its headers; the whole body with
+    /// <see cref="HttpCompletionOption.ResponseContentRead"/>): a provider that accepts the request and sends nothing is a
+    /// provider fault (<see cref="ProviderErrorKind.Timeout"/>) instead of holding the call until its deadline.</param>
+    private async Task<HttpResponseMessage> Send(HttpRequestMessage req, HttpCompletionOption option, CancellationToken ct, TimeSpan? firstByteTimeout = null)
     {
-        try { return await _http().SendAsync(req, option, ct).ConfigureAwait(false); }
+        using var limit = firstByteTimeout is { } t && t > TimeSpan.Zero ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+        limit?.CancelAfter(firstByteTimeout!.Value);
+        try { return await _http().SendAsync(req, option, limit?.Token ?? ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (OperationCanceledException e) { throw new ProviderException(ProviderErrorKind.Timeout, "سرویس مدل در زمان مقرر پاسخ نداد.", null, e); }
         catch (HttpRequestException e) { throw new ProviderException(ProviderErrorKind.Transport, $"اتصال به سرویس مدل برقرار نشد ({e.Message}).", null, e); }
@@ -123,13 +130,26 @@ internal sealed class OpenAiClient
             _ when status >= 500 => ProviderErrorKind.Server,
             _ => ProviderErrorKind.Protocol,
         };
-        return new ProviderException(kind, $"HTTP {status}: {message}", status);
+        return new ProviderException(kind, $"HTTP {status}: {message}", status) { RetryAfter = RetryAfter(resp) };
     }
 
-    internal static bool IsContextError(string message) =>
-        message.Contains("context", StringComparison.OrdinalIgnoreCase) &&
-        (message.Contains("exceed", StringComparison.OrdinalIgnoreCase) || message.Contains("length", StringComparison.OrdinalIgnoreCase)
-         || message.Contains("too long", StringComparison.OrdinalIgnoreCase) || message.Contains("too large", StringComparison.OrdinalIgnoreCase));
+    /// <summary>Retry-After as seconds or as a date (RFC 9110), when the provider sent one.</summary>
+    private static TimeSpan? RetryAfter(HttpResponseMessage resp)
+    {
+        if (resp.Headers.RetryAfter is not { } h) return null;
+        var wait = h.Delta ?? (h.Date is { } at ? at - DateTimeOffset.UtcNow : null);
+        return wait is { } w ? (w < TimeSpan.Zero ? TimeSpan.Zero : w) : null;
+    }
+
+    /// <summary>Does a refusal say the request is too long (llama.cpp, vLLM, OpenAI, TGI's "inputs tokens +
+    /// max_new_tokens must be &lt;= …", "prompt is too long", "too many tokens")?</summary>
+    internal static bool IsContextError(string message)
+    {
+        bool Has(string s) => message.Contains(s, StringComparison.OrdinalIgnoreCase);
+        if (Has("context") && (Has("exceed") || Has("length") || Has("too long") || Has("too large") || Has("window") || Has("overflow"))) return true;
+        return Has("max_new_tokens") || Has("too many tokens") || Has("token limit")
+            || (Has("prompt") || Has("input")) && (Has("too long") || Has("too large"));
+    }
 
     private static string? ExtractMessage(string body)
     {
@@ -178,10 +198,13 @@ internal sealed class OpenAiClient
     }
 
     /// <summary>Streams one chat completion. With a JSON schema a server that refuses response_format is asked again
-    /// with the schema as instructions (remembered in <paramref name="caps"/>).</summary>
-    public async IAsyncEnumerable<StreamEvent> ChatStream(ChatCall call, ProviderCaps caps, TimeSpan stallTimeout, [EnumeratorCancellation] CancellationToken ct)
+    /// with the schema as instructions (remembered in <paramref name="caps"/>). <paramref name="stallTimeout"/> bounds
+    /// the silence between lines of the answer, <paramref name="firstByteTimeout"/> the wait for the response headers
+    /// (null: no limit — llama.cpp sends them only after reading the whole prompt).</summary>
+    public async IAsyncEnumerable<StreamEvent> ChatStream(ChatCall call, ProviderCaps caps, TimeSpan stallTimeout, [EnumeratorCancellation] CancellationToken ct,
+        TimeSpan? firstByteTimeout = null)
     {
-        var resp = await OpenChat(call, caps, ct).ConfigureAwait(false);
+        var resp = await OpenChat(call, caps, ct, firstByteTimeout).ConfigureAwait(false);
         using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
@@ -221,19 +244,24 @@ internal sealed class OpenAiClient
         finally { resp.Dispose(); }
     }
 
-    private async Task<HttpResponseMessage> OpenChat(ChatCall call, ProviderCaps caps, CancellationToken ct)
+    private async Task<HttpResponseMessage> OpenChat(ChatCall call, ProviderCaps caps, CancellationToken ct, TimeSpan? firstByteTimeout)
     {
         var instructions = call.JsonSchema is not null && Flavor == ProviderFlavor.OpenAi && caps.UseInstructions;
-        var resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, instructions)), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        var resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, instructions)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
         if (resp.IsSuccessStatusCode) return resp;
         var err = await Error(resp, ct).ConfigureAwait(false);
         resp.Dispose();
         if (call.JsonSchema is not null && !instructions && Flavor == ProviderFlavor.OpenAi && err.Kind == ProviderErrorKind.BadRequest && caps.MayFallBack)
         {
-            // the server does not know response_format json_schema (older vLLM/TGI/Ollama builds): ask with instructions
-            caps.Refused();
-            resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, true)), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode) return resp;
+            // maybe the server does not know response_format json_schema (older vLLM/TGI/Ollama builds): ask with
+            // instructions, and remember it only when that is answered — a request refused both ways was refused for
+            // another reason, and must not turn off schema-constrained output for every later call
+            resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, true)), HttpCompletionOption.ResponseHeadersRead, ct, firstByteTimeout).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                caps.Refused();
+                return resp;
+            }
             err = await Error(resp, ct).ConfigureAwait(false);
             resp.Dispose();
         }
@@ -314,7 +342,8 @@ internal sealed class OpenAiClient
 
     // ------------------------------------------------------------------------------------------------ embeddings, rerank
 
-    public async Task<(float[][] Vectors, int Tokens)> Embed(string model, IReadOnlyList<string> inputs, CancellationToken ct)
+    /// <param name="timeout">Longest wait for the whole response (null: none); expiry is a provider fault.</param>
+    public async Task<(float[][] Vectors, int Tokens)> Embed(string model, IReadOnlyList<string> inputs, CancellationToken ct, TimeSpan? timeout = null)
     {
         var body = new JsonObject
         {
@@ -322,7 +351,7 @@ internal sealed class OpenAiClient
             ["input"] = new JsonArray(inputs.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
             ["encoding_format"] = "float",
         };
-        using var resp = await Send(Request(HttpMethod.Post, "v1/embeddings", body), HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        using var resp = await Send(Request(HttpMethod.Post, "v1/embeddings", body), HttpCompletionOption.ResponseContentRead, ct, timeout).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) throw await Error(resp, ct).ConfigureAwait(false);
         var n = Parse(await ReadAll(resp, ct).ConfigureAwait(false));
         if (n?["data"] is not JsonArray data || data.Count != inputs.Count)
@@ -343,7 +372,8 @@ internal sealed class OpenAiClient
         return (vectors, tokens);
     }
 
-    public async Task<double[]> Rerank(string model, string query, IReadOnlyList<string> documents, ProviderCaps caps, CancellationToken ct)
+    /// <param name="timeout">Longest wait for each response (null: none); expiry is a provider fault.</param>
+    public async Task<double[]> Rerank(string model, string query, IReadOnlyList<string> documents, ProviderCaps caps, CancellationToken ct, TimeSpan? timeout = null)
     {
         var body = new JsonObject
         {
@@ -356,7 +386,7 @@ internal sealed class OpenAiClient
         ProviderException? last = null;
         foreach (var path in paths)
         {
-            using var resp = await Send(Request(HttpMethod.Post, path, body.DeepClone()), HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+            using var resp = await Send(Request(HttpMethod.Post, path, body.DeepClone()), HttpCompletionOption.ResponseContentRead, ct, timeout).ConfigureAwait(false);
             if (resp.StatusCode == HttpStatusCode.NotFound && caps.RerankPath is null)
             {
                 last = await Error(resp, ct).ConfigureAwait(false);
