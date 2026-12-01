@@ -631,8 +631,16 @@ public sealed partial class RuleValidator(
             if (!WebhookSender.HeaderName().IsMatch(secretName) || WebhookSender.ReservedHeaders.Contains(secretName)) c.E.Add(key, $"نام سرآیند «{secretName}» پذیرفته نیست.");
             else if (value == WebhookSender.Mask)
             {
-                stored = (c.Existing?.Actions.OfType<JsonObject>().FirstOrDefault(x => Js.Str(x, "id") == actionId)?["secretHeader"] as JsonObject) is { } old ? Js.Str(old, "value") : null;
+                // the stored secret goes only where it was typed for: the same action, scheme, host and port, and header
+                var old = c.Existing?.Actions.OfType<JsonObject>().FirstOrDefault(x => Js.Str(x, "id") == actionId);
+                var oldSecret = old?["secretHeader"] as JsonObject;
+                stored = oldSecret is null ? null : Js.Str(oldSecret, "value");
                 if (stored is null) c.E.Add(key, "مقدار محرمانهٔ سرآیند را دوباره وارد کنید.");
+                else if (!SameDestination(Js.Str(old, "url"), url) || !string.Equals(Js.Str(oldSecret, "name"), secretName, StringComparison.OrdinalIgnoreCase))
+                {
+                    stored = null;
+                    c.E.Add(key, "نشانی مقصد یا نام سرآیند محرمانه تغییر کرده است؛ مقدار محرمانهٔ سرآیند را دوباره وارد کنید.");
+                }
             }
             else if (value.Length is 0 or > 2000) c.E.Add(key, "مقدار محرمانهٔ سرآیند را وارد کنید (حداکثر ۲۰۰۰ نویسه).");
             else if (!webhooks.CanEncrypt) c.E.Add(key, "کلید رمزنگاری سامانه تنظیم نشده است؛ مقدار محرمانه ذخیره نمی‌شود.");
@@ -648,6 +656,13 @@ public sealed partial class RuleValidator(
             ["includePrevious"] = Js.Bool(a, "includePrevious"),
         };
     }
+
+    /// <summary>The same scheme, host and port (the path may change: the secret still goes to the same service).</summary>
+    private static bool SameDestination(string? before, string? after) =>
+        Uri.TryCreate(before?.Trim(), UriKind.Absolute, out var a) && Uri.TryCreate(after?.Trim(), UriKind.Absolute, out var b)
+        && string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.IdnHost, b.IdnHost, StringComparison.OrdinalIgnoreCase)
+        && a.Port == b.Port;
 
     // ---------------------------------------------------------------------------------- setOwner
 

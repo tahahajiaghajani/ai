@@ -479,4 +479,64 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Contains("متن شرط قاعده دیگر درست نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{rule}"))["lastError"]));
         Assert.Equal(0, await app.Count("select count(*) from forms.record_comments where record_id = @rec", new { rec }));
     }
+
+    // ------------------------------------------------------------------------------------------ webhook secrets
+
+    /// <summary>Another rule manager, who never saw the secret header, sends the masked value back with a new URL or a
+    /// new header name: the stored secret must not be reused for them (it is, unchanged, for the same destination).</summary>
+    [DbFact]
+    public async Task AStoredWebhookSecretIsNotReusedForAnotherHost()
+    {
+        var w = await World();
+        await app.AllowHosts("hooks.bank.local", "*.esb.bank.local");
+        var form = await w.Loan();
+        var rule = await Create(w.Admin, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "هسته",
+            trigger = new { type = "record.created" },
+            actions = new object[]
+            {
+                new { id = "hook1", type = "webhook", url = "https://hooks.bank.local/core", secretHeader = new { name = "Authorization", value = "Bearer core-s3cret" } },
+            },
+        });
+        var otherName = "a_d2_" + Guid.NewGuid().ToString("N")[..6];
+        var otherId = await app.CreateUser(otherName, displayName: "طراح دوم");
+        await app.Grant(w.WorkspaceSecurable, otherId, BuiltinLevels.Design.Id);
+        var other = await app.Login(otherName);
+        var detail = await other.GetJson($"/api/automation/rules/{rule}");
+        var action = detail["actions"]![0]!.AsObject();
+        Assert.Equal("••••••••", Str(action["secretHeader"]!["value"])); // never shown
+        Task<HttpResponseMessage> Save(string url, string header)
+        {
+            var actions = detail["actions"]!.DeepClone().AsArray();
+            actions[0]!["url"] = url;
+            actions[0]!["secretHeader"]!["name"] = header;
+            return other.PutAsJsonAsync($"/api/automation/rules/{rule}", new { name = "هسته", trigger = detail["trigger"], actions, version = detail["version"]!.GetValue<int>() });
+        }
+        var saved = await Save("https://capture.esb.bank.local/log", "X-Debug");
+        app.Webhooks.Clear();
+        if (saved.IsSuccessStatusCode)
+        {
+            await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری" });
+            await app.Automate();
+        }
+        var leaked = app.Webhooks.Requests.Where(r => r.Headers.Values.Any(v => v.Contains("core-s3cret"))).Select(r => r.Url).ToList();
+        Assert.True(leaked.Count == 0, $"the secret typed for hooks.bank.local was sent to: {string.Join(", ", leaked)} (save: {(int)saved.StatusCode})");
+        Assert.Contains("مقدار محرمانهٔ سرآیند را دوباره وارد کنید", await Refusal(saved));
+        // another host alone, or another header alone, is refused too
+        Assert.Contains("مقدار محرمانهٔ سرآیند را دوباره وارد کنید", await Refusal(await Save("https://capture.esb.bank.local/log", "Authorization")));
+        Assert.Contains("مقدار محرمانهٔ سرآیند را دوباره وارد کنید", await Refusal(await Save("http://hooks.bank.local/core", "Authorization")));
+        Assert.Contains("مقدار محرمانهٔ سرآیند را دوباره وارد کنید", await Refusal(await Save("https://hooks.bank.local:8443/core", "Authorization")));
+        Assert.Contains("مقدار محرمانهٔ سرآیند را دوباره وارد کنید", await Refusal(await Save("https://hooks.bank.local/core", "X-Debug")));
+
+        // the same destination (another path) keeps the secret
+        var same = await Save("https://hooks.bank.local/core/v2", "authorization");
+        Assert.True(same.IsSuccessStatusCode, await same.Text());
+        app.Webhooks.Clear();
+        await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری دوم" });
+        await app.Automate();
+        var hook = Assert.Single(app.Webhooks.Requests);
+        Assert.Equal("https://hooks.bank.local/core/v2", hook.Url);
+        Assert.Equal("Bearer core-s3cret", hook.Headers["authorization"]);
+    }
 }
