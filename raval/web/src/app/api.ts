@@ -1,6 +1,15 @@
 // HTTP client of the API. Every state-changing request carries X-Raval-Request (the server's CSRF guard).
 // Errors are thrown as ApiError with the server's Persian message (problem+json "title").
 
+import { faNum } from "@/lib/persian";
+
+/** The message of an error answer without a Persian title (a proxy's page, an empty body): Persian, Persian digits. */
+export function statusMessage(status: number): string {
+  if (status === 429) return "درخواست‌ها بیش از حد است؛ کمی بعد دوباره تلاش کنید.";
+  if (status === 502 || status === 503 || status === 504) return "سرور در دسترس نیست.";
+  return `خطای ${faNum(status)}`;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -50,7 +59,7 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
     data = undefined;
   }
   if (!res.ok) {
-    const msg = data?.title ?? (res.status === 502 || res.status === 504 ? "سرور در دسترس نیست." : `خطای ${res.status}`);
+    const msg = data?.title ?? statusMessage(res.status);
     const err = new ApiError(res.status, data?.code ?? "error", msg, data?.errors, data?.extra);
     if (res.status === 401 && !path.startsWith("/auth/")) window.dispatchEvent(new CustomEvent("raval:unauthorized"));
     if (res.status === 403 && (data?.code === "mfa_required" || data?.code === "password_change_required"))
@@ -108,7 +117,7 @@ export async function streamSse(path: string, body: unknown, onEvent: (e: any) =
     } catch {
       data = undefined;
     }
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? `خطای ${res.status}`, data?.errors, data?.extra);
+    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? statusMessage(res.status), data?.errors, data?.extra);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
