@@ -158,6 +158,59 @@ public class FormValidatorTests
     }
 
     [Fact]
+    public void SingleValueFieldsTakeOneValue()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"text","key":"name","label":"نام","validation":{"pattern":"^\\d{3}$","maxLength":3}},
+              {"type":"nationalCode","key":"nc","label":"کد ملی"},
+              {"type":"phone","key":"phone","label":"تلفن"},
+              {"type":"select","key":"city","label":"شهر","options":[{"value":"thr","label":"تهران"}]},
+              {"type":"checkbox","key":"vip","label":"ویژه"},
+              {"type":"number","key":"n","label":"عدد"},
+              {"type":"date","key":"day","label":"روز"}
+            ]}
+            """);
+        // a list or an object slipped past the type check (String(["x"]) is "x"), the rules and the unique check
+        var errors = _v.Validate(s, D("""{"name":{"x":1},"nc":["0499370899"],"phone":["02188776655"],"city":["thr"],"vip":["x"],"n":[1],"day":["2026-12-01"]}"""), null);
+        Assert.Equal("مقدار درست نیست.", errors["name"][0]);
+        Assert.Equal("کد ملی درست نیست.", errors["nc"][0]);
+        Assert.Equal("شمارهٔ تلفن درست نیست.", errors["phone"][0]);
+        Assert.Equal("گزینهٔ انتخاب‌شده معتبر نیست.", errors["city"][0]);
+        Assert.Equal("مقدار درست نیست.", errors["vip"][0]);
+        Assert.Equal("عدد درست نیست.", errors["n"][0]);
+        Assert.Equal("تاریخ درست نیست.", errors["day"][0]);
+        Assert.Equal("مقدار درست نیست.", _v.Validate(s, D("""{"name":true}"""), null)["name"][0]);
+        // a mistyped Jalali date that overflowed centuries away is no date
+        Assert.Equal("تاریخ درست نیست.", _v.Validate(s, D("""{"day":"2304-07-12"}"""), null)["day"][0]);
+        Assert.Equal("تاریخ درست نیست.", _v.Validate(s, D("""{"day":"1799-12-31"}"""), null)["day"][0]);
+        Assert.False(_v.Validate(s, D("""{"day":"1925-03-21"}"""), null).ContainsKey("day"));
+        Assert.Equal("قالب مقدار درست نیست.", _v.Validate(s, D("""{"name":"12a"}"""), null)["name"][0]);
+        Assert.Empty(_v.Validate(s, D("""{"name":"123","nc":"0499370899","phone":"02188776655","city":"thr","vip":true,"n":1,"day":"2026-12-01"}"""), null));
+    }
+
+    [Fact]
+    public void RedactionFindsIdentifiersAsPeoplePrintThem()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"nationalCode","key":"nc","label":"کد ملی","sensitive":true},
+              {"type":"mobile","key":"m","label":"همراه","sensitive":true},
+              {"type":"postalCode","key":"p","label":"کد پستی","sensitive":true},
+              {"type":"currency","key":"amount","label":"مبلغ"}
+            ]}
+            """);
+        string R(string text) => Raval.Modules.Forms.Services.FormAi.Redact(text, s);
+        Assert.Equal("کد ملی: [محرمانه]", R("کد ملی: ۰۰۱-۲۳۴۵۶۷-۹"));          // the ID-card layout
+        Assert.Equal("کد ملی [محرمانه].", R("کد ملی 12345679."));               // eight digits, no leading zeros
+        Assert.Equal("همراه [محرمانه]", R("همراه 0912 345 6789"));
+        Assert.Equal("همراه [محرمانه]", R("همراه +98 912 345 6789"));
+        Assert.Equal("کد پستی [محرمانه]", R("کد پستی 11936-53471"));
+        Assert.Equal("[محرمانه] [محرمانه]", R("0012345679 09121234567"));     // adjacent identifiers apart
+        Assert.Equal("مبلغ 75,000,000 ریال، 2000 عدد", R("مبلغ ۷۵,۰۰۰,۰۰۰ ریال، 2000 عدد"));
+    }
+
+    [Fact]
     public void Normalizer()
     {
         FieldDef F(string type, int? decimals = null) => new() { Type = type, Key = "k", Label = "k", Decimals = decimals };

@@ -131,9 +131,38 @@ function isIsoDate(s: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 const isIsoDateTime = (s: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !isNaN(Date.parse(s));
+/** Years a date may have: 1800–2299 (≈ Jalali 1179–1678); a mistyped Jalali date can overflow centuries away. */
+const plausibleYear = (s: string) => { const y = Number(s.slice(0, 4)); return y >= 1800 && y <= 2299; };
 const hasStaticOptions = (f: FieldComponent) => (f.options?.length ?? 0) > 0 && !f.optionsSource;
 const inOptions = (f: FieldComponent, v: unknown) => f.options!.some((o) => o.value === jsString(v));
 const CHOICE_ERROR = "گزینهٔ انتخاب‌شده معتبر نیست.";
+const VALUE_ERROR = "مقدار درست نیست.";
+
+/** Types whose value is one scalar: a list or an object is never theirs (String(["x"]) is "x"). */
+const ONE_VALUE = new Set([
+  "text", "textarea", "richtext", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode",
+  "number", "currency", "percent", "rating", "slider", "date", "datetime", "time", "select", "radio", "checkbox", "switch",
+]);
+
+/** The message of a value that is not of the field's type. */
+export function typeError(type: string): string {
+  switch (type) {
+    case "number": case "currency": case "percent": case "rating": case "slider": return "عدد درست نیست.";
+    case "nationalCode": return "کد ملی درست نیست.";
+    case "legalId": return "شناسهٔ ملی درست نیست.";
+    case "sheba": return "شمارهٔ شبا درست نیست.";
+    case "card": return "شمارهٔ کارت درست نیست.";
+    case "mobile": return "شمارهٔ همراه درست نیست.";
+    case "postalCode": return "کد پستی درست نیست.";
+    case "email": return "ایمیل درست نیست.";
+    case "phone": return "شمارهٔ تلفن درست نیست.";
+    case "date": return "تاریخ درست نیست.";
+    case "datetime": return "تاریخ و ساعت درست نیست.";
+    case "time": return "ساعت درست نیست.";
+    case "select": case "radio": case "multiselect": case "checkboxes": return CHOICE_ERROR;
+    default: return VALUE_ERROR;
+  }
+}
 
 function checkValue(f: FieldComponent, v: unknown, scope: Record<string, any>): string | null {
   return checkType(f, v) ?? (f.type === "grid" ? checkGrid(f, v as unknown[], scope) : checkRules(f, v, scope));
@@ -141,7 +170,14 @@ function checkValue(f: FieldComponent, v: unknown, scope: Record<string, any>): 
 
 export function checkType(f: FieldComponent, v: unknown): string | null {
   const s = typeof v === "string" ? v : "";
+  if (v !== null && typeof v === "object" && ONE_VALUE.has(f.type)) return typeError(f.type);
   switch (f.type) {
+    case "text": case "textarea": case "richtext":
+      if (typeof v === "boolean") return VALUE_ERROR;
+      break;
+    case "checkbox": case "switch":
+      if (typeof v !== "boolean") return VALUE_ERROR;
+      break;
     case "number": case "currency": case "percent": case "rating": case "slider":
       if (jsNumber(v) === null) return "عدد درست نیست.";
       break;
@@ -153,14 +189,14 @@ export function checkType(f: FieldComponent, v: unknown): string | null {
     case "postalCode": if (!validPostalCode(jsString(v))) return "کد پستی درست نیست."; break;
     case "email": if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return "ایمیل درست نیست."; break;
     case "phone": if (!/^\+?\d{4,15}$/.test(enDigits(jsString(v)).replace(/ /g, "").replace(/-/g, ""))) return "شمارهٔ تلفن درست نیست."; break;
-    case "date": if (!isIsoDate(s)) return "تاریخ درست نیست."; break;
-    case "datetime": if (!isIsoDateTime(s)) return "تاریخ و ساعت درست نیست."; break;
+    case "date": if (!isIsoDate(s) || !plausibleYear(s)) return "تاریخ درست نیست."; break;
+    case "datetime": if (!isIsoDateTime(s) || !plausibleYear(s)) return "تاریخ و ساعت درست نیست."; break;
     case "time": if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(s)) return "ساعت درست نیست."; break;
     case "select": case "radio":
       if (hasStaticOptions(f) && !inOptions(f, v)) return CHOICE_ERROR;
       break;
     case "multiselect": case "checkboxes":
-      if (!Array.isArray(v)) return CHOICE_ERROR;
+      if (!Array.isArray(v) || v.some((x) => x !== null && typeof x === "object")) return CHOICE_ERROR;
       if (hasStaticOptions(f) && v.some((x) => !inOptions(f, x))) return CHOICE_ERROR;
       break;
     case "grid":

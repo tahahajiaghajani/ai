@@ -31,6 +31,12 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
 {
     public const int MaxExport = 100_000;
     public const int MaxImport = 5_000;
+    /// <summary>Columns an import file may have (a form has far fewer fields).</summary>
+    public const int MaxImportColumns = 500;
+    /// <summary>Size of an import file: 5,000 rows fit easily; larger files are refused before they are read.</summary>
+    public const int MaxImportMb = 30;
+    /// <summary>Unpacked size of an xlsx (its XML parts): a few-KB zip can otherwise unpack to gigabytes.</summary>
+    private const long MaxXlsxUnpacked = 200L * 1024 * 1024;
 
     // ================================================================== export
 
@@ -87,7 +93,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         {
             var sb = new StringBuilder();
             sb.AppendLine(string.Join(",", columns.Select(c => Csv(Header(c)))));
-            for (var r = 0; r < items.Count; r++) sb.AppendLine(string.Join(",", columns.Select(c => Csv(Convert.ToString(Cell(r, c), CultureInfo.InvariantCulture)))));
+            for (var r = 0; r < items.Count; r++) sb.AppendLine(string.Join(",", columns.Select(c => CsvCell(Cell(r, c)))));
             bytes = [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())];
             name = form.Key + ".csv";
             type = "text/csv; charset=utf-8";
@@ -144,14 +150,25 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return (await db.Query<(Guid Id, string Name)>("select id, name from iam.org_units where id = any(@ids)", new { ids }, ct)).ToDictionary(x => x.Id, x => x.Name);
     }
 
+    /// <summary>Most characters an Excel cell holds; longer values are cut (with «…») instead of failing the export.</summary>
+    public const int MaxCellText = 32_767;
+
+    private static string Fit(string s)
+    {
+        if (s.Length <= MaxCellText) return s;
+        var cut = MaxCellText - 1;
+        if (char.IsHighSurrogate(s[cut - 1])) cut--;
+        return s[..cut] + "…";
+    }
+
     private static void SetCell(IXLCell cell, object? v)
     {
         switch (v)
         {
             case null: break;
             case double d: cell.Value = d; break;
-            case string s: cell.Value = s; break;
-            default: cell.Value = Convert.ToString(v, CultureInfo.InvariantCulture); break;
+            case string s: cell.Value = Fit(s); break;
+            default: cell.Value = Fit(Convert.ToString(v, CultureInfo.InvariantCulture) ?? ""); break;
         }
     }
 
@@ -177,9 +194,17 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return name;
     }
 
+    /// <summary>A CSV cell: numbers as they are, text through <see cref="Csv"/>.</summary>
+    private static string CsvCell(object? v) => v is double d ? d.ToString(CultureInfo.InvariantCulture) : Csv(Convert.ToString(v, CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// Quoted when needed. Text a spreadsheet would run as a formula (starting with = + - @, a tab or a line break:
+    /// =HYPERLINK(…), DDE) gets a leading apostrophe so it opens as text — the values come from whoever filled the form.
+    /// </summary>
     private static string Csv(string? s)
     {
         s ??= "";
+        if (s.Length > 0 && s[0] is '=' or '+' or '-' or '@' or '\t' or '\r' or '\n') s = "'" + s;
         return s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
     }
 
@@ -210,7 +235,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             help.Cell(i + 2, 2).Value = f.Key;
             help.Cell(i + 2, 3).Value = FieldTypes.Labels.GetValueOrDefault(f.Type, f.Type);
             help.Cell(i + 2, 4).Value = f.Required ? "بله" : "";
-            help.Cell(i + 2, 5).Value = f.Type switch
+            help.Cell(i + 2, 5).Value = Fit(f.Type switch
             {
                 "date" => "۱۴۰۵/۰۹/۱۰",
                 "datetime" => "۱۴۰۵/۰۹/۱۰ ۱۴:۳۰",
@@ -218,7 +243,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                 "user" or "users" => "نام کاربری یا نام کامل (چند مورد با ، جدا شود)",
                 "multiselect" or "checkboxes" => string.Join("، ", f.Options?.Select(o => o.Label) ?? []) + " (چند مورد با ، جدا شود)",
                 _ => string.Join("، ", f.Options?.Select(o => o.Label) ?? []),
-            };
+            });
         }
         Style(help, heads.Length, fields.Count);
         using var ms = new MemoryStream();
@@ -282,7 +307,9 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             await tx.SaveAsync("row", ct);
             try
             {
-                await records.Save(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"), ct);
+                // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on)
+                await records.SaveCore(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"),
+                    input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct);
                 await tx.ReleaseAsync("row", ct);
                 valid++;
             }
@@ -322,12 +349,13 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
     {
         var blob = await blobs.Get(blobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
         if (blob.CreatedBy != who.User?.Id) throw ApiException.Forbidden("فقط فایلی را که خودتان بارگذاری کرده‌اید می‌توان وارد کرد.");
+        if (blob.Size > MaxImportMb * 1024L * 1024L) throw ApiException.BadRequest($"حجم فایل ورود حداکثر {FormValidator.FaNum(MaxImportMb)} مگابایت است.");
         var bytes = await blobs.ReadAll(blobId, ct);
         var ext = Path.GetExtension(blob.FileName).ToLowerInvariant();
         var (headers, rows) = ext switch
         {
-            ".xlsx" or ".xlsm" => ReadXlsx(bytes),
-            ".csv" or ".txt" => ReadCsv(bytes),
+            ".xlsx" or ".xlsm" => ReadXlsx(bytes, ct),
+            ".csv" or ".txt" => ReadCsv(bytes, ct),
             _ => throw ApiException.BadRequest("فقط فایل اکسل (xlsx) یا CSV پذیرفته می‌شود."),
         };
         if (headers.Count == 0) throw ApiException.BadRequest("ردیف عنوان ستون‌ها در فایل پیدا نشد.");
@@ -335,8 +363,24 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return (headers, rows);
     }
 
-    private static (List<string>, List<List<JsonNode?>>) ReadXlsx(byte[] bytes)
+    private static ApiException TooManyColumns() =>
+        ApiException.BadRequest($"فایل بیش از {FormValidator.FaNum(MaxImportColumns)} ستون دارد؛ فقط ستون‌های لازم را نگه دارید.");
+
+    /// <summary>
+    /// The first sheet: its first used row as headers, then the used rows (empty rows skipped) up to one past the row
+    /// limit. Only cells that exist are read, so a sparse sheet (a cell in the last row or column) costs no more than
+    /// its cells; the unpacked size and the number of columns are checked first.
+    /// </summary>
+    private static (List<string>, List<List<JsonNode?>>) ReadXlsx(byte[] bytes, CancellationToken ct)
     {
+        try
+        {
+            using var zip = new System.IO.Compression.ZipArchive(new MemoryStream(bytes), System.IO.Compression.ZipArchiveMode.Read);
+            long unpacked = 0;
+            foreach (var e in zip.Entries)
+                if ((unpacked += e.Length) > MaxXlsxUnpacked) throw ApiException.BadRequest("فایل اکسل برای ورود بیش از حد بزرگ است.");
+        }
+        catch (InvalidDataException) { throw ApiException.BadRequest("فایل اکسل خوانده نشد."); }
         using var ms = new MemoryStream(bytes);
         XLWorkbook wb;
         try { wb = new XLWorkbook(ms); }
@@ -344,23 +388,31 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         using (wb)
         {
             var ws = wb.Worksheets.First();
-            var used = ws.RangeUsed();
-            if (used is null) return ([], []);
-            var first = used.FirstRow().RowNumber();
-            var last = used.LastRow().RowNumber();
-            var lastCol = used.LastColumn().ColumnNumber();
-            var headers = Enumerable.Range(1, lastCol).Select(c => ws.Cell(first, c).GetFormattedString().Trim()).ToList();
-            while (headers.Count > 0 && headers[^1].Length == 0) headers.RemoveAt(headers.Count - 1);
+            List<string>? headers = null;
             var rows = new List<List<JsonNode?>>();
-            for (var r = first + 1; r <= last; r++)
+            foreach (var r in ws.RowsUsed(XLCellsUsedOptions.AllContents))
             {
-                var row = new List<JsonNode?>();
-                for (var c = 1; c <= headers.Count; c++) row.Add(CellNode(ws.Cell(r, c)));
+                ct.ThrowIfCancellationRequested();
+                var cells = r.CellsUsed(XLCellsUsedOptions.AllContents).ToList();
+                if (headers is null)
+                {
+                    var last = cells.Count == 0 ? 0 : cells.Max(c => c.Address.ColumnNumber);
+                    if (last > MaxImportColumns * 4) throw TooManyColumns();
+                    var names = new string[last];
+                    foreach (var c in cells) names[c.Address.ColumnNumber - 1] = c.GetFormattedString().Trim();
+                    headers = names.Select(n => n ?? "").ToList();
+                    while (headers.Count > 0 && headers[^1].Length == 0) headers.RemoveAt(headers.Count - 1);
+                    if (headers.Count > MaxImportColumns) throw TooManyColumns();
+                    continue;
+                }
+                var row = new JsonNode?[headers.Count];
+                foreach (var c in cells)
+                    if (c.Address.ColumnNumber <= headers.Count) row[c.Address.ColumnNumber - 1] = CellNode(c);
                 if (row.All(x => x is null)) continue;
-                rows.Add(row);
+                rows.Add([.. row]);
                 if (rows.Count > MaxImport) break;
             }
-            return (headers, rows);
+            return (headers ?? [], rows);
         }
     }
 
@@ -384,46 +436,68 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         }
     }
 
-    private static (List<string>, List<List<JsonNode?>>) ReadCsv(byte[] bytes)
+    /// <summary>
+    /// CSV (comma, semicolon or tab, as the first line suggests; quoted fields may hold delimiters and line breaks), read
+    /// as a stream and only up to one past the row limit, so a large file is not decoded and split whole.
+    /// </summary>
+    private static (List<string>, List<List<JsonNode?>>) ReadCsv(byte[] bytes, CancellationToken ct)
     {
-        var text = Encoding.UTF8.GetString(bytes);
-        if (text.Length > 0 && text[0] == '﻿') text = text[1..];
-        var firstLine = text.Split('\n')[0];
+        var start = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        var newline = Array.IndexOf(bytes, (byte)'\n', start);
+        var firstLine = Encoding.UTF8.GetString(bytes, start, (newline < 0 ? bytes.Length : newline) - start);
         var delimiter = new[] { ',', ';', '\t' }.OrderByDescending(d => firstLine.Count(ch => ch == d)).First();
-        var records = new List<List<string>>();
+
+        using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        List<string>? headers = null;
+        var rows = new List<List<JsonNode?>>();
         var field = new StringBuilder();
         var record = new List<string>();
         var quoted = false;
-        for (var i = 0; i < text.Length; i++)
+        var records = 0;
+        // ends the current record; false once the row limit is passed (nothing more is read)
+        bool Take()
         {
-            var ch = text[i];
+            record.Add(field.ToString().TrimEnd('\r'));
+            field.Clear();
+            if (headers is null)
+            {
+                headers = record.Select(h => h.Trim()).ToList();
+                while (headers.Count > 0 && headers[^1].Length == 0) headers.RemoveAt(headers.Count - 1);
+                if (headers.Count > MaxImportColumns) throw TooManyColumns();
+            }
+            else
+            {
+                var row = Enumerable.Range(0, headers.Count)
+                    .Select(i => i < record.Count && record[i].Trim().Length > 0 ? (JsonNode?)JsonValue.Create(record[i].Trim()) : null).ToList();
+                if (row.Any(x => x is not null)) rows.Add(row);
+            }
+            record = [];
+            if (++records % 1024 == 0) ct.ThrowIfCancellationRequested();
+            return rows.Count <= MaxImport;
+        }
+        int ch;
+        while ((ch = reader.Read()) >= 0)
+        {
+            var c = (char)ch;
             if (quoted)
             {
-                if (ch == '"' && i + 1 < text.Length && text[i + 1] == '"') { field.Append('"'); i++; }
-                else if (ch == '"') quoted = false;
-                else field.Append(ch);
+                if (c == '"' && reader.Peek() == '"') { field.Append('"'); reader.Read(); }
+                else if (c == '"') quoted = false;
+                else field.Append(c);
                 continue;
             }
-            if (ch == '"' && field.Length == 0) quoted = true;
-            else if (ch == delimiter) { record.Add(field.ToString()); field.Clear(); }
-            else if (ch == '\n')
+            if (c == '"' && field.Length == 0) quoted = true;
+            else if (c == delimiter)
             {
-                record.Add(field.ToString().TrimEnd('\r'));
+                // fields past any sensible header row are never mapped: they are dropped as they are read
+                if (record.Count <= MaxImportColumns) record.Add(field.ToString());
                 field.Clear();
-                records.Add(record);
-                record = [];
             }
-            else field.Append(ch);
+            else if (c == '\n') { if (!Take()) break; }
+            else field.Append(c);
         }
-        if (field.Length > 0 || record.Count > 0) { record.Add(field.ToString().TrimEnd('\r')); records.Add(record); }
-        if (records.Count == 0) return ([], []);
-        var headers = records[0].Select(h => h.Trim()).ToList();
-        var rows = records.Skip(1)
-            .Select(r => Enumerable.Range(0, headers.Count).Select(i => i < r.Count && r[i].Trim().Length > 0 ? (JsonNode?)JsonValue.Create(r[i].Trim()) : null).ToList())
-            .Where(r => r.Any(x => x is not null))
-            .Take(MaxImport + 1)
-            .ToList();
-        return (headers, rows);
+        if (field.Length > 0 || record.Count > 0) Take();
+        return (headers ?? [], rows);
     }
 
     private static string CellText(JsonNode n) => J.Text(n) ?? n.ToJsonString();

@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import { fieldByKey, type FieldStates, type FormSchema } from "@/components/forms/schema";
+import { formatValue } from "@/components/forms/format";
 import { faNum } from "@/lib/persian";
 import { fieldErrors, type FormSummary } from "./api";
 
@@ -173,7 +174,7 @@ export function ExtractModal({ open, onClose, formId, schema, onValues }: { open
           {result.filled.length === 0 ? <Typography.Text type="secondary">مقداری پیدا نشد.</Typography.Text> : (
             <ul>
               {result.filled.map((k) => (
-                <li key={k}><b>{fieldByKey(schema, k)?.label ?? k}</b>: <span>{typeof result.values[k] === "object" ? JSON.stringify(result.values[k]) : String(result.values[k])}</span></li>
+                <li key={k}><b>{fieldByKey(schema, k)?.label ?? k}</b>: <ExtractedValue field={fieldByKey(schema, k)} value={result.values[k]} /></li>
               ))}
             </ul>
           )}
@@ -181,4 +182,11 @@ export function ExtractModal({ open, onClose, formId, schema, onValues }: { open
       )}
     </Modal>
   );
+}
+
+/** An extracted value as the form shows it (Jalali dates, option labels, «ریال»); identifiers left-to-right. */
+function ExtractedValue({ field, value }: { field?: ReturnType<typeof fieldByKey>; value: unknown }) {
+  const text = formatValue(field, value) || (typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? ""));
+  const code = field && ["nationalCode", "legalId", "sheba", "card", "postalCode", "mobile", "phone", "email"].includes(field.type);
+  return code ? <span className="ltr">{text}</span> : <span>{text}</span>;
 }

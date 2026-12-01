@@ -226,6 +226,14 @@ public static partial class FormLinter
         if (!string.IsNullOrWhiteSpace(src.ValueField)) Usable(src.ValueField, "فیلد مقدار");
         if (!string.IsNullOrWhiteSpace(src.LabelField)) Usable(src.LabelField, "فیلد عنوان");
         if (src.DependsOnTarget is { Length: > 0 } target) Usable(target, "فیلد مقصد وابستگی");
+        // the filter reads the source's fields too: a sensitive one would let this form's options probe its values
+        if (src.Filter is not null)
+        {
+            var names = new List<string>();
+            Condition.Validate(src.Filter, name => { names.Add(name); return true; });
+            foreach (var name in names.Distinct().Where(n => !n.StartsWith("user.", StringComparison.Ordinal) && !n.StartsWith("env.", StringComparison.Ordinal)))
+                Usable(name, "فیلد فیلتر");
+        }
     }
 
     private static void Expression(string? source, string? key, string what, List<LintIssue> issues, HashSet<string> known, IEnumerable<string>? extra)

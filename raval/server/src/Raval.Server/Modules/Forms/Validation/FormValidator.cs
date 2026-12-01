@@ -194,17 +194,56 @@ public sealed class FormValidator(ExprRunner expr)
     public static bool IsIsoDate(string s) =>
         DateRe.IsMatch(s) && DateOnly.TryParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
 
+    /// <summary>Years a date may have: 1800–2299 (≈ Jalali 1179–1678). A mistyped Jalali date can overflow into a valid ISO
+    /// date centuries away («1405/09/101405/09/12» → 2304-07-12), which is no date anyone means.</summary>
+    public static bool PlausibleYear(string iso) => iso.Length >= 4 && int.TryParse(iso[..4], out var y) && y is >= 1800 and <= 2299;
+
     public static bool IsIsoDateTime(string s) =>
         DateTimeRe.IsMatch(s) && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _);
 
     private static bool InOptions(FieldDef f, JsonNode? v) => f.Options!.Any(o => o.Value == JsString(v));
 
     private const string ChoiceError = "گزینهٔ انتخاب‌شده معتبر نیست.";
+    private const string ValueError = "مقدار درست نیست.";
+
+    /// <summary>Types whose value is one scalar: a list or an object is never theirs (String(["x"]) is "x", so it would
+    /// pass the type's check and slip past the rules and the unique check).</summary>
+    private static readonly HashSet<string> OneValue =
+    [
+        "text", "textarea", "richtext", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode",
+        "number", "currency", "percent", "rating", "slider", "date", "datetime", "time", "select", "radio", "checkbox", "switch",
+    ];
+
+    /// <summary>The message of a value that is not of the field's type.</summary>
+    public static string TypeError(string type) => type switch
+    {
+        "number" or "currency" or "percent" or "rating" or "slider" => "عدد درست نیست.",
+        "nationalCode" => "کد ملی درست نیست.",
+        "legalId" => "شناسهٔ ملی درست نیست.",
+        "sheba" => "شمارهٔ شبا درست نیست.",
+        "card" => "شمارهٔ کارت درست نیست.",
+        "mobile" => "شمارهٔ همراه درست نیست.",
+        "postalCode" => "کد پستی درست نیست.",
+        "email" => "ایمیل درست نیست.",
+        "phone" => "شمارهٔ تلفن درست نیست.",
+        "date" => "تاریخ درست نیست.",
+        "datetime" => "تاریخ و ساعت درست نیست.",
+        "time" => "ساعت درست نیست.",
+        "select" or "radio" or "multiselect" or "checkboxes" => ChoiceError,
+        _ => ValueError,
+    };
 
     public static string? CheckType(FieldDef f, JsonNode v)
     {
+        if (v is JsonArray or JsonObject && OneValue.Contains(f.Type)) return TypeError(f.Type);
         switch (f.Type)
         {
+            case "text" or "textarea" or "richtext":
+                if (v is JsonValue t && t.GetValueKind() is JsonValueKind.True or JsonValueKind.False) return ValueError;
+                break;
+            case "checkbox" or "switch":
+                if (v is not JsonValue b || b.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False)) return ValueError;
+                break;
             case "number" or "currency" or "percent" or "rating" or "slider":
                 if (v is not JsonValue || JsNumber(v) is null) return "عدد درست نیست.";
                 break;
@@ -216,14 +255,14 @@ public sealed class FormValidator(ExprRunner expr)
             case "postalCode": if (!IranValidators.PostalCode(JsString(v))) return "کد پستی درست نیست."; break;
             case "email": if (!EmailRe.IsMatch(Str(v))) return "ایمیل درست نیست."; break;
             case "phone": if (!PhoneRe.IsMatch(Digits(v))) return "شمارهٔ تلفن درست نیست."; break;
-            case "date": if (!IsIsoDate(Str(v))) return "تاریخ درست نیست."; break;
-            case "datetime": if (!IsIsoDateTime(Str(v))) return "تاریخ و ساعت درست نیست."; break;
+            case "date": if (!IsIsoDate(Str(v)) || !PlausibleYear(Str(v))) return "تاریخ درست نیست."; break;
+            case "datetime": if (!IsIsoDateTime(Str(v)) || !PlausibleYear(Str(v))) return "تاریخ و ساعت درست نیست."; break;
             case "time": if (!TimeRe.IsMatch(Str(v))) return "ساعت درست نیست."; break;
             case "select" or "radio":
                 if (f.HasStaticOptions && !InOptions(f, v)) return ChoiceError;
                 break;
             case "multiselect" or "checkboxes":
-                if (v is not JsonArray items) return ChoiceError;
+                if (v is not JsonArray items || items.Any(x => x is not JsonValue)) return ChoiceError;
                 if (f.HasStaticOptions && items.Any(x => !InOptions(f, x))) return ChoiceError;
                 break;
             case "grid":

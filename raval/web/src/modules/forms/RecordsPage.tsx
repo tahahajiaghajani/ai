@@ -15,6 +15,7 @@ import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { RqlInput } from "@/components/RqlInput";
 import { formatSystem, formatValue } from "@/components/forms/format";
+import { WithCode } from "@/components/forms/Bidi";
 import { flattenFields, STATUS_LABELS, SYSTEM_FIELDS, type FieldComponent, type FormSchema } from "@/components/forms/schema";
 import { OPERATORS, type Condition } from "@/lib/conditions";
 import { faNum } from "@/lib/persian";
@@ -66,9 +67,16 @@ export function RecordsPage() {
   const [rql, setRql] = useState("");
   const [rqlRun, setRqlRun] = useState<{ text: string; condition: Condition | null } | null>(null);
 
-  // the default view when nothing was chosen
+  // the default view when nothing was chosen; a view that no longer exists (deleted here or elsewhere, or a stale
+  // ?view= link) is dropped — the server answers 404 for it and the list would stay empty
   useEffect(() => {
-    if (viewId === undefined && views.data && !params.has("view")) {
+    if (!views.data) return;
+    if (viewId !== undefined && !views.data.some((v) => v.id === viewId)) {
+      setViewId(views.data.find((v) => v.isDefault)?.id);
+      if (params.has("view")) setParams({});
+      return;
+    }
+    if (viewId === undefined && !params.has("view")) {
       const def = views.data.find((v) => v.isDefault);
       if (def) setViewId(def.id);
     }
@@ -138,6 +146,8 @@ export function RecordsPage() {
   ].filter(Boolean) as any[];
 
   const groups = list.data?.groups;
+  // a view, filter or search narrows the list (and the recycle bin): an empty table does not mean there is nothing
+  const narrowed = !!viewId || !!activeFilter || (!advanced && !!q) || (advanced && !!rqlRun?.text);
   return (
     <div className="page">
       <PageHeader
@@ -182,7 +192,7 @@ export function RecordsPage() {
           ]}
         />
       </Space>
-      {advanced && list.error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={errorMessage(list.error)} />}
+      {list.error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={errorMessage(list.error)} />}
       {groups && groups.length > 0 && (
         <div style={{ marginBottom: 12 }}>
           <Space wrap>
@@ -226,7 +236,9 @@ export function RecordsPage() {
           showTotal: (t) => `${faNum(t)} مورد`,
         }}
         scroll={{ x: true }}
-        locale={{ emptyText: deleted ? "سطل بازیافت خالی است" : "رکوردی نیست" }}
+        locale={{ emptyText: list.error ? "فهرست بارگذاری نشد." : narrowed
+          ? (deleted ? "موردی با این نما، فیلتر یا جستجو در سطل بازیافت نیست." : "رکوردی با این نما، فیلتر یا جستجو نیست.")
+          : (deleted ? "سطل بازیافت خالی است." : "رکوردی نیست.") }}
       />
 
       <Drawer title="فیلتر" open={filterOpen} onClose={() => setFilterOpen(false)} size="large"
@@ -239,7 +251,8 @@ export function RecordsPage() {
 
       <SaveViewModal open={saveView} onClose={() => setSaveView(false)} formId={id!} canShare={can(form, "manage_lists")} current={view}
         definition={{ columns: shown, filter: (advanced && rqlRun?.condition ? (activeFilter ? { all: [activeFilter, rqlRun.condition] } : rqlRun.condition) : activeFilter) ?? view?.definition.filter ?? null, sort: sort ? [{ field: sort.split(":")[0], dir: sort.endsWith(":asc") ? "asc" : "desc" }] : view?.definition.sort ?? [], groupBy: effectiveGroup ?? null, pageSize: list.data?.pageSize ?? 50 }}
-        onSaved={async (vid) => { await qc.invalidateQueries({ queryKey: ["form-views", id] }); setViewId(vid); setFilter(null); }} />
+        onSaved={async (vid) => { await qc.invalidateQueries({ queryKey: ["form-views", id] }); setViewId(vid); setFilter(null); }}
+        onDeleted={() => { setViewId(undefined); setParams({}); }} />
 
       {importing && <ImportWizard formId={id!} open={importing} onClose={(changed) => { setImporting(false); if (changed) qc.invalidateQueries({ queryKey: ["records", id] }); }} />}
       <PermissionsPanel securableId={form.securableId} open={perm} onClose={() => setPerm(false)} title={`دسترسی‌های «${form.title}»`}
@@ -251,7 +264,7 @@ export function RecordsPage() {
 function Cell({ field, keyName, record }: { field?: FieldComponent; keyName: string; record: RecordItem }) {
   if (keyName.startsWith("$")) {
     const text = formatSystem(keyName, record);
-    return keyName === "$number" ? <span className="ltr">{text}</span> : <>{text}</>;
+    return keyName === "$number" ? <span className="ltr">{text}</span> : <WithCode text={text} code={record.number} />;
   }
   const v = record.data?.[keyName];
   const text = formatValue(field, v);
@@ -274,8 +287,9 @@ function ColumnPicker({ all, value, onChange }: { all: { key: string; label: str
   );
 }
 
-function SaveViewModal({ open, onClose, formId, canShare, current, definition, onSaved }: {
+function SaveViewModal({ open, onClose, formId, canShare, current, definition, onSaved, onDeleted }: {
   open: boolean; onClose: () => void; formId: string; canShare: boolean; current?: SavedView; definition: ViewDefinition; onSaved: (id: string) => void;
+  onDeleted: () => void;
 }) {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
@@ -305,7 +319,7 @@ function SaveViewModal({ open, onClose, formId, canShare, current, definition, o
         <Space>
           {current && mayUpdate && (
             <Popconfirm title={`نمای «${current.name}» حذف شود؟`} onConfirm={async () => {
-              try { await api.del(`/forms/${formId}/views/${current.id}`); await qc.invalidateQueries({ queryKey: ["form-views", formId] }); onClose(); }
+              try { await api.del(`/forms/${formId}/views/${current.id}`); onDeleted(); await qc.invalidateQueries({ queryKey: ["form-views", formId] }); onClose(); }
               catch (e) { message.error(errorMessage(e)); }
             }}>
               <Button danger icon={<DeleteOutlined />}>حذف نما</Button>

@@ -35,6 +35,7 @@ public sealed class FormsModule : IModule
         services.AddSingleton<FormAi>();
         services.AddScoped<IBlobAccess, FormBlobAccess>();
         services.AddJobHandler<IndexJob>();
+        services.AddJobHandler<RetitleJob>();
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api) => FormEndpoints.Map(api);

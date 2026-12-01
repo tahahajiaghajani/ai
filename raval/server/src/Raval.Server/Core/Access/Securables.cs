@@ -155,6 +155,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
         GuardRootLevel(who, securableId, mine, levelPerms);
         input = input with { ValidFrom = NormalizeValidity(input.ValidFrom, endOfDay: false), ValidTo = NormalizeValidity(input.ValidTo, endOfDay: true) };
         if (input.ValidFrom is { } vf && input.ValidTo is { } vt && vt <= vf) throw ApiException.BadRequest("پایان اعتبار باید بعد از آغاز آن باشد.");
+        if (input.ValidTo is { } end && end <= DateTime.UtcNow) throw ApiException.BadRequest("پایان اعتبار گذشته است؛ این دسترسی هرگز برقرار نمی‌شد.");
         if (level.Scope == "global" && securableId != WellKnown.SystemSecurable)
             throw ApiException.BadRequest("سطح‌های سامانه‌ای فقط روی ریشهٔ سامانه داده می‌شوند.");
         if (input.Effect is not ("allow" or "deny")) throw ApiException.BadRequest("نوع دسترسی باید «اجازه» یا «منع» باشد.");

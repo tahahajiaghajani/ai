@@ -175,6 +175,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             var current = await c.ExecuteScalarAsync<int>(tx.Cmd("select draft_rev from forms.forms where id = @id for update", new { id }, ct));
             if (input.Schema is not null && input.Rev is { } r && r != current)
                 throw ApiException.Conflict("طرح این فرم را شخص دیگری در این فاصله ذخیره کرده است؛ صفحه را دوباره بارگذاری کنید.", "draft_conflict");
+            // Jsonb(null) sends a typed SQL null (a null ICustomQueryParameter member makes Dapper throw): details only keep the draft
             rev = await c.ExecuteScalarAsync<int>(tx.Cmd("""
                 update forms.forms set
                   key = coalesce(@newKey, key), title = coalesce(@title, title), description = coalesce(@Description, description),
@@ -203,6 +204,9 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var schema = (JsonObject)form.DraftSchema.DeepClone();
         var settings = schema["settings"] as JsonObject ?? new JsonObject();
         var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());
+        // fields newly made sensitive or hidden: titles and search text of older records still hold their values
+        var previous = form.CurrentVersion is { } pv ? (await Version(id, pv, ct))?.Parsed : null;
+        var restricts = previous is not null && RetitleJob.Restricted(parsed).Except(RetitleJob.Restricted(previous)).Any();
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
@@ -216,6 +220,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             var hadIndexes = await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from forms.field_indexes where form_id = @id)", new { id }, ct));
             if (hadIndexes || parsed.Fields.Any(f => f.Indexed))
                 await queue.Enqueue(Lanes.System, IndexJob.KindName, new { formId = id }, new EnqueueOptions(DedupeKey: $"forms.index:{id}", MaxAttempts: 3), tx, ct);
+            if (restricts)
+                await queue.Enqueue(Lanes.System, RetitleJob.KindName, new { formId = id }, new EnqueueOptions(DedupeKey: $"forms.retitle:{id}:{version}", MaxAttempts: 3), tx, ct);
             await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note }, form.WorkspaceId, tx, ct);
         }, ct);
         return version;

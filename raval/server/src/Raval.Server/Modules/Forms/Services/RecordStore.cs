@@ -118,8 +118,18 @@ public sealed class RecordStore(
             .Select(f => new FormField(f.Key, f.Label, f.Type, f.Sensitive, f.IsMultiple, (f.Options ?? []).Select(o => (o.Value, o.Label)).ToList()))
             .ToList();
 
-    public async Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
-        RecordSaveOptions options, CancellationToken ct = default)
+    public Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
+        RecordSaveOptions options, CancellationToken ct = default) =>
+        SaveCore(tx, who, formId, version, recordId, data, options, SaveMode.Write, ct);
+
+    /// <summary>How <see cref="SaveCore"/> runs. <c>Write</c> saves. <c>DryRun</c> (import previews, rolled back by the
+    /// caller) writes the row so later rows see it in unique checks, but takes no number (the numbering counter is not
+    /// locked) and writes no files, history or audit. <c>Check</c> writes nothing and returns the data masked and
+    /// trimmed for the person, like the record page.</summary>
+    internal enum SaveMode { Write, DryRun, Check }
+
+    internal async Task<RecordSaveResult> SaveCore(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
+        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default)
     {
         var c = tx.Connection!;
         var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
@@ -134,12 +144,17 @@ public sealed class RecordStore(
             version = existing.FormVersion;
         }
         var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
-        var trusted = who.IsSystem || options.SkipPermissionCheck;
+        // only the system's own data (service tasks, scripts) writes hidden fields: SkipPermissionCheck says the engine
+        // authorised a person to write this record, the data is still theirs. Files others uploaded may still be attached
+        // in the engine's saves (a task form shows the case's files from the process variables).
+        var trusted = who.IsSystem;
+        var engine = who.IsSystem || options.SkipPermissionCheck;
 
         var status = options.Status is "draft" or "submitted" or "archived" ? options.Status : "submitted";
         if (existing is not null && existing.Status != "draft" && status == "draft")
             throw ApiException.BadRequest("رکورد ثبت‌شده به پیش‌نویس برنمی‌گردد.");
 
+        var current = (await forms.Current(form, ct)).Parsed;
         Perm perms = Perms.All;
         if (!who.IsSystem) perms = await security.RecordPerms(who, form, existing?.SecurableId, ct);
         if (!options.SkipPermissionCheck && !who.IsSystem)
@@ -147,7 +162,6 @@ public sealed class RecordStore(
             if (existing is null) await security.DemandCreate(who, form, ct);
             else
             {
-                var current = (await forms.Current(form, ct)).Parsed;
                 if (!await security.Can(who, form, current, existing.Id, Perm.EditItems, tx, ct))
                     throw ApiException.Forbidden("اجازهٔ ویرایش این رکورد را ندارید.");
                 if (existing.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists))
@@ -155,7 +169,7 @@ public sealed class RecordStore(
             }
         }
         var canViewSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
-        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var states = RecordSecurity.MergeStates(options.FieldStates, fieldAccess);
 
         // ---- values: normalize what the person may change, keep the rest
@@ -167,20 +181,39 @@ public sealed class RecordStore(
         {
             if (!data.TryGetPropertyValue(f.Key, out var incoming) || FieldTypes.Computed.Contains(f.Type)) continue;
             if (f.Type == "hidden" && !trusted) continue;
-            if (!canViewSensitive && existing is not null)
+            if (!canViewSensitive && f.Sensitive)
             {
-                if (f.Sensitive && RecordSecurity.IsMaskOf(f, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
-                if (f.Type == "grid") incoming = KeepMaskedCells(f, incoming, baseData[f.Key]);
+                if (existing is not null && RecordSecurity.IsMaskOf(f, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
+                // a mask that is not this record's (stale page, another record) is never stored as the value
+                if (RecordSecurity.LooksMasked(incoming)) { errors.TryAdd(f.Key, [$"«{f.Label}» را دوباره وارد کنید."]); continue; }
             }
-            candidate[f.Key] = ValueNormalizer.Normalize(f, incoming);
+            var value = ValueNormalizer.Normalize(f, incoming);
+            if (f.Type == "grid")
+            {
+                // hidden cells and masked sensitive cells keep the stored values of their own rows
+                var (rows, gridError) = GridCells.Merge(f, value, baseData[f.Key], protectHidden: !trusted, protectSensitive: !canViewSensitive);
+                if (gridError is not null) { errors.TryAdd(f.Key, [gridError]); continue; }
+                value = rows;
+            }
+            candidate[f.Key] = value;
         }
-        candidate = validator.ApplyCalcs(schema, candidate);
-        var scope = FormValidator.Scope(schema, candidate);
-        foreach (var e in schema.Entries)
+        // Modes (visible, read-only) are decided on data in which the fields the person may not change hold their stored
+        // values: a changed field that is not editable is restored and the modes decided again, until nothing changes, so
+        // the person's value of a locked field never unlocks or shows another field.
+        for (var pass = 0; pass <= schema.Entries.Count; pass++)
         {
-            var f = e.Field;
-            if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
-            if (!validator.Mode(e, scope, states).Editable) Restore(candidate, baseData, f.Key);
+            var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, candidate));
+            var restored = false;
+            foreach (var e in schema.Entries)
+            {
+                var f = e.Field;
+                if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
+                if (JsonNode.DeepEquals(candidate[f.Key], baseData[f.Key])) continue;
+                if (validator.Mode(e, scope, states).Editable) continue;
+                Restore(candidate, baseData, f.Key);
+                restored = true;
+            }
+            if (!restored) break;
         }
         var final = validator.ApplyCalcs(schema, candidate);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
@@ -188,19 +221,27 @@ public sealed class RecordStore(
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
-        await ResolveReferences(tx, who, trusted, schema, final, existing?.Id, changedKeys, errors, ct);
+        await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct);
         if (status != "draft")
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
-        if (errors.Count == 0 && status != "draft") await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct);
+        // a check does not answer for sensitive values the person may not read (no silent oracle on them)
+        if (errors.Count == 0 && status != "draft")
+            await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive);
         if (errors.Count > 0) throw ApiException.Validation(errors);
 
         // ---- number, title, search
         string? number = existing?.Number;
-        if (number is null && status != "draft") number = await NextNumber(tx, form, ct);
+        if (number is null && status != "draft" && mode == SaveMode.Write) number = await NextNumber(tx, form, ct);
         if (number is not null)
             foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) final[f.Key] = number;
-        var title = ValueText.Title(schema.Settings.TitleTemplate, schema, final, number);
-        var search = ValueText.Search(schema, final, number, title);
+        if (mode == SaveMode.Check)
+        {
+            var shown = RecordSecurity.ForReader(final, schema, current, canViewSensitive, fieldAccess, []);
+            return new RecordSaveResult(existing?.Id ?? Guid.Empty, number, existing?.Version ?? 0, shown);
+        }
+        // a record of an older version: what the current version made sensitive or hidden stays out of title and search
+        var title = ValueText.Title(schema.Settings.TitleTemplate, schema, final, number, current);
+        var search = ValueText.Search(schema, final, number, title, current);
 
         // ---- write
         var id = existing?.Id ?? Guid.CreateVersion7();
@@ -226,6 +267,7 @@ public sealed class RecordStore(
                 where id = @id returning version
                 """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId }, ct));
         }
+        if (mode == SaveMode.DryRun) return new RecordSaveResult(id, number, newVersion, final);
         await SyncFiles(tx, id, schema, final, ct);
 
         // ---- history and audit
@@ -258,20 +300,6 @@ public sealed class RecordStore(
     {
         if (source.TryGetPropertyValue(key, out var v)) target[key] = v?.DeepClone();
         else target.Remove(key);
-    }
-
-    /// <summary>Grid rows sent back with masked sensitive cells keep the stored cells (same row position).</summary>
-    private static JsonNode? KeepMaskedCells(FieldDef grid, JsonNode? incoming, JsonNode? stored)
-    {
-        if (incoming is not JsonArray rows || stored is not JsonArray old) return incoming;
-        var copy = (JsonArray)rows.DeepClone();
-        for (var i = 0; i < copy.Count && i < old.Count; i++)
-        {
-            if (copy[i] is not JsonObject row || old[i] is not JsonObject before) continue;
-            foreach (var c in (grid.Components ?? []).Where(c => c.Sensitive))
-                if (RecordSecurity.IsMaskOf(c, row[c.Key], before[c.Key])) row[c.Key] = before[c.Key]?.DeepClone();
-        }
-        return copy;
     }
 
     private static JsonObject Diff(JsonObject? before, JsonObject after)
@@ -313,9 +341,9 @@ public sealed class RecordStore(
     };
 
     private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
-        Dictionary<string, string[]> errors, CancellationToken ct)
+        Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false)
     {
-        foreach (var f in schema.Fields.Where(f => f.Unique))
+        foreach (var f in schema.Fields.Where(f => f.Unique && !(skipSensitive && f.Sensitive)))
         {
             var text = KeyText(f, data[f.Key]);
             if (string.IsNullOrWhiteSpace(text)) continue;
@@ -375,7 +403,8 @@ public sealed class RecordStore(
                 if (Guid.TryParse(J.Str(p, "id"), out var g) && names.TryGetValue(g, out var name)) p["name"] = name;
                 else Error(s.ErrorKey, $"{s.Prefix}مورد انتخاب‌شده در «{s.Field.Label}» پیدا نشد.");
             }
-            if (v is not JsonObject && v is not JsonArray) Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست.");
+            // one person, group or unit is an object; only "users" holds a list
+            if (s.Field.Type == "users" ? v is not JsonArray : v is not JsonObject) Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست.");
         }
 
         // ---- files
@@ -394,7 +423,8 @@ public sealed class RecordStore(
             {
                 var v = s.Holder[s.Field.Key];
                 if (FormValidator.Empty(v)) continue;
-                if (v is not JsonObject && v is not JsonArray) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
+                // one file is an object; only "files" holds a list
+                if (s.Field.Type == "files" ? v is not JsonArray : v is not JsonObject) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
                 foreach (var o in FileRefs(v))
                 {
                     if (!Guid.TryParse(J.Str(o, "id"), out var bid) || !blobs.TryGetValue(bid, out var b)) { Error(s.ErrorKey, $"{s.Prefix}فایل «{s.Field.Label}» پیدا نشد."); continue; }
@@ -472,16 +502,23 @@ public sealed class RecordStore(
         var form = await forms.GetByKey(src.FormKey, ct);
         if (form?.CurrentVersion is null) return null;
         var schema = (await forms.Current(form, ct)).Parsed;
+        // the source's fields the reader may not probe: its sensitive fields (without ViewSensitive there) and the fields
+        // hidden from them — neither the filter nor the cascade may read them (the designer of another form picks both)
+        var canSensitive = reader is null || reader.IsSystem || (await access.Effective(reader, form.SecurableId, ct)).Has(Perm.ViewSensitive);
+        var hidden = reader is null ? [] : (await security.FieldAccess(reader, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        bool Readable(FieldDef f) => (!f.Sensitive || canSensitive) && !hidden.Contains(f.Key);
         string? Text(string key) => key switch
         {
             "$number" => "r.number",
             "$title" => "r.title",
             "$id" => "r.id::text",
-            _ => schema.Field(key) is { } f ? (f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})") : null,
+            _ => schema.Field(key) is { } f && Readable(f)
+                ? (f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})")
+                : null,
         };
         var valueSql = Text(src.ValueField);
         var labelField = schema.Field(src.LabelField);
-        if (valueSql is null || (src.LabelField is { Length: > 0 } lf && lf[0] != '$' && labelField is null)) return null;
+        if (valueSql is null || (src.LabelField is { Length: > 0 } lf && lf[0] != '$' && (labelField is null || !Readable(labelField)))) return null;
         if (schema.Field(src.ValueField)?.Sensitive == true || labelField?.Sensitive == true) return null;
         var labelSql = src.LabelField switch
         {
@@ -497,7 +534,8 @@ public sealed class RecordStore(
         var ctx = new ConditionContext { UserId = reader?.User?.Id ?? Guid.Empty };
         if (reader?.User is { } u) ctx = (await access.Principals(u.Id, ct)).Context(reader.Ip);
         if (src.Filter is not null && !Condition.IsEmpty(src.Filter))
-            where.Add(new ConditionSql(f => RecordSecurity.Resolve(schema, f, allowSensitive: true), ctx, args, "sf").Compile(RecordSecurity.NormalizeCondition(src.Filter, schema)));
+            where.Add(new ConditionSql(f => hidden.Contains(f) ? null : RecordSecurity.Resolve(schema, f, allowSensitive: canSensitive), ctx, args, "sf")
+                .Compile(RecordSecurity.NormalizeCondition(src.Filter, schema)));
         if (src.DependsOnTarget is { Length: > 0 } target)
         {
             if (string.IsNullOrWhiteSpace(dependsValue)) return [];
@@ -580,6 +618,36 @@ public sealed class RecordStore(
         return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
     }
 
+    /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
+    /// and the data returned as the person may read it (masked, hidden fields removed). Errors are per field.</summary>
+    public async Task<(IDictionary<string, string[]> Errors, JsonObject? Data)> Check(UserContext who, FormRow form, Guid? recordId, JsonObject data,
+        string? status, CancellationToken ct = default)
+    {
+        who.Require();
+        int version;
+        if (recordId is { } rid)
+        {
+            var (row, _, _) = await Readable(who, form, rid, ct: ct);
+            version = row.FormVersion;
+        }
+        else version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
+        await using var c = await db.OpenAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(ct);
+        try
+        {
+            var r = await SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct);
+            return (new Dictionary<string, string[]>(), r.Data);
+        }
+        catch (ApiException e) when (e.Errors is not null)
+        {
+            return (e.Errors, null);
+        }
+        finally
+        {
+            await tx.RollbackAsync(CancellationToken.None);
+        }
+    }
+
     public async Task Delete(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
     {
         var row = await Find(form.Id, recordId, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
@@ -606,6 +674,13 @@ public sealed class RecordStore(
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
         await db.Tx(async (c, tx) =>
         {
+            // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared)
+            if (row.Status != "draft" && await forms.Version(form.Id, row.FormVersion, ct, tx) is { } version)
+            {
+                var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+                await CheckUnique(tx, form.Id, row.Id, version.Parsed, row.Data, errors, ct);
+                if (errors.Count > 0) throw ApiException.Validation(errors, "رکورد بازگردانده نشد: مقدار یکتای آن در این فاصله دوباره ثبت شده است.");
+            }
             var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = null, updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
                 new { recordId, by = who.Id }, ct));
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_history (record_id, version, action, changes, changed_by) values (@recordId, @v, 'restore', '{}'::jsonb, @by)",
@@ -621,7 +696,7 @@ public sealed class RecordStore(
         var current = (await forms.Current(form, ct)).Parsed;
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         var canSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
-        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var masked = new List<string>();
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, fieldAccess, masked);
         var deleted = row.DeletedAt is not null;
@@ -692,7 +767,7 @@ public sealed class RecordStore(
         if (!perms.Has(Perm.ViewVersions) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ دیدن تاریخچه را ندارید.");
         var current = (await forms.Current(form, ct)).Parsed;
         var canSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
-        var fieldAccess = await security.FieldAccess(who, schema, ct);
+        var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var items = await db.Rows("""
             select h.id, h.version, h.action, h.changes, h.changed_by, u.display_name as changed_by_name, h.changed_at
             from forms.record_history h left join iam.users u on u.id = h.changed_by
