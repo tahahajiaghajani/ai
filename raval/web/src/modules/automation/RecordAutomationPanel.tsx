@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { Button, Card, Empty, List, Space, Typography, message } from "antd";
 import { ThunderboltOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -13,9 +13,14 @@ import { ActionLogView, RunStatusTag } from "./parts";
  * that were about the record or touched it (created it, changed it). Everything is trimmed by the server; the panel
  * shows nothing when there is nothing to show.
  *
- * Usage (forms/RecordPage.tsx): `<RecordAutomationPanel recordId={rid} />`
+ * The record page shows it through the module's `recordPanels` (index.tsx).
  */
-export function RecordAutomationPanel({ recordId, title = "اتوماسیون", hideWhenEmpty = true }: { recordId: string; title?: ReactNode; hideWhenEmpty?: boolean }) {
+export function RecordAutomationPanel({ recordId, title = "اتوماسیون", hideWhenEmpty = true, style }: {
+  recordId: string;
+  title?: ReactNode;
+  hideWhenEmpty?: boolean;
+  style?: CSSProperties;
+}) {
   const qc = useQueryClient();
   const [waitingFor, setWaitingFor] = useState<string>();
   const [pressing, setPressing] = useState<string>();
@@ -65,7 +70,7 @@ export function RecordAutomationPanel({ recordId, title = "اتوماسیون", 
   if (hideWhenEmpty && !runs.isLoading && !buttons.isLoading && list.length === 0 && manual.length === 0) return null;
 
   return (
-    <Card size="small" title={<Space><ThunderboltOutlined />{title}</Space>}>
+    <Card size="small" style={style} title={<Space><ThunderboltOutlined />{title}</Space>}>
       {manual.length > 0 && (
         <Space wrap style={{ marginBottom: 12 }}>
           {manual.map((b) => (

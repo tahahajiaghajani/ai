@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import {
   Alert, Avatar, Button, Card, Empty, Input, List, Modal, Popconfirm, Space, Spin, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
@@ -8,6 +8,7 @@ import {
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
+import { allRecordPanels } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { NotFound } from "@/components/NotFound";
@@ -157,6 +158,8 @@ export function RecordPage() {
           { key: "files", label: "پیوست‌ها", children: <Files view={v} /> },
         ]}
       />
+      {/* panels of other modules (automation: buttons and runs), each empty when it has nothing to show */}
+      {allRecordPanels().map((panel) => <Fragment key={panel.key}>{panel.render({ formId: id!, recordId: rid! })}</Fragment>)}
       {permOpen && (
         <PermissionsPanel securableId={permOpen} open onClose={() => { setPermOpen(null); refresh(); }} title={`دسترسی‌های «${isolateCode(title, r.number)}»`} rowFields={conditionFields(fields.data, false)} />
       )}
