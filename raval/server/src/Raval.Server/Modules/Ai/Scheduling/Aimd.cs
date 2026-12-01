@@ -11,6 +11,12 @@ internal sealed record AimdPolicy(int TargetFirstTokenMs = 8000, double MinToken
 /// for the same prompt size (learned from calls that ran alone), or when generation crawled below the minimum
 /// speed. Slow calls while several ran together shrink the limit by a quarter (at most once per cooldown); healthy
 /// calls while work is waiting grow it by one slot per round of calls.
+/// <para>
+/// A provider's own "overloaded" answer (HTTP 429) is not a latency sample: it says the calls running plus one are too
+/// many. It cuts the limit to the calls still running (at least one) every time — the cooldown never swallows it — and
+/// holds the limit there for the provider's Retry-After (at least the cooldown, doubling while 429s keep coming, up to
+/// a minute): no growth and no idle reset meanwhile, so the freed slot is not handed to the next waiting call at once.
+/// </para>
 /// </summary>
 internal sealed class AimdLimiter
 {
@@ -18,8 +24,14 @@ internal sealed class AimdLimiter
     private double _limit;
     private int _capacity;
     private DateTimeOffset _lastDecrease = DateTimeOffset.MinValue;
+    private DateTimeOffset _holdUntil = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastOverload = DateTimeOffset.MinValue;
+    private int _overloadStreak;
     private double _msPerPromptToken;
     private bool _hasBaseline;
+
+    /// <summary>Until when a provider's 429 keeps the limit where it cut it.</summary>
+    public DateTimeOffset HeldUntil { get { lock (_gate) return _holdUntil; } }
 
     public AimdLimiter(int capacity)
     {
@@ -44,7 +56,8 @@ internal sealed class AimdLimiter
         }
     }
 
-    public void Reset() { lock (_gate) _limit = _capacity; }
+    /// <summary>Back to the configured slots (an idle target), unless a provider's 429 still holds the limit.</summary>
+    public void Reset(DateTimeOffset now) { lock (_gate) if (now >= _holdUntil) _limit = _capacity; }
 
     /// <returns>True when the limit changed.</returns>
     public bool OnSample(ExecSample s, int runningAtStart, bool workWaiting, DateTimeOffset now, AimdPolicy p)
@@ -71,7 +84,7 @@ internal sealed class AimdLimiter
                 _lastDecrease = now;
                 return _limit != before;
             }
-            if (workWaiting && _limit < _capacity)
+            if (workWaiting && _limit < _capacity && now >= _holdUntil)
             {
                 _limit = Math.Min(_capacity, _limit + 1.0 / Math.Max(1, _limit));
                 return true;
@@ -81,23 +94,30 @@ internal sealed class AimdLimiter
     }
 
     /// <summary>A call answered on a target without latency samples: additive increase back towards the slots after
-    /// "overloaded" answers cut the limit, while work is waiting.</summary>
-    public void OnSuccess(bool workWaiting)
+    /// "overloaded" answers cut the limit, while work is waiting (not while a provider's 429 holds it).</summary>
+    public void OnSuccess(bool workWaiting, DateTimeOffset now)
     {
         lock (_gate)
         {
-            if (workWaiting && _limit < _capacity) _limit = Math.Min(_capacity, _limit + 1.0 / Math.Max(1, _limit));
+            if (workWaiting && _limit < _capacity && now >= _holdUntil) _limit = Math.Min(_capacity, _limit + 1.0 / Math.Max(1, _limit));
         }
     }
 
-    /// <summary>The provider itself said it is overloaded (HTTP 429).</summary>
-    public void OnOverload(DateTimeOffset now, AimdPolicy p)
+    /// <summary>The provider itself said it is overloaded (HTTP 429) while <paramref name="running"/> other calls ran on
+    /// it: the limit drops to those (at least one) and stays there for the Retry-After.</summary>
+    public void OnOverload(DateTimeOffset now, AimdPolicy p, int running = int.MaxValue, TimeSpan? retryAfter = null)
     {
         lock (_gate)
         {
-            if (now - _lastDecrease < TimeSpan.FromSeconds(p.CooldownSeconds)) return;
-            _limit = Math.Max(1, Math.Floor(_limit * p.Decrease));
+            if (now - _lastDecrease >= TimeSpan.FromSeconds(p.CooldownSeconds)) _limit = Math.Max(1, Math.Floor(_limit * p.Decrease));
+            _limit = Math.Min(_limit, Math.Max(1, running));
             _lastDecrease = now;
+            var pause = Math.Max(p.CooldownSeconds, retryAfter?.TotalSeconds ?? 0);
+            // 429s that keep coming right after a hold ends mean the provider's capacity really is lower: probe less often
+            _overloadStreak = now - _lastOverload < TimeSpan.FromSeconds(Math.Max(60, 4 * pause)) ? _overloadStreak + 1 : 1;
+            _lastOverload = now;
+            var hold = now + TimeSpan.FromSeconds(Math.Min(60, pause * Math.Pow(2, Math.Min(6, _overloadStreak - 1))));
+            if (hold > _holdUntil) _holdUntil = hold;
         }
     }
 }

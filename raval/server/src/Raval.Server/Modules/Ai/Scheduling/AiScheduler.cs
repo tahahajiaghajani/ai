@@ -567,7 +567,7 @@ internal sealed class AiScheduler : IDisposable
                         t.Limiter.OnSample(sample, runningAtStart, t.Waiting > 0, now, _policy.Aimd);
                     // no latency-based limit here (embeddings, rerank, adaptive concurrency switched off), but "overloaded"
                     // answers still cut it: answered calls grow it back while work waits (idle, the tick resets it)
-                    else t.Limiter.OnSuccess(t.Waiting > 0);
+                    else t.Limiter.OnSuccess(t.Waiting > 0, now);
                     foreach (var item in batch)
                     {
                         if (item.HasResult) Finish(item, WorkOutcome.Ok, null, now, finished);
@@ -576,7 +576,8 @@ internal sealed class AiScheduler : IDisposable
                     }
                     break;
                 case ExecStatus.Retry:
-                    t.Limiter.OnOverload(now, _policy.Aimd);
+                    // what still runs is all the provider takes now: no call goes into the slot it just refused
+                    t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter);
                     foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
                     break;
                 case ExecStatus.Fallback:
@@ -607,7 +608,10 @@ internal sealed class AiScheduler : IDisposable
             FinishCancelled(item, now, finished);
             return;
         }
-        if (item.Attempts >= _policy.MaxAttempts)
+        // an "overloaded" answer is a pause, not a failed attempt (the call's deadline ends a long one): only real
+        // failures use up MaxAttempts, and the overloads have a high bound of their own
+        var failures = item.Attempts - item.Overloads - (same is not null ? 1 : 0);
+        if (failures >= _policy.MaxAttempts || item.Overloads >= MaxOverloads)
         {
             Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
             return;
@@ -647,6 +651,9 @@ internal sealed class AiScheduler : IDisposable
         item.NotBefore = ReferenceEquals(next, same) ? now + pause : DateTimeOffset.MinValue;
         AddWaiting(next, item, front: true);
     }
+
+    /// <summary>"Overloaded" answers one call may get before it ends with the provider's error (its deadline usually ends it first).</summary>
+    internal const int MaxOverloads = 30;
 
     internal static TimeSpan OverloadPause(int overloads, TimeSpan? retryAfter) =>
         retryAfter is { } asked && asked > TimeSpan.Zero
@@ -746,7 +753,7 @@ internal sealed class AiScheduler : IDisposable
             }
             foreach (var t in _targets)
             {
-                if (t.Running == 0 && t.Limiter.Limit < t.Limiter.Capacity) t.Limiter.Reset();
+                if (t.Running == 0 && t.Limiter.Limit < t.Limiter.Capacity) t.Limiter.Reset(now);
                 if (t.Waiting == 0) continue;
                 var a = t.Availability();
                 if (a.State == TargetState.Unavailable) Drain(t, now, finished, a.Message);

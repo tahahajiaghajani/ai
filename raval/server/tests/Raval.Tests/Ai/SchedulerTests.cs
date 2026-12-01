@@ -66,7 +66,11 @@ public class SchedulerTests
     private readonly AiMetrics _metrics;
     private readonly AiScheduler _s;
 
-    public SchedulerTests()
+    private readonly Xunit.Abstractions.ITestOutputHelper? _output;
+
+    public SchedulerTests(Xunit.Abstractions.ITestOutputHelper output) : this() => _output = output;
+
+    private SchedulerTests()
     {
         _metrics = new AiMetrics(_time);
         _s = new AiScheduler(_exec, _res, _metrics, _time, NullLogger<AiScheduler>.Instance);
@@ -477,6 +481,46 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task AProviderServingFewerThanItsSlotsIsNotHammeredWithRetries()
+    {
+        // the provider was registered with two slots but serves one call at a time now: a second call gets 429 with
+        // Retry-After 4 s at once (a shared gateway, a cloud rate limit)
+        Targets(Target(capacity: 2));
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        var refused = 0;
+        _exec.Immediate = (_, _) =>
+        {
+            if (_exec.RunningCount == 0) return null; // accepted: runs until the test finishes it
+            Interlocked.Increment(ref refused);
+            return ExecResult.Retry(new AiBusyException(4, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."), TimeSpan.FromSeconds(4));
+        };
+        var calls = Enumerable.Range(0, 15).Select(i => Chat(i % 10, timeout: TimeSpan.FromMinutes(10))).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        var answered = 0;
+        var runningSince = new Dictionary<long, int>();
+        for (var second = 0; second < 150 && answered < calls.Count; second++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            foreach (var w in calls.Where(_exec.IsRunning).ToList())
+            {
+                runningSince.TryAdd(w.Id, second);
+                if (second - runningSince[w.Id] < 3) continue; // 3 s an answer (shorter than the limiter's cooldown)
+                _exec.Finish(w);
+                answered++;
+            }
+            await Task.Delay(20);
+            _s.Tick();
+            await Task.Delay(20);
+        }
+        _output?.WriteLine($"{answered} answered, {calls.Count(w => w.Outcome == WorkOutcome.Error)} failed, provider refused {refused} calls");
+        Assert.Equal(calls.Count, answered);
+        // nobody's accepted call failed for "too many attempts", and the provider heard about one refused call per answer at most
+        Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        Assert.True(refused <= answered, $"{refused} refused calls for {answered} answers");
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task MemoryPressureHoldsBackgroundAndBulk()
     {
         Targets(Target(capacity: 4));
@@ -813,7 +857,11 @@ public class SchedulerTests
         var now = _time.GetUtcNow();
         for (var i = 0; i < 3; i++) t.Limiter.OnOverload(now.AddSeconds(6 * i), _s.Policy.Aimd);
         Assert.Equal(1, t.Limiter.Limit);
-        // the re-index goes on: work keeps waiting, so the target is never idle at a tick
+        // while the provider's 429 holds the limit, an idle tick does not undo the cut
+        _s.Tick();
+        Assert.Equal(1, t.Limiter.Limit);
+        // a minute later the re-index goes on: work keeps waiting, so the target is never idle at a tick
+        _time.Advance(TimeSpan.FromMinutes(1.5));
         _exec.Immediate = (_, _) => ExecResult.Ok();
         var parts = Enumerable.Range(0, 40).Select(i => Embed(i % 10, 1)).ToList();
         foreach (var w in parts) _s.Enqueue(w);
