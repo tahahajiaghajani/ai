@@ -101,12 +101,14 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security)
 
     public static string? SystemLabel(string key) => SystemFields.ByKey.TryGetValue(key, out var d) ? d.Label : null;
 
-    /// <summary>A value as people read it: option labels, names, Jalali dates, Persian digits for numbers.</summary>
+    /// <summary>A value as people read it: option labels, names, Jalali dates and times and numbers in Persian digits
+    /// (like {{$today}} beside them).</summary>
     public static string Display(FieldDef f, JsonNode? v)
     {
         if (Empty(v)) return "";
         if (FieldTypes.Numeric.Contains(f.Type) && ConditionEvaluator.Num(v) is { } n)
             return PersianText.FormatNumber(n, n == decimal.Truncate(n) ? 0 : Math.Min(f.Decimals ?? 2, 6));
+        if (f.Type is "date" or "datetime" or "time") return PersianText.ToPersianDigits(ValueText.Display(f, v));
         return ValueText.Display(f, v);
     }
 

@@ -394,8 +394,8 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Equal("شمارنده ۱۲ برای ن", Str(data["note"]));
         // one save for both fields: one history row by the rule
         Assert.Equal(1, await app.Count("select count(*) from forms.record_history where record_id = @rec and action = 'update'", new { rec }));
-        // sensitive values are masked in templates
-        Assert.Equal("کد ملی ••••0899", await app.Database.Db.Scalar<string>("select body from forms.record_comments where record_id = @rec", new { rec }));
+        // sensitive values are masked in templates (isolated left-to-right in texts people read)
+        Assert.Equal("کد ملی ⁦••••0899⁩", await app.Database.Db.Scalar<string>("select body from forms.record_comments where record_id = @rec", new { rec }));
     }
 
     [DbFact]

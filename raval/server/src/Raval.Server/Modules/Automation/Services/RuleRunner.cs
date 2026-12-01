@@ -520,9 +520,9 @@ public sealed class RuleRunner(
     {
         var s = await settings.Get<AutomationSettings>(ct);
         var (people, excluded) = await Recipients(tx, ctx, a, Math.Clamp(s.MaxRecipients, 1, 5000), ct);
-        var title = ctx.Render(Js.Str(a, "title"), 200);
+        var title = ctx.Render(Js.Str(a, "title"), 200, reading: true);
         if (string.IsNullOrWhiteSpace(title)) title = ctx.Rule.Name;
-        var body = ctx.Render(Js.Str(a, "body"), 1000);
+        var body = ctx.Render(Js.Str(a, "body"), 1000, reading: true);
         if (!x.Dry)
             foreach (var p in people)
                 await notifier.Add(tx, new NotificationInput(p.Id, "automation", title, string.IsNullOrWhiteSpace(body) ? null : body, ctx.Link,
@@ -599,7 +599,7 @@ public sealed class RuleRunner(
 
     private async Task Comment(NpgsqlTransaction tx, RuleContext ctx, JsonObject a, int i, Exec x, CancellationToken ct)
     {
-        var body = ctx.Render(Js.Str(a, "body"), 4000);
+        var body = ctx.Render(Js.Str(a, "body"), 4000, reading: true);
         if (string.IsNullOrWhiteSpace(body)) throw ApiException.BadRequest("متن نظر پس از جای‌گذاری خالی ماند.");
         if (!ctx.Who.IsSystem)
         {

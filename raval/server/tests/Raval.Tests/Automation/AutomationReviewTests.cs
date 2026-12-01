@@ -892,4 +892,42 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
             app.Webhooks.Fail = null;
         }
     }
+
+    // ------------------------------------------------------------------------------------------ texts people read
+
+    /// <summary>Date fields came out in Latin digits in Persian texts (beside ۷۵۰٬۰۰۰٬۰۰۰ and {{$today}}), and masked values
+    /// and record numbers were laid out backwards after Persian words («5678••••», «00001-1405»). Dates are in Persian digits
+    /// everywhere now; in notifications and comments masked values and the record number are isolated left-to-right
+    /// (values written into the record stay plain).</summary>
+    [DbFact]
+    public async Task TemplatesShowDatesInPersianDigitsAndIsolateCodesInTexts()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "متن‌ها",
+            trigger = new { type = "record.created" },
+            actions = new object[]
+            {
+                new { type = "setField", field = "note", mode = "template", template = "مبلغ {{amount}} — تاریخ {{due}} — کد {{nationalCode}}" },
+                new { type = "comment", body = "رکورد {{$number}}: تاریخ {{due}}، کد {{nationalCode}}" },
+                new { type = "notify", users = new[] { new { type = "user", id = w.ManagerId } }, title = "سررسید {{due}}", body = "کد: {{nationalCode}}" },
+            },
+        });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "ن", amount = 750_000_000, due = "2026-12-01", nationalCode = "0499370899" });
+        await app.Automate();
+        Assert.Equal("ok", Assert.Single(await app.Runs(rule)).Status);
+        var number = await app.Database.Db.Scalar<string>("select number from forms.records where id = @rec", new { rec });
+        var date = Raval.Core.Persian.PersianText.ToPersianDigits(Raval.Core.Persian.Jalali.Format(Raval.Core.Persian.Jalali.FromTehran(new DateTime(2026, 12, 1))));
+        Assert.Equal("۱۴۰۵/۰۹/۱۰", date);
+        var amount = Raval.Core.Persian.PersianText.FormatNumber(750_000_000m);
+
+        Assert.Equal($"مبلغ {amount} — تاریخ {date} — کد ••••0899", Str((await app.Record(rec))["note"]));
+        Assert.Equal($"رکورد ⁦{number}⁩: تاریخ {date}، کد ⁦••••0899⁩",
+            await app.Database.Db.Scalar<string>("select body from forms.record_comments where record_id = @rec", new { rec }));
+        var n = Assert.Single(await app.Notifications(w.ManagerId, form));
+        Assert.Equal($"سررسید {date}", n.Title);
+        Assert.Equal("کد: ⁦••••0899⁩", n.Body);
+    }
 }

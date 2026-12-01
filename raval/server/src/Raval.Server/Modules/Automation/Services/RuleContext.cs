@@ -313,25 +313,32 @@ public sealed partial class RuleContext
     public static readonly string[] SystemPlaceholders =
         ["$number", "$title", "$status", "$form", "$link", "$rule", "$actor", "$owner", "$createdBy", "$createdAt", "$updatedAt", "$today", "$now", "$comment", "$changed"];
 
-    /// <summary>Renders {{field}} {{previous.field}} {{$number}} … for people: sensitive values masked, fields hidden from anyone left out.</summary>
-    public string Render(string? template, int max = 4000)
+    /// <summary>Renders {{field}} {{previous.field}} {{$number}} … for people: sensitive values masked, fields hidden from
+    /// anyone left out, numbers and dates in Persian digits. <paramref name="reading"/>: a text only read (a notification,
+    /// a comment) — record numbers and masked values are isolated left-to-right there (LRI … PDI), or the bidi algorithm
+    /// lays «1405-00001» out as «00001-1405» and «••••5678» as «5678••••» after Persian words; values written into
+    /// records and business keys stay plain.</summary>
+    public string Render(string? template, int max = 4000, bool reading = false)
     {
         if (string.IsNullOrEmpty(template)) return "";
-        var s = Placeholder().Replace(template, m => Text(m.Groups[1].Value.Trim()));
+        var s = Placeholder().Replace(template, m => Text(m.Groups[1].Value.Trim(), reading));
         s = s.Trim();
         return s.Length > max ? s[..max] : s;
     }
 
-    private string Text(string p)
+    /// <summary>A Latin run isolated left-to-right inside Persian text.</summary>
+    private static string Ltr(string s, bool reading) => reading && s.Length > 0 ? "⁦" + s + "⁩" : s;
+
+    private string Text(string p, bool reading)
     {
         if (p.StartsWith("previous.", StringComparison.Ordinal))
         {
             var key = p["previous.".Length..];
-            return key == "$status" ? FormsBridge.StatusLabel(Js.Text(Previous(key)) ?? "") : Display(key, Changes?[key] is JsonObject ch ? ch["from"] : Original[key]);
+            return key == "$status" ? FormsBridge.StatusLabel(Js.Text(Previous(key)) ?? "") : Display(key, Changes?[key] is JsonObject ch ? ch["from"] : Original[key], reading);
         }
         return p switch
         {
-            "$number" => Record.Number ?? "",
+            "$number" => Ltr(Record.Number ?? "", reading),
             "$title" => Record.Title ?? "",
             "$status" => FormsBridge.StatusLabel(Status),
             "$form" => Form.Title,
@@ -347,7 +354,7 @@ public sealed partial class RuleContext
             "$comment" => CommentBody is { Length: > 500 } c ? c[..500] + "…" : CommentBody ?? "",
             // a text people read: fields hidden from anyone are left out, as their values are
             "$changed" => string.Join("، ", ChangedKeys.Where(k => k == "$status" || !HiddenForSome(k)).Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
-            _ => Display(p, Data[p]),
+            _ => Display(p, Data[p], reading),
         };
     }
 
@@ -361,11 +368,11 @@ public sealed partial class RuleContext
         return FormsBridge.Display(f, v);
     }
 
-    private string Display(string key, JsonNode? v)
+    private string Display(string key, JsonNode? v, bool reading)
     {
         if (Field(key) is not { } f || HiddenForSome(key) || FormsBridge.Empty(v)) return "";
-        if (SensitiveDef(key) is { } sf) return Js.Text(FormsBridge.Mask(sf, v)) ?? "";
-        if (Invisible(f)) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        if (SensitiveDef(key) is { } sf) return Ltr(Js.Text(FormsBridge.Mask(sf, v)) ?? "", reading);
+        if (Invisible(f)) return Ltr(Js.Text(FormsBridge.Mask(f, v)) ?? "", reading);
         return FormsBridge.Display(f, v);
     }
 
