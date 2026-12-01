@@ -1,9 +1,10 @@
 // Pages of the process module as people see them: case numbers, labels and filters. Run: npx vitest run src/modules/process
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TaskListItem } from "./api";
+import { CasesPage } from "./CasesPage";
 import { KartablePage } from "./KartablePage";
 import { CaseNumber, ltrText } from "./shared";
-import { fakeApi, renderRoutes, waitFor } from "./testing";
+import { click, fakeApi, renderRoutes, waitFor } from "./testing";
 
 vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
 
@@ -39,6 +40,27 @@ describe("case numbers in Persian text", () => {
     await waitFor(() => page.div.textContent!.includes("تأیید مدیر مستقیم"), "the kartable rows");
     const bdi = [...page.div.querySelectorAll("bdi")].find((b) => b.textContent === "1405-00001");
     expect(bdi?.getAttribute("dir")).toBe("ltr");
+    await page.unmount();
+  }, 30_000);
+});
+
+describe("«پرونده‌ها» filters", () => {
+  it("clearing the status filter lists cases of every status (and stays cleared)", async () => {
+    const calls = fakeApi({
+      "GET /instances": () => ({ items: [], total: 0, page: 1, pageSize: 30 }),
+      "GET /processes": () => [],
+      "GET /processes/startable": () => [],
+    });
+    const lastStatus = () => calls.filter((c) => c.path === "/instances").at(-1)?.query.get("status");
+    const page = await renderRoutes([{ path: "/cases", element: <CasesPage /> }], "/cases?scope=all");
+    await waitFor(() => calls.some((c) => c.path === "/instances"), "the list request");
+    expect(lastStatus()).toBe("active,suspended"); // the default: cases in progress
+
+    const statusSelect = [...page.div.querySelectorAll(".ant-select")].find((s) => s.textContent!.includes("در جریان"))!;
+    await click(statusSelect.querySelector<HTMLElement>(".ant-select-clear")!);
+    await waitFor(() => page.router.state.location.search.includes("status=all"), "the cleared filter in the address");
+    await waitFor(() => lastStatus() === null, "a request without a status filter");
+    expect(statusSelect.textContent).not.toContain("در جریان");
     await page.unmount();
   }, 30_000);
 });
