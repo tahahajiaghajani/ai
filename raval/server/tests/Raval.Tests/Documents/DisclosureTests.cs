@@ -55,4 +55,54 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
             Assert.Contains(Item("نمونه.txt")["outcome"].S(), new[] { "created", "versioned" });
         }
     }
+
+    [DbFact]
+    public async Task StoredAnswersDropWhatThePersonCanNoLongerRead()
+    {
+        var (admin, ws) = await Setup("conv");
+        var lib = await Library(admin, ws, "circulars");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("conv_reader");
+        await Grant(admin, libSec, readerId, Read);
+        var secret = await ClosedFolder(admin, lib, "محرمانه");
+        var rates = await UploadId(admin, lib, "بخشنامه نرخ سود.txt", "ماده ۱ - نرخ سود سپرده کوتاه مدت عادی پنج درصد در سال است.");
+        await UploadId(admin, lib, "اطلاعیه سپرده.txt", "نرخ سود سپرده بلندمدت یک ساله بیست درصد است و ماهانه پرداخت می‌شود.");
+        await WaitJobs(app);
+
+        // without a model the answer is the passages' excerpts (search mode), then a model answers a second question
+        app.Ai.Available = false;
+        JsonNode first;
+        try { first = Final(await Sse(reader, "/api/rag/ask", new { question = "نرخ سود سپرده کوتاه مدت عادی چند درصد است؟", workspaceId = ws })); }
+        finally { app.Ai.Available = true; }
+        Assert.Equal("search", first["mode"].S());
+        var conv = first["conversationId"].G();
+        app.Ai.Responder = _ => "نرخ سود سپرده کوتاه مدت عادی پنج درصد است [1].";
+        Assert.Equal("ai", Final(await Sse(reader, "/api/rag/ask", new { question = "سود سپرده کوتاه مدت عادی چقدر است؟", conversationId = conv }))["mode"].S());
+        app.Ai.Responder = null;
+        var before = (await reader.GetJson($"/api/rag/conversations/{conv}"))["messages"]!.AsArray();
+        Assert.Contains("پنج درصد", before[1]!["content"].S());
+        Assert.Contains("پنج درصد", before[3]!["content"].S());
+
+        // the circular moves into a folder the reader cannot open
+        await admin.PostJson($"/api/documents/{rates}/move", new { folderId = secret });
+        var after = (await reader.GetJson($"/api/rag/conversations/{conv}"))["messages"]!.AsArray();
+        var search = after[1]!;
+        Assert.True(search["hiddenCitations"]!.GetValue<int>() >= 1);
+        Assert.DoesNotContain("پنج درصد", search["content"].S());
+        Assert.DoesNotContain("بخشنامه نرخ سود", search["content"].S());
+        Assert.All(search["citations"]!.AsArray(), c => Assert.NotEqual(rates, c!["documentId"].G()));
+        var answer = after[3]!;
+        Assert.DoesNotContain("پنج درصد", answer["content"].S());
+        Assert.True(answer["contentHidden"]!.GetValue<bool>());
+        Assert.Null(answer["passages"]);
+        Assert.Contains("پنج درصد", (await admin.GetJson($"/api/documents/{rates}/content"))["chunks"]![0]!["content"].S());
+
+        // a follow-up does not hand the hidden text back to the model either
+        var n = app.Ai.Requests.Count;
+        app.Ai.Responder = _ => "نرخ سپرده بلندمدت بیست درصد است [1].";
+        Final(await Sse(reader, "/api/rag/ask", new { question = "و سود سپرده بلندمدت یک ساله؟", conversationId = conv }));
+        app.Ai.Responder = null;
+        Assert.True(app.Ai.Requests.Count > n);
+        Assert.All(app.Ai.Requests.Skip(n), r => Assert.DoesNotContain(r.Messages, m => m.Content.Contains("پنج درصد")));
+    }
 }

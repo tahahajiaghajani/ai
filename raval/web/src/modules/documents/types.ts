@@ -160,6 +160,8 @@ export interface ChatMessage {
   feedback?: number | null;
   createdAt?: string;
   hiddenCitations?: number;
+  /** the answer drew on a document the person can no longer read: its text is withheld */
+  contentHidden?: boolean;
 }
 
 export interface Conversation {
