@@ -439,6 +439,11 @@ const fromMs = (ms: number): Day => { const t = new Date(ms); return { y: t.getU
 const addDays = (d: Day, days: number) => fromMs(dayMs(d) + days * 86400000);
 const iso = (d: Day) => `${pad(d.y, 4)}-${pad(d.m)}-${pad(d.d)}`;
 const instant = (ms: number) => new Date(ms).toISOString().slice(0, 19) + "Z";
+/** A written instant within the years dates may name, in UTC (as the formatter writes it back), else null. */
+const boundedInstant = (ms: number): string | null => {
+  const y = new Date(ms).getUTCFullYear();
+  return y >= 1700 && y <= 2999 ? instant(ms) : null;
+};
 /** Tehran midnight of a day as a UTC instant. */
 const dayStart = (d: Day) => instant(fromTehran(dayMs(d)));
 const daysSinceSaturday = (d: Day) => (new Date(dayMs(d)).getUTCDay() + 1) % 7;
@@ -500,7 +505,7 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
     const d = validDate(+m[1], +m[2], +m[3]);
     const hh = +m[4], mm = +m[5], ss = m[6] ? +m[6] : 0;
     if (!d || hh > 23 || mm > 59 || ss > 59) return { day: null, instant: null };
-    return { day: null, instant: instant(fromTehran(dayMs(d) + ((hh * 60 + mm) * 60 + ss) * 1000)) };
+    return { day: null, instant: boundedInstant(fromTehran(dayMs(d) + ((hh * 60 + mm) * 60 + ss) * 1000)) };
   }
   m = ZONED_RX.exec(s);
   if (m) {
@@ -513,7 +518,7 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
       const z = zone.replace(":", "");
       offset = (parseInt(z.slice(1, 3), 10) * 60 + parseInt(z.slice(3, 5), 10)) * (z[0] === "-" ? -1 : 1);
     }
-    return { day: null, instant: instant(Date.UTC(y, mo - 1, d, hh, mm, ss) - offset * 60000) };
+    return { day: null, instant: boundedInstant(Date.UTC(y, mo - 1, d, hh, mm, ss) - offset * 60000) };
   }
   return { day: null, instant: null };
 }
@@ -1027,6 +1032,10 @@ class Parser {
       if (op === "!=") return bare(f.key, "notEmpty");
       return opError();
     }
+    // a quoted text of spaces only is no value: = « » is IS EMPTY for fields of text, options, people, groups and units
+    // (never an option or a name to look up)
+    if (v.kind === "str" && v.quoted && (op === "=" || op === "!=") && !["number", "date", "datetime", "bool"].includes(fam) && trimSpace(v.text).length === 0)
+      return bare(f.key, op === "=" ? "empty" : "notEmpty");
     if (v.kind === "ref") return refLeaf(f.key, jop, v.text);
     if (v.kind === "func" && v.name === "") return {};
     if (v.kind === "func" && !["date", "datetime", "user", "users", "group", "unit"].includes(fam))
@@ -1412,7 +1421,8 @@ function writtenDay(day: Day): string {
 
 /** An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped), as that day. */
 function midnightDay(s: string): string | null {
-  const { instant: at } = dateText(s);
+  // the parser's own instants as they are (the start of 1700-01-01 in Tehran is in 1699), others through dateText
+  const at = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/.test(s) ? s : dateText(s).instant;
   if (at === null) return null;
   const ms = Date.parse(at);
   const day = fromMs(ms + tehranOffset(ms) * 60000);

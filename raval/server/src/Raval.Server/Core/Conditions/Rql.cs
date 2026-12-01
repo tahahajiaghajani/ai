@@ -701,6 +701,11 @@ public static class Rql
 
     private static string Instant(DateTime utc) => utc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
+    private static readonly Regex CanonicalInstantRx = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", RegexOptions.CultureInvariant);
+
+    /// <summary>A written instant within the years dates may name, in UTC (as the formatter writes it back), else null.</summary>
+    private static string? BoundedInstant(DateTime utc) => utc.Year is >= 1700 and <= 2999 ? Instant(utc) : null;
+
     private static Day TodayOf(DateTime nowUtc)
     {
         var t = Jalali.ToTehran(nowUtc);
@@ -727,7 +732,7 @@ public static class Rql
             var d = ValidDate(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value));
             int hh = int.Parse(m.Groups[4].Value), mm = int.Parse(m.Groups[5].Value), ss = m.Groups[6].Success ? int.Parse(m.Groups[6].Value) : 0;
             if (d is null || hh > 23 || mm > 59 || ss > 59) return (null, null);
-            return (null, Instant(Jalali.FromTehran(d.Value.Date.AddHours(hh).AddMinutes(mm).AddSeconds(ss))));
+            return (null, BoundedInstant(Jalali.FromTehran(d.Value.Date.AddHours(hh).AddMinutes(mm).AddSeconds(ss))));
         }
         m = ZonedRx.Match(s);
         if (m.Success)
@@ -742,7 +747,7 @@ public static class Rql
                 var z = zone.Replace(":", "");
                 offset = (int.Parse(z.Substring(1, 2)) * 60 + int.Parse(z.Substring(3, 2))) * (z[0] == '-' ? -1 : 1);
             }
-            return (null, Instant(new DateTime(y, mo, d, hh, mm, ss, DateTimeKind.Utc).AddMinutes(-offset)));
+            return (null, BoundedInstant(new DateTime(y, mo, d, hh, mm, ss, DateTimeKind.Utc).AddMinutes(-offset)));
         }
         return (null, null);
     }
@@ -1350,6 +1355,10 @@ public static class Rql
                 if (op == "!=") return Bare(f.Key, "notEmpty");
                 return OpError();
             }
+            // a quoted text of spaces only is no value: = « » is IS EMPTY for fields of text, options, people, groups and units
+            // (never an option or a name to look up)
+            if (v.Kind == VK.Str && v.Quoted && op is "=" or "!=" && fam is not ("number" or "date" or "datetime" or "bool") && TrimSpace(v.Text).Length == 0)
+                return Bare(f.Key, op == "=" ? "empty" : "notEmpty");
             if (v.Kind == VK.Ref) return RefLeaf(f.Key, jop, v.Text);
             if (v.Kind == VK.Func && v.Name == "") return new JsonObject();
             if (v.Kind == VK.Func && fam is not ("date" or "datetime" or "user" or "users" or "group" or "unit"))
@@ -1874,7 +1883,8 @@ public static class Rql
         /// written as that day.</summary>
         private static string? MidnightDay(string s)
         {
-            var (_, instant) = DateText(s);
+            // the parser's own instants as they are (the start of 1700-01-01 in Tehran is in 1699), others through DateText
+            var instant = CanonicalInstantRx.IsMatch(s) ? s : DateText(s).Instant;
             if (instant is null || !DateTime.TryParseExact(instant, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var utc)) return null;
             var local = Jalali.ToTehran(utc);
