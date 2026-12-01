@@ -61,6 +61,15 @@ function Show-Logs {
         Write-Log "== $($f.FullName) (errors)"
         Get-Content $f.FullName -ErrorAction SilentlyContinue | Select-String -Pattern 'ERROR|error|failed|Exception|exit code' | Select-Object -Last 40 | ForEach-Object { Write-Log "   $_" }
     }
+    # what Windows recorded in the last half hour: services that did not start or ended (before a service could write
+    # a log of its own, e.g. raval.exe failing as RavalDB), recovery actions, crashes
+    $since = (Get-Date).AddMinutes(-30)
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -match [regex]::Escape($appService) } | Sort-Object TimeCreated | Select-Object -Last 30 |
+        ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -match 'PostgreSQL|Raval|\.NET Runtime|Application Error|Windows Error Reporting' } | Sort-Object TimeCreated | Select-Object -Last 30 |
+        ForEach-Object { Write-Log "Application $($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName) $($_.Id): $($_.Message)" }
     Save-Logs 'failure'
 }
 
