@@ -224,6 +224,43 @@ public class GroupsOrgTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     [DbFact]
+    public async Task SeparationOfDutiesCoversNestingAndRenewals()
+    {
+        await app.User("sd_admin", admin: true);
+        var admin = await app.Login("sd_admin");
+        var aliId = await app.User("sd_ali");
+        var entry = (await admin.PostJson("/api/admin/groups", new { name = "ثبت پرداخت (آزمون)" })).Str("id");
+        var approve = (await admin.PostJson("/api/admin/groups", new { name = "تأیید پرداخت (آزمون)" })).Str("id");
+        await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید", leftType = "group", leftId = entry, rightType = "group", rightId = approve, enforcement = "block" });
+        var team = (await admin.PostJson("/api/admin/groups", new { name = "تیم پرداخت (آزمون)" })).Str("id");
+        await admin.PostJson($"/api/admin/groups/{entry}/members", new { userIds = new[] { aliId } });
+        await admin.PostJson($"/api/admin/groups/{team}/members", new { userIds = new[] { aliId } });
+
+        // the direct way is blocked, and so is nesting a group Ali is in
+        Assert.Equal(409, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{approve}/members", new { userIds = new[] { aliId } }));
+        var nested = await admin.Send(HttpMethod.Post, $"/api/admin/groups/{approve}/children", new { groupId = team });
+        Assert.Equal(409, nested.Status);
+        Assert.Equal("sod_conflict", nested.Body.Str("code"));
+        Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_groups where parent_id = @approve::uuid)", new { approve }));
+
+        // an expired membership renewed after the other side was given
+        await app.Db.Exec("update iam.group_members set expires_at = now() - interval '1 minute' where group_id = @entry::uuid and user_id = @aliId", new { entry, aliId });
+        app.Get<AccessService>().InvalidatePrincipals(aliId);
+        await admin.PostJson($"/api/admin/groups/{approve}/members", new { userIds = new[] { aliId } });
+        Assert.Equal(409, await admin.Status(HttpMethod.Put, $"/api/admin/groups/{entry}/members/{aliId}", new { expiresAt = (DateTime?)null }));
+
+        // the same for a business role holding
+        var pay = (await admin.PostJson("/api/admin/org/roles", new { code = "sd_pay", name = "ثبت‌کنندهٔ پرداخت" })).Str("id");
+        var check = (await admin.PostJson("/api/admin/org/roles", new { code = "sd_check", name = "تأییدکنندهٔ پرداخت" })).Str("id");
+        await admin.PostJson("/api/admin/sod/rules", new { name = "دو سمت پرداخت", leftType = "role", leftId = pay, rightType = "role", rightId = check, enforcement = "block" });
+        var holding = (await admin.PostJson("/api/admin/org/holders", new { userId = aliId, roleId = pay, validTo = DateTime.UtcNow.AddDays(10) })).Str("id");
+        await app.Db.Exec("update iam.user_roles set valid_to = now() - interval '1 minute' where id = @holding::uuid", new { holding });
+        await admin.PostJson("/api/admin/org/holders", new { userId = aliId, roleId = check });
+        Assert.Equal(409, await admin.Status(HttpMethod.Put, $"/api/admin/org/holders/{holding}", new { validTo = (DateTime?)null }));
+        Assert.True(await app.Db.Scalar<bool>("select valid_to < now() from iam.user_roles where id = @holding::uuid", new { holding }));
+    }
+
+    [DbFact]
     public async Task EditingAUnitWithoutAttributesKeepsThem()
     {
         await app.User("oe_admin", admin: true);

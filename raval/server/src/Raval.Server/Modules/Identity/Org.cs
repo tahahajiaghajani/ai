@@ -296,10 +296,14 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
     public async Task UpdateHolder(UserContext who, Guid id, HolderUpdateInput input, CancellationToken ct)
     {
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
-        await access.DemandGrantable(who, "role", await HoldingRole(id, ct), ct);
+        var roleId = await HoldingRole(id, ct);
+        await access.DemandGrantable(who, "role", roleId, ct);
         Guid userId = default;
         await db.Tx(async (c, tx) =>
         {
+            // renewing or extending a holding is holding the role again: the same separation-of-duties check as assigning
+            var holder = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select user_id from iam.user_roles where id = @id for update", new { id }, ct)) ?? throw ApiException.NotFound();
+            if (validTo is null || validTo > DateTime.UtcNow) await sod.Enforce(who, holder, "role", roleId, tx, ct);
             userId = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("update iam.user_roles set valid_to = @validTo, note = @note where id = @id returning user_id",
                 new { id, validTo, note = IdentityText.Trim(input.Note) }, ct)) ?? throw ApiException.NotFound();
             await audit.Log(who, "org.role_holding_changed", "user", userId.ToString(), new { holding = id, validTo, input.Note }, tx: tx, ct: ct);

@@ -31,58 +31,80 @@ public sealed class SodService(Db db, AuditService audit, PrincipalDirectory dir
         public string? Description { get; set; }
     }
 
-    /// <summary>Rules the person would break by also holding <paramref name="type"/>/<paramref name="id"/> (a group brings its parent groups along).</summary>
-    public async Task<List<Conflict>> Check(Guid userId, string type, Guid id, NpgsqlTransaction? tx = null, CancellationToken ct = default)
-    {
-        var c = tx?.Connection;
-        async Task<IEnumerable<T>> Q<T>(string sql, object args) => c is not null
-            ? await c.QueryAsync<T>(tx!.Cmd(sql, args, ct))
-            : await db.Query<T>(sql, args, ct);
+    /// <summary>What holding <c>type</c>/<c>id</c> brings (a group brings its parent groups along) and the rules about it.</summary>
+    private sealed record Gain(HashSet<(string, Guid)> Gained, List<RuleRow> Rules);
 
+    private async Task<IEnumerable<T>> Q<T>(NpgsqlTransaction? tx, string sql, object args, CancellationToken ct) => tx?.Connection is { } c
+        ? await c.QueryAsync<T>(tx.Cmd(sql, args, ct))
+        : await db.Query<T>(sql, args, ct);
+
+    private async Task<Gain> Gains(string type, Guid id, NpgsqlTransaction? tx, CancellationToken ct)
+    {
         var gained = new HashSet<(string, Guid)> { (type, id) };
         if (type == "group")
-            foreach (var p in await Q<Guid>("""
+            foreach (var p in await Q<Guid>(tx, """
                 with recursive up(id) as (select @id::uuid union select gg.parent_id from iam.group_groups gg join up on gg.child_id = up.id)
                 select id from up
-                """, new { id }))
+                """, new { id }, ct))
                 gained.Add(("group", p));
         var ids = gained.Select(x => x.Item2).ToArray();
-        var rules = (await Q<RuleRow>("select * from iam.sod_rules where left_id = any(@ids) or right_id = any(@ids)", new { ids })).ToList();
-        if (rules.Count == 0) return [];
+        return new(gained, (await Q<RuleRow>(tx, "select * from iam.sod_rules where left_id = any(@ids) or right_id = any(@ids)", new { ids }, ct)).ToList());
+    }
 
-        var held = new HashSet<(string, Guid)>(gained);
-        foreach (var r in await Q<Guid>("select role_id from iam.user_roles where user_id = @userId and (valid_to is null or valid_to > now())", new { userId }))
+    private async Task<List<Conflict>> Conflicts(Guid userId, Gain gain, NpgsqlTransaction? tx, CancellationToken ct)
+    {
+        var held = new HashSet<(string, Guid)>(gain.Gained);
+        foreach (var r in await Q<Guid>(tx, "select role_id from iam.user_roles where user_id = @userId and (valid_to is null or valid_to > now())", new { userId }, ct))
             held.Add(("role", r));
-        foreach (var g in await Q<Guid>("""
+        foreach (var g in await Q<Guid>(tx, """
             with recursive m(id) as (
               select gm.group_id from iam.group_members gm join iam.groups g on g.id = gm.group_id and g.deleted_at is null
               where gm.user_id = @userId and (gm.expires_at is null or gm.expires_at > now())
               union select gg.parent_id from iam.group_groups gg join m on gg.child_id = m.id)
             select id from m
-            """, new { userId }))
+            """, new { userId }, ct))
             held.Add(("group", g));
 
         var result = new List<Conflict>();
-        foreach (var r in rules)
+        foreach (var r in gain.Rules)
         {
             var left = (r.LeftType, r.LeftId);
             var right = (r.RightType, r.RightId);
-            if ((gained.Contains(left) && held.Contains(right)) || (gained.Contains(right) && held.Contains(left)))
+            if ((gain.Gained.Contains(left) && held.Contains(right)) || (gain.Gained.Contains(right) && held.Contains(left)))
                 result.Add(new Conflict(r.Id, r.Name, r.Enforcement, r.Description));
         }
         return result;
     }
 
-    /// <summary>Throws 409 for a blocking rule; records a warning in the audit log for a warning rule.</summary>
-    public async Task Enforce(UserContext who, Guid userId, string type, Guid id, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    /// <summary>Rules the person would break by also holding <paramref name="type"/>/<paramref name="id"/> (a group brings its parent groups along).</summary>
+    public async Task<List<Conflict>> Check(Guid userId, string type, Guid id, NpgsqlTransaction? tx = null, CancellationToken ct = default)
     {
-        var conflicts = await Check(userId, type, id, tx, ct);
-        var block = conflicts.FirstOrDefault(c => c.Enforcement == "block");
-        if (block is not null)
-            throw new ApiException(409, "sod_conflict", $"تفکیک وظایف: این کار قاعدهٔ «{block.Name}» را نقض می‌کند.{(block.Description is { Length: > 0 } d ? " " + d : "")}")
-            { Extra = new { rule = block.RuleId } };
-        foreach (var w in conflicts)
-            await audit.Log(who, "sod.warning", "user", userId.ToString(), new { rule = w.RuleId, w.Name, type, id }, tx: tx, ct: ct);
+        var gain = await Gains(type, id, tx, ct);
+        return gain.Rules.Count == 0 ? [] : await Conflicts(userId, gain, tx, ct);
+    }
+
+    /// <summary>Throws 409 for a blocking rule; records a warning in the audit log for a warning rule.</summary>
+    public Task Enforce(UserContext who, Guid userId, string type, Guid id, NpgsqlTransaction? tx = null, CancellationToken ct = default) =>
+        EnforceMany(who, [userId], type, id, tx, ct);
+
+    /// <summary>
+    /// <see cref="Enforce"/> for several people who gain the same group or role at once: nesting a group makes every
+    /// member of the child a member of the parent, and renewing an expired membership or holding counts as gaining it.
+    /// </summary>
+    public async Task EnforceMany(UserContext who, IEnumerable<Guid> userIds, string type, Guid id, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        var gain = await Gains(type, id, tx, ct);
+        if (gain.Rules.Count == 0) return;
+        foreach (var userId in userIds)
+        {
+            var conflicts = await Conflicts(userId, gain, tx, ct);
+            var block = conflicts.FirstOrDefault(c => c.Enforcement == "block");
+            if (block is not null)
+                throw new ApiException(409, "sod_conflict", $"تفکیک وظایف: این کار قاعدهٔ «{block.Name}» را نقض می‌کند.{(block.Description is { Length: > 0 } d ? " " + d : "")}")
+                { Extra = new { rule = block.RuleId, user = userId } };
+            foreach (var w in conflicts)
+                await audit.Log(who, "sod.warning", "user", userId.ToString(), new { rule = w.RuleId, w.Name, type, id }, tx: tx, ct: ct);
+        }
     }
 
     /// <summary>People who currently hold both sides of a rule.</summary>

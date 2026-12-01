@@ -295,6 +295,8 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         await access.DemandGrantable(who, "group", id, ct);
         await db.Tx(async (c, tx) =>
         {
+            // renewing or extending a membership is holding the group again: the same separation-of-duties check as adding
+            if (expires is null || expires > DateTime.UtcNow) await sod.Enforce(who, userId, "group", id, tx, ct);
             var n = await c.ExecuteAsync(tx.Cmd("update iam.group_members set expires_at = @expires where group_id = @id and user_id = @userId", new { id, userId, expires }, ct));
             if (n == 0) throw ApiException.NotFound("این کاربر عضو گروه نیست.");
             await audit.Log(who, "group.member_changed", "group", id.ToString(), new { user = userId, expiresAt = expires }, tx: tx, ct: ct);
@@ -333,6 +335,8 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
                 select exists(select 1 from d where id = @parentId)
                 """, new { childId, parentId }, ct));
             if (cycle) throw ApiException.BadRequest($"«{parent.Name}» خودش زیرمجموعهٔ «{child.Name}» است؛ این کار حلقه می‌سازد.");
+            // separation of duties: each of the child's people now also holds the parent and the groups above it
+            await sod.EnforceMany(who, await directory.GroupMembers(childId, ct), "group", parentId, tx, ct);
             await c.ExecuteAsync(tx.Cmd("insert into iam.group_groups (parent_id, child_id) values (@parentId, @childId) on conflict do nothing", new { parentId, childId }, ct));
             await audit.Log(who, "group.child_added", "group", parentId.ToString(), new { parent = parent.Name, child = child.Name, childId }, tx: tx, ct: ct);
         }, ct);
