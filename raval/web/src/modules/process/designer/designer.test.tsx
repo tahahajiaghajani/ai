@@ -77,4 +77,21 @@ describe("process designer and the simple designer's draft", () => {
     expect(calls.find((c) => c.path === "/processes/p1/publish")!.body.xml).toBe(CHAIN);
     await page.unmount();
   }, 30_000);
+
+  it("the simple designer sends the field state each step shows («فقط خواندنی» unless changed)", async () => {
+    const calls = fakeApi({
+      "GET /processes/p1": () => process(START_END),
+      "GET /processes/reference": () => reference,
+      "POST /processes/simple": () => ({ xml: CHAIN }),
+    });
+    const page = await renderRoutes(routes, "/processes/p1/simple");
+    await waitFor(() => page.div.textContent!.includes("مرحلهٔ تازه"), "the simple designer");
+    expect(page.div.textContent).toContain("فقط خواندنی");
+    await click(button(page.div, "مرحلهٔ تازه"));
+    await click(button(page.div, "پیش‌نمایش"));
+    await waitFor(() => calls.some((c) => c.path === "/processes/simple"), "the chain request");
+    const steps = calls.find((c) => c.path === "/processes/simple")!.body.steps;
+    expect(steps.map((s: any) => s.defaultFieldState)).toEqual(["readonly", "readonly"]);
+    await page.unmount();
+  }, 30_000);
 });

@@ -22,6 +22,10 @@ interface Step {
   defaultFieldState?: string;
 }
 
+/** Approval steps show the requester's form read-only unless the designer says otherwise (the select shows this value). */
+const READONLY = "readonly";
+const newStep = (name: string, extra: Partial<Step> = {}): Step => ({ name, due: "P1D", defaultFieldState: READONLY, ...extra });
+
 export function SimpleDesigner() {
   const { id } = useParams();
   const nav = useNavigate();
@@ -31,7 +35,7 @@ export function SimpleDesigner() {
   const [name, setName] = useState<string>();
   const [startForm, setStartForm] = useState<string>();
   const [due, setDue] = useState<string>();
-  const [steps, setSteps] = useState<Step[]>([{ name: "تأیید مدیر مستقیم", assignment: { rule: "initiatorManager" }, due: "P1D" }]);
+  const [steps, setSteps] = useState<Step[]>([newStep("تأیید مدیر مستقیم", { assignment: { rule: "initiatorManager" } })]);
   const [preview, setPreview] = useState<string>();
   const [busy, setBusy] = useState(false);
 
@@ -48,7 +52,7 @@ export function SimpleDesigner() {
   const build = async () => {
     const r = await api.post<{ xml: string }>("/processes/simple", {
       name: name ?? p.name, key: p.key, due, startForm: startForm ? { key: startForm } : undefined,
-      steps: steps.map((s) => ({ ...s, form: startForm ? { key: startForm } : undefined })),
+      steps: steps.map((s) => ({ ...s, defaultFieldState: s.defaultFieldState ?? READONLY, form: startForm ? { key: startForm } : undefined })),
     });
     return r.xml;
   };
@@ -129,7 +133,7 @@ export function SimpleDesigner() {
                 <Row gutter={8}>
                   <Col span={12}>
                     <Form.Item label="فیلدهای فرم در این مرحله">
-                      <Select value={s.defaultFieldState ?? "readonly"} onChange={(defaultFieldState) => setStep(i, { defaultFieldState })}
+                      <Select value={s.defaultFieldState ?? READONLY} onChange={(defaultFieldState) => setStep(i, { defaultFieldState })}
                         options={[{ value: "readonly", label: "فقط خواندنی" }, { value: "editable", label: "قابل ویرایش" }]} />
                     </Form.Item>
                   </Col>
@@ -138,7 +142,7 @@ export function SimpleDesigner() {
               </Form>
             </Card>
           ))}
-          <Button icon={<PlusOutlined />} block style={{ marginTop: 12 }} onClick={() => setSteps([...steps, { name: "تأیید", due: "P1D" }])}>مرحلهٔ تازه</Button>
+          <Button icon={<PlusOutlined />} block style={{ marginTop: 12 }} onClick={() => setSteps([...steps, newStep("تأیید")])}>مرحلهٔ تازه</Button>
         </Col>
         <Col xs={24} lg={12}>
           <Card size="small" title="پیش‌نمایش نمودار">
