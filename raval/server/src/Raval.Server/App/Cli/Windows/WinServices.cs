@@ -174,6 +174,24 @@ internal static partial class WinServices
         Proc.Run(Sc, ["failureflag", name, "1"], log, new ProcOptions { Quiet = true, Check = false });
     }
 
+    /// <summary>Lets the account with service SID <paramref name="sid"/> query and start service <paramref name="name"/>:
+    /// Raval (NT SERVICE\Raval) starts RavalDB again when PostgreSQL ends, because pg_ctl then reports exit code 0 and
+    /// Windows' own recovery never applies (<see cref="DatabaseServiceWatch"/>). Idempotent.</summary>
+    public static void AllowStart(string name, string sid, InstallLog log)
+    {
+        var shown = Proc.Run(Sc, ["sdshow", name], null, new ProcOptions { Check = false, Timeout = TimeSpan.FromSeconds(30) });
+        // sc sdshow prints an empty line, then the descriptor ("D:(...)S:(...)", sometimes with an owner and group first)
+        var sddl = shown.Output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(l => l.Contains("D:", StringComparison.Ordinal) && l.Contains('('));
+        if (shown.ExitCode != 0 || sddl is null)
+        {
+            log.Warn($"the permissions of service {name} could not be read (sc sdshow, exit code {shown.ExitCode}): {name} is started again by Windows' recovery for the dependent service only");
+            return;
+        }
+        if (ServiceSddl.WithStart(sddl, sid) is not { } updated) return; // already granted
+        Proc.Run(Sc, ["sdset", name, updated], log, new ProcOptions { Quiet = true });
+        log.Info($"service {name} may be started by {sid} (the application service restarts it when PostgreSQL ends)");
+    }
+
     public static void Delete(string name, InstallLog log)
     {
         if (!Exists(name)) return;
@@ -183,5 +201,31 @@ internal static partial class WinServices
         while (Exists(name) && DateTime.UtcNow < until) Thread.Sleep(500);
         if (Exists(name)) log.Warn($"service {name} is marked for deletion: it disappears once the Services console (or another program holding it) is closed, or after a restart");
         else log.Info($"service {name} removed");
+    }
+}
+
+/// <summary>Security descriptors of services in SDDL (any operating system, so the edit is tested anywhere).</summary>
+internal static class ServiceSddl
+{
+    /// <summary>Query config and status, enumerate dependents, start, interrogate, user-defined control, read control:
+    /// enough to start a service and follow it, not to stop, reconfigure or delete it.</summary>
+    public const string StartRights = "CCLCSWRPLOCRRC";
+
+    /// <summary><paramref name="sddl"/> with an allow entry for <paramref name="sid"/> that includes starting the
+    /// service, or null when it already has one. The entry goes at the end of the DACL (before a SACL "S:").</summary>
+    public static string? WithStart(string sddl, string sid)
+    {
+        var dacl = sddl.IndexOf("D:", StringComparison.Ordinal);
+        if (dacl < 0) throw new FormatException($"no DACL in \"{sddl}\"");
+        var sacl = sddl.IndexOf(")S:", dacl, StringComparison.Ordinal);
+        var end = sacl >= 0 ? sacl + 1 : sddl.Length;
+        var entries = sddl[dacl..end];
+        foreach (var ace in entries.Split('(', StringSplitOptions.RemoveEmptyEntries).Select(a => a.TrimEnd(')')))
+        {
+            var parts = ace.Split(';');
+            if (parts.Length == 6 && parts[0] == "A" && string.Equals(parts[5], sid, StringComparison.OrdinalIgnoreCase) && parts[2].Contains("RP", StringComparison.Ordinal))
+                return null;
+        }
+        return sddl.Insert(end, $"(A;;{StartRights};;;{sid})");
     }
 }

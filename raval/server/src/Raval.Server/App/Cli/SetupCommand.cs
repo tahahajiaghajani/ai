@@ -609,6 +609,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         var appSid = ServiceSid.Of(_names.AppService);
         if (!WinAcl.Has(_dataDir, appSid, FileSystemRights.Modify, inherited: true))
             WinAcl.Grant(_dataDir, log, (appSid, "(OI)(CI)M"));
+        // the application starts the database service again when PostgreSQL ends (pg_ctl then reports a clean stop, so
+        // Windows' recovery for RavalDB never applies): DatabaseServiceWatch
+        WinServices.AllowStart(_names.DbService, appSid, log);
     }
 
     private void Integrate()
