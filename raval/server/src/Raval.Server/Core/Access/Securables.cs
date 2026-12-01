@@ -133,9 +133,14 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
         return endOfDay ? Persian.Jalali.FromTehran(v.Date.AddDays(1)).AddSeconds(-1) : Persian.Jalali.FromTehran(v.Date);
     }
 
+    /// <summary>Securable types that are items (one record, document, folder or case): what "share" may open up.
+    /// Containers (workspace, form, library, process, report, …) need ManagePermissions.</summary>
+    public static readonly IReadOnlySet<string> ItemTypes = new HashSet<string> { "record", "document", "folder", "instance" };
+
     public async Task<Guid> AddAssignment(UserContext who, Guid securableId, AssignmentInput input, CancellationToken ct = default)
     {
         who.Require();
+        var target = await access.Securable(securableId, ct) ?? throw ApiException.NotFound();
         var mine = await access.Effective(who, securableId, ct);
         var level = await db.One<(Guid Id, long Permissions, string Scope, string Code)>(
             "select id, permissions, scope, code from iam.permission_levels where id = @id", new { id = input.PermissionLevelId }, ct);
@@ -144,7 +149,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
         if (!CanManageAcl(mine, securableId))
         {
             // sharing: only allow, only levels within the person's own rights, only on items
-            if (!mine.Has(Perm.ShareItems) || input.Effect != "allow" || (levelPerms & ~mine) != Perm.None)
+            if (!mine.Has(Perm.ShareItems) || input.Effect != "allow" || (levelPerms & ~mine) != Perm.None || !ItemTypes.Contains(target.Type))
                 throw ApiException.Forbidden("برای این اشتراک‌گذاری دسترسی کافی ندارید.");
         }
         GuardRootLevel(who, securableId, mine, levelPerms);

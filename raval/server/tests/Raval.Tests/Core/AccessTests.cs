@@ -157,6 +157,40 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task SharingIsForItemsOnly()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var sysId = await app.CreateUser("share_sys", admin: true);
+        var editorId = await app.CreateUser("share_editor");
+        var sys = UserContext.For(new SessionUser(sysId, "share_sys", "sys", null, true, true, false, "t"));
+        var editor = UserContext.For(new SessionUser(editorId, "share_editor", "editor", null, false, true, false, "t"));
+        Guid ws = default, library = default, form = default, record = default, document = default;
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            ws = await securables.Create(tx, "workspace", null, "share-ws", sysId, null);
+            library = await securables.Create(tx, "library", ws, "share-lib", sysId, ws);
+            form = await securables.Create(tx, "form", ws, "share-form", sysId, ws);
+            record = await securables.Create(tx, "record", form, "share-record", sysId, ws);
+            document = await securables.Create(tx, "document", library, "share-doc", sysId, ws);
+        });
+        access.InvalidateSecurables();
+        // "edit" carries ShareItems but not ManagePermissions
+        await securables.AddAssignment(sys, ws, new AssignmentInput("user", editorId, BuiltinLevels.Edit.Id));
+
+        // containers: the workspace, a library, a form — sharing would hand out the whole container
+        foreach (var container in new[] { ws, library, form })
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(editor, container, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id)));
+            Assert.Equal(403, e.Status);
+        }
+        Assert.True((await access.Securable(library))!.Inherits);
+        // items: a record and a document may be shared within the person's own rights
+        await securables.AddAssignment(editor, record, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id));
+        await securables.AddAssignment(editor, document, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id));
+    }
+
+    [DbFact]
     public async Task DynamicGroupInsideAGroupGrantsThroughTheParent()
     {
         var securables = app.Services.GetRequiredService<Securables>();
