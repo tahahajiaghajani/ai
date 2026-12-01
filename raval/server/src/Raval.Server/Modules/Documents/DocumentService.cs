@@ -135,18 +135,21 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var ext = Path.GetExtension(name).ToLowerInvariant();
         if (lib.Parsed.AllowedExtensions.Count > 0 && !lib.Parsed.AllowedExtensions.Contains(ext))
             throw ApiException.BadRequest($"بارگذاری فایل «{ext}» در این کتابخانه مجاز نیست.", "type_not_allowed");
+        // whether a name is taken in a folder is told only to people who may add there (or replace a document they
+        // see): otherwise a zip upload would probe the names inside folders the person cannot open
+        var mayAdd = await access.Has(who, await docAccess.FolderSecurable(folderId, lib, ct), Perm.AddItems, ct);
         var existing = await db.One<DocumentRow>("""
             select * from docs.documents where library_id = @lib and folder_id is not distinct from @folderId and lower(name) = lower(@name) and deleted_at is null
             """, new { lib = lib.Id, folderId, name }, ct);
+        var visible = existing is not null && await docAccess.VisibleVersion(who, existing.Id, lib, ct: ct) is not null;
+        if (!mayAdd && !(o.Replace && visible)) throw ApiException.Forbidden("برای بارگذاری در اینجا دسترسی «افزودن» لازم است.");
         if (existing is not null)
         {
             if (!o.Replace) throw ApiException.Conflict($"سندی با نام «{name}» در این پوشه هست؛ برای نسخهٔ جدید «جایگزینی» را بزنید.", "exists");
-            if (await docAccess.VisibleVersion(who, existing.Id, lib, ct: ct) is null) throw ApiException.Conflict($"نام «{name}» در این پوشه استفاده شده است.", "exists");
+            if (!visible) throw ApiException.Conflict($"نام «{name}» در این پوشه استفاده شده است.", "exists");
             var v = await AddVersion(who, existing.Id, blob, o.Comment, o.Publish, null, false, ct);
             return new UploadItem(name, "versioned", existing.Id, v.Label, v.Status);
         }
-        var folderSec = await docAccess.FolderSecurable(folderId, lib, ct);
-        await access.Demand(who, folderSec, Perm.AddItems, ct, "برای بارگذاری در اینجا دسترسی «افزودن» لازم است.");
         var metadata = ValidateMetadata(lib.Parsed, o.Metadata, requireAll: false);
         var tags = CleanTags(o.Tags);
         var s = lib.Parsed;
