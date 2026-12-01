@@ -1,0 +1,365 @@
+using System.Text.Json.Nodes;
+using Raval.Core.Persian;
+using Raval.Modules.Reports;
+
+namespace Raval.Tests.Reports;
+
+/// <summary>Jalali periods and buckets, the Persian question parser, chart advice, narratives and schedules (no database).</summary>
+public class ReportPureTests
+{
+    // 1405/09/10 (Tuesday) 15:30 Tehran
+    private static readonly DateTime Now = Jalali.ToUtc(1405, 9, 10, 15, 30);
+
+    public static readonly DatasetDef Loan = FormDatasets.Build(new FormRow
+    {
+        Id = Guid.NewGuid(), Key = "loan", Title = "درخواست وام", Status = "published", WorkspaceId = Guid.NewGuid(), SecurableId = Guid.NewGuid(),
+        CurrentVersion = 1, Schema = ReportSeed.Schema, Settings = new JsonObject(),
+    }, null);
+
+    private static readonly Scope Full = new() { ViewSensitive = true };
+    private static readonly List<(DatasetDef Dataset, Scope Scope)> Catalog = [.. SystemDatasets.All.Select(d => (d, Full)), (Loan, Full)];
+
+    private static readonly Dictionary<string, IReadOnlyList<OptionDef>> Values = new()
+    {
+        ["assigneeUnit"] = [new("u-teh", "شعبه ونک"), new("u-isf", "شعبه اصفهان")],
+        ["orgUnit"] = [new("u-teh", "شعبه ونک"), new("u-isf", "شعبه اصفهان")],
+        ["assignee"] = [new("user-1", "علی رضایی"), new("user-2", "مریم احمدی")],
+    };
+
+    private static NlParse Parse(string q)
+    {
+        var c = NlParser.ChooseDataset(q, Catalog);
+        Assert.True(c is not null, $"no dataset for «{q}»");
+        var p = NlParser.Parse(q, c!.Value.Dataset, c.Value.Scope, Values, Now);
+        Assert.NotNull(p.Spec);
+        return p;
+    }
+
+    private static List<JsonObject> Leaves(QuerySpec s) => (s.Filters?["all"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+    private static JsonObject? Filter(QuerySpec s, string field) => Leaves(s).FirstOrDefault(f => f.Str("field") == field);
+
+    // ------------------------------------------------------------------------------------------ periods & buckets
+    [Fact]
+    public void JalaliPeriods()
+    {
+        var month = Periods.Resolve(new TimeRangeSpec { Preset = "this_month" }, Now)!;
+        Assert.Equal(Jalali.ToUtc(1405, 9, 1), month.From);
+        Assert.Equal(Jalali.ToUtc(1405, 10, 1), month.To);
+        Assert.Equal("ماه جاری (آذر ۱۴۰۵)", month.Label);
+        var prev = Periods.Previous(month, "previous_period");
+        Assert.Equal((Jalali.ToUtc(1405, 8, 1), Jalali.ToUtc(1405, 9, 1)), (prev.From, prev.To));
+        Assert.Equal("آبان ۱۴۰۵", prev.Label);
+        var lastYear = Periods.Previous(month, "previous_year");
+        Assert.Equal((Jalali.ToUtc(1404, 9, 1), Jalali.ToUtc(1404, 10, 1)), (lastYear.From, lastYear.To));
+
+        var year = Periods.Resolve(new TimeRangeSpec { Preset = "this_year" }, Now)!;
+        Assert.Equal((Jalali.ToUtc(1405, 1, 1), Jalali.ToUtc(1406, 1, 1)), (year.From, year.To));
+        Assert.Equal("سال ۱۴۰۴", Periods.Previous(year, "previous_period").Label);
+        var quarter = Periods.Resolve(new TimeRangeSpec { Preset = "this_quarter" }, Now)!;
+        Assert.Equal((Jalali.ToUtc(1405, 7, 1), Jalali.ToUtc(1405, 10, 1)), (quarter.From, quarter.To));
+        Assert.Contains("پاییز ۱۴۰۵", quarter.Label);
+        var lastQuarter = Periods.Resolve(new TimeRangeSpec { Preset = "last_quarter" }, Now)!;
+        Assert.Equal(Jalali.ToUtc(1405, 4, 1), lastQuarter.From);
+
+        // weeks start on Saturday: 1405/09/10 is a Tuesday, its week began on 1405/09/07
+        var week = Periods.Resolve(new TimeRangeSpec { Preset = "this_week" }, Now)!;
+        Assert.Equal(Jalali.ToUtc(1405, 9, 7), week.From);
+        Assert.Equal(Jalali.ToUtc(1405, 9, 14), week.To);
+        var days = Periods.Resolve(new TimeRangeSpec { Preset = "last_n", Last = 30, Unit = "day" }, Now)!;
+        Assert.Equal(Jalali.ToUtc(1405, 9, 11), days.To);
+        Assert.Equal(30, (days.To - days.From).TotalDays, 3);
+        var months = Periods.Resolve(new TimeRangeSpec { Last = 6, Unit = "month" }, Now)!;
+        Assert.Equal((Jalali.ToUtc(1405, 4, 1), Jalali.ToUtc(1405, 10, 1)), (months.From, months.To));
+        var spring = Periods.Resolve(new TimeRangeSpec { JalaliYear = 1405, JalaliQuarter = 1 }, Now)!;
+        Assert.Equal("بهار ۱۴۰۵", spring.Label);
+        var custom = Periods.Resolve(new TimeRangeSpec { Preset = "custom", From = "۱۴۰۵/۰۱/۰۱", To = "1405/03/31" }, Now)!;
+        Assert.Equal((Jalali.ToUtc(1405, 1, 1), Jalali.ToUtc(1405, 4, 1)), (custom.From, custom.To));
+        Assert.Equal("بهار ۱۴۰۵", custom.Label);
+        var iso = Periods.Resolve(new TimeRangeSpec { From = "2026-03-21", To = "2026-03-21" }, Now)!;
+        Assert.Equal(Jalali.ToUtc(1405, 1, 1), iso.From);
+        Assert.Null(Periods.Resolve(new TimeRangeSpec { Preset = "all" }, Now));
+    }
+
+    [Fact]
+    public void BucketKeysLabelsAndSequences()
+    {
+        var t = Jalali.ToUtc(1405, 9, 10, 10, 0);
+        Assert.Equal("1405-09-10", Buckets.KeyOf("day", t));
+        Assert.Equal("1405-09-07", Buckets.KeyOf("week", t));
+        Assert.Equal("1405-09", Buckets.KeyOf("jalali_month", t));
+        Assert.Equal("1405-Q3", Buckets.KeyOf("jalali_quarter", t));
+        Assert.Equal("آذر ۱۴۰۵", Buckets.KeyLabel("jalali_month", "1405-09"));
+        Assert.Equal("زمستان ۱۴۰۴", Buckets.KeyLabel("jalali_quarter", "1404-Q4"));
+        Assert.Equal("۱۴۰۵/۰۹/۱۰", Buckets.KeyLabel("day", "1405-09-10"));
+        Assert.Equal("شنبه", Buckets.KeyLabel("weekday", 0));
+        Assert.Equal("جمعه", Buckets.KeyLabel("weekday", 6));
+        Assert.Equal("ساعت ۹", Buckets.KeyLabel("hour", 9));
+        Assert.Equal("مهر", Buckets.KeyLabel("month_of_year", 7));
+        var seq = Buckets.Sequence("jalali_month", Jalali.ToUtc(1404, 11, 15), Jalali.ToUtc(1405, 2, 1));
+        Assert.Equal(["1404-11", "1404-12", "1405-01"], seq);
+        Assert.Equal(7, Buckets.Sequence("day", Jalali.ToUtc(1405, 9, 7), Jalali.ToUtc(1405, 9, 14)).Count);
+        Assert.Equal(Jalali.ToUtc(1405, 9, 7), Buckets.StartOf("week", "1405-09-07"));
+    }
+
+    // ------------------------------------------------------------------------------------------ Persian parser
+    [Fact]
+    public void ParserDatasetsMeasuresAndGroupings()
+    {
+        var p = Parse("تعداد پرونده‌ها به تفکیک وضعیت");
+        Assert.Equal("instances", p.Spec!.Dataset);
+        Assert.Equal("count", p.Spec.Measures.Single().Agg);
+        Assert.Equal("status", p.Spec.Dimensions.Single().Field);
+        Assert.True(p.Confidence >= 0.8, $"confidence {p.Confidence}");
+
+        p = Parse("میانگین مدت انجام کارها به تفکیک مرحله در سه ماه اخیر");
+        Assert.Equal("tasks", p.Spec!.Dataset);
+        Assert.Equal(("avg", "durationHours"), (p.Spec.Measures[0].Agg, p.Spec.Measures[0].Field));
+        Assert.Equal("step", p.Spec.Dimensions.Single().Field);
+        Assert.Equal(("last_n", 3, "month"), (p.Spec.TimeRange!.Preset, p.Spec.TimeRange.Last, p.Spec.TimeRange.Unit));
+
+        p = Parse("مجموع مبلغ وام‌های تأیید شده به تفکیک شعبه در سال ۱۴۰۴");
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal(("sum", "amount"), (p.Spec.Measures[0].Agg, p.Spec.Measures[0].Field));
+        Assert.Equal("branch", p.Spec.Dimensions.Single().Field);
+        Assert.Equal("approved", Filter(p.Spec, "decision")!["value"]!.ToString());
+        Assert.Equal(1404, p.Spec.TimeRange!.JalaliYear);
+
+        p = Parse("توزیع وام‌ها بر اساس نتیجه بررسی");
+        Assert.Equal("decision", p.Spec!.Dimensions.Single().Field);
+
+        p = Parse("تعداد اسناد به تفکیک کتابخانه");
+        Assert.Equal(("documents", "library"), (p.Spec!.Dataset, p.Spec.Dimensions.Single().Field));
+
+        p = Parse("تعداد کاربران فعال به تفکیک واحد");
+        Assert.Equal(("users", "orgUnit"), (p.Spec!.Dataset, p.Spec.Dimensions.Single().Field));
+        Assert.Equal("active", Filter(p.Spec, "status")!["value"]!.ToString());
+
+        p = Parse("تعداد وام‌ها به تفکیک نوع وام و شعبه به صورت انباشته");
+        Assert.Equal(["loanType", "branch"], p.Spec!.Dimensions.Select(d => d.Field));
+        Assert.Equal("stacked", p.Spec.Chart);
+        Assert.Empty(p.Unknown);
+
+        p = Parse("بیشترین مبلغ وام");
+        Assert.Equal(("max", "amount"), (p.Spec!.Measures[0].Agg, p.Spec.Measures[0].Field));
+        Assert.Empty(p.Spec.Dimensions);
+
+        p = Parse("میانگین مبلغ وام در هر شعبه به صورت ستونی");
+        Assert.Equal(("avg", "amount", "branch", "bar"), (p.Spec!.Measures[0].Agg, p.Spec.Measures[0].Field, p.Spec.Dimensions.Single().Field, p.Spec.Chart));
+    }
+
+    [Fact]
+    public void ParserTimeBucketsAndRanges()
+    {
+        var p = Parse("روند ماهانه پرونده‌های امسال");
+        Assert.Equal(("startedAt", "jalali_month"), (p.Spec!.Dimensions[0].Field, p.Spec.Dimensions[0].Bucket));
+        Assert.Equal("this_year", p.Spec.TimeRange!.Preset);
+
+        p = Parse("روند روزانه ثبت وام در ۳۰ روز اخیر");
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal("day", p.Spec.Dimensions[0].Bucket);
+        Assert.Equal((30, "day"), (p.Spec.TimeRange!.Last, p.Spec.TimeRange.Unit));
+
+        p = Parse("از ۱۴۰۵/۰۱/۰۱ تا ۱۴۰۵/۰۳/۳۱ تعداد وام‌ها به تفکیک ماه");
+        Assert.Equal("jalali_month", p.Spec!.Dimensions[0].Bucket);
+        var period = Periods.Resolve(p.Spec.TimeRange, Now)!;
+        Assert.Equal((Jalali.ToUtc(1405, 1, 1), Jalali.ToUtc(1405, 4, 1)), (period.From, period.To));
+
+        p = Parse("تعداد وام ها به تفکیک روزهای هفته");
+        Assert.Equal("weekday", p.Spec!.Dimensions[0].Bucket);
+
+        p = Parse("کارهای ایجادشده در خرداد");
+        Assert.Equal((1405, 3), (p.Spec!.TimeRange!.JalaliYear, p.Spec.TimeRange.JalaliMonth));
+        p = Parse("پرونده‌های زمستان");
+        Assert.Equal((1404, 4), (p.Spec!.TimeRange!.JalaliYear, p.Spec.TimeRange.JalaliQuarter));
+        p = Parse("تعداد کارهای ماه گذشته به صورت هفتگی");
+        Assert.Equal(("last_month", "week"), (p.Spec!.TimeRange!.Preset, p.Spec.Dimensions[0].Bucket));
+
+        p = Parse("مقایسه تعداد پرونده‌های این ماه با ماه قبل");
+        Assert.Equal(("this_month", "previous_period"), (p.Spec!.TimeRange!.Preset, p.Spec.Compare));
+        p = Parse("تعداد پرونده‌ها نسبت به سال قبل");
+        Assert.Equal("previous_year", p.Spec!.Compare);
+        Assert.NotNull(p.Spec.TimeRange);
+    }
+
+    [Fact]
+    public void ParserFiltersRankingAndChartWords()
+    {
+        var p = Parse("۱۰ همکار با بیشترین کار باز");
+        Assert.Equal("tasks", p.Spec!.Dataset);
+        Assert.Equal("assignee", p.Spec.Dimensions.Single().Field);
+        Assert.Equal("open", Filter(p.Spec, "status")!["value"]!.ToString());
+        Assert.Equal((10, "desc"), (p.Spec.Limit, p.Spec.Sort.Single().Dir));
+
+        p = Parse("۵ شعبه برتر از نظر مبلغ وام");
+        Assert.Equal(("sum", "amount", "branch"), (p.Spec!.Measures[0].Agg, p.Spec.Measures[0].Field, p.Spec.Dimensions.Single().Field));
+        Assert.Equal(5, p.Spec.Limit);
+
+        p = Parse("کارهای معوق من");
+        Assert.Equal("true", Filter(p.Spec!, "overdue")!["value"]!.ToJsonString());
+        Assert.Equal("isMe", Filter(p.Spec!, "assignee")!.Str("op"));
+
+        p = Parse("درصد کارهای معوق");
+        Assert.Equal(("avg", "overdue"), (p.Spec!.Measures.Single().Agg, p.Spec.Measures.Single().Field));
+        Assert.Null(Filter(p.Spec, "overdue"));
+        p = Parse("درصد کارهای انجام شده به موقع");
+        Assert.Equal(("avg", "slaMet"), (p.Spec!.Measures.Single().Agg, p.Spec.Measures.Single().Field));
+
+        p = Parse("وام‌های بیشتر از ۱۰۰ میلیون تومان");
+        var amount = Filter(p.Spec!, "amount")!;
+        Assert.Equal("gt", amount.Str("op"));
+        Assert.Equal(1_000_000_000m, (decimal)amount["value"]!.GetValue<decimal>());
+        p = Parse("وام‌های بین ۵۰ تا ۱۰۰ میلیون ریال");
+        Assert.Equal("between", Filter(p.Spec!, "amount")!.Str("op"));
+
+        p = Parse("تعداد درخواست‌های وام شعبه تهران در ماه گذشته");
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal("tehran", Filter(p.Spec, "branch")!["value"]!.ToString());
+        Assert.Equal("last_month", p.Spec.TimeRange!.Preset);
+        p = Parse("وام‌های غیر از تهران");
+        Assert.Equal("ne", Filter(p.Spec!, "branch")!.Str("op"));
+
+        p = Parse("کارهای باز بیش از ۳ روز");
+        Assert.Equal(("olderThanDays", "3"), (Filter(p.Spec!, "createdAt")!.Str("op"), Filter(p.Spec!, "createdAt")!["value"]!.ToJsonString()));
+        p = Parse("کارهایی که مدت انجام آنها بیش از ۲ روز بوده");
+        Assert.Equal(48m, Filter(p.Spec!, "durationHours")!["value"]!.GetValue<decimal>());
+
+        p = Parse("پرونده‌های واحد من که لغو شده‌اند");
+        Assert.Equal("inMyUnit", Filter(p.Spec!, "orgUnit")!.Str("op"));
+        Assert.Equal("cancelled", Filter(p.Spec!, "status")!["value"]!.ToString());
+
+        p = Parse("چه کسی بیشترین کار را انجام داده");
+        Assert.Equal(("tasks", "assignee", "desc"), (p.Spec!.Dataset, p.Spec.Dimensions.Single().Field, p.Spec.Sort.Single().Dir));
+
+        p = Parse("کارهای شعبه ونک");
+        Assert.Equal("u-teh", Filter(p.Spec!, "assigneeUnit")!["value"]!.ToString());
+        p = Parse("کارهای علی رضایی");
+        Assert.Equal("user-1", Filter(p.Spec!, "assignee")!["value"]!.ToString());
+
+        p = Parse("نمودار دایره‌ای وام‌ها بر اساس نوع وام");
+        Assert.Equal(("pie", "loanType"), (p.Spec!.Chart, p.Spec.Dimensions.Single().Field));
+        foreach (var (q, chart) in new[] { ("روند ماهانه پرونده‌ها به صورت خطی", "line"), ("نقشه حرارتی کارها بر اساس روز هفته و ساعت", "heatmap"),
+                     ("نمودار قیفی وضعیت پرونده‌ها", "funnel"), ("جدول محوری وام‌ها", "pivot"), ("نمودار راداری وام‌ها", "radar") })
+            Assert.Equal(chart, Parse(q).Spec!.Chart);
+        Assert.Null(NlParser.ChooseDataset("هوای فردا چطور است", Catalog));
+    }
+
+    [Fact]
+    public void NumberWordsAndDescriptions()
+    {
+        var p = Parse("وام‌های بالای دو میلیون و پانصد هزار ریال");
+        Assert.Equal(2_500_000m, Filter(p.Spec!, "amount")!["value"]!.GetValue<decimal>());
+        p = Parse("ده تای اول شعبه‌ها از نظر تعداد وام");
+        Assert.Equal(10, p.Spec!.Limit);
+        var text = NlService.Describe(Loan, Parse("مجموع مبلغ وام‌های تأیید شده به تفکیک شعبه در سال ۱۴۰۴").Spec!);
+        Assert.Contains("مجموع مبلغ وام", text);
+        Assert.Contains("به تفکیک شعبه", text);
+        Assert.Contains("سال ۱۴۰۴", text);
+        Assert.Contains("نتیجه بررسی: تأیید شده", text);
+    }
+
+    // ------------------------------------------------------------------------------------------ charts & narratives
+    private static QueryResult Result(string? bucket, (string Key, string Label, double Value)[] rows, string agg = "count", string? format = "integer", double? total = null)
+    {
+        var cols = new List<ResultColumn>();
+        if (bucket != "none") cols.Add(new ResultColumn { Key = "d0", Label = "گروه", Role = "dimension", Bucket = bucket });
+        cols.Add(new ResultColumn { Key = "m0", Label = "تعداد درخواست", Role = "measure", Agg = agg, Format = format, Type = "number" });
+        var r = new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", Columns = cols,
+            Rows = rows.Select(x => new JsonObject { ["d0"] = x.Key, ["d0Label"] = x.Label, ["m0"] = x.Value }).ToList(),
+            AsOf = Now,
+        };
+        r.Totals = new JsonObject { ["m0"] = total ?? rows.Sum(x => x.Value) };
+        return r;
+    }
+
+    [Fact]
+    public void ChartAdvice()
+    {
+        var spec = new QuerySpec { Dataset = "x", Measures = [new()] };
+        Assert.Equal("kpi", ChartAdvisor.Recommend(spec, Result("none", [("", "", 5)])).Type);
+        var cats = Result(null, [("a", "الف", 10), ("b", "ب", 5), ("c", "ج", 3)]);
+        Assert.Equal("donut", ChartAdvisor.Recommend(spec, cats).Type);
+        var many = Result(null, Enumerable.Range(0, 10).Select(i => ($"k{i}", $"گروه {i}", (double)i)).ToArray());
+        Assert.Equal("bar", ChartAdvisor.Recommend(spec, many).Type);
+        var days = Result("day", Enumerable.Range(0, 90).Select(i => ($"d{i}", $"روز {i}", (double)i)).ToArray());
+        Assert.Equal("calendar", ChartAdvisor.Recommend(spec, days).Type);
+        var months = Result("jalali_month", Enumerable.Range(1, 12).Select(i => ($"1405-{i:00}", $"ماه {i}", (double)i)).ToArray());
+        Assert.Equal("bar", ChartAdvisor.Recommend(spec, months).Type);
+        Assert.Equal("line", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "line" }, months).Type);
+        Assert.Contains("line", ChartAdvisor.Recommend(spec, months).Alternatives);
+        // a requested chart that cannot show the data is ignored
+        Assert.NotEqual("heatmap", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "heatmap" }, cats).Type);
+    }
+
+    [Fact]
+    public void NarrativesStateTheNumbersOfTheData()
+    {
+        var cats = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]);
+        var facts = Narrative.Facts(cats, new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "branch" }] });
+        Assert.Contains(facts, f => f.Kind == "total" && f.Text.Contains("۱٬۰۰۰"));
+        Assert.Contains(facts, f => f.Kind == "max" && f.Text.Contains("«تهران»") && f.Text.Contains("۴۵٪"));
+        Assert.Contains(facts, f => f.Kind == "min" && f.Text.Contains("«شیراز»"));
+        Assert.Contains(facts, f => f.Kind == "concentration" && f.Text.Contains("۹۰٪"));
+
+        var growth = Result("jalali_month", Enumerable.Range(1, 8).Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), 100.0 + i * 20)).ToArray());
+        var gf = Narrative.Facts(growth, new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.Contains(gf, f => f.Kind == "trend" && f.Text.Contains("افزایشی"));
+        Assert.Contains(gf, f => f.Kind == "change" && f.Text.Contains("از ۱۲۰ در فروردین ۱۴۰۵") && f.Text.Contains("۲۶۰"));
+
+        // polished text is accepted only with the facts' numbers
+        Assert.True(Narrative.Verify("بیشترین درخواست‌ها از تهران بوده (۴۵٪ از ۱٬۰۰۰ مورد).", facts));
+        Assert.False(Narrative.Verify("تهران ۵۲٪ درخواست‌ها را دارد.", facts));
+        Assert.False(Narrative.Verify("حدود ۱۲۰۰ درخواست ثبت شد.", facts));
+    }
+
+    [Fact]
+    public void NarrativesLeaveOutPartialPeriodsAndReadRankingsAsCategories()
+    {
+        var spec = new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] };
+        // rows in any order; Azar 1405 (the current month, Now = 10 Azar) is not over
+        (string, string, double)[] months = [.. new[] { 3, 4, 5, 6, 7, 8, 9 }.Reverse().Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), i == 9 ? 12.0 : 100.0 + i * 10))];
+        var facts = Narrative.Facts(Result("jalali_month", months), spec);
+        Assert.Contains(facts, f => f.Kind == "partial" && f.Text.StartsWith("آذر ۱۴۰۵ هنوز تمام نشده است (۱۲ تا امروز)", StringComparison.Ordinal));
+        Assert.Contains(facts, f => f.Kind == "change" && f.Text.Contains("از ۱۳۰ در خرداد ۱۴۰۵") && f.Text.Contains("۱۸۰ در آبان ۱۴۰۵"));
+        Assert.Contains(facts, f => f.Kind == "trend" && f.Text.Contains("افزایشی"));
+        Assert.DoesNotContain(facts, f => f.Text.Contains("کاهش"));
+
+        // «the 3 busiest days»: a time dimension sorted by the measure is a ranking, not a trend
+        var ranked = new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "day" }], Sort = [new SortSpec { By = "m0", Dir = "desc" }], Limit = 3 };
+        var days = Result("day", [("1405-08-20", "۲۰ آبان ۱۴۰۵", 30), ("1405-08-03", "۳ آبان ۱۴۰۵", 25), ("1405-08-11", "۱۱ آبان ۱۴۰۵", 21)]);
+        var rf = Narrative.Facts(days, ranked);
+        Assert.Contains(rf, f => f.Kind == "max" && f.Text.Contains("«۲۰ آبان ۱۴۰۵»"));
+        Assert.DoesNotContain(rf, f => f.Kind is "trend" or "change" or "last");
+    }
+
+    [Fact]
+    public async Task PolishFallsBackWhenTheModelInventsNumbers()
+    {
+        var cats = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 250)]);
+        var facts = Narrative.Facts(cats, new QuerySpec { Dataset = "x", Measures = [new()] });
+        var ai = new Infrastructure.FakeAiGateway { Responder = _ => "تهران با ۴۷٪ در صدر است." };
+        var bad = await Narrative.Polish(ai, new Raval.Core.Ai.AiCaller(null, "t"), "عنوان", facts, CancellationToken.None);
+        Assert.False(bad.Polished);
+        Assert.Equal(Narrative.Text(facts), bad.Text);
+        ai.Responder = _ => "در مجموع ۱٬۰۰۰ درخواست ثبت شده و تهران با ۴۵٪ بیشترین سهم را دارد.";
+        var good = await Narrative.Polish(ai, new Raval.Core.Ai.AiCaller(null, "t"), "عنوان", facts, CancellationToken.None);
+        Assert.True(good.Polished);
+        ai.Available = false;
+        Assert.False((await Narrative.Polish(ai, new Raval.Core.Ai.AiCaller(null, "t"), "عنوان", facts, CancellationToken.None)).Polished);
+    }
+
+    [Fact]
+    public void SchedulesAreJalaliFriendly()
+    {
+        var weekly = JsonNode.Parse("""{"every":"week","at":"08:00","weekday":0}""")!.AsObject();
+        Assert.Equal(Jalali.ToUtc(1405, 9, 14, 8, 0), ScheduleCalc.Next(weekly, Now)); // next Saturday
+        Assert.Equal("هر هفته شنبه ساعت ۰۸:۰۰", ScheduleCalc.Describe(weekly));
+        var daily = JsonNode.Parse("""{"every":"day","at":"07:30"}""")!.AsObject();
+        Assert.Equal(Jalali.ToUtc(1405, 9, 11, 7, 30), ScheduleCalc.Next(daily, Now));
+        var monthly = JsonNode.Parse("""{"every":"month","at":"09:00","jalaliDay":31}""")!.AsObject();
+        // Azar has 30 days: the 31st is clamped to the month's last day
+        Assert.Equal(Jalali.ToUtc(1405, 9, 30, 9, 0), ScheduleCalc.Next(monthly, Now));
+        Assert.Throws<Raval.Core.Http.ApiException>(() => ScheduleCalc.Next(JsonNode.Parse("""{"every":"hourly"}""")!.AsObject(), Now));
+    }
+}

@@ -1,0 +1,423 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json.Nodes;
+using Raval.Core.Ai;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Core.Settings;
+
+namespace Raval.Modules.Reports;
+
+/// <summary>The answer to a natural-language question: the spec, how it was understood, and the report itself.</summary>
+public sealed record NlAnswer(
+    bool Ok, string Question, string Source, double Confidence, QuerySpec? Spec, string? Understood, List<string> Unknown, List<string> Notes,
+    QueryResult? Result, ChartChoice? Chart, NarrativeResult? Narrative, string? Error, List<string>? Suggestions);
+
+/// <summary>
+/// Persian question → report. With a model: a JSON schema built from the person's catalogue (dataset and field
+/// enums) constrains the answer, which is validated like any spec; without one (or when it fails) the
+/// rule-based parser answers. Sensitive fields are never described to the model and record values are never
+/// sent to it. The report runs under the person's row security; numbers come only from the database.
+/// </summary>
+public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway ai, SettingsService settings, Db db, ILogger<NlService> log)
+{
+    private static readonly ConcurrentDictionary<string, (DateTime At, List<OptionDef> Items)> Directory = new();
+    private static readonly TimeSpan DirectoryTtl = TimeSpan.FromMinutes(5);
+
+    public async Task<NlAnswer> Ask(ScopeContext sc, string? question, string? datasetHint, bool useAi, CancellationToken ct)
+    {
+        var q = PersianText.Clean(question);
+        if (q.Length == 0) throw ApiException.BadRequest("پرسش را بنویسید.");
+        if (q.Length > 600) throw ApiException.BadRequest("پرسش بیش از حد طولانی است.");
+        var visible = await catalog.Visible(sc, ct);
+        if (visible.Count == 0)
+            return Fail(q, "هیچ منبع داده‌ای برای گزارش در دسترس شما نیست.", null);
+        var notes = new List<string>();
+        var choice = NlParser.ChooseDataset(q, visible, datasetHint);
+        NlParse? rules = null;
+        if (choice is { } c)
+        {
+            var values = await KnownValues(sc, c.Dataset, c.Scope, ct);
+            rules = NlParser.Parse(q, c.Dataset, c.Scope, values, sc.NowUtc);
+        }
+
+        QuerySpec? spec = null;
+        var source = "rules";
+        var s = await settings.Get<ReportSettings>(ct);
+        if (useAi && s.AiQuestions && !ai.IsAvailable(AiCapability.Chat))
+            notes.Add("هوش مصنوعی در دسترس نیست؛ تحلیل‌گر قاعده‌محور به کار رفت.");
+        else if (useAi && s.AiQuestions)
+        {
+            try
+            {
+                spec = await AskModel(sc, q, visible, choice?.Dataset, rules?.Spec, ct);
+                if (spec is not null) source = "ai";
+                else notes.Add("پاسخ مدل معتبر نبود؛ تحلیل‌گر قاعده‌محور به کار رفت.");
+            }
+            catch (AiUnavailableException) { notes.Add("هوش مصنوعی در دسترس نیست؛ تحلیل‌گر قاعده‌محور به کار رفت."); }
+            catch (AiBusyException) { notes.Add("صف هوش مصنوعی پر است؛ تحلیل‌گر قاعده‌محور به کار رفت."); }
+            catch (ApiException e) when (e.Code is "ai_bad_output") { notes.Add("پاسخ مدل قابل استفاده نبود؛ تحلیل‌گر قاعده‌محور به کار رفت."); }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                log.LogWarning(e, "AI question parsing failed");
+                notes.Add("خطا در فراخوانی هوش مصنوعی؛ تحلیل‌گر قاعده‌محور به کار رفت.");
+            }
+        }
+        spec ??= rules?.Spec;
+        if (spec is null)
+        {
+            await Remember(sc, q, null, null, "failed", ct);
+            return Fail(q, rules?.Error ?? "موضوع پرسش را پیدا نکردم؛ نام فرم یا موضوعی مثل «پرونده‌ها»، «کارها» یا «اسناد» را در پرسش بیاورید.",
+                Examples(visible.Select(v => v.Dataset).ToList()));
+        }
+        var (ds, scope) = visible.First(v => v.Dataset.Key == spec.Dataset);
+        QueryResult result;
+        try { result = await engine.Run(sc, spec, ct); }
+        catch (ApiException e) when (e.Status == 422 && source == "ai" && rules?.Spec is { } fallback)
+        {
+            notes.Add("پاسخ مدل قابل اجرا نبود؛ تحلیل‌گر قاعده‌محور به کار رفت.");
+            spec = fallback;
+            source = "rules";
+            result = await engine.Run(sc, spec, ct);
+        }
+        var chart = ChartAdvisor.Recommend(spec, result);
+        var facts = Narrative.Facts(result, spec);
+        await Remember(sc, q, spec.Dataset, spec, source, ct);
+        var confidence = source == "ai" ? Math.Max(0.75, rules?.Confidence ?? 0) : rules?.Confidence ?? 0;
+        return new NlAnswer(true, q, source, confidence, spec, Describe(ds, spec, rules?.ValueLabels), source == "rules" ? rules?.Unknown ?? [] : [], notes,
+            result, chart, new NarrativeResult(facts, Narrative.Text(facts), false, null), null, null);
+    }
+
+    private static NlAnswer Fail(string q, string error, List<string>? suggestions) =>
+        new(false, q, "rules", 0, null, null, [], [], null, null, null, error, suggestions);
+
+    private async Task Remember(ScopeContext sc, string q, string? dataset, QuerySpec? spec, string source, CancellationToken ct)
+    {
+        if (sc.Who.User is null) return;
+        try
+        {
+            await db.Exec("insert into rpt.questions (id, user_id, question, dataset, spec, source) values (@id, @u, @q, @dataset, @spec, @source)",
+                new { id = Guid.CreateVersion7(), u = sc.UserId, q, dataset, spec = new Jsonb(spec?.ToJson()), source }, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException) { log.LogDebug(e, "question not recorded"); }
+    }
+
+    // ------------------------------------------------------------------------------------------ known values
+    /// <summary>Values the parser may recognise in a question: unit, people, process and library names (directory data)
+    /// and the text values of the dataset's small text fields (read under the person's row security).</summary>
+    public async Task<Dictionary<string, IReadOnlyList<OptionDef>>> KnownValues(ScopeContext sc, DatasetDef ds, Scope scope, CancellationToken ct)
+    {
+        var map = new Dictionary<string, IReadOnlyList<OptionDef>>();
+        FieldDef? Pick(FieldType t, string? preferred) =>
+            ds.Field(preferred) is { } p && p.Type == t ? p : ds.Fields.FirstOrDefault(f => f.Type == t && f.Filterable && !QueryCompiler.Masked(f, scope));
+        if (Pick(FieldType.Unit, ds.UnitField) is { } unit)
+            map[unit.Key] = await Dir("units", "select id::text as value, name as label from iam.org_units where deleted_at is null order by name limit 5000", ct);
+        if (Pick(FieldType.Process, "process") is { } proc)
+            map[proc.Key] = await Dir("processes", "select id::text as value, name as label from bpm.processes where deleted_at is null order by name limit 2000", ct);
+        if (Pick(FieldType.Library, "library") is { } lib)
+            map[lib.Key] = await Dir("libraries", "select id::text as value, name as label from docs.libraries where deleted_at is null order by name limit 2000", ct);
+        if (Pick(FieldType.User, ds.MeField) is { } person)
+            map[person.Key] = await Dir("users", "select id::text as value, display_name as label from iam.users where deleted_at is null and status = 'active' order by display_name limit 5000", ct);
+        var texts = ds.Fields.Where(f => f.Type == FieldType.Text && f.Dimension && !f.HighCardinality && !f.Sensitive && f.Filterable).Take(6).ToList();
+        foreach (var f in texts)
+        {
+            try
+            {
+                var spec = new QuerySpec { Dataset = ds.Key, Dimensions = [new DimensionSpec { Field = f.Key }], Measures = [new MeasureSpec { Agg = "count" }], Limit = 200 };
+                var r = await engine.Run(sc, spec, ct);
+                map[f.Key] = r.Rows.Select(x => x["d0"]?.ToString()).Where(v => !string.IsNullOrWhiteSpace(v) && v!.Length <= 60)
+                    .Select(v => new OptionDef(v!, v!)).ToList();
+            }
+            catch (ApiException e) { log.LogDebug(e, "values of {Field} not loaded", f.Key); }
+        }
+        return map;
+    }
+
+    private async Task<List<OptionDef>> Dir(string key, string sql, CancellationToken ct)
+    {
+        if (Directory.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.At < DirectoryTtl) return hit.Items;
+        var items = (await db.Query<(string Value, string Label)>(sql, ct: ct)).Select(x => new OptionDef(x.Value, x.Label)).ToList();
+        Directory[key] = (DateTime.UtcNow, items);
+        return items;
+    }
+
+    public static void ForgetDirectory() => Directory.Clear();
+
+    // ------------------------------------------------------------------------------------------ model
+    private async Task<QuerySpec?> AskModel(ScopeContext sc, string q, IReadOnlyList<(DatasetDef Dataset, Scope Scope)> visible, DatasetDef? guess,
+        QuerySpec? rules, CancellationToken ct)
+    {
+        var candidates = guess is not null ? [guess] : visible.Select(v => v.Dataset).Take(25).ToList();
+        var schema = Schema(candidates);
+        var (jy, jm, jd) = Jalali.Parts(sc.NowUtc);
+        var prompt = new StringBuilder();
+        prompt.AppendLine("تو پرسش فارسی کاربر را به «مشخصهٔ گزارش» (JSON) تبدیل می‌کنی؛ SQL نمی‌نویسی و عددی حدس نمی‌زنی.");
+        prompt.AppendLine($"امروز {Periods.FaDate(jy, jm, jd)} (تقویم جلالی) است.");
+        prompt.AppendLine("قواعد: فقط کلیدهای فهرست‌شده را به کار ببر. اگر سنجه‌ای گفته نشده، agg=count بدون field.");
+        prompt.AppendLine("برای «به تفکیک/بر اساس/هر X» آن فیلد را در dimensions بگذار؛ برای تفکیک زمانی یک فیلد تاریخ با bucket (day، week، jalali_month، jalali_quarter، jalali_year، hour، weekday).");
+        prompt.AppendLine("برای «N تای اول/برتر» sort=desc و limit=N. فیلتر گزینه‌ای را با value گزینه بنویس، نه برچسب آن.");
+        prompt.AppendLine("بازهٔ زمانی: timePreset (today، yesterday، this_week، last_week، this_month، last_month، this_quarter، last_quarter، this_year، last_year) یا lastN+lastUnit یا jalaliYear (+jalaliMonth).");
+        prompt.AppendLine("عملگرهای فیلتر: eq ne gt gte lt lte in nin contains between empty notEmpty isMe inMyUnit withinLastDays olderThanDays.");
+        prompt.AppendLine();
+        prompt.AppendLine("منبع‌های داده:");
+        foreach (var ds in candidates) prompt.AppendLine(DescribeForModel(ds));
+        if (rules is not null)
+            prompt.AppendLine().AppendLine("برداشت اولیهٔ تحلیل‌گر قاعده‌محور (ممکن است ناقص باشد): " + rules.ToJson().ToJsonString(Json.Options));
+        var answer = await ai.ChatJson([ChatMessage.System(prompt.ToString()), ChatMessage.User(q)], schema,
+            new AiCaller(sc.Who.User?.Id, "reports.nl", AiPriority.Interactive), 700, ct: ct);
+        var spec = FromModel(answer, candidates, visible);
+        if (spec is null) return null;
+        var scope = visible.First(v => v.Dataset.Key == spec.Dataset).Scope;
+        var ds2 = candidates.First(d => d.Key == spec.Dataset);
+        var s = await settings.Get<ReportSettings>(ct);
+        if (QueryCompiler.Errors(ds2, spec, scope, s.MaxRows).Count == 0) return spec;
+        // drop what the model got wrong before giving up on it
+        spec.Filters = null;
+        spec.Sort = [];
+        return QueryCompiler.Errors(ds2, spec, scope, s.MaxRows).Count == 0 ? spec : null;
+    }
+
+    private static string DescribeForModel(DatasetDef ds)
+    {
+        var sb = new StringBuilder($"- {ds.Key} «{ds.Label}»؛ فیلدها: ");
+        sb.Append(string.Join("، ", ds.Fields.Where(f => !f.Sensitive).Select(f =>
+        {
+            var t = f.Type switch
+            {
+                FieldType.Number => "عدد" + (f.Unit is null ? "" : $" ({f.Unit})"),
+                FieldType.Date => "تاریخ",
+                FieldType.Bool => "بله/خیر",
+                FieldType.Select or FieldType.Multi when f.Options is { Count: > 0 } => "گزینه‌ای: " + string.Join("، ", f.Options.Take(12).Select(o => $"{o.Value}={o.Label}")),
+                FieldType.User => "کاربر",
+                FieldType.Unit => "واحد سازمانی",
+                _ => "متن",
+            };
+            return $"{f.Key} «{f.Label}» [{t}]";
+        })));
+        if (ds.DefaultTime is not null) sb.Append($"؛ تاریخ پیش‌فرض: {ds.DefaultTime}");
+        return sb.ToString();
+    }
+
+    private static JsonObject Enum(IEnumerable<string> values) => new() { ["type"] = "string", ["enum"] = new JsonArray(values.Distinct().Select(v => (JsonNode)v).ToArray()) };
+
+    /// <summary>JSON schema of the model's answer, with the datasets and their (non-sensitive) fields as enums.</summary>
+    public static JsonObject Schema(IReadOnlyList<DatasetDef> datasets)
+    {
+        var fields = datasets.SelectMany(d => d.Fields.Where(f => !f.Sensitive)).Select(f => f.Key).Distinct().ToList();
+        var dates = datasets.SelectMany(d => d.Fields.Where(f => f.IsTime)).Select(f => f.Key).Distinct().ToList();
+        JsonObject Obj(JsonObject props, params string[] required) => new()
+        {
+            ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()),
+        };
+        return Obj(new JsonObject
+        {
+            ["dataset"] = Enum(datasets.Select(d => d.Key)),
+            ["measures"] = new JsonObject
+            {
+                ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 3,
+                ["items"] = Obj(new JsonObject { ["agg"] = Enum(Aggregations.All), ["field"] = Enum(fields.Append("none")) }, "agg"),
+            },
+            ["dimensions"] = new JsonObject
+            {
+                ["type"] = "array", ["maxItems"] = 2,
+                ["items"] = Obj(new JsonObject { ["field"] = Enum(fields), ["bucket"] = Enum(Buckets.All.Append("none")) }, "field"),
+            },
+            ["filters"] = new JsonObject
+            {
+                ["type"] = "array", ["maxItems"] = 6,
+                ["items"] = Obj(new JsonObject { ["field"] = Enum(fields), ["op"] = Enum(Condition.Operators), ["value"] = new JsonObject() }, "field", "op"),
+            },
+            ["timePreset"] = Enum(Periods.Presets.Where(p => p is not "custom" and not "last_n").Append("none")),
+            ["lastN"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 3650 },
+            ["lastUnit"] = Enum(["day", "week", "month", "year"]),
+            ["jalaliYear"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1300, ["maximum"] = 1500 },
+            ["jalaliMonth"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 12 },
+            ["timeField"] = Enum(dates.Append("none")),
+            ["sort"] = Enum(["desc", "asc", "none"]),
+            ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 1000 },
+            ["chart"] = Enum(ChartAdvisor.Types.Append("auto")),
+            ["compare"] = Enum(["none", "previous_period", "previous_year"]),
+        }, "dataset", "measures");
+    }
+
+    /// <summary>Spec from the model's JSON: unknown keys dropped, option labels mapped to values, invalid parts skipped.</summary>
+    public static QuerySpec? FromModel(JsonNode? n, IReadOnlyList<DatasetDef> candidates, IReadOnlyList<(DatasetDef Dataset, Scope Scope)> visible)
+    {
+        if (n is not JsonObject o) return null;
+        var ds = candidates.FirstOrDefault(d => d.Key == o.Str("dataset"));
+        if (ds is null) return null;
+        var scope = visible.First(v => v.Dataset.Key == ds.Key).Scope;
+        FieldDef? F(string? key) => key is null or "none" ? null : ds.Field(key) is { Sensitive: false } f ? f : null;
+        var spec = new QuerySpec { Dataset = ds.Key };
+        foreach (var m in o["measures"] as JsonArray ?? [])
+        {
+            var agg = m.Str("agg") ?? "count";
+            var f = F(m.Str("field"));
+            if (!Aggregations.All.Contains(agg)) continue;
+            if (f is null && agg != "count") continue;
+            if (f is not null && !Aggregations.For(f, QueryCompiler.Masked(f, scope)).Contains(agg)) continue;
+            spec.Measures.Add(new MeasureSpec { Agg = agg, Field = agg == "count" && f?.Type != FieldType.Bool ? null : f?.Key });
+        }
+        if (spec.Measures.Count == 0) spec.Measures.Add(new MeasureSpec { Agg = "count" });
+        foreach (var d in o["dimensions"] as JsonArray ?? [])
+        {
+            var f = F(d.Str("field"));
+            if (f is null || spec.Dimensions.Any(x => x.Field == f.Key)) continue;
+            var bucket = d.Str("bucket") is { } bk && bk != "none" && Buckets.All.Contains(bk) ? bk : null;
+            if (f.IsTime) bucket ??= "jalali_month";
+            else bucket = null;
+            if (!f.Dimension && bucket is null) continue;
+            spec.Dimensions.Add(new DimensionSpec { Field = f.Key, Bucket = bucket });
+        }
+        var filters = new JsonArray();
+        foreach (var x in o["filters"] as JsonArray ?? [])
+        {
+            var f = F(x.Str("field"));
+            var op = x.Str("op");
+            if (f is null || !f.Filterable || op is null || !Condition.Operators.Contains(op)) continue;
+            var value = x?["value"]?.DeepClone();
+            if (f.Options is { Count: > 0 } opts)
+            {
+                JsonNode? Map(JsonNode? v)
+                {
+                    var str = v is null ? null : ConditionEvaluator.Str(v);
+                    if (str is null) return v;
+                    var hit = opts.FirstOrDefault(p => p.Value == str) ?? opts.FirstOrDefault(p => PersianText.Normalize(p.Label) == PersianText.Normalize(str));
+                    return hit is null ? v : JsonValue.Create(hit.Value);
+                }
+                value = value is JsonArray arr ? new JsonArray(arr.Select(Map).ToArray()) : Map(value);
+            }
+            if (op is "in" or "nin" && value is not JsonArray) value = new JsonArray(value);
+            filters.Add(new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value });
+        }
+        if (filters.Count > 0) spec.Filters = new JsonObject { ["all"] = filters };
+        var tf = o.Str("timeField") is { } tfk && tfk != "none" && ds.Field(tfk) is { IsTime: true } tff ? tff.Key : null;
+        TimeRangeSpec? tr = null;
+        if (o["jalaliYear"] is JsonValue jyv && jyv.TryGetValue<int>(out var jy))
+            tr = new TimeRangeSpec { JalaliYear = jy, JalaliMonth = o["jalaliMonth"] is JsonValue jmv && jmv.TryGetValue<int>(out var jm) ? jm : null };
+        else if (o["lastN"] is JsonValue lnv && lnv.TryGetValue<int>(out var ln))
+            tr = new TimeRangeSpec { Preset = "last_n", Last = ln, Unit = o.Str("lastUnit") ?? "day" };
+        else if (o.Str("timePreset") is { } tp && tp != "none" && Periods.Presets.Contains(tp))
+            tr = new TimeRangeSpec { Preset = tp };
+        if (tr is not null)
+        {
+            if (tf is not null && tf != ds.DefaultTime) tr.Field = tf;
+            spec.TimeRange = tr;
+        }
+        var sort = o.Str("sort");
+        if (spec.Dimensions.Count > 0 && sort is "asc" or "desc") spec.Sort = [new SortSpec { By = "m0", Dir = sort }];
+        if (o["limit"] is JsonValue lv && lv.TryGetValue<int>(out var limit) && limit > 0 && spec.Dimensions.Count > 0) spec.Limit = Math.Min(limit, 1000);
+        if (o.Str("chart") is { } chart && ChartAdvisor.Types.Contains(chart)) spec.Chart = chart;
+        if (o.Str("compare") is "previous_period" or "previous_year" && spec.TimeRange is not null) spec.Compare = o.Str("compare");
+        return spec;
+    }
+
+    // ------------------------------------------------------------------------------------------ descriptions
+    private static readonly Dictionary<string, string> OpWords = new()
+    {
+        ["ne"] = "غیر از", ["gt"] = "بیشتر از", ["gte"] = "دست‌کم", ["lt"] = "کمتر از", ["lte"] = "حداکثر", ["contains"] = "شامل", ["ncontains"] = "بدون",
+        ["startsWith"] = "شروع با", ["endsWith"] = "پایان با", ["nin"] = "به‌جز", ["between"] = "بین",
+    };
+
+    /// <summary>How a spec reads in Persian: «تعداد پرونده به تفکیک واحد · امسال (۱۴۰۵) · وضعیت: در جریان · ۱۰ مورد اول».</summary>
+    public static string Describe(DatasetDef ds, QuerySpec spec, IReadOnlyDictionary<string, string>? valueLabels = null)
+    {
+        var parts = new List<string>();
+        var head = spec.Measures.Count == 0
+            ? $"فهرست {ds.Label}"
+            : string.Join(" و ", spec.Measures.Select(m => QueryCompiler.MeasureLabel(ds, ds.Field(m.Field), m)));
+        if (spec.Measures.Count > 0 && !head.Contains(ds.Noun)) head += $" ({ds.Label})";
+        var dims = spec.Dimensions.Select(d => ds.Field(d.Field) is { } f ? d.Bucket is null ? f.Label : Buckets.Name(d.Bucket) : d.Field).ToList();
+        if (dims.Count > 0) head += (spec.Measures.Count == 0 ? " با ستون‌های " : " به تفکیک ") + string.Join(" و ", dims);
+        parts.Add(head);
+        if (Periods.Resolve(spec.TimeRange, DateTime.UtcNow) is { } p)
+        {
+            var tf = spec.TimeRange?.Field is { } k && k != ds.DefaultTime && ds.Field(k) is { } tff ? $" (بر اساس {tff.Label})" : "";
+            parts.Add(p.Label + tf);
+        }
+        foreach (var leaf in Leaves(spec.Filters))
+        {
+            var f = ds.Field(leaf.Str("field"));
+            if (f is null) continue;
+            var op = leaf.Str("op") ?? "eq";
+            string Val(JsonNode? v)
+            {
+                var s = v is null ? "" : ConditionEvaluator.Str(v);
+                if (valueLabels?.TryGetValue(f.Key + "\u001f" + s, out var l) == true) return l;
+                if (f.OptionLabel(s) is { } ol) return ol;
+                if (f.Type == FieldType.Bool) return s == "true" ? "بله" : "خیر";
+                if (ConditionEvaluator.Num(v) is { } num && f.IsNumeric) return Fmt.Value((double)num, f.Format, f.Unit);
+                return PersianText.ToPersianDigits(s);
+            }
+            var text = op switch
+            {
+                "eq" => $"{f.Label}: {Val(leaf["value"])}",
+                "in" => $"{f.Label}: {string.Join(" یا ", (leaf["value"] as JsonArray ?? []).Select(Val))}",
+                "nin" => $"{f.Label}: به‌جز {string.Join(" و ", (leaf["value"] as JsonArray ?? []).Select(Val))}",
+                "between" when leaf["value"] is JsonArray { Count: 2 } bw => $"{f.Label} بین {Val(bw[0])} و {Val(bw[1])}",
+                "isMe" => $"{f.Label}: من",
+                "inMyUnit" => $"{f.Label}: واحد من",
+                "inMyUnitTree" => $"{f.Label}: واحد من و زیرمجموعه",
+                "inMyGroups" => $"{f.Label}: گروه‌های من",
+                "withinLastDays" => $"{f.Label} در {PersianText.ToPersianDigits(ConditionEvaluator.Str(leaf["value"]))} روز اخیر",
+                "olderThanDays" => $"{f.Label} قدیمی‌تر از {PersianText.ToPersianDigits(ConditionEvaluator.Str(leaf["value"]))} روز",
+                "empty" => $"{f.Label}: خالی",
+                "notEmpty" => $"{f.Label}: دارای مقدار",
+                _ => $"{f.Label} {OpWords.GetValueOrDefault(op, op)} {Val(leaf["value"])}",
+            };
+            parts.Add(text);
+        }
+        if (spec.Limit is { } n && spec.Dimensions.Count > 0)
+            parts.Add($"{Periods.Fa(n)} مورد {(spec.Sort.FirstOrDefault()?.Dir == "asc" ? "آخر" : "اول")}");
+        if (spec.Compare is not null) parts.Add(spec.Compare == "previous_year" ? "در مقایسه با سال قبل" : "در مقایسه با دورهٔ قبل");
+        if (spec.Chart is { } chart) parts.Add("نمودار " + ChartAdvisor.Name(chart));
+        return string.Join(" · ", parts);
+    }
+
+    private static IEnumerable<JsonObject> Leaves(JsonNode? c)
+    {
+        if (c is not JsonObject o) yield break;
+        if (o["all"] is JsonArray all)
+        {
+            foreach (var x in all)
+                foreach (var l in Leaves(x)) yield return l;
+            yield break;
+        }
+        if (o.ContainsKey("field")) yield return o;
+    }
+
+    /// <summary>Example questions built from the catalogue the person sees.</summary>
+    public static List<string> Examples(IReadOnlyList<DatasetDef> datasets)
+    {
+        var list = new List<string>();
+        foreach (var ds in datasets)
+        {
+            switch (ds.Key)
+            {
+                case "instances":
+                    list.Add("تعداد پرونده‌ها به تفکیک وضعیت");
+                    list.Add("روند ماهانهٔ پرونده‌های امسال");
+                    break;
+                case "tasks":
+                    list.Add("۱۰ همکار با بیشترین کار باز");
+                    list.Add("درصد انجام به‌موقع کارها در ماه جاری");
+                    list.Add("کارهای معوق به تفکیک واحد");
+                    break;
+                case "documents":
+                    list.Add("تعداد اسناد به تفکیک کتابخانه");
+                    break;
+                default:
+                    if (ds.Group != "form") break;
+                    var choice = ds.Fields.FirstOrDefault(f => f.Type == FieldType.Select && !f.Key.StartsWith('_') && f.Key != "status");
+                    var amount = ds.Field(ds.DefaultMeasureField);
+                    list.Add(choice is not null ? $"تعداد {ds.Noun} به تفکیک {choice.Label}" : $"تعداد {ds.Noun} ماهانه امسال");
+                    if (amount is not null) list.Add($"مجموع {amount.Label} {ds.Noun} در ۶ ماه اخیر به تفکیک ماه");
+                    break;
+            }
+            if (list.Count >= 8) break;
+        }
+        return list.Distinct().Take(8).ToList();
+    }
+}
