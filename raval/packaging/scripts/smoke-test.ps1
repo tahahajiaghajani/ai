@@ -104,6 +104,20 @@ function Suspend-Process([int]$Id) {
     } finally { [void][RavalSmoke.Native]::CloseHandle($h) }
 }
 
+# the program of a Win32_Process, with backslashes: its ExecutablePath, else the first (quoted) word of its command
+# line. A process that never ran may have no ExecutablePath (WMI reads it from loader data the process has not built
+# yet), and PostgreSQL starts its children as "C:/Program Files/Raval/pgsql/bin/postgres.exe" --forkchild=... - with
+# forward slashes (canonicalize_path), so the command line never starts with the program as Windows writes it
+function Get-ProgramOf($Process) {
+    if ($Process.ExecutablePath) { return [string]$Process.ExecutablePath }
+    $cmd = "$($Process.CommandLine)".TrimStart()
+    if ($cmd.StartsWith('"')) {
+        $end = $cmd.IndexOf('"', 1)
+        if ($end -gt 0) { $first = $cmd.Substring(1, $end - 1) } else { $first = $cmd.Substring(1) }
+    } else { $first = ($cmd -split '\s+', 2)[0] }
+    return $first.Replace('/', '\')
+}
+
 # the lines RavalDB wrote to its own log since $Since (each entry starts with its local time, yyyy-MM-dd HH:mm:ss.fff)
 function Get-DbServiceLog([datetime]$Since) {
     $lines = @(Get-Content -LiteralPath (Join-Path $DataDir 'db\log\db-service.log') -ErrorAction SilentlyContinue)
@@ -378,13 +392,11 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild)
     Write-Log "$dbService runs again in process $($db.ProcessId) after $took s ($how)"
 
     # nothing of the killed PostgreSQL is left: every postgres.exe of this installation belongs to the new server process
-    # (a process that never ran may have no ExecutablePath yet; its command line starts with the program all the same)
     $pgExe = Join-Path $installDir 'pgsql\bin\postgres.exe'
     $newServer = Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$db.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
     if (-not $newServer) { Show-RecoveryDiagnostics $killedAt; Fail "$dbService runs again but no PostgreSQL server process under it" }
     $strays = @(Get-CimInstance Win32_Process -Filter "Name='postgres.exe'" | Where-Object {
-        ($_.ExecutablePath -eq $pgExe -or "$($_.CommandLine)".StartsWith("`"$pgExe`"", [StringComparison]::OrdinalIgnoreCase)) -and
-        $_.ProcessId -ne $newServer.ProcessId -and $_.ParentProcessId -ne $newServer.ProcessId })
+        (Get-ProgramOf $_) -eq $pgExe -and $_.ProcessId -ne $newServer.ProcessId -and $_.ParentProcessId -ne $newServer.ProcessId })
     if ($strays.Count -gt 0) {
         Show-RecoveryDiagnostics $killedAt
         Fail "postgres.exe processes of the killed server are still there: $(@($strays | ForEach-Object { "$($_.ProcessId) (parent $($_.ParentProcessId)): $($_.CommandLine)" }) -join '; ')"
