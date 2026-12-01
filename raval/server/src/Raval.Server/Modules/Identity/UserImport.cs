@@ -285,12 +285,52 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     private static Guid? UnitOf(ImportRowInput d, Lookup lookup) =>
         d.OrgUnit is null ? null : lookup.UnitsByCode.TryGetValue(d.OrgUnit, out var byCode) ? byCode : lookup.UnitsByName[PersianText.Normalize(d.OrgUnit)];
 
-    /// <summary>The attributes a row leaves the person with: the file's over the stored ones, profile fields mirrored.</summary>
+    /// <summary>An attribute as one cell (export): a list as its items joined by «، », a number or yes/no as JSON writes
+    /// it, text as is; <see cref="FromCell"/> reads it back.</summary>
+    internal static string? AttributeText(JsonNode? v) => v switch
+    {
+        null => null,
+        JsonArray a => string.Join("، ", a.Select(Core.Conditions.ConditionEvaluator.Str)),
+        _ => Core.Conditions.ConditionEvaluator.Str(v),
+    };
+
+    /// <summary>
+    /// A cell's text as the person's attribute, given the value stored for it: unchanged text keeps the stored value
+    /// (export → import round-trips); otherwise the text takes the stored value's type when it reads as one (a number,
+    /// Persian digits too; yes/no; a list split at «،» or «,»), and stays text otherwise or for a new attribute.
+    /// </summary>
+    internal static JsonNode? FromCell(JsonNode? cell, JsonNode? stored)
+    {
+        if (cell is not JsonValue cv || cv.GetValueKind() != System.Text.Json.JsonValueKind.String) return cell?.DeepClone();
+        var text = cv.GetValue<string>();
+        if (stored is null) return JsonValue.Create(text);
+        if (AttributeText(stored) == text) return stored.DeepClone();
+        static JsonNode Typed(string s, JsonNode? like)
+        {
+            var kind = (like as JsonValue)?.GetValueKind();
+            if (kind == System.Text.Json.JsonValueKind.Number
+                && decimal.TryParse(PersianText.ToLatinDigits(s.Trim()).Replace('٫', '.'), System.Globalization.NumberStyles.Number,
+                    System.Globalization.CultureInfo.InvariantCulture, out var n))
+                return JsonValue.Create(n);
+            if (kind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                switch (PersianText.Normalize(s.Trim()).ToLowerInvariant())
+                {
+                    case "true" or "بله" or "1": return JsonValue.Create(true);
+                    case "false" or "خیر" or "0": return JsonValue.Create(false);
+                }
+            return JsonValue.Create(s);
+        }
+        return stored is JsonArray a
+            ? new JsonArray([.. SplitList(text).Select(x => Typed(x, a.FirstOrDefault()))])
+            : Typed(text, stored);
+    }
+
+    /// <summary>The attributes a row leaves the person with: the file's over the stored ones (typed as stored), profile fields mirrored.</summary>
     private static JsonObject AttributesAfter(ImportRowInput d, UserProfile p, CurrentUser? cur)
     {
         if (cur is null) return UserService.MergeAttributes(d.Attributes?.DeepClone().AsObject(), p);
         var merged = cur.Attributes?.DeepClone().AsObject() ?? new JsonObject();
-        if (d.Attributes is not null) foreach (var (k, v) in d.Attributes) merged[k] = v?.DeepClone();
+        if (d.Attributes is not null) foreach (var (k, v) in d.Attributes) merged[k] = FromCell(v, cur.Attributes?[k]);
         var profile = p with { Title = d.Title is null ? cur.Title : p.Title, EmployeeNo = d.EmployeeNo is null ? cur.EmployeeNo : p.EmployeeNo };
         return UserService.MergeAttributes(merged, profile, merged["department"] is JsonValue dv && dv.TryGetValue<string>(out var dep) ? dep : null);
     }
@@ -527,7 +567,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         {
             r.Username, r.DisplayName, r.Email, r.Mobile, r.NationalCode, r.EmployeeNo, r.Title, r.OrgUnit, r.Manager, r.Groups,
             r.Status == "active" ? "فعال" : "غیرفعال",
-        }.Concat(attrKeys.Select(k => r.Attributes?[k] is JsonValue v ? ConditionStr(v) : r.Attributes?[k]?.ToJsonString()))
+        }.Concat(attrKeys.Select(k => AttributeText(r.Attributes?[k])))
          .Concat([r.Source == "ldap" ? "Active Directory" : "محلی", r.LastLoginAt is { } l ? Jalali.Format(l, true) : null]).ToArray());
         var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
         if (format == "csv")
@@ -560,8 +600,6 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         wb.SaveAs(ms);
         return (ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"users-{stamp}.xlsx");
     }
-
-    private static string? ConditionStr(JsonValue v) => Core.Conditions.ConditionEvaluator.Str(v);
 
     private sealed class ExportRow
     {
