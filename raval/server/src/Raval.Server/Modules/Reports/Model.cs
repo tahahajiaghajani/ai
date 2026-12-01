@@ -141,6 +141,7 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     private readonly Dictionary<string, object> _memo = [];
     private readonly Dictionary<(Guid, Perm), RowAccess> _rows = [];
     private HashSet<Guid>? _aclsView;
+    private HashSet<Guid>? _aclsMonitor;
     private PrincipalSet? _principals;
     private Perm? _global;
 
@@ -212,6 +213,9 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
 
     /// <summary>ACL roots (items with unique permissions) the person may read.</summary>
     public async Task<HashSet<Guid>> ViewAcls(CancellationToken ct = default) => _aclsView ??= await Access.AclIdsWith(Who, Perm.ViewItems, ct);
+
+    /// <summary>ACL roots on which the person may monitor process cases (cases with unique permissions, as the process module decides).</summary>
+    public async Task<HashSet<Guid>> MonitorAcls(CancellationToken ct = default) => _aclsMonitor ??= await Access.AclIdsWith(Who, Perm.MonitorInstances, ct);
 }
 
 /// <summary>Collects SQL parameters with unique names (scope predicates, filters, time ranges).</summary>

@@ -129,8 +129,9 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(48, N(all.Rows[0]["m0"]));
         var clerk2 = await fx.Run(S.Clerk2, ReportsFixture.Spec("instances"));
         Assert.Equal(S.Instances.Count(i => i.Variant is "reject" or "deviate" or "open"), N(clerk2.Rows[0]["m0"]));
+        // a candidate of a step someone else already took is not part of the case (the open step is Clerk2's)
         var clerk1 = await fx.Run(S.Clerk1, ReportsFixture.Spec("instances"));
-        Assert.Equal(S.Instances.Count(i => i.Initiator == S.Clerk1 || i.Variant is "approve" or "rework" or "open"), N(clerk1.Rows[0]["m0"]));
+        Assert.Equal(S.Instances.Count(i => i.Initiator == S.Clerk1 || i.Variant is "approve" or "rework"), N(clerk1.Rows[0]["m0"]));
         var reader = await fx.Run(S.TehranReader, ReportsFixture.Spec("tasks"));
         Assert.Equal(0, N(reader.Rows[0]["m0"]));
     }

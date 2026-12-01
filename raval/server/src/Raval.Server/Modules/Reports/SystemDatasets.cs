@@ -3,14 +3,16 @@ using System.Text.RegularExpressions;
 using Dapper;
 using Raval.Core.Access;
 using Raval.Core.Conditions;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Engine;
 
 namespace Raval.Modules.Reports;
 
 /// <summary>
-/// Built-in datasets: process instances, tasks and the activity log (row security = monitor permission on the
-/// process, its row filters, instance-level ACLs, or participation in the case), documents (library rows, row
-/// filters, folder/document ACLs, drafts only for editors), users (directory permission, contact fields
-/// sensitive), audit log (auditors) and AI usage (AI administrators).
+/// Built-in datasets: process instances, tasks and the activity log (row security = the process module's rule:
+/// monitor permission on the process and its row filters, monitoring granted on a case's own ACL, or participation
+/// in the case), documents (library rows, row filters, folder/document ACLs, drafts only for editors), users
+/// (directory permission, contact fields sensitive), audit log (auditors) and AI usage (AI administrators).
 /// </summary>
 public static partial class SystemDatasets
 {
@@ -278,10 +280,15 @@ public static partial class SystemDatasets
         return SafeKey(key) ? ($"(i.variables->>{Lit(key)})", FieldKind.Text) : null;
     }
 
+    /// <summary>Cases that follow their process's permissions: no securable of their own, or one that still inherits.</summary>
+    private const string InstanceInherits = "(i.securable_id is null or exists (select 1 from iam.securables s where s.id = i.securable_id and s.inherits))";
+
     /// <summary>
-    /// Instances a person may see: every instance of processes they monitor (or the rows their monitor row
-    /// filters allow), instances with their own ACL that grants them reading, and cases they take part in
-    /// (initiator, assignee, candidate by user/group/unit/role, completer, delegate of the assignee).
+    /// Instances a person may see — the process module's rule (ProcessQueries.VisibleInstances): every case of the
+    /// processes they monitor (or the cases their monitor row filters allow), cases with unique permissions that
+    /// grant them monitoring, and cases they take part in: recorded participants (initiator, assignees, performers,
+    /// CC, forwarders, delegators, commenters) and open or waiting work they may act on now — assigned to them, or
+    /// still claimable as a candidate — or on behalf of someone who delegated the process to them.
     /// The predicate is over alias <c>i</c> (bpm.instances).
     /// </summary>
     public static async Task<Scope> ProcessScope(ScopeContext sc, CancellationToken ct)
@@ -304,29 +311,49 @@ public static partial class SystemDatasets
             var compiler = new ConditionSql(InstanceRowField, ctx, dp, $"spf{n++}_");
             var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
             ps.Merge(dp);
-            parts.Add($"(i.securable_id is null and i.process_id = {ps.Add(id)} and ({filter}))");
+            parts.Add($"(i.process_id = {ps.Add(id)} and {InstanceInherits} and ({filter}))");
         }
-        if (monitorAll.Count > 0) parts.Insert(0, $"(i.securable_id is null and i.process_id = any({ps.Add(monitorAll.ToArray())}))");
-        var acls = await sc.ViewAcls(ct);
+        if (monitorAll.Count > 0) parts.Insert(0, $"(i.process_id = any({ps.Add(monitorAll.ToArray())}) and {InstanceInherits})");
+        // unique permissions: monitoring granted on the case's own ACL (reading it is not monitoring it)
+        var acls = await sc.MonitorAcls(ct);
         if (acls.Count > 0)
-            parts.Add($"(i.securable_id is not null and exists (select 1 from iam.securables s where s.id = i.securable_id and s.acl_id = any({ps.Add(acls.ToArray())})))");
+            parts.Add($"(i.securable_id is not null and exists (select 1 from iam.securables s where s.id = i.securable_id and not s.inherits and s.acl_id = any({ps.Add(acls.ToArray())})))");
 
         var me = ps.Add(p.UserId);
-        var groups = ps.Add(p.Groups.ToArray());
-        var units = ps.Add(p.OrgUnitId is { } u ? new[] { u } : Array.Empty<Guid>());
-        var task = $"t.assignee_id = {me} or t.completed_by = {me} or t.delegated_from = {me} or {me} = any(t.candidate_users) " +
-                   $"or t.candidate_groups && {groups} or t.candidate_units && {units} " +
-                   $"or t.assignee_id in (select dl.from_user from iam.delegations dl where dl.to_user = {me} and dl.revoked_at is null and now() between dl.valid_from and dl.valid_to)";
-        if (p.Roles.Count > 0)
-        {
-            var any = ps.Add(p.Roles.Where(r => r.UnitId is null).Select(r => r.RoleId.ToString()).Distinct().ToArray());
-            var pairs = ps.Add(p.Roles.Where(r => r.UnitId is not null).Select(r => $"{r.RoleId}:{r.UnitId}")
-                .Concat(p.Roles.Select(r => $"{r.RoleId}:*")).Distinct().ToArray());
-            task += " or exists (select 1 from jsonb_array_elements(case when jsonb_typeof(t.candidate_roles) = 'array' then t.candidate_roles else '[]'::jsonb end) cr " +
-                    $"where (cr->>'roleId') = any({any}) or ((cr->>'roleId') || ':' || coalesce(cr->>'unitId', '*')) = any({pairs}))";
-        }
-        parts.Add($"(i.initiator_id = {me} or i.id in (select t.instance_id from bpm.tasks t where {task}))");
+        parts.Add($"exists (select 1 from bpm.participants pp where pp.instance_id = i.id and pp.user_id = {me})");
+        var actors = await Actors(sc, p, ct);
+        var adp = new DynamicParameters();
+        var acting = ProcessQueries.ActorSql(actors, adp, "vt", prefix: "spa");
+        ps.Merge(adp);
+        parts.Add($"exists (select 1 from bpm.tasks vt where vt.instance_id = i.id and vt.status in ('open', 'waiting') and {acting})");
         return new Scope { Predicate = "(" + string.Join(" or ", parts) + ")", Args = ps.Values };
+    }
+
+    /// <summary>The person and the people who delegated their work to them now, each with the processes the delegation covers
+    /// (same as ProcessQueries.Actors).</summary>
+    private static async Task<List<ProcessQueries.ActorScope>> Actors(ScopeContext sc, PrincipalSet me, CancellationToken ct)
+    {
+        static ProcessQueries.ActorScope Actor(PrincipalSet p, Guid[]? processes) =>
+            new(p.UserId, [.. p.Groups], p.OrgUnitId is { } u ? [u] : [], ProcessEngine.RoleKeysOf(p),
+                p.Roles.Where(r => r.UnitId is null).Select(r => r.RoleId.ToString()).Distinct().ToArray(), processes);
+        var list = new List<ProcessQueries.ActorScope> { Actor(me, null) };
+        var delegations = await sc.Db.Query<(Guid From, JsonNode? Scope)>("""
+            select d.from_user, d.scope from iam.delegations d join iam.users u on u.id = d.from_user
+            where d.to_user = @me and d.revoked_at is null and d.valid_from <= now() and d.valid_to > now() and u.deleted_at is null
+            """, new { me = me.UserId }, ct);
+        foreach (var g in delegations.GroupBy(d => d.From))
+        {
+            var all = g.Any(d => d.Scope?["all"] is JsonValue a && a.TryGetValue<bool>(out var b) && b || d.Scope?["processes"] is null);
+            Guid[]? processes = null;
+            if (!all)
+            {
+                var keys = g.SelectMany(d => d.Scope?["processes"] as JsonArray ?? []).Select(x => x is JsonValue v && v.TryGetValue<string>(out var s) ? s : null)
+                    .Where(s => !string.IsNullOrEmpty(s)).Distinct().ToArray();
+                processes = (await sc.Db.Query<Guid>("select id from bpm.processes where key = any(@keys) or id::text = any(@keys)", new { keys }, ct)).ToArray();
+            }
+            list.Add(Actor(await sc.Access.Principals(g.Key, ct), processes));
+        }
+        return list;
     }
 
     /// <summary>Document fields that access row filters (on a library securable) may name.</summary>
