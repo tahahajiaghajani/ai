@@ -362,12 +362,13 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
 
         if (Services)
         {
+            // the service first: its virtual account (and so its SID) exists before any permission names it
+            RegisterDbService(bin, db);
             var dbSid = ServiceSid.Of(_names.DbService);
             // the cluster: only the database service's account (and Administrators, SYSTEM) - not the application
             WinAcl.LockFolder(db, log, (dbSid, "(OI)(CI)F"));
             if (grantedUser is not null && grantedUser != WinAcl.LocalSystem) WinAcl.Revoke(db, grantedUser, log);
             WinAcl.Grant(_dataDir, log, (dbSid, "(RX)"));
-            RegisterDbService(bin, db);
             WinServices.Start(_names.DbService, log, TimeSpan.FromMinutes(5), () => PgServer.TailLog(db) ?? "PostgreSQL wrote no log: see the Application event log (source PostgreSQL)");
         }
         else
@@ -557,12 +558,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
     {
         if (!Services || !OperatingSystem.IsWindows()) return;
         log.Step($"service {_names.AppService}");
-        // the application reads and writes its data folder (attachments, logs, backups, models, keys, raval.json);
-        // the database cluster (db) and setup-url.txt do not inherit this grant
-        WinAcl.Grant(_dataDir, log, (ServiceSid.Of(_names.AppService), "(OI)(CI)M"));
         var binPath = $"\"{ExePath}\" serve --data-dir \"{_dataDir}\"";
         WinServices.CreateOrUpdate(_names.AppService, binPath, $@"NT SERVICE\{_names.AppService}", delayedStart: true, dependsOn: _names.DbService,
             _names.AppServiceDisplayName, _names.AppServiceDescription, log);
+        // the application reads and writes its data folder (attachments, logs, backups, models, keys, raval.json);
+        // the database cluster (db) and setup-url.txt do not inherit this grant
+        WinAcl.Grant(_dataDir, log, (ServiceSid.Of(_names.AppService), "(OI)(CI)M"));
     }
 
     private void Integrate()
