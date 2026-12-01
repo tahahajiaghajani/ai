@@ -1,4 +1,6 @@
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace Raval.App.Install;
 
@@ -45,6 +47,23 @@ internal static class WinAcl
     /// <summary>Removes every granted entry of the SID (and what was inherited from it below).</summary>
     public static void Revoke(string path, string sid, InstallLog log) =>
         Proc.Run(Icacls, [path, "/remove:g", $"*{sid}", "/Q"], log, new ProcOptions { Quiet = true });
+
+    /// <summary>The folder no longer inherits permissions from its parent (LockFolder ran on it).</summary>
+    public static bool IsProtected(string dir) => new DirectoryInfo(dir).GetAccessControl().AreAccessRulesProtected;
+
+    /// <summary>The folder grants the SID at least <paramref name="rights"/> explicitly (for files and folders below too
+    /// when <paramref name="inherited"/>). Changing an inheritable entry makes Windows rewrite the permissions of every
+    /// file below - slow for a large attachment store - so upgrades only change what is missing.</summary>
+    public static bool Has(string dir, string sid, FileSystemRights rights, bool inherited)
+    {
+        var rules = new DirectoryInfo(dir).GetAccessControl().GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier));
+        foreach (FileSystemAccessRule r in rules)
+        {
+            if (r.AccessControlType != AccessControlType.Allow || r.IdentityReference.Value != sid || (r.FileSystemRights & rights) != rights) continue;
+            if (!inherited || r.InheritanceFlags == (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit)) return true;
+        }
+        return false;
+    }
 }
 
 /// <summary>The inbound Windows Firewall rule of the web server (netsh: works without PowerShell modules).</summary>

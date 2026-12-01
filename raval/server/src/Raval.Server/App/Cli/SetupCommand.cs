@@ -1,6 +1,7 @@
 using System.Net;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using System.Security.AccessControl;
 using System.Security.Cryptography.X509Certificates;
 using System.ServiceProcess;
 using System.Text;
@@ -133,9 +134,11 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (Windows && OperatingSystem.IsWindows())
         {
             // before any secret is written: Administrators and SYSTEM only (nothing inherited from C:\ProgramData or a
-            // drive root); the services' own grants are added once they exist
-            if (o.NoService) WinAcl.LockFolder(_dataDir, log, (WinMachine.CurrentUserSid(), "(OI)(CI)F"));
-            else WinAcl.LockFolder(_dataDir, log);
+            // drive root); the services' own grants are added once they exist. An upgrade finds it locked already.
+            if (!WinAcl.IsProtected(_dataDir) || !WinAcl.Has(_dataDir, WinAcl.Administrators, FileSystemRights.FullControl, inherited: true))
+                WinAcl.LockFolder(_dataDir, log);
+            if (o.NoService && !WinAcl.Has(_dataDir, WinMachine.CurrentUserSid(), FileSystemRights.FullControl, inherited: true))
+                WinAcl.Grant(_dataDir, log, (WinMachine.CurrentUserSid(), "(OI)(CI)F"));
         }
         File.WriteAllText(Path.Combine(_dataDir, _names.DataMarker),
             "Raval data folder: database, attachments, backups, logs and keys. `raval uninstall --purge` deletes it.\r\n");
@@ -366,9 +369,11 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             RegisterDbService(bin, db);
             var dbSid = ServiceSid.Of(_names.DbService);
             // the cluster: only the database service's account (and Administrators, SYSTEM) - not the application
-            WinAcl.LockFolder(db, log, (dbSid, "(OI)(CI)F"));
+            if (grantedUser is not null || !WinAcl.IsProtected(db) || !WinAcl.Has(db, dbSid, FileSystemRights.FullControl, inherited: true))
+                WinAcl.LockFolder(db, log, (dbSid, "(OI)(CI)F"));
             if (grantedUser is not null && grantedUser != WinAcl.LocalSystem) WinAcl.Revoke(db, grantedUser, log);
-            WinAcl.Grant(_dataDir, log, (dbSid, "(RX)"));
+            if (!WinAcl.Has(_dataDir, dbSid, FileSystemRights.ReadAndExecute, inherited: false))
+                WinAcl.Grant(_dataDir, log, (dbSid, "(RX)"));
             WinServices.Start(_names.DbService, log, TimeSpan.FromMinutes(5), () => PgServer.TailLog(db) ?? "PostgreSQL wrote no log: see the Application event log (source PostgreSQL)");
         }
         else
@@ -563,7 +568,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             _names.AppServiceDisplayName, _names.AppServiceDescription, log);
         // the application reads and writes its data folder (attachments, logs, backups, models, keys, raval.json);
         // the database cluster (db) and setup-url.txt do not inherit this grant
-        WinAcl.Grant(_dataDir, log, (ServiceSid.Of(_names.AppService), "(OI)(CI)M"));
+        var appSid = ServiceSid.Of(_names.AppService);
+        if (!WinAcl.Has(_dataDir, appSid, FileSystemRights.Modify, inherited: true))
+            WinAcl.Grant(_dataDir, log, (appSid, "(OI)(CI)M"));
     }
 
     private void Integrate()

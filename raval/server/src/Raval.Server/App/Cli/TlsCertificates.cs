@@ -149,12 +149,21 @@ internal static class TlsCertificates
         return p;
     }
 
-    /// <summary>Loads a PFX without persisting its key anywhere (validation only).</summary>
+    /// <summary>Loads a PFX for validation: without persisting its key where possible, else the way the server loads it
+    /// (MachineKeySet: keys bound to a legacy CryptoAPI provider cannot be imported as ephemeral keys).</summary>
     public static X509Certificate2 LoadForCheck(string path, string? password)
     {
-        var flags = OperatingSystem.IsMacOS() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet;
-        try { return X509CertificateLoader.LoadPkcs12FromFile(path, password, flags); }
-        catch (CryptographicException e) { throw new SetupException($"the certificate {path} cannot be opened (wrong password, or not a PFX/PKCS#12 file with its private key): {e.Message}"); }
+        var first = OperatingSystem.IsMacOS() ? X509KeyStorageFlags.DefaultKeySet : X509KeyStorageFlags.EphemeralKeySet;
+        try { return X509CertificateLoader.LoadPkcs12FromFile(path, password, first); }
+        catch (CryptographicException e)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                try { return X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.MachineKeySet); }
+                catch (CryptographicException) { /* the first error explains it */ }
+            }
+            throw new SetupException($"the certificate {path} cannot be opened (wrong password, or not a PFX/PKCS#12 file with its private key): {e.Message}");
+        }
     }
 
     public static string DaysLeft(CertInfo info, DateTime nowUtc) =>
