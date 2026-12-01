@@ -102,6 +102,7 @@ function Wait-For([string]$What, [scriptblock]$Probe, [int]$Minutes = $WaitMinut
     }
 }
 
+# (a function's array output is unrolled: an empty result reaches the caller as $null, so callers wrap it in @())
 function Get-Events($Events, [string]$Type) { return @($Events | Where-Object { (Get-Prop $_ 'type') -eq $Type }) }
 
 # What the AI administration page shows (runtime roles, plans, models, queue), the llama-server output and the logs of
@@ -237,9 +238,9 @@ try {
     # ----- 2. the assistant: a streamed answer from the chat model -----------------------------------------------------
     Write-Step '2. the assistant streams an answer from the local chat model (llama-server started on demand)'
     $events = Invoke-Sse '/api/ai/chat' @{ messages = @(@{ role = 'user'; content = 'سلام! در یک جملهٔ کوتاه بگو چه کمکی از تو برمی‌آید.' }); maxTokens = 64 }
-    $errors = Get-Events $events 'error'
+    $errors = @(Get-Events $events 'error')
     if ($errors.Count -gt 0) { Show-Diagnostics; Fail "the assistant streamed an error: $($errors[0] | ConvertTo-Json -Compress -Depth 4)" }
-    $deltas = Get-Events $events 'delta'
+    $deltas = @(Get-Events $events 'delta')
     $final = @(Get-Events $events 'final')
     $answer = (@($deltas | ForEach-Object { [string](Get-Prop $_ 'text') }) -join '').Trim()
     if ($final.Count -ne 1) { Show-Diagnostics; Fail "the assistant's stream ended without its final event ($($events.Count) events)" }
@@ -294,7 +295,7 @@ try {
     if (-not ($hits | Where-Object { [string](Get-Prop $_ 'documentId') -eq $docId })) { Fail 'the search did not find the document' }
 
     $events = Invoke-Sse '/api/rag/ask' @{ question = 'سقف وام مسکن کارکنان چقدر است و بازپرداخت آن چند ماه است؟'; libraryIds = @($libId) }
-    $errors = Get-Events $events 'error'
+    $errors = @(Get-Events $events 'error')
     if ($errors.Count -gt 0) { Show-Diagnostics; Fail "the answer from the documents streamed an error: $($errors[0] | ConvertTo-Json -Compress -Depth 4)" }
     $final = @(Get-Events $events 'final')
     if ($final.Count -ne 1) { Show-Diagnostics; Fail "the answer from the documents ended without its final event ($($events.Count) events)" }
