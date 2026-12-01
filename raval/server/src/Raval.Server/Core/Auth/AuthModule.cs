@@ -381,12 +381,17 @@ public sealed class AuthModule : IModule
         if (errors.Count > 0 || req.Username is null || req.DisplayName is null || req.Password is null)
             throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
         var id = Guid.CreateVersion7();
+        var hash = PasswordHasher.Hash(req.Password);
         await db.Tx(async (c, tx) =>
         {
+            // submissions arriving together: one at a time, and only the first finds the database without people
+            await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtext('raval.setup.first_admin'))", null, ct));
+            if (await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from iam.users where deleted_at is null)", null, ct)))
+                throw ApiException.Conflict("راه‌اندازی نخست قبلاً انجام شده است.", "already_done");
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.users (id, username, display_name, password_hash, password_changed_at, is_system_admin, status)
                 values (@id, @u, @d, @h, now(), true, 'active')
-                """, new { id, u = req.Username.Trim(), d = req.DisplayName.Trim(), h = PasswordHasher.Hash(req.Password) }, ct));
+                """, new { id, u = req.Username.Trim(), d = req.DisplayName.Trim(), h = hash }, ct));
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, granted_by, reason)
                 values (gen_random_uuid(), @root, 'user', @id, @lvl, @id, 'first administrator')
