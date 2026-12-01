@@ -13,9 +13,12 @@ namespace Raval.Modules.Automation.Services;
 
 /// <summary>
 /// One record as a rule sees it, as its run-as identity: fields hidden for that identity and sensitive fields it may
-/// not view are absent from conditions, expressions and mappings; templates (texts people read) always show
-/// sensitive values masked and never show fields hidden from anyone. The working copy <see cref="Data"/> follows the
-/// run's own setField actions, so later actions see them; <c>previous.x</c> is the value before the event.
+/// not view are absent from conditions, expressions and mappings (sensitive cells of a grid are masked, or left out
+/// of conditions as the SQL side reads them); templates (texts people read) always show sensitive values masked and
+/// never show fields hidden from anyone. A field is sensitive, or hidden from some people, when it is so in the
+/// record's version or in the current one — the forms module masks and hides it on old records the same way. The
+/// working copy <see cref="Data"/> follows the run's own setField actions, so later actions see them;
+/// <c>previous.x</c> is the value before the event.
 /// </summary>
 public sealed partial class RuleContext
 {
@@ -51,22 +54,59 @@ public sealed partial class RuleContext
 
     public FieldDef? Field(string key) => Schema.Field(key) ?? Current.Field(key);
 
+    /// <summary>The definition that makes the field sensitive — of the record's version or of the current one (null: not sensitive).</summary>
+    public FieldDef? SensitiveDef(string key) =>
+        Schema.Field(key) is { Sensitive: true } f ? f : Current.Field(key) is { Sensitive: true } cf ? cf : null;
+
+    public bool Sensitive(string key) => SensitiveDef(key) is not null;
+
+    /// <summary>Hidden from some people (field access) in the record's version or in the current one.</summary>
+    public bool HiddenForSome(string key) => Schema.Field(key)?.Access?.HiddenFor.Count > 0 || Current.Field(key)?.Access?.HiddenFor.Count > 0;
+
+    /// <summary>Sensitive columns of a grid, in the record's version or in the current one.</summary>
+    public List<FieldDef> SensitiveCells(string key) =>
+        new[] { Schema.Field(key), Current.Field(key) }.Where(g => g?.Type == "grid").SelectMany(g => g!.Components ?? [])
+            .Where(c => c.Sensitive).DistinctBy(c => c.Key).ToList();
+
     /// <summary>A field the identity may not read: hidden for it, or sensitive without ViewSensitive.</summary>
-    public bool Invisible(FieldDef f) => (f.Sensitive && !CanViewSensitive) || FieldAccess.GetValueOrDefault(f.Key) == "hidden";
+    public bool Invisible(FieldDef f) => (Sensitive(f.Key) && !CanViewSensitive) || FieldAccess.GetValueOrDefault(f.Key) == "hidden";
 
     public IReadOnlyList<string> ChangedKeys => Changes?.Select(x => x.Key).ToList() ?? [];
 
     // ------------------------------------------------------------------------------------------ raw values
 
-    /// <summary>A field's value as the identity may use it (null when invisible).</summary>
-    public JsonNode? Value(string key) => Field(key) is { } f && !Invisible(f) ? Data[key]?.DeepClone() : null;
+    /// <summary>A field's value as the identity may use it (null when invisible; a grid's sensitive cells masked without ViewSensitive).</summary>
+    public JsonNode? Value(string key) => Field(key) is { } f && !Invisible(f) ? Readable(f, Data[key]) : null;
 
     /// <summary>The value before the event: the history's "from" for changed fields, the starting value otherwise.</summary>
     public JsonNode? Previous(string key)
     {
         if (key == "$status") return Changes?["$status"] is JsonObject s ? s["from"]?.DeepClone() : JsonValue.Create(Record.Status);
         if (Field(key) is not { } f || Invisible(f)) return null;
-        return Changes?[key] is JsonObject ch ? ch["from"]?.DeepClone() : Original[key]?.DeepClone();
+        return Readable(f, RawPrevious(key));
+    }
+
+    private JsonNode? RawPrevious(string key) => Changes?[key] is JsonObject ch ? ch["from"] : Original[key];
+
+    /// <summary>A copy of a visible value; without ViewSensitive the sensitive cells of a grid are masked (as the record page shows them).</summary>
+    private JsonNode? Readable(FieldDef f, JsonNode? v)
+    {
+        var copy = v?.DeepClone();
+        if (CanViewSensitive || copy is not JsonArray rows || SensitiveCells(f.Key) is not { Count: > 0 } cells) return copy;
+        foreach (var row in rows.OfType<JsonObject>())
+            foreach (var c in cells)
+                if (!FormsBridge.Empty(row[c.Key])) row[c.Key] = FormsBridge.Mask(c, row[c.Key]);
+        return copy;
+    }
+
+    /// <summary>A visible value as conditions read it: without ViewSensitive a grid's sensitive cells are left out, as the SQL side reads the rows.</summary>
+    private JsonNode? Conditional(FieldDef f, JsonNode? v)
+    {
+        if (CanViewSensitive || v is not JsonArray rows || SensitiveCells(f.Key) is not { Count: > 0 } cells) return FormsBridge.ConditionValue(f, v);
+        var copy = (JsonArray)rows.DeepClone();
+        foreach (var row in copy.OfType<JsonObject>())
+            foreach (var c in cells) row.Remove(c.Key);
+        return FormsBridge.ConditionValue(f, copy);
     }
 
     private static JsonNode? Str(string? s) => s is null ? null : JsonValue.Create(s);
@@ -82,7 +122,7 @@ public sealed partial class RuleContext
         {
             var key = name["previous.".Length..];
             if (key == "$status") return Previous(key);
-            return Field(key) is { } pf && !Invisible(pf) ? FormsBridge.ConditionValue(pf, Previous(key)) : null;
+            return Field(key) is { } pf && !Invisible(pf) ? Conditional(pf, RawPrevious(key)) : null;
         }
         if (name.StartsWith("changed.", StringComparison.Ordinal)) return JsonValue.Create(ChangedKeys.Contains(name["changed.".Length..]));
         switch (name)
@@ -100,7 +140,7 @@ public sealed partial class RuleContext
             case "$orgUnit": return IdStr(Record.OrgUnitId);
             case "$updatedBy": return IdStr(Record.UpdatedBy);
         }
-        return Field(name) is { } f && !Invisible(f) ? FormsBridge.ConditionValue(f, Data[name]) : null;
+        return Field(name) is { } f && !Invisible(f) ? Conditional(f, Data[name]) : null;
     }
 
     /// <summary>Leaves over fields the identity may not read become "false" (the SQL side does the same for an unknown field).</summary>
@@ -255,14 +295,15 @@ public sealed partial class RuleContext
     public string Show(FieldDef f, JsonNode? v)
     {
         if (FormsBridge.Empty(v) || FieldAccess.GetValueOrDefault(f.Key) == "hidden") return "";
-        if (f.Sensitive && !CanViewSensitive) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        if (!CanViewSensitive && SensitiveDef(f.Key) is { } sf) return Js.Text(FormsBridge.Mask(sf, v)) ?? "";
         return FormsBridge.Display(f, v);
     }
 
     private string Display(string key, JsonNode? v)
     {
-        if (Field(key) is not { } f || f.Access?.HiddenFor.Count > 0 || FormsBridge.Empty(v)) return "";
-        if (f.Sensitive || Invisible(f)) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        if (Field(key) is not { } f || HiddenForSome(key) || FormsBridge.Empty(v)) return "";
+        if (SensitiveDef(key) is { } sf) return Js.Text(FormsBridge.Mask(sf, v)) ?? "";
+        if (Invisible(f)) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
         return FormsBridge.Display(f, v);
     }
 

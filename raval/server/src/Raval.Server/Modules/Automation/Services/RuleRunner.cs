@@ -322,7 +322,8 @@ public sealed class RuleRunner(
     {
         var schema = await forms.Version(form.Id, row.FormVersion, ct, tx) ?? current;
         var canSensitive = who.IsSystem || (await forms.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ViewSensitive);
-        IReadOnlyDictionary<string, string> fieldAccess = who.IsSystem ? new Dictionary<string, string>() : await forms.FieldAccess(who, schema, ct);
+        // a field hidden from the identity in the record's version or in the current one (as the record page decides)
+        IReadOnlyDictionary<string, string> fieldAccess = who.IsSystem ? new Dictionary<string, string>() : await forms.FieldAccess(who, schema, current, ct);
         var principal = who.User is { } u ? (await access.Principals(u.Id, ct)).Context() : new ConditionContext();
         var people = new[] { row.OwnerId, row.CreatedBy, row.UpdatedBy, ev.ActorId }.Where(g => g is not null).Select(g => g!.Value).Distinct().ToArray();
         var names = (await tx.Connection!.QueryAsync<(Guid Id, string Name)>(tx.Cmd("""
@@ -738,11 +739,12 @@ public sealed class RuleRunner(
         else x.Fail(i, $"«{host}»: {delivery.Message}");
     }
 
-    /// <summary>The JSON a webhook posts: record facts and the chosen fields — never sensitive fields, nor fields hidden from anyone.</summary>
+    /// <summary>The JSON a webhook posts: record facts and the chosen fields — never sensitive fields, nor fields hidden
+    /// from anyone (in the record's version or in the current one).</summary>
     private static JsonObject WebhookBody(RuleContext ctx, JsonObject a, Exec x)
     {
         var chosen = a["fields"] is JsonArray ? Js.StrList(a["fields"]) : ctx.Schema.Fields.Select(f => f.Key).ToList();
-        var allowed = chosen.Select(ctx.Field).Where(f => f is not null && !f.Sensitive && !(f.Access?.HiddenFor.Count > 0) && !ctx.Invisible(f)
+        var allowed = chosen.Select(ctx.Field).Where(f => f is not null && !ctx.Sensitive(f.Key) && !ctx.HiddenForSome(f.Key) && !ctx.Invisible(f)
             && !FormsBridge.IsFileOrGrid(f) && f.Type is not "signature").Select(f => f!).ToList();
         var data = new JsonObject();
         foreach (var f in allowed) data[f.Key] = ctx.Data[f.Key]?.DeepClone();

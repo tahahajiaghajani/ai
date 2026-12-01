@@ -78,7 +78,11 @@ public sealed partial class RuleValidator(
         public FieldDef? Field(string key) => Schema?.Field(key);
         public bool Exists(string key) => Schema?.Field(key) is not null;
         public bool HiddenForAuthor(FieldDef f) => !System && FieldAccess.GetValueOrDefault(f.Key) == "hidden";
-        public bool SensitiveForAuthor(FieldDef f) => f.Sensitive && !CanSensitive;
+        /// <summary>Sensitive (or a grid with sensitive columns) and the author may not view sensitive values.</summary>
+        public bool SensitiveForAuthor(FieldDef f) => (f.Sensitive || SensitiveCells(f)) && !CanSensitive;
+        public static bool SensitiveCells(FieldDef f) => f.Type == "grid" && f.Components?.Any(c => c.Sensitive) == true;
+        /// <summary>"The author may not read sensitive «x»" — a field or a grid's columns.</summary>
+        public static string SensitiveLabel(FieldDef f) => SensitiveCells(f) && !f.Sensitive ? $"ستون‌های حساس جدول «{f.Label}»" : $"فیلد حساس «{f.Label}»";
     }
 
     /// <summary>Where a rule lives and who may manage it. Throws 404/403 (not validation errors): the person may not even see the place.</summary>
@@ -236,7 +240,7 @@ public sealed partial class RuleValidator(
                 var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
                     : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
                 if (c.Field(key) is not { } f) continue;
-                if (c.SensitiveForAuthor(f)) c.E.Add("condition", $"شرط از فیلد حساس «{f.Label}» استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
+                if (c.SensitiveForAuthor(f)) c.E.Add("condition", $"شرط از {Scope.SensitiveLabel(f)} استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
                 if (c.HiddenForAuthor(f)) c.E.Add("condition", $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در شرط به کار نمی‌رود.");
             }
         if (type == TriggerTypes.Schedule && Fields(condition).Any(n => n.StartsWith("user.", StringComparison.Ordinal)))
@@ -331,7 +335,7 @@ public sealed partial class RuleValidator(
                     if (sourceKey == "$actor" && c.Trigger.Type == TriggerTypes.Schedule) c.E.Add(key, "در زمان‌بندی کسی رویداد را نساخته است؛ «انجام‌دهنده» در دسترس نیست.");
                 }
                 else if (c.Field(sourceKey) is not { } sf) c.E.Add(key, $"فیلد «{sourceKey}» در فرم نیست.");
-                else if (c.SensitiveForAuthor(sf)) c.E.Add(key, $"نویسندهٔ قاعده اجازهٔ دیدن فیلد حساس «{sf.Label}» را ندارد.");
+                else if (c.SensitiveForAuthor(sf)) c.E.Add(key, $"نویسندهٔ قاعده اجازهٔ دیدن {Scope.SensitiveLabel(sf)} را ندارد.");
                 else if (c.HiddenForAuthor(sf)) c.E.Add(key, $"فیلد «{sf.Label}» برای نویسندهٔ قاعده پنهان است.");
                 o["source"] = source;
                 break;

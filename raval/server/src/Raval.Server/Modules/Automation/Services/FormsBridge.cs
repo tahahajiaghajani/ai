@@ -60,6 +60,11 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security)
     public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, CancellationToken ct) =>
         security.FieldAccess(who, schema, ct);
 
+    /// <summary>Field access on a record of version <paramref name="schema"/>: that version's rules and the current one's
+    /// (a field hidden later is hidden on old records too), as the record page applies them.</summary>
+    public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, ParsedSchema current, CancellationToken ct) =>
+        security.FieldAccess(who, schema, current, ct);
+
     /// <summary>SQL of a field or system column for conditions (null: unknown, or sensitive when not allowed).</summary>
     public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive) =>
         RecordSecurity.Resolve(schema, name, allowSensitive);

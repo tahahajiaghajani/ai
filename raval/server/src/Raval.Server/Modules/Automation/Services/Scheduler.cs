@@ -106,7 +106,8 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
         {
             if (name.StartsWith('$')) return FormsBridge.IsSystemField(name) ? FormsBridge.Resolve(current, name, allowSensitive: true) : null;
             if (current.Field(name) is not { } f || (f.Sensitive && !canSensitive) || hidden.GetValueOrDefault(name) == "hidden") return null;
-            return FormsBridge.Resolve(current, name, allowSensitive: true);
+            // without ViewSensitive a grid's rows are read without their sensitive cells (as a run reads them)
+            return FormsBridge.Resolve(current, name, allowSensitive: canSensitive);
         }
         var condition = Condition.IsEmpty(rule.Condition) ? "true"
             : new ConditionSql(Resolve, principal, args, "asc").Compile(FormsBridge.NormalizeCondition(rule.Condition, current.Field));
