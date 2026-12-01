@@ -122,7 +122,7 @@ internal static class ProcessTools
                     ended.Add(r.Description);
                     break;
                 case ProcessEndOutcome.NotIt:
-                    log.Info($"process {pid} ({Path.GetFileName(path)}) has ended meanwhile: {r.Reason}, left alone");
+                    log.Info($"process {pid} ({Path.GetFileName(path)} when it was found) is left alone: {r.Reason}");
                     break;
                 case ProcessEndOutcome.Failed:
                     log.Warn($"{r.Description} could not be ended: {r.Reason}");
