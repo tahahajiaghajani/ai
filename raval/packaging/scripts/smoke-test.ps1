@@ -84,17 +84,46 @@ function Get-ThreadStates([int]$Id) {
     } catch { return "not readable: $($_.Exception.Message)" }
 }
 
+# the Windows functions the crash cases call (one type: Add-Type cannot add members to a type it has built already)
+function Initialize-Native {
+    if ('RavalSmoke.Native' -as [type]) { return }
+    Add-Type -Namespace RavalSmoke -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenThread(uint access, bool inheritHandle, int threadId);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);
+[DllImport("ntdll.dll")] public static extern int NtQueryInformationThread(IntPtr thread, int infoClass, out int info, int length, IntPtr returnLength);
+'@
+}
+
+# each thread of a process with its suspend count (NtQueryInformationThread, ThreadSuspendCount, Windows 8.1 and later)
+# and its state. NtSuspendProcess raises the count of every thread at once, but a thread in a kernel wait that holds
+# off kernel APCs keeps reading "Wait/Executive" until that wait ends; it can never run its own code again before the
+# suspension lands, so the count - not the state - says whether a thread is suspended. -1: not readable.
+function Get-SuspendCounts([int]$Id) {
+    Initialize-Native
+    [System.Diagnostics.Process]::EnterDebugMode()
+    $threads = @()
+    foreach ($t in @((Get-Process -Id $Id -ErrorAction Stop).Threads)) {
+        $state = if ("$($t.ThreadState)" -eq 'Wait') { "Wait/$($t.WaitReason)" } else { "$($t.ThreadState)" }
+        $count = -1
+        $h = [RavalSmoke.Native]::OpenThread(0x0040, $false, [int]$t.Id) # THREAD_QUERY_INFORMATION
+        if ($h -ne [IntPtr]::Zero) {
+            try {
+                $value = 0
+                if ([RavalSmoke.Native]::NtQueryInformationThread($h, 35, [ref]$value, 4, [IntPtr]::Zero) -eq 0) { $count = $value }
+            } finally { [void][RavalSmoke.Native]::CloseHandle($h) }
+        }
+        $threads += [pscustomobject]@{ Id = [int]$t.Id; Count = $count; State = $state }
+    }
+    return $threads
+}
+
 # suspends every thread of a process (NtSuspendProcess, as a debugger does): the state of a PostgreSQL child created
 # suspended and never resumed because its server process was killed in that moment. It needs SeDebugPrivilege: the
 # processes of NT SERVICE\RavalDB grant administrators no access of their own.
 function Suspend-Process([int]$Id) {
-    if (-not ('RavalSmoke.Native' -as [type])) {
-        Add-Type -Namespace RavalSmoke -Name Native -MemberDefinition @'
-[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
-[DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
-[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);
-'@
-    }
+    Initialize-Native
     [System.Diagnostics.Process]::EnterDebugMode()
     $h = [RavalSmoke.Native]::OpenProcess(0x0800, $false, $Id) # PROCESS_SUSPEND_RESUME
     if ($h -eq [IntPtr]::Zero) { Fail "process $Id cannot be opened to suspend it (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
@@ -355,15 +384,27 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild)
         # the checkpointer never ends on its own while it is suspended (it cannot notice its server process is gone)
         $frozen = $children | Where-Object { "$($_.CommandLine)" -match '--forkchild="checkpointer"' } | Select-Object -First 1
         if (-not $frozen) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "PostgreSQL's server process $($postmaster.ProcessId) has no checkpointer: $(@($children | ForEach-Object { $_.CommandLine }) -join '; ')" }
+        # every thread's suspend count is 1 or more; a thread the checkpointer started after NtSuspendProcess listed its
+        # threads would not be, so the process is suspended again (at most three times in all)
         Suspend-Process ([int]$frozen.ProcessId)
-        $deadline = (Get-Date).AddSeconds(10)
+        $threads = @(Get-SuspendCounts ([int]$frozen.ProcessId))
+        for ($try = 1; $try -lt 3 -and @($threads | Where-Object { $_.Count -lt 1 }).Count -gt 0; $try++) {
+            Suspend-Process ([int]$frozen.ProcessId)
+            $threads = @(Get-SuspendCounts ([int]$frozen.ProcessId))
+        }
+        $described = @($threads | ForEach-Object { "$($_.Id) $($_.State) (suspend count $($_.Count))" }) -join ', '
+        if ($threads.Count -eq 0 -or @($threads | Where-Object { $_.Count -lt 1 }).Count -gt 0) {
+            Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5)
+            Fail "the checkpointer $($frozen.ProcessId) is not suspended: threads $described"
+        }
+        # the suspension lands in a thread in a kernel wait only when that wait ends: its state is logged, not required,
+        # but the threads that can take it now should show it (db-service.log names the process with these states)
+        $deadline = (Get-Date).AddSeconds(5)
         do {
             Start-Sleep -Milliseconds 500
             $states = Get-ThreadStates ([int]$frozen.ProcessId)
-            $other = @($states -split ', ' | Where-Object { $_ -ne 'Wait/Suspended' })
-        } while ($other.Count -gt 0 -and (Get-Date) -lt $deadline)
-        if ($other.Count -gt 0) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "the checkpointer $($frozen.ProcessId) is not suspended: threads $states" }
-        Write-Log "the checkpointer postgres.exe $($frozen.ProcessId) is suspended (threads $states)"
+        } while (@($states -split ', ' | Where-Object { $_ -eq 'Wait/Suspended' }).Count -eq 0 -and (Get-Date) -lt $deadline)
+        Write-Log "the checkpointer postgres.exe $($frozen.ProcessId) is suspended: threads $described; now $states"
     }
     $watchBefore = Get-WatchStarts
     $killedAt = Get-Date
@@ -425,9 +466,9 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild)
             Show-RecoveryDiagnostics $killedAt
             Fail "the suspended checkpointer $frozenId is still there"
         }
-        $ended = $serviceLog | Where-Object { $_ -match 'ended with the job' -and $_ -match "postgres\.exe $frozenId \([^)]*Wait/Suspended" } | Select-Object -First 1
-        if (-not $ended) { Show-RecoveryDiagnostics $killedAt; Fail "db-service.log does not name the suspended checkpointer $frozenId (threads Wait/Suspended) among the processes ended with the job" }
-        Write-Log "RavalDB's job ended the suspended checkpointer $frozenId"
+        $ended = $serviceLog | Where-Object { $_ -match 'ended with the job' -and $_ -match "postgres\.exe $frozenId \(" } | Select-Object -First 1
+        if (-not $ended) { Show-RecoveryDiagnostics $killedAt; Fail "db-service.log does not name the suspended checkpointer $frozenId among the processes ended with the job" }
+        Write-Log "RavalDB's job ended the suspended checkpointer $frozenId$(if ($ended -match 'Wait/Suspended') { ' (db-service.log saw its threads suspended)' })"
     }
 
     $deadline = (Get-Date).AddMinutes(2)
