@@ -67,6 +67,8 @@ internal abstract class WorkItem
     public int Attempts { get; internal set; }
     /// <summary>A provider that answered "overloaded" (HTTP 429) is sent the call again only from this time on.</summary>
     internal DateTimeOffset NotBefore { get; set; }
+    /// <summary>When the call's timeout ends it (MaxValue: no timeout).</summary>
+    internal DateTimeOffset DeadlineAt { get; set; } = DateTimeOffset.MaxValue;
     /// <summary>"Overloaded" answers so far (each one doubles the pause).</summary>
     internal int Overloads { get; set; }
     /// <summary>Runs in a merged embedding batch with other calls (it can end before the batch does).</summary>

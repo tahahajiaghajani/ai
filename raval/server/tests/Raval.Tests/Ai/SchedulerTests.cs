@@ -451,6 +451,21 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task CallIsNotHeldPastItsDeadlineForAProviderThatAsksForALongPause()
+    {
+        Targets(Target(capacity: 1));
+        // the provider's quota is spent: "try again in 10 minutes"
+        _exec.Immediate = (_, _) => ExecResult.Retry(new AiBusyException(600, "سهمیهٔ سرویس مدل تمام شد."), TimeSpan.FromMinutes(10));
+        var w = Chat(1, timeout: TimeSpan.FromMinutes(3));
+        _s.Enqueue(w);
+        await Wait.Until(() => w.IsFinished, what: "ended at once, not at its deadline");
+        Assert.Equal(WorkOutcome.Error, w.Outcome);
+        var e = await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Channel.Reader.ReadAllAsync()) { } });
+        Assert.Equal(600, e.RetryAfterSeconds);
+        Assert.Single(_exec.Started);
+    }
+
+    [Fact]
     public async Task TimeOnAFailedProviderIsNotQueueTime()
     {
         Targets(Target("a"), Target("b", group: 1));

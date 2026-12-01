@@ -212,6 +212,7 @@ internal sealed class AiScheduler : IDisposable
             if (refused is null)
             {
                 item.EnqueuedAt = item.WaitingSince = now;
+                item.DeadlineAt = item.Timeout > TimeSpan.Zero && item.Timeout != System.Threading.Timeout.InfiniteTimeSpan ? now + item.Timeout : DateTimeOffset.MaxValue;
                 item.Target = target;
                 item.State = WorkState.Waiting;
                 AddWaiting(target, item, front: false);
@@ -542,7 +543,18 @@ internal sealed class AiScheduler : IDisposable
             return;
         }
         SchedTarget? next = null;
-        if (same is not null && !same.Removed && same.Availability().State != TargetState.Unavailable) next = same;
+        var pause = TimeSpan.Zero;
+        if (same is not null && !same.Removed && same.Availability().State != TargetState.Unavailable)
+        {
+            next = same;
+            pause = OverloadPause(item.Overloads + 1, retryAfter);
+            // the provider would take it again only after the call's deadline: the caller hears it now, not at the deadline
+            if (now + pause >= item.DeadlineAt)
+            {
+                Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
+                return;
+            }
+        }
         else
         {
             if (item.Target is { } failed) item.Tried.Add(failed.Id);
@@ -561,13 +573,14 @@ internal sealed class AiScheduler : IDisposable
         item.StartedAt = null;
         // an overloaded provider is asked again after a pause (its Retry-After, else 1, 2, 4 … 30 s), not at once: the
         // freed slot would otherwise send the call straight back and spend every attempt within milliseconds
-        item.NotBefore = ReferenceEquals(next, same) ? now + OverloadPause(++item.Overloads, retryAfter) : DateTimeOffset.MinValue;
+        if (ReferenceEquals(next, same)) item.Overloads++;
+        item.NotBefore = ReferenceEquals(next, same) ? now + pause : DateTimeOffset.MinValue;
         AddWaiting(next, item, front: true);
     }
 
     internal static TimeSpan OverloadPause(int overloads, TimeSpan? retryAfter) =>
         retryAfter is { } asked && asked > TimeSpan.Zero
-            ? TimeSpan.FromSeconds(Math.Min(60, asked.TotalSeconds))
+            ? TimeSpan.FromSeconds(Math.Min(TimeSpan.FromHours(1).TotalSeconds, asked.TotalSeconds))
             : TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Max(0, overloads - 1))));
 
     private static Exception AsCallerError(Exception? error) => error switch
