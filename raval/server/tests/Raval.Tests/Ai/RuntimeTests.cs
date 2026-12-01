@@ -1,0 +1,472 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.Logging.Abstractions;
+using Raval.App;
+using Raval.Core.Http;
+using Raval.Core.Resources;
+using Raval.Modules.Ai;
+using Raval.Modules.Ai.Runtime;
+using Raval.Modules.Ai.Scheduling;
+
+namespace Raval.Tests.Ai;
+
+public class LaunchPlannerTests
+{
+    private static HardwareProfile Profile(string tier, long ramMb, int cores, params GpuInfo[] gpus) =>
+        HardwareProfile.From(new HardwareInfo("test", "host", cores * 2, cores, true, false, ramMb, ramMb * 3 / 4, 500_000, gpus),
+            new RavalOptions { Resources = { Profile = tier } });
+
+    private static ModelEntry Chat8B => new()
+    {
+        Name = "qwen3-8b-q4_k_m", File = "qwen3-8b.gguf", Role = ModelRoles.Chat, Size = 5_000L * 1024 * 1024,
+        Layers = 36, TrainCtx = 40960, KvBytesPerToken = 36L * 8 * 256 * 2,
+    };
+
+    private static ModelEntry Chat3B => new()
+    {
+        Name = "qwen2.5-3b-q4_k_m", File = "qwen2.5-3b.gguf", Role = ModelRoles.Chat, Size = 2_000L * 1024 * 1024,
+        Layers = 36, TrainCtx = 32768, KvBytesPerToken = 36L * 2 * 256 * 2,
+    };
+
+    private static ModelEntry Chat14B => new()
+    {
+        Name = "qwen3-14b-q4_k_m", File = "qwen3-14b.gguf", Role = ModelRoles.ChatLarge, Size = 9_000L * 1024 * 1024,
+        Layers = 40, TrainCtx = 40960, KvBytesPerToken = 40L * 8 * 256 * 2,
+    };
+
+    private static ModelEntry BgeM3 => new()
+    {
+        Name = "bge-m3-q8_0", File = "bge-m3.gguf", Role = ModelRoles.Embed, Size = 600L * 1024 * 1024,
+        Layers = 24, TrainCtx = 8192, KvBytesPerToken = 24L * 16 * 128 * 2 * 2, Dims = 1024,
+    };
+
+    private static readonly LlamaBuild Cpu = new("cpu", "/opt/llama/cpu/llama-server", []);
+    private static LlamaBuild Cuda(long freeMb, long totalMb = 24_564) => new("cuda", "/opt/llama/cuda/llama-server", [new LlamaDevice("CUDA", 0, "NVIDIA RTX", totalMb, freeMb)]);
+    private static LlamaBuild Vulkan(long freeMb) => new("vulkan", "/opt/llama/vulkan/llama-server", [new LlamaDevice("Vulkan", 0, "AMD Radeon RX 7600", 8176, freeMb)]);
+
+    private static LaunchPlan Plan(string role, ModelEntry m, HardwareProfile p, IReadOnlyList<LlamaBuild> builds, RuntimeOverrides? o = null, long? availableRam = null, long vramOthers = 0) =>
+        LaunchPlanner.Plan(new PlanInput(role, m, "/data/models/" + m.File, p, builds, o ?? new RuntimeOverrides(), 18080 + ModelRoles.Index(role), "secret-key",
+            availableRam ?? p.Hardware.AvailableRamMb, vramOthers));
+
+    private static string Arg(LaunchPlan plan, string name) => plan.Args[plan.Args.ToList().IndexOf(name) + 1];
+
+    [Fact]
+    public void LaptopRunsASmallModelOnTheCpu()
+    {
+        var p = Profile("laptop", 8_192, 4);
+        var plan = Plan(ModelRoles.Chat, Chat3B, p, [Cpu]);
+        Assert.True(plan.Ok, plan.Error);
+        Assert.Equal("cpu", plan.Backend);
+        Assert.Equal(0, plan.GpuLayers);
+        Assert.Equal(1, plan.Parallel);
+        Assert.Equal(4096, plan.ContextPerSlot);
+        Assert.Equal("4096", Arg(plan, "-c"));
+        Assert.Equal("1", Arg(plan, "-np"));
+        Assert.Equal("0", Arg(plan, "-ngl"));
+        Assert.Equal(p.AiThreads.ToString(), Arg(plan, "-t"));
+        Assert.Equal("127.0.0.1", Arg(plan, "--host"));
+        Assert.Equal("18080", Arg(plan, "--port"));
+        Assert.Equal("secret-key", Arg(plan, "--api-key"));
+        Assert.Equal(Chat3B.Name, Arg(plan, "--alias"));
+        Assert.Contains("--cont-batching", plan.Args);
+        Assert.DoesNotContain("--no-mmap", plan.Args);
+        Assert.DoesNotContain("secret-key", plan.Display());
+    }
+
+    [Fact]
+    public void ServerWithABigNvidiaGpuOffloadsEverything()
+    {
+        var p = Profile("medium", 32_768, 8, new GpuInfo("NVIDIA RTX 4090", "NVIDIA", 24_564, 23_000, "nvidia-smi"));
+        var plan = Plan(ModelRoles.Chat, Chat8B, p, [Cuda(23_000), Cpu]);
+        Assert.True(plan.Ok, plan.Error);
+        Assert.Equal("cuda", plan.Backend);
+        Assert.True(plan.FullOffload);
+        Assert.Equal("999", Arg(plan, "-ngl"));
+        Assert.Equal(4, plan.Parallel);
+        Assert.Equal(16_384, plan.ContextPerSlot);
+        Assert.Equal((16_384 * 4).ToString(), Arg(plan, "-c"));
+        Assert.True(plan.Threads <= 4);
+        Assert.True(plan.EstimatedVramMb > 5_000);
+    }
+
+    [Fact]
+    public void ContextShrinksSoTheModelStaysOnTheGpu()
+    {
+        // 12 GB free: the weights fit, 4 × 16k context does not — a shorter context keeps every layer on the GPU
+        var p = Profile("medium", 32_768, 8, new GpuInfo("NVIDIA RTX 4070", "NVIDIA", 12_282, 12_000, "nvidia-smi"));
+        var plan = Plan(ModelRoles.Chat, Chat8B, p, [Cuda(12_000, 12_282), Cpu]);
+        Assert.True(plan.FullOffload, string.Join(" | ", plan.Warnings));
+        Assert.True(plan.ContextPerSlot < 16_384);
+        Assert.True(plan.ContextPerSlot >= 4_096);
+        Assert.NotEmpty(plan.Warnings);
+    }
+
+    [Fact]
+    public void SmallGpuGetsPartOfTheLayers()
+    {
+        var p = Profile("large", 65_536, 16, new GpuInfo("NVIDIA T400", "NVIDIA", 8_192, 7_500, "nvidia-smi"));
+        var plan = Plan(ModelRoles.ChatLarge, Chat14B, p, [Cuda(7_500, 8_192), Cpu]);
+        Assert.True(plan.Ok, plan.Error);
+        Assert.Equal("cuda", plan.Backend);
+        Assert.False(plan.FullOffload);
+        Assert.InRange(plan.GpuLayers, 1, 39);
+        Assert.Equal(3, plan.Parallel); // the large model gets half of the 6 slots
+        Assert.Contains(plan.Warnings, w => w.Contains("لایه"));
+    }
+
+    [Fact]
+    public void AmdGpuUsesVulkan()
+    {
+        var p = Profile("small", 16_384, 6);
+        var plan = Plan(ModelRoles.Chat, Chat3B, p, [Vulkan(7_900), Cpu]);
+        Assert.Equal("vulkan", plan.Backend);
+        Assert.True(plan.FullOffload);
+        Assert.Equal(2, plan.Parallel);
+        Assert.Equal(8_192, plan.ContextPerSlot);
+    }
+
+    [Fact]
+    public void SettingsCanForceTheCpuAndTheSlots()
+    {
+        var p = Profile("medium", 32_768, 8, new GpuInfo("NVIDIA RTX 4090", "NVIDIA", 24_564, 23_000, "nvidia-smi"));
+        var plan = Plan(ModelRoles.Chat, Chat8B, p, [Cuda(23_000), Cpu], new RuntimeOverrides(Backend: "cpu", Slots: 3, ContextPerSlot: 8192, Threads: 5, ExtraArgs: ["--jinja"]));
+        Assert.Equal("cpu", plan.Backend);
+        Assert.Equal(0, plan.GpuLayers);
+        Assert.Equal(3, plan.Parallel);
+        Assert.Equal(8192, plan.ContextPerSlot);
+        Assert.Equal("5", Arg(plan, "-t"));
+        Assert.Equal("--jinja", plan.Args[^1]);
+    }
+
+    [Fact]
+    public void EmbeddingAndRerankProcesses()
+    {
+        var p = Profile("medium", 32_768, 8);
+        var embed = Plan(ModelRoles.Embed, BgeM3, p, [Cpu]);
+        Assert.Contains("--embedding", embed.Args);
+        Assert.Equal("2048", Arg(embed, "-ub"));
+        Assert.Equal("2048", Arg(embed, "-b"));
+        Assert.Equal(2, embed.Parallel);
+        Assert.Equal("18082", Arg(embed, "--port"));
+        var rerankModel = new ModelEntry { Name = "bge-reranker-v2-m3", File = "rr.gguf", Role = ModelRoles.Rerank, Size = 600L * 1024 * 1024, Layers = 24, TrainCtx = 8192 };
+        var rerank = Plan(ModelRoles.Rerank, rerankModel, p, [Cpu]);
+        Assert.Contains("--reranking", rerank.Args);
+        Assert.DoesNotContain("--embedding", rerank.Args);
+    }
+
+    [Fact]
+    public void TightMemoryShrinksTheContextOrWarns()
+    {
+        var p = Profile("small", 16_384, 6);
+        var plan = Plan(ModelRoles.Chat, Chat8B, p, [Cpu], availableRam: 6_500);
+        Assert.True(plan.Ok);
+        Assert.True(plan.ContextPerSlot * plan.Parallel < 8_192 * 2);
+        Assert.NotEmpty(plan.Warnings);
+    }
+
+    [Fact]
+    public void MissingRuntimeOrTooBigModelIsAnError()
+    {
+        var p = Profile("laptop", 8_192, 4);
+        Assert.False(Plan(ModelRoles.Chat, Chat3B, p, []).Ok);
+        var huge = new ModelEntry { Name = "huge", File = "huge.gguf", Role = ModelRoles.Chat, Size = 40_000L * 1024 * 1024, Layers = 80 };
+        Assert.Contains("بزرگ", Plan(ModelRoles.Chat, huge, p, [Cpu]).Error);
+    }
+
+    [Fact]
+    public void ParsesListDevices()
+    {
+        const string output = """
+            ggml_vulkan: Found 2 Vulkan devices:
+            Available devices:
+              CUDA0: NVIDIA GeForce RTX 4090 (24563 MiB, 23012 MiB free)
+              Vulkan0: NVIDIA GeForce RTX 4090 (24576 MiB, 24576 MiB free)
+              Vulkan1: llvmpipe (LLVM 15.0.7, 256 bits) (8000 MiB, 8000 MiB free)
+            """;
+        var devices = LlamaDevices.Parse(output);
+        Assert.Equal(2, devices.Count);
+        Assert.Equal(new LlamaDevice("CUDA", 0, "NVIDIA GeForce RTX 4090", 24563, 23012), devices[0]);
+        Assert.Equal("Vulkan0", devices[1].Id);
+        Assert.Empty(LlamaDevices.Parse("Available devices:\n"));
+    }
+
+    [Fact]
+    public void ReadsGgufHeaders()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"raval-gguf-{Guid.NewGuid():N}.gguf");
+        try
+        {
+            GgufFiles.Write(path, "qwen3", layers: 28, ctx: 40960, embedding: 2048, heads: 16, kvHeads: 8, name: "Qwen3 1.7B");
+            var info = Gguf.Read(path);
+            Assert.Equal("qwen3", info.Architecture);
+            Assert.Equal("Qwen3 1.7B", info.Name);
+            Assert.Equal("apache-2.0", info.License);
+            Assert.Equal(28, info.Layers);
+            Assert.Equal(40960, info.ContextLength);
+            Assert.True(info.HasChatTemplate);
+            Assert.Equal(28L * 8 * (128 + 128) * 2, info.KvBytesPerToken);
+            Assert.False(info.IsEncoder);
+            Assert.True(Gguf.IsGguf(path));
+            File.WriteAllText(path, "not a model");
+            Assert.False(Gguf.IsGguf(path));
+            Assert.Throws<InvalidDataException>(() => Gguf.Read(path));
+        }
+        finally { File.Delete(path); }
+    }
+}
+
+public class ModelRegistryTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "raval-models-" + Guid.NewGuid().ToString("N"));
+    private readonly RavalOptions _options;
+    private readonly ModelRegistry _registry;
+
+    public ModelRegistryTests()
+    {
+        _options = new RavalOptions { DataDir = _dir };
+        _registry = new ModelRegistry(_options, null, "standard");
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, true); } catch { }
+    }
+
+    private static byte[] Model(string arch = "qwen3", int? pooling = null)
+    {
+        var tmp = Path.GetTempFileName();
+        try
+        {
+            GgufFiles.Write(tmp, arch, layers: 4, ctx: 4096, embedding: 1024, padding: 2048, pooling: pooling);
+            return File.ReadAllBytes(tmp);
+        }
+        finally { File.Delete(tmp); }
+    }
+
+    [Fact]
+    public async Task UploadRegistersHashesAndActivates()
+    {
+        var bytes = Model();
+        var entry = await _registry.SaveUpload(new MemoryStream(bytes), "Qwen3-1.7B-Instruct-Q4_K_M.gguf", new ModelImport(null, "Qwen3 کوچک", null, "Apache-2.0", null, null, null, null), bytes.Length);
+        Assert.Equal("qwen3-1.7b-instruct-q4_k_m", entry.Name);
+        Assert.Equal(ModelRoles.Chat, entry.Role);
+        Assert.True(entry.Active);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), entry.Sha256);
+        Assert.Equal(4, entry.Layers);
+        Assert.Equal("lite", entry.Tier);
+        Assert.True(File.Exists(Path.Combine(_options.ModelsDir, "Qwen3-1.7B-Instruct-Q4_K_M.gguf")));
+
+        // the manifest is the source of truth for another reader (the CLI, a restarted service)
+        var other = new ModelRegistry(_options);
+        var listed = Assert.Single(await other.List());
+        Assert.Equal(entry.Sha256, listed.Sha256);
+        Assert.Equal("Apache-2.0", listed.Licence);
+        Assert.Equal(entry.Name, other.Active(ModelRoles.Chat)!.Name);
+
+        await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream("not a model"u8.ToArray()), "x.gguf", new ModelImport(null, null, null, null, null, null, null, null), null));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(bytes), "model.bin", new ModelImport(null, null, null, null, null, null, null, null), null));
+        Assert.Empty(Directory.GetFiles(_options.ModelsDir, "*.part"));
+    }
+
+    [Fact]
+    public async Task FolderFilesAreFoundRegisteredAndActivatedPerRole()
+    {
+        Directory.CreateDirectory(_options.ModelsDir);
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "qwen3-8b-instruct.gguf"), Model());
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "bge-m3-Q8_0.gguf"), Model("bert"));
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "bge-reranker-v2-m3.gguf"), Model("bert", pooling: 4));
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "big-00001-of-00002.gguf"), Model());
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "big-00002-of-00002.gguf"), new byte[4096]);
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "mmproj-qwen.gguf"), Model());
+        var unlisted = _registry.UnlistedFiles();
+        Assert.Equal(4, unlisted.Count);
+        Assert.Contains(unlisted, f => f.File == "big-00001-of-00002.gguf" && f.Size > 4096);
+        Assert.Equal(ModelRoles.Embed, unlisted.Single(f => f.File.StartsWith("bge-m3")).SuggestedRole);
+        Assert.Equal(ModelRoles.Rerank, unlisted.Single(f => f.File.StartsWith("bge-reranker")).SuggestedRole);
+
+        Assert.Equal(4, await _registry.RegisterUnlisted());
+        Assert.Empty(_registry.UnlistedFiles());
+        var embed = _registry.Active(ModelRoles.Embed)!;
+        Assert.Equal("bge-m3-q8_0", embed.Name);
+        Assert.Equal(1024, embed.Dims);
+        Assert.NotNull(_registry.Active(ModelRoles.Rerank));
+        // two chat models: the first registered is active; switching keeps one active per role
+        var chats = (await _registry.List()).Where(m => m.Role == ModelRoles.Chat).ToList();
+        Assert.Equal(2, chats.Count);
+        Assert.Single(chats, m => m.Active);
+        var other = chats.Single(m => !m.Active);
+        await _registry.Activate(other.Name);
+        Assert.Equal(other.Name, _registry.Active(ModelRoles.Chat)!.Name);
+        Assert.Single((await _registry.List()).Where(m => m.Role == ModelRoles.Chat && m.Active));
+        // background hashing fills in the SHA-256
+        await Wait.Until(() => _registry.List().Result.All(m => m.Sha256 is not null), 10_000, "hashes");
+    }
+
+    [Fact]
+    public async Task VerifyDetectsATamperedFileAndRemoveDeletesIt()
+    {
+        var bytes = Model();
+        var entry = await _registry.SaveUpload(new MemoryStream(bytes), "m.gguf", new ModelImport("m1", null, "chat", null, null, null, null, true), null);
+        Assert.Equal("ok", (await _registry.Verify("m1")).Status);
+        var path = Path.Combine(_options.ModelsDir, "m.gguf");
+        await using (var f = File.OpenWrite(path)) { f.Seek(-10, SeekOrigin.End); f.Write([1, 2, 3]); }
+        Assert.Equal("corrupt", (await _registry.Verify("m1")).Status);
+        Assert.Null(_registry.Active(ModelRoles.Chat)); // a corrupt model never starts
+        await _registry.Remove(entry.Name, deleteFile: true);
+        Assert.False(File.Exists(path));
+        Assert.Empty(await _registry.List());
+    }
+
+    [Fact]
+    public async Task HandWrittenManifestIsAccepted()
+    {
+        Directory.CreateDirectory(_options.ModelsDir);
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "chat.gguf"), Model());
+        await File.WriteAllTextAsync(Path.Combine(_options.ModelsDir, "models.json"), """
+            {
+              // written by the installer
+              "models": [
+                { "name": "Qwen3-Chat", "file": "chat.gguf", "role": "chat", "license": "Apache-2.0", "ctx": 8192, "args": ["--jinja"], "active": true, },
+                { "name": "gone", "file": "missing.gguf", "role": "embed" }
+              ]
+            }
+            """);
+        var list = await _registry.List();
+        var chat = list.Single(m => m.File == "chat.gguf");
+        Assert.Equal("qwen3-chat", chat.Name);
+        Assert.Equal("Apache-2.0", chat.Licence);
+        Assert.Equal(8192, chat.Ctx);
+        Assert.Equal(["--jinja"], chat.Args!);
+        Assert.Equal("missing", list.Single(m => m.File == "missing.gguf").Status);
+        Assert.Null(_registry.Active(ModelRoles.Embed));
+    }
+}
+
+/// <summary>The supervisor with fake processes: lazy load, ready on /health, idle unload, crash restart, admin stop.</summary>
+public class LlamaRuntimeTests : IAsyncLifetime
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "raval-runtime-" + Guid.NewGuid().ToString("N"));
+    private readonly FakeNetwork _net = new();
+    private readonly FakeResources _res = new();
+    private readonly ManualTime _time = new();
+    private FakeProcessHost _host = null!;
+    private ModelRegistry _registry = null!;
+    private AiSettingsCache _settings = null!;
+    private LlamaRuntime _runtime = null!;
+    private readonly CancellationTokenSource _stop = new();
+
+    public async Task InitializeAsync()
+    {
+        var options = new RavalOptions { DataDir = _dir, Ai = { LlamaDir = Path.Combine(_dir, "llama"), BasePort = 31000 + Random.Shared.Next(0, 300) * 20 } };
+        Directory.CreateDirectory(Path.Combine(_dir, "llama", "cpu"));
+        await File.WriteAllTextAsync(Path.Combine(_dir, "llama", "cpu", LlamaDevices.ExeName), "fake");
+        GgufFiles.Write(Path.Combine(options.ModelsDir, "chat-a.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
+        var profile = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "small" } });
+        _registry = new ModelRegistry(options, null, profile.ModelTier);
+        _settings = new AiSettingsCache(null!);
+        _settings.Set(new AiSettings { PreloadChat = false, IdleUnloadMinutes = 5, UnloadIdleOnlyUnderPressure = true });
+        _host = new FakeProcessHost(_net) { LoadingChecks = 1 };
+        _runtime = new LlamaRuntime(options, profile, _registry, _settings, _res, _host, _net.Factory(), _time, NullLogger<LlamaRuntime>.Instance);
+        await _runtime.StartAsync(_stop.Token);
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Unloaded, what: "model found, lazily loadable");
+    }
+
+    public async Task DisposeAsync()
+    {
+        _stop.Cancel();
+        await _runtime.StopAsync(CancellationToken.None);
+        try { Directory.Delete(_dir, true); } catch { }
+    }
+
+    private async Task Ready()
+    {
+        _runtime.EnsureStarted(ModelRoles.Chat);
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "chat ready");
+    }
+
+    [Fact]
+    public async Task LoadsLazilyAndServesOnItsPort()
+    {
+        Assert.Equal(TargetState.Unloaded, _runtime.Availability(ModelRoles.Chat).State);
+        Assert.Empty(_host.Started);
+        _runtime.EnsureStarted(ModelRoles.Chat);
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State is RoleState.Loading or RoleState.Ready, what: "loading");
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "ready");
+        var plan = Assert.Single(_host.Started);
+        Assert.Equal("cpu", plan.Backend);
+        Assert.Equal(2, plan.Parallel);
+        var view = _runtime.View(ModelRoles.Chat);
+        Assert.Equal(plan.Port, view.Port);
+        Assert.Equal(plan.Args[plan.Args.ToList().IndexOf("--api-key") + 1], view.ApiKey);
+        Assert.True(_host.Current(ModelRoles.Chat)!.Server.HealthCalls >= 2); // answered "loading" first
+        Assert.Equal(TargetState.Ready, _runtime.Availability(ModelRoles.Chat).State);
+        // no model for embeddings: that role stays off
+        Assert.Equal(RoleState.Off, _runtime.View(ModelRoles.Embed).State);
+    }
+
+    [Fact]
+    public async Task IdleModelIsUnloadedOnlyUnderPressure()
+    {
+        await Ready();
+        var process = _host.Current(ModelRoles.Chat)!;
+        _time.Advance(TimeSpan.FromMinutes(10));
+        await _runtime.Supervise();
+        Assert.Equal(RoleState.Ready, _runtime.View(ModelRoles.Chat).State); // normal memory: kept
+
+        _runtime.Begin(ModelRoles.Chat); // a call in flight is never cut
+        _res.Pressure = Pressure.High;
+        await _runtime.Supervise();
+        Assert.Equal(RoleState.Ready, _runtime.View(ModelRoles.Chat).State);
+        _runtime.End(ModelRoles.Chat);
+
+        _time.Advance(TimeSpan.FromMinutes(10));
+        await _runtime.Supervise();
+        Assert.Equal(RoleState.Unloaded, _runtime.View(ModelRoles.Chat).State);
+        Assert.True(process.Killed);
+        // the next call loads it again
+        _res.Pressure = Pressure.Normal;
+        await Ready();
+        Assert.Equal(2, _host.Started.Count);
+    }
+
+    [Fact]
+    public async Task CrashRestartsWithBackoff()
+    {
+        await Ready();
+        _host.Current(ModelRoles.Chat)!.Crash();
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Backoff, what: "backoff");
+        Assert.Equal(TargetState.Loading, _runtime.Availability(ModelRoles.Chat).State); // callers wait, not fail
+        Assert.Single(_host.Started);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        await _runtime.Supervise();
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "restarted");
+        Assert.Equal(2, _host.Started.Count);
+        Assert.Equal(1, _runtime.Snapshot().Roles.Single(r => r.Role == ModelRoles.Chat).Restarts);
+    }
+
+    [Fact]
+    public async Task AdministratorStopAndStart()
+    {
+        await Ready();
+        await _runtime.Stop(ModelRoles.Chat);
+        Assert.Equal(RoleState.Stopped, _runtime.View(ModelRoles.Chat).State);
+        Assert.Equal(TargetState.Unavailable, _runtime.Availability(ModelRoles.Chat).State);
+        _runtime.EnsureStarted(ModelRoles.Chat); // no lazy start after an explicit stop
+        await Task.Delay(100);
+        Assert.Equal(RoleState.Stopped, _runtime.View(ModelRoles.Chat).State);
+        await _runtime.Start(ModelRoles.Chat);
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "started again");
+    }
+
+    [Fact]
+    public async Task SwitchingTheActiveModelRestartsTheRole()
+    {
+        await Ready();
+        GgufFiles.Write(Path.Combine(_registry.Dir, "chat-b.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
+        var b = await _registry.RegisterExisting("chat-b.gguf", new ModelImport("chat-b", null, "chat", null, null, null, null, false));
+        Assert.False(b.Active);
+        await _registry.Activate("chat-b");
+        await Wait.Until(() => _host.Started.Count == 2 && _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "restarted with chat-b");
+        Assert.Equal("chat-b", _runtime.View(ModelRoles.Chat).Model!.Name);
+        Assert.EndsWith("chat-b.gguf", _host.Started.Last().Args[1]);
+    }
+}

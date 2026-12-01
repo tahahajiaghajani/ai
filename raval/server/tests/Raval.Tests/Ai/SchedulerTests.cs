@@ -1,0 +1,505 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging.Abstractions;
+using Raval.Core.Ai;
+using Raval.Core.Resources;
+using Raval.Modules.Ai.Scheduling;
+
+namespace Raval.Tests.Ai;
+
+/// <summary>An executor whose calls finish when the test says so.</summary>
+internal sealed class GateExecutor : IWorkExecutor
+{
+    private readonly ConcurrentDictionary<long, (TaskCompletionSource<ExecResult> Tcs, IReadOnlyList<WorkItem> Batch)> _gates = new();
+    public ConcurrentQueue<(string Target, IReadOnlyList<WorkItem> Batch)> Started { get; } = new();
+    public ConcurrentQueue<long> Cancelled { get; } = new();
+    /// <summary>Result chosen when a call starts (null = wait for Finish/Fail).</summary>
+    public Func<SchedTarget, IReadOnlyList<WorkItem>, ExecResult?>? Immediate { get; set; }
+
+    public Task<ExecResult> Execute(SchedTarget target, IReadOnlyList<WorkItem> batch, CancellationToken ct)
+    {
+        Started.Enqueue((target.Id, batch));
+        if (Immediate?.Invoke(target, batch) is { } r)
+        {
+            if (r.Status == ExecStatus.Ok) foreach (var i in batch) Deliver(i);
+            return Task.FromResult(r);
+        }
+        var tcs = new TaskCompletionSource<ExecResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        foreach (var i in batch) _gates[i.Id] = (tcs, batch);
+        ct.Register(() =>
+        {
+            foreach (var i in batch) Cancelled.Enqueue(i.Id);
+            tcs.TrySetResult(ExecResult.Cancelled);
+        });
+        return tcs.Task;
+    }
+
+    public static void Deliver(WorkItem i)
+    {
+        switch (i)
+        {
+            case ChatWork c: c.Complete(new ChatResult("ok", 1, 1, "m", "p", TimeSpan.Zero, TimeSpan.Zero)); break;
+            case EmbedWork e: e.Result.TrySetResult(e.Texts.Select(_ => new float[] { 1 }).ToArray()); break;
+            case RerankWork r: r.Result.TrySetResult(r.Documents.Select(_ => 1.0).ToArray()); break;
+        }
+    }
+
+    /// <summary>Ends the batch <paramref name="item"/> runs in (results for every merged call).</summary>
+    public void Finish(WorkItem item, ExecResult? result = null)
+    {
+        if (!_gates.TryGetValue(item.Id, out var gate)) throw new InvalidOperationException($"item {item.Id} is not running");
+        foreach (var i in gate.Batch) _gates.TryRemove(i.Id, out _);
+        if (result is null || result.Status == ExecStatus.Ok) foreach (var i in gate.Batch) Deliver(i);
+        gate.Tcs.TrySetResult(result ?? ExecResult.Ok());
+    }
+
+    public bool IsRunning(WorkItem item) => _gates.ContainsKey(item.Id);
+}
+
+public class SchedulerTests
+{
+    private readonly GateExecutor _exec = new();
+    private readonly FakeResources _res = new();
+    private readonly ManualTime _time = new();
+    private readonly AiScheduler _s;
+
+    public SchedulerTests()
+    {
+        _s = new AiScheduler(_exec, _res, new AiMetrics(_time), _time, NullLogger<AiScheduler>.Instance);
+        _s.Policy = new SchedulerPolicy { ReservedInteractiveSlots = 1, PerUserConcurrency = 2, MaxQueue = 100, MaxQueuePerUser = 50, MaxInteractiveWaitSeconds = 0, AgingSeconds = 60 };
+    }
+
+    private void Targets(params TargetSpec[] specs) => _s.SetTargets(specs);
+
+    private static TargetSpec Target(string id = "t1", int capacity = 1, int group = 0, WorkKind kind = WorkKind.Chat, int batch = 1,
+        Func<TargetAvailability>? availability = null, Action? wake = null) =>
+        new(id, "p-" + id, "provider " + id, kind == WorkKind.Embed ? "embed" : "chat", kind, "model-" + id, capacity, group, batch)
+        {
+            Availability = availability ?? (() => TargetAvailability.Ready),
+            Wake = wake,
+        };
+
+    private static readonly Guid[] Users = Enumerable.Range(1, 10).Select(i => new Guid($"00000000-0000-0000-0000-0000000000{i:D2}")).ToArray();
+
+    private ChatWork Chat(int user, AiPriority priority = AiPriority.Interactive, long cost = 2048, string target = "t1", TimeSpan? timeout = null,
+        CancellationToken ct = default, List<AiQueueStatus>? statuses = null, params string[] fallback)
+    {
+        var w = new ChatWork(new ChatRequest { Messages = [ChatMessage.User("q")] }, AiCapability.Chat, new AiCaller(Users[user], "test", priority), cost,
+            timeout ?? TimeSpan.FromMinutes(5), visible: false, ct)
+        {
+            Candidates = [new Candidate(target, 0), .. fallback.Select((f, i) => new Candidate(f, i + 1))],
+            OnStatus = statuses is null ? null : (_, st) => { lock (statuses) statuses.Add(st); },
+        };
+        return w;
+    }
+
+    private EmbedWork Embed(int user, int texts, AiPriority priority = AiPriority.Background, string target = "e1") =>
+        new(Enumerable.Range(0, texts).Select(i => $"متن {user}-{i}").ToList(), new AiCaller(Users[user], "docs.embed", priority), texts * 10, TimeSpan.FromMinutes(5), default)
+        {
+            Candidates = [new Candidate(target, 0)],
+        };
+
+    private async Task<List<WorkItem>> StartedItems(int count)
+    {
+        await Wait.Until(() => _exec.Started.Count >= count, what: $"{count} started");
+        return _exec.Started.SelectMany(s => s.Batch).OrderBy(i => i.StartSeq).ToList();
+    }
+
+    private async Task Release(WorkItem item)
+    {
+        await Wait.Until(() => _exec.IsRunning(item), what: $"item {item.Id} running");
+        _exec.Finish(item);
+    }
+
+    [Fact]
+    public async Task PriorityClassesInOrder()
+    {
+        Targets(Target(capacity: 1));
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        var bulk = Chat(1, AiPriority.Bulk);
+        var background = Chat(2, AiPriority.Background);
+        var standard = Chat(3, AiPriority.Standard);
+        var interactive = Chat(4, AiPriority.Interactive);
+        foreach (var w in new[] { bulk, background, standard, interactive }) _s.Enqueue(w);
+        Assert.Equal(4, _s.Waiting);
+        await Release(blocker);
+        await Release(interactive);
+        await Release(standard);
+        await Release(background);
+        await Release(bulk);
+        var order = await StartedItems(5);
+        Assert.Equal([blocker.Id, interactive.Id, standard.Id, background.Id, bulk.Id], order.Select(i => i.Id));
+    }
+
+    [Fact]
+    public async Task AgingLetsALongWaitOvertakeAFreshHigherClass()
+    {
+        Targets(Target(capacity: 1));
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        var background = Chat(1, AiPriority.Background);
+        _s.Enqueue(background);
+        // background's aged start = enqueue + 2 × 60 s; an interactive call arriving 3 minutes later comes after it
+        _time.Advance(TimeSpan.FromMinutes(3));
+        var interactive = Chat(2, AiPriority.Interactive);
+        _s.Enqueue(interactive);
+        await Release(blocker);
+        var order = await StartedItems(2);
+        Assert.Equal(background.Id, order[1].Id);
+        await Release(background);
+        await Release(interactive);
+
+        // without the long wait the interactive call wins
+        var blocker2 = Chat(0);
+        _s.Enqueue(blocker2);
+        await Wait.Until(() => _exec.IsRunning(blocker2));
+        var bg2 = Chat(3, AiPriority.Background);
+        _s.Enqueue(bg2);
+        _time.Advance(TimeSpan.FromSeconds(30));
+        var int2 = Chat(4, AiPriority.Interactive);
+        _s.Enqueue(int2);
+        await Release(blocker2);
+        await Wait.Until(() => _exec.IsRunning(int2), what: "fresh interactive first");
+        Assert.False(_exec.IsRunning(bg2));
+        await Release(int2);
+        await Release(bg2);
+    }
+
+    [Fact]
+    public async Task FairShareBetweenPeopleInsideAClass()
+    {
+        Targets(Target(capacity: 1));
+        var blocker = Chat(9);
+        _s.Enqueue(blocker);
+        var a = Enumerable.Range(0, 4).Select(_ => Chat(1)).ToList();
+        var b = Enumerable.Range(0, 2).Select(_ => Chat(2)).ToList();
+        foreach (var w in a) _s.Enqueue(w);
+        foreach (var w in b) _s.Enqueue(w);
+        await Release(blocker);
+        for (var i = 1; i <= 6; i++)
+        {
+            var started = await StartedItems(i + 1);
+            await Release(started[i]);
+        }
+        var order = (await StartedItems(7)).Skip(1).Select(i => i.Id).ToList();
+        // person B's two calls are not stuck behind person A's backlog
+        Assert.Equal([a[0].Id, b[0].Id, a[1].Id, b[1].Id, a[2].Id, a[3].Id], order);
+    }
+
+    [Fact]
+    public async Task TokenWeightedShareGivesLightCallsMoreTurns()
+    {
+        Targets(Target(capacity: 1));
+        var blocker = Chat(9);
+        _s.Enqueue(blocker);
+        var heavy = Enumerable.Range(0, 3).Select(_ => Chat(1, cost: 4096)).ToList();
+        var light = Enumerable.Range(0, 4).Select(_ => Chat(2, cost: 1024)).ToList();
+        foreach (var w in heavy.Concat(light)) _s.Enqueue(w);
+        await Release(blocker);
+        for (var i = 1; i <= 7; i++)
+        {
+            var started = await StartedItems(i + 1);
+            await Release(started[i]);
+        }
+        var order = (await StartedItems(8)).Skip(1).ToList();
+        // within the first heavy call's time the light flow sends ~ its quantum's worth of calls
+        var firstHeavy = order.FindIndex(w => heavy.Contains(w));
+        var lightBeforeSecondHeavy = order.Take(order.FindIndex(firstHeavy + 1, w => heavy.Contains(w))).Count(w => light.Contains(w));
+        Assert.True(lightBeforeSecondHeavy >= 2, $"light calls before the second heavy call: {lightBeforeSecondHeavy}");
+    }
+
+    [Fact]
+    public async Task ReservedSlotKeepsRoomForInteractive()
+    {
+        Targets(Target(capacity: 2));
+        var bg = Enumerable.Range(1, 3).Select(u => Chat(u, AiPriority.Background)).ToList();
+        foreach (var w in bg) _s.Enqueue(w);
+        await StartedItems(1);
+        await Task.Delay(50);
+        Assert.Equal(1, _exec.Started.Count); // the second slot stays free for interactive work
+        var person = Chat(5, AiPriority.Interactive);
+        _s.Enqueue(person);
+        await Wait.Until(() => _exec.IsRunning(person), what: "interactive in the reserved slot");
+        Assert.Equal(2, _s.Running);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task PerPersonConcurrencyLimit()
+    {
+        Targets(Target(capacity: 4));
+        var mine = Enumerable.Range(0, 3).Select(_ => Chat(1)).ToList();
+        foreach (var w in mine) _s.Enqueue(w);
+        await StartedItems(2);
+        await Task.Delay(50);
+        Assert.Equal(2, _s.Running);
+        Assert.Equal(1, _s.Waiting);
+        var other = Chat(2);
+        _s.Enqueue(other);
+        await Wait.Until(() => _exec.IsRunning(other), what: "other person runs beside");
+        await Release(mine[0]);
+        await Wait.Until(() => _exec.IsRunning(mine[2]), what: "third call after the first ended");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task FullQueueIsBusyWithRetryAfter()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 2, MaxQueuePerUser = 50 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        _s.Enqueue(Chat(1));
+        _s.Enqueue(Chat(2));
+        var e = Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(3)));
+        Assert.InRange(e.RetryAfterSeconds, 3, 600);
+
+        _s.Policy = _s.Policy with { MaxQueue = 100, MaxQueuePerUser = 1 };
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(1)));
+
+        // an interactive call that would wait longer than allowed is refused at once
+        _s.Policy = _s.Policy with { MaxQueuePerUser = 50, MaxInteractiveWaitSeconds = 5 };
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(4)));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task CancellingAWaitingCallRemovesIt()
+    {
+        Targets(Target(capacity: 1));
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        using var cts = new CancellationTokenSource();
+        var waiting = Chat(1, ct: cts.Token);
+        _s.Enqueue(waiting);
+        Assert.Equal(1, _s.Waiting);
+        cts.Cancel();
+        await Wait.Until(() => waiting.IsFinished, what: "waiting call finished");
+        Assert.Equal(0, _s.Waiting);
+        Assert.Equal(WorkOutcome.Cancelled, waiting.Outcome);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { await foreach (var _ in waiting.Channel.Reader.ReadAllAsync()) { } });
+        await Release(blocker);
+        await Task.Delay(50);
+        Assert.Single(_exec.Started); // never dispatched
+    }
+
+    [Fact]
+    public async Task CancellingARunningCallAbortsIt()
+    {
+        Targets(Target(capacity: 1));
+        using var cts = new CancellationTokenSource();
+        var running = Chat(1, ct: cts.Token);
+        _s.Enqueue(running);
+        await Wait.Until(() => _exec.IsRunning(running));
+        cts.Cancel();
+        await Wait.Until(() => running.IsFinished, what: "running call finished");
+        Assert.Contains(running.Id, _exec.Cancelled);
+        Assert.Equal(WorkOutcome.Cancelled, running.Outcome);
+        Assert.Equal(0, _s.Running);
+    }
+
+    [Fact]
+    public async Task MemoryPressureHoldsBackgroundAndBulk()
+    {
+        Targets(Target(capacity: 4));
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0 };
+        _res.Pressure = Pressure.High;
+        var statuses = new List<AiQueueStatus>();
+        var background = Chat(1, AiPriority.Background, statuses: statuses);
+        var standard = Chat(2, AiPriority.Standard);
+        _s.Enqueue(background);
+        _s.Enqueue(standard);
+        await Wait.Until(() => _exec.IsRunning(standard), what: "standard runs under high pressure");
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(background));
+        lock (statuses) Assert.Equal("paused", statuses.Last().State);
+
+        // critical: only interactive work
+        _res.Pressure = Pressure.Critical;
+        var standard2 = Chat(3, AiPriority.Standard);
+        var interactive = Chat(4, AiPriority.Interactive);
+        _s.Enqueue(standard2);
+        _s.Enqueue(interactive);
+        await Wait.Until(() => _exec.IsRunning(interactive));
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(standard2));
+
+        // pressure gone: everything waiting starts
+        _res.Pressure = Pressure.Normal;
+        _s.Pump();
+        await Wait.Until(() => _exec.IsRunning(background) && _exec.IsRunning(standard2), what: "released after pressure");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task BulkRunsOnlyWhenTheGovernorAllowsIt()
+    {
+        Targets(Target(capacity: 2));
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0 };
+        _res.BulkMayRun = false;
+        var bulk = Chat(1, AiPriority.Bulk);
+        _s.Enqueue(bulk);
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(bulk));
+        _res.BulkMayRun = true;
+        _s.Tick();
+        await Wait.Until(() => _exec.IsRunning(bulk), what: "bulk off-peak");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task FallsBackToTheNextProvider()
+    {
+        Targets(Target("a"), Target("b", group: 1));
+        _exec.Immediate = (t, _) => t.Id == "a" ? ExecResult.Fallback(new AiUnavailableException("down")) : ExecResult.Ok();
+        var w = Chat(1, target: "a", fallback: ["b"]);
+        _s.Enqueue(w);
+        await Wait.Until(() => w.IsFinished, what: "finished on b");
+        Assert.Equal(WorkOutcome.Ok, w.Outcome);
+        Assert.Equal(["a", "b"], _exec.Started.Select(s => s.Target));
+        Assert.Equal("b", w.Target!.Id);
+
+        // no other candidate: the caller gets "unavailable"
+        var lone = Chat(2, target: "a");
+        _s.Enqueue(lone);
+        await Wait.Until(() => lone.IsFinished);
+        Assert.Equal(WorkOutcome.Error, lone.Outcome);
+        await Assert.ThrowsAsync<AiUnavailableException>(async () => { await foreach (var _ in lone.Channel.Reader.ReadAllAsync()) { } });
+    }
+
+    [Fact]
+    public async Task UnavailableTargetIsSkippedAndDrained()
+    {
+        var aUp = true;
+        Targets(Target("a", availability: () => aUp ? TargetAvailability.Ready : TargetAvailability.Unavailable("قطع")), Target("b", group: 1, capacity: 1));
+        var blocker = Chat(0, target: "a");
+        _s.Enqueue(blocker);
+        var waiting = Chat(1, target: "a", fallback: ["b"]);
+        _s.Enqueue(waiting);
+        await Wait.Until(() => _exec.IsRunning(blocker));
+        aUp = false;
+        _s.Tick(); // drains a's queue to b
+        await Wait.Until(() => _exec.IsRunning(waiting), what: "moved to b");
+        Assert.Equal("b", waiting.Target!.Id);
+        // a new call goes straight to b while a is down
+        var fresh = Chat(2, target: "a", fallback: ["b"]);
+        _s.Enqueue(fresh);
+        Assert.Equal("b", fresh.Target!.Id);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task EmbeddingCallsAreMergedIntoOneBatch()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed, batch: 16));
+        var first = Embed(1, 2);
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first));
+        var waiting = new[] { Embed(2, 3), Embed(3, 4), Embed(4, 5, AiPriority.Bulk) };
+        foreach (var w in waiting) _s.Enqueue(w);
+        await Release(first);
+        await Wait.Until(() => _exec.Started.Count == 2, what: "second batch");
+        var batch = _exec.Started.Last().Batch;
+        Assert.Equal(3, batch.Count);
+        Assert.Equal(12, batch.Sum(b => ((EmbedWork)b).Texts.Count));
+        _exec.Finish(batch[0]);
+        foreach (var w in waiting) Assert.Equal(w.Texts.Count, (await w.Result.Task).Length);
+    }
+
+    [Fact]
+    public async Task WaitingTooLongTimesOut()
+    {
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        var late = Chat(1, timeout: TimeSpan.FromMilliseconds(150));
+        _s.Enqueue(late);
+        await Wait.Until(() => late.IsFinished, what: "timed out");
+        Assert.Equal(WorkOutcome.Timeout, late.Outcome);
+        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in late.Channel.Reader.ReadAllAsync()) { } });
+        Assert.Equal(0, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task LazyLoadedTargetWakesAndReportsLoading()
+    {
+        var state = TargetState.Unloaded;
+        var woken = 0;
+        Targets(Target(availability: () => new TargetAvailability(state, null, 7), wake: () => { Interlocked.Increment(ref woken); state = TargetState.Loading; }));
+        var statuses = new List<AiQueueStatus>();
+        var w = Chat(1, statuses: statuses);
+        _s.Enqueue(w);
+        Assert.True(woken >= 1);
+        _s.Pump();
+        lock (statuses) Assert.Contains(statuses, s => s.State == "loading" && s.EstimatedWaitSeconds >= 7);
+        Assert.Empty(_exec.Started);
+        state = TargetState.Ready;
+        _s.Pump();
+        await Wait.Until(() => _exec.IsRunning(w), what: "dispatched once ready");
+        lock (statuses) Assert.Equal("running", statuses.Last().State);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task QueuePositionsArePushedToWaiters()
+    {
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        var s1 = new List<AiQueueStatus>();
+        var s2 = new List<AiQueueStatus>();
+        var w1 = Chat(1, statuses: s1);
+        var w2 = Chat(2, statuses: s2);
+        _s.Enqueue(w1);
+        _s.Enqueue(w2);
+        lock (s1) Assert.Equal(1, s1.Last().Position);
+        lock (s2) Assert.Equal(2, s2.Last().Position);
+        Assert.True(s2.Last().EstimatedWaitSeconds >= s1.Last().EstimatedWaitSeconds);
+        var snap = _s.Snapshot();
+        Assert.Equal(2, snap.Waiting);
+        Assert.Equal(1, snap.Running);
+        Assert.Contains(snap.Items, i => i.Id == w2.Id && i.Position == 2);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public void AimdShrinksUnderSlowCallsAndGrowsBack()
+    {
+        var l = new AimdLimiter(4);
+        var p = new AimdPolicy(TargetFirstTokenMs: 2000, MinTokensPerSecond: 2, CooldownSeconds: 5);
+        var now = DateTimeOffset.UtcNow;
+        // uncontended baseline: 500 prompt tokens answered first after 400 ms
+        Assert.False(l.OnSample(new ExecSample(TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(2), 500, 40), 1, false, now, p));
+        Assert.Equal(4, l.Limit);
+        // contended and slow: first token after 9 s → shrink to 3
+        Assert.True(l.OnSample(new ExecSample(TimeSpan.FromSeconds(9), TimeSpan.FromSeconds(20), 500, 40), 4, true, now, p));
+        Assert.Equal(3, l.Limit);
+        // within the cooldown no further decrease
+        Assert.False(l.OnSample(new ExecSample(TimeSpan.FromSeconds(9), TimeSpan.FromSeconds(20), 500, 40), 3, true, now.AddSeconds(1), p));
+        // generation crawling (40 tokens in 30 s) also counts as slow
+        Assert.True(l.OnSample(new ExecSample(TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(30), 500, 40), 3, true, now.AddSeconds(10), p));
+        Assert.Equal(2, l.Limit);
+        // healthy calls while work waits: additive increase back to the slots
+        for (var i = 0; i < 20; i++) l.OnSample(new ExecSample(TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(2), 500, 40), 2, true, now.AddSeconds(20 + i), p);
+        Assert.Equal(4, l.Limit);
+        // a long prompt is slow to start by nature: not overload when it matches the uncontended speed
+        Assert.False(l.OnSample(new ExecSample(TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(8), 6000, 40), 4, false, now.AddSeconds(60), p));
+        Assert.Equal(4, l.Limit);
+    }
+
+    [Fact]
+    public async Task AdaptiveLimitCapsDispatch()
+    {
+        Targets(Target(capacity: 3) with { Adaptive = true });
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10, Aimd = new AimdPolicy(TargetFirstTokenMs: 1000, CooldownSeconds: 0) };
+        var t = _s.Target("t1")!;
+        t.Limiter.OnSample(new ExecSample(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(31), 10, 2), 3, true, DateTimeOffset.UtcNow, _s.Policy.Aimd);
+        Assert.Equal(2, t.Limiter.Limit);
+        var items = Enumerable.Range(0, 3).Select(_ => Chat(1)).ToList();
+        foreach (var w in items) _s.Enqueue(w);
+        await StartedItems(2);
+        await Task.Delay(50);
+        Assert.Equal(2, _s.Running);
+        _s.Dispose();
+    }
+}

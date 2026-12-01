@@ -1,0 +1,306 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Ai;
+using Raval.Core.Resources;
+using Raval.Modules.Ai;
+using Raval.Modules.Ai.Providers;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Ai;
+
+/// <summary>The real gateway against fake OpenAI-compatible servers: streaming, structured output, embedding
+/// batches, fallback and circuit breaker, cancellation, quotas, redaction, brownout and usage rows.</summary>
+public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
+{
+    private static readonly Guid Person = new("00000000-0000-0000-0000-00000000a001");
+
+    private async Task Reset()
+    {
+        await app.Database.Db.Exec("delete from ai.providers where kind <> 'managed'");
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        var settings = app.Services.GetRequiredService<Raval.Core.Settings.SettingsService>();
+        await settings.Set(new AiSettings(), null);
+        await app.Services.GetRequiredService<AiSettingsCache>().Refresh();
+        app.Services.GetRequiredService<AiQuota>().Reset();
+        app.Resources.Pressure = Pressure.Normal;
+    }
+
+    private static ChatRequest Ask(string text, AiCapability capability = AiCapability.Chat, int maxTokens = 256) =>
+        new() { Messages = [ChatMessage.System("دستیار"), ChatMessage.User(text)], Capability = capability, MaxTokens = maxTokens };
+
+    [DbFact]
+    public async Task StreamsQueueStatusTextAndFinal()
+    {
+        await Reset();
+        var (_, server) = await app.Provider("llm-stream");
+        var deltas = new List<AiDelta>();
+        await foreach (var d in app.Ai.ChatStream(Ask("سلام دنیا"), new AiCaller(Person, "assistant"))) deltas.Add(d);
+        Assert.Contains(deltas, d => d.Queue is { State: "running" });
+        var text = string.Concat(deltas.Where(d => d.Text is not null).Select(d => d.Text));
+        Assert.Equal("پاسخ llm-stream: سلام دنیا", text);
+        Assert.True(deltas.Count(d => d.Text is not null) >= 3); // really streamed, chunk by chunk
+        var final = deltas.Last().Final!;
+        Assert.Equal(text, final.Content);
+        Assert.Equal(12, final.TokensIn);
+        Assert.Equal(4, final.TokensOut);
+        Assert.Equal("chat-model", final.Model);
+        Assert.Equal("llm-stream", final.Provider);
+        var request = Assert.Single(server.ChatRequests);
+        Assert.True(request["stream"]!.GetValue<bool>());
+        Assert.Equal(256, request["max_tokens"]!.GetValue<int>());
+        Assert.Contains("Bearer sk-test-llm-stream", server.Authorization);
+
+        // non-streaming Chat returns the same final result
+        var r = await app.Ai.Chat(Ask("دوباره"), new AiCaller(Person, "assistant"));
+        Assert.Equal("پاسخ llm-stream: دوباره", r.Content);
+        Assert.True(app.Ai.IsAvailable(AiCapability.Chat));
+    }
+
+    [DbFact]
+    public async Task StructuredOutputWithSchemaAndInstructionFallback()
+    {
+        await Reset();
+        var schema = JsonNode.Parse("""{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}""")!;
+        var (_, modern) = await app.Provider("llm-json");
+        modern.Reply = _ => """{"title":"فرم مرخصی"}""";
+        var json = await app.Ai.ChatJson([ChatMessage.User("یک فرم بساز")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم مرخصی", json["title"]!.GetValue<string>());
+        var sent = Assert.Single(modern.ChatRequests);
+        Assert.Equal("json_schema", sent["response_format"]!["type"]!.GetValue<string>());
+        Assert.Equal(schema.ToJsonString(), sent["response_format"]!["json_schema"]!["schema"]!.ToJsonString());
+
+        await Reset();
+        var (_, old) = await app.Provider("llm-old");
+        old.RejectResponseFormat = true;
+        old.Reply = _ => "```json\n{\"title\":\"فرم وام\"}\n```";
+        json = await app.Ai.ChatJson([ChatMessage.User("یک فرم بساز")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم وام", json["title"]!.GetValue<string>());
+        var requests = old.ChatRequests.ToList();
+        Assert.Equal(2, requests.Count);
+        Assert.NotNull(requests[0]["response_format"]);
+        Assert.Null(requests[1]["response_format"]);
+        Assert.Contains("JSON Schema", requests[1]["messages"]!.AsArray().Last()!["content"]!.GetValue<string>());
+        // learned: the next call goes straight with instructions
+        await app.Ai.ChatJson([ChatMessage.User("یکی دیگر")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal(3, old.ChatRequests.Count);
+        Assert.Null(old.ChatRequests.Last()["response_format"]);
+    }
+
+    [DbFact]
+    public async Task EmbeddingsOfSeveralCallersGoInOneRequest()
+    {
+        await Reset();
+        var (_, server) = await app.Provider("llm-embed", chat: null, embed: "embed-model", maxConcurrency: 1);
+        Assert.Equal("embed-model", app.Ai.EmbeddingModel);
+        server.EmbedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var system = new AiCaller(null, "docs.embed", AiPriority.Background);
+        var first = app.Ai.Embed(["الف", "ب"], system);
+        await Wait.Until(() => server.EmbedRequests.Count == 1, what: "first batch sent");
+        var calls = new[]
+        {
+            app.Ai.Embed(["پ", "ت"], system),
+            app.Ai.Embed(["ت", "ث"], new AiCaller(Person, "docs.embed", AiPriority.Background)),
+            app.Ai.Embed(["ج"], system),
+        };
+        await Task.Delay(200);
+        Assert.Single(server.EmbedRequests); // the others wait for the slot
+        server.EmbedGate.SetResult();
+        var results = await Task.WhenAll(calls);
+        await first;
+        var second = server.EmbedRequests.Skip(1).ToList();
+        Assert.Single(second);
+        var inputs = second[0]["input"]!.AsArray().Select(x => x!.GetValue<string>()).ToList();
+        Assert.Equal(4, inputs.Count); // merged, the shared text once
+        Assert.True(inputs.ToHashSet().SetEquals(["پ", "ت", "ث", "ج"]));
+        Assert.All(results.SelectMany(r => r), v => Assert.Equal(8, v.Length));
+        Assert.Equal(FakeLlm.Vector("ت", 8), results[0][1]);
+        Assert.Equal(results[0][1], results[1][0]);
+        Assert.Equal(8, app.Ai.EmbeddingDimensions);
+    }
+
+    [DbFact]
+    public async Task FailingProviderFallsBackAndItsCircuitOpens()
+    {
+        await Reset();
+        var (_, bad) = await app.Provider("llm-bad", priority: 0);
+        var (_, good) = await app.Provider("llm-good", priority: 10);
+        bad.FailChat = 1000;
+        for (var i = 0; i < 6; i++)
+        {
+            var r = await app.Ai.Chat(Ask("سؤال " + i), new AiCaller(Person, "assistant"));
+            Assert.Equal("llm-good", r.Provider);
+        }
+        // three failures opened the circuit: later calls went straight to the second provider
+        Assert.Equal(3, bad.ChatCount);
+        Assert.Equal(6, good.ChatCount);
+        var router = app.Services.GetRequiredService<ProviderRouter>();
+        var badTarget = router.Specs.Single(t => t.ProviderName == "llm-bad");
+        Assert.Equal(BreakerState.Open, router.Breaker(badTarget.Id).State);
+        var status = app.Ai.Status().Capabilities.Single(c => c.Capability == AiCapability.Chat);
+        Assert.True(status.Available);
+        Assert.Equal("llm-good", status.Provider);
+    }
+
+    [DbFact]
+    public async Task OnlyProviderDownMeansUnavailable()
+    {
+        await Reset();
+        var (_, bad) = await app.Provider("llm-down");
+        bad.FailChat = 1000;
+        for (var i = 0; i < 3; i++)
+            await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+        // the circuit is open: fail fast, without another request to the provider
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+        Assert.Equal(3, bad.ChatCount);
+        Assert.False(app.Ai.IsAvailable(AiCapability.Chat));
+    }
+
+    [DbFact]
+    public async Task LeavingTheStreamAbortsTheModelRequest()
+    {
+        await Reset();
+        var (_, slow) = await app.Provider("llm-slow");
+        slow.ChunkDelay = TimeSpan.FromMilliseconds(100);
+        slow.Reply = _ => string.Join(' ', Enumerable.Range(1, 40).Select(i => "واژه" + i));
+        using var cts = new CancellationTokenSource();
+        var texts = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var d in app.Ai.ChatStream(Ask("طولانی"), new AiCaller(Person, "assistant"), cts.Token))
+                if (d.Text is not null && ++texts == 2) cts.Cancel();
+        });
+        await Wait.Until(() => Volatile.Read(ref slow.Aborted) == 1, what: "model request aborted");
+        Assert.Equal(0, slow.Completed);
+        await Wait.Until(() => app.Services.GetRequiredService<Raval.Modules.Ai.Scheduling.AiScheduler>().Running == 0, what: "slot released");
+        await app.FlushUsage();
+        var status = await app.Database.Db.Scalar<string>("select status from ai.usage where provider = 'llm-slow' order by id desc limit 1");
+        Assert.Equal("cancelled", status);
+    }
+
+    [DbFact]
+    public async Task DailyQuotaRefusesFurtherCalls()
+    {
+        await Reset();
+        await app.Provider("llm-quota");
+        await app.Settings(s => s.DailyTokenQuota = 15);
+        var user = Guid.CreateVersion7();
+        await app.Ai.Chat(Ask("یک دو سه چهار"), new AiCaller(user, "assistant"));
+        var quota = app.Services.GetRequiredService<AiQuota>();
+        await Wait.Until(() => quota.Used(user).Result >= 15, what: "tokens counted");
+        var e = await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("باز هم"), new AiCaller(user, "assistant")));
+        Assert.True(e.RetryAfterSeconds >= 60);
+        Assert.Contains("quota", System.Text.Json.JsonSerializer.Serialize(e.Extra));
+        // system work is never limited by a person's quota
+        await app.Ai.Chat(Ask("کار سامانه"), new AiCaller(null, "docs.summary", AiPriority.Background));
+    }
+
+    [DbFact]
+    public async Task RerankScoresDocuments()
+    {
+        await Reset();
+        Assert.False(app.Ai.IsAvailable(AiCapability.Rerank));
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Rerank("q", ["a"], new AiCaller(Person, "docs.ask")));
+        await app.Provider("llm-rerank", chat: null, rerank: "rerank-model");
+        var scores = await app.Ai.Rerank("وام مسکن", ["ساعت کاری شعبه", "شرایط وام مسکن"], new AiCaller(Person, "docs.ask"));
+        Assert.Equal(2, scores.Length);
+        Assert.True(scores[1] > scores[0]);
+    }
+
+    [DbFact]
+    public async Task ExternalProvidersNeedPermissionAndGetMaskedText()
+    {
+        await Reset();
+        var (_, cloud) = await app.Provider("api.cloud-llm.example", external: true);
+        Assert.False(app.Ai.IsAvailable(AiCapability.Chat));
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+        await app.Settings(s => s.AllowExternalProviders = true);
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        await app.Ai.Chat(Ask("کد ملی 0012345679 و کارت 6037-9912-3456-7893 و شبا IR160120020000009520866001 و ایمیل a.b@bank.ir، مبلغ 1500000 ریال"),
+            new AiCaller(Person, "assistant"));
+        var content = cloud.ChatRequests.Last()["messages"]!.AsArray().Last()!["content"]!.GetValue<string>();
+        Assert.DoesNotContain("0012345679", content);
+        Assert.DoesNotContain("6037-9912-3456-7893", content);
+        Assert.DoesNotContain("IR160120020000009520866001", content);
+        Assert.DoesNotContain("a.b@bank.ir", content);
+        Assert.Contains("1500000", content); // ordinary numbers stay
+        Assert.Equal(4, content.Split(Redactor.Mask).Length - 1);
+    }
+
+    [DbFact]
+    public async Task CriticalPressureBrownsOutToTheSmallerModel()
+    {
+        await Reset();
+        var (_, server) = await app.Provider("llm-brown", chat: "small-model", chatLarge: "large-model");
+        await app.Ai.Chat(Ask("عادی", AiCapability.ChatLarge, 2000), new AiCaller(Person, "assistant"));
+        Assert.Equal("large-model", server.ChatRequests.Last()["model"]!.GetValue<string>());
+        app.Resources.Pressure = Pressure.Critical;
+        await app.Ai.Chat(Ask("بحرانی", AiCapability.ChatLarge, 2000), new AiCaller(Person, "assistant"));
+        var sent = server.ChatRequests.Last();
+        Assert.Equal("small-model", sent["model"]!.GetValue<string>());
+        Assert.Equal(512, sent["max_tokens"]!.GetValue<int>());
+        // background work waits under critical pressure
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => app.Ai.Chat(Ask("پس‌زمینه"), new AiCaller(null, "docs.summary", AiPriority.Background), cts.Token));
+        app.Resources.Pressure = Pressure.Normal;
+    }
+
+    [DbFact]
+    public async Task FullQueueRefusesWithRetryAfter()
+    {
+        await Reset();
+        var (_, server) = await app.Provider("llm-busy", maxConcurrency: 1);
+        await app.Settings(s => { s.MaxQueue = 1; s.MaxInteractiveWaitSeconds = 0; s.ReservedInteractiveSlots = 0; });
+        server.ChatGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var one = app.Ai.Chat(Ask("۱"), new AiCaller(Guid.CreateVersion7(), "assistant"));
+        await Wait.Until(() => server.ChatCount == 1, what: "first call running");
+        var two = app.Ai.Chat(Ask("۲"), new AiCaller(Guid.CreateVersion7(), "assistant"));
+        await Wait.Until(() => app.Services.GetRequiredService<Raval.Modules.Ai.Scheduling.AiScheduler>().Waiting == 1, what: "second waiting");
+        var e = await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("۳"), new AiCaller(Guid.CreateVersion7(), "assistant")));
+        Assert.InRange(e.RetryAfterSeconds, 3, 600);
+        server.ChatGate.SetResult();
+        Assert.Equal("پاسخ llm-busy: ۱", (await one).Content);
+        Assert.Equal("پاسخ llm-busy: ۲", (await two).Content);
+    }
+
+    [DbFact]
+    public async Task DisabledFeatureAndStatus()
+    {
+        await Reset();
+        await app.Provider("llm-status", embed: "embed-model");
+        var caps = app.Ai.Status().Capabilities.ToDictionary(c => c.Capability);
+        Assert.True(caps[AiCapability.Chat].Available);
+        Assert.Equal("ready", caps[AiCapability.Chat].State);
+        Assert.True(caps[AiCapability.ChatLarge].Available); // answered by the normal chat model
+        Assert.True(caps[AiCapability.Embed].Available);
+        Assert.False(caps[AiCapability.Rerank].Available);
+        await app.Settings(s => s.Features["forms"] = false);
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "forms.generate")));
+        await app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant"));
+        await app.Settings(s => s.Enabled = false);
+        Assert.False(app.Ai.IsAvailable(AiCapability.Chat));
+        Assert.False(app.Ai.Status().Enabled);
+        await Assert.ThrowsAsync<AiUnavailableException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+    }
+
+    [DbFact]
+    public async Task UsageRowsAreWritten()
+    {
+        await Reset();
+        await app.Provider("llm-usage", embed: "embed-model");
+        var user = Guid.CreateVersion7();
+        await app.Ai.Chat(Ask("حساب"), new AiCaller(user, "assistant"));
+        await app.Ai.Embed(["متن"], new AiCaller(user, "docs.embed", AiPriority.Background));
+        await app.FlushUsage();
+        await Wait.Until(() => app.Database.Db.Scalar<long>("select count(*) from ai.usage where user_id = @user", new { user }).Result >= 2);
+        await app.FlushUsage();
+        var rows = (await app.Database.Db.Query<(string Feature, string Status, string Capability, string Priority, string Provider, int? TokensIn, int? TokensOut, int? QueueMs, int? DurationMs)>(
+            "select feature, status, capability, priority, provider, tokens_in, tokens_out, queue_ms, duration_ms from ai.usage where user_id = @user order by id", new { user })).ToList();
+        var chat = rows.Single(r => r.Capability == "chat");
+        Assert.Equal(("assistant", "ok", "interactive", "llm-usage", 12), (chat.Feature, chat.Status, chat.Priority, chat.Provider, chat.TokensIn ?? 0));
+        Assert.True(chat.DurationMs >= 0 && chat.QueueMs >= 0);
+        var embed = rows.Single(r => r.Capability == "embed");
+        Assert.Equal(("docs.embed", "ok", "background"), (embed.Feature, embed.Status, embed.Priority));
+    }
+}
