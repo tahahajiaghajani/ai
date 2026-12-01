@@ -176,6 +176,8 @@ public static class QueryCompiler
             if (d.Bucket is not null)
             {
                 if (!f.IsTime) e.Add($"تفکیک زمانی فقط برای فیلدهای تاریخ است («{f.Label}»).");
+                // a day, month or year of a masked date is (part of) its value
+                else if (Masked(f, scope)) e.Add($"«{f.Label}» محرمانه است؛ تفکیک زمانی آن ممکن نیست.");
                 else if (!Buckets.All.Contains(d.Bucket)) e.Add($"تفکیک زمانی «{d.Bucket}» شناخته نیست.");
             }
             else if (!raw && !f.Dimension && !f.IsTime) e.Add($"«{f.Label}» برای گروه‌بندی مناسب نیست؛ آن را سنجه کنید.");
@@ -204,12 +206,17 @@ public static class QueryCompiler
             foreach (var name in FilterFields(spec.Filters))
                 if (ds.Field(name) is { } f && (Masked(f, scope) || !f.Filterable))
                     e.Add(Masked(f, scope) ? $"فیلتر روی فیلد محرمانهٔ «{f.Label}» مجاز نیست." : $"«{f.Label}» قابل فیلتر نیست.");
+            foreach (var leaf in FilterLeaves(spec.Filters))
+                if (ds.Field(leaf.Str("field")) is { } f && OperatorError(f, leaf.Str("op") ?? "eq") is { } msg && !e.Contains(msg))
+                    e.Add(msg);
         }
         if (spec.TimeRange is { } tr)
         {
             var key = tr.Field ?? ds.DefaultTime;
             var f = ds.Field(key);
             if (f is null || !f.IsTime) e.Add("فیلد بازهٔ زمانی باید یک فیلد تاریخ باشد.");
+            // a range on a masked date narrows its value down (bisecting it record by record)
+            else if (Masked(f, scope)) e.Add($"«{f.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
             if (tr.Preset is not null && !Periods.Presets.Contains(tr.Preset)) e.Add($"بازهٔ زمانی «{tr.Preset}» شناخته نیست.");
             if (tr.Unit is not null && tr.Unit is not ("day" or "week" or "month" or "year")) e.Add($"واحد زمانی «{tr.Unit}» شناخته نیست.");
         }
@@ -230,17 +237,60 @@ public static class QueryCompiler
     }
 
     /// <summary>Every field name a condition refers to.</summary>
-    public static IEnumerable<string> FilterFields(JsonNode? c)
+    public static IEnumerable<string> FilterFields(JsonNode? c) => FilterLeaves(c).Select(l => l.Str("field")!);
+
+    /// <summary>Every rule of a condition that names a row field (not user.* or env.*).</summary>
+    public static IEnumerable<JsonObject> FilterLeaves(JsonNode? c)
     {
         if (c is not JsonObject o) yield break;
         foreach (var key in new[] { "all", "any" })
             if (o[key] is JsonArray a)
                 foreach (var x in a)
-                    foreach (var f in FilterFields(x)) yield return f;
+                    foreach (var l in FilterLeaves(x)) yield return l;
         if (o["not"] is JsonNode n)
-            foreach (var f in FilterFields(n)) yield return f;
+            foreach (var l in FilterLeaves(n)) yield return l;
         if (o.Str("field") is { } name && !name.StartsWith("user.", StringComparison.Ordinal) && !name.StartsWith("env.", StringComparison.Ordinal))
-            yield return name;
+            yield return o;
+    }
+
+    /// <summary>Operators of multi-valued fields (lists): the others compare a list with one value.</summary>
+    public static readonly string[] MultiOperators = ["contains", "ncontains", "empty", "notEmpty"];
+
+    /// <summary>Why an operator cannot apply to a field (the SQL would compare unlike types), or null.</summary>
+    public static string? OperatorError(FieldDef f, string op)
+    {
+        if (f.Type == FieldType.Multi && !MultiOperators.Contains(op))
+            return $"«{f.Label}» چندمقداری است؛ برای آن «شامل»، «شامل نباشد»، «خالی» یا «خالی نباشد» را به کار ببرید.";
+        if (op is "withinLastDays" or "olderThanDays" && !f.IsTime)
+            return $"«{f.Label}» تاریخ نیست؛ «در n روز اخیر» و «قدیمی‌تر از n روز» فقط برای تاریخ‌هاست.";
+        return null;
+    }
+
+    /// <summary>
+    /// A rule written as people (and models) say it, fitted to the field: on a list, «برابر X» means «شامل X», «یکی از»
+    /// means «شامل یکی از» (and the negations alike). Null when the operator cannot apply to the field.
+    /// </summary>
+    public static JsonNode? FitToField(FieldDef f, JsonObject leaf)
+    {
+        var op = leaf.Str("op") ?? "eq";
+        if (f.Type == FieldType.Multi)
+        {
+            JsonObject Rule(string o, JsonNode? v) => new() { ["field"] = f.Key, ["op"] = o, ["value"] = v?.DeepClone() };
+            switch (op)
+            {
+                case "eq" or "ne" when leaf["ref"] is JsonValue r:
+                    return new JsonObject { ["field"] = f.Key, ["op"] = op == "eq" ? "contains" : "ncontains", ["ref"] = r.DeepClone() };
+                case "eq" or "ne" when ConditionEvaluator.IsBlank(leaf["value"]):
+                    return Rule(op == "eq" ? "empty" : "notEmpty", null);
+                case "eq" or "ne":
+                    return Rule(op == "eq" ? "contains" : "ncontains", leaf["value"]);
+                case "in" or "nin":
+                    var values = (leaf["value"] as JsonArray ?? [leaf["value"]?.DeepClone()]).Where(v => !ConditionEvaluator.IsBlank(v)).ToList();
+                    if (values.Count == 0) return null;
+                    return new JsonObject { [op == "in" ? "any" : "all"] = new JsonArray(values.Select(v => (JsonNode?)Rule(op == "in" ? "contains" : "ncontains", v)).ToArray()) };
+            }
+        }
+        return OperatorError(f, op) is null ? leaf.DeepClone() : null;
     }
 
     /// <summary>1-based SELECT position a sort key refers to.</summary>
@@ -262,12 +312,14 @@ public static class QueryCompiler
     public static string DimensionLabel(FieldDef f, DimensionSpec d) =>
         d.Label ?? (d.Bucket is null ? f.Label : $"{f.Label} ({Buckets.Name(d.Bucket)})");
 
-    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m)
+    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m, bool masked = false)
     {
         if (!string.IsNullOrWhiteSpace(m.Label)) return m.Label!;
         if (f is null) return $"تعداد {ds.Noun}";
         return m.Agg switch
         {
+            // a masked yes/no or multi-valued field is counted where it has a value, not where it says «yes»
+            "count" when masked && f.Type is FieldType.Bool or FieldType.Multi => $"تعداد مقدارهای ثبت‌شدهٔ {f.Label}",
             "count" => f.Type == FieldType.Bool ? $"تعداد «{f.Label}»" : $"تعداد {f.Label}",
             "count_distinct" => $"تعداد یکتای {f.Label}",
             "sum" => f.Type == FieldType.Bool ? $"تعداد «{f.Label}»" : $"مجموع {f.Label}",
@@ -290,12 +342,14 @@ public static class QueryCompiler
         _ => f.Format ?? "decimal",
     };
 
-    private static string MeasureSql(FieldDef? f, string agg)
+    private static string MeasureSql(FieldDef? f, string agg, bool masked)
     {
         if (f is null) return "count(*)";
         var x = f.Type == FieldType.Bool && agg is "sum" or "avg" ? $"({f.Sql})::int" : f.Sql;
         return agg switch
         {
+            // counting a masked flag where it is «yes» would be its value, record by record: count where it is filled
+            "count" when f.Type == FieldType.Bool && masked => $"count({f.Sql})",
             "count" when f.Type == FieldType.Bool => $"count(*) filter (where {f.Sql})",
             "count" when f.Type == FieldType.Multi => $"count(*) filter (where cardinality({f.Sql}) > 0)",
             "count" => $"count({x})",
@@ -336,25 +390,28 @@ public static class QueryCompiler
                 expr = $"mv{i}.v";
             }
             else expr = f.Sql;
-            if (d.Bucket is { } b) expr = Buckets.Sql(b, expr);
-            else if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            // masking wins over a time bucket: a bucket of a masked date would be its value
+            var bucket = masked ? null : d.Bucket;
+            if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             select.Add($"{expr} as d{i}");
-            var type = d.Bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
+            var type = bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
             cols.Add(new ResultColumn
             {
-                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = masked ? "text" : type, Field = f.Key, Bucket = d.Bucket,
-                Format = d.Bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = d.Bucket is null ? f.Unit : null, Masked = masked, Def = f,
+                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = masked ? "text" : type, Field = f.Key, Bucket = bucket,
+                Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = masked, Def = f,
             });
         }
         for (var j = 0; j < spec.Measures.Count; j++)
         {
             var m = spec.Measures[j];
             var f = ds.Field(m.Field);
-            select.Add($"{MeasureSql(f, m.Agg)} as m{j}");
+            var masked = f is not null && Masked(f, scope);
+            select.Add($"{MeasureSql(f, m.Agg, masked)} as m{j}");
             var format = MeasureFormat(f, m.Agg);
             cols.Add(new ResultColumn
             {
-                Key = $"m{j}", Label = MeasureLabel(ds, f, m), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
+                Key = $"m{j}", Label = MeasureLabel(ds, f, m, masked), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
                 Format = format, Unit = m.Agg is "count" or "count_distinct" || f?.Type == FieldType.Bool ? null : f?.Unit, Def = f,
             });
         }
@@ -370,6 +427,7 @@ public static class QueryCompiler
         if (period is not null)
         {
             var tf = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
+            if (Masked(tf, scope)) throw ApiException.BadRequest($"«{tf.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
             where.Add($"({tf.Sql}) >= {ps.Add(period.From)} and ({tf.Sql}) < {ps.Add(period.To)}");
         }
 

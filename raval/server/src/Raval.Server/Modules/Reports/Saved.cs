@@ -393,12 +393,14 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         {
             var key = f.Str("field");
             key = key switch { "@unit" => ds.UnitField, "@person" => ds.MeField, "@process" => ds.Field("process") is null ? null : "process", _ => key };
-            if (key is null || ds.Field(key) is not { Filterable: true }) { warnings.Add($"فیلتر «{f.Str("label") ?? f.Str("field")}» روی «{ds.Label}» اعمال نشد."); continue; }
+            if (key is null || ds.Field(key) is not { Filterable: true } field) { warnings.Add($"فیلتر «{f.Str("label") ?? f.Str("field")}» روی «{ds.Label}» اعمال نشد."); continue; }
             var copy = (JsonObject)f.DeepClone();
             copy["field"] = key;
             copy.Remove("label");
             if (copy["value"] is null && copy.Str("op") is "eq" or "in") continue; // empty global filter = no filter
-            extra.Add(copy);
+            // a dashboard's «برابر» on a list field reads «شامل»; an operator the field cannot take is not applied
+            if (QueryCompiler.FitToField(field, copy) is not { } fitted) { warnings.Add($"فیلتر «{f.Str("label") ?? f.Str("field")}» روی «{ds.Label}» اعمال نشد."); continue; }
+            extra.Add(fitted);
         }
         if (extra.Count > 0)
         {
@@ -523,14 +525,19 @@ public sealed class ReportBlobAccess(Db db) : IBlobAccess
 /// <summary>
 /// Runs one scheduled delivery (lane reports): for every recipient (users, members of groups and units) the report
 /// or dashboard runs <b>as that person</b> — their own row security —, becomes an Excel file and arrives as a
-/// notification (in-app, and by email through the notify lane with the file as attachment). Then the next run is queued.
+/// notification (in-app, and by email through the notify lane with the file as attachment). A delivered file is an
+/// export: recipients need the same rights as for «خروجی اکسل» (export on the report or dashboard and on each sheet's
+/// data), and every delivery is audited as one. Then the next run is queued.
 /// </summary>
 public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine, AccessService access, BlobStore blobs,
-    Notifier notifier, ILogger<ScheduleRunJob> log) : IJobHandler
+    Notifier notifier, AuditService audit, ILogger<ScheduleRunJob> log) : IJobHandler
 {
     public const string KindName = "reports.schedule.run";
     public string Kind => KindName;
     public string Lane => Lanes.Reports;
+
+    /// <summary>The interactive export's rule on a saved report or dashboard (ReportFor/DashboardFor with ExportData).</summary>
+    private static bool MayExport(Perm p) => (p.Has(Perm.ViewReports) || p.Has(Perm.ManageReports)) && p.Has(Perm.ExportData);
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
@@ -542,6 +549,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             return JobOutcome.Done(new JsonObject { ["skipped"] = "stale" });
         var title = s.Title;
         string link;
+        Guid? workspaceId;
         Func<UserContext, Task<(List<ExportSheet> Sheets, string Name)?>> build;
         if (s.ReportId is { } rid)
         {
@@ -549,10 +557,13 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             if (report is null) return await Finish(s, "skipped", "گزارش حذف شده است.", runAt is not null, ct);
             title ??= report.Title;
             link = $"/reports/{rid}";
+            workspaceId = report.WorkspaceId;
             build = async who =>
             {
-                if (!(await access.Effective(who, report.SecurableId, ct)).Has(Perm.ViewReports)) return null;
+                if (!MayExport(await access.Effective(who, report.SecurableId, ct))) return null;
                 var sc = engine.Context(who);
+                var (_, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
+                if (!scope.CanExport) return null;
                 var result = await engine.Run(sc, report.Query, ct);
                 var facts = Narrative.Facts(result, report.Query);
                 return ([new ExportSheet(report.Title, result, result.Period?.Label, Narrative.Text(facts))], report.Title);
@@ -564,9 +575,10 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             if (dash is null) return await Finish(s, "skipped", "داشبورد حذف شده است.", runAt is not null, ct);
             title ??= dash.Title;
             link = $"/dashboards/{did}";
+            workspaceId = dash.WorkspaceId;
             build = async who =>
             {
-                if (!(await access.Effective(who, dash.SecurableId, ct)).Has(Perm.ViewReports)) return null;
+                if (!MayExport(await access.Effective(who, dash.SecurableId, ct))) return null;
                 var sc = engine.Context(who);
                 var sheets = new List<ExportSheet>();
                 foreach (var w in dash.Layout.OfType<JsonObject>())
@@ -575,7 +587,8 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                     if (!(await access.Effective(who, rep.SecurableId, ct)).Has(Perm.ViewReports)) continue;
                     try
                     {
-                        var (ds, _) = await engine.Resolve(sc, rep.Query.Dataset, ct);
+                        var (ds, scope) = await engine.Resolve(sc, rep.Query.Dataset, ct);
+                        if (!scope.CanExport) continue;
                         var warnings = new List<string>();
                         var time = dash.Filters.OfType<JsonObject>().FirstOrDefault(f => f.Str("type") == "time")?["value"]?.Deserialize<TimeRangeSpec>(Json.Options);
                         var spec = ReportStore.Apply(rep.Query, ds, time, dash.Filters, warnings);
@@ -605,10 +618,16 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 await using var stream = new MemoryStream(bytes);
                 var blob = await blobs.Save(stream, fileName, ExcelExport.ContentType, u.Id, ct);
                 var rows = built.Value.Sheets.Sum(x => x.Result.Rows.Count);
-                await db.Tx(async (_, tx) => await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
-                    $"{PersianText.ToPersianDigits(rows.ToString(CultureInfo.InvariantCulture))} ردیف · {ScheduleCalc.Describe(s.Schedule)}",
-                    $"{link}?file={blob.Id}",
-                    new { blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } } }), ct), ct);
+                await db.Tx(async (_, tx) =>
+                {
+                    await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
+                        $"{PersianText.ToPersianDigits(rows.ToString(CultureInfo.InvariantCulture))} ردیف · {ScheduleCalc.Describe(s.Schedule)}",
+                        $"{link}?file={blob.Id}",
+                        new { blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } } }), ct);
+                    // the recipient received the data as a file: the same audit as their own export
+                    await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",
+                        (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Value.Sheets.Count, schedule = s.Id, file = blob.Id }, workspaceId, tx, ct);
+                }, ct);
                 sent++;
             }
             catch (ApiException e)
@@ -619,7 +638,8 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         }
         await notifier.Flush();
         return await Finish(s, sent > 0 || users.Count == 0 ? "ok" : "failed",
-            sent == 0 && users.Count > 0 ? "هیچ گیرنده‌ای به این گزارش دسترسی نداشت." : skipped > 0 ? $"{skipped} گیرنده دسترسی نداشت." : null, runAt is not null, ct,
+            sent == 0 && users.Count > 0 ? "هیچ گیرنده‌ای دسترسی مشاهده و «خروجی و چاپ» این گزارش را نداشت."
+            : skipped > 0 ? $"{Periods.Fa(skipped)} گیرنده دسترسی مشاهده یا «خروجی و چاپ» این گزارش را نداشت." : null, runAt is not null, ct,
             new JsonObject { ["sent"] = sent, ["skipped"] = skipped });
     }
 

@@ -61,7 +61,8 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
   const fields = ds?.fields ?? [];
   const field = (k?: string | null) => fields.find((f) => f.key === k);
   const dimFields = fields.filter((f) => f.dimension || f.type === "date");
-  const dateFields = fields.filter((f) => f.type === "date");
+  // a masked (sensitive) date cannot bound a time range or be bucketed: that would reveal it
+  const dateFields = fields.filter((f) => f.type === "date" && !f.masked);
   const set = (patch: Partial<QuerySpec>) => setS((x) => ({ ...x, ...patch }));
   const tr = s.timeRange ?? null;
   const preset = tr ? tr.preset ?? (tr.jalaliYear ? "custom" : tr.last ? "last_n" : tr.from || tr.to ? "custom" : null) : null;
@@ -94,8 +95,8 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
           <Space key={i} wrap style={{ marginBottom: 6 }}>
             <Select style={{ minWidth: 200 }} showSearch optionFilterProp="label" value={d.field}
               options={dimFields.map((x) => ({ value: x.key, label: x.label + (x.masked ? " (محرمانه)" : "") }))}
-              onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { field: v, bucket: field(v)?.type === "date" ? "jalali_month" : null } : x)) })} />
-            {f?.type === "date" && (
+              onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { field: v, bucket: field(v)?.buckets.length ? "jalali_month" : null } : x)) })} />
+            {!!f?.buckets.length && (
               <Select style={{ minWidth: 130 }} value={d.bucket ?? "jalali_month"} options={f.buckets.map((b) => ({ value: b, label: BUCKET_NAMES[b] ?? b }))}
                 onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { ...x, bucket: v } : x)) })} />
             )}
@@ -107,7 +108,7 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
         <Button size="small" icon={<PlusOutlined />} disabled={!dimFields.length}
           onClick={() => {
             const f = dimFields.find((x) => !x.highCardinality && !s.dimensions.some((d) => d.field === x.key)) ?? dimFields[0];
-            set({ dimensions: [...s.dimensions, { field: f.key, bucket: f.type === "date" ? "jalali_month" : null }] });
+            set({ dimensions: [...s.dimensions, { field: f.key, bucket: f.buckets.length ? "jalali_month" : null }] });
           }}>بُعد</Button>
       )}
 

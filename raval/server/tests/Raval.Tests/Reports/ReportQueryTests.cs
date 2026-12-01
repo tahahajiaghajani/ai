@@ -25,6 +25,11 @@ public sealed class ReportsFixture : IAsyncLifetime
 
     public Task<QueryResult> Run(Guid user, QuerySpec spec) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec);
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<HttpClient>> _clients = new();
+
+    /// <summary>A signed-in client per person, shared by the class's tests (sign-ins are rate limited).</summary>
+    public Task<HttpClient> Client(string username) => _clients.GetOrAdd(username, u => App.Login(u));
+
     public static QuerySpec Spec(string dataset, string? dim = null, string agg = "count", string? field = null, string? bucket = null) => new()
     {
         Dataset = dataset,
@@ -129,8 +134,9 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(48, N(all.Rows[0]["m0"]));
         var clerk2 = await fx.Run(S.Clerk2, ReportsFixture.Spec("instances"));
         Assert.Equal(S.Instances.Count(i => i.Variant is "reject" or "deviate" or "open"), N(clerk2.Rows[0]["m0"]));
+        // a candidate of a step someone else already took is not part of the case (the open step is Clerk2's)
         var clerk1 = await fx.Run(S.Clerk1, ReportsFixture.Spec("instances"));
-        Assert.Equal(S.Instances.Count(i => i.Initiator == S.Clerk1 || i.Variant is "approve" or "rework" or "open"), N(clerk1.Rows[0]["m0"]));
+        Assert.Equal(S.Instances.Count(i => i.Initiator == S.Clerk1 || i.Variant is "approve" or "rework"), N(clerk1.Rows[0]["m0"]));
         var reader = await fx.Run(S.TehranReader, ReportsFixture.Spec("tasks"));
         Assert.Equal(0, N(reader.Rows[0]["m0"]));
     }
@@ -264,5 +270,44 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var list = await fx.Run(S.Monitor, new QuerySpec { Dataset = "instances", Dimensions = [new() { Field = "number" }, new() { Field = "startedAt" }], Limit = 3 });
         Assert.Equal(3, list.Rows.Count);
         Assert.True(list.Truncated);
+    }
+
+    [DbFact]
+    public async Task FiltersTakeOnlyOperatorsThatFitTheField()
+    {
+        QuerySpec Filtered(string dataset, string filter) => new() { Dataset = dataset, Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse(filter) };
+        // documents' tags are a list: «برابر»، «یکی از» or comparisons cannot apply to it (they were a database error, 503)
+        foreach (var filter in new[]
+                 {
+                     """{"field":"tags","op":"eq","value":"قرارداد"}""", """{"field":"tags","op":"in","value":["قرارداد","بخشنامه"]}""",
+                     """{"field":"tags","op":"gt","value":"الف"}""", """{"any":[{"field":"status","op":"eq","value":"published"},{"field":"tags","op":"ne","value":"x"}]}""",
+                 })
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, Filtered("documents", filter)));
+            Assert.Equal(422, e.Status);
+            Assert.Contains("چندمقداری", string.Join(" ", e.Errors!.Values.SelectMany(x => x)));
+        }
+        // «in the last n days» is for dates only
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, Filtered(ReportSeed.Dataset, """{"field":"branch","op":"withinLastDays","value":7}""")))).Status);
+        // the operators of lists work
+        foreach (var filter in new[] { """{"field":"tags","op":"contains","value":"قرارداد"}""", """{"field":"tags","op":"notEmpty"}""" })
+            Assert.Equal(0, N((await fx.Run(S.Admin, Filtered("documents", filter))).Rows[0]["m0"]));
+
+        // the model's «tags = …» is read as «contains»; a question never fails with a database error
+        fx.App.Ai.Responder = req => req.JsonSchema is null ? "" : """
+            {"dataset":"documents","measures":[{"agg":"count","field":"none"}],"dimensions":[],
+             "filters":[{"field":"tags","op":"eq","value":"قرارداد"},{"field":"tags","op":"in","value":["بخشنامه","آیین‌نامه"]}],"timePreset":"none","sort":"none","chart":"auto","compare":"none"}
+            """;
+        try
+        {
+            var admin = await fx.Client("rpt_admin");
+            var answer = await admin.PostJson("/api/reports/nl", new { question = "تعداد اسناد با برچسب قرارداد" });
+            Assert.True(answer["ok"]!.GetValue<bool>());
+            Assert.Equal("ai", answer["source"]!.ToString());
+            var filters = answer["spec"]!["filters"]!["all"]!.AsArray();
+            Assert.Equal("contains", filters[0]!["op"]!.ToString());
+            Assert.Equal(["contains", "contains"], filters[1]!["any"]!.AsArray().Select(x => x!["op"]!.ToString()));
+        }
+        finally { fx.App.Ai.Responder = null; }
     }
 }

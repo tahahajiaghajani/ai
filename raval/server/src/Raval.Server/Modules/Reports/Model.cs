@@ -115,6 +115,21 @@ public sealed class DatasetDef
         _byKey ??= Fields.ToDictionary(f => f.Key, StringComparer.Ordinal);
         return _byKey.GetValueOrDefault(key);
     }
+
+    /// <summary>The dataset as one person sees it: fields hidden for them (a form field's «hiddenFor» access) do not exist —
+    /// no dimension, measure, filter, time range, value list or question can name them.</summary>
+    public DatasetDef Without(IReadOnlySet<string> hidden)
+    {
+        if (hidden.Count == 0 || !Fields.Any(f => hidden.Contains(f.Key))) return this;
+        string? Keep(string? key) => key is not null && hidden.Contains(key) ? null : key;
+        return new DatasetDef
+        {
+            Key = Key, Label = Label, Noun = Noun, Description = Description, Synonyms = Synonyms, Group = Group, From = From,
+            Fields = Fields.Where(f => !hidden.Contains(f.Key)).ToList(),
+            DefaultTime = Keep(DefaultTime), MeField = Keep(MeField), UnitField = Keep(UnitField), DefaultMeasureField = Keep(DefaultMeasureField),
+            SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, ScopeOf = ScopeOf,
+        };
+    }
 }
 
 /// <summary>Row security of one dataset for one person: a SQL predicate (with its parameters) ANDed into every query.</summary>
@@ -128,6 +143,10 @@ public sealed class Scope
     public bool ViewSensitive { get; init; }
     /// <summary>Excel export allowed.</summary>
     public bool CanExport { get; init; } = true;
+    /// <summary>Fields that do not exist for this person (form field access «hiddenFor»), see <see cref="DatasetDef.Without"/>.</summary>
+    public IReadOnlySet<string> HiddenFields { get; init; } = NoFields;
+
+    public static readonly IReadOnlySet<string> NoFields = new HashSet<string>();
 }
 
 /// <summary>
@@ -141,6 +160,7 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     private readonly Dictionary<string, object> _memo = [];
     private readonly Dictionary<(Guid, Perm), RowAccess> _rows = [];
     private HashSet<Guid>? _aclsView;
+    private HashSet<Guid>? _aclsMonitor;
     private PrincipalSet? _principals;
     private Perm? _global;
 
@@ -148,6 +168,12 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     public AccessService Access { get; } = access;
     public Db Db { get; } = db;
     public DateTime NowUtc { get; init; } = RoundToMinute(DateTime.UtcNow);
+    /// <summary>
+    /// For numbers shown to everyone who reads all of a container (daily insights, computed in the system context): only
+    /// items that follow the container's permissions count — records and cases with unique permissions of their own are
+    /// left out, since such readers may not see them.
+    /// </summary>
+    public bool ContainerOnly { get; init; }
     public bool IsSystem => Who.IsSystem;
     public Guid UserId => Who.User?.Id ?? Guid.Empty;
 
@@ -212,6 +238,9 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
 
     /// <summary>ACL roots (items with unique permissions) the person may read.</summary>
     public async Task<HashSet<Guid>> ViewAcls(CancellationToken ct = default) => _aclsView ??= await Access.AclIdsWith(Who, Perm.ViewItems, ct);
+
+    /// <summary>ACL roots on which the person may monitor process cases (cases with unique permissions, as the process module decides).</summary>
+    public async Task<HashSet<Guid>> MonitorAcls(CancellationToken ct = default) => _aclsMonitor ??= await Access.AclIdsWith(Who, Perm.MonitorInstances, ct);
 }
 
 /// <summary>Collects SQL parameters with unique names (scope predicates, filters, time ranges).</summary>

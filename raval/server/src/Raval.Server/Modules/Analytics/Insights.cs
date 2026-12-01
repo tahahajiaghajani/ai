@@ -17,9 +17,10 @@ namespace Raval.Modules.Analytics;
 public sealed record InsightDraft(string Kind, string Fingerprint, JsonObject Scope, Guid? SecurableId, string Title, string Body, JsonNode? Data, string Severity, TimeSpan ValidFor);
 
 /// <summary>
-/// Insights («بینش‌ها»): computed daily from real data by <see cref="InsightsJob"/> and read with security trimming —
-/// insights about a process need the monitor permission on it, about a form all of its records, others are for
-/// system administrators.
+/// Insights («بینش‌ها»): computed daily from real data by <see cref="InsightsJob"/> over the items that follow their
+/// container's permissions, and read with security trimming — insights about a process need the monitor permission
+/// on all of its cases, about a form the reading of all of its records (not narrowed to one's own by «own items»),
+/// others are for system administrators.
 /// </summary>
 public sealed class InsightStore(Db db, AccessService access)
 {
@@ -51,9 +52,18 @@ public sealed class InsightStore(Db db, AccessService access)
         return s.Type switch
         {
             "process" => (await access.Rows(who, sid, Perm.MonitorInstances, ct)).All,
-            "form" => (await access.Rows(who, sid, Perm.ViewItems, ct)).All,
+            "form" => (await access.Rows(who, sid, Perm.ViewItems, ct)).All && !await OwnItemsOnly(who, sid, ct),
             _ => (await access.Effective(who, sid, ct)).Has(Perm.ViewReports),
         };
+    }
+
+    /// <summary>The form's «own items» reading setting narrows the person to their own records (designers excepted),
+    /// as the forms module's record rule does.</summary>
+    private async Task<bool> OwnItemsOnly(UserContext who, Guid formSecurable, CancellationToken ct)
+    {
+        var read = await db.Scalar<string?>("select settings->'itemLevel'->>'read' from forms.forms where securable_id = @formSecurable and deleted_at is null",
+            new { formSecurable }, ct);
+        return read == "own" && !(await access.Effective(who, formSecurable, ct)).Has(Perm.ManageLists);
     }
 
     public async Task<List<JsonObject>> Read(UserContext who, int limit, Guid? processId, string? kind, CancellationToken ct)
@@ -120,7 +130,8 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
 
     public async Task<List<InsightDraft>> Generate(CancellationToken ct)
     {
-        var sc = engine.Context(UserContext.System());
+        // insights are read by everyone who reads all of the process or form (InsightStore.CanRead): count only what they all see
+        var sc = engine.Context(UserContext.System(), containerOnly: true);
         var drafts = new List<InsightDraft>();
         var processes = await db.Query<ProcessRow>("""
             select p.id, p.key, p.name, p.securable_id, p.current_version from bpm.processes p
@@ -173,15 +184,13 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
                 top is null ? "پرونده‌ها برخی مراحل را چند بار طی کرده‌اند." : $"بیشترین تکرار در مرحلهٔ «{top.Name}» ({Periods.Fa(top.Cases)} پرونده).",
                 JsonSerializer.SerializeToNode(mining.Rework, Json.Options), mining.Rework.Share >= 0.35 ? "warning" : "info", TimeSpan.FromDays(2)));
         }
-        // SLA risk of open tasks
-        var risks = await analytics.OpenRisks(sc, p.Id, 500, ct);
-        var breached = risks.Count(r => r.Level == "breached");
-        var high = risks.Count(r => r.Level == "high");
+        // SLA risk of open tasks: every open task counts (not a ranked top list)
+        var (open, breached, high) = await analytics.RiskCounts(sc, p.Id, ct);
         if (breached + high > 0)
             list.Add(new InsightDraft("sla_risk", $"sla_risk:{p.Id}", ScopeOf(p), p.SecurableId,
                 $"{Periods.Fa(breached + high)} کار «{name}» در خطر نقض موعد",
                 $"{Periods.Fa(breached)} کار از موعد گذشته و {Periods.Fa(high)} کار با احتمال زیاد از موعد می‌گذرد.",
-                new JsonObject { ["breached"] = breached, ["high"] = high, ["open"] = risks.Count }, breached > 0 ? "critical" : "warning", TimeSpan.FromDays(1)));
+                new JsonObject { ["breached"] = breached, ["high"] = high, ["open"] = open }, breached > 0 ? "critical" : "warning", TimeSpan.FromDays(1)));
         // forecast of next week vs last week
         var fc = JsonSerializer.SerializeToNode(await analytics.Forecast(sc, "cases", "day", p.Id, 7, ct), Json.Options)!;
         var hist = (fc["history"] as JsonArray ?? []).TakeLast(7).Sum(x => x?["value"]?.GetValue<double>() ?? 0);

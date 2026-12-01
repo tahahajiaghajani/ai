@@ -284,7 +284,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
         return result;
     }
 
-    private async Task<List<OpenTask>> VisibleTasks(ScopeContext sc, string extraWhere, object? extraArgs, int limit, CancellationToken ct)
+    /// <param name="limit">most tasks read (the oldest first); null reads them all</param>
+    private async Task<List<OpenTask>> VisibleTasks(ScopeContext sc, string extraWhere, object? extraArgs, int? limit, CancellationToken ct)
     {
         var scope = await Scope(sc, ct);
         var ps = new SqlParams("t");
@@ -296,8 +297,30 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
             select t.id, t.process_id, t.node_id, t.name, p.name as process_name, p.securable_id as process_securable, t.created_at, t.due_at, t.assignee_id
             from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id
             where t.status = 'open' and ({scope.Predicate}) and {extraWhere}
-            order by t.created_at limit {limit}
+            order by t.created_at{(limit is { } n ? $" limit {n}" : "")}
             """, dp, cancellationToken: ct))).ToList();
+    }
+
+    /// <summary>
+    /// How many open tasks of a process (under the person's scope) there are, how many are past due and how many will
+    /// probably miss their due time — over all of them, not a ranked top list (the daily SLA-risk insight).
+    /// </summary>
+    public async Task<(int Open, int Breached, int High)> RiskCounts(ScopeContext sc, Guid processId, CancellationToken ct)
+    {
+        var scope = await Scope(sc, ct);
+        var ps = new SqlParams("rc");
+        ps.Merge(scope.Args);
+        var pid = ps.Add(processId);
+        await using var c = await db.OpenAsync(ct);
+        var (open, breached) = await c.QueryFirstAsync<(long Open, long Breached)>(new CommandDefinition($"""
+            select count(*), count(*) filter (where t.due_at < now())
+            from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+            where t.status = 'open' and t.process_id = {pid} and ({scope.Predicate})
+            """, ps.ToDapper(), cancellationToken: ct));
+        // only tasks whose due time is still ahead can be at high risk (Level: past due is "breached", no due time "none")
+        var ahead = await VisibleTasks(sc, "t.process_id = @rcProcess and t.due_at >= now()", new { rcProcess = processId }, null, ct);
+        var high = (await Risks(sc, ahead, ct)).Count(r => r.Level == "high");
+        return ((int)open, (int)breached, high);
     }
 
     /// <summary>Risk of the given open tasks; tasks the person cannot see (or that are not open) are left out.</summary>

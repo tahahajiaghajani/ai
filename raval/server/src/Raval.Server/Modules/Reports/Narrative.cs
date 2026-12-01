@@ -154,6 +154,9 @@ public static partial class Narrative
         var timeIdx = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
         // a time dimension ranked by a measure («۵ روز با بیشترین …») is read as categories, not as a series
         if (timeIdx >= 0 && spec.Sort.Count > 0 && QueryCompiler.SortPosition(spec, spec.Sort[0].By) > spec.Dimensions.Count) timeIdx = -1;
+        // a series states the measure's value per bucket: counts and sums add up over the other dimension, but an average,
+        // median, extreme or distinct count of groups is not the bucket's value — such results are read cell by cell
+        if (timeIdx >= 0 && dims.Count > 1 && !additive) timeIdx = -1;
         if (rows.Count == 0)
         {
             facts.Add(new Fact("empty", $"برای این گزارش{period} داده‌ای پیدا نشد."));
@@ -171,11 +174,14 @@ public static partial class Narrative
         if (timeIdx >= 0)
         {
             // one series over time (other dimension summed for additive measures); buckets cut by the period's start or by
-            // today are incomplete and stay out of changes, trends and outliers
+            // today are incomplete and stay out of changes, trends and outliers; a bucket without a value (an average of
+            // no rows) is left out, never read as zero
             var tk = dims[timeIdx].Key;
             var bucket = dims[timeIdx].Bucket!;
             var all = rows.GroupBy(x => x[tk] is JsonNode n ? Raval.Core.Conditions.ConditionEvaluator.Str(n) : "")
-                .Select(g => (Key: g.Key, Label: g.First()[tk + "Label"]?.ToString() ?? "", Value: additive || dims.Count == 1 ? g.Sum(x => D(x[m.Key]) ?? 0) : g.Average(x => D(x[m.Key]) ?? 0)))
+                .Select(g => (Key: g.Key, Label: g.First()[tk + "Label"]?.ToString() ?? "", Value: additive ? g.Sum(x => D(x[m.Key]) ?? 0) : D(g.First()[m.Key])))
+                .Where(x => x.Value is not null)
+                .Select(x => (x.Key, x.Label, Value: x.Value!.Value))
                 .OrderBy(x => x.Key, StringComparer.Ordinal) // keys of continuous buckets sort in time order
                 .ToList();
             var partialLast = all.Count > 0 && all[^1].Key == Buckets.KeyOf(bucket, r.AsOf);

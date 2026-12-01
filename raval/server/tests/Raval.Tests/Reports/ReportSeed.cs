@@ -258,6 +258,8 @@ public sealed class ReportSeed
                     insert into bpm.instances (id, process_id, version_id, number, title, status, initiator_id, org_unit_id, started_at, ended_at, due_at)
                     values (@id, @p, @v, @number, @title, @status, @initiator, @unit, @start, @ended, @due)
                     """, new { id, p = Process, v = Version, number = $"1405-{k:D4}", title = $"پرونده {k}", status, initiator, unit = UnitTehran, start, ended, due = start.AddHours(72) }));
+                // participants as the engine records them: the initiator, then assignees and performers of each step
+                await c.ExecuteAsync(tx.Cmd("insert into bpm.participants (instance_id, user_id, role) values (@id, @initiator, 'initiator')", new { id, initiator }));
                 foreach (var e in log)
                 {
                     Guid? taskId = null;
@@ -269,6 +271,9 @@ public sealed class ReportSeed
                             values (@tid, @id, @p, @node, @name, @actor, 'completed', @s, @e, @actor, @due, @outcome)
                             """, new { tid = taskId, id, p = Process, node = e.Node, name = e.Name, actor = e.Actor, s = e.S, e = e.E, due = e.S.AddHours(24),
                             outcome = e.Node == "reject" ? "reject" : "approve" }));
+                        await c.ExecuteAsync(tx.Cmd("""
+                            insert into bpm.participants (instance_id, user_id, role) values (@id, @actor, 'assignee'), (@id, @actor, 'performer') on conflict do nothing
+                            """, new { id, actor = e.Actor }));
                     }
                     await c.ExecuteAsync(tx.Cmd("""
                         insert into bpm.activity_log (instance_id, process_id, version_id, node_id, node_type, node_name, task_id, started_at, ended_at, actor_id)
@@ -283,6 +288,7 @@ public sealed class ReportSeed
                         insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, candidate_users, status, created_at, due_at)
                         values (gen_random_uuid(), @id, @p, 'review', 'بررسی کارشناس', @actor, array[@actor, @other]::uuid[], 'open', @created, @due)
                         """, new { id, p = Process, actor = Clerk2, other = Clerk1, created, due = created.AddHours(48) }));
+                    await c.ExecuteAsync(tx.Cmd("insert into bpm.participants (instance_id, user_id, role) values (@id, @actor, 'assignee') on conflict do nothing", new { id, actor = Clerk2 }));
                     await c.ExecuteAsync(tx.Cmd("""
                         insert into bpm.activity_log (instance_id, process_id, version_id, node_id, node_type, node_name, started_at, actor_id)
                         values (@id, @p, @v, 'review', 'userTask', 'بررسی کارشناس', @created, @actor)

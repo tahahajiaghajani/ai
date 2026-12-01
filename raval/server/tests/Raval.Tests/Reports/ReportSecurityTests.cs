@@ -1,0 +1,623 @@
+using System.Net;
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Data;
+using Raval.Modules.Reports;
+using Raval.Tests.Infrastructure;
+using DocsApi = Raval.Tests.Documents.DocsApi;
+
+namespace Raval.Tests.Reports;
+
+/// <summary>
+/// Security of the report datasets against the owning modules: a case, record or document is counted in a report
+/// exactly when the process, forms or documents module would show it to the same person; fields hidden from a
+/// person do not exist for them; masked (sensitive) fields reveal no value, not even through buckets or counts.
+/// </summary>
+public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
+{
+    private ReportSeed S => fx.Seed;
+    private Db Db => fx.App.Database.Db;
+    private static decimal N(JsonNode? n) => ReportEngine.Num(n) ?? 0;
+
+    /// <summary>Fresh decisions: access caches and the short result cache emptied after direct SQL changes.</summary>
+    private void Fresh()
+    {
+        var access = fx.App.Services.GetRequiredService<AccessService>();
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+        fx.App.Services.GetRequiredService<ReportCache>().Clear();
+        fx.App.Services.GetRequiredService<Catalog>().Invalidate();
+    }
+
+    private async Task<decimal> Count(Guid user, string dataset, string? filter = null)
+    {
+        Fresh();
+        var spec = new QuerySpec { Dataset = dataset, Measures = [new MeasureSpec { Agg = "count" }], Filters = filter is null ? null : JsonNode.Parse(filter) };
+        try { return N((await fx.Run(user, spec)).Rows[0]["m0"]); }
+        catch (Raval.Core.Http.ApiException e) when (e.Status == 404) { return 0; }
+    }
+
+    private static string OfProcess(Guid process) => $$"""{"field":"process","op":"eq","value":"{{process}}"}""";
+
+    /// <summary>A process of the seed workspace that inherits the workspace's permissions (no ACL of its own).</summary>
+    private async Task<(Guid Process, Guid Securable, Guid Version)> InheritingProcess(string key)
+    {
+        var id = Guid.CreateVersion7();
+        var version = Guid.CreateVersion7();
+        var securables = fx.App.Services.GetRequiredService<Securables>();
+        Guid sec = default;
+        await Db.Tx(async (c, tx) =>
+        {
+            sec = await securables.Create(tx, "process", S.WorkspaceSec, key, S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.processes (id, workspace_id, securable_id, key, name, status, current_version) values (@id, @ws, @sec, @key, @key, 'published', 1)
+                """, new { id, ws = S.Workspace, sec, key }));
+            await c.ExecuteAsync(tx.Cmd("insert into bpm.process_versions (id, process_id, version, bpmn_xml, model) values (@version, @id, 1, '<definitions/>', @model)",
+                new { version, id, model = new Jsonb(ReportSeed.Model) }));
+        });
+        return (id, sec, version);
+    }
+
+    private async Task<Guid> Case(Guid process, Guid version, Guid initiator, string number)
+    {
+        var id = Guid.CreateVersion7();
+        await Db.Exec("""
+            insert into bpm.instances (id, process_id, version_id, number, title, status, initiator_id, started_at) values (@id, @process, @version, @number, @number, 'active', @initiator, now() - interval '2 days');
+            insert into bpm.participants (instance_id, user_id, role) values (@id, @initiator, 'initiator');
+            """, new { id, process, version, number, initiator });
+        return id;
+    }
+
+    private Task Step(Guid instance, Guid process, string status, Guid? assignee, Guid[]? users = null, Guid[]? units = null) =>
+        Db.Exec("""
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, candidate_users, candidate_units, status, created_at, completed_at, completed_by, outcome)
+            values (gen_random_uuid(), @instance, @process, 'review', 'بررسی کارشناس', @assignee, @users, @units, @status, now() - interval '1 day',
+                    case when @status = 'completed' then now() end, case when @status = 'completed' then @assignee end, case when @status = 'completed' then 'reject' end);
+            insert into bpm.participants (instance_id, user_id, role)
+            select @instance, @assignee, r from unnest(case when @status = 'completed' then array['assignee', 'performer'] else array['assignee'] end) r
+            where @assignee::uuid is not null on conflict do nothing;
+            """, new { instance, process, status, assignee, users = users ?? [], units = units ?? [] });
+
+    /// <summary>Cases of a process the process module lists for the person (GET /api/instances).</summary>
+    private async Task<long> Listed(string username, Guid process)
+    {
+        var c = await fx.Client(username);
+        return (await c.GetJson($"/api/instances?processId={process}&pageSize=100"))["total"]!.GetValue<long>();
+    }
+
+    private static readonly JsonObject BranchSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"subject","label":"موضوع"},
+          {"type":"select","key":"branch","label":"شعبه","options":[{"value":"tehran","label":"تهران"},{"value":"isfahan","label":"اصفهان"}]},
+          {"type":"currency","key":"amount","label":"مبلغ"}
+        ]}
+        """)!.AsObject();
+
+    /// <summary>A published form of the seed workspace with its own ACL (user, level, row filter).</summary>
+    private async Task<(Guid Form, Guid Securable)> NewForm(string key, JsonObject schema, JsonObject? settings, params (Guid User, Guid Level, string? RowFilter)[] grants)
+    {
+        var id = Guid.CreateVersion7();
+        var securables = fx.App.Services.GetRequiredService<Securables>();
+        Guid sec = default;
+        await Db.Tx(async (c, tx) =>
+        {
+            sec = await securables.Create(tx, "form", S.WorkspaceSec, key, S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = id where id = @sec", new { sec }));
+            foreach (var (user, level, rowFilter) in grants)
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, row_filter)
+                    values (gen_random_uuid(), @sec, 'user', @user, @level, @rf)
+                    """, new { sec, user, level, rf = new Jsonb(rowFilter is null ? null : JsonNode.Parse(rowFilter)) }));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.forms (id, workspace_id, securable_id, key, title, kind, status, current_version, draft_schema, settings)
+                values (@id, @ws, @sec, @key, @key, 'form', 'published', 1, @schema, @settings)
+                """, new { id, ws = S.Workspace, sec, key, schema = new Jsonb(schema), settings = new Jsonb(settings ?? new JsonObject()) }));
+            await c.ExecuteAsync(tx.Cmd("insert into forms.form_versions (form_id, version, schema) values (@id, 1, @schema)", new { id, schema = new Jsonb(schema) }));
+        });
+        return (id, sec);
+    }
+
+    private async Task<Guid> Record(Guid form, Guid owner, Guid unit, JsonObject data, string number)
+    {
+        var id = Guid.CreateVersion7();
+        await Db.Exec("""
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, org_unit_id, created_by, created_at, updated_at)
+            values (@id, @form, 1, @number, @data, 'submitted', @owner, @unit, @owner, now() - interval '3 days', now() - interval '3 days')
+            """, new { id, form, number, data = new Jsonb(data), owner, unit });
+        return id;
+    }
+
+    /// <summary>Submitted records the forms module lists for the person (GET /api/forms/{id}/records).</summary>
+    private async Task<long> Records(string username, Guid form)
+    {
+        var c = await fx.Client(username);
+        return (await c.GetJson($"/api/forms/{form}/records?status=submitted&pageSize=100"))["total"]!.GetValue<long>();
+    }
+
+    private static JsonObject Data(string branch, decimal amount) => new() { ["subject"] = "درخواست", ["branch"] = branch, ["amount"] = amount };
+
+    [DbFact]
+    public async Task RecordsWithAnOpenedPermissionsPanelKeepTheFormsOwnItemsRule()
+    {
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        var (form, _) = await NewForm("rpt-own", BranchSchema, JsonNode.Parse("""{"itemLevel":{"read":"own"}}""")!.AsObject(),
+            (S.Clerk1, contribute, null), (S.Clerk2, contribute, null), (S.Manager, BuiltinLevels.Design.Id, null));
+        var mine = await Record(form, S.Clerk1, S.UnitTehran, Data("tehran", 1_000), "OWN-1");
+        await Record(form, S.Clerk1, S.UnitTehran, Data("tehran", 2_000), "OWN-2");
+        await Record(form, S.Clerk2, S.UnitIsfahan, Data("isfahan", 3_000), "OWN-3");
+        var dataset = FormDatasets.KeyOf("rpt-own");
+        Assert.Equal(1, await Count(S.Clerk2, dataset));
+        Assert.Equal(3, await Count(S.Manager, dataset));
+
+        // a supervisor opens the permissions panel of Clerk1's record: it still inherits, the own-items rule still applies
+        var manager = await fx.Client("rpt_manager");
+        var sid = (await manager.PostJson($"/api/forms/{form}/records/{mine}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        Assert.Equal(1, await Count(S.Clerk2, dataset));
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+        Assert.Equal(2, await Count(S.Clerk1, dataset));
+        Assert.Equal(3, await Count(S.Manager, dataset));
+
+        // unique permissions copied from the form: the copied grants apply to the record itself
+        var admin = await fx.Client("rpt_admin");
+        await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = true });
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+        Assert.Equal(await Records("rpt_clerk1", form), await Count(S.Clerk1, dataset));
+        Assert.Equal(await Records("rpt_manager", form), await Count(S.Manager, dataset));
+    }
+
+    [DbFact]
+    public async Task RowFiltersOnSystemColumnsAndRecordAclsAreTheFormsModulesRule()
+    {
+        var read = BuiltinLevels.ReadLevel.Id;
+        var (form, _) = await NewForm("rpt-branch", BranchSchema, null,
+            (S.TehranReader, read, """{"field":"$orgUnit","op":"inMyUnitTree"}"""),
+            (S.Outsider, read, """{"field":"branch","op":"eq","value":"isfahan"}"""),
+            // Isfahan's reader may also submit: their own records count wherever they are
+            (S.Clerk2, read, """{"field":"$orgUnit","op":"inMyUnit"}"""), (S.Clerk2, BuiltinLevels.Submit.Id, null));
+        var t1 = await Record(form, S.Clerk1, S.UnitTehran, Data("tehran", 1_000), "BR-1");
+        await Record(form, S.Clerk2, S.UnitTehran, Data("tehran", 2_000), "BR-2");
+        var i1 = await Record(form, S.Submitter, S.UnitIsfahan, Data("isfahan", 3_000), "BR-3");
+        var i2 = await Record(form, S.Submitter, S.UnitIsfahan, Data("isfahan", 4_000), "BR-4");
+        var dataset = FormDatasets.KeyOf("rpt-branch");
+
+        Assert.Equal(2, await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_tehran", form), await Count(S.TehranReader, dataset));
+        Assert.Equal(2, await Count(S.Outsider, dataset));
+        Assert.Equal(3, await Count(S.Clerk2, dataset));
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+
+        // permissions opened on an Isfahan record: the Tehran reader's row filter still decides
+        var admin = await fx.Client("rpt_admin");
+        await admin.PostJson($"/api/forms/{form}/records/{i1}/securable", new { });
+        Assert.Equal(2, await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_tehran", form), await Count(S.TehranReader, dataset));
+
+        // unique permissions with the form's grants copied: the copied row filters apply to the record
+        foreach (var rid in new[] { t1, i2 })
+        {
+            var sid = (await admin.PostJson($"/api/forms/{form}/records/{rid}/securable", new { }))["securableId"]!.GetValue<Guid>();
+            await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = true });
+        }
+        Assert.Equal(2, await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_tehran", form), await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_outsider", form), await Count(S.Outsider, dataset));
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+    }
+
+    [DbFact]
+    public async Task FieldsHiddenForThePersonDoNotExistInTheirReports()
+    {
+        var schema = JsonNode.Parse($$$"""
+            {"components":[
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"tehran","label":"تهران"},{"value":"isfahan","label":"اصفهان"}]},
+              {"type":"currency","key":"salary","label":"حقوق","access":{"hiddenFor":[{"type":"user","id":"{{{S.Clerk1}}}"}]}},
+              {"type":"date","key":"hireDate","label":"تاریخ استخدام","access":{"hiddenFor":[{"type":"org_unit","id":"{{{S.UnitTehran}}}"}]}}
+            ]}
+            """)!.AsObject();
+        var read = BuiltinLevels.ReadLevel.Id;
+        var (form, _) = await NewForm("rpt-hiring", schema, null, (S.Clerk1, read, null), (S.Clerk2, read, null), (S.Manager, BuiltinLevels.Design.Id, null));
+        var record = await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["branch"] = "tehran", ["salary"] = 150_000_000, ["hireDate"] = "2024-03-01" }, "H-1");
+        await Record(form, S.Manager, S.UnitIsfahan, new JsonObject { ["branch"] = "isfahan", ["salary"] = 90_000_000, ["hireDate"] = "2023-05-20" }, "H-2");
+        var dataset = FormDatasets.KeyOf("rpt-hiring");
+        Fresh();
+
+        // the forms module removes the field from what Clerk1 reads
+        var clerk1 = await fx.Client("rpt_clerk1");
+        var view = await clerk1.GetJson($"/api/forms/{form}/records/{record}");
+        Assert.Equal("tehran", view["record"]!["data"]!["branch"]!.ToString());
+        Assert.Null(view["record"]!["data"]!["salary"]);
+
+        // in reports it is no dimension, measure, filter or time field for them, and not in their catalogue
+        var catalog = await clerk1.GetJson("/api/reports/catalog");
+        var fields = catalog["datasets"]!.AsArray().Single(d => d!["key"]!.ToString() == dataset)!["fields"]!.AsArray().Select(f => f!["key"]!.ToString()).ToList();
+        Assert.Contains("branch", fields);
+        Assert.DoesNotContain("salary", fields);
+        Assert.DoesNotContain("hireDate", fields); // Clerk1 works in the Tehran branch
+        var listing = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "salary" }] };
+        var sum = new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "sum", Field = "salary" }] };
+        var filtered = new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse("""{"field":"salary","op":"gt","value":100000000}""") };
+        var byHire = new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "count" }], TimeRange = new TimeRangeSpec { Field = "hireDate", Preset = "last_n", Last = 5, Unit = "year" } };
+        foreach (var spec in new[] { listing, sum, filtered, byHire })
+            Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, spec))).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await clerk1.GetAsync($"/api/reports/values?dataset={dataset}&field=salary")).StatusCode);
+        Assert.Equal(2, await Count(S.Clerk1, dataset));
+
+        // people the rule does not name report on it as usual
+        Assert.Equal(240_000_000, N((await fx.Run(S.Clerk2, sum)).Rows[0]["m0"]));
+        Assert.Equal(1, N((await fx.Run(S.Clerk2, filtered)).Rows[0]["m0"]));
+        Assert.Equal(2, (await fx.Run(S.Manager, listing)).Rows.Count);
+    }
+
+    [DbFact]
+    public async Task CasesWithTheirOwnSecurableNeedTheMonitorRightLikeTheProcessModule()
+    {
+        var (p, _, v) = await InheritingProcess("rpt-acl");
+        var shared = await Case(p, v, S.Submitter, "ACL-1");
+        await Case(p, v, S.Submitter, "ACL-2");
+
+        // the Tehran reader reads the workspace (view items, no monitoring): no case of the process is theirs
+        Assert.Equal(0, await Count(S.TehranReader, "instances", OfProcess(p)));
+        Assert.Equal(2, await Count(S.Analyst, "instances", OfProcess(p))); // «طراحی» monitors
+
+        // «دسترسی‌های این پرونده» gives the case an inheriting securable: nothing changes for anyone
+        var admin = await fx.Client("rpt_admin");
+        var sid = (await admin.PostJson($"/api/instances/{shared}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        Assert.Equal(0, await Count(S.TehranReader, "instances", OfProcess(p)));
+        Assert.Equal(0, await Count(S.TehranReader, "activity", OfProcess(p)));
+        Assert.Equal(0, await Listed("rpt_tehran", p));
+        var reader = await fx.Client("rpt_tehran");
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/api/instances/{shared}")).StatusCode);
+        Assert.Equal(2, await Count(S.Analyst, "instances", OfProcess(p)));
+
+        // unique permissions copied from the workspace: readers still do not monitor it, designers do
+        await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = true });
+        Assert.Equal(0, await Count(S.TehranReader, "instances", OfProcess(p)));
+        Assert.Equal(0, await Listed("rpt_tehran", p));
+        Assert.Equal(2, await Count(S.Analyst, "instances", OfProcess(p)));
+
+        // monitoring granted on the case itself
+        await admin.PostJson($"/api/securables/{sid}/permissions",
+            new { principalType = "user", principalId = S.Outsider, permissionLevelId = BuiltinLevels.Monitor.Id, effect = "allow", breakInheritance = true });
+        Assert.Equal(1, await Count(S.Outsider, "instances", OfProcess(p)));
+        Assert.Equal(1, await Listed("rpt_outsider", p));
+        // reading the case (view items) is not monitoring it
+        await admin.PostJson($"/api/securables/{sid}/permissions",
+            new { principalType = "user", principalId = S.Nobody, permissionLevelId = BuiltinLevels.ViewOnly.Id, effect = "allow", breakInheritance = true });
+        Assert.Equal(0, await Count(S.Nobody, "instances", OfProcess(p)));
+        Assert.Equal(0, await Listed("rpt_nobody", p));
+    }
+
+    [DbFact]
+    public async Task MonitorRowFiltersReadCasesAsTheProcessModuleDoes()
+    {
+        // monitors of large loans only (a numeric case variable), and of cases closed in the last month (a case column)
+        var (p, sec, v) = await InheritingProcess("rpt-amounts");
+        var large = await fx.App.CreateUser("rpt_largeloans");
+        var recent = await fx.App.CreateUser("rpt_recentcases");
+        await Db.Exec("""
+            update iam.securables set inherits = false, acl_id = id where id = @sec;
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, row_filter) values
+              (gen_random_uuid(), @sec, 'user', @large, @monitor, '{"field":"amount","op":"gte","value":100000000}'::jsonb),
+              (gen_random_uuid(), @sec, 'user', @recent, @monitor, '{"field":"endedAt","op":"withinLastDays","value":30}'::jsonb);
+            """, new { sec, large, recent, monitor = BuiltinLevels.Monitor.Id });
+        foreach (var (amount, n) in new[] { (90_000_000L, 1), (150_000_000L, 2), (1_000_000_000L, 3) })
+        {
+            var id = await Case(p, v, S.Submitter, $"AMT-{n}");
+            await Db.Exec("update bpm.instances set variables = jsonb_build_object('amount', @amount), status = 'completed', ended_at = now() - make_interval(days => @age) where id = @id",
+                new { id, amount, age = n * 20 });
+        }
+        // 90 million is less than 100 million (as text it is not)
+        Assert.Equal(2, await Count(large, "instances", OfProcess(p)));
+        Assert.Equal(await Listed("rpt_largeloans", p), await Count(large, "instances", OfProcess(p)));
+        // closed 20 days ago: the case column, not a variable named «endedAt»
+        Assert.Equal(1, await Count(recent, "instances", OfProcess(p)));
+        Assert.Equal(await Listed("rpt_recentcases", p), await Count(recent, "instances", OfProcess(p)));
+    }
+
+    [DbFact]
+    public async Task ParticipationIsTheProcessModulesRule()
+    {
+        var (p, _, v) = await InheritingProcess("rpt-part");
+        // a step of the Tehran branch's queue, claimed and finished by one clerk: the rest of the unit is not part of the case
+        var claimed = await Case(p, v, S.Submitter, "PART-1");
+        await Step(claimed, p, "completed", S.Clerk1, units: [S.UnitTehran]);
+        await Step(claimed, p, "open", S.Manager);
+        // an open step still in the queue: every candidate sees the case
+        var queued = await Case(p, v, S.Submitter, "PART-2");
+        await Step(queued, p, "open", null, users: [S.TehranReader, S.Clerk2]);
+        // Clerk2's past and present work in this process
+        var past = await Case(p, v, S.Submitter, "PART-3");
+        await Step(past, p, "completed", S.Clerk2);
+        var present = await Case(p, v, S.Submitter, "PART-4");
+        await Step(present, p, "open", S.Clerk2);
+
+        Assert.Equal(1, await Count(S.TehranReader, "instances", OfProcess(p)));
+        Assert.Equal(await Listed("rpt_tehran", p), await Count(S.TehranReader, "instances", OfProcess(p)));
+        Assert.Equal(1, await Count(S.Clerk1, "instances", OfProcess(p)));
+        Assert.Equal(3, await Count(S.Clerk2, "instances", OfProcess(p)));
+        Assert.Equal(1, await Count(S.Manager, "instances", OfProcess(p)));
+        Assert.Equal(4, await Count(S.Submitter, "instances", OfProcess(p)));
+
+        // Clerk2 is away and delegated only the seed's loan process to the outsider: in this process the outsider
+        // sees nothing; in the loan process only the cases with open work of Clerk2
+        await Db.Exec("""
+            insert into iam.delegations (id, from_user, to_user, scope, valid_from, valid_to)
+            values (gen_random_uuid(), @from, @to, '{"processes":["loan-approval"]}'::jsonb, now() - interval '1 day', now() + interval '5 days')
+            """, new { from = S.Clerk2, to = S.Outsider });
+        Assert.Equal(0, await Count(S.Outsider, "instances", OfProcess(p)));
+        Assert.Equal(0, await Listed("rpt_outsider", p));
+        var loanCases = await Count(S.Outsider, "instances", OfProcess(S.Process));
+        Assert.Equal(S.Instances.Count(i => i.Variant == "open"), loanCases);
+        Assert.Equal(await Listed("rpt_outsider", S.Process), loanCases);
+        Assert.Equal(await Listed("rpt_clerk1", S.Process), await Count(S.Clerk1, "instances", OfProcess(S.Process)));
+        Assert.Equal(await Listed("rpt_clerk2", S.Process), await Count(S.Clerk2, "instances", OfProcess(S.Process)));
+    }
+
+    private static readonly JsonObject CustomerSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام مشتری"},
+          {"type":"date","key":"birthDate","label":"تاریخ تولد","sensitive":true},
+          {"type":"checkbox","key":"bouncedCheque","label":"سابقهٔ چک برگشتی","sensitive":true},
+          {"type":"select","key":"segment","label":"بخش","options":[{"value":"retail","label":"خرد"},{"value":"corporate","label":"شرکتی"}]}
+        ]}
+        """)!.AsObject();
+
+    /// <summary>Customers with a sensitive birth date and a sensitive yes/no flag; Clerk1 reads them without «دیدن داده‌های حساس».</summary>
+    private async Task<string> Customers(string key)
+    {
+        var (form, _) = await NewForm(key, CustomerSchema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "الف", ["birthDate"] = "1986-07-03", ["bouncedCheque"] = true, ["segment"] = "retail" }, "C-1");
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ب", ["birthDate"] = "1990-01-21", ["bouncedCheque"] = false, ["segment"] = "retail" }, "C-2");
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ج", ["segment"] = "corporate" }, "C-3");
+        Fresh();
+        return FormDatasets.KeyOf(key);
+    }
+
+    [DbFact]
+    public async Task MaskedDatesRevealNoValueThroughBucketsOrTimeRanges()
+    {
+        var dataset = await Customers("rpt-birth");
+        var byDay = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "birthDate", Bucket = "day" }] };
+        var e = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, byDay));
+        Assert.Equal(422, e.Status);
+        Assert.Contains("محرمانه", string.Join(" ", e.Errors!.Values.SelectMany(x => x)));
+        var range = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "number" }], Measures = [new() { Agg = "count" }],
+            TimeRange = new TimeRangeSpec { Field = "birthDate", Preset = "custom", From = "1365/01/01", To = "1366/01/01" },
+        };
+        Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, range))).Status);
+
+        // listed, the date stays masked; the catalogue offers no buckets for it
+        var listed = await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "birthDate" }] });
+        Assert.All(listed.Rows.Where(r => r["d1"] is not null), r => Assert.Equal("••••••", r["d1"]!.ToString()));
+        var clerk1 = await fx.Client("rpt_clerk1");
+        var birth = (await clerk1.GetJson("/api/reports/catalog"))["datasets"]!.AsArray().Single(d => d!["key"]!.ToString() == dataset)!["fields"]!.AsArray()
+            .Single(f => f!["key"]!.ToString() == "birthDate")!;
+        Assert.True(birth["masked"]!.GetValue<bool>());
+        Assert.Empty(birth["buckets"]!.AsArray());
+
+        // the masked column never carries a bucket even when compiled directly
+        var (ds, scope) = await fx.Engine.Resolve(fx.Engine.Context(ReportSeed.Who(S.Clerk1)), dataset);
+        var q = QueryCompiler.Compile(ds, byDay, scope, new Raval.Core.Conditions.ConditionContext(), null, 100);
+        Assert.Contains("rpt.mask(", q.Sql);
+        Assert.Null(q.Columns[1].Bucket);
+
+        // people who may see sensitive data still bucket and filter by it
+        var admin = await fx.Run(S.Admin, byDay);
+        Assert.Contains(admin.Rows, r => r["d1"]?.ToString() == "1365-04-12");
+        Assert.Equal(1, N((await fx.Run(S.Admin, range)).Totals!["m0"]));
+    }
+
+    [DbFact]
+    public async Task CountingAMaskedYesNoFieldRevealsOnlyWhetherItIsFilled()
+    {
+        var dataset = await Customers("rpt-cheque");
+        var perRecord = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }], Measures = [new() { Agg = "count", Field = "bouncedCheque" }] };
+        var masked = (await fx.Run(S.Clerk1, perRecord)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["C-1"] = 1, ["C-2"] = 1, ["C-3"] = 0 }, masked);
+        var total = await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "count", Field = "bouncedCheque" }] });
+        Assert.Equal(2, N(total.Rows[0]["m0"]));
+        Assert.DoesNotContain("«سابقهٔ چک برگشتی»", total.Columns[0].Label); // not «the number of yes»
+
+        // unmasked, the count of a yes/no field is the number of «yes»
+        var plain = (await fx.Run(S.Admin, perRecord)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["C-1"] = 1, ["C-2"] = 0, ["C-3"] = 0 }, plain);
+    }
+
+    private async Task<JsonObject> RunSchedule(string scheduleId)
+    {
+        using var scope = fx.App.Services.CreateScope();
+        var outcome = await scope.ServiceProvider.GetRequiredService<ScheduleRunJob>().Handle(new Raval.Core.Jobs.JobContext
+        {
+            Id = Guid.NewGuid(), Kind = ScheduleRunJob.KindName, Lane = Raval.Core.Jobs.Lanes.Reports, Payload = new JsonObject { ["scheduleId"] = scheduleId },
+            Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+        return outcome.Result!.AsObject();
+    }
+
+    private Task<long> Deliveries(Guid user) =>
+        Db.Scalar<long>("select count(*) from core.notifications where user_id = @user and kind = 'report.scheduled'", new { user });
+
+    [DbFact]
+    public async Task ScheduledDeliveriesAreExportsAndNeedTheExportRight()
+    {
+        // view-only people («مشاهده بدون دریافت و خروجی»): one on the report and its data, one only on the data
+        var viewOnly = await fx.App.CreateUser("rpt_viewonly", orgUnitId: S.UnitTehran);
+        var noDataExport = await fx.App.CreateUser("rpt_noexport", orgUnitId: S.UnitTehran);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values
+              (gen_random_uuid(), @ws, 'user', @viewOnly, @vo), (gen_random_uuid(), @form, 'user', @viewOnly, @vo),
+              (gen_random_uuid(), @ws, 'user', @noDataExport, @read), (gen_random_uuid(), @form, 'user', @noDataExport, @vo)
+            """, new { ws = S.WorkspaceSec, form = S.FormSec, viewOnly, noDataExport, vo = BuiltinLevels.ViewOnly.Id, read = BuiltinLevels.ReadLevel.Id });
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        var report = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها برای ارسال",
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } },
+        }))["id"]!.ToString();
+        // interactively, neither may export
+        var vo = await fx.Client("rpt_viewonly");
+        Assert.Equal(HttpStatusCode.Forbidden, (await vo.GetAsync($"/api/reports/{report}/export")).StatusCode);
+        var nde = await fx.Client("rpt_noexport");
+        Assert.Equal(HttpStatusCode.Forbidden, (await nde.GetAsync($"/api/reports/{report}/export")).StatusCode);
+
+        var recipients = new object[] { new { type = "user", id = S.TehranReader }, new { type = "user", id = viewOnly }, new { type = "user", id = noDataExport } };
+        var schedule = (await analyst.PostJson($"/api/reports/{report}/schedules", new { schedule = new { every = "day", at = "07:30" }, recipients }))["id"]!.ToString();
+        var result = await RunSchedule(schedule);
+        Assert.Equal(1, result["sent"]!.GetValue<int>());
+        Assert.Equal(2, result["skipped"]!.GetValue<int>());
+        Assert.Equal(1, await Deliveries(S.TehranReader));
+        Assert.Equal(0, await Deliveries(viewOnly));
+        Assert.Equal(0, await Deliveries(noDataExport));
+        // every delivered file is an audited export
+        Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'report.exported' and object_id = @report and actor_id = @user",
+            new { report, user = S.TehranReader }));
+
+        // dashboards alike: the export right on the dashboard, and only sheets whose data may be exported
+        var dashboard = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد ارسالی", layout = new object[] { new { type = "report", reportId = report, span = 24 } },
+        }))["id"]!.ToString();
+        var dschedule = (await analyst.PostJson($"/api/dashboards/{dashboard}/schedules", new { schedule = new { every = "day", at = "07:30" }, recipients }))["id"]!.ToString();
+        var dresult = await RunSchedule(dschedule);
+        Assert.Equal(1, dresult["sent"]!.GetValue<int>());
+        Assert.Equal(2, dresult["skipped"]!.GetValue<int>());
+        Assert.Equal(0, await Deliveries(viewOnly));
+        Assert.Equal(0, await Deliveries(noDataExport));
+        Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'dashboard.exported' and object_id = @dashboard and actor_id = @user",
+            new { dashboard, user = S.TehranReader }));
+    }
+
+    private async Task GenerateInsights()
+    {
+        using var scope = fx.App.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<Raval.Modules.Analytics.InsightsJob>().Handle(new Raval.Core.Jobs.JobContext
+        {
+            Id = Guid.NewGuid(), Kind = Raval.Modules.Analytics.InsightsJob.KindName, Lane = Raval.Core.Jobs.Lanes.Reports, Payload = new JsonObject { ["force"] = true },
+            Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+    }
+
+    private async Task<List<JsonNode>> Insights(string username, string kind) =>
+        (await (await fx.Client(username)).GetJson($"/api/analytics/insights?kind={kind}&limit=200")).AsArray().Select(x => x!).ToList();
+
+    [DbFact]
+    public async Task InsightsCountOnlyWhatTheirReadersSee()
+    {
+        // a form whose staff read only their own records; yesterday a burst of records, some of them with unique permissions
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        var (form, _) = await NewForm("rpt-complaint", BranchSchema, JsonNode.Parse("""{"itemLevel":{"read":"own"}}""")!.AsObject(),
+            (S.Clerk1, contribute, null), (S.Clerk2, contribute, null), (S.Manager, BuiltinLevels.Design.Id, null));
+        var today = Periods.Utc(Periods.LocalToday(DateTime.UtcNow));
+        await Db.Exec("""
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+            select gen_random_uuid(), @form, 1, 'D-' || d, '{"branch":"tehran"}'::jsonb, 'submitted', @clerk1, @clerk1, @today - make_interval(days => d) + interval '12 hours', now()
+            from generate_series(2, 61) d;
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+            select gen_random_uuid(), @form, 1, 'Y-' || n, '{"branch":"isfahan"}'::jsonb, 'submitted', @clerk2, @clerk2, @today - interval '12 hours', now()
+            from generate_series(1, 30) n;
+            -- ten of yesterday's records carry their own permissions (only the manager reads them)
+            with picked as (select id from forms.records where form_id = @form and number like 'Y-%' order by number limit 10),
+                 sec as (insert into iam.securables (id, type, parent_id, acl_id, inherits, workspace_id, title)
+                         select p.id, 'record', @formSec, p.id, false, @ws, 'r' from picked p returning id)
+            update forms.records r set securable_id = r.id from sec where sec.id = r.id;
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id)
+            select gen_random_uuid(), r.id, 'user', @manager, @level from forms.records r where r.form_id = @form and r.securable_id is not null;
+            """, new { form, today, clerk1 = S.Clerk1, clerk2 = S.Clerk2, manager = S.Manager, level = BuiltinLevels.ReadLevel.Id,
+                   formSec = await Db.Scalar<Guid>("select securable_id from forms.forms where id = @form", new { form }), ws = S.Workspace });
+        Fresh();
+        await GenerateInsights();
+        var dataset = FormDatasets.KeyOf("rpt-complaint");
+        bool Of(JsonNode i) => i["scope"]?["dataset"]?.ToString() == dataset;
+
+        // the burst is counted over the records every reader of the whole form sees: not the ten with their own permissions
+        var forManager = (await Insights("rpt_manager", "anomaly")).Where(Of).ToList();
+        var burst = Assert.Single(forManager);
+        Assert.Equal(20, burst["data"]!["value"]!.GetValue<double>());
+        // staff who read only their own records do not get the form-wide numbers
+        Assert.DoesNotContain(await Insights("rpt_clerk2", "anomaly"), Of);
+        Assert.DoesNotContain(await Insights("rpt_clerk1", "anomaly"), Of);
+    }
+
+    [DbFact]
+    public async Task SlaRiskInsightCountsEveryOpenTask()
+    {
+        // 2,000 long-running tasks well within their time, then 700 newer ones already past due; and a case with its own
+        // permissions (not every monitor's) holding 100 more overdue tasks
+        var (p, psec, v) = await InheritingProcess("rpt-sla");
+        var open = await Case(p, v, S.Submitter, "SLA-1");
+        var restricted = await Case(p, v, S.Submitter, "SLA-2");
+        await Db.Exec("""
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, status, created_at, due_at)
+            select gen_random_uuid(), @open, @p, 'review', 'بررسی کارشناس', 'open', now() - interval '10 days' - make_interval(mins => n), now() + interval '30 days'
+            from generate_series(1, 2000) n;
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, status, created_at, due_at)
+            select gen_random_uuid(), @open, @p, 'review', 'بررسی کارشناس', 'open', now() - interval '1 hour', now() - interval '10 minutes'
+            from generate_series(1, 700) n;
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, status, created_at, due_at)
+            select gen_random_uuid(), @restricted, @p, 'review', 'بررسی کارشناس', 'open', now() - interval '1 hour', now() - interval '10 minutes'
+            from generate_series(1, 100) n;
+            insert into iam.securables (id, type, parent_id, acl_id, inherits, workspace_id, title) values (@restricted, 'instance', @psec, @restricted, false, @ws, 'r');
+            update bpm.instances set securable_id = @restricted where id = @restricted;
+            """, new { open, restricted, p, psec, ws = S.Workspace });
+        Fresh();
+        await GenerateInsights();
+
+        var sla = Assert.Single(await Insights("rpt_analyst", "sla_risk"), i => i["scope"]?["processId"]?.ToString() == p.ToString());
+        Assert.Equal(700, sla["data"]!["breached"]!.GetValue<int>());
+        Assert.Equal(2700, sla["data"]!["open"]!.GetValue<int>());
+        Assert.StartsWith("۷۰۰ کار از موعد گذشته", sla["body"]!.ToString());
+    }
+
+    /// <summary>Documents of a library the documents module lists for the person (GET /api/documents).</summary>
+    private async Task<long> Documents(string username, Guid library) =>
+        (await (await fx.Client(username)).GetJson($"/api/documents?libraryId={library}&recursive=true&pageSize=100"))["total"]!.GetValue<long>();
+
+    private static string OfLibrary(Guid library) => $$"""{"field":"library","op":"eq","value":"{{library}}"}""";
+
+    [DbFact]
+    public async Task DocumentsUnderAnOpenedSecurableKeepTheLibrarysRules()
+    {
+        var readerId = await fx.App.CreateUser("rpt_docreader");
+        var authorId = await fx.App.CreateUser("rpt_docauthor");
+        var ownerOnlyId = await fx.App.CreateUser("rpt_docowner");
+        var admin = await fx.Client("rpt_admin");
+        var author = await fx.Client("rpt_docauthor");
+        var ws = await DocsApi.Workspace(admin, "rptdocs");
+
+        // drafts: readers see published documents only
+        var lib = await DocsApi.Library(admin, ws, "rpt-drafts", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, libSec, readerId, DocsApi.Read);
+        await DocsApi.Grant(admin, libSec, authorId, DocsApi.Contribute);
+        await DocsApi.UploadId(admin, lib, "بخشنامهٔ منتشرشده.txt", "متن منتشرشده", query: "&publish=true");
+        var folder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "محرمانه" }))["id"]!.GetValue<Guid>();
+        var folderSec = (await admin.PostJson($"/api/libraries/{lib}/folders/{folder}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        await DocsApi.UploadId(author, lib, "پیش‌نویس تعدیل نیرو.txt", "پیش‌نویس محرمانه", folder);
+        Assert.Equal(1, await Documents("rpt_docreader", lib));
+        Assert.Equal(1, await Count(readerId, "documents", OfLibrary(lib)));
+        Assert.Equal(2, await Count(authorId, "documents", OfLibrary(lib)));
+        Assert.Equal(await Documents("rpt_docauthor", lib), await Count(authorId, "documents", OfLibrary(lib)));
+
+        // the folder's permissions broken with a copy: a never-published draft is still only its author's and editors'
+        await admin.PostJson($"/api/securables/{folderSec}/inheritance", new { action = "break", copy = true });
+        Assert.Equal(1, await Count(readerId, "documents", OfLibrary(lib)));
+        Assert.Equal(await Documents("rpt_docreader", lib), await Count(readerId, "documents", OfLibrary(lib)));
+        Assert.Equal(await Documents("rpt_docauthor", lib), await Count(authorId, "documents", OfLibrary(lib)));
+
+        // row filters: a reader of their own documents only, even once a document's permissions panel was opened
+        var lib2 = await DocsApi.Library(admin, ws, "rpt-own-docs");
+        var lib2Sec = (await admin.GetJson($"/api/libraries/{lib2}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, lib2Sec, ownerOnlyId, DocsApi.Read, rowFilter: JsonNode.Parse("""{"field":"createdBy","op":"isMe"}"""));
+        var doc = await DocsApi.UploadId(admin, lib2, "گزارش مدیریت.txt", "متن");
+        Assert.Equal(0, await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
+        await admin.PostJson($"/api/documents/{doc}/securable", new { });
+        Assert.Equal(0, await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
+        Assert.Equal(await Documents("rpt_docowner", lib2), await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
+        Assert.Equal(1, await Count(S.Admin, "documents", OfLibrary(lib2)));
+    }
+}
