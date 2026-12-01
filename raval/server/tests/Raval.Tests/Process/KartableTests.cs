@@ -1,0 +1,201 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Modules.Process.Api;
+using Raval.Modules.Process.Calendar;
+using Raval.Modules.Process.Engine;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Process;
+
+public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
+{
+    private static string Uniq(string p) => p + "_" + Guid.NewGuid().ToString("N")[..6];
+
+    private Task<T> Q<T>(Func<ProcessQueries, Task<T>> f) => app.WithScope(sp => f(sp.GetRequiredService<ProcessQueries>()));
+
+    public static JsonNode J(object o) => System.Text.Json.JsonSerializer.SerializeToNode(o, Json.Options)!;
+
+    private static string TwoSteps(Guid a, Guid b, object? extraB = null) => B.Doc($$"""
+        {{B.Start()}}{{B.User("s1", B.UserTask(a))}}{{B.User("s2", B.UserTask(b, extraB))}}{{B.End()}}{{B.Flows("start", "s1", "s2", "end")}}
+        """);
+
+    [DbFact]
+    public async Task ForwardWithMarginNoteAndCc()
+    {
+        var a = await app.CreateUser(Uniq("fw_a"));
+        var b = await app.CreateUser(Uniq("fw_b"));
+        var c = await app.CreateUser(Uniq("fw_c"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s1", B.UserTask(a))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}"""));
+        var r = await app.Start(p, a);
+        var t = await app.OneTask(r.InstanceId);
+        await app.Engine(e => e.Forward(ProcessTestApp.Ctx(a), t.Id, new ForwardInput(b, "user", "لطفاً با دقت بررسی شود"), default));
+        Assert.Equal(b, (await app.OneTask(r.InstanceId)).AssigneeId);
+        Assert.Equal("لطفاً با دقت بررسی شود", await app.Database.Db.Scalar<string>("select note from bpm.task_actions where task_id = @id and action = 'forward'", new { id = t.Id }));
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.notifications where user_id = @b and kind = 'task.forwarded')", new { b }));
+        // the forwarder follows the case; a can no longer act
+        var follow = (Paged<JsonObject>)await Q(q => q.Kartable(ProcessTestApp.Ctx(a), new KartableQuery("followup", null, null, null, null, null), default));
+        Assert.Contains(follow.Items, i => i["instanceId"]!.GetValue<Guid>() == r.InstanceId);
+        await Assert.ThrowsAsync<ApiException>(() => app.Complete(a, t.Id));
+        await app.Engine(e => e.Cc(ProcessTestApp.Ctx(b), t.Id, new CcInput([c], "برای اطلاع"), default));
+        var counts = J(await Q(q => q.Counts(ProcessTestApp.Ctx(c), default)));
+        Assert.Equal(1, counts["counts"]!["cc"]!.GetValue<long>());
+        // CC makes c a participant: the case is visible to c
+        var detail = await Q(q => q.TaskDetail(ProcessTestApp.Ctx(c), t.Id, default));
+        Assert.NotNull(detail);
+        await app.Complete(b, t.Id);
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+    }
+
+    [DbFact]
+    public async Task ReturnToPreviousStepAndToInitiator()
+    {
+        var a = await app.CreateUser(Uniq("rt_a"));
+        var b = await app.CreateUser(Uniq("rt_b"));
+        var init = await app.CreateUser(Uniq("rt_i"));
+        var p = await app.Deploy(TwoSteps(a, b));
+        var r = await app.Start(p, init);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        var s2 = await app.OneTask(r.InstanceId, "s2");
+        await app.Engine(e => e.Return(ProcessTestApp.Ctx(b), s2.Id, new ReturnInput("previous", "مبلغ وام اشتباه است"), default));
+        Assert.Equal("returned", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = s2.Id }));
+        var back = await app.OneTask(r.InstanceId, "s1");
+        Assert.Equal(a, back.AssigneeId);
+        Assert.Equal("مبلغ وام اشتباه است", back.ReturnInfo!["reason"]!.GetValue<string>());
+        await app.Complete(a, back.Id);
+        var again = await app.OneTask(r.InstanceId, "s2");
+        Assert.Equal(b, again.AssigneeId);
+
+        // back to the initiator: a rework task; resubmitting returns to the same person and step
+        await app.Engine(e => e.Return(ProcessTestApp.Ctx(b), again.Id, new ReturnInput("initiator", "مدرک شناسایی پیوست نشده"), default));
+        var rework = Assert.Single(await app.OpenTasks(r.InstanceId));
+        Assert.Equal("rework", rework.Kind);
+        Assert.Equal(init, rework.AssigneeId);
+        await app.Complete(init, rework.Id, "resubmit", new { note = "پیوست شد" });
+        var resumed = await app.OneTask(r.InstanceId, "s2");
+        Assert.Equal(b, resumed.AssigneeId);
+        // withdraw ends the case
+        await app.Engine(e => e.Return(ProcessTestApp.Ctx(b), resumed.Id, new ReturnInput("initiator", "دوباره ناقص"), default));
+        var rework2 = Assert.Single(await app.OpenTasks(r.InstanceId));
+        await app.Complete(init, rework2.Id, "withdraw");
+        Assert.Equal("cancelled", (await app.Instance(r.InstanceId)).Status);
+        // a timeline exists for the case page
+        var timeline = await Q(q => q.Timeline(r.InstanceId, default));
+        Assert.Contains(timeline, x => x["action"]?.GetValue<string>() == "return");
+    }
+
+    [DbFact]
+    public async Task BusinessTimeDueDatesAndAwaitingInformationPausesTheSla()
+    {
+        var a = await app.CreateUser(Uniq("sla_a"));
+        var init = await app.CreateUser(Uniq("sla_i"));
+        // "now" = Wednesday 10:00 Tehran of a week without holidays
+        var wed = new DateTime(2026, 11, 4, 10, 0, 0);
+        app.Clock.Offset = Jalali.FromTehran(wed) - DateTime.UtcNow;
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s1", B.UserTask(a, new { due = new { duration = "P1D", businessTime = true, warnBefore = "PT2H" } }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+            """));
+        var r = await app.Start(p, init);
+        var t = await app.OneTask(r.InstanceId);
+        var due = Jalali.ToTehran(t.DueAt!.Value);
+        Assert.Equal(DayOfWeek.Saturday, due.DayOfWeek); // Thursday and Friday are not working days
+        Assert.Equal((10, 0), (due.Hour, due.Minute));
+        var warn = Jalali.ToTehran(t.WarnAt!.Value);
+        Assert.Equal((8, 0), (warn.Hour, warn.Minute));
+
+        // one working hour later the assignee asks the initiator for information: the clock stops
+        await app.RunJobs(TimeSpan.FromHours(1));
+        await app.Engine(e => e.RequestInfo(ProcessTestApp.Ctx(a), t.Id, new InfoInput("initiator", "لطفاً فیش حقوقی را بفرستید"), default));
+        var paused = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+        Assert.Equal("waiting", paused.Status);
+        Assert.InRange(paused.SlaRemainingSeconds!.Value, 7 * 3600 - 5, 7 * 3600 + 5); // 8 working hours minus the one used
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from core.jobs where status = 'queued' and dedupe_key like @k", new { k = $"bpm:sla:{t.Id}:%" }));
+        await Assert.ThrowsAsync<ApiException>(() => app.Complete(a, t.Id));
+        var info = (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info");
+        Assert.Equal(init, info.AssigneeId);
+        // the answer comes three calendar days later (Saturday 09:00 → resumes with 7 h left)
+        app.Clock.Offset = Jalali.FromTehran(new DateTime(2026, 11, 7, 9, 0, 0)) - DateTime.UtcNow;
+        await app.Complete(init, info.Id, "answer", comment: "فیش پیوست شد");
+        var resumed = await app.Database.Db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @id", new { id = t.Id });
+        Assert.Equal("open", resumed.Status);
+        var newDue = Jalali.ToTehran(resumed.DueAt!.Value);
+        Assert.Equal(DayOfWeek.Sunday, newDue.DayOfWeek); // 6.5 h on Saturday, the last half hour on Sunday
+        Assert.Equal((8, 0), (newDue.Hour, newDue.Minute));
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.comments where task_id = @id and body like '%فیش پیوست شد%')", new { id = t.Id }));
+        app.Clock.Offset = TimeSpan.Zero;
+    }
+
+    [DbFact]
+    public async Task SlaBreachRemindersAndEscalation()
+    {
+        var unit = await app.CreateUnit("واحد تشدید");
+        var boss = await app.CreateUser(Uniq("esc_boss"), orgUnitId: unit);
+        var a = await app.CreateUser(Uniq("esc_a"), orgUnitId: unit, managerId: boss);
+        var init = await app.CreateUser(Uniq("esc_i"));
+        app.Clock.Offset = TimeSpan.Zero;
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("s1", B.UserTask(a, new
+            {
+                due = new { duration = "PT2H", businessTime = false },
+                reminders = new[] { new { after = "PT30M", businessTime = false, repeat = "PT30M", times = 2 } },
+                escalation = new { after = "PT3H", businessTime = false, action = "reassign" },
+            }))}}
+            {{B.End()}}{{B.Flows("start", "s1", "end")}}
+            """));
+        var r = await app.Start(p, init);
+        var t = await app.OneTask(r.InstanceId);
+        await app.RunJobs(TimeSpan.FromMinutes(31));
+        await app.RunJobs(TimeSpan.FromMinutes(31));
+        Assert.Equal(2, await app.Database.Db.Scalar<long>("select count(*) from core.notifications where user_id = @a and kind = 'task.reminder'", new { a }));
+        await app.RunJobs(TimeSpan.FromMinutes(70));
+        Assert.Equal("breached", await app.Database.Db.Scalar<string>("select sla_status from bpm.tasks where id = @id", new { id = t.Id }));
+        Assert.Equal("breached", (await app.Instance(r.InstanceId)).SlaStatus);
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.notifications where user_id = @a and kind = 'task.overdue')", new { a }));
+        await app.RunJobs(TimeSpan.FromHours(1));
+        var escalated = await app.OneTask(r.InstanceId);
+        Assert.Equal(boss, escalated.AssigneeId);
+        Assert.Equal(1, escalated.EscalationLevel);
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.task_actions where task_id = @id and action = 'escalate')", new { id = t.Id }));
+    }
+
+    [DbFact]
+    public async Task CaseNumbersCarryTheJalaliYear()
+    {
+        app.Clock.Offset = TimeSpan.Zero;
+        var u = await app.CreateUser(Uniq("num"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "s", "end")}}"""),
+            settings: new { numbering = new { prefix = "LN", digits = 4 }, titleTemplate = "وام {{customer}}" });
+        var r1 = await app.Start(p, u, new { customer = "رضا" });
+        var r2 = await app.Start(p, u, new { customer = "سارا" });
+        var jy = Jalali.Parts(DateTime.UtcNow).Year;
+        Assert.Equal($"LN-{jy}-0001", r1.Number);
+        Assert.Equal($"LN-{jy}-0002", r2.Number);
+        Assert.Equal("وام سارا", (await app.Instance(r2.InstanceId)).Title);
+    }
+
+    [DbFact]
+    public async Task KartableFoldersAndDrafts()
+    {
+        var a = await app.CreateUser(Uniq("kf_a"));
+        var b = await app.CreateUser(Uniq("kf_b"));
+        var p = await app.Deploy(TwoSteps(a, b));
+        var r = await app.Start(p, a);
+        var s1 = await app.OneTask(r.InstanceId, "s1");
+        Assert.Equal(s1.Id, r.TaskId);
+        await app.Engine(e => e.SaveDraft(ProcessTestApp.Ctx(a), s1.Id, new JsonObject { ["x"] = 1 }, default));
+        var c = J(await Q(q => q.Counts(ProcessTestApp.Ctx(a), default)))["counts"]!;
+        Assert.Equal(1, c["current"]!.GetValue<long>());
+        Assert.Equal(1, c["drafts"]!.GetValue<long>());
+        Assert.Equal(1, c["followup"]!.GetValue<long>()); // a started it
+        await app.Complete(a, s1.Id);
+        var done = (Paged<JsonObject>)await Q(q => q.Kartable(ProcessTestApp.Ctx(a), new KartableQuery("done", null, null, null, null, null), default));
+        Assert.Single(done.Items);
+        var current = (Paged<JsonObject>)await Q(q => q.Kartable(ProcessTestApp.Ctx(b), new KartableQuery("current", null, "s2", null, null, null), default));
+        var item = Assert.Single(current.Items);
+        Assert.Equal(r.Number, item["number"]!.GetValue<string>());
+        Assert.Equal(p.Name, item["processName"]!.GetValue<string>());
+    }
+}
