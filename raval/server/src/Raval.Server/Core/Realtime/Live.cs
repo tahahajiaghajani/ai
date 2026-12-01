@@ -50,7 +50,7 @@ public sealed class Notifier(Db db, LiveEvents live, JobQueue queue)
         var id = Guid.CreateVersion7();
         await tx.Connection!.ExecuteAsync(tx.Cmd("""
             insert into core.notifications (id, user_id, kind, title, body, link, data) values (@id, @UserId, @Kind, @Title, @Body, @Link, @data)
-            """, new { id, n.UserId, n.Kind, n.Title, n.Body, n.Link, data = n.Data is null ? null : new Jsonb(JsonSerializer.Serialize(n.Data, Json.Options)) }, ct));
+            """, new { id, n.UserId, n.Kind, n.Title, n.Body, n.Link, data = new Jsonb(n.Data is null ? null : JsonSerializer.Serialize(n.Data, Json.Options)) }, ct));
         if (n.Deliver) await queue.Enqueue(Lanes.Notify, "notify.deliver", new { notificationId = id }, new EnqueueOptions(OwnerId: n.UserId, MaxAttempts: 4), tx, ct);
         lock (_pending) _pending.Add(n.UserId);
     }

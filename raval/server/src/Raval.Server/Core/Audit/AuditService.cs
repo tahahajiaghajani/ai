@@ -32,7 +32,7 @@ public sealed class AuditService(Db db)
             ws = workspaceId,
             ip = who.Ip,
             ua = who.UserAgent is { Length: > 300 } u ? u[..300] : who.UserAgent,
-            details = details is null ? null : new Jsonb(JsonSerializer.Serialize(details, Json.Options)),
+            details = new Jsonb(details is null ? null : JsonSerializer.Serialize(details, Json.Options)),
         };
         if (tx is not null) await tx.Connection!.ExecuteAsync(tx.Cmd(sql, args, ct));
         else await db.Exec(sql, args, ct);

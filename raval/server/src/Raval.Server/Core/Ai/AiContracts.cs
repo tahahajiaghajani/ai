@@ -77,10 +77,17 @@ public interface IAiGateway
 public sealed class AiUnavailableException(string message = "هوش مصنوعی در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.")
     : ApiException(503, "ai_unavailable", message);
 
-public sealed class AiBusyException(int retryAfterSeconds, string message = "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.")
-    : ApiException(429, "ai_busy", message)
+public sealed class AiBusyException : ApiException
 {
-    public int RetryAfterSeconds { get; } = retryAfterSeconds;
+    public int RetryAfterSeconds { get; }
+
+    public AiBusyException(int retryAfterSeconds, string message = "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.")
+        : base(429, "ai_busy", message)
+    {
+        RetryAfterSeconds = Math.Max(1, retryAfterSeconds);
+        // the error middleware turns extra.retryAfter into the Retry-After header for every caller
+        Extra = new { retryAfter = RetryAfterSeconds };
+    }
 }
 
 public sealed class NullAiGateway : IAiGateway
