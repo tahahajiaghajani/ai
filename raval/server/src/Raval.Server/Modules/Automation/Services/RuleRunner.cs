@@ -523,6 +523,7 @@ public sealed class RuleRunner(
                 case "actor": if (ctx.ActorId is { } ac) users.Add(ac); break;
                 case "unitManager": if (ctx.Record.OrgUnitId is { } ou) units.Add(ou); break;
                 case "ownerManager": if (ctx.OwnerId is { } om) managersOf.Add(om); break;
+                case "watchers": users.UnionWith((await forms.Watchers(tx, ctx.Who, ctx.Form, ctx.Record.Id, ct)).Select(w => w.Id)); break;
             }
         if (groups.Count > 0)
             users.UnionWith(await c.QueryAsync<Guid>(tx.Cmd("""

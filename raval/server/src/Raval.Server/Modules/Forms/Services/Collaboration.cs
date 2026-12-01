@@ -336,6 +336,24 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         return (list, false);
     }
 
+    /// <summary>
+    /// The record's watchers as automation's notify action reaches them («دنبال‌کنندگان رکورد», WORK.md §C): every
+    /// watcher who can read the record, as far as <paramref name="who"/> — the rule's identity — may know them (the list
+    /// of the record page, without its limit), so a rule never notifies, nor names in its dry run, a watcher its identity
+    /// could not see listed. Inside <paramref name="tx"/>: the record as the run has left it so far.
+    /// </summary>
+    public async Task<List<(Guid Id, string Name)>> ReadableWatchers(NpgsqlTransaction tx, UserContext who, FormRow form, Guid recordId, CancellationToken ct)
+    {
+        var row = await tx.Connection!.QueryFirstOrDefaultAsync<RecordRow>(tx.Cmd($"select {RecordStore.Cols} from forms.records r where r.id = @recordId and r.form_id = @formId",
+            new { recordId, formId = form.Id }, ct));
+        if (row is null) return [];
+        var current = (await forms.Current(form, ct)).Parsed;
+        var schema = (await forms.Version(form.Id, row.FormVersion, ct, tx))?.Parsed ?? current;
+        var knowledge = await KnowledgeOf(who, form, row, schema, current, ct);
+        var (list, _) = await Known(tx, knowledge, form, current, row, await EffectiveWatchers(tx, row, schema, current, ct), int.MaxValue, int.MaxValue, ct);
+        return list.Select(x => (x.Watcher.Id, x.Watcher.Name)).ToList();
+    }
+
     /// <summary>Watch (<paramref name="on"/>) or unwatch a record the person can read. Unwatching also stops automatic watching.</summary>
     public async Task Watch(UserContext who, FormRow form, Guid recordId, bool on, CancellationToken ct)
     {

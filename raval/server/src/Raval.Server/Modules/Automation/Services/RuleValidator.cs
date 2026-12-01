@@ -444,7 +444,8 @@ public sealed partial class RuleValidator(
 
     // ---------------------------------------------------------------------------------- notify
 
-    public static readonly string[] SpecialRecipients = ["owner", "creator", "actor", "unitManager", "ownerManager"];
+    /// <summary>watchers: the record's watchers who can read it (forms collaboration), as the rule's identity may know them.</summary>
+    public static readonly string[] SpecialRecipients = ["owner", "creator", "actor", "unitManager", "ownerManager", "watchers"];
 
     private async Task<JsonObject?> Notify(JsonObject a, string key, Scope c, CancellationToken ct)
     {

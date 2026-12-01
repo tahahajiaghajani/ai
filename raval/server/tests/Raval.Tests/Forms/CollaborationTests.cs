@@ -432,6 +432,38 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         }
     }
 
+    [DbFact]
+    public async Task AutomationRulesCanNotifyTheWatchersWhoCanReadTheRecord()
+    {
+        var s = await Init();
+        var rid = await Loan(s, "شرکت اتوماسیون", reviewer: s.Rev1Id);
+        await s.Reader.PostJson(Url(s, rid, "/watch"), new { });
+        await s.ViewOnly.PostJson(Url(s, rid, "/watch"), new { });
+        // people who chose to watch and may not read this record (another branch; no access at all), and one who unwatched
+        await app.Database.Db.Exec("insert into forms.record_watchers (record_id, user_id, watching, reason) select @rid::uuid, unnest(@ids::uuid[]), true, 'manual'",
+            new { rid, ids = new[] { s.OtherId, s.OutsiderId } });
+        await (await app.Login("co_rev1")).DeleteAsync(Url(s, rid, "/watch"));
+
+        var rule = new
+        {
+            workspaceId = s.WorkspaceId, formId = s.FormId, name = "یادآوری به دنبال‌کنندگان", enabled = true,
+            trigger = new { type = "manual" },
+            actions = new object[] { new { type = "notify", special = new[] { "watchers" }, title = "یادآوری پرونده", body = "لطفاً پرونده را ببینید." } },
+        };
+        // «آزمایش روی یک رکورد»: who would hear of it
+        var dry = await s.Full.PostJson("/api/automation/dry-run", new { rule, recordId = rid });
+        Assert.True(dry["valid"]!.GetValue<bool>(), dry.ToJsonString());
+        Assert.Equal(new[] { "خوانندهٔ پرونده", "کارشناس وام", "ناظر فقط‌دیدنی" }.Order(StringComparer.Ordinal),
+            dry["actions"]![0]!["preview"]!["recipients"]!.AsArray().Select(x => x!.GetValue<string>()).Order(StringComparer.Ordinal));
+
+        // saved and run from the record page: the watchers who can read the record are told, nobody else
+        var ruleId = (await s.Full.PostJson("/api/automation/rules", rule))["id"]!.GetValue<string>();
+        await s.Clerk.PostJson($"/api/automation/rules/{ruleId}/run", new { recordId = rid });
+        await FormsKit.WaitJobs(app, "automation.run");
+        var told = await app.Database.Db.Query<Guid>("select user_id from core.notifications where kind = 'automation' and data->>'recordId' = @rid", new { rid });
+        Assert.Equal(new[] { s.ClerkId, s.ReaderId, s.ViewOnlyId }.Order(), told.Order());
+    }
+
     // ------------------------------------------------------------------ mentions
 
     [DbFact]

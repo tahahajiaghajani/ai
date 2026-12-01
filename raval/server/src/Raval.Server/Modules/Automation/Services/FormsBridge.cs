@@ -20,7 +20,7 @@ namespace Raval.Modules.Automation.Services;
 /// predicate the records page uses — so a rule never decides differently from the list a person sees. Everything
 /// that reaches into the forms module lives in this one file.
 /// </summary>
-public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security)
+public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security, Collaboration collab)
 {
     public const string SecurableJoin = RecordSecurity.Join;
 
@@ -56,6 +56,11 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security)
 
     public Task<Perm> RecordPerms(UserContext who, FormRow form, Guid? recordSecurableId, CancellationToken ct) =>
         security.RecordPerms(who, form, recordSecurableId, ct);
+
+    /// <summary>The record's watchers who can read it, as far as the identity may know them (the forms module's
+    /// collaboration; inside the run's transaction).</summary>
+    public Task<List<(Guid Id, string Name)>> Watchers(NpgsqlTransaction tx, UserContext who, FormRow form, Guid recordId, CancellationToken ct) =>
+        collab.ReadableWatchers(tx, who, form, recordId, ct);
 
     public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, CancellationToken ct) =>
         security.FieldAccess(who, schema, ct);
