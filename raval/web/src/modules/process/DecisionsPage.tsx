@@ -398,8 +398,9 @@ export function DecisionTester({ open, def, onClose, onMatched }: { open: boolea
   return (
     <Modal open={open} title="آزمون جدول تصمیم" onCancel={onClose} width={640} footer={<Space><Button onClick={onClose}>بستن</Button><Button type="primary" loading={busy} onClick={run}>ارزیابی</Button></Space>}>
       <Form layout="vertical">
+        {/* the gap goes on an RTL wrapper: on the LTR span itself «inline start» is its far (left) side */}
         {simple.map((i) => (
-          <Form.Item key={i.id} label={<>{i.label ?? i.expression} <span className="muted ltr" style={{ marginInlineStart: 6 }}>{i.expression}</span></>}>
+          <Form.Item key={i.id} label={<>{i.label ?? i.expression}<span className="muted" style={{ marginInlineStart: 6 }}><span className="ltr">{i.expression}</span></span></>}>
             <Input value={values[i.id] ?? ""} onChange={(e) => setValues({ ...values, [i.id]: e.target.value })} placeholder={i.type === "number" ? "عدد" : i.type === "boolean" ? "true / false" : "متن"} />
           </Form.Item>
         ))}
