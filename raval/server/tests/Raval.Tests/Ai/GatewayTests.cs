@@ -173,6 +173,26 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task AProviderThatNeverAnswersFallsBackAfterTheStallTimeout()
+    {
+        await Reset();
+        var (_, silent) = await app.Provider("llm-silent", priority: 0);
+        var (_, good) = await app.Provider("llm-awake", priority: 10);
+        await app.Settings(s => { s.StallTimeoutSeconds = 10; s.InteractiveTimeoutSeconds = 40; });
+        silent.ChatGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); // takes the request, sends nothing
+        try
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var r = await app.Ai.Chat(Ask("سلام"), new AiCaller(Person, "assistant"));
+            Assert.Equal("llm-awake", r.Provider);
+            Assert.InRange(watch.Elapsed.TotalSeconds, 9, 35); // after the stall timeout, not at the call's deadline
+            var router = app.Services.GetRequiredService<ProviderRouter>();
+            Assert.NotNull(router.Breaker(router.Specs.Single(t => t.ProviderName == "llm-silent").Id).LastFailureAt);
+        }
+        finally { silent.ChatGate.TrySetResult(); }
+    }
+
+    [DbFact]
     public async Task OnlyProviderDownMeansUnavailable()
     {
         await Reset();

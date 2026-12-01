@@ -55,7 +55,9 @@ public sealed class AiSettings : IValidatedSettings
     public int StandardTimeoutSeconds { get; set; } = 600;
     public int BackgroundTimeoutSeconds { get; set; } = 1800;
     public int BulkTimeoutSeconds { get; set; } = 3600;
-    /// <summary>A model that sends nothing for this long is treated as failed (fallback to the next provider).</summary>
+    /// <summary>A model that sends nothing for this long is treated as failed (fallback to the next provider): before
+    /// its first byte (providers other than the bundled runtime, which answers only after reading the prompt) and
+    /// between the lines of an answer.</summary>
     public int StallTimeoutSeconds { get; set; } = 120;
 
     // ---------------------------------------------------------------------------------------- brownout (critical memory pressure)

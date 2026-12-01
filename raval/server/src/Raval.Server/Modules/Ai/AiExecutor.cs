@@ -43,6 +43,14 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             _ => conn.External,
         };
 
+    /// <summary>A model that sends nothing for this long is treated as failed (breaker and fallback to the next provider).</summary>
+    private TimeSpan Stall => TimeSpan.FromSeconds(Math.Max(10, settings.Current.StallTimeoutSeconds));
+
+    /// <summary>How long a provider may take before its first byte: the stall timeout for other servers; none for the
+    /// bundled runtime, whose llama.cpp answers only after reading the whole prompt (minutes on a CPU) and whose
+    /// process the runtime supervises.</summary>
+    private TimeSpan? FirstByte(TargetConnection conn) => conn.Managed ? null : Stall;
+
     private ExecResult OnError(ProviderException e, TargetConnection conn, IReadOnlyList<WorkItem> batch, bool visibleTextSent)
     {
         if (e.IsProviderFault) conn.Breaker.Failure(e.Message);
@@ -63,7 +71,6 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
 
     private async Task<ExecResult> Chat(TargetConnection conn, ChatWork item, CancellationToken ct)
     {
-        var s = settings.Current;
         item.Provider = conn.ProviderName;
         item.Model = conn.Model;
         var request = item.Request;
@@ -91,7 +98,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         var completed = false;
         try
         {
-            await foreach (var ev in conn.Client.ChatStream(call, conn.Caps, TimeSpan.FromSeconds(Math.Max(10, s.StallTimeoutSeconds)), ct))
+            await foreach (var ev in conn.Client.ChatStream(call, conn.Caps, Stall, ct, FirstByte(conn)))
             {
                 answered = true;
                 switch (ev)
@@ -166,7 +173,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         var started = time.GetTimestamp();
         float[][] vectors;
         int tokens;
-        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct); }
+        try { (vectors, tokens) = await conn.Client.Embed(conn.Model, unique, ct, FirstByte(conn)); }
         catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, batch, false); }
         conn.Breaker.Success();
         var dims = vectors[0].Length;
@@ -206,7 +213,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         var docs = item.Documents.Select(d => Prepare(d, redact, limit > 0 ? Math.Max(32, limit - TokenEstimator.Estimate(query) - 8) : 0)).ToList();
         var started = time.GetTimestamp();
         double[] scores;
-        try { scores = await conn.Client.Rerank(conn.Model, query, docs, conn.Caps, ct); }
+        try { scores = await conn.Client.Rerank(conn.Model, query, docs, conn.Caps, ct, FirstByte(conn)); }
         catch (ProviderException e) when (!ct.IsCancellationRequested) { return OnError(e, conn, [item], false); }
         conn.Breaker.Success();
         var total = time.GetElapsedTime(started);
