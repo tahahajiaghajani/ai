@@ -1694,6 +1694,44 @@
       "errors": [{"message": "عدد «000» با صفر آغاز می‌شود؛ در فهرست مقادیر «,» مقدارها را از هم جدا می‌کند و جداکنندهٔ هزارگان آنجا «٬» است.", "start": 17, "end": 20}]
     },
     {
+      "name": "quoted dates and numbers are trimmed of the spaces the lexer knows (U+FEFF included)",
+      "text": "dueDate = \"1404/07/15﻿\" AND amount = \"﻿500\"",
+      "condition": {"all": [{"field": "dueDate", "op": "eq", "value": "2025-10-07"}, {"field": "amount", "op": "eq", "value": 500}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1404/07/15 AND مبلغ = 500",
+      "formatFa": "سررسید = 1404/07/15 و مبلغ = 500",
+      "matches": []
+    },
+    {
+      "name": "error: a search text of U+FEFF only is empty",
+      "text": "fullName ~ \"*﻿*\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "متن جستجو خالی است.", "start": 11, "end": 16}]
+    },
+    {
+      "name": "U+0085 is no space of the language: a name keeps it",
+      "text": "officer = \"\u0085ali\u0085\"",
+      "condition": {"field": "officer", "op": "eq", "value": "\u0085ali\u0085"},
+      "sort": [],
+      "errors": [],
+      "names": [{"kind": "user", "text": "\u0085ali\u0085", "start": 10, "end": 17}],
+      "format": "کارشناس = «\u0085ali\u0085»",
+      "formatFa": "کارشناس = «\u0085ali\u0085»"
+    },
+    {
+      "name": "error: İ compares as i on both sides",
+      "fields": "odd",
+      "text": "NOT İ",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "فیلد «İ» شناخته نیست؛ منظورتان «در» است؟", "start": 4, "end": 5},
+        {"message": "پس از «İ» عملگر لازم است (مثل = یا > یا IN).", "start": 5, "end": 5}
+      ]
+    },
+    {
       "name": "error: a number beyond a decimal",
       "text": "amount = 79228162514264337593543950336",
       "condition": null,

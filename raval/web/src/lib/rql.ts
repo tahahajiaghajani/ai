@@ -97,9 +97,21 @@ const PART = /[\p{L}\p{Nd}\p{M}_.]/u;
 const isIdentStart = (c: string) => LETTER.test(c) || c === "_" || c === "$";
 const isIdentPart = (c: string) => PART.test(c) || c === ZWNJ;
 
-/** Comparison form of names and keywords: normalize(), hamza above dropped, spaces collapsed. */
+/** The text without the spaces isSpace knows at either end (JavaScript's trim() and .NET's Trim disagree on U+FEFF and
+ * U+0085; both parsers trim alike). */
+function trimSpace(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isSpace(s[start])) start++;
+  while (end > start && isSpace(s[end - 1])) end--;
+  return s.slice(start, end);
+}
+
+/** Comparison form of names and keywords: normalize(), hamza above dropped, spaces collapsed. Letters are lower-cased one
+ * by one, as .NET does (no final sigma), and İ (U+0130) is i, where toLowerCase gives i + U+0307. */
 export function keyNorm(s: string | null | undefined): string {
-  const n = normalize(s ?? "").split(HAMZA_ABOVE).join("");
+  const lower = Array.from(s ?? "", (ch) => (ch === "İ" ? "i" : ch.toLowerCase())).join("");
+  const n = normalize(lower).split(HAMZA_ABOVE).join("");
   let out = "";
   let space = false;
   for (const ch of n) {
@@ -479,7 +491,7 @@ const ZONED_RX = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2})(?::([0
 
 /** Quoted dates: a day (Jalali or ISO), a Tehran wall-clock time (1404/07/15 10:30) or an ISO instant with a zone. */
 function dateText(text: string): { day: Day | null; instant: string | null } {
-  const s = latin(text).trim();
+  const s = trimSpace(latin(text));
   let m = DAY_RX.exec(s);
   if (m) return { day: validDate(+m[1], +m[2], +m[3]), instant: null };
   m = LOCAL_RX.exec(s);
@@ -515,7 +527,7 @@ function leadingZero(raw: string): boolean {
 }
 
 function numberText(text: string): string | null {
-  const s = latin(text).trim().split(",").join("").split("٬").join("").split("٫").join(".");
+  const s = trimSpace(latin(text)).split(",").join("").split("٬").join("").split("٫").join(".");
   return /^-?[0-9]+(\.[0-9]+)?$/.test(s) ? s : null;
 }
 
@@ -1019,7 +1031,7 @@ class Parser {
           let core = lead ? s.slice(1) : s;
           const trail = core.endsWith("*") && !v.literalTrail;
           if (trail) core = core.slice(0, -1);
-          if (core.trim().length === 0) return this.err(M.emptyText, v.start, v.end);
+          if (trimSpace(core).length === 0) return this.err(M.emptyText, v.start, v.end);
           const kind = lead && !trail ? "endsWith" : !lead && trail ? "startsWith" : "contains";
           if (kind === "contains") return leaf(f.key, jop, core);
           const l = leaf(f.key, kind, core);
@@ -1096,7 +1108,7 @@ class Parser {
   }
 
   private principal(kind: string, v: Val): string {
-    const text = v.text.trim();
+    const text = trimSpace(v.text);
     if (GUID.test(text)) return text.toLowerCase();
     this.names.push({ kind, text, start: v.start, end: v.end });
     if (!this.opt.resolveName) return text;
@@ -1316,7 +1328,7 @@ const str = (v: unknown): string =>
   v === null || v === undefined ? "" : typeof v === "string" ? v : typeof v === "object" ? JSON.stringify(v) : String(v);
 
 const isBlank = (v: unknown) =>
-  v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0)
+  v === null || v === undefined || (typeof v === "string" && trimSpace(v) === "") || (Array.isArray(v) && v.length === 0)
   || (typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length === 0);
 
 function num(v: unknown): number | null {
@@ -1357,7 +1369,7 @@ export const writeName = (s: string) => (bareSafe(s) ? s : quote(s));
 
 /** A date-only value (ISO or Jalali) written as a day (writtenDay). */
 function dayText(s: string): string | null {
-  const m = DAY_RX.exec(latin(s).trim());
+  const m = DAY_RX.exec(trimSpace(latin(s)));
   if (!m) return null;
   const day = validDate(+m[1], +m[2], +m[3]);
   return day ? writtenDay(day) : null;

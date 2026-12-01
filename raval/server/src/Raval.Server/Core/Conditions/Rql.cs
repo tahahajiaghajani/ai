@@ -217,10 +217,32 @@ public static class Rql
     private static bool IsIdentStart(char c) => char.IsLetter(c) || c == '_' || c == '$';
     private static bool IsIdentPart(char c) => char.IsLetter(c) || char.IsDigit(c) || IsMark(c) || c == '_' || c == '.' || c == Zwnj;
 
-    /// <summary>Comparison form of names and keywords: PersianText.Normalize, hamza above dropped, spaces collapsed.</summary>
+    /// <summary>The text without the spaces <see cref="IsSpace"/> knows at either end (string.Trim and JavaScript's trim()
+    /// disagree on U+FEFF and U+0085; both parsers trim alike).</summary>
+    private static string TrimSpace(string s)
+    {
+        int start = 0, end = s.Length;
+        while (start < end && IsSpace(s[start])) start++;
+        while (end > start && IsSpace(s[end - 1])) end--;
+        return s[start..end];
+    }
+
+    /// <summary>A value the formatter writes as IS EMPTY: missing, null, an empty list or object, or text of spaces only.</summary>
+    private static bool Blank(JsonNode? n) => n switch
+    {
+        null => true,
+        JsonArray a => a.Count == 0,
+        JsonObject o => o.Count == 0,
+        JsonValue v when v.GetValueKind() == JsonValueKind.String => TrimSpace(v.GetValue<string>()).Length == 0,
+        JsonValue v => v.GetValueKind() == JsonValueKind.Null,
+        _ => false,
+    };
+
+    /// <summary>Comparison form of names and keywords: PersianText.Normalize, hamza above dropped, spaces collapsed. İ (U+0130)
+    /// is i first, where .NET keeps it and JavaScript's toLowerCase gives i + U+0307.</summary>
     public static string KeyNorm(string? s)
     {
-        var n = PersianText.Normalize(s).Replace(HamzaAbove, "");
+        var n = PersianText.Normalize(s?.Replace('İ', 'i')).Replace(HamzaAbove, "");
         var sb = new StringBuilder(n.Length);
         var space = false;
         foreach (var ch in n)
@@ -691,7 +713,7 @@ public static class Rql
     /// <summary>Quoted dates: a day (Jalali or ISO), a Tehran wall-clock time (1404/07/15 10:30) or an ISO instant with a zone.</summary>
     private static (Day? Day, string? Instant) DateText(string text)
     {
-        var s = Latin(text).Trim();
+        var s = TrimSpace(Latin(text));
         var m = DayRx.Match(s);
         if (m.Success)
         {
@@ -736,7 +758,7 @@ public static class Rql
     /// <summary>Numbers written as text: Persian digits, thousands separators, the Persian decimal separator.</summary>
     private static string? NumberText(string text)
     {
-        var s = Latin(text).Trim().Replace(",", "").Replace("٬", "").Replace("٫", ".");
+        var s = TrimSpace(Latin(text)).Replace(",", "").Replace("٬", "").Replace("٫", ".");
         return Regex.IsMatch(s, "^-?[0-9]+(\\.[0-9]+)?$", RegexOptions.CultureInvariant) ? s : null;
     }
 
@@ -1331,7 +1353,7 @@ public static class Rql
                         var core = lead ? s[1..] : s;
                         var trail = core.EndsWith('*') && !v.LiteralTrail;
                         if (trail) core = core[..^1];
-                        if (core.Trim().Length == 0) return Err(M.EmptyText, v.Start, v.End);
+                        if (TrimSpace(core).Length == 0) return Err(M.EmptyText, v.Start, v.End);
                         var kind = lead && !trail ? "endsWith" : !lead && trail ? "startsWith" : "contains";
                         if (kind == "contains") return Leaf(f.Key, jop, core);
                         var leaf = Leaf(f.Key, kind, core);
@@ -1414,7 +1436,7 @@ public static class Rql
 
         private string Principal(string kind, Val v)
         {
-            var text = v.Text.Trim();
+            var text = TrimSpace(v.Text);
             if (GuidRx.IsMatch(text)) return text.ToLowerInvariant();
             _names.Add(new RqlName(kind, text, v.Start, v.End));
             if (opt.ResolveName is null) return text;
@@ -1741,7 +1763,7 @@ public static class Rql
                 }
                 case "startsWith": return $"{name} ~ {Like(ConditionEvaluator.Str(value), false, true)}";
                 case "endsWith": return $"{name} ~ {Like(ConditionEvaluator.Str(value), true, false)}";
-                case "eq" or "ne" when ConditionEvaluator.IsBlank(value):
+                case "eq" or "ne" when Blank(value):
                     return name + (op == "eq" ? Kw(" IS EMPTY", " خالی است") : Kw(" IS NOT EMPTY", " خالی نیست"));
                 case "contains" or "ncontains" or "eq" or "ne" or "gt" or "gte" or "lt" or "lte":
                     return $"{name} {Symbol(op)} {Value(f, fam, value, op)}";
@@ -1815,7 +1837,7 @@ public static class Rql
         /// <summary>A date-only value (ISO or Jalali) written as a day (<see cref="WrittenDay"/>).</summary>
         private static string? DayText(string s)
         {
-            var m = DayRx.Match(Latin(s).Trim());
+            var m = DayRx.Match(TrimSpace(Latin(s)));
             if (!m.Success) return null;
             int y = int.Parse(m.Groups[1].Value), mo = int.Parse(m.Groups[2].Value), d = int.Parse(m.Groups[3].Value);
             var day = ValidDate(y, mo, d);
