@@ -248,6 +248,31 @@ public class DbServiceTests
         finally { Directory.Delete(dir, recursive: true); }
     }
 
+#pragma warning disable CA1416 // only the layouts, measured anywhere
+    [Fact]
+    public void The_win32_structures_have_the_sizes_of_the_windows_x64_headers()
+    {
+        if (IntPtr.Size != 8) return; // raval.exe is published for win-x64 only
+        Assert.Equal(24, System.Runtime.InteropServices.Marshal.SizeOf<Win32.SECURITY_ATTRIBUTES>());
+        Assert.Equal(104, System.Runtime.InteropServices.Marshal.SizeOf<Win32.STARTUPINFO>());
+        Assert.Equal(112, System.Runtime.InteropServices.Marshal.SizeOf<Win32.STARTUPINFOEX>());
+        Assert.Equal(24, System.Runtime.InteropServices.Marshal.SizeOf<Win32.PROCESS_INFORMATION>());
+        Assert.Equal(64, System.Runtime.InteropServices.Marshal.SizeOf<Win32.JOBOBJECT_BASIC_LIMIT_INFORMATION>());
+        Assert.Equal(144, System.Runtime.InteropServices.Marshal.SizeOf<Win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>());
+        Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<Win32.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>());
+        Assert.Equal(36, System.Runtime.InteropServices.Marshal.SizeOf<Win32.SERVICE_STATUS_PROCESS>());
+        Assert.Equal(12, System.Runtime.InteropServices.Marshal.SizeOf<Win32.LUID_AND_ATTRIBUTES>());
+        Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Win32.SID_AND_ATTRIBUTES>());
+        Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<Win32.PROCESS_BASIC_INFORMATION>());
+        // the offsets the code reads by hand
+        Assert.Equal(16, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Win32.JOBOBJECT_BASIC_LIMIT_INFORMATION>(nameof(Win32.JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags)));
+        Assert.Equal(96, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Win32.STARTUPINFO>(nameof(Win32.STARTUPINFO.hStdError)));
+        Assert.Equal(104, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Win32.STARTUPINFOEX>(nameof(Win32.STARTUPINFOEX.lpAttributeList)));
+        Assert.Equal(40, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Win32.PROCESS_BASIC_INFORMATION>(nameof(Win32.PROCESS_BASIC_INFORMATION.InheritedFromUniqueProcessId)));
+        Assert.Equal(40, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Win32.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(nameof(Win32.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses)));
+    }
+#pragma warning restore CA1416
+
     /// <summary>How the C runtime (and CommandLineToArgvW) splits a Windows command line into arguments.</summary>
     private static List<string> CommandLineToArgv(string line)
     {
