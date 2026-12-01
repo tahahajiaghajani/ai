@@ -531,6 +531,22 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ARecordPermissionThatHasAlreadyEndedIsRefused()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "validity");
+        var formId = await FormsKit.Form(admin, ws, "valid-to", """{"components":[{"type":"text","key":"t","label":"t"}]}""");
+        var rid = (await FormsKit.Create(admin, formId, new { t = "x" }))["id"]!.GetValue<string>();
+        var sid = (await admin.PostJson($"/api/forms/{formId}/records/{rid}/securable", new { }))["securableId"]!.GetValue<string>();
+        object Grant(string validTo) => new { principalType = "everyone", permissionLevelId = BuiltinLevels.ReadLevel.Id, validTo, breakInheritance = true };
+        var past = await admin.PostAsJsonAsync($"/api/securables/{sid}/permissions", Grant(DateTime.UtcNow.AddDays(-25).ToString("yyyy-MM-dd")));
+        Assert.Equal(400, (int)past.StatusCode);
+        Assert.Contains("گذشته", await past.Content.ReadAsStringAsync());
+        var today = await admin.PostAsJsonAsync($"/api/securables/{sid}/permissions", Grant(Raval.Core.Persian.Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd")));
+        Assert.Equal(200, (int)today.StatusCode);                        // a day is valid to its end
+    }
+
+    [DbFact]
     public async Task ImportDryRunsTakeNoNumbers()
     {
         var admin = await Admin();

@@ -6,6 +6,7 @@ import { PrincipalPicker, PRINCIPAL_LABEL, type Principal } from "./PrincipalPic
 import { JalaliDateInput } from "./JalaliDateInput";
 import { ConditionBuilder, type FieldDef } from "./ConditionBuilder";
 import { formatJalali } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
 
 interface Level { id: string; code: string; name: string; scope: string; isBuiltin: boolean; permissions: string[] }
 
@@ -85,7 +86,7 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
                     ]}
                   />
                   <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
-                    دسترسی‌های شما: {(d.mine as string[]).length} مورد
+                    دسترسی‌های شما: {faNum((d.mine as string[]).length)} مورد
                   </Typography.Paragraph>
                 </>
               ),
@@ -146,7 +147,7 @@ function AddAssignment({ open, onClose, securableId, levels, rowFields, onDone }
           <Radio.Group options={[{ value: "allow", label: "اجازه" }, { value: "deny", label: "منع (بر اجازه مقدم است)" }]} />
         </Form.Item>
         <Form.Item name="validTo" label="اعتبار تا (اختیاری)">
-          <JalaliDateInput />
+          <JalaliDateInput minDate={new Date()} />
         </Form.Item>
         {rowFields && (
           <Form.Item name="rowFilter" label="فقط ردیف‌هایی که… (اختیاری)">

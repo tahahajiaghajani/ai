@@ -55,14 +55,14 @@ export function JalaliDateInput({ value, onChange, withTime, disabled, placehold
   withTime?: boolean;
   disabled?: boolean;
   placeholder?: string;
-  /** earliest and latest days the calendar offers (ISO), e.g. a validity end no earlier than today */
-  minDate?: string;
-  maxDate?: string;
+  /** earliest and latest days the calendar offers (ISO or a Date), e.g. a validity end no earlier than today */
+  minDate?: string | Date;
+  maxDate?: string | Date;
 }) {
   const picker = useRef<any>(null);
   const open = useRef(false);
-  const toObject = (v: string) => {
-    const date = new Date(withTime || v.length > 10 ? v : v + "T00:00:00");
+  const toObject = (v: string | Date) => {
+    const date = typeof v === "string" ? new Date(withTime || v.length > 10 ? v : v + "T00:00:00") : v;
     return isNaN(date.getTime()) ? null : new DateObject({ date, calendar: persian, locale: persian_fa });
   };
   const current = value ? toObject(value) : null;
