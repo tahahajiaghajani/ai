@@ -82,6 +82,7 @@ public static class Rql
 {
     public const int MaxLength = 4000;
     private const int MaxDepth = 16;
+    private const int MaxErrors = 20;
 
     public static RqlResult Parse(string? text, IReadOnlyList<RqlField> fields, RqlOptions? options = null) =>
         new Parser(text ?? "", fields, options ?? new RqlOptions()).Run();
@@ -853,6 +854,9 @@ public static class Rql
     private sealed class Parser(string text, IReadOnlyList<RqlField> fields, RqlOptions opt)
     {
         private readonly List<Tok> _t = text.Length > MaxLength ? [] : Lex(text);
+        // the compared forms of the labels and keys, once per parse (a long text names many fields)
+        private readonly string[] _labels = [.. fields.Select(f => KeyNorm(f.Label))];
+        private readonly string[] _keys = [.. fields.Select(f => KeyNorm(f.Key))];
         private readonly List<RqlError> _errors = [];
         private readonly List<RqlName> _names = [];
         private readonly Day _today = TodayOf(opt.NowUtc);
@@ -887,7 +891,13 @@ public static class Rql
 
         // ---------------------------------------------------------------- errors
 
-        private void Error(string message, int start, int end) => _errors.Add(new RqlError(message, start, end));
+        /// <summary>Records an error; after <see cref="MaxErrors"/> the text is read no further (a long text of misspelt names stays cheap).</summary>
+        private void Error(string message, int start, int end)
+        {
+            if (_errors.Count >= MaxErrors) { _fatal = true; return; }
+            _errors.Add(new RqlError(message, start, end));
+            if (_errors.Count >= MaxErrors) _fatal = true;
+        }
 
         private void Fail(string message, int start, int end)
         {
@@ -1211,13 +1221,13 @@ public static class Rql
         {
             foreach (var f in fields) if (f.Key == name) return (f, false);
             var nk = KeyNorm(name);
-            var byLabel = fields.Where(f => KeyNorm(f.Label) == nk).ToList();
+            var byLabel = fields.Where((_, i) => _labels[i] == nk).ToList();
             var own = byLabel.Where(f => !f.Key.StartsWith('$')).ToList();
             if (own.Count > 1) return (null, true);
             if (own.Count == 1) return (own[0], false);
             if (byLabel.Count > 0) return (byLabel[0], false);
-            foreach (var f in fields) if (KeyNorm(f.Key) == nk) return (f, false);
-            return (null, false);
+            var i = Array.IndexOf(_keys, nk);
+            return (i >= 0 ? fields[i] : null, false);
         }
 
         private RqlField? Resolve(string name, Tok at)
@@ -1229,7 +1239,7 @@ public static class Rql
             return null;
         }
 
-        private bool BeginsLabel(string nk) => fields.Any(f => KeyNorm(f.Label).StartsWith(nk + " ", StringComparison.Ordinal));
+        private bool BeginsLabel(string nk) => _labels.Any(l => l.StartsWith(nk + " ", StringComparison.Ordinal));
 
         /// <summary>
         /// The field at a field position (its first token already taken): a key or a label — also a label of several words
@@ -1269,18 +1279,19 @@ public static class Rql
         /// sensitive field is never named.</summary>
         private string? Hint(string name, string nk)
         {
+            var max = nk.Length <= 4 ? 1 : 2;
             RqlField? best = null;
             var bestDistance = int.MaxValue;
-            foreach (var f in fields)
+            for (var i = 0; i < fields.Count; i++)
             {
-                if (!f.Filterable) continue;
-                foreach (var candidate in new[] { KeyNorm(f.Label), KeyNorm(f.Key) })
+                if (!fields[i].Filterable) continue;
+                foreach (var candidate in new[] { _labels[i], _keys[i] })
                 {
+                    if (Math.Abs(candidate.Length - nk.Length) > max) continue; // further than max whatever the letters
                     var d = Distance(nk, candidate);
-                    if (d < bestDistance) { bestDistance = d; best = f; }
+                    if (d < bestDistance) { bestDistance = d; best = fields[i]; }
                 }
             }
-            var max = nk.Length <= 4 ? 1 : 2;
             return best is not null && bestDistance <= max ? best.Label : null;
         }
 
@@ -1687,11 +1698,13 @@ public static class Rql
             return Name(key);
         }
 
+        private readonly string[] _labels = [.. fields.Select(f => KeyNorm(f.Label))];
+
         private RqlField? ResolveLabel(string name)
         {
             foreach (var f in fields) if (f.Key == name) return f;
             var nk = KeyNorm(name);
-            var byLabel = fields.Where(f => KeyNorm(f.Label) == nk).ToList();
+            var byLabel = fields.Where((_, i) => _labels[i] == nk).ToList();
             var own = byLabel.Where(f => !f.Key.StartsWith('$')).ToList();
             if (own.Count > 1) return null;
             if (own.Count == 1) return own[0];

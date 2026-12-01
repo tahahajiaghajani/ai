@@ -50,6 +50,7 @@ export interface RqlFormatOptions {
 
 export const MAX_LENGTH = 4000;
 const MAX_DEPTH = 16;
+const MAX_ERRORS = 20;
 const ZWNJ = String.fromCharCode(0x200c);
 const HAMZA_ABOVE = String.fromCharCode(0x0654);
 
@@ -649,7 +650,12 @@ class Parser {
 
   // ---------------------------------------------------------------- errors
 
-  private error(message: string, start: number, end: number) { this.errors.push({ message, start, end }); }
+  /** Records an error; after MAX_ERRORS the text is read no further (a long text of misspelt names stays cheap). */
+  private error(message: string, start: number, end: number) {
+    if (this.errors.length >= MAX_ERRORS) { this.fatal = true; return; }
+    this.errors.push({ message, start, end });
+    if (this.errors.length >= MAX_ERRORS) this.fatal = true;
+  }
 
   private fail(message: string, start: number, end: number) {
     this.error(message, start, end);
@@ -979,15 +985,19 @@ class Parser {
   /** The field a misspelt name is closest to — among the fields the person may search on, so that a hidden or sensitive
    * field is never named. */
   private hint(nk: string): string | null {
+    const { labels, keys } = namesOf(this.fields);
+    const max = nk.length <= 4 ? 1 : 2;
     let best: RqlField | null = null;
     let bestDistance = Number.MAX_SAFE_INTEGER;
-    for (const f of this.fields.filter(filterable))
-      for (const candidate of [keyNorm(f.label), keyNorm(f.key)]) {
+    this.fields.forEach((f, i) => {
+      if (!filterable(f)) return;
+      for (const candidate of [labels[i], keys[i]]) {
+        if (Math.abs(candidate.length - nk.length) > max) continue; // further than max whatever the letters
         const d = distance(nk, candidate);
         if (d < bestDistance) { bestDistance = d; best = f; }
       }
-    const max = nk.length <= 4 ? 1 : 2;
-    return best && bestDistance <= max ? best.label : null;
+    });
+    return best !== null && bestDistance <= max ? (best as RqlField).label : null;
   }
 
   private usable(f: RqlField, at: Tok): boolean {
@@ -1305,19 +1315,35 @@ function distance(a: string, b: string): number {
   return prev[b.length];
 }
 
-const beginsLabel = (fields: RqlField[], nk: string) => fields.some((f) => keyNorm(f.label).startsWith(nk + " "));
+/** The compared forms (keyNorm) of the labels and keys of a field list, once per list: the editor parses, scans and
+ * suggests on every key press, and a long text names many fields. */
+interface FieldNames { labels: string[]; keys: string[] }
+
+const NAMES = new WeakMap<RqlField[], FieldNames>();
+
+function namesOf(fields: RqlField[]): FieldNames {
+  let names = NAMES.get(fields);
+  if (!names || names.labels.length !== fields.length) {
+    names = { labels: fields.map((f) => keyNorm(f.label)), keys: fields.map((f) => keyNorm(f.key)) };
+    NAMES.set(fields, names);
+  }
+  return names;
+}
+
+const beginsLabel = (fields: RqlField[], nk: string) => namesOf(fields).labels.some((l) => l.startsWith(nk + " "));
 
 /** A field by key, else by label (own fields before system $fields), else by key ignoring case. */
 export function resolveField(fields: RqlField[], name: string): { field: RqlField | null; ambiguous: boolean } {
   for (const f of fields) if (f.key === name) return { field: f, ambiguous: false };
   const nk = keyNorm(name);
-  const byLabel = fields.filter((f) => keyNorm(f.label) === nk);
+  const { labels, keys } = namesOf(fields);
+  const byLabel = fields.filter((_, i) => labels[i] === nk);
   const own = byLabel.filter((f) => !f.key.startsWith("$"));
   if (own.length > 1) return { field: null, ambiguous: true };
   if (own.length === 1) return { field: own[0], ambiguous: false };
   if (byLabel.length > 0) return { field: byLabel[0], ambiguous: false };
-  for (const f of fields) if (keyNorm(f.key) === nk) return { field: f, ambiguous: false };
-  return { field: null, ambiguous: false };
+  const i = keys.indexOf(nk);
+  return { field: i >= 0 ? fields[i] : null, ambiguous: false };
 }
 
 export function parse(text: string | null | undefined, fields: RqlField[], options: RqlOptions = {}): RqlResult {
@@ -1756,21 +1782,24 @@ export function suggest(text: string, cursor: number, fields: RqlField[]): { fro
     return fa !== undefined && (state.persian || (typed.length > 0 && !fits(en) && fits(fa))) ? fa : en;
   };
   const items: RqlSuggestion[] = [];
+  const names = namesOf(fields);
   // a label being typed in several words (تاریخ ث…): complete the whole label from where it started
   if ((state.expect === "operator" || state.expect === "direction") && !state.field && state.fieldStart !== null) {
     const typedLabel = keyNorm(text.slice(state.fieldStart, cursor));
-    for (const f of fields)
-      if (filterable(f) && family(f.type) !== "none" && keyNorm(f.label).startsWith(typedLabel))
+    fields.forEach((f, i) => {
+      if (filterable(f) && family(f.type) !== "none" && names.labels[i].startsWith(typedLabel))
         items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
+    });
     if (items.length > 0) return { from: state.fieldStart, to: cursor, typed: typedLabel, items, state };
   }
   switch (state.expect) {
     case "field":
     case "sort":
-      for (const f of fields) {
-        if (!filterable(f) || family(f.type) === "none" || (state.expect === "sort" && !sortable(f))) continue;
-        if (fits(f.label) || fits(f.key)) items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
-      }
+      fields.forEach((f, i) => {
+        if (!filterable(f) || family(f.type) === "none" || (state.expect === "sort" && !sortable(f))) return;
+        if (typed.length === 0 || names.labels[i].includes(typed) || names.keys[i].includes(typed))
+          items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
+      });
       if (state.expect === "field" && typed.length > 0 && kwFits("NOT")) items.push({ label: kw("NOT"), insert: kw("NOT"), kind: "keyword" });
       if (state.expect === "field" && state.tokens.length === 0 && typed.length > 0 && kwFits("ORDER BY"))
         items.push({ label: kw("ORDER BY"), insert: kw("ORDER BY"), kind: "keyword" });

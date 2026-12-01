@@ -182,6 +182,24 @@ public class RqlTests(TestDb db) : IClassFixture<TestDb>
         Assert.Null(r.Condition);
     }
 
+    /// <summary>A long text of misspelt names on a form of 400 fields: 20 errors, then the text is read no further, and the
+    /// «did you mean» search stays cheap (it took close to a second before).</summary>
+    [Fact]
+    public void ManyErrorsStopTheParseEarly()
+    {
+        var fields = Enumerable.Range(0, 400).Select(i => new RqlField($"field_{i:000}", $"برچسب نسبتاً بلند فیلد شمارهٔ {i:000}", "text")).ToList();
+        var sb = new System.Text.StringBuilder();
+        while (sb.Length < 3950) sb.Append("برچسب_نسبتا_بلندی_که_نیست = 1 AND ");
+        var text = sb.ToString()[..Math.Min(3990, sb.Length)].TrimEnd(' ', 'A', 'N', 'D');
+        Rql.Parse(text, fields);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var r = Rql.Parse(text, fields);
+        watch.Stop();
+        Assert.Equal(20, r.Errors.Count);
+        Assert.Equal("فیلد «برچسب_نسبتا_بلندی_که_نیست» شناخته نیست.", r.Errors[0].Message);
+        Assert.True(watch.ElapsedMilliseconds < 400, $"{watch.ElapsedMilliseconds} ms");
+    }
+
     [Fact]
     public void LongTextsAreRefused()
     {

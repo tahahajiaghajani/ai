@@ -81,6 +81,23 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
   }
 });
 
+describe("a long text of misspelt names on a large form", () => {
+  it("stops after 20 errors and stays cheap to parse, scan and suggest on every key", () => {
+    const fields: RqlField[] = Array.from({ length: 400 }, (_, i) => ({ key: `field_${String(i).padStart(3, "0")}`, label: `برچسب نسبتاً بلند فیلد شمارهٔ ${String(i).padStart(3, "0")}`, type: "text" }));
+    let text = "";
+    while (text.length < 3950) text += "برچسب_نسبتا_بلندی_که_نیست = 1 AND ";
+    text = text.slice(0, 3990).replace(/[ AND]+$/, "");
+    parse(text, fields); // the field names are compared once per field list
+    const started = performance.now();
+    const r = parse(text, fields);
+    scan(text, fields);
+    suggest(text, text.length, fields);
+    expect(r.errors.length).toBe(20);
+    expect(r.errors[0].message).toBe("فیلد «برچسب_نسبتا_بلندی_که_نیست» شناخته نیست.");
+    expect(performance.now() - started).toBeLessThan(400); // over a second each before; a few ms on a quiet machine
+  });
+});
+
 describe("texts of ConditionBuilder conditions read back as the same condition", () => {
   const conditions: Condition[] = [
     { field: "fullName", op: "contains", value: "*VIP" },
