@@ -125,6 +125,31 @@ public class RecordSecurityTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task HiddenFieldsAndLookupLabelsAreTrimmed()
+    {
+        var s = await Init();
+        // a field hidden for u1 can be neither filtered, sorted, grouped nor suggested by u1
+        var probe = JsonNode.Parse("""{"field":"note","op":"eq","value":"محرمانه"}""");
+        Assert.Equal(0, Total(await FormsKit.List(s.U1, s.FormId, new { filter = probe })));
+        Assert.Equal(1, Total(await FormsKit.List(s.Admin, s.FormId, new { filter = probe })));
+        Assert.Null((await FormsKit.List(s.U1, s.FormId, new { groupBy = "note" }))["groups"]);
+        Assert.Empty((await s.U1.GetJson($"/api/forms/{s.FormId}/suggest?field=note")).AsArray());
+        // nor found through full-text search, which would reveal it
+        Assert.Equal(0, Total(await FormsKit.List(s.U1, s.FormId, new { q = "محرمانه" })));
+
+        // options of a lookup, and labels of given values, come only from records the person may read
+        var wsId = Guid.Parse((await s.Admin.GetJson($"/api/forms/{s.FormId}"))["form"]!["workspaceId"]!.GetValue<string>());
+        var refs = await FormsKit.Form(s.Admin, wsId, "account-refs", """
+            {"components":[{"type":"lookup","key":"account","label":"حساب","optionsSource":{"formKey":"accounts","valueField":"customer","labelField":"customer"}}]}
+            """);
+        await FormsKit.Grant(s.Admin, await FormsKit.SecurableOf(s.Admin, refs), s.U2Id, BuiltinLevels.ReadLevel.Id);
+        var options = (await s.U2.GetJson($"/api/forms/{refs}/options/account")).AsArray().Select(o => o!["label"]!.GetValue<string>()).ToList();
+        Assert.Equal(["شرکت ب"], options);
+        Assert.Empty((await s.U2.GetJson($"/api/forms/{refs}/options/account?values=" + Uri.EscapeDataString("شرکت ج"))).AsArray());
+        Assert.Single((await s.U2.GetJson($"/api/forms/{refs}/options/account?values=" + Uri.EscapeDataString("شرکت ب"))).AsArray());
+    }
+
+    [DbFact]
     public async Task UniqueItemPermissions()
     {
         var s = await Init();

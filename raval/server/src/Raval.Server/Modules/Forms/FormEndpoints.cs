@@ -218,7 +218,7 @@ public static class FormEndpoints
             if (f is not null && parts.Length > 1) f = f.Components?.FirstOrDefault(c => c.Key == parts[1]);
             if (f?.OptionsSource is not { } src) throw ApiException.NotFound("این فیلد منبع گزینه ندارد.");
             var list = values is { Length: > 0 }
-                ? await records.SourceOptions(null, null, null, src, values.Split(',', StringSplitOptions.RemoveEmptyEntries), depends, null, 0, ct)
+                ? await records.SourceOptions(null, null, who, src, values.Split(',', StringSplitOptions.RemoveEmptyEntries), depends, null, 0, ct)
                 : await records.SourceOptions(null, null, who, src, null, depends, q, Math.Clamp(limit ?? 50, 1, 200), ct);
             if (list is null) throw ApiException.NotFound("فهرست مرجع در دسترس نیست.");
             return Results.Ok(list.Select(o => new { value = o.Value, label = o.Label, recordId = o.RecordId }));

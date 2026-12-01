@@ -55,7 +55,8 @@ export function quickLint(schema: FormSchema): LintIssue[] {
     for (const id of r.identifiers) if (!known.has(id) && !extra.includes(id) && !(id in HELPERS)) warn(key, `${what} «${key}» به «${id}» اشاره می‌کند که فیلدی با این کلید نیست.`);
   };
 
-  const field = (f: FieldComponent, inGrid: boolean) => {
+  const field = (f: FieldComponent, inGrid: boolean, siblings: string[] = []) => {
+    const rowVars = inGrid ? ["row", ...siblings] : [];
     if (!f.label?.trim() && !["divider", "html"].includes(f.type)) warn(f.key, `فیلد «${f.key}» عنوان ندارد.`);
     if (CHOICE_TYPES.includes(f.type) && !f.optionsSource && !(f.options?.length)) err(f.key, `«${f.label}» گزینه ندارد.`);
     if (f.options?.length) {
@@ -71,11 +72,11 @@ export function quickLint(schema: FormSchema): LintIssue[] {
       if (f.optionsSource.dependsOn?.field && !known.has(f.optionsSource.dependsOn.field)) err(f.key, `فیلد وابستهٔ «${f.label}» در این فرم نیست.`);
     }
     if (f.type === "calc" && !f.calc?.trim()) err(f.key, `فیلد محاسباتی «${f.label}» فرمول ندارد.`);
-    expr(f.visibleIf, f.key, "شرط نمایش");
-    expr(f.requiredIf, f.key, "شرط الزامی بودن");
-    expr(f.readOnlyIf, f.key, "شرط فقط‌خواندنی");
-    expr(f.calc, f.key, "فرمول", inGrid ? ["row"] : []);
-    expr(f.validation?.expr, f.key, "قاعدهٔ اعتبارسنجی", inGrid ? ["value", "row"] : ["value"]);
+    expr(f.visibleIf, f.key, "شرط نمایش", rowVars);
+    expr(f.requiredIf, f.key, "شرط الزامی بودن", rowVars);
+    expr(f.readOnlyIf, f.key, "شرط فقط‌خواندنی", rowVars);
+    expr(f.calc, f.key, "فرمول", rowVars);
+    expr(f.validation?.expr, f.key, "قاعدهٔ اعتبارسنجی", ["value", ...rowVars]);
     if (f.validation?.pattern) {
       try { new RegExp(f.validation.pattern); } catch { err(f.key, `الگوی «${f.label}» عبارت منظم درستی نیست.`); }
     }
@@ -91,7 +92,7 @@ export function quickLint(schema: FormSchema): LintIssue[] {
         if (cols.has(c.key)) err(f.key, `کلید ستون «${c.key}» در جدول «${f.label}» تکراری است.`);
         cols.add(c.key);
         if (["grid", "html", "divider", "autonumber", "lookup"].includes(c.type)) err(f.key, `نوع «${c.type}» در ستون جدول مجاز نیست.`);
-        field(c, true);
+        field(c, true, (f.components ?? []).map((x) => x.key));
       }
       for (const t of f.totals ?? []) {
         const col = f.components?.find((c) => c.key === t);

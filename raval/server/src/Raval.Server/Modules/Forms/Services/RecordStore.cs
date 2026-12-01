@@ -500,7 +500,8 @@ public sealed class RecordStore(
             args.Add("q", "%" + PersianText.Normalize(q.Trim()) + "%");
             where.Add($"core.fa_normalize(coalesce({labelSql} {AsText}, '') || ' ' || coalesce({valueSql}, '')) like @q");
         }
-        if (reader is not null && values is null)
+        // a person only sees options (and labels of given values) of records they may read; saving checks existence only
+        if (reader is not null)
             where.Add(await security.Predicate(reader, form, schema, Perm.ViewItems, args, ct));
         var sql = $"""
             select r.id as record_id, {valueSql} as value, {labelSql} as label from forms.records r {RecordSecurity.Join}

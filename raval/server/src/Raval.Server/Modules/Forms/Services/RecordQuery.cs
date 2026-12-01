@@ -51,7 +51,9 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
 
         var principals = who.User is { } u ? await access.Principals(u.Id, ct) : null;
         var ctx = principals?.Context(who.Ip) ?? new ConditionContext { UserId = who.User?.Id ?? Guid.Empty };
-        var compiler = new ConditionSql(f => RecordSecurity.Resolve(schema, f, canSensitive), ctx, args, "qf");
+        // fields hidden for this person (field access) can no more be probed by filter, sort or group than sensitive ones
+        var hidden = (await security.FieldAccess(who, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        var compiler = new ConditionSql(f => hidden.Contains(f) ? null : RecordSecurity.Resolve(schema, f, canSensitive), ctx, args, "qf");
         foreach (var filter in new[] { def?["filter"], q.Filter })
         {
             if (filter is null || Condition.IsEmpty(filter)) continue;
@@ -59,7 +61,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (errs.Count > 0) throw ApiException.BadRequest("فیلتر درست نیست: " + string.Join(" ", errs));
             var normalized = RecordSecurity.NormalizeCondition(filter, schema);
             where.Add(compiler.Compile(normalized));
-            where.AddRange(IndexHints(normalized, schema, canSensitive, args));
+            if (hidden.Count == 0) where.AddRange(IndexHints(normalized, schema, canSensitive, args));
         }
         if (q.Status is { Length: > 0 } st)
         {
@@ -95,14 +97,12 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         string? groupExpr = null;
         FieldDef? groupField = null;
         string? groupSystem = null;
-        if (!string.IsNullOrWhiteSpace(groupBy))
-        {
+        if (!string.IsNullOrWhiteSpace(groupBy) && !hidden.Contains(groupBy))
             (groupExpr, groupField, groupSystem) = GroupSql(schema, groupBy, canSensitive);
-        }
         var order = new List<string>();
         if (groupExpr is not null) order.Add($"{groupExpr} nulls last");
         foreach (var (field, desc) in sorts)
-            if (SortExpr(schema, field, canSensitive) is { } expr) order.Add($"{expr} {(desc ? "desc" : "asc")} nulls last");
+            if (!hidden.Contains(field) && SortExpr(schema, field, canSensitive) is { } expr) order.Add($"{expr} {(desc ? "desc" : "asc")} nulls last");
         order.Add("r.created_at desc");
         order.Add("r.id desc");
         return new Built(string.Join(" and ", where), args, string.Join(", ", order), groupExpr, groupField, groupSystem, schema, canSensitive, view, def);
@@ -261,6 +261,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         var f = schema.Field(field);
         if (f is null || f.Sensitive || !(FieldTypes.TextLike.Contains(f.Type) || FieldTypes.Numeric.Contains(f.Type)) || f.Type is "date" or "datetime" or "time" or "autonumber")
             return [];
+        if ((await security.FieldAccess(who, schema, ct)).GetValueOrDefault(f.Key) == "hidden") return [];
         var args = new DynamicParameters();
         args.Add("formId", form.Id);
         args.Add("limit", Math.Clamp(limit, 1, 50));

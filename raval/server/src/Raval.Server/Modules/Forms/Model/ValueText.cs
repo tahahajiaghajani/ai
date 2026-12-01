@@ -70,7 +70,7 @@ public static class ValueText
             var key = m.Groups[1].Value;
             if (key == "$number") return number ?? "";
             var f = schema.Field(key);
-            if (f is null) return "";
+            if (f is null || f.Access?.HiddenFor.Count > 0) return "";
             if (f.Sensitive) return FormValidator.Empty(data[key]) ? "" : J.Text(Services.RecordSecurity.Mask(f, data[key])) ?? "";
             return Display(f, data[key]);
         }).Trim();
@@ -86,7 +86,8 @@ public static class ValueText
         if (title is not null) sb.Append(title).Append(' ');
         foreach (var f in schema.Fields)
         {
-            if (f.Sensitive || f.Type is "hidden") continue;
+            // sensitive values and fields hidden from some people are not searchable (search would reveal them)
+            if (f.Sensitive || f.Type is "hidden" || f.Access?.HiddenFor.Count > 0) continue;
             var t = f.Type == "grid" ? GridText(f, data[f.Key]) : Display(f, data[f.Key]);
             if (t.Length > 0) sb.Append(t).Append(' ');
             if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) sb.Append(raw).Append(' ');
