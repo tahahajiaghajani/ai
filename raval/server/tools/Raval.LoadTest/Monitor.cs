@@ -252,11 +252,13 @@ public static class LogScan
 
     /// <summary>PostgreSQL log lines in the window: deadlocks, lock waits (log_lock_waits is on for the test database only),
     /// slow statements (log_min_duration_statement), errors mentioning the test schemas.</summary>
-    public static string Postgres(string? path, DateTime from, DateTime to)
+    public static string Postgres(string? path, DateTime from, DateTime to, string? db = null)
     {
         if (path is null || !File.Exists(path)) return "  (no --pg-log)\n";
         int deadlocks = 0, waits = 0, acquired = 0, slow = 0, errors = 0;
         var samples = new List<string>();
+        var kinds = new Dictionary<string, int>();
+        var mark = db is null ? null : "@" + db + " ";
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         if (fs.Length > 50_000_000) fs.Seek(-50_000_000, SeekOrigin.End);
         using var r = new StreamReader(fs);
@@ -272,10 +274,18 @@ public static class LogScan
             else if (line.Contains("still waiting for")) { waits++; if (samples.Count < 8) samples.Add(line); }
             else if (line.Contains("acquired ") && line.Contains(" after ")) acquired++;
             else if (line.Contains("duration:")) { slow++; if (samples.Count < 8) samples.Add(line.Length > 300 ? line[..300] : line); }
-            else if (line.Contains("ERROR:") && (line.Contains("forms.") || line.Contains("bpm.") || line.Contains("core.") || line.Contains("raval"))) errors++;
+            else if (line.Contains("ERROR:") && (mark is null ? line.Contains("raval") : line.Contains(mark)))
+            {
+                errors++;
+                var msg = line[(line.IndexOf("ERROR:", StringComparison.Ordinal) + 6)..].Trim();
+                msg = System.Text.RegularExpressions.Regex.Replace(msg, @"\d+", "#");
+                if (msg.Length > 120) msg = msg[..120];
+                kinds[msg] = kinds.GetValueOrDefault(msg) + 1;
+            }
         }
         var sb = new StringBuilder();
-        sb.AppendLine($"  postgres log: deadlock lines {deadlocks}, lock waits >1s {waits} (acquired later {acquired}), slow statements >2s {slow}, errors on raval schemas {errors}");
+        sb.AppendLine($"  postgres log: deadlock lines {deadlocks}, lock waits >1s {waits} (acquired later {acquired}), slow statements >2s {slow}, errors in the test database {errors}");
+        foreach (var (k, v) in kinds.OrderByDescending(k => k.Value).Take(6)) sb.AppendLine($"    {v,5}× ERROR: {k}");
         foreach (var s in samples) sb.AppendLine("    " + s);
         return sb.ToString();
     }

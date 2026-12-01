@@ -117,7 +117,7 @@ public static class Program
             t.AppendLine(MockDiff(Mock0, mock1));
             t.AppendLine("-- logs --");
             t.Append(LogScan.Raval(O.ServerLog, From, until));
-            t.Append(LogScan.Postgres(O.PgLog, From, until));
+            t.Append(LogScan.Postgres(O.PgLog, From, until, new Npgsql.NpgsqlConnectionStringBuilder(O.DbConnection).Database));
             Json["scenario"] = Name;
             Json["from"] = From.ToString("O");
             Json["to"] = To.ToString("O");
@@ -208,7 +208,7 @@ public static class Program
         var x = run.X;
         var admin = x.Admin!;
         // settings of the run (restored at the end)
-        var maxQueue = o.Int("max-queue", 15);
+        var maxQueue = o.Int("max-queue", pressure ? 0 : 15); // 0 = keep the server setting (default 200)
         var quota = o.Int("quota", pressure ? 0 : 6000);
         var before = await Scenarios.AiSettings(admin, s =>
         {
@@ -235,7 +235,7 @@ public static class Program
         var mix = new Scenarios.AiMix(o.Double("cancel-queued", 0.06), o.Double("cancel-streaming", 0.06), o.Int("max-backoff", 45));
         using var stop = new CancellationTokenSource();
         var probe = new RavalClient(o.BaseUrl, "probe", RavalClient.LoopbackFor(980), run.M);
-        var probes = Scenarios.Probes(x, probe, TimeSpan.FromSeconds(o.Int("timer-every", 10)), TimeSpan.FromSeconds(o.Int("ai-task-every", 20)), stop.Token);
+        var probes = Scenarios.Probes(x, probe, TimeSpan.FromSeconds(o.Int("timer-every", 10)), TimeSpan.FromSeconds(o.Int("ai-task-every", pressure ? 15 : 20)), stop.Token);
         // the provider's own overload: from this second on it serves fewer calls than Raval was told (429 + Retry-After)
         var overloadAt = o.Int("provider-429-at", pressure ? 0 : 130);
         var overload = overloadAt <= 0 ? Task.CompletedTask : Task.Run(async () =>

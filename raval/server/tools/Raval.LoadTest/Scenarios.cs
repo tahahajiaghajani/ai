@@ -54,7 +54,7 @@ public static class Scenarios
         var items = list.Json?["items"]?.AsArray();
         if (items is { Count: > 0 } && vu.Chance(0.7))
         {
-            var item = items[vu.Rng.Next(Math.Min(items.Count, 10))]!;
+            var item = items[vu.Rng.Next(Math.Min(items.Count, 30))]!;
             var taskId = Json.Guid(item["id"]);
             if (taskId is { } tid)
             {
@@ -104,7 +104,7 @@ public static class Scenarios
         {
             var (_, label) = Persian.LoanTypes[vu.Rng.Next(Persian.LoanTypes.Length)];
             var rql = vu.Chance(0.5)
-                ? $"مبلغ > {vu.Rng.Next(1, 15)}00,000,000 و «نوع تسهیلات» = «{label}» مرتب بر اساس مبلغ نزولی"
+                ? $"مبلغ > {vu.Rng.Next(1, 15) * 100_000_000L:N0} و «نوع تسهیلات» = «{label}» مرتب بر اساس مبلغ نزولی"
                 : $"\"نام و نام خانوادگی\" ~ \"{Persian.LastNames[vu.Rng.Next(Persian.LastNames.Length)]}\" OR $number ~ \"{vu.Rng.Next(10, 99)}\" ORDER BY $createdAt DESC";
             var r = await c.Post("records.rql", $"/api/forms/{s.FormId}/records/query", new { rql, page = 1, pageSize = 20 }, ct);
             if (r.Status == 400 || r.Status == 422) x.M.Note("rql refused: " + rql + " → " + r.Text);
@@ -301,7 +301,30 @@ public static class Scenarios
         vu.SignedIn = r.Ok && r.Json?["status"]?.ToString() == "ok";
         if (!vu.SignedIn) x.M.Count("auth.login_failed." + r.Label);
         // the open browser's live connection (pushes of kartable and notification changes)
-        else if (!x.O.Flag("no-live")) vu.Live = await LiveClient.Connect(x.O.BaseUrl, vu.Client, x.M, ct);
+        else if (!x.O.Flag("no-live"))
+        {
+            vu.Live = await LiveClient.Connect(x.O.BaseUrl, vu.Client, x.M, ct);
+            // the web app (useKartableLive) invalidates the kartable queries on every «kartable.changed» push: the open
+            // kartable page refetches the list and the counts at once, a newer push cancelling the refetch in flight
+            if (vu.Live is not null && x.O.Flag("live-refetch"))
+            {
+                CancellationTokenSource? inflight = null;
+                var gate = new object();
+                vu.Live.OnEvent = type =>
+                {
+                    if (type != "kartable.changed" || vu.Expired) return;
+                    CancellationTokenSource mine;
+                    lock (gate)
+                    {
+                        inflight?.Cancel();
+                        inflight = mine = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    }
+                    x.M.Count("live.refetch");
+                    _ = vu.Client.Get("live.refetch.list", "/api/kartable?folder=current&pageSize=30", mine.Token);
+                    _ = vu.Client.Get("live.refetch.counts", "/api/kartable/counts", mine.Token);
+                };
+            }
+        }
     };
 
     public static async Task Dispose(IEnumerable<VirtualUser> users)

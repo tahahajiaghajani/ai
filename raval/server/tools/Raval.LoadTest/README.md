@@ -89,6 +89,10 @@ $BIN office $COMMON --users 100 --duration 180 --ramp 30 --think 1-3 --label u10
 `--shared-ip-logins N` first signs N people in from one address (`127.0.0.1`), as a bank behind one reverse proxy or NAT
 would; look at group `auth.login.one_address`.
 
+Every signed-in person keeps the live hub connection a browser keeps (`--no-live` turns it off). With `--live-refetch`
+each person also behaves like the web app's open kartable page: every `kartable.changed` push refetches the kartable
+list and counts at once, a newer push cancelling the refetch in flight (`useKartableLive`); look at `live.refetch.*`.
+
 ### b. AI peak hour
 
 30 people ask the assistant (`POST /api/ai/chat`, SSE), 20 keep doing scenario a, 2 upload documents (embeddings and
@@ -126,9 +130,11 @@ $BIN set-thresholds --data-dir $S/data --high 85 --critical 93    # back to the 
 $BIN pressure $COMMON --server-pid $(cat $S/server.pid) --duration 60 --label recovered
 ```
 
-Look at: governor pressure samples and throttled lanes, the ingest/AI backlog in `core.jobs`, `ai.usage` per class,
-the mock's `max_tokens` (brownout), the timer probe and the AI-task cases (engine lane), and whether the backlog drains
-after recovery.
+The pressure runs keep the server's AI queue limit (200) and start a case of the AI-task process every 15 s
+(`--ai-task-every`): its service task calls the model at Background priority from the engine lane, next to the 1-second
+timer probe. Look at: governor pressure samples and throttled lanes, the ingest/AI backlog in `core.jobs`, `ai.usage`
+per class, the mock's `max_tokens` (brownout), the timer probe and the AI-task cases (engine lane), and whether the
+backlog drains after recovery.
 
 ### d. Burst and recovery
 

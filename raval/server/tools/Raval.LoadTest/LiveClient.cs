@@ -16,6 +16,8 @@ public sealed class LiveClient : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private Task? _reader, _pinger;
     private readonly Metrics _m;
+    /// <summary>Called with the type of every pushed event (the browser's reaction, e.g. refetching the kartable).</summary>
+    public Action<string>? OnEvent { get; set; }
 
     private LiveClient(Metrics m) => _m = m;
 
@@ -78,7 +80,11 @@ public sealed class LiveClient : IAsyncDisposable
                     {
                         var j = JsonNode.Parse(frame);
                         if (j?["type"]?.GetValue<int>() == 1)
-                            _m.Count("live.event." + (j["arguments"]?[0]?["type"]?.ToString() ?? "?"));
+                        {
+                            var type = j["arguments"]?[0]?["type"]?.ToString() ?? "?";
+                            _m.Count("live.event." + type);
+                            OnEvent?.Invoke(type);
+                        }
                         else if (j?["type"]?.GetValue<int>() == 7) _m.Count("live.server_close");
                     }
                     catch (Exception) { }
