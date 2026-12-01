@@ -305,6 +305,10 @@ public static class LaunchPlanner
         };
         if (role == ModelRoles.Embed) args.AddRange(["--embedding", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
         if (role == ModelRoles.Rerank) args.AddRange(["--reranking", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
+        // chat answers come without "thinking": a reasoning model (Qwen3 of the laptop pack, R1 distills…) would otherwise
+        // spend most of a CPU's time and of max_tokens on hidden reasoning before the first visible word. A model's own
+        // args (["--reasoning-budget", "-1"]) come later on the command line and turn it back on.
+        if (role is ModelRoles.Chat or ModelRoles.ChatLarge) args.AddRange(["--reasoning-budget", "0"]);
         if (m.Args is { Count: > 0 } extra) args.AddRange(extra);
         if (o.ExtraArgs is { Count: > 0 } global) args.AddRange(global);
 

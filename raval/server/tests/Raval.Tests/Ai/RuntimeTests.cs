@@ -73,6 +73,20 @@ public class LaunchPlannerTests
     }
 
     [Fact]
+    public void ChatAnswersWithoutThinkingUnlessTheModelAsksForIt()
+    {
+        var p = Profile("laptop", 8_192, 4);
+        Assert.Equal("0", Arg(Plan(ModelRoles.Chat, Chat3B, p, [Cpu]), "--reasoning-budget"));
+        Assert.Equal("0", Arg(Plan(ModelRoles.ChatLarge, Chat14B, Profile("large", 65_536, 16), [Cpu]), "--reasoning-budget"));
+        Assert.DoesNotContain("--reasoning-budget", Plan(ModelRoles.Embed, BgeM3, p, [Cpu]).Args);
+        var thinking = Chat3B;
+        thinking.Args = ["--reasoning-budget", "-1"];
+        var plan = Plan(ModelRoles.Chat, thinking, p, [Cpu]);
+        // llama-server takes the last value: the model's own args come after the default
+        Assert.Equal("-1", plan.Args[plan.Args.ToList().LastIndexOf("--reasoning-budget") + 1]);
+    }
+
+    [Fact]
     public void ServerWithABigNvidiaGpuOffloadsEverything()
     {
         var p = Profile("medium", 32_768, 8, new GpuInfo("NVIDIA RTX 4090", "NVIDIA", 24_564, 23_000, "nvidia-smi"));
