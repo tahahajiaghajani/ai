@@ -24,7 +24,8 @@ public sealed record RecordPatchInput(JsonObject? Set, int? ExpectedVersion);
 /// <item>Where a full edit quietly keeps the values a person may not change, a move that cannot happen is refused with a
 /// Persian message: a system field, a field hidden or read-only for the person (field access), a field the open step of
 /// the record's process case makes hidden or read-only (its field states), a field the form's own rules keep read-only or
-/// hidden in the record's new state. Edit permission is the records page's own rule, case records included.</item>
+/// hidden in the record's new state. Edit permission is the records page's own rule, case records included. The open
+/// step's states also take part in the save, as the kartable's saves: a field it requires cannot be emptied.</item>
 /// <item>The owner ($owner, on its own) changes with list design rights on the record, as automation's setOwner.</item>
 /// </list>
 /// The answer is the record as the person may now read it (masked, hidden fields removed), or <c>readable: false</c> when
@@ -94,7 +95,7 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         await db.Tx(async (c, tx) =>
         {
             var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
-                new RecordSaveOptions(Status: nextStatus, ExpectedVersion: expected), ct);
+                new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected), ct);
             // the form's own rules may keep a value as it was (read-only or hidden in the record's new state): refused, not ignored
             var kept = fields.Where(f => !Same(f, ValueNormalizer.Normalize(f, data[f.Key]), saved.Data[f.Key])).ToList();
             if (kept.Count > 0)

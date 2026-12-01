@@ -68,4 +68,52 @@ public class ViewsReviewTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(1, window["total"]!.GetValue<long>());
         Assert.Equal(1, (await FormsKit.List(admin, form, new { window = new { field = "meeting", from = "1400/01/02", to = "1400/01/02" } }))["total"]!.GetValue<long>());
     }
+
+    // ------------------------------------------------------------------------------------------ the open step's required fields
+
+    [DbFact]
+    public async Task AMoveKeepsWhatTheOpenStepRequires()
+    {
+        await app.CreateUser("rs_admin", admin: true);
+        var reviewerId = await app.CreateUser("rs_reviewer", displayName: "کارشناس بررسی");
+        var admin = await app.Login("rs_admin");
+        var ws = await FormsKit.Workspace(admin, "rv-step");
+        var form = await FormsKit.Form(admin, ws, "rv-step", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"text","key":"note","label":"یادداشت","required":true}
+            ]}
+            """);
+        var key = "rvstep" + Guid.NewGuid().ToString("N")[..6];
+        var processId = (await admin.PostJson("/api/processes", new { workspaceId = ws, key, name = "بررسی پرونده" }))["id"]!.GetValue<Guid>();
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = "rv-step" } })}}
+            {{B.User("review", new { assignment = B.ToUser(reviewerId), form = new { key = "rv-step" }, fieldStates = new { branch = "required", note = "hidden" } }, "بررسی")}}
+            {{B.End()}}{{B.Flows("start", "review", "end")}}
+            """);
+        await admin.PutJson($"/api/processes/{processId}/draft", new { xml });
+        await admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        var started = await admin.PostJson($"/api/processes/{processId}/start", new { data = new { customer = "پرونده", branch = "A", note = "نخست" } });
+        var instanceId = started["instanceId"]!.GetValue<Guid>();
+        Guid recordId;
+        await using (var c = await app.Database.Db.OpenAsync())
+            recordId = await c.ExecuteScalarAsync<Guid>("select id from forms.records where process_instance_id = @instanceId", new { instanceId });
+        var v = await Version(admin, form, recordId);
+
+        // the open step requires the branch: emptying it from a board is refused with the form's message, as in the kartable
+        var r = await Patch(admin, form, recordId, new { branch = (string?)null }, v);
+        Assert.True((int)r.StatusCode == 422, await Text(r));
+        Assert.Equal("«شعبه» لازم است.", (await FormsKit.ErrorBody(r))["errors"]!["branch"]![0]!.GetValue<string>());
+        Assert.Equal("A", (await Stored(recordId))!["branch"]!.GetValue<string>());
+        Assert.Equal(v, await Version(admin, form, recordId));
+
+        // the step's states are the ones a move is checked with, as the kartable checks its saves: a field the step hides
+        // (here emptied behind the form's back, as an import may leave it) does not hold up a move it has no part in
+        await using (var c = await app.Database.Db.OpenAsync())
+            await c.ExecuteAsync("update forms.records set data = data - 'note' where id = @recordId", new { recordId });
+        var moved = await Patch(admin, form, recordId, new { branch = "B" }, v);
+        Assert.True((int)moved.StatusCode == 200, await Text(moved));
+        Assert.Equal("B", (await Stored(recordId))!["branch"]!.GetValue<string>());
+    }
 }
