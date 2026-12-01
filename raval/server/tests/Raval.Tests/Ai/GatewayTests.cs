@@ -142,6 +142,22 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task ReasoningOpenedByTheTemplateNeverReachesAStoredAnswer()
+    {
+        await Reset();
+        var (_, thinking) = await app.Provider("llm-thinking");
+        // vLLM without a reasoning parser serving a model whose template opens <think> in the prompt
+        thinking.Reply = _ => "The user wants a short summary. Let me check the facts first.\n</think>\n\nخلاصهٔ پرونده";
+        var summary = await app.Ai.Chat(Ask("خلاصه"), new AiCaller(Person, "process.case_summary"));
+        Assert.Equal("خلاصهٔ پرونده", summary.Content);
+
+        thinking.Reply = _ => "I must answer with JSON only.</think>\n{\"title\":\"فرم وام\"}";
+        var schema = JsonNode.Parse("""{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}""")!;
+        var json = await app.Ai.ChatJson([ChatMessage.User("فرم")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم وام", json["title"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task EmbeddingsOfSeveralCallersGoInOneRequest()
     {
         await Reset();

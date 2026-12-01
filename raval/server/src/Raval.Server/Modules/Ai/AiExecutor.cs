@@ -148,6 +148,10 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         conn.Breaker.Success();
         var total = time.GetElapsedTime(started);
         var content = text.ToString();
+        // nobody watched this answer arrive: reasoning whose opening tag the chat template put in the prompt
+        // ("…</think>answer", servers without a reasoning parser) is cut from the whole text, so it never reaches a stored
+        // summary or the JSON parser (a stream shows text as it comes; its filter cannot take it back)
+        if (!item.Visible) content = ThinkFilter.Strip(content);
         var promptTokens = tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
         var answerTokens = tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(generated.ToString());
         // attempts on other providers before this one count too (they also used a model)
