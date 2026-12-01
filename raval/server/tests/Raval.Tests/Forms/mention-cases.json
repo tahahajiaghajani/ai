@@ -1,0 +1,29 @@
+{
+  "about": "@mentions in comments: the server (Collaboration.ParseMentions, CollaborationTests) and the web (collab/mentions.ts, mentions.test.ts) give exactly these tokens. start = index of «@», end exclusive (UTF-16 indexes on both sides).",
+  "cases": [
+    { "name": "at the start", "text": "@ali لطفاً مدارک را ببینید", "mentions": [{ "username": "ali", "start": 0, "end": 4 }] },
+    { "name": "after a space in Persian text", "text": "سلام @reza.k خوبی؟", "mentions": [{ "username": "reza.k", "start": 5, "end": 12 }] },
+    { "name": "sentence punctuation after it is not part of it", "text": "با @ali. و @reza- هماهنگ شد",
+      "mentions": [{ "username": "ali", "start": 3, "end": 7 }, { "username": "reza", "start": 11, "end": 16 }] },
+    { "name": "an e-mail address is no mention", "text": "نامه را به ali@bank.ir بفرستید", "mentions": [] },
+    { "name": "a username may hold @ and dots", "text": "@ali@bank.ir لطفاً", "mentions": [{ "username": "ali@bank.ir", "start": 0, "end": 12 }] },
+    { "name": "after brackets and Persian punctuation", "text": "(@ali)،@reza؛ «@sara»",
+      "mentions": [{ "username": "ali", "start": 1, "end": 5 }, { "username": "reza", "start": 7, "end": 12 }, { "username": "sara", "start": 15, "end": 20 }] },
+    { "name": "right after a Persian letter and a zero-width non-joiner", "text": "سلام‌@ali", "mentions": [{ "username": "ali", "start": 5, "end": 9 }] },
+    { "name": "underscores and leading digits", "text": "@ali_2 و @9to5",
+      "mentions": [{ "username": "ali_2", "start": 0, "end": 6 }, { "username": "9to5", "start": 9, "end": 14 }] },
+    { "name": "one character is too short", "text": "@a و @b.", "mentions": [] },
+    { "name": "Persian letters and digits are no username", "text": "@علی و @۱۲۳", "mentions": [] },
+    { "name": "the same person twice keeps both places", "text": "@ali و @ALI",
+      "mentions": [{ "username": "ali", "start": 0, "end": 4 }, { "username": "ALI", "start": 7, "end": 11 }] },
+    { "name": "a doubled @ is no mention", "text": "@@ali", "mentions": [] },
+    { "name": "on new lines", "text": "خط اول\n@ali\n@reza",
+      "mentions": [{ "username": "ali", "start": 7, "end": 11 }, { "username": "reza", "start": 12, "end": 17 }] },
+    { "name": "64 characters at most", "text": "@uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx @uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "mentions": [{ "username": "uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "start": 0, "end": 65 }] },
+    { "name": "an @ alone", "text": "@ و @ .", "mentions": [] },
+    { "name": "empty text", "text": "", "mentions": [] },
+    { "name": "a trailing @ is punctuation", "text": "@ali@ ببین", "mentions": [{ "username": "ali", "start": 0, "end": 4 }] },
+    { "name": "after a hyphen it is part of a word", "text": "x-@ali", "mentions": [] }
+  ]
+}

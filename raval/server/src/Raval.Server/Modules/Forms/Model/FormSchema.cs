@@ -136,6 +136,8 @@ public sealed class FieldDef
     public FieldAccessDef? Access { get; init; }
     public bool Unique { get; init; }
     public bool Indexed { get; init; }
+    /// <summary>user/users: the people in it are responsible for the record («مسئول») and watch it (Collaboration).</summary>
+    public bool Responsible { get; init; }
     public string? Content { get; init; }
     public int? Width { get; init; }
     public string? Accept { get; init; }
@@ -301,6 +303,7 @@ public sealed class ParsedSchema
             } : null,
             Unique = J.Bool(c, "unique"),
             Indexed = J.Bool(c, "indexed"),
+            Responsible = J.Bool(c, "responsible"),
             Content = J.Str(c, "content"),
             Width = J.Int(c, "width"),
             Accept = J.Str(c, "accept"),

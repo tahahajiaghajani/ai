@@ -807,14 +807,21 @@ public sealed class RecordStore(
     public async Task<List<JsonObject>> Comments(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
     {
         await Readable(who, form, recordId, includeDeleted: true, ct);
+        // mentions: the people a comment named (Collaboration checked each one could read the record)
         return await db.Rows("""
-            select c.id, c.author_id, u.display_name as author_name, c.body, c.created_at, (c.author_id = @me) as mine
+            select c.id, c.author_id, u.display_name as author_name, c.body, c.created_at, (c.author_id = @me) as mine,
+                   coalesce((select jsonb_agg(jsonb_build_object('userId', m.user_id, 'username', mu.username::text, 'name', mu.display_name) order by mu.display_name)
+                             from forms.comment_mentions m join iam.users mu on mu.id = m.user_id where m.comment_id = c.id), '[]'::jsonb) as mentions
             from forms.record_comments c left join iam.users u on u.id = c.author_id
             where c.record_id = @recordId and c.deleted_at is null order by c.created_at
             """, new { recordId, me = who.Id }, ct);
     }
 
-    public async Task<Guid> AddComment(UserContext who, FormRow form, Guid recordId, string body, Notifier notifier, CancellationToken ct = default)
+    /// <summary>Runs inside the transaction that writes a comment, after its row (Collaboration: mentions, watchers); it may
+    /// refuse the comment by throwing.</summary>
+    public delegate Task CommentHook(NpgsqlTransaction tx, RecordRow row, Guid commentId, string body);
+
+    public async Task<Guid> AddComment(UserContext who, FormRow form, Guid recordId, string body, Notifier notifier, CancellationToken ct = default, CommentHook? hook = null)
     {
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
@@ -828,7 +835,9 @@ public sealed class RecordStore(
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body) values (@id, @recordId, @by, @body)",
                 new { id, recordId, by = who.Id, body }, ct));
             await audit.Write(who, "record.commented", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = id }, form.WorkspaceId, tx, ct);
-            if (row.OwnerId is { } owner && owner != who.Id)
+            // with collaboration the owner watches the record and hears of comments with its other watchers
+            if (hook is not null) await hook(tx, row, id, body);
+            else if (row.OwnerId is { } owner && owner != who.Id)
                 await notifier.Add(tx, new NotificationInput(owner, "forms.comment", $"نظر تازه روی «{row.Title ?? row.Number ?? form.Title}»",
                     body.Length > 200 ? body[..200] + "…" : body, $"/forms/{form.Id}/records/{recordId}"), ct);
         }, ct);

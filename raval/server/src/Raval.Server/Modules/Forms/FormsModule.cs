@@ -36,7 +36,12 @@ public sealed class FormsModule : IModule
         services.AddScoped<IBlobAccess, FormBlobAccess>();
         services.AddJobHandler<IndexJob>();
         services.AddJobHandler<RetitleJob>();
+        CollabEndpoints.Register(services);
     }
 
-    public void MapEndpoints(IEndpointRouteBuilder api) => FormEndpoints.Map(api);
+    public void MapEndpoints(IEndpointRouteBuilder api)
+    {
+        FormEndpoints.Map(api);
+        CollabEndpoints.Map(api);
+    }
 }
