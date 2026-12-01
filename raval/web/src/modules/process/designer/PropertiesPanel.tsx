@@ -7,6 +7,7 @@ import { TableOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { ConditionBuilder, type FieldDef } from "@/components/ConditionBuilder";
+import { faNum } from "@/lib/persian";
 import { elementType, formalExpression, readConfig, writeConfig, type BpmnElement } from "../bpmn/bpmn";
 import { processApi, useReference } from "../api";
 import { AssignmentEditor, ConnectorEditor, DurationInput, Field, LazyInput, ListEditor } from "./editors";
@@ -222,7 +223,7 @@ function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: a
             <Col span={12}>
               <Field label="نسخهٔ فرم">
                 <Select value={form.version ?? "latest"} onChange={(version) => setForm({ version: version === "latest" ? undefined : version })}
-                  options={[{ value: "latest", label: "آخرین نسخهٔ منتشرشده" }, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({ value: n, label: `نسخهٔ ${n}` }))]} />
+                  options={[{ value: "latest", label: "آخرین نسخهٔ منتشرشده" }, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({ value: n, label: `نسخهٔ ${faNum(n)}` }))]} />
               </Field>
             </Col>
             {!start && (

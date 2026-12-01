@@ -7,6 +7,7 @@ import { Alert, AutoComplete, Button, Card, Col, Form, Input, Row, Select, Space
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EyeOutlined, PlusOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "../bpmn/bpmn";
 import { processApi, useReference, type ProcessDetail } from "../api";
 import { AssignmentEditor, DurationInput } from "./editors";
@@ -104,7 +105,7 @@ export function SimpleDesigner() {
             </Form>
           </Card>
           {steps.map((s, i) => (
-            <Card key={i} size="small" style={{ marginTop: 12 }} title={`مرحلهٔ ${i + 1}`}
+            <Card key={i} size="small" style={{ marginTop: 12 }} title={`مرحلهٔ ${faNum(i + 1)}`}
               extra={
                 <Space>
                   <Button size="small" icon={<ArrowUpOutlined />} disabled={i === 0} onClick={() => move(i, -1)} />

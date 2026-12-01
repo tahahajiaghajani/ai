@@ -13,6 +13,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
 import { useKartableLive, type Outcome, type TaskDetail } from "./api";
 import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
 
@@ -195,7 +196,7 @@ export function TaskPage() {
                   ),
                 },
                 {
-                  key: "files", label: `فایل‌ها (${d.attachments.length})`, children: (
+                  key: "files", label: `فایل‌ها (${faNum(d.attachments.length)})`, children: (
                     <AttachmentList items={d.attachments} canAttach={d.actions.attach}
                       onAttach={async (blobIds) => { await api.post(`/tasks/${id}/attachments`, { blobIds }); refresh(); }} />
                   ),
@@ -264,7 +265,7 @@ function PrincipalDialog({ open, title, types, multiple, noteLabel, onCancel, on
           <span className="muted" style={{ fontSize: 12 }}>پیشنهاد (بار کاری و سرعت): </span>
           {suggest.data!.items.slice(0, 5).map((s: any) => (
             <Tag key={s.userId} style={{ cursor: "pointer" }} onClick={() => setValue([{ type: "user", id: s.userId, name: s.name }])}>
-              {s.name} · {s.openTasks} کار باز
+              {s.name} · {faNum(s.openTasks)} کار باز
             </Tag>
           ))}
         </div>

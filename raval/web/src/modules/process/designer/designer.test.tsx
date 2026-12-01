@@ -120,6 +120,21 @@ describe("process designer and the simple designer's draft", () => {
     await page.unmount();
   }, 30_000);
 
+  it("numbers in the designers' Persian text use Persian digits", async () => {
+    fakeApi({ "GET /processes/p1": () => ({ ...process(CHAIN), currentVersion: 3 }), "GET /processes/reference": () => reference });
+    const designer = await renderRoutes(routes, "/processes/p1/design");
+    await waitFor(() => designer.div.textContent!.includes("نسخهٔ منتشرشده"), "the designer");
+    expect(designer.div.textContent).toContain("نسخهٔ منتشرشده: ۳");
+    await designer.unmount();
+
+    const simple = await renderRoutes(routes, "/processes/p1/simple");
+    await waitFor(() => simple.div.textContent!.includes("مرحلهٔ تازه"), "the simple designer");
+    await click(button(simple.div, "مرحلهٔ تازه"));
+    expect(simple.div.textContent).toContain("مرحلهٔ ۱");
+    expect(simple.div.textContent).toContain("مرحلهٔ ۲");
+    await simple.unmount();
+  }, 30_000);
+
   it("the simple designer sends the field state each step shows («فقط خواندنی» unless changed)", async () => {
     const calls = fakeApi({
       "GET /processes/p1": () => process(START_END),

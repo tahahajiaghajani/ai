@@ -117,7 +117,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
         }}
         columns={[
           { title: "شماره", key: "n", render: (r) => <CaseNumber value={r.number} /> },
-          { title: "عنوان", key: "t", render: (r) => <>{r.title ?? r.processName}{r.incidents > 0 && <Badge count={r.incidents} size="small" style={{ marginInlineStart: 6 }} title="خطای حل‌نشده" />}</> },
+          { title: "عنوان", key: "t", render: (r) => <>{r.title ?? r.processName}{r.incidents > 0 && <Badge count={faNum(r.incidents)} size="small" style={{ marginInlineStart: 6 }} title="خطای حل‌نشده" />}</> },
           ...(fixedProcess ? [] : [{ title: "فرایند", key: "p", render: (r: InstanceListItem) => r.processName }]),
           { title: "وضعیت", key: "s", render: (r) => <StatusTag status={r.status} /> },
           { title: "مرحلهٔ جاری", key: "c", render: (r) => r.currentSteps ? <Tag color="blue">{r.currentSteps}</Tag> : r.endReason ? <span className="muted">{r.endReason}</span> : "—" },

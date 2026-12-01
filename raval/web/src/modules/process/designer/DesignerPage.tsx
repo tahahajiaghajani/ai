@@ -6,6 +6,7 @@ import { Alert, Badge, Button, Dropdown, Input, List, Modal, Space, Spin, Tag, T
 import { CheckCircleOutlined, CloudUploadOutlined, DownloadOutlined, ExperimentOutlined, MoreOutlined, RedoOutlined, SaveOutlined, UndoOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { faNum } from "@/lib/persian";
 import { BpmnModelerView, type ModelerHandle } from "../bpmn/bpmn";
 import { processApi, type LintIssue } from "../api";
 import { useUnsavedChanges } from "../shared";
@@ -125,7 +126,7 @@ export function DesignerPage() {
       if (edits.current === s.edits) setDirty(false);
       setPublishOpen(false);
       setNote("");
-      message.success(`نسخهٔ ${r.version} منتشر شد.`);
+      message.success(`نسخهٔ ${faNum(r.version)} منتشر شد.`);
       qc.invalidateQueries({ queryKey: ["process", id] });
       qc.invalidateQueries({ queryKey: ["processes"] });
     } catch (e) {
@@ -160,7 +161,7 @@ export function DesignerPage() {
     <div className="page">
       <PageHeader
         title={<>طراحی «{p.name}» {dirty && <Tag color="orange">ذخیره نشده</Tag>}</>}
-        subtitle={<>نسخهٔ منتشرشده: {p.currentVersion ?? "—"} · <span className="ltr">{p.key}</span></>}
+        subtitle={<>نسخهٔ منتشرشده: {p.currentVersion ? faNum(p.currentVersion) : "—"} · <span className="ltr">{p.key}</span></>}
         actions={
           <>
             <Button icon={<UndoOutlined />} onClick={() => modeler?.get("commandStack").undo()} title="واگرد" />
