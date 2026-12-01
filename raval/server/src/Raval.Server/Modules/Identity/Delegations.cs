@@ -1,0 +1,165 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Modules;
+using Raval.Core.Persian;
+using Raval.Core.Realtime;
+
+namespace Raval.Modules.Identity;
+
+public sealed record DelegationInput(Guid? FromUserId, Guid ToUserId, DateTime? ValidFrom, DateTime? ValidTo, JsonNode? Scope, string? Reason);
+
+/// <summary>
+/// Out-of-office delegation (iam.delegations): from a date to a date the tasks and approvals of a person also go to
+/// a delegate, for every process ({"all":true}) or only some ({"processes":[…]}). The process engine honours them in
+/// candidate resolution and records "done by X on behalf of Y". People manage their own; administrators (manage
+/// users) manage anyone's. Overlapping delegations of the same scope are refused so the delegate is unambiguous.
+/// </summary>
+public sealed class DelegationService(Db db, AuditService audit, Notifier notifier)
+{
+    public const int MaxDays = 366;
+
+    public Task<List<JsonObject>> List(Guid? userId, bool activeOnly, CancellationToken ct) => db.Rows("""
+        select d.id, d.from_user, f.display_name as from_name, f.username::text as from_username, d.to_user, t.display_name as to_name,
+               t.username::text as to_username, d.scope, d.valid_from, d.valid_to, d.reason, d.created_at, d.revoked_at,
+               c.display_name as created_by_name,
+               case when d.revoked_at is not null then 'revoked' when d.valid_to <= now() then 'expired'
+                    when d.valid_from > now() then 'scheduled' else 'active' end as state
+        from iam.delegations d
+        join iam.users f on f.id = d.from_user
+        join iam.users t on t.id = d.to_user
+        left join iam.users c on c.id = d.created_by
+        where (@userId::uuid is null or d.from_user = @userId or d.to_user = @userId)
+          and (not @activeOnly or (d.revoked_at is null and d.valid_to > now()))
+        order by d.valid_from desc
+        limit 500
+        """, new { userId, activeOnly }, ct);
+
+    private static HashSet<Guid>? ScopeProcesses(JsonNode? scope) =>
+        scope?["processes"] is JsonArray a ? a.Select(x => Guid.TryParse(x?.ToString(), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToHashSet() : null;
+
+    public async Task<Guid> Create(UserContext who, DelegationInput input, bool admin, CancellationToken ct)
+    {
+        var me = who.Require();
+        var from = admin ? input.FromUserId ?? me.Id : me.Id;
+        var validFrom = Dates.Utc(input.ValidFrom) ?? DateTime.UtcNow;
+        var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
+        var errors = new Dictionary<string, string[]>();
+        if (input.ToUserId == from) errors["toUserId"] = ["جانشین نمی‌تواند خود شخص باشد."];
+        if (validTo is null) errors["validTo"] = ["تاریخ پایان را مشخص کنید."];
+        else if (validTo <= validFrom) errors["validTo"] = ["تاریخ پایان باید بعد از آغاز باشد."];
+        else if (validTo <= DateTime.UtcNow) errors["validTo"] = ["تاریخ پایان گذشته است."];
+        else if ((validTo.Value - validFrom).TotalDays > MaxDays) errors["validTo"] = ["جانشینی بیش از یک سال مجاز نیست."];
+        var scope = input.Scope ?? new JsonObject { ["all"] = true };
+        var processes = ScopeProcesses(scope);
+        var all = scope["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True;
+        if (!all && (processes is null || processes.Count == 0)) errors["scope"] = ["دامنهٔ جانشینی را مشخص کنید: همهٔ کارها یا چند فرایند."];
+        if (errors.Count > 0) throw ApiException.Validation(errors);
+        if (all) scope = new JsonObject { ["all"] = true };
+        else scope = new JsonObject { ["processes"] = new JsonArray([.. processes!.Select(p => (JsonNode)p.ToString())]) };
+
+        var id = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            var people = (await c.QueryAsync<(Guid Id, string Name, string Status)>(tx.Cmd(
+                "select id, display_name, status from iam.users where id = any(@ids) and deleted_at is null", new { ids = new[] { from, input.ToUserId } }, ct))).ToDictionary(x => x.Id);
+            if (!people.ContainsKey(from)) throw ApiException.BadRequest("کاربر اصلی پیدا نشد.");
+            if (!people.TryGetValue(input.ToUserId, out var to)) throw ApiException.BadRequest("جانشین پیدا نشد.");
+            if (to.Status != "active") throw ApiException.BadRequest("حساب جانشین غیرفعال است.");
+            if (!all)
+            {
+                var known = (await c.QueryAsync<Guid>(tx.Cmd("select id from bpm.processes where id = any(@ids) and deleted_at is null", new { ids = processes!.ToArray() }, ct))).Count();
+                if (known != processes!.Count) throw ApiException.BadRequest("بعضی از فرایندهای انتخاب‌شده پیدا نشدند.");
+            }
+            // one delegate per scope and time: overlapping windows clash when either covers everything or they share a process
+            var overlapping = await c.QueryAsync<JsonNode>(tx.Cmd("""
+                select scope from iam.delegations
+                where from_user = @from and revoked_at is null and valid_from < @validTo and valid_to > @validFrom
+                """, new { from, validFrom, validTo }, ct));
+            foreach (var other in overlapping)
+            {
+                var otherAll = other["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True;
+                var otherProcesses = ScopeProcesses(other) ?? [];
+                if (all || otherAll || otherProcesses.Overlaps(processes!))
+                    throw ApiException.Conflict("در این بازه جانشینی دیگری با همین دامنه ثبت شده است؛ ابتدا آن را لغو کنید.", "overlap");
+            }
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.delegations (id, from_user, to_user, scope, valid_from, valid_to, reason, created_by)
+                values (@id, @from, @to, @scope, @validFrom, @validTo, @reason, @by)
+                """, new { id, from, to = input.ToUserId, scope = new Jsonb(scope), validFrom, validTo, reason = IdentityText.Trim(input.Reason), by = me.Id }, ct));
+            await audit.Log(who, "delegation.created", "delegation", id.ToString(), new
+            {
+                from, to = input.ToUserId, scope, validFrom, validTo, input.Reason, onBehalf = from != me.Id,
+            }, tx: tx, ct: ct);
+            await notifier.Add(tx, Notice.Of(input.ToUserId, "delegation.created", "جانشینی به شما سپرده شد",
+                $"{people[from].Name} از {Jalali.Format(validFrom, true, true)} تا {Jalali.Format(validTo!.Value, true, true)} شما را جانشین خود کرد{(all ? "" : " (برای فرایندهای مشخص)")}.",
+                "/my-access?tab=delegations"), ct);
+            if (from != me.Id)
+                await notifier.Add(tx, Notice.Of(from, "delegation.created", "برای شما جانشین تعیین شد",
+                    $"{who.DisplayName} از {Jalali.Format(validFrom, true, true)} تا {Jalali.Format(validTo!.Value, true, true)} «{to.Name}» را جانشین شما کرد.",
+                    "/my-access?tab=delegations"), ct);
+        }, ct);
+        return id;
+    }
+
+    public async Task Revoke(UserContext who, Guid id, bool admin, CancellationToken ct)
+    {
+        var me = who.Require();
+        await db.Tx(async (c, tx) =>
+        {
+            var d = await c.QueryFirstOrDefaultAsync<(Guid FromUser, Guid ToUser, DateTime? RevokedAt)>(tx.Cmd(
+                "select from_user, to_user, revoked_at from iam.delegations where id = @id for update", new { id }, ct));
+            if (d.FromUser == Guid.Empty) throw ApiException.NotFound();
+            if (!admin && d.FromUser != me.Id) throw ApiException.Forbidden();
+            if (d.RevokedAt is not null) return;
+            await c.ExecuteAsync(tx.Cmd("update iam.delegations set revoked_at = now() where id = @id", new { id }, ct));
+            await audit.Log(who, "delegation.revoked", "delegation", id.ToString(), new { d.FromUser, d.ToUser }, tx: tx, ct: ct);
+            await notifier.Add(tx, Notice.Of(d.ToUser, "delegation.revoked", "جانشینی لغو شد",
+                $"جانشینی‌ای که به شما سپرده شده بود را {who.DisplayName} لغو کرد.", "/my-access?tab=delegations"), ct);
+        }, ct);
+    }
+
+    public static void Map(IEndpointRouteBuilder api)
+    {
+        var me = api.Group("/me/delegations", "identity");
+        me.MapGet("/", async (UserContext who, DelegationService svc, CancellationToken ct) => Results.Ok(await svc.List(who.Require().Id, false, ct)));
+        me.MapPost("/", async (DelegationInput input, UserContext who, DelegationService svc, CancellationToken ct) =>
+            Results.Ok(new { id = await svc.Create(who, input with { FromUserId = null }, admin: false, ct) }));
+        me.MapDelete("/{id:guid}", async (Guid id, UserContext who, DelegationService svc, CancellationToken ct) =>
+        {
+            await svc.Revoke(who, id, admin: false, ct);
+            return Results.Ok(new { ok = true });
+        });
+        // processes the person may pick for a scoped delegation (security trimmed)
+        me.MapGet("/processes", async (UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            var rows = (await db.Query<(Guid Id, Guid SecurableId, string Name)>(
+                "select id, securable_id, name from bpm.processes where deleted_at is null and status <> 'archived' order by name limit 1000", ct: ct)).ToList();
+            var visible = await access.Filter(who, rows.Select(r => r.SecurableId), Perm.BrowseStructure, ct);
+            return Results.Ok(rows.Where(r => visible.Contains(r.SecurableId)).Select(r => new { r.Id, r.Name }));
+        });
+
+        var adm = api.Group("/admin/delegations", "identity");
+        adm.MapGet("/", async (Guid? userId, bool? active, UserContext who, AccessService access, DelegationService svc, CancellationToken ct) =>
+        {
+            await access.DemandAny(who, ct, Perm.ManageUsers, Perm.ViewAuditLog);
+            return Results.Ok(await svc.List(userId, active == true, ct));
+        });
+        adm.MapPost("/", async (DelegationInput input, UserContext who, AccessService access, DelegationService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            if (input.FromUserId is { } f && f != who.Id) await access.DemandContains(who, f, ct);
+            return Results.Ok(new { id = await svc.Create(who, input, admin: true, ct) });
+        });
+        adm.MapDelete("/{id:guid}", async (Guid id, UserContext who, AccessService access, DelegationService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            await svc.Revoke(who, id, admin: true, ct);
+            return Results.Ok(new { ok = true });
+        });
+    }
+}
