@@ -394,6 +394,8 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     public async Task Unlock(UserContext who, Guid id, CancellationToken ct)
     {
         _ = await Current(id, ct) ?? throw ApiException.NotFound("کاربر پیدا نشد.");
+        // clearing a lock between password guesses is as much a takeover aid as a reset
+        await access.DemandContains(who, id, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.users set failed_logins = 0, locked_until = null where id = @id", new { id }, ct));
@@ -474,6 +476,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     public async Task RevokeSessions(UserContext who, Guid id, CancellationToken ct)
     {
         _ = await Current(id, ct) ?? throw ApiException.NotFound("کاربر پیدا نشد.");
+        await access.DemandContains(who, id, ct);
         await sessions.RevokeAll(id, who.User?.Id == id ? who.User.SessionId : null, ct);
         await audit.Log(who, "user.sessions_revoked", "user", id.ToString(), ct: ct);
     }

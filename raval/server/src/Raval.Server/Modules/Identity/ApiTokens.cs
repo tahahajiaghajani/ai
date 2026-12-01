@@ -244,6 +244,8 @@ public static class SessionAdmin
         {
             await access.DemandAny(who, ct, Perm.ManageSecurity, Perm.ManageUsers);
             var owner = await db.Scalar<Guid?>("select user_id from iam.sessions where id = @id", new { id }, ct) ?? throw ApiException.NotFound();
+            // signing someone out is an action on their account: not on one with more global rights than the actor's
+            await access.DemandContains(who, owner, ct);
             await sessions.Revoke(id, ct);
             await audit.Log(who, "session.revoked", "user", owner.ToString(), new { session = id[..Math.Min(12, id.Length)] }, ct: ct);
             return Results.Ok(new { ok = true });

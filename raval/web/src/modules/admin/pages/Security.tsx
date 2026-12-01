@@ -269,6 +269,7 @@ function DirectoryFields({ groups }: { groups: any[] }) {
 
 // ------------------------------------------------------------------------------------------ sessions
 function Sessions() {
+  const { me } = useAuth();
   const [q, setQ] = useState("");
   const [page, setPage] = useState(1);
   const list = useQuery({ queryKey: ["admin-sessions", q, page], queryFn: () => api.get<Paged<any>>("/admin/sessions", { q, page, pageSize: 50 }), refetchInterval: 30_000 });
@@ -285,7 +286,8 @@ function Sessions() {
           { title: "آخرین فعالیت", render: (_, s: any) => <When value={s.lastSeenAt} /> },
           { title: "نشانی", dataIndex: "ip", render: (v) => <span className="ltr">{v}</span> },
           { title: "مرورگر", dataIndex: "userAgent", ellipsis: true, responsive: ["xl"] },
-          { title: "", width: 120, render: (_, s: any) => s.current ? <Tag color="blue">همین نشست</Tag> : (
+          // a system administrator's sessions are only a system administrator's to end (the server refuses anyone else)
+          { title: "", width: 120, render: (_, s: any) => s.current ? <Tag color="blue">همین نشست</Tag> : s.isSystemAdmin && !me.user.isSystemAdmin ? null : (
             <Popconfirm title="این نشست بسته شود؟" onConfirm={() => run(() => api.del(`/admin/sessions/${s.id}`), "نشست بسته شد.", () => refresh("admin-sessions"))}>
               <Button size="small" danger>بستن</Button>
             </Popconfirm>
