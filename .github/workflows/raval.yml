@@ -78,8 +78,8 @@ jobs:
         run: npm run build
       - name: Web tests
         working-directory: raval/web
-        # modules add their tests over time: no test file yet is not a failure
-        run: npm test -- --passWithNoTests
+        # modules add their tests over time: the test script passes while there is no test file yet (--passWithNoTests)
+        run: npm test
 
   windows:
     needs: [linux]
