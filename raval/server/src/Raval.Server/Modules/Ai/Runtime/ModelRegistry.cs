@@ -387,8 +387,9 @@ public sealed partial class ModelRegistry
     }
 
     /// <summary>Runs a change of the list and saves it — all or nothing: when the change or the save fails, the list in
-    /// memory goes back to what it was (it is not read again while models.json keeps its timestamp).</summary>
-    private async Task<T> Change<T>(Func<T> change, CancellationToken ct)
+    /// memory goes back to what it was (it is not read again while models.json keeps its timestamp) and
+    /// <paramref name="undo"/> reverts what the change did on disk.</summary>
+    private async Task<T> Change<T>(Func<T> change, CancellationToken ct, Action? undo = null)
     {
         T result;
         await _lock.WaitAsync(ct);
@@ -405,6 +406,7 @@ public sealed partial class ModelRegistry
             catch
             {
                 _manifest = before;
+                undo?.Invoke();
                 throw;
             }
         }
@@ -439,30 +441,43 @@ public sealed partial class ModelRegistry
         Directory.CreateDirectory(Dir);
         var fileName = SafeFileName(Path.GetFileName(sourcePath));
         var target = Path.Combine(Dir, fileName);
-        string sha;
-        if (Path.GetFullPath(target) == sourcePath) sha = await Hash(sourcePath, ct);
-        else
+        if (Path.GetFullPath(target) == sourcePath)
         {
-            if (System.IO.File.Exists(target)) throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست.");
-            var tmp = Path.Combine(Dir, "." + Guid.NewGuid().ToString("N") + ".part");
+            var inPlace = await Hash(sourcePath, ct);
+            return await Change(() => Add(fileName, info, import, "cli", inPlace), ct);
+        }
+        if (System.IO.File.Exists(target)) throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست.");
+        var tmp = Path.Combine(Dir, "." + Guid.NewGuid().ToString("N") + ".part");
+        if (move && Path.GetPathRoot(sourcePath) == Path.GetPathRoot(Path.GetFullPath(Dir)))
+        {
+            // moved, not copied: into the folder under a temporary name, then in with its registration — and back to
+            // where it was when the registration is refused
+            System.IO.File.Move(sourcePath, tmp);
             try
             {
-                if (move && Path.GetPathRoot(sourcePath) == Path.GetPathRoot(Path.GetFullPath(Dir)))
-                {
-                    System.IO.File.Move(sourcePath, tmp);
-                    sha = await Hash(tmp, ct);
-                }
-                else
-                {
-                    await using (var src = System.IO.File.OpenRead(sourcePath))
-                        sha = await CopyHashing(src, tmp, ct);
-                    if (move) System.IO.File.Delete(sourcePath);
-                }
-                System.IO.File.Move(tmp, target);
+                var sha = await Hash(tmp, ct);
+                return await AddMovedIn(tmp, target, () => Add(fileName, info, import, "cli", sha), ct);
             }
-            finally { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); }
+            catch
+            {
+                try { System.IO.File.Move(tmp, sourcePath); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log?.LogWarning(e, "model {File} not moved back", sourcePath); }
+                throw;
+            }
         }
-        return await Change(() => Add(fileName, info, import, "cli", sha), ct);
+        try
+        {
+            string sha;
+            await using (var src = System.IO.File.OpenRead(sourcePath))
+                sha = await CopyHashing(src, tmp, ct);
+            var entry = await AddMovedIn(tmp, target, () => Add(fileName, info, import, "cli", sha), ct);
+            // the copy is registered: only now may the original go
+            if (move)
+                try { System.IO.File.Delete(sourcePath); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log?.LogWarning(e, "imported model {File} not deleted from its old place", sourcePath); }
+            return entry;
+        }
+        finally { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); }
     }
 
     /// <summary>Saves an uploaded model (streamed, hashed on the way) into the models folder and registers it.</summary>
@@ -483,10 +498,30 @@ public sealed partial class ModelRegistry
         {
             var sha = await CopyHashing(content, tmp, ct);
             var info = ReadGguf(tmp);
-            System.IO.File.Move(tmp, target);
-            return await Change(() => Add(fileName, info, import, "upload", sha), ct);
+            return await AddMovedIn(tmp, target, () => Add(fileName, info, import, "upload", sha), ct);
         }
         finally { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); }
+    }
+
+    /// <summary>Moves a new model file to its place in the folder and registers it, as one change under the registry's
+    /// lock: when the registration is refused (role, name, an embedding model as a chat model…) or cannot be saved, the
+    /// file goes back where it came from — no unlisted file is left to block a retry ("a file with this name exists")
+    /// or to be registered with guessed values at the next start.</summary>
+    private Task<ModelEntry> AddMovedIn(string from, string target, Func<ModelEntry> register, CancellationToken ct)
+    {
+        var moved = false;
+        return Change(() =>
+        {
+            try { System.IO.File.Move(from, target); }
+            catch (IOException) when (System.IO.File.Exists(target)) { throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست."); }
+            moved = true;
+            return register();
+        }, ct, undo: () =>
+        {
+            if (!moved) return;
+            try { System.IO.File.Move(target, from); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log?.LogWarning(e, "refused model {File} not moved back", target); }
+        });
     }
 
     private static GgufInfo ReadGguf(string path)

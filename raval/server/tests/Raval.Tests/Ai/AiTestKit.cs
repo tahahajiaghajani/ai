@@ -483,9 +483,12 @@ public static class GgufFiles
 /// immutable flag for root (who ignores folder permissions). Null when this machine offers none of these.</summary>
 public static class Undeletable
 {
-    public static IDisposable? Hold(string path)
+    public static IDisposable? Hold(string path) =>
+        OperatingSystem.IsWindows() ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read) : HoldOnUnix(path);
+
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private static IDisposable? HoldOnUnix(string path)
     {
-        if (OperatingSystem.IsWindows()) return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         var dir = Path.GetDirectoryName(path)!;
         var mode = File.GetUnixFileMode(dir);
         File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);

@@ -347,6 +347,48 @@ public class ModelRegistryTests : IDisposable
     }
 
     [Fact]
+    public async Task RefusedUploadLeavesNoFileBehind()
+    {
+        var bert = Model("bert");
+        // an embedding model uploaded as a chat model: refused once the whole file is in
+        var e = await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(bert), "bge-m3-Q8_0.gguf",
+            new ModelImport(null, null, ModelRoles.Chat, null, null, null, null, null), bert.Length));
+        Assert.Equal(400, e.Status);
+        Assert.False(File.Exists(Path.Combine(_options.ModelsDir, "bge-m3-Q8_0.gguf")));
+        Assert.Empty(_registry.UnlistedFiles());
+        // the retry with the right role is not "a file with this name exists"
+        var entry = await _registry.SaveUpload(new MemoryStream(bert), "bge-m3-Q8_0.gguf", new ModelImport(null, null, ModelRoles.Embed, null, null, null, null, null), bert.Length);
+        Assert.Equal(ModelRoles.Embed, entry.Role);
+        // an API client's unknown role or bad name: refused, nothing left either
+        await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(Model()), "x.gguf", new ModelImport(null, null, "foo", null, null, null, null, null), null));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(Model()), "y.gguf", new ModelImport("Bad Name!", null, null, null, null, null, null, null), null));
+        // registered but models.json cannot be written: the file does not stay behind unlisted either
+        Directory.CreateDirectory(_registry.ManifestPath + ".tmp");
+        await Assert.ThrowsAnyAsync<Exception>(() => _registry.SaveUpload(new MemoryStream(Model()), "z.gguf", new ModelImport(null, null, null, null, null, null, null, null), null));
+        Directory.Delete(_registry.ManifestPath + ".tmp");
+        Assert.Equal(["bge-m3-Q8_0.gguf"], Directory.GetFiles(_options.ModelsDir, "*.gguf").Select(Path.GetFileName));
+        Assert.Empty(Directory.GetFiles(_options.ModelsDir, "*.part"));
+        Assert.Single(await _registry.List());
+    }
+
+    [Fact]
+    public async Task RefusedCliImportKeepsTheSourceFile()
+    {
+        var source = Path.Combine(_dir, "downloads", "bge-m3.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        File.WriteAllBytes(source, Model("bert"));
+        var chat = new ModelImport(null, null, ModelRoles.Chat, null, null, null, null, null);
+        await Assert.ThrowsAsync<ApiException>(() => _registry.ImportFile(source, chat, move: true));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.ImportFile(source, chat, move: false));
+        Assert.True(File.Exists(source)); // `raval models import --move` refused: the file is where it was
+        Assert.False(File.Exists(Path.Combine(_options.ModelsDir, "bge-m3.gguf")));
+        var entry = await _registry.ImportFile(source, new ModelImport(null, null, ModelRoles.Embed, null, null, null, null, null), move: true);
+        Assert.Equal(ModelRoles.Embed, entry.Role);
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(Path.Combine(_options.ModelsDir, "bge-m3.gguf")));
+    }
+
+    [Fact]
     public async Task FailedFileDeleteKeepsTheModelListed()
     {
         var path = Path.Combine(_options.ModelsDir, "locked", "m.gguf");
