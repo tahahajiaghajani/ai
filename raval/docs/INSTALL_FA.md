@@ -240,7 +240,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 
 | مورد | مقدار |
 |---|---|
-| سرویس پایگاه داده | `RavalDB` — حساب `NT SERVICE\RavalDB`، شروع خودکار، `pg_ctl runservice`؛ اگر PostgreSQL ناگهان متوقف شود، سرویس `Raval` خود را با خطا پایان می‌دهد تا ویندوز هر دو را دوباره راه‌اندازی کند (`pg_ctl` توقف PostgreSQL را خطا گزارش نمی‌کند) |
+| سرویس پایگاه داده | `RavalDB` — حساب `NT SERVICE\RavalDB`، شروع خودکار، `raval.exe db-service`: PostgreSQL را در یک Job Object اجرا می‌کند که همهٔ پردازه‌های آن را همراه سرویس می‌بندد و پیش از هر شروع، پردازه‌های `postgres.exe` باقی‌ماندهٔ همین نصب را می‌بندد. اگر PostgreSQL ناگهان متوقف شود، باقی‌ماندهٔ آن بسته می‌شود و سرویس با کد خطا متوقف می‌شود تا بازیابی سرویس ویندوز آن را پس از ۵ و ۱۵ ثانیه و سپس هر دقیقه دوباره راه‌اندازی کند؛ سرویس `Raval` در این مدت کار می‌کند و دوباره وصل می‌شود. گزارش آن: `<data>\db\log\db-service.log` و Event Viewer (منبع `RavalDB`) |
 | سرویس برنامه | `Raval` — حساب `NT SERVICE\Raval`، شروع خودکار با تأخیر، وابسته به `RavalDB`، راه‌اندازی دوبارهٔ خودکار پس از خطا |
 | HTTPS | 443 (یا 8443، 9443 و ...) — قاعدهٔ دیوارهٔ آتش «Raval web server» |
 | HTTP | 80 (یا 8080، 8081 و ...) — فقط هدایت به HTTPS |
@@ -259,7 +259,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 |---|---|
 | نصب با کد `10` تمام شد | `<data>\logs\setup-error.txt` و `setup.log` را بخوانید، علت را رفع و `raval setup` را دوباره اجرا کنید. |
 | «port ... is already in use» | درگاهی که صریحاً داده شده اشغال است؛ برنامهٔ اشغال‌کننده را پیدا کنید (`netstat -ano \| findstr :443`) یا `auto` بدهید. |
-| سرویس `RavalDB` اجرا نمی‌شود | آخرین فایل `<data>\db\log\postgresql-*.log` و Event Viewer (Application، منبع PostgreSQL). کمبود فضای دیسک، ضدویروس و تغییر دستی `raval-local.conf` شایع‌ترین علت‌ها هستند. |
+| سرویس `RavalDB` اجرا نمی‌شود | `<data>\db\log\db-service.log` (چرا سرویس متوقف شد و پیام‌های آغاز PostgreSQL)، آخرین فایل `<data>\db\log\postgresql-*.log` و Event Viewer (Application، منبع `RavalDB`). کمبود فضای دیسک، ضدویروس و تغییر دستی `raval-local.conf` شایع‌ترین علت‌ها هستند. `raval service restart` پردازه‌های باقی‌ماندهٔ PostgreSQL این نصب را هم می‌بندد. |
 | سرویس `Raval` اجرا نمی‌شود | `<data>\logs\raval-<تاریخ>.log` و Event Viewer؛ `raval status`. |
 | پوشهٔ داده‌ها جابه‌جا شده یا حرف درایوش عوض شده | `raval setup --data-dir E:\RavalData` (یا نصب‌کننده با `/DATADIR`) را اجرا کنید: پایگاه داده (`db`) همراه پوشه پیدا و سرویس‌ها به آن متصل می‌شوند. اگر پوشهٔ `db` همراهش نباشد، setup متوقف می‌شود و هرگز پایگاه دادهٔ خالی به جای آن نمی‌سازد. |
 | «marked for deletion» هنگام نصب دوباره | پنجرهٔ Services (services.msc) را ببندید یا سرور را دوباره راه‌اندازی کنید و دوباره نصب کنید. |
