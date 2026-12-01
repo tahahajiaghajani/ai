@@ -8,6 +8,10 @@ export default defineConfig({
   plugins: [react()],
   resolve: { alias: { "@": path.resolve(__dirname, "src") } },
   base: "/",
+  // inline (no plugins): otherwise Vite searches the parent folders for a postcss.config.*, and on Windows the search
+  // does not stop at this project (D:/… vs D:\… paths) — it reaches the repository root and loads Task Flow's
+  // Tailwind config, which fails the build
+  css: { postcss: { plugins: [] } },
   build: {
     outDir: "dist",
     emptyOutDir: true,
