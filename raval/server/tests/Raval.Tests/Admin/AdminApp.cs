@@ -443,15 +443,23 @@ public sealed class FakeSmsGateway : IAsyncDisposable
         using (client)
         {
             var stream = client.GetStream();
-            var reader = new StreamReader(stream, Encoding.UTF8);
-            var requestLine = await reader.ReadLineAsync() ?? "";
+            // the head up to the blank line, then exactly Content-Length bytes (a Persian body is multi-byte UTF-8)
+            var received = new List<byte>();
+            var one = new byte[1];
+            while (!(received.Count >= 4 && received[^4] == '\r' && received[^3] == '\n' && received[^2] == '\r' && received[^1] == '\n'))
+            {
+                if (await stream.ReadAsync(one) == 0) break;
+                received.Add(one[0]);
+            }
+            var lines = Encoding.ASCII.GetString([.. received]).Split("\r\n");
+            var requestLine = lines[0];
             var length = 0;
-            while (await reader.ReadLineAsync() is { Length: > 0 } h)
+            foreach (var h in lines.Skip(1))
                 if (h.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) length = int.Parse(h[15..].Trim());
-            var body = new char[length];
+            var body = new byte[length];
             var read = 0;
-            while (read < length) { var n = await reader.ReadAsync(body, read, length - read); if (n == 0) break; read += n; }
-            Requests.Enqueue((requestLine, new string(body, 0, read)));
+            while (read < length) { var n = await stream.ReadAsync(body.AsMemory(read, length - read)); if (n == 0) break; read += n; }
+            Requests.Enqueue((requestLine, Encoding.UTF8.GetString(body, 0, read)));
             var bytes = Encoding.UTF8.GetBytes(Answer);
             var head = $"HTTP/1.1 {StatusCode} X\r\nContent-Type: text/plain\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
             await stream.WriteAsync(Encoding.ASCII.GetBytes(head));

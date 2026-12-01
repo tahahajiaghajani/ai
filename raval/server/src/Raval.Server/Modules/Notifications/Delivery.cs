@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using MailKit;
 using MailKit.Net.Smtp;
 using MailKit.Security;
@@ -91,14 +92,21 @@ public sealed class MailKitEmailSender : IEmailSender
 }
 
 /// <summary>SMS through the bank's HTTP gateway (GET or POST template).</summary>
-public sealed class HttpSmsSender(IHttpClientFactory http) : ISmsSender
+public sealed partial class HttpSmsSender(IHttpClientFactory http) : ISmsSender
 {
+    [GeneratedRegex(@"\{(mobile|text|apikey)\}")] private static partial Regex Placeholder();
+
+    /// <summary>
+    /// Fills {mobile}, {text} and {apikey} in one pass over the template: an inserted value is never scanned again,
+    /// so a message that contains "{apikey}" (a title someone typed) does not receive the gateway's secret.
+    /// </summary>
+    public static string Fill(string template, string mobile, string text, string? apiKey, Func<string, string> escape) =>
+        Placeholder().Replace(template, m => escape(m.Groups[1].Value switch { "mobile" => mobile, "text" => text, _ => apiKey ?? "" }));
+
     public async Task Send(NotificationSettings s, NotificationDeliverySettings d, string mobile, string text, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(s.SmsUrlTemplate)) throw new DeliveryException("نشانی درگاه پیامک تنظیم نشده است.", true);
-        string Url(string template) => template.Replace("{mobile}", Uri.EscapeDataString(mobile)).Replace("{text}", Uri.EscapeDataString(text))
-            .Replace("{apikey}", Uri.EscapeDataString(s.SmsApiKey ?? ""));
-        var url = Url(s.SmsUrlTemplate.Trim());
+        var url = Fill(s.SmsUrlTemplate.Trim(), mobile, text, s.SmsApiKey, Uri.EscapeDataString);
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             throw new DeliveryException("نشانی درگاه پیامک درست نیست.", true);
         using var req = new HttpRequestMessage(s.SmsMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) ? HttpMethod.Post : HttpMethod.Get, uri);
@@ -108,7 +116,7 @@ public sealed class HttpSmsSender(IHttpClientFactory http) : ISmsSender
             string Esc(string v) => json ? JsonEncodedText.Encode(v, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString() : Uri.EscapeDataString(v);
             var body = string.IsNullOrWhiteSpace(d.SmsBodyTemplate)
                 ? json ? $"{{\"mobile\":\"{Esc(mobile)}\",\"text\":\"{Esc(text)}\"}}" : $"mobile={Esc(mobile)}&text={Esc(text)}"
-                : d.SmsBodyTemplate.Replace("{mobile}", Esc(mobile)).Replace("{text}", Esc(text)).Replace("{apikey}", Esc(s.SmsApiKey ?? ""));
+                : Fill(d.SmsBodyTemplate, mobile, text, s.SmsApiKey, Esc);
             req.Content = new StringContent(body, Encoding.UTF8, json ? "application/json" : "application/x-www-form-urlencoded");
         }
         if (!string.IsNullOrWhiteSpace(d.SmsApiKeyHeader) && !string.IsNullOrEmpty(s.SmsApiKey))

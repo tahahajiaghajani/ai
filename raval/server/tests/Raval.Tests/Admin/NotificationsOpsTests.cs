@@ -268,3 +268,34 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Contains(after, i => i!.Str("jalali") == "1406/07/01" && i!.Str("kind") == "organizational");
     }
 }
+
+public class SmsGatewayTests
+{
+    private sealed class DirectHttp : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new HttpClientHandler { UseProxy = false });
+    }
+
+    [Fact]
+    public async Task PlaceholdersInsideTheMessageStayText()
+    {
+        await using var gateway = new FakeSmsGateway();
+        var sender = new HttpSmsSender(new DirectHttp());
+        var s = new NotificationSettings { SmsUrlTemplate = $"http://127.0.0.1:{gateway.Port}/send?k={{apikey}}&note={{text}}", SmsMethod = "POST", SmsApiKey = "gw-secret" };
+        var d = new NotificationDeliverySettings
+        {
+            SmsContentType = "application/json",
+            SmsBodyTemplate = """{"user":"raval","pass":"{apikey}","to":"{mobile}","msg":"{text}"}""",
+        };
+        // a title typed by a user, e.g. a report schedule called "{apikey}"
+        await sender.Send(s, d, "09120000000", "روال: گزارش {apikey} برای {mobile}", default);
+        Assert.True(gateway.Requests.TryDequeue(out var request));
+        var body = JsonNode.Parse(request.Body)!;
+        Assert.Equal("gw-secret", body["pass"]!.GetValue<string>());
+        Assert.Equal("09120000000", body["to"]!.GetValue<string>());
+        Assert.Equal("روال: گزارش {apikey} برای {mobile}", body["msg"]!.GetValue<string>());
+        Assert.Single(request.Body.Split("gw-secret").Skip(1));
+        Assert.Contains("k=gw-secret", request.RequestLine);
+        Assert.DoesNotContain("gw-secret", request.RequestLine.Split("note=")[1]);
+    }
+}
