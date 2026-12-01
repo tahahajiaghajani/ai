@@ -215,7 +215,7 @@ internal static class RestoreCommand
             {
                 appWasRunning = WinServices.Status(names.AppService) == System.ServiceProcess.ServiceControllerStatus.Running;
                 WinServices.Stop(names.AppService, log, TimeSpan.FromMinutes(2));
-                if (WinServices.Exists(names.DbService)) WinServices.Start(names.DbService, log, TimeSpan.FromMinutes(5));
+                if (WinServices.Exists(names.DbService)) WinServices.Start(names.DbService, log, DbServicePlan.StartWait);
             }
             var (user, password, superuser) = Backups.Credentials(o);
             log.Secret(password);

@@ -209,20 +209,44 @@ internal static partial class PgServer
         return versions;
     }
 
-    /// <summary>The last lines of the newest PostgreSQL log file (&lt;cluster&gt;\log), for error messages.</summary>
+    /// <summary>For error messages: the last lines of the newest PostgreSQL log file (&lt;cluster&gt;\log) and of the
+    /// database service's own log there (db-service.log: why the service stopped, what PostgreSQL wrote before its
+    /// logging collector started).</summary>
     public static string? TailLog(string dataDir, int lines = 15)
+    {
+        var parts = new List<string>();
+        foreach (var file in new[] { NewestServerLog(dataDir), Path.Combine(dataDir, "log", DbServicePlan.LogFile) })
+        {
+            if (file is null || !File.Exists(file)) continue;
+            try { parts.Add($"{file}:{Environment.NewLine}{string.Join(Environment.NewLine, TailFile(file, lines))}"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* not readable by this account */ }
+        }
+        return parts.Count == 0 ? null : string.Join(Environment.NewLine, parts);
+    }
+
+    /// <summary>The newest log file PostgreSQL wrote in &lt;cluster&gt;\log (not the database service's own).</summary>
+    public static string? NewestServerLog(string dataDir)
     {
         try
         {
-            var dir = Path.Combine(dataDir, "log");
-            if (!Directory.Exists(dir)) return null;
-            var newest = new DirectoryInfo(dir).GetFiles("*.log").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
-            if (newest is null) return null;
-            using var s = new FileStream(newest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var r = new StreamReader(s);
-            var all = r.ReadToEnd().Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.Length > 0).TakeLast(lines);
-            return $"{newest.FullName}:{Environment.NewLine}" + string.Join(Environment.NewLine, all);
+            var dir = new DirectoryInfo(Path.Combine(dataDir, "log"));
+            if (!dir.Exists) return null;
+            return dir.GetFiles("*.log").Where(f => !f.Name.Equals(DbServicePlan.LogFile, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault()?.FullName;
         }
-        catch { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>The last non-empty lines of a log file that may still be written to (only its last 64 KB are read).</summary>
+    public static List<string> TailFile(string path, int lines)
+    {
+        const int window = 64 * 1024;
+        using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var cut = s.Length > window;
+        if (cut) s.Seek(-window, SeekOrigin.End);
+        using var r = new StreamReader(s, Encoding.UTF8);
+        var all = r.ReadToEnd().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        if (cut && all.Count > 0) all.RemoveAt(0); // the window starts inside a line
+        return [.. all.Where(l => l.Trim().Length > 0).TakeLast(lines)];
     }
 }

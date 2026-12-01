@@ -1,47 +1,64 @@
-using System.Diagnostics;
-using System.Globalization;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.ServiceProcess;
-using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace Raval.App.Install;
 
+/// <summary>A look at a service: its state, or why there is none (<see cref="Missing"/>: it does not exist).</summary>
+internal readonly record struct ServiceLook(ServiceControllerStatus? Status, int Error, string? Reason, int ProcessId)
+{
+    /// <summary>ERROR_SERVICE_DOES_NOT_EXIST: the only error that means there is no such service.</summary>
+    public bool Missing => Error == 1060;
+}
+
+/// <summary>What asking the service control manager to start a service gave.</summary>
+internal enum StartRequest { Sent, AlreadyRunning, Missing, NoRight, Refused }
+
 /// <summary>Windows services of an installation: created and configured with sc.exe (virtual account, start mode,
 /// dependency, recovery), started and stopped through the service control manager.</summary>
 [SupportedOSPlatform("windows")]
-internal static partial class WinServices
+internal static class WinServices
 {
     private static string Sc => Path.Combine(Environment.SystemDirectory, "sc.exe");
 
-    public static bool Exists(string name)
+    /// <summary>The service's state through the service control manager, with the exact error when it cannot be read
+    /// (ServiceController reports every failure as "no such service" and throws a bare Win32Exception for others).</summary>
+    public static ServiceLook Look(string name)
     {
-        try
+        using var scm = new SafeScHandle(Win32.OpenSCManagerW(null, null, Win32.SC_MANAGER_CONNECT));
+        if (scm.IsInvalid) return Failed("the service control manager cannot be opened");
+        using var service = new SafeScHandle(Win32.OpenServiceW(scm, name, Win32.SERVICE_QUERY_STATUS));
+        if (service.IsInvalid) return Failed($"service {name} cannot be opened");
+        if (!Win32.QueryServiceStatusEx(service, Win32.SC_STATUS_PROCESS_INFO, out var status, Marshal.SizeOf<Win32.SERVICE_STATUS_PROCESS>(), out _))
+            return Failed($"the state of service {name} cannot be read");
+        return new ServiceLook((ServiceControllerStatus)status.dwCurrentState, 0, null, status.dwProcessId);
+
+        static ServiceLook Failed(string what)
         {
-            using var sc = new ServiceController(name);
-            _ = sc.Status;
-            return true;
+            var error = Marshal.GetLastPInvokeError();
+            return new ServiceLook(null, error, $"{what}: {new Win32Exception(error).Message}", 0);
         }
-        catch (InvalidOperationException) { return false; }
     }
 
-    public static ServiceControllerStatus? Status(string name)
-    {
-        try
-        {
-            using var sc = new ServiceController(name);
-            return sc.Status;
-        }
-        catch (InvalidOperationException) { return null; }
-    }
+    public static bool Exists(string name) => !Look(name).Missing;
+
+    /// <summary>The service's state, null when it does not exist or cannot be read.</summary>
+    public static ServiceControllerStatus? Status(string name) => Look(name).Status;
 
     /// <summary>The account a service runs as (e.g. NT SERVICE\Raval).</summary>
-    public static string? Account(string name)
+    public static string? Account(string name) => ServiceValue(name, "ObjectName");
+
+    /// <summary>The command line the service runs (binPath).</summary>
+    public static string? BinPath(string name) => ServiceValue(name, "ImagePath");
+
+    private static string? ServiceValue(string name, string value)
     {
         try
         {
             using var k = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}");
-            return k?.GetValue("ObjectName") as string;
+            return k?.GetValue(value) as string;
         }
         catch { return null; }
     }
@@ -57,31 +74,87 @@ internal static partial class WinServices
             using var k = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}");
             return k?.GetValue("DelayedAutostart") is int d && d == 1 ? "delayed-auto" : "auto";
         }
-        catch (InvalidOperationException) { return null; }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception) { return null; }
     }
 
-    [GeneratedRegex(@"^\s*PID\s*:\s*(\d+)", RegexOptions.Multiline)]
-    private static partial Regex PidLine();
-
-    public static int Pid(string name)
+    /// <summary>Whether this account may start the service (OpenService with SERVICE_START); null when that cannot be
+    /// told (no such service, or the service control manager cannot be reached).</summary>
+    public static bool? CanStart(string name)
     {
-        var r = Proc.Run(Sc, ["queryex", name], null, new ProcOptions { Check = false, Timeout = TimeSpan.FromSeconds(30) });
-        var m = PidLine().Match(r.Output);
-        return m.Success ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+        using var scm = new SafeScHandle(Win32.OpenSCManagerW(null, null, Win32.SC_MANAGER_CONNECT));
+        if (scm.IsInvalid) return null;
+        using var service = new SafeScHandle(Win32.OpenServiceW(scm, name, Win32.SERVICE_START));
+        if (!service.IsInvalid) return true;
+        return Marshal.GetLastPInvokeError() == Win32.ERROR_ACCESS_DENIED ? false : null;
     }
 
-    public static void Stop(string name, InstallLog log, TimeSpan timeout)
+    /// <summary>Asks the service control manager to start the service. Opening it with the start right and starting it
+    /// are told apart: only a denied OpenService means this account was not granted the right
+    /// (<see cref="StartRequest.NoRight"/>); StartService failing (even with "access denied", e.g. when Windows cannot
+    /// run its program) is <see cref="StartRequest.Refused"/>.</summary>
+    public static (StartRequest Result, string? Reason) RequestStart(string name)
     {
-        using var sc = new ServiceController(name);
-        try
+        using var scm = new SafeScHandle(Win32.OpenSCManagerW(null, null, Win32.SC_MANAGER_CONNECT));
+        if (scm.IsInvalid) return (StartRequest.Refused, "the service control manager cannot be opened: " + LastError());
+        using var service = new SafeScHandle(Win32.OpenServiceW(scm, name, Win32.SERVICE_START | Win32.SERVICE_QUERY_STATUS));
+        if (service.IsInvalid)
         {
-            sc.Refresh();
-            if (sc.Status == ServiceControllerStatus.Stopped) return;
+            var error = Marshal.GetLastPInvokeError();
+            var reason = new Win32Exception(error).Message;
+            return error switch
+            {
+                Win32.ERROR_SERVICE_DOES_NOT_EXIST => (StartRequest.Missing, reason),
+                Win32.ERROR_ACCESS_DENIED => (StartRequest.NoRight, reason),
+                _ => (StartRequest.Refused, $"service {name} cannot be opened: {reason}"),
+            };
         }
-        catch (InvalidOperationException) { return; }
+        if (Win32.StartServiceW(service, 0, IntPtr.Zero)) return (StartRequest.Sent, null);
+        var startError = Marshal.GetLastPInvokeError();
+        return startError == Win32.ERROR_SERVICE_ALREADY_RUNNING
+            ? (StartRequest.AlreadyRunning, null)
+            : (StartRequest.Refused, $"Windows did not start {name}: {new Win32Exception(startError).Message} (error {startError})");
+    }
+
+    private static string LastError() => new Win32Exception(Marshal.GetLastPInvokeError()).Message;
+
+    public static int Pid(string name) => Look(name).ProcessId;
+
+    /// <summary>Stops the service and waits for it. A service that is still starting cannot receive a stop (the service
+    /// control manager refuses it while it is "start pending", and RavalDB stays there for a whole crash recovery):
+    /// that start is waited for first, up to <paramref name="startPendingWait"/> (default 10 minutes). After
+    /// <paramref name="timeout"/> the service's process tree is ended.</summary>
+    public static void Stop(string name, InstallLog log, TimeSpan timeout, TimeSpan? startPendingWait = null)
+    {
+        var look = Look(name);
+        if (look.Missing || look.Status is ServiceControllerStatus.Stopped) return;
+        if (look.Status is null)
+        {
+            log.Warn($"service {name} is not stopped: {look.Reason}");
+            return;
+        }
         log.Info($"stopping service {name}");
-        try { if (sc.Status != ServiceControllerStatus.StopPending) sc.Stop(); }
-        catch (InvalidOperationException e) { log.Warn($"{name} did not accept the stop request: {e.Message}"); }
+        if (look.Status == ServiceControllerStatus.StartPending)
+        {
+            var limit = startPendingWait ?? TimeSpan.FromMinutes(10);
+            log.Info($"{name} is still starting: waiting up to {limit.TotalMinutes:0} min until it runs (a starting service cannot be stopped)");
+            var until = DateTime.UtcNow + limit;
+            while (look.Status == ServiceControllerStatus.StartPending && DateTime.UtcNow < until)
+            {
+                Thread.Sleep(1000);
+                look = Look(name);
+            }
+            if (look.Status is null or ServiceControllerStatus.Stopped)
+            {
+                log.Info($"service {name} stopped");
+                return;
+            }
+        }
+        using var sc = new ServiceController(name);
+        try { if (look.Status != ServiceControllerStatus.StopPending) sc.Stop(); }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception)
+        {
+            log.Warn($"{name} did not accept the stop request: {e.InnerException?.Message ?? e.Message}");
+        }
         try { sc.WaitForStatus(ServiceControllerStatus.Stopped, timeout); }
         catch (System.ServiceProcess.TimeoutException)
         {
@@ -89,7 +162,7 @@ internal static partial class WinServices
             log.Warn($"service {name} did not stop within {timeout.TotalSeconds:0} s" + (pid > 0 ? $": ending its process {pid}" : ""));
             if (pid > 0)
             {
-                try { Process.GetProcessById(pid).Kill(entireProcessTree: true); } catch { /* exited meanwhile */ }
+                try { System.Diagnostics.Process.GetProcessById(pid).Kill(entireProcessTree: true); } catch { /* exited meanwhile */ }
             }
             sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(60));
         }
@@ -99,34 +172,38 @@ internal static partial class WinServices
     /// <summary>Starts the service and waits until it runs; a service that stops again fails with <paramref name="diagnose"/>'s text.</summary>
     public static void Start(string name, InstallLog log, TimeSpan timeout, Func<string?>? diagnose = null)
     {
-        using var sc = new ServiceController(name);
-        sc.Refresh();
-        if (sc.Status == ServiceControllerStatus.Running) return;
+        var look = Look(name);
+        if (look.Status == ServiceControllerStatus.Running) return;
         log.Info($"starting service {name}");
-        try
+        if (look.Status == ServiceControllerStatus.StopPending)
         {
-            if (sc.Status == ServiceControllerStatus.StopPending) sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(60));
-            if (sc.Status != ServiceControllerStatus.StartPending) sc.Start();
+            var until = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+            while (look.Status == ServiceControllerStatus.StopPending && DateTime.UtcNow < until)
+            {
+                Thread.Sleep(1000);
+                look = Look(name);
+            }
         }
-        catch (InvalidOperationException e)
+        if (look.Status != ServiceControllerStatus.StartPending)
         {
-            var reason = e.InnerException?.Message ?? e.Message;
-            throw new SetupException($"service {name} could not be started: {reason}" + Suffix(diagnose));
+            var (result, reason) = RequestStart(name);
+            if (result is StartRequest.Missing or StartRequest.NoRight or StartRequest.Refused)
+                throw new SetupException($"service {name} could not be started: {reason}" + Suffix(diagnose));
         }
         var started = DateTime.UtcNow;
         while (DateTime.UtcNow - started < timeout)
         {
             Thread.Sleep(1000);
-            sc.Refresh();
-            if (sc.Status == ServiceControllerStatus.Running)
+            look = Look(name);
+            if (look.Status == ServiceControllerStatus.Running)
             {
                 log.Info($"service {name} is running");
                 return;
             }
             // a few seconds of grace: right after the request the state may still read "stopped"
-            if (sc.Status == ServiceControllerStatus.Stopped && DateTime.UtcNow - started > TimeSpan.FromSeconds(5)) break;
+            if (look.Status == ServiceControllerStatus.Stopped && DateTime.UtcNow - started > TimeSpan.FromSeconds(5)) break;
         }
-        throw new SetupException($"service {name} did not start (state: {sc.Status})" + Suffix(diagnose));
+        throw new SetupException($"service {name} did not start (state: {look.Status?.ToString() ?? look.Reason})" + Suffix(diagnose));
     }
 
     private static string Suffix(Func<string?>? diagnose)
@@ -136,23 +213,12 @@ internal static partial class WinServices
     }
 
     /// <summary>Creates the service, or updates an existing one in place (never deleted and recreated: a deletion
-    /// stays pending while any program holds a handle to it).</summary>
+    /// stays pending while any program holds a handle to it) - also one pg_ctl register created.</summary>
     public static void CreateOrUpdate(string name, string binPath, string account, bool delayedStart, string? dependsOn, string displayName, string description, InstallLog log)
     {
         var exists = Exists(name);
         var args = new List<string> { exists ? "config" : "create", name, "binPath=", binPath, "start=", delayedStart ? "delayed-auto" : "auto", "obj=", account, "DisplayName=", displayName };
         if (dependsOn is not null) args.AddRange(["depend=", dependsOn]);
-        Proc.Run(Sc, args, log);
-        Describe(name, displayName, description, log);
-        SetRecovery(name, log);
-    }
-
-    /// <summary>A service registered by another tool (pg_ctl register): account, start mode, names and recovery; with
-    /// <paramref name="binPath"/> its command line too (an upgrade into another program folder).</summary>
-    public static void Configure(string name, string? binPath, string account, string displayName, string description, InstallLog log)
-    {
-        var args = new List<string> { "config", name, "start=", "auto", "obj=", account, "DisplayName=", displayName };
-        if (binPath is not null) args.AddRange(["binPath=", binPath]);
         Proc.Run(Sc, args, log);
         Describe(name, displayName, description, log);
         SetRecovery(name, log);
@@ -165,18 +231,21 @@ internal static partial class WinServices
         Proc.Run(Sc, ["sidtype", name, "unrestricted"], log, new ProcOptions { Quiet = true, Check = false });
     }
 
-    /// <summary>Restart after 5 s, 15 s and 60 s; the failure count resets after a day; also when the service stops with an
-    /// error code. RavalDB's pg_ctl reports exit code 0 even when PostgreSQL ends, so its actions only cover pg_ctl itself
-    /// crashing: Raval's <see cref="DatabaseServiceWatch"/> ends Raval as failed instead, and Raval's restart starts RavalDB.</summary>
+    /// <summary>Restart after 5 s, 15 s and 60 s (then every 60 s); the failure count resets after a day. failureflag 1
+    /// applies them also when the service stops itself with an error code: RavalDB (raval.exe db-service) does that when
+    /// PostgreSQL ends on its own, Raval when it ends as failed.</summary>
     public static void SetRecovery(string name, InstallLog log)
     {
         Proc.Run(Sc, ["failure", name, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/60000"], log, new ProcOptions { Quiet = true });
-        Proc.Run(Sc, ["failureflag", name, "1"], log, new ProcOptions { Quiet = true, Check = false });
+        var flag = Proc.Run(Sc, ["failureflag", name, "1"], log, new ProcOptions { Quiet = true, Check = false });
+        if (flag.ExitCode != 0)
+            log.Warn($"the recovery actions of {name} apply only when its process crashes (sc failureflag exited with code {flag.ExitCode}: {flag.Tail(3)})");
     }
 
     /// <summary>Lets the account with service SID <paramref name="sid"/> query and start service <paramref name="name"/>:
-    /// Raval (NT SERVICE\Raval) starts RavalDB again when PostgreSQL ends, because pg_ctl then reports exit code 0 and
-    /// Windows' own recovery never applies (<see cref="DatabaseServiceWatch"/>). Idempotent.</summary>
+    /// Raval (NT SERVICE\Raval) starts RavalDB itself should it stay stopped although Windows' recovery should have
+    /// started it (<see cref="DatabaseServiceWatch"/>). Idempotent; a failure only warns (Raval then ends as failed
+    /// instead, so that Windows restarts both).</summary>
     public static void AllowStart(string name, string sid, InstallLog log)
     {
         var shown = Proc.Run(Sc, ["sdshow", name], null, new ProcOptions { Check = false, Timeout = TimeSpan.FromSeconds(30) });
@@ -184,23 +253,64 @@ internal static partial class WinServices
         var sddl = shown.Output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(l => l.Contains("D:", StringComparison.Ordinal) && l.Contains('('));
         if (shown.ExitCode != 0 || sddl is null)
         {
-            log.Warn($"the permissions of service {name} could not be read (sc sdshow, exit code {shown.ExitCode}): {name} is started again by Windows' recovery for the dependent service only");
+            log.Warn($"the permissions of service {name} could not be read (sc sdshow, exit code {shown.ExitCode}): {name} is started again by Windows' recovery only");
             return;
         }
         if (ServiceSddl.WithStart(sddl, sid) is not { } updated) return; // already granted
-        Proc.Run(Sc, ["sdset", name, updated], log, new ProcOptions { Quiet = true });
-        log.Info($"service {name} may be started by {sid} (the application service restarts it when PostgreSQL ends)");
+        var set = Proc.Run(Sc, ["sdset", name, updated], log, new ProcOptions { Quiet = true, Check = false });
+        if (set.ExitCode != 0)
+        {
+            log.Warn($"the permissions of service {name} could not be changed (sc sdset, exit code {set.ExitCode}: {set.Tail(3)}): {name} is started again by Windows' recovery only");
+            return;
+        }
+        log.Info($"service {name} may be started by {sid} (the application service starts it should Windows' recovery not)");
     }
 
-    public static void Delete(string name, InstallLog log)
+    public static void Delete(string name, InstallLog log, TimeSpan? stopTimeout = null)
     {
         if (!Exists(name)) return;
-        Stop(name, log, TimeSpan.FromSeconds(120));
+        Stop(name, log, stopTimeout ?? TimeSpan.FromSeconds(120));
         Proc.Run(Sc, ["delete", name], log, new ProcOptions { OkCodes = [0, 1060, 1072] });
         var until = DateTime.UtcNow.AddSeconds(30);
         while (Exists(name) && DateTime.UtcNow < until) Thread.Sleep(500);
         if (Exists(name)) log.Warn($"service {name} is marked for deletion: it disappears once the Services console (or another program holding it) is closed, or after a restart");
         else log.Info($"service {name} removed");
+    }
+}
+
+/// <summary>An event source of the Application log: RavalDB's events show their text through PostgreSQL's message file
+/// (pgevent.dll: event 0 is "%1"), so they need no message DLL of their own.</summary>
+[SupportedOSPlatform("windows")]
+internal static class WinEventLog
+{
+    private const string Key = @"SYSTEM\CurrentControlSet\Services\EventLog\Application";
+
+    public static void Register(string source, string? messageFile, InstallLog log)
+    {
+        if (messageFile is null || !File.Exists(messageFile))
+        {
+            log.Info($"no PostgreSQL message file (pgevent.dll): events of {source} show with Windows' \"description cannot be found\" note");
+            return;
+        }
+        try
+        {
+            using var k = Registry.LocalMachine.CreateSubKey($@"{Key}\{source}", writable: true);
+            k.SetValue("EventMessageFile", messageFile, RegistryValueKind.ExpandString);
+            k.SetValue("TypesSupported", 7, RegistryValueKind.DWord);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+        {
+            log.Warn($"event log source {source} not registered ({e.Message}): its events show without their text formatting");
+        }
+    }
+
+    public static void Remove(string source, InstallLog log)
+    {
+        try { Registry.LocalMachine.DeleteSubKeyTree($@"{Key}\{source}", throwOnMissingSubKey: false); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+        {
+            log.Warn($"event log source {source} not removed: {e.Message}");
+        }
     }
 }
 

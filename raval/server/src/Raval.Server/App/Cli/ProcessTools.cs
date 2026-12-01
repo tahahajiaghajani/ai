@@ -7,39 +7,61 @@ namespace Raval.App.Install;
 internal static class ProcessTools
 {
     /// <summary>Processes whose program is raval.exe of <paramref name="installDir"/> or lies in its pgsql or llama folder
-    /// (never anything else, whatever folder the program was installed into).</summary>
+    /// (never anything else, whatever folder the program was installed into). On Windows the program path comes from
+    /// QueryFullProcessImageName, which also names a process that was created suspended and never ran (Process.MainModule
+    /// reads the loaded modules, which such a process does not have yet).</summary>
     public static List<(int Pid, string Path)> FromInstallation(string installDir, InstallNames names)
     {
-        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        var root = installDir.TrimEnd(Path.DirectorySeparatorChar);
-        string[] prefixes =
-        [
-            Path.Combine(root, names.PgsqlFolder) + Path.DirectorySeparatorChar,
-            Path.Combine(root, names.LlamaFolder) + Path.DirectorySeparatorChar,
-        ];
-        var exe = Path.Combine(root, OperatingSystem.IsWindows() ? "raval.exe" : "raval");
-        var self = Environment.ProcessId;
+        IEnumerable<ProcessImage> all = OperatingSystem.IsWindows() ? WinProcesses.Images() : UnixImages();
+        return Select(all, installDir, names, Environment.ProcessId, OperatingSystem.IsWindows());
+    }
+
+    /// <summary>The installation's processes among <paramref name="processes"/> (pure, tested): raval.exe of the program
+    /// folder, anything below its pgsql and llama folders; not <paramref name="self"/>.</summary>
+    internal static List<(int Pid, string Path)> Select(IEnumerable<ProcessImage> processes, string installDir, InstallNames names, int self, bool windows)
+    {
+        var cmp = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var sep = windows ? '\\' : '/';
+        string Norm(string p) => windows ? DbServicePlan.NormalizeWindowsPath(p) : p.TrimEnd('/');
+        var root = Norm(installDir);
+        string[] prefixes = [root + sep + names.PgsqlFolder + sep, root + sep + names.LlamaFolder + sep];
+        var exe = root + sep + (windows ? "raval.exe" : "raval");
         var list = new List<(int, string)>();
+        foreach (var p in processes)
+        {
+            if (p.Pid == self || p.Image is null) continue;
+            var path = Norm(p.Image);
+            if (path.Equals(exe, cmp) || prefixes.Any(x => path.StartsWith(x, cmp))) list.Add((p.Pid, path));
+        }
+        return list;
+    }
+
+    private static List<ProcessImage> UnixImages()
+    {
+        var list = new List<ProcessImage>();
         foreach (var p in Process.GetProcesses())
         {
             using (p)
             {
-                if (p.Id == self) continue;
-                try
-                {
-                    var path = p.MainModule?.FileName;
-                    if (path is not null && (path.Equals(exe, cmp) || prefixes.Any(x => path.StartsWith(x, cmp))))
-                        list.Add((p.Id, path));
-                }
-                catch { /* exited, or a protected process this account cannot inspect */ }
+                string? path = null;
+                try { path = p.MainModule?.FileName; }
+                catch { /* exited, or another account's process */ }
+                list.Add(new ProcessImage(p.Id, path));
             }
         }
         return list;
     }
 
     /// <summary>Waits until no process of the installation runs; with <paramref name="kill"/> the ones left after
-    /// <paramref name="wait"/> are ended.</summary>
+    /// <paramref name="wait"/> are ended. On Windows SeDebugPrivilege is enabled meanwhile: the processes of the services'
+    /// virtual accounts (PostgreSQL under NT SERVICE\RavalDB) grant administrators no access of their own.</summary>
     public static void WaitForInstallation(string installDir, InstallNames names, TimeSpan wait, InstallLog log, bool kill)
+    {
+        if (OperatingSystem.IsWindows()) WinProcesses.WithDebugPrivilege(() => WaitAndEnd(installDir, names, wait, log, kill), log.Info);
+        else WaitAndEnd(installDir, names, wait, log, kill);
+    }
+
+    private static bool WaitAndEnd(string installDir, InstallNames names, TimeSpan wait, InstallLog log, bool kill)
     {
         var until = DateTime.UtcNow + wait;
         var left = FromInstallation(installDir, names);
@@ -48,16 +70,20 @@ internal static class ProcessTools
             Thread.Sleep(500);
             left = FromInstallation(installDir, names);
         }
-        if (left.Count == 0) return;
-        var list = string.Join(", ", left.Select(p => $"{Path.GetFileName(p.Path)} ({p.Pid})"));
+        if (left.Count == 0) return true;
         if (!kill)
         {
-            log.Warn($"still running from {installDir}: {list}");
-            return;
+            log.Warn($"still running from {installDir}: {Describe(left)}");
+            return false;
         }
-        log.Warn($"ending processes still running from {installDir}: {list}");
+        log.Warn($"ending processes still running from {installDir}: {Describe(left)}");
         foreach (var (pid, _) in left)
         {
+            if (OperatingSystem.IsWindows())
+            {
+                if (WinProcesses.Terminate(pid, TimeSpan.FromSeconds(10)) is { } reason) log.Warn($"process {pid} could not be ended: {reason}");
+                continue;
+            }
             try
             {
                 using var p = Process.GetProcessById(pid);
@@ -66,5 +92,13 @@ internal static class ProcessTools
             }
             catch { /* exited meanwhile */ }
         }
+        var still = FromInstallation(installDir, names);
+        if (still.Count > 0) log.Warn($"still running from {installDir} after ending them: {Describe(still)}");
+        return still.Count == 0;
     }
+
+    private static string Describe(List<(int Pid, string Path)> list) =>
+        OperatingSystem.IsWindows()
+            ? string.Join("; ", list.Select(p => WinProcesses.Describe(p.Pid)))
+            : string.Join(", ", list.Select(p => $"{Path.GetFileName(p.Path)} ({p.Pid})"));
 }

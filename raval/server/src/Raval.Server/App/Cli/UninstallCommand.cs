@@ -52,11 +52,13 @@ internal static class UninstallCommand
             var installDir = InstallPaths.Normalize(Cli.Option(args, "--install-dir") ?? WinMachine.RegistryValue(names, "InstallDir") ?? AppContext.BaseDirectory);
             log.Step($"uninstall {names.Product}: program {installDir}, data {dataDir}");
             WinServices.Delete(names.AppService, log);
-            WinServices.Delete(names.DbService, log);
+            WinServices.Delete(names.DbService, log, DbServicePlan.StopWait);
+            WinEventLog.Remove(names.DbService, log);
             // a no-service installation: PostgreSQL started with pg_ctl
             var o = RavalConfig.Load(dataDir);
             if (o.Db.PgBinDir is { } bin && o.Db.PgDataDir is { } pgData && File.Exists(Path.Combine(pgData, "postmaster.pid")) && File.Exists(PgServer.Exe(bin, "pg_ctl")))
                 Proc.Run(PgServer.Exe(bin, "pg_ctl"), ["stop", "-D", pgData, "-m", "fast", "-w", "-t", "120"], log, new ProcOptions { Check = false });
+            // what is left of PostgreSQL (also a child that never ran) and llama.cpp, found by the path of its program
             ProcessTools.WaitForInstallation(installDir, names, TimeSpan.FromSeconds(20), log, kill: true);
             WinFirewall.Remove(names.FirewallRule, log);
             try
@@ -120,7 +122,8 @@ internal static class ServiceCommand
 {
     public const string Usage = """
         raval service start|stop|restart [--data-dir DIR]
-          Windows services: RavalDB then Raval (stop: the reverse, and processes left over from the program folder).
+          Windows services: RavalDB then Raval (stop: the reverse, and processes left over from the program folder,
+          PostgreSQL's included, are ended).
           Without services (setup --no-service): PostgreSQL with pg_ctl; the application is `raval serve`.
         """;
 
@@ -141,12 +144,14 @@ internal static class ServiceCommand
                 if (action is "stop" or "restart")
                 {
                     WinServices.Stop(names.AppService, log, TimeSpan.FromMinutes(2));
-                    WinServices.Stop(names.DbService, log, TimeSpan.FromMinutes(3));
+                    WinServices.Stop(names.DbService, log, DbServicePlan.StopWait);
+                    // PostgreSQL processes left from a crash (also one that never ran) keep the cluster's shared memory
+                    // and port: found by the path of their program and ended
                     ProcessTools.WaitForInstallation(installDir, names, TimeSpan.FromSeconds(30), log, kill: true);
                 }
                 if (action is "start" or "restart")
                 {
-                    WinServices.Start(names.DbService, log, TimeSpan.FromMinutes(5));
+                    WinServices.Start(names.DbService, log, DbServicePlan.StartWait, () => o.Db.PgDataDir is { } cluster ? PgServer.TailLog(cluster) : null);
                     if (WinServices.Exists(names.AppService)) WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3));
                 }
                 return Task.FromResult(0);
