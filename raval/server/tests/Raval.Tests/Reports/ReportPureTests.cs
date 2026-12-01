@@ -334,6 +334,26 @@ public class ReportPureTests
     }
 
     [Fact]
+    public void RulesAreFittedToListFields()
+    {
+        var tags = SystemDatasets.All.Single(d => d.Key == "documents").Field("tags")!;
+        var status = SystemDatasets.All.Single(d => d.Key == "documents").Field("status")!;
+        var plain = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        string Fit(FieldDef f, string rule) => QueryCompiler.FitToField(f, JsonNode.Parse(rule)!.AsObject())?.ToJsonString(plain) ?? "null";
+        Assert.Equal("""{"field":"tags","op":"contains","value":"قرارداد"}""", Fit(tags, """{"field":"tags","op":"eq","value":"قرارداد"}"""));
+        Assert.Equal("""{"field":"tags","op":"ncontains","value":"x"}""", Fit(tags, """{"field":"tags","op":"ne","value":"x"}"""));
+        Assert.Equal("""{"field":"tags","op":"empty","value":null}""", Fit(tags, """{"field":"tags","op":"eq","value":""}"""));
+        Assert.Equal("""{"field":"tags","op":"contains","ref":"user.id"}""", Fit(tags, """{"field":"tags","op":"eq","ref":"user.id"}"""));
+        Assert.Equal("""{"all":[{"field":"tags","op":"ncontains","value":"a"},{"field":"tags","op":"ncontains","value":"b"}]}""",
+            Fit(tags, """{"field":"tags","op":"nin","value":["a","b"]}"""));
+        Assert.Equal("null", Fit(tags, """{"field":"tags","op":"gt","value":"a"}"""));
+        Assert.Equal("null", Fit(status, """{"field":"status","op":"withinLastDays","value":3}"""));
+        Assert.Equal("""{"field":"status","op":"eq","value":"published"}""", Fit(status, """{"field":"status","op":"eq","value":"published"}"""));
+        Assert.NotNull(QueryCompiler.OperatorError(tags, "in"));
+        Assert.Null(QueryCompiler.OperatorError(tags, "contains"));
+    }
+
+    [Fact]
     public void NarrativesNeverAverageAveragesOrReadEmptyMonthsAsZero()
     {
         // average duration by month and unit: a month's value is not the mean of its units' means (1 case of 100h, 99 of 1h)

@@ -393,12 +393,14 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         {
             var key = f.Str("field");
             key = key switch { "@unit" => ds.UnitField, "@person" => ds.MeField, "@process" => ds.Field("process") is null ? null : "process", _ => key };
-            if (key is null || ds.Field(key) is not { Filterable: true }) { warnings.Add($"فیلتر «{f.Str("label") ?? f.Str("field")}» روی «{ds.Label}» اعمال نشد."); continue; }
+            if (key is null || ds.Field(key) is not { Filterable: true } field) { warnings.Add($"فیلتر «{f.Str("label") ?? f.Str("field")}» روی «{ds.Label}» اعمال نشد."); continue; }
             var copy = (JsonObject)f.DeepClone();
             copy["field"] = key;
             copy.Remove("label");
             if (copy["value"] is null && copy.Str("op") is "eq" or "in") continue; // empty global filter = no filter
-            extra.Add(copy);
+            // a dashboard's «برابر» on a list field reads «شامل»; an operator the field cannot take is not applied
+            if (QueryCompiler.FitToField(field, copy) is not { } fitted) { warnings.Add($"فیلتر «{f.Str("label") ?? f.Str("field")}» روی «{ds.Label}» اعمال نشد."); continue; }
+            extra.Add(fitted);
         }
         if (extra.Count > 0)
         {

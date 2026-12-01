@@ -290,7 +290,8 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
                 value = value is JsonArray arr ? new JsonArray(arr.Select(Map).ToArray()) : Map(value);
             }
             if (op is "in" or "nin" && value is not JsonArray) value = new JsonArray(value);
-            filters.Add(new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value });
+            // «برچسب = قرارداد» on a list means «شامل قرارداد»; an operator that cannot apply is dropped
+            if (QueryCompiler.FitToField(f, new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value }) is { } fitted) filters.Add(fitted);
         }
         if (filters.Count > 0) spec.Filters = new JsonObject { ["all"] = filters };
         var tf = o.Str("timeField") is { } tfk && tfk != "none" && F(tfk) is { IsTime: true } tff ? tff.Key : null;

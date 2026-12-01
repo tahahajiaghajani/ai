@@ -271,4 +271,43 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(3, list.Rows.Count);
         Assert.True(list.Truncated);
     }
+
+    [DbFact]
+    public async Task FiltersTakeOnlyOperatorsThatFitTheField()
+    {
+        QuerySpec Filtered(string dataset, string filter) => new() { Dataset = dataset, Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse(filter) };
+        // documents' tags are a list: «برابر»، «یکی از» or comparisons cannot apply to it (they were a database error, 503)
+        foreach (var filter in new[]
+                 {
+                     """{"field":"tags","op":"eq","value":"قرارداد"}""", """{"field":"tags","op":"in","value":["قرارداد","بخشنامه"]}""",
+                     """{"field":"tags","op":"gt","value":"الف"}""", """{"any":[{"field":"status","op":"eq","value":"published"},{"field":"tags","op":"ne","value":"x"}]}""",
+                 })
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, Filtered("documents", filter)));
+            Assert.Equal(422, e.Status);
+            Assert.Contains("چندمقداری", string.Join(" ", e.Errors!.Values.SelectMany(x => x)));
+        }
+        // «in the last n days» is for dates only
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, Filtered(ReportSeed.Dataset, """{"field":"branch","op":"withinLastDays","value":7}""")))).Status);
+        // the operators of lists work
+        foreach (var filter in new[] { """{"field":"tags","op":"contains","value":"قرارداد"}""", """{"field":"tags","op":"notEmpty"}""" })
+            Assert.Equal(0, N((await fx.Run(S.Admin, Filtered("documents", filter))).Rows[0]["m0"]));
+
+        // the model's «tags = …» is read as «contains»; a question never fails with a database error
+        fx.App.Ai.Responder = req => req.JsonSchema is null ? "" : """
+            {"dataset":"documents","measures":[{"agg":"count","field":"none"}],"dimensions":[],
+             "filters":[{"field":"tags","op":"eq","value":"قرارداد"},{"field":"tags","op":"in","value":["بخشنامه","آیین‌نامه"]}],"timePreset":"none","sort":"none","chart":"auto","compare":"none"}
+            """;
+        try
+        {
+            var admin = await fx.Client("rpt_admin");
+            var answer = await admin.PostJson("/api/reports/nl", new { question = "تعداد اسناد با برچسب قرارداد" });
+            Assert.True(answer["ok"]!.GetValue<bool>());
+            Assert.Equal("ai", answer["source"]!.ToString());
+            var filters = answer["spec"]!["filters"]!["all"]!.AsArray();
+            Assert.Equal("contains", filters[0]!["op"]!.ToString());
+            Assert.Equal(["contains", "contains"], filters[1]!["any"]!.AsArray().Select(x => x!["op"]!.ToString()));
+        }
+        finally { fx.App.Ai.Responder = null; }
+    }
 }

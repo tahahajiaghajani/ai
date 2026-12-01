@@ -174,6 +174,14 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             log.LogWarning(e, "report query failed on a value cast");
             throw ApiException.BadRequest("مقدار یکی از فیلترها با نوع فیلد سازگار نیست.", "bad_value");
         }
+        catch (PostgresException e) when (e.SqlState is "42883" or "42804")
+        {
+            // an operator or comparison that does not fit a field's type (validation should have refused it): the
+            // definition is wrong, not the database — 422, so a question falls back to the rule-based reading
+            log.LogWarning(e, "report query compared unlike types");
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["spec"] = ["یکی از فیلترها با نوع فیلد خود سازگار نیست."] },
+                "تعریف گزارش کامل یا درست نیست.");
+        }
         await tx.RollbackAsync(ct);
         var result = new RawRows(rows, sw.ElapsedMilliseconds, false);
         cache.Set(key, result, TimeSpan.FromSeconds(s.CacheSeconds));

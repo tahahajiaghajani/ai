@@ -206,6 +206,9 @@ public static class QueryCompiler
             foreach (var name in FilterFields(spec.Filters))
                 if (ds.Field(name) is { } f && (Masked(f, scope) || !f.Filterable))
                     e.Add(Masked(f, scope) ? $"فیلتر روی فیلد محرمانهٔ «{f.Label}» مجاز نیست." : $"«{f.Label}» قابل فیلتر نیست.");
+            foreach (var leaf in FilterLeaves(spec.Filters))
+                if (ds.Field(leaf.Str("field")) is { } f && OperatorError(f, leaf.Str("op") ?? "eq") is { } msg && !e.Contains(msg))
+                    e.Add(msg);
         }
         if (spec.TimeRange is { } tr)
         {
@@ -234,17 +237,60 @@ public static class QueryCompiler
     }
 
     /// <summary>Every field name a condition refers to.</summary>
-    public static IEnumerable<string> FilterFields(JsonNode? c)
+    public static IEnumerable<string> FilterFields(JsonNode? c) => FilterLeaves(c).Select(l => l.Str("field")!);
+
+    /// <summary>Every rule of a condition that names a row field (not user.* or env.*).</summary>
+    public static IEnumerable<JsonObject> FilterLeaves(JsonNode? c)
     {
         if (c is not JsonObject o) yield break;
         foreach (var key in new[] { "all", "any" })
             if (o[key] is JsonArray a)
                 foreach (var x in a)
-                    foreach (var f in FilterFields(x)) yield return f;
+                    foreach (var l in FilterLeaves(x)) yield return l;
         if (o["not"] is JsonNode n)
-            foreach (var f in FilterFields(n)) yield return f;
+            foreach (var l in FilterLeaves(n)) yield return l;
         if (o.Str("field") is { } name && !name.StartsWith("user.", StringComparison.Ordinal) && !name.StartsWith("env.", StringComparison.Ordinal))
-            yield return name;
+            yield return o;
+    }
+
+    /// <summary>Operators of multi-valued fields (lists): the others compare a list with one value.</summary>
+    public static readonly string[] MultiOperators = ["contains", "ncontains", "empty", "notEmpty"];
+
+    /// <summary>Why an operator cannot apply to a field (the SQL would compare unlike types), or null.</summary>
+    public static string? OperatorError(FieldDef f, string op)
+    {
+        if (f.Type == FieldType.Multi && !MultiOperators.Contains(op))
+            return $"«{f.Label}» چندمقداری است؛ برای آن «شامل»، «شامل نباشد»، «خالی» یا «خالی نباشد» را به کار ببرید.";
+        if (op is "withinLastDays" or "olderThanDays" && !f.IsTime)
+            return $"«{f.Label}» تاریخ نیست؛ «در n روز اخیر» و «قدیمی‌تر از n روز» فقط برای تاریخ‌هاست.";
+        return null;
+    }
+
+    /// <summary>
+    /// A rule written as people (and models) say it, fitted to the field: on a list, «برابر X» means «شامل X», «یکی از»
+    /// means «شامل یکی از» (and the negations alike). Null when the operator cannot apply to the field.
+    /// </summary>
+    public static JsonNode? FitToField(FieldDef f, JsonObject leaf)
+    {
+        var op = leaf.Str("op") ?? "eq";
+        if (f.Type == FieldType.Multi)
+        {
+            JsonObject Rule(string o, JsonNode? v) => new() { ["field"] = f.Key, ["op"] = o, ["value"] = v?.DeepClone() };
+            switch (op)
+            {
+                case "eq" or "ne" when leaf["ref"] is JsonValue r:
+                    return new JsonObject { ["field"] = f.Key, ["op"] = op == "eq" ? "contains" : "ncontains", ["ref"] = r.DeepClone() };
+                case "eq" or "ne" when ConditionEvaluator.IsBlank(leaf["value"]):
+                    return Rule(op == "eq" ? "empty" : "notEmpty", null);
+                case "eq" or "ne":
+                    return Rule(op == "eq" ? "contains" : "ncontains", leaf["value"]);
+                case "in" or "nin":
+                    var values = (leaf["value"] as JsonArray ?? [leaf["value"]?.DeepClone()]).Where(v => !ConditionEvaluator.IsBlank(v)).ToList();
+                    if (values.Count == 0) return null;
+                    return new JsonObject { [op == "in" ? "any" : "all"] = new JsonArray(values.Select(v => (JsonNode?)Rule(op == "in" ? "contains" : "ncontains", v)).ToArray()) };
+            }
+        }
+        return OperatorError(f, op) is null ? leaf.DeepClone() : null;
     }
 
     /// <summary>1-based SELECT position a sort key refers to.</summary>
