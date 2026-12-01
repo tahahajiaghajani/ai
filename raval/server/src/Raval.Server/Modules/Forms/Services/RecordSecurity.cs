@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -270,6 +272,68 @@ public sealed class RecordSecurity(Db db, AccessService access)
         return merged;
     }
 
+    // ------------------------------------------------------------------ older versions
+
+    /// <summary>What of the form's fields this person may not read on the records of older versions (see
+    /// <see cref="VersionGuard"/>): fields hidden for them there, or sensitive there when <paramref name="canSensitive"/> is
+    /// false. The current version's rules hold for every record and are applied apart.</summary>
+    public async Task<VersionGuard> Guard(UserContext who, FormRow form, ParsedSchema current, bool canSensitive, CancellationToken ct = default)
+    {
+        var closedIn = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        var sensitive = new HashSet<string>(StringComparer.Ordinal);
+        var cells = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        void Note(FieldDef f)
+        {
+            if (f.Sensitive) sensitive.Add(f.Key);
+            if (f.Type != "grid") return;
+            foreach (var c in (f.Components ?? []).Where(c => c.Sensitive))
+            {
+                sensitive.Add(f.Key);
+                if (!cells.TryGetValue(f.Key, out var set)) cells[f.Key] = set = new HashSet<string>(StringComparer.Ordinal);
+                set.Add(c.Key);
+            }
+        }
+        foreach (var f in current.Fields) Note(f);
+        foreach (var (version, fields) in await Restrictions(form, ct))
+        {
+            var fieldAccess = await FieldAccess(who, fields, ct);
+            foreach (var f in fields)
+            {
+                Note(f);
+                if (fieldAccess.GetValueOrDefault(f.Key) != "hidden" && !(f.Sensitive && !canSensitive)) continue;
+                if (!closedIn.TryGetValue(f.Key, out var versions)) closedIn[f.Key] = versions = [];
+                versions.Add(version);
+            }
+        }
+        return new VersionGuard(closedIn.ToDictionary(x => x.Key, x => x.Value.ToArray(), StringComparer.Ordinal), sensitive,
+            cells.ToDictionary(x => x.Key, x => x.Value.ToArray(), StringComparer.Ordinal));
+    }
+
+    // what each older version restricts, kept small per version (versions never change; their schemas are not kept for it)
+    private readonly ConcurrentDictionary<(Guid Form, int Version), FieldDef[]> _restrictions = new();
+
+    /// <summary>The fields of each version before the current one that restrict reading — hidden from someone, sensitive,
+    /// or a grid with sensitive cells — oldest first (versions without any are left out).</summary>
+    private async Task<List<(int Version, FieldDef[] Fields)>> Restrictions(FormRow form, CancellationToken ct)
+    {
+        var result = new List<(int, FieldDef[])>();
+        if (form.CurrentVersion is not { } current || current <= 1) return result;
+        var missing = Enumerable.Range(1, current - 1).Where(v => !_restrictions.ContainsKey((form.Id, v))).ToArray();
+        if (missing.Length > 0)
+        {
+            var found = (await db.Query<(int Version, JsonObject Schema)>(
+                "select version, schema from forms.form_versions where form_id = @formId and version = any(@missing)", new { formId = form.Id, missing }, ct))
+                .ToDictionary(x => x.Version, x => x.Schema);
+            foreach (var v in missing)
+                _restrictions[(form.Id, v)] = found.TryGetValue(v, out var raw)
+                    ? ParsedSchema.Parse(raw).Fields.Where(f => f.Sensitive || f.Access?.HiddenFor.Count > 0 || f.Components?.Any(c => c.Sensitive) == true).ToArray()
+                    : [];
+        }
+        for (var v = 1; v < current; v++)
+            if (_restrictions.TryGetValue((form.Id, v), out var fields) && fields.Length > 0) result.Add((v, fields));
+        return result;
+    }
+
     // ------------------------------------------------------------------ masking
 
     public const string MaskAll = "••••••";
@@ -340,4 +404,32 @@ public sealed class RecordSecurity(Db db, AccessService access)
 
     public static HashSet<string> SensitiveKeys(ParsedSchema schema) =>
         schema.Fields.Where(f => f.Sensitive).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+}
+
+/// <summary>
+/// The fields one person may not read on the records of some older versions of a form only: hidden for them, or
+/// sensitive without ViewSensitive, in the version a record was saved under — lists leave such a field out or mask it on
+/// those records although a newer version lifted that (<see cref="RecordSecurity.ForReader"/>). Filters, sorts, groups,
+/// suggestions and lookup options read it there as empty (<see cref="Wrap"/>), so none of them reveals a value the list
+/// does not show. The current version's rules hold for every record and are applied apart.
+/// </summary>
+public sealed class VersionGuard(IReadOnlyDictionary<string, int[]> closedIn, IReadOnlySet<string> sensitive, IReadOnlyDictionary<string, string[]> secretCells)
+{
+    /// <summary>No restriction (the system reads everything).</summary>
+    public static readonly VersionGuard None = new(new Dictionary<string, int[]>(), new HashSet<string>(), new Dictionary<string, string[]>());
+
+    /// <summary>Whether the records of some version do not show the field to the person.</summary>
+    public bool Closed(string field) => closedIn.ContainsKey(field);
+
+    /// <summary>The SQL of a field's value as the person reads it: null on the records of the versions that do not show it.</summary>
+    public string Wrap(string field, string sql) =>
+        closedIn.TryGetValue(field, out var versions)
+            ? $"(case when r.form_version in ({string.Join(", ", versions.Select(v => v.ToString(CultureInfo.InvariantCulture)))}) then null else {sql} end)"
+            : sql;
+
+    /// <summary>Whether the field, or a cell of the grid, is sensitive in the current version or in an older one.</summary>
+    public bool Sensitive(string field) => sensitive.Contains(field);
+
+    /// <summary>The cells of a grid sensitive in some version: its rows are read without them by people without ViewSensitive.</summary>
+    public IReadOnlyCollection<string> SecretCells(string grid) => secretCells.TryGetValue(grid, out var cells) ? cells : [];
 }

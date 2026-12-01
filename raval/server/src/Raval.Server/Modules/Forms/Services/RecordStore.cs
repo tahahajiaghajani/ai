@@ -509,16 +509,20 @@ public sealed class RecordStore(
         var canSensitive = reader is null || reader.IsSystem || (await access.Effective(reader, form.SecurableId, ct)).Has(Perm.ViewSensitive);
         var hidden = reader is null ? [] : (await security.FieldAccess(reader, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
         bool Readable(FieldDef f) => (!f.Sensitive || canSensitive) && !hidden.Contains(f.Key);
-        string? Text(string key) => key switch
+        // on the records of older versions, what was hidden from the reader or sensitive there reads as empty — for the
+        // options themselves (value and label) sensitive there whoever asks, as lookups never take sensitive values
+        var guard = reader is null ? VersionGuard.None : await security.Guard(reader, form, schema, canSensitive, ct);
+        var offered = await security.Guard(reader ?? UserContext.System(), form, schema, canSensitive: false, ct);
+        string? Text(string key, VersionGuard g) => key switch
         {
             "$number" => "r.number",
             "$title" => "r.title",
             "$id" => "r.id::text",
             _ => schema.Field(key) is { } f && Readable(f)
-                ? (f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})")
+                ? g.Wrap(f.Key, f.Type is "user" or "group" or "orgUnit" or "lookup" ? RecordSecurity.FieldSql(f, "r.data").Sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})")
                 : null,
         };
-        var valueSql = Text(src.ValueField);
+        var valueSql = Text(src.ValueField, offered);
         var labelField = schema.Field(src.LabelField);
         if (valueSql is null || (src.LabelField is { Length: > 0 } lf && lf[0] != '$' && (labelField is null || !Readable(labelField)))) return null;
         if (schema.Field(src.ValueField)?.Sensitive == true || labelField?.Sensitive == true) return null;
@@ -526,7 +530,7 @@ public sealed class RecordStore(
         {
             "$number" => "to_jsonb(r.number)",
             "$title" => "to_jsonb(r.title)",
-            _ when labelField is not null => $"(r.data->{RecordSecurity.Lit(labelField.Key)})",
+            _ when labelField is not null => offered.Wrap(labelField.Key, $"(r.data->{RecordSecurity.Lit(labelField.Key)})"),
             _ => "to_jsonb(" + valueSql + ")",
         };
         var args = new DynamicParameters();
@@ -536,12 +540,13 @@ public sealed class RecordStore(
         var ctx = new ConditionContext { UserId = reader?.User?.Id ?? Guid.Empty };
         if (reader?.User is { } u) ctx = (await access.Principals(u.Id, ct)).Context(reader.Ip);
         if (src.Filter is not null && !Condition.IsEmpty(src.Filter))
-            where.Add(new ConditionSql(f => hidden.Contains(f) ? null : RecordSecurity.Resolve(schema, f, allowSensitive: canSensitive), ctx, args, "sf")
+            where.Add(new ConditionSql(f => hidden.Contains(f) ? null
+                    : RecordSecurity.Resolve(schema, f, allowSensitive: canSensitive, guard.SecretCells(f)) is { } field ? (guard.Wrap(f, field.Sql), field.Kind) : null, ctx, args, "sf")
                 .Compile(RecordSecurity.NormalizeCondition(src.Filter, schema)));
         if (src.DependsOnTarget is { Length: > 0 } target)
         {
             if (string.IsNullOrWhiteSpace(dependsValue)) return [];
-            var targetSql = Text(target);
+            var targetSql = Text(target, guard);
             if (targetSql is null) return null;
             args.Add("dep", dependsValue);
             where.Add($"core.fa_normalize({targetSql}) = core.fa_normalize(@dep)");
@@ -563,7 +568,8 @@ public sealed class RecordStore(
         IEnumerable<(Guid RecordId, string Value, JsonNode? Label)> rows = tx is not null
             ? await tx.Connection!.QueryAsync<(Guid, string, JsonNode?)>(tx.Cmd(sql, args, ct))
             : await db.Query<(Guid, string, JsonNode?)>(sql, args, ct);
-        return rows.Select(r => new SourceOption(r.Value, labelField is not null ? ValueText.Display(labelField, r.Label) : J.Text(r.Label) ?? r.Value, r.RecordId))
+        // a label the record does not show the reader (an older version's) leaves the value as the label
+        return rows.Select(r => new SourceOption(r.Value, labelField is not null && r.Label is not null ? ValueText.Display(labelField, r.Label) : J.Text(r.Label) ?? r.Value, r.RecordId))
             .GroupBy(o => o.Value).Select(g => g.First()).ToList();
     }
 

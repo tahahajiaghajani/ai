@@ -144,4 +144,43 @@ public class RecordQueryVersionTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(["الف"], await Query(admin, formId, new { filter = guess }));
         Assert.Empty(await Query(clerk, formId, new { filter = guess }));
     }
+
+    [DbFact]
+    public async Task LookupsDoNotOfferWhatTheirSourceHidesOnOlderRecords()
+    {
+        var admin = await Admin();
+        var readerId = await app.CreateUser("lk_reader");
+        var ws = await FormsKit.Workspace(admin, "lkws");
+        async Task<(Guid Source, Guid Orders)> Forms(string key, string protect)
+        {
+            string Source(string extra) => $$"""{"components":[{"type":"text","key":"customer","label":"مشتری"{{extra}}}]}""";
+            var source = await FormsKit.Form(admin, ws, key, Source(protect));
+            await FormsKit.Create(admin, source, new { customer = "شرکت پیشین" });
+            var rev = (await admin.GetJson($"/api/forms/{source}"))["draftRev"]!.GetValue<int>();
+            await admin.PutJson($"/api/forms/{source}", new { schema = JsonNode.Parse(Source("")), rev });
+            await admin.PostJson($"/api/forms/{source}/publish", new { });
+            await FormsKit.Create(admin, source, new { customer = "شرکت تازه" });
+            var orders = await FormsKit.Form(admin, ws, key + "-orders", $$$"""
+                {"components":[{"type":"lookup","key":"account","label":"حساب","optionsSource":{"formKey":"{{{key}}}","valueField":"customer","labelField":"customer"}}]}
+                """);
+            foreach (var form in new[] { source, orders })
+                await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, form), readerId, BuiltinLevels.ReadLevel.Id);
+            return (source, orders);
+        }
+        static async Task<List<string>> Options(HttpClient c, Guid orders, string query = "") =>
+            (await c.GetJson($"/api/forms/{orders}/options/account{query}")).AsArray().Select(o => o!["label"]!.GetValue<string>()).ToList();
+
+        // version 1 of the source hid the customer from the reader: its records offer it neither as options nor as labels
+        var (hiddenSource, hiddenOrders) = await Forms("lk-hidden", $$""","access":{"hiddenFor":[{"type":"user","id":"{{readerId}}","name":"r"}]}""");
+        var reader = await app.Login("lk_reader");
+        Assert.Null((await FormsKit.List(reader, hiddenSource))["items"]![1]!["data"]!["customer"]);
+        Assert.Equal(["شرکت تازه"], await Options(reader, hiddenOrders));
+        Assert.Empty(await Options(reader, hiddenOrders, "?values=" + Uri.EscapeDataString("شرکت پیشین")));
+        Assert.Equal(["شرکت تازه", "شرکت پیشین"], (await Options(admin, hiddenOrders)).Order(StringComparer.Ordinal));
+
+        // version 1 made it sensitive: lookups never take sensitive values, whoever asks
+        var (_, sensitiveOrders) = await Forms("lk-sensitive", ""","sensitive":true""");
+        Assert.Equal(["شرکت تازه"], await Options(reader, sensitiveOrders));
+        Assert.Equal(["شرکت تازه"], await Options(admin, sensitiveOrders));
+    }
 }
