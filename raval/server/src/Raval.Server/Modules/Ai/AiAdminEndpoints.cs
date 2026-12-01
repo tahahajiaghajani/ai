@@ -311,7 +311,7 @@ internal static class AiAdminEndpoints
     private static object Safe(ProviderInput i) => new
     {
         i.Name, i.BaseUrl, apiKey = string.IsNullOrEmpty(i.ApiKey) || i.ApiKey == Core.Settings.SettingsService.Mask ? null : "(changed)",
-        i.Models, i.Enabled, i.Priority, i.MaxConcurrency, i.Options,
+        i.Models, i.Enabled, i.Priority, i.MaxConcurrency, i.Options, i.ConfirmInternal,
     };
 
     // ------------------------------------------------------------------------------------------ connection test

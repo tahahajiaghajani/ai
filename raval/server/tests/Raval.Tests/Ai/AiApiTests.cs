@@ -110,6 +110,10 @@ public class AiApiTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PutAsJsonAsync($"/api/ai/admin/providers/{id}", body)).StatusCode);
         await admin.PutJson($"/api/ai/admin/providers/{id}", new { body.name, body.baseUrl, body.models, body.enabled, body.priority, body.maxConcurrency, body.options, confirmInternal = true });
         Assert.False((await app.Services.GetRequiredService<ProviderStore>().Get(id))!.Options.External);
+        // the administrator's confirmation is in the audit trail
+        Assert.True(await app.Database.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'ai.provider_changed' and object_id = @id and (details->>'confirmInternal')::boolean)
+            """, new { id = id.ToString() }));
         // without options the address decides
         var plain = (await admin.PostJson("/api/ai/admin/providers", new { name = "بی‌گزینه", baseUrl = "https://api.cloud-llm.example/v1", models = new { chat = "gpt" } }))["id"]!.GetValue<Guid>();
         Assert.True((await app.Services.GetRequiredService<ProviderStore>().Get(plain))!.Options.External);
