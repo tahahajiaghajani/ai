@@ -51,8 +51,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     public static readonly TimeSpan MaxWait = TimeSpan.FromMinutes(10);
 
     public const int MaxMentions = 20;
-    private const int MaxSuggestions = 8;
-    private const int SuggestionScan = 40;
+    /// <summary>People suggested after «@»; matching people are read this many at a time, and at most
+    /// <see cref="SuggestionChecks"/> of them are checked for read access.</summary>
+    private const int MaxSuggestions = 8, SuggestionScan = 40, SuggestionChecks = 400;
     /// <summary>Watchers a record's page lists — the first by name of those who can read it — and the checks of who can
     /// read it the list makes at most (watchers who cannot are passed over, not counted). Notifications have no limit.</summary>
     private const int MaxListed = 100, MaxChecked = 500;
@@ -376,11 +377,22 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         return list;
     }
 
+    private sealed class Candidate
+    {
+        public Guid Id { get; set; }
+        public string Username { get; set; } = "";
+        public string Name { get; set; } = "";
+        public int Rank { get; set; }
+    }
+
     /// <summary>
     /// People to suggest after «@» in the comment box: active people (by name or username) who can read the record —
     /// those the record page already shows in the conversation (its writer, its owner, people who commented) first.
     /// Only for people who may comment on this record (so it says nothing about records the person cannot read) and
-    /// who may search colleagues at all (ViewDirectory, as every people picker).
+    /// who may search colleagues at all (ViewDirectory, as every people picker). Matching people are read page after
+    /// page — those the record's ACL cannot give read access at all left out in SQL (<see cref="ReaderScope"/>) — and
+    /// checked one by one until <see cref="MaxSuggestions"/> readers are found or <see cref="SuggestionChecks"/> people
+    /// were checked, so readers are found however many people with matching names come before them.
     /// </summary>
     public async Task<List<JsonObject>> MentionSuggestions(UserContext who, FormRow form, Guid recordId, string? q, CancellationToken ct)
     {
@@ -392,21 +404,41 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var current = (await forms.Current(form, ct)).Parsed;
         var text = (q ?? "").Trim().TrimStart('@');
         var term = text.Length == 0 ? null : "%" + PersianText.Normalize(text) + "%";
-        var candidates = await db.Query<(Guid Id, string Username, string Name)>("""
-            select u.id, u.username::text, u.display_name from iam.users u
-            where u.status = 'active' and u.deleted_at is null and u.id <> @me
-              and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text) like @term)
-            order by coalesce(u.id = @creator or u.id = @owner
-                      or exists (select 1 from forms.record_comments c where c.record_id = @recordId and c.author_id = u.id and c.deleted_at is null), false) desc,
-                     u.display_name, u.username
-            limit @n
-            """, new { me, term, n = SuggestionScan, creator = row.CreatedBy, owner = row.OwnerId, recordId }, ct);
+        var scope = await ScopeOf(null, form, row, Perm.ViewItems, ct);
         var result = new List<JsonObject>();
-        foreach (var c in candidates)
+        Candidate? last = null;
+        for (var checks = 0; result.Count < MaxSuggestions && checks < SuggestionChecks;)
         {
-            if (result.Count >= MaxSuggestions) break;
-            if (await CanRead(Reader(c.Id, c.Name), form, current, recordId, false, ct))
-                result.Add(new JsonObject { ["id"] = c.Id, ["username"] = c.Username, ["name"] = c.Name });
+            // the next page after the last person read (rank: the conversation first; then name, username, id)
+            var args = new DynamicParameters(new
+            {
+                me, term, n = SuggestionScan, creator = row.CreatedBy, owner = row.OwnerId, recordId,
+                first = last is null, rank = last?.Rank ?? 0, name = last?.Name ?? "", username = last?.Username ?? "", id = last?.Id ?? Guid.Empty,
+            });
+            scope?.AddTo(args);
+            var page = (await db.Query<Candidate>($"""
+                select x.id, x.username, x.name, x.rank from (
+                  select u.id, u.username::text as username, u.display_name as name,
+                         case when u.id = @creator or u.id = @owner
+                                or exists (select 1 from forms.record_comments c where c.record_id = @recordId and c.author_id = u.id and c.deleted_at is null)
+                              then 0 else 1 end as rank
+                  from iam.users u
+                  where u.status = 'active' and u.deleted_at is null and u.id <> @me
+                    and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text) like @term)
+                    {(scope is null ? "" : "and " + ReaderScope.Sql)}
+                ) x
+                where @first or (x.rank, x.name, x.username, x.id) > (@rank, @name, @username, @id)
+                order by x.rank, x.name, x.username, x.id
+                limit @n
+                """, args, ct)).ToList();
+            foreach (var c in page)
+            {
+                if (result.Count >= MaxSuggestions || checks++ >= SuggestionChecks) break;
+                if (await CanRead(Reader(c.Id, c.Name), form, current, recordId, false, ct))
+                    result.Add(new JsonObject { ["id"] = c.Id, ["username"] = c.Username, ["name"] = c.Name });
+            }
+            if (page.Count < SuggestionScan) break;
+            last = page[^1];
         }
         return result;
     }

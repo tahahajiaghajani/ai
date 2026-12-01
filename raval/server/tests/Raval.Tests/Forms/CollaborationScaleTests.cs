@@ -159,4 +159,39 @@ public class CollaborationScaleTests(TestApp app) : IClassFixture<TestApp>
         Assert.True(w["more"]!.GetValue<bool>());
         Assert.DoesNotContain(Names(w), n => n.Contains("شعبهٔ ب"));
     }
+
+    // ------------------------------------------------------------------ @ suggestions
+
+    [DbFact]
+    public async Task SuggestionsFindReadersBehindPeopleWhoCannotRead()
+    {
+        var s = await Init();
+        var rid = await Loan(s, "شرکت پیشنهادها");
+        async Task<string[]> Suggested(HttpClient c, Guid form, string record, string q) =>
+            (await c.GetJson($"/api/forms/{form}/records/{record}/mentions?q=" + Uri.EscapeDataString(q))).AsArray().Select(x => x!["username"]!.GetValue<string>()).ToArray();
+
+        // colleagues whose names match «خواننده» and come before the reader by name, none of whom may read the record:
+        // some without any access, the others readers of branch B
+        await People(60, "sc_old_", "خوانندهٔ اسبق");
+        await People(60, "sc_breader_", "خوانندهٔ الف", s.BranchB);
+        Assert.Equal(["sc_reader"], await Suggested(s.Clerk, s.FormId, rid, "خواننده"));
+
+        // a form everyone may read in part (branch B): nobody can be ruled out before asking, the reader is found all the same
+        var open = await FormsKit.Form(s.Admin, await FormsKit.Workspace(s.Admin, "crowd_open"), "crowd_open", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]}
+            ]}
+            """);
+        var sid = await FormsKit.SecurableOf(s.Admin, open);
+        await s.Admin.PostJson($"/api/securables/{sid}/permissions", new
+        {
+            principalType = "everyone", permissionLevelId = BuiltinLevels.ReadLevel.Id,
+            rowFilter = JsonNode.Parse("""{"field":"branch","op":"eq","value":"B"}"""),
+        });
+        await FormsKit.Grant(s.Admin, sid, s.ClerkId, BuiltinLevels.ContributeLevel.Id);
+        await FormsKit.Grant(s.Admin, sid, s.ReaderId, BuiltinLevels.ReadLevel.Id);
+        var other = (await FormsKit.Create(s.Clerk, open, new { customer = "شرکت باز", branch = "A" }))["id"]!.GetValue<string>();
+        Assert.Equal(["sc_reader"], await Suggested(s.Clerk, open, other, "خواننده"));
+    }
 }
