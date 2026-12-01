@@ -918,6 +918,90 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Empty(await app.Runs(rule));
     }
 
+    /// <summary>
+    /// ViewSensitive on the form does not reach a record whose own permissions withhold it: a run of an identity with
+    /// ViewSensitive on the form reads that record's sensitive fields as unknown and its grids without their sensitive
+    /// columns (RuleContext, by the record's permissions), and the schedule's selection must read them so too — or the run
+    /// a record gets (skipped for the condition) tells its masked value. A field sensitive only in the version of older
+    /// records is so on those records only.
+    /// </summary>
+    [DbFact]
+    public async Task AScheduleReadsSensitiveFieldsAsTheRecordsOwnPermissionsAllow()
+    {
+        var w = await World();
+        var username = "a_off_" + Guid.NewGuid().ToString("N")[..6];
+        var officerId = await app.CreateUser(username, displayName: "کارشناس داده‌های حساس");
+        string Schema(bool salarySensitive) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"currency","key":"salary","label":"حقوق","sensitive":{{(salarySensitive ? "true" : "false")}}},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"title","label":"شرح"},
+                {"type":"number","key":"price","label":"بها","sensitive":true}]}
+            ]}
+            """;
+        // version 1 makes the salary sensitive; «ب» (version 1) and «د» (version 2) have permissions of their own that let
+        // the officer read them but withhold ViewSensitive, which the form gives the officer
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "schvs_" + Guid.NewGuid().ToString("N")[..6], Schema(salarySensitive: true));
+        await app.Grant(await FormsKit.SecurableOf(w.Admin, form), officerId, BuiltinLevels.FullControl.Id);
+        var items = new[] { new { title = "میز", price = 123456789 } };
+        var a = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", salary = 100_000_000, items });
+        var b = await AutomationWorld.Record(w.Clerk, form, new { customer = "ب", salary = 900_000_000, items });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(Schema(salarySensitive: false)), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { });
+        var c = await AutomationWorld.Record(w.Clerk, form, new { customer = "ج", salary = 700_000_000, items });
+        var d = await AutomationWorld.Record(w.Clerk, form, new { customer = "د", salary = 800_000_000, items });
+        foreach (var record in new[] { b, d })
+        {
+            var sid = (await w.Admin.PostJson($"/api/forms/{form}/records/{record}/securable", new { }))["securableId"]!.GetValue<string>();
+            await w.Admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = false });
+            await FormsKit.Grant(w.Admin, Guid.Parse(sid), officerId, BuiltinLevels.ReadLevel.Id);
+        }
+        await app.Automate();
+        var officer = await app.Login(username);
+        var names = new Dictionary<Guid, string> { [a] = "الف", [b] = "ب", [c] = "ج", [d] = "د" };
+        // as the record pages show them to the officer
+        Assert.StartsWith("••••", Str((await officer.GetJson($"/api/forms/{form}/records/{b}"))["record"]!["data"]!["salary"]));
+        Assert.Equal(800_000_000, (await officer.GetJson($"/api/forms/{form}/records/{d}"))["record"]!["data"]!["salary"]!.GetValue<long>());
+        Assert.Equal("••••6789", Str((await officer.GetJson($"/api/forms/{form}/records/{d}"))["record"]!["data"]!["items"]![0]!["price"]));
+        Assert.Equal(123456789, (await officer.GetJson($"/api/forms/{form}/records/{c}"))["record"]!["data"]!["items"]![0]!["price"]!.GetValue<long>());
+
+        var problems = new List<string>();
+        var i = 0;
+        async Task<List<AutomationTestApp.RunView>> Scheduled(string condition)
+        {
+            var rule = await Create(officer, new
+            {
+                workspaceId = w.Workspace, formId = form, name = $"حساس {++i}",
+                trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+                condition = J(condition),
+                actions = new object[] { new { type = "notify", special = new[] { "owner" }, title = "سررسید {{$number}}" } },
+            });
+            await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @rule", new { rule });
+            await app.Schedule();
+            await app.RunJobs();
+            return await app.Runs(rule);
+        }
+        foreach (var (condition, expected) in new (string, string[])[]
+        {
+            ("""{"field":"salary","op":"gt","value":500000000}""", ["ج", "د"]),
+            ("""{"not":{"field":"salary","op":"gt","value":500000000}}""", ["الف", "ب"]),
+            ("""{"field":"salary","op":"ne","value":900000000}""", ["الف", "ج", "د"]),
+        })
+        {
+            var runs = (await Scheduled(condition)).Select(r => $"{names[r.RecordId]}:{r.Status}{(r.SkipCode is null ? "" : "/" + r.SkipCode)}")
+                .Order(StringComparer.Ordinal).ToList();
+            var want = expected.Select(n => n + ":ok").ToList();
+            if (!runs.SequenceEqual(want)) problems.Add($"{condition}: runs [{string.Join(", ", runs)}], expected [{string.Join(", ", want)}]");
+        }
+        // a row guessed whole selects only the records whose price the officer may read
+        const string guess = """{"field":"items","op":"contains","value":"{\"price\": 123456789, \"title\": \"میز\"}"}""";
+        var selected = (await Scheduled(guess)).Select(r => names[r.RecordId]).Order(StringComparer.Ordinal).ToList();
+        if (!selected.SequenceEqual(["الف", "ج"])) problems.Add($"{guess}: runs on [{string.Join(", ", selected)}], expected on [الف, ج]");
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
     // ------------------------------------------------------------------------------------------ builder metadata
 
     /// <summary>Rules are managed with ManageLists on the workspace OR the form; /meta gave the allowed webhook hosts only
