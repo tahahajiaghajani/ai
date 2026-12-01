@@ -91,6 +91,76 @@ public class ViewsReviewTests(TestApp app) : IClassFixture<TestApp>
         }
     }
 
+    // ------------------------------------------------------------------------------------------ board requests are bounded
+
+    [DbFact]
+    public async Task OneBoardRequestIsBoundedLikeATablePage()
+    {
+        await app.CreateUser("rb_admin", admin: true);
+        var readerId = await app.CreateUser("rb_reader", displayName: "خواننده");
+        var admin = await app.Login("rb_admin");
+        var ws = await FormsKit.Workspace(admin, "rv-bounded");
+        var options = string.Join(",", Enumerable.Range(0, 300).Select(i => $$"""{"value":"o{{i}}","label":"مرحلهٔ {{i}}"}"""));
+        var form = await FormsKit.Form(admin, ws, "rv-many", $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"stage","label":"مرحله","options":[{{options}}]},
+              {"type":"select","key":"desk","label":"میز","options":[{"value":"d1","label":"میز ۱"},{"value":"d2","label":"میز ۲"},{"value":"d3","label":"میز ۳"},{"value":"d4","label":"میز ۴"}]}
+            ]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, form), readerId, BuiltinLevels.ReadLevel.Id);
+        var reader = await app.Login("rb_reader");
+        // 20 records in each of the 300 stages, 5 of them at each of the 4 desks
+        await using (var c = await app.Database.Db.OpenAsync())
+            await c.ExecuteAsync("""
+                insert into forms.records (id, form_id, form_version, data, status)
+                select gen_random_uuid(), @form, 1,
+                       jsonb_build_object('customer', 'مشتری ' || g, 'stage', 'o' || (g % 300), 'desk', 'd' || (1 + (g / 300) % 4)), 'submitted'
+                from generate_series(1, 6000) g
+                """, new { form });
+        static List<string> Ids(JsonNode? group) => group!["records"]!.AsArray().Select(r => r!["id"]!.GetValue<string>()).ToList();
+
+        // a table page is capped
+        Assert.Equal(500, (await FormsKit.List(reader, form, new { pageSize = 100000 }))["items"]!.AsArray().Count);
+
+        // a board request too: every column keeps its count, the cards stop at the request's cap (first columns first)
+        var board = await FormsKit.List(reader, form, new { group = new { field = "stage", limit = 100 } });
+        var groups = board["groups"]!.AsArray();
+        var cards = groups.Sum(g => g!["records"]!.AsArray().Count);
+        Assert.True(cards <= 1000, $"one board request returned {cards} cards");
+        var cap = board["cap"]!.GetValue<int>();
+        Assert.True(cards <= cap && cap <= 1000, $"one board request returned {cards} cards (cap {cap})");
+        Assert.Equal(300, groups.Count);
+        Assert.Equal(6000, board["total"]!.GetValue<long>());
+        Assert.All(groups, g => Assert.Equal(20, g!["count"]!.GetValue<long>()));
+        var perCell = board["limit"]!.GetValue<int>();
+        Assert.True(perCell is >= 1 and < 20, $"{perCell} cards a column");
+        // every column gets its first cards — the same ones it gets when asked for by itself
+        Assert.All(groups, g => Assert.Equal(perCell, g!["records"]!.AsArray().Count));
+        var o7 = groups.Single(g => g!["value"]!.GetValue<string>() == "o7");
+        var alone = await FormsKit.List(reader, form, new { group = new { field = "stage", limit = perCell, values = new[] { "o7" } } });
+        Assert.Equal(Ids(o7), Ids(alone["groups"]!.AsArray().Single()));
+        // a single column asked for by itself still gets its whole page, and its next page from where it left off
+        var column = await FormsKit.List(reader, form, new { group = new { field = "stage", limit = 100, values = new[] { "o7" } } });
+        Assert.Equal(20, column["groups"]!.AsArray().Single()!["records"]!.AsArray().Count);
+        var next = await FormsKit.List(reader, form, new { group = new { field = "stage", limit = 100, offset = perCell, values = new[] { "o7" } } });
+        Assert.Equal(Ids(column["groups"]![0]).Skip(perCell), Ids(next["groups"]![0]));
+
+        // swimlanes: 1200 cells of 5 — more cells than the cap has cards: the first ones get one each, the others none,
+        // and those load by themselves
+        var lanes = await FormsKit.List(reader, form, new { group = new { field = "stage", lane = "desk", limit = 100 } });
+        var cells = lanes["groups"]!.AsArray();
+        Assert.Equal(1200, cells.Count);
+        Assert.Equal(lanes["cap"]!.GetValue<int>(), cells.Sum(g => g!["records"]!.AsArray().Count));
+        Assert.All(cells, g => Assert.Equal(5, g!["count"]!.GetValue<long>()));
+        var empty = cells.Last(g => g!["records"]!.AsArray().Count == 0)!;
+        var one = await FormsKit.List(reader, form, new
+        {
+            group = new { field = "stage", lane = "desk", limit = 20, values = new[] { empty["value"]!.GetValue<string>() }, lanes = new[] { empty["lane"]!.GetValue<string>() } },
+        });
+        Assert.Equal(5, one["groups"]!.AsArray().Single()!["records"]!.AsArray().Count);
+    }
+
     // ------------------------------------------------------------------------------------------ days and times that do not exist
 
     [DbFact]

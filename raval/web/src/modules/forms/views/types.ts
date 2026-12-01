@@ -74,7 +74,10 @@ export interface GroupedList {
   total: number;
   field: string;
   lane?: string | null;
+  /** cards a cell got at most: the request's limit, or fewer when the cells are many */
   limit: number;
+  /** cards one answer holds at most (the rest of a cell loads with its own request) */
+  cap?: number;
   offset: number;
 }
 

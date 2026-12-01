@@ -31,8 +31,9 @@ public sealed record ListQuery(
     WindowQuery? Window = null);
 
 /// <summary>Board columns: every group of <paramref name="Field"/> (and of the swimlane field <paramref name="Lane"/>) with
-/// its count and its first <paramref name="Limit"/> records after <paramref name="Offset"/>; <paramref name="Values"/> and
-/// <paramref name="Lanes"/> load only those groups (JSON null = «بدون مقدار»), e.g. the next records of one column.</summary>
+/// its count and its first <paramref name="Limit"/> records after <paramref name="Offset"/> (fewer when the groups are many:
+/// <see cref="RecordQuery.BoardCap"/> cards in all); <paramref name="Values"/> and <paramref name="Lanes"/> load only those
+/// groups (JSON null = «بدون مقدار»), e.g. the next records of one column.</summary>
 public sealed record GroupQuery(string Field, int? Limit = null, int? Offset = null, string? Lane = null, JsonArray? Values = null, JsonArray? Lanes = null);
 
 /// <summary>Calendar and timeline: records whose days [<paramref name="Field"/>, <paramref name="End"/>] meet the window
@@ -423,9 +424,15 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         public long Count { get; set; }
     }
 
+    /// <summary>The most cards one board request returns, as a calendar or timeline request (a table page holds 500 rows):
+    /// with many columns and lanes each cell gets fewer cards than asked, the first cells first, and the others load theirs
+    /// with requests of their own (values / lanes).</summary>
+    public const int BoardCap = 1000;
+
     /// <summary>
     /// Board columns: the count of every group (field × swimlane) among the records the person may read, and the first
-    /// records of each (after the offset), presented as in the table. Groups beyond 2000 are not listed.
+    /// records of each (after the offset), presented as in the table — at most <see cref="BoardCap"/> in all, so a cell may
+    /// get fewer than the limit (the answer's <c>limit</c>) or none. Groups beyond 2000 are not listed.
     /// </summary>
     private async Task<JsonObject> Grouped(UserContext who, FormRow form, ListQuery q, CancellationToken ct)
     {
@@ -440,16 +447,29 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             from forms.records r {RecordStore.NamedJoins} where {b.Where}
             group by 1, 3 order by 3 nulls last, 1 nulls last limit 2000
             """, b.Args, ct)).ToList();
-        b.Args.Add("glimit", limit);
-        b.Args.Add("goffset", offset);
-        var page = (await db.Query<(Guid Id, string? Value, string? Lane)>($"""
-            select x.id, x.value, x.lane from (
-              select r.id, {L.GroupKey} as value, {lane} as lane,
-                     row_number() over (partition by {L.GroupKey}, {lane} order by {b.OrderBy}) as rn
-              from forms.records r {RecordStore.NamedJoins} where {b.Where}
-            ) x where x.rn > @goffset and x.rn <= @goffset + @glimit
-            order by x.lane nulls last, x.value nulls last, x.rn
-            """, b.Args, ct)).ToList();
+        // the cells that get cards: those with records after the offset, in the board's order, each with as many as the cap
+        // leaves (at least one); only their records are read and presented
+        var cells = groups.Where(g => g.Count > offset).ToList();
+        var perCell = Math.Min(limit, Math.Max(1, BoardCap / Math.Max(1, cells.Count)));
+        cells = cells.Take(BoardCap / perCell).ToList();
+        var page = new List<(Guid Id, string? Value, string? Lane)>();
+        if (cells.Count > 0)
+        {
+            b.Args.Add("glimit", perCell);
+            b.Args.Add("goffset", offset);
+            b.Args.Add("gcap", BoardCap);
+            b.Args.Add("gcells", new Jsonb(new JsonArray(cells.Select(c => (JsonNode?)new JsonArray(JsonValue.Create(c.Value), JsonValue.Create(c.Lane))).ToArray())));
+            page = (await db.Query<(Guid Id, string? Value, string? Lane)>($"""
+                select x.id, x.value, x.lane from (
+                  select r.id, {L.GroupKey} as value, {lane} as lane,
+                         row_number() over (partition by {L.GroupKey}, {lane} order by {b.OrderBy}) as rn
+                  from forms.records r {RecordStore.NamedJoins}
+                  where {b.Where} and jsonb_build_array({L.GroupKey}, {lane}) in (select jsonb_array_elements(@gcells))
+                ) x where x.rn > @goffset and x.rn <= @goffset + @glimit
+                order by x.lane nulls last, x.value nulls last, x.rn
+                limit @gcap
+                """, b.Args, ct)).ToList();
+        }
         var items = (await Items(who, form, b, page.Select(p => p.Id).ToList(), ct)).ToDictionary(i => i.Id, i => i.Item);
         var total = groups.Sum(g => g.Count);
         var field = b.Schema.Field(L.GroupField!);
@@ -469,7 +489,9 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             ["total"] = total,
             ["field"] = L.GroupField,
             ["lane"] = L.LaneField,
-            ["limit"] = limit,
+            // the cards a cell got at most (the request's limit, or fewer under the cap), and the cap of the whole answer
+            ["limit"] = perCell,
+            ["cap"] = BoardCap,
             ["offset"] = offset,
             ["view"] = b.View is null ? null : JsonSerializer.SerializeToNode(ViewStore.Json(b.View), Json.Options),
         };
