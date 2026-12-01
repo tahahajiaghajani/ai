@@ -97,8 +97,9 @@ public sealed partial class EngineRun
             DelegatedFrom = assignment.DelegatedFrom, FieldStates = node.Obj("fieldStates")?.DeepClone() as JsonObject, Config = config,
             ReturnInfo = t.D["returnInfo"]?.DeepClone() as JsonObject, Approval = approval,
         };
-        await InsertTask(task);
+        // the boundaries first: when one cannot be armed (an incident) no task is left open in anyone's kartable
         await Wait(inst, t, "task");
+        await InsertTask(task);
         t.D.Remove("forceAssignee");
         t.D.Remove("forceNote");
         t.D.Remove("returnInfo");

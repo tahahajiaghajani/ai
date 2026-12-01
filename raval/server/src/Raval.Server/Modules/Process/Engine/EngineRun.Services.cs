@@ -293,6 +293,8 @@ public sealed partial class EngineRun
             await EnqueueService(inst, t, node);
             return;
         }
+        // a step that failed while being entered starts again from nothing: tasks it may have left open are withdrawn first
+        if (phase != "leave") await CancelTasksOf(t, "تکرار مرحله پس از رفع خطا");
         t.Status = "active";
         t.WaitKind = null;
         t.Dirty = true;

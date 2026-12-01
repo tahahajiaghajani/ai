@@ -270,8 +270,14 @@ public sealed partial class EngineRun
         var node = inst.Model.Node(t.NodeId);
         if (node.IsActivity && !t.IsMiChild && kind is "task" or "service" or "message" or "scope" or "mi" or "call" && !t.D["armed"].B())
         {
+            // armed only when every boundary is: a failure (an incident) leaves nothing half-armed, and the retry arms them all
+            try { await ArmBoundaries(inst, t, node); }
+            catch
+            {
+                await ClearWaits(t);
+                throw;
+            }
             t.D["armed"] = true;
-            await ArmBoundaries(inst, t, node);
         }
     }
 

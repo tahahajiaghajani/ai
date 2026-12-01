@@ -254,6 +254,28 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AUserTaskWhoseBoundaryCannotBeArmedIsNotLeftBehind()
+    {
+        var u = await User("arm");
+        var name = "cust-cancel-" + Guid.NewGuid().ToString("N")[..6];
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("approve", B.UserTask(u), "تأیید")}}
+            <bpmn:boundaryEvent id="cancel" attachedToRef="approve" cancelActivity="true">{{B.Ext(new { correlationKey = "customerId" })}}<bpmn:messageEventDefinition messageRef="m_c"/></bpmn:boundaryEvent>
+            {{B.End()}}{{B.End("cancelled", "انصراف مشتری")}}{{B.Flows("start", "approve", "end")}}{{B.Flows("cancel", "cancelled")}}
+            """, defs: B.Message("m_c", name)));
+        var r = await app.Start(p, u); // customerId is not set: the boundary cannot subscribe
+        Assert.Single(await app.Incidents(r.InstanceId));
+        Assert.Empty(await app.OpenTasks(r.InstanceId)); // no task the approver could complete without moving the case
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.SetVariables(admin, r.InstanceId, new JsonObject { ["customerId"] = "C-42" }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+        Assert.Single(await app.OpenTasks(r.InstanceId));
+        var delivered = await app.Engine(e => e.CorrelateMessage(UserContext.System(), name, "C-42", null, null, default));
+        Assert.Equal("delivered", delivered.Status); // the boundary is armed after the retry
+        Assert.Equal("انصراف مشتری", (await app.Instance(r.InstanceId)).EndReason);
+    }
+
+    [DbFact]
     public async Task RetryingACancelledCallStartsTheCalledProcessAgain()
     {
         var u = await User("recall");
