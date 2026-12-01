@@ -43,6 +43,8 @@ internal static class Win32
     public const uint SC_MANAGER_CONNECT = 0x0001;
     public const uint SERVICE_QUERY_STATUS = 0x0004;
     public const uint SERVICE_START = 0x0010;
+    public const uint SERVICE_STOP = 0x0020;
+    public const int SERVICE_CONTROL_STOP = 1;
     public const int SC_STATUS_PROCESS_INFO = 0;
 
     public const uint WAIT_OBJECT_0 = 0;
@@ -59,6 +61,7 @@ internal static class Win32
     public const int ERROR_BAD_PIPE = 230;
     public const int ERROR_SERVICE_ALREADY_RUNNING = 1056;
     public const int ERROR_SERVICE_DOES_NOT_EXIST = 1060;
+    public const int ERROR_SERVICE_NOT_ACTIVE = 1062;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct SECURITY_ATTRIBUTES
@@ -122,6 +125,12 @@ internal static class Win32
     {
         public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
         public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_STATUS
+    {
+        public int dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode, dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -264,6 +273,9 @@ internal static class Win32
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     public static extern bool StartServiceW(SafeHandle service, int argCount, IntPtr args);
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    public static extern bool ControlService(SafeHandle service, int control, out SERVICE_STATUS status);
 
     [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
     public static extern bool CloseServiceHandle(IntPtr handle);

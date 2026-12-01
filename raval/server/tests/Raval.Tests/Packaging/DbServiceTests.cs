@@ -278,6 +278,7 @@ public class DbServiceTests
         Assert.Equal(144, System.Runtime.InteropServices.Marshal.SizeOf<Win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>());
         Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<Win32.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>());
         Assert.Equal(36, System.Runtime.InteropServices.Marshal.SizeOf<Win32.SERVICE_STATUS_PROCESS>());
+        Assert.Equal(28, System.Runtime.InteropServices.Marshal.SizeOf<Win32.SERVICE_STATUS>());
         Assert.Equal(12, System.Runtime.InteropServices.Marshal.SizeOf<Win32.LUID_AND_ATTRIBUTES>());
         Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Win32.SID_AND_ATTRIBUTES>());
         Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<Win32.PROCESS_BASIC_INFORMATION>());

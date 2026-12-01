@@ -206,12 +206,12 @@ internal static class WinServices
 
     private static string LastError() => new Win32Exception(Marshal.GetLastPInvokeError()).Message;
 
-    public static int Pid(string name) => Look(name).ProcessId;
-
-    /// <summary>Stops the service and waits for it. A service that is still starting cannot receive a stop (the service
-    /// control manager refuses it while it is "start pending", and RavalDB stays there for a whole crash recovery):
-    /// that start is waited for first, up to <paramref name="startPendingWait"/> (default 10 minutes). After
-    /// <paramref name="timeout"/> the service's process tree is ended.</summary>
+    /// <summary>Stops the service and waits for it; the callers hold it first (<see cref="Hold"/>). A service that is
+    /// still starting cannot receive a stop (the service control manager refuses it while it is "start pending", and
+    /// RavalDB stays there for a whole crash recovery): that start is waited for first, up to
+    /// <paramref name="startPendingWait"/> (default 10 minutes), and the stop is sent as soon as the service runs. After
+    /// <paramref name="timeout"/> the service's own process is ended (<see cref="EndProcess"/>); this never throws for a
+    /// service that does not stop, so the caller still ends the installation's processes.</summary>
     public static void Stop(string name, InstallLog log, TimeSpan timeout, TimeSpan? startPendingWait = null)
     {
         var look = Look(name);
@@ -232,30 +232,83 @@ internal static class WinServices
                 Thread.Sleep(1000);
                 look = Look(name);
             }
-            if (look.Status is null or ServiceControllerStatus.Stopped)
+        }
+        var deadline = DateTime.UtcNow + timeout;
+        var asked = look.Status == ServiceControllerStatus.StopPending;
+        int? refused = null;
+        while (true)
+        {
+            if (look.Missing || look.Status == ServiceControllerStatus.Stopped)
             {
                 log.Info($"service {name} stopped");
                 return;
             }
-        }
-        using var sc = new ServiceController(name);
-        try { if (look.Status != ServiceControllerStatus.StopPending) sc.Stop(); }
-        catch (Exception e) when (e is InvalidOperationException or Win32Exception)
-        {
-            log.Warn($"{name} did not accept the stop request: {e.InnerException?.Message ?? e.Message}");
-        }
-        try { sc.WaitForStatus(ServiceControllerStatus.Stopped, timeout); }
-        catch (System.ServiceProcess.TimeoutException)
-        {
-            var pid = Pid(name);
-            log.Warn($"service {name} did not stop within {timeout.TotalSeconds:0} s" + (pid > 0 ? $": ending its process {pid}" : ""));
-            if (pid > 0)
+            // a running (or paused) service takes the stop; one still starting gets it once it runs
+            if (!asked && look.Status is ServiceControllerStatus.Running or ServiceControllerStatus.Paused)
             {
-                try { System.Diagnostics.Process.GetProcessById(pid).Kill(entireProcessTree: true); } catch { /* exited meanwhile */ }
+                if (RequestStop(name) is not { } error) asked = true;
+                else if (refused != error)
+                {
+                    refused = error;
+                    log.Warn($"{name} did not accept the stop request: {new Win32Exception(error).Message} (error {error})");
+                }
             }
-            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(60));
+            if (DateTime.UtcNow >= deadline) break;
+            Thread.Sleep(1000);
+            look = Look(name);
         }
-        log.Info($"service {name} stopped");
+        EndProcess(name, log, timeout);
+    }
+
+    /// <summary>Sends the service (only it: the callers stop the services that depend on it first) the stop control;
+    /// null when it took it or does not run, else the error.</summary>
+    private static int? RequestStop(string name)
+    {
+        using var scm = new SafeScHandle(Win32.OpenSCManagerW(null, null, Win32.SC_MANAGER_CONNECT));
+        if (scm.IsInvalid) return Marshal.GetLastPInvokeError();
+        using var service = new SafeScHandle(Win32.OpenServiceW(scm, name, Win32.SERVICE_STOP));
+        if (service.IsInvalid) return Marshal.GetLastPInvokeError();
+        if (Win32.ControlService(service, Win32.SERVICE_CONTROL_STOP, out _)) return null;
+        var error = Marshal.GetLastPInvokeError();
+        return error == Win32.ERROR_SERVICE_NOT_ACTIVE ? null : error;
+    }
+
+    /// <summary>
+    /// The last resort of a stop that did not finish within <paramref name="waited"/>: the service's own process is
+    /// ended, and RavalDB's job object ends every PostgreSQL process with it (Raval's job ends its llama-server
+    /// processes). That needs SeDebugPrivilege: a virtual account's processes grant administrators no access of their
+    /// own. The process is opened first and ended only while the service control manager still names it as the
+    /// service's (which keeps its own handle to it until it has recorded the end), so a process that took over the ID of
+    /// one that ended is never hit. Windows counts this as a crash: held (<see cref="Hold"/>), the service is not started
+    /// again by its recovery. A service that is still not stopped a minute later is logged, not thrown about.
+    /// </summary>
+    private static void EndProcess(string name, InstallLog log, TimeSpan waited)
+    {
+        var look = Look(name);
+        var pid = look.ProcessId;
+        log.Warn($"service {name} did not stop within {waited.TotalSeconds:0} s ({look.Status?.ToString() ?? look.Reason})" + (pid > 0 ? $": ending its process {pid}" : ""));
+        if (pid > 0)
+        {
+            if (StartMode(name) != ServiceStartPlan.Disabled)
+                log.Warn($"{name} is not held: Windows counts the end of its process as a crash and may start it again");
+            var r = WinProcesses.WithDebugPrivilege(() => WinProcesses.End(pid, _ => Look(name) is { Status: { } now } after && now != ServiceControllerStatus.Stopped && after.ProcessId == pid
+                ? null : $"it is no longer the process of service {name}", TimeSpan.FromSeconds(30), withCommandLine: false), log.Info);
+            if (r.Outcome == ProcessEndOutcome.Failed) log.Warn($"the process of service {name} could not be ended ({r.Description}): {r.Reason}");
+            else if (r.Outcome == ProcessEndOutcome.Ended) log.Info($"ended the process of service {name}: {r.Description}");
+        }
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        while (true)
+        {
+            look = Look(name);
+            if (look.Missing || look.Status == ServiceControllerStatus.Stopped)
+            {
+                log.Info($"service {name} stopped");
+                return;
+            }
+            if (DateTime.UtcNow >= until) break;
+            Thread.Sleep(1000);
+        }
+        log.Warn($"service {name} is still {look.Status?.ToString() ?? look.Reason}: going on without it stopped");
     }
 
     /// <summary>Starts the service and waits until it runs; a service that stops again fails with <paramref name="diagnose"/>'s text.</summary>
