@@ -32,6 +32,32 @@ internal static class FolderAccess
 
     public static string Name(string sid) => Names.TryGetValue(sid, out var n) ? $"{n} ({sid})" : sid;
 
+    /// <summary>Groups every service's virtual account is in besides its own SID: Everyone, Authenticated Users, Users,
+    /// SERVICE.</summary>
+    public static readonly string[] ServiceGroups = ["S-1-1-0", "S-1-5-11", Users, "S-1-5-6"];
+
+    /// <summary>Whether a service's account (<paramref name="serviceSid"/> or one of <see cref="ServiceGroups"/>) may read
+    /// and run a file with these permission entries (explicit and inherited): read and execute allowed, and neither
+    /// denied. Generic rights count as what they stand for.</summary>
+    public static bool ServiceCanRun(IEnumerable<(string Sid, int Mask, bool Allow)> rules, string serviceSid)
+    {
+        const int read = 0x1, execute = 0x20, genericAll = 0x10000000, genericExecute = 0x20000000;
+        const int genericRead = unchecked((int)0x80000000);
+        var who = new HashSet<string>(ServiceGroups.Append(serviceSid), StringComparer.OrdinalIgnoreCase);
+        int allowed = 0, denied = 0;
+        foreach (var (sid, mask, allow) in rules)
+        {
+            if (!who.Contains(sid)) continue;
+            var m = mask;
+            if ((m & genericAll) != 0) m |= read | execute;
+            if ((m & genericRead) != 0) m |= read;
+            if ((m & genericExecute) != 0) m |= execute;
+            if (allow) allowed |= m;
+            else denied |= m;
+        }
+        return (allowed & (read | execute)) == (read | execute) && (denied & (read | execute)) == 0;
+    }
+
     /// <summary>
     /// Why the program folder is not safe to run services from and to put on the machine PATH, or nothing: an allow
     /// entry that lets anyone but Administrators, SYSTEM and TrustedInstaller write, append, delete or change

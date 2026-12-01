@@ -57,6 +57,14 @@ internal static class WinAcl
         return (rules, security.GetOwner(typeof(SecurityIdentifier))?.Value);
     }
 
+    /// <summary>A file's permission entries (explicit and inherited, SIDs), for <see cref="FolderAccess.ServiceCanRun"/>.</summary>
+    public static List<(string Sid, int Mask, bool Allow)> DescribeFile(string file)
+    {
+        var security = new FileInfo(file).GetAccessControl(AccessControlSections.Access);
+        return security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+            .Select(r => (r.IdentityReference.Value, (int)r.FileSystemRights, r.AccessControlType == AccessControlType.Allow)).ToList();
+    }
+
     /// <summary>The program folder as under C:\Program Files: Administrators and SYSTEM change it, everyone else (the
     /// services too, through Users) reads and runs it. Its owner becomes Administrators and everything inside only
     /// inherits these entries (a file someone placed there before keeps no grant and no owner of its own).</summary>

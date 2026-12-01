@@ -6,8 +6,13 @@
 #      (the certificate names the host) -> HTTP redirects to HTTPS -> /api/meta firstRun -> the first administrator with
 #      the token of setup-url.txt -> sign-in -> a workspace -> raval status / backup / models list -> the administrator
 #      moves HTTP to another port with `raval setup`
-#   2. the same installer again: an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data;
-#      then PostgreSQL is killed and Windows' service recovery must bring RavalDB and Raval back
+#   2. RavalDB is first turned into what older versions registered (pg_ctl runservice), then the same installer again:
+#      an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data and makes RavalDB
+#      raval.exe db-service again; then PostgreSQL's server process is killed: alone, alone while one of its children is
+#      suspended (a child that never runs keeps the shared memory and the port: RavalDB's job object must end it), and
+#      with its whole tree children first; Windows' service recovery must bring RavalDB back each time with nothing of
+#      the old PostgreSQL left, Raval answering and signing in; a last crash is followed by `raval service stop` before
+#      Windows' queued restart, which must not start RavalDB (held)
 #   3. uninstall: services and firewall rule removed, the data folder kept
 #   4. install again without parameters: the kept data folder is found (the administrator signs in as before), then
 #      uninstall with /PURGE=1
@@ -58,25 +63,103 @@ function Show-Logs {
         Write-Log "== $($f.FullName) (errors)"
         Get-Content $f.FullName -ErrorAction SilentlyContinue | Select-String -Pattern 'ERROR|error|failed|Exception|exit code' | Select-Object -Last 40 | ForEach-Object { Write-Log "   $_" }
     }
+    # what Windows recorded in the last half hour: services that did not start or ended (before a service could write
+    # a log of its own, e.g. raval.exe failing as RavalDB), recovery actions, crashes
+    $since = (Get-Date).AddMinutes(-30)
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -match [regex]::Escape($appService) } | Sort-Object TimeCreated | Select-Object -Last 30 |
+        ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -match 'PostgreSQL|Raval|\.NET Runtime|Application Error|Windows Error Reporting' } | Sort-Object TimeCreated | Select-Object -Last 30 |
+        ForEach-Object { Write-Log "Application $($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName) $($_.Id): $($_.Message)" }
     Save-Logs 'failure'
 }
 
-# what Windows and the processes looked like when a service did not come back: service states and rights, the
-# PostgreSQL, pg_ctl and raval processes, who holds the PostgreSQL port, and the event logs since $Since
+# the state of each thread of a process from the system's process list ("Wait/Suspended" for a suspended thread)
+function Get-ThreadStates([int]$Id) {
+    try {
+        return @((Get-Process -Id $Id -ErrorAction Stop).Threads | ForEach-Object {
+            if ("$($_.ThreadState)" -eq 'Wait') { "Wait/$($_.WaitReason)" } else { "$($_.ThreadState)" }
+        }) -join ', '
+    } catch { return "not readable: $($_.Exception.Message)" }
+}
+
+# suspends every thread of a process (NtSuspendProcess, as a debugger does): the state of a PostgreSQL child created
+# suspended and never resumed because its server process was killed in that moment. It needs SeDebugPrivilege: the
+# processes of NT SERVICE\RavalDB grant administrators no access of their own.
+function Suspend-Process([int]$Id) {
+    if (-not ('RavalSmoke.Native' -as [type])) {
+        Add-Type -Namespace RavalSmoke -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);
+'@
+    }
+    [System.Diagnostics.Process]::EnterDebugMode()
+    $h = [RavalSmoke.Native]::OpenProcess(0x0800, $false, $Id) # PROCESS_SUSPEND_RESUME
+    if ($h -eq [IntPtr]::Zero) { Fail "process $Id cannot be opened to suspend it (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+    try {
+        $status = [RavalSmoke.Native]::NtSuspendProcess($h)
+        if ($status -ne 0) { Fail ('NtSuspendProcess of process {0} returned 0x{1:X8}' -f $Id, $status) }
+    } finally { [void][RavalSmoke.Native]::CloseHandle($h) }
+}
+
+# the program of a Win32_Process, with backslashes: its ExecutablePath, else the first (quoted) word of its command
+# line. A process that never ran may have no ExecutablePath (WMI reads it from loader data the process has not built
+# yet), and PostgreSQL starts its children as "C:/Program Files/Raval/pgsql/bin/postgres.exe" --forkchild=... - with
+# forward slashes (canonicalize_path), so the command line never starts with the program as Windows writes it
+function Get-ProgramOf($Process) {
+    if ($Process.ExecutablePath) { return [string]$Process.ExecutablePath }
+    $cmd = "$($Process.CommandLine)".TrimStart()
+    if ($cmd.StartsWith('"')) {
+        $end = $cmd.IndexOf('"', 1)
+        if ($end -gt 0) { $first = $cmd.Substring(1, $end - 1) } else { $first = $cmd.Substring(1) }
+    } else { $first = ($cmd -split '\s+', 2)[0] }
+    return $first.Replace('/', '\')
+}
+
+# the lines RavalDB wrote to its own log since $Since (each entry starts with its local time, yyyy-MM-dd HH:mm:ss.fff)
+function Get-DbServiceLog([datetime]$Since) {
+    $lines = @(Get-Content -LiteralPath (Join-Path $DataDir 'db\log\db-service.log') -ErrorAction SilentlyContinue)
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $t = [datetime]::MinValue
+        if ($lines[$i].Length -ge 23 -and
+            [datetime]::TryParseExact($lines[$i].Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$t) -and $t -ge $Since) {
+            return $lines[$i..($lines.Count - 1)]
+        }
+    }
+    return @()
+}
+
+# what Windows and the processes looked like when a service did not come back: service states, command lines and
+# rights, the PostgreSQL, pg_ctl and raval processes (and the postgres.exe whose parent is gone, with the states of
+# their threads), who holds the PostgreSQL port, and the event logs since $Since
 function Show-RecoveryDiagnostics([datetime]$Since) {
     Write-Log '----- recovery diagnostics -----'
     foreach ($svc in @($dbService, $appService)) {
-        foreach ($a in @(@('queryex', $svc), @('qfailure', $svc), @('sdshow', $svc))) {
+        foreach ($a in @(@('queryex', $svc), @('qc', $svc), @('qfailure', $svc), @('qfailureflag', $svc), @('sdshow', $svc))) {
             $out = & (Join-Path $env:SystemRoot 'System32\sc.exe') @a 2>&1
             Write-Log "sc $($a -join ' '):"
             $out | Where-Object { "$_".Trim() } | ForEach-Object { Write-Log "   $_" }
         }
     }
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -in @('postgres.exe', 'pg_ctl.exe', 'raval.exe', 'WerFault.exe', 'cmd.exe', 'llama-server.exe') } |
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $all | Where-Object { $_.Name -in @('postgres.exe', 'pg_ctl.exe', 'raval.exe', 'WerFault.exe', 'cmd.exe', 'conhost.exe', 'llama-server.exe') } |
         ForEach-Object { Write-Log "process $($_.Name) $($_.ProcessId) (parent $($_.ParentProcessId), started $($_.CreationDate)): $($_.CommandLine)" }
+    # a postgres.exe whose parent is gone outlived its server process; "Wait/Suspended" in every thread is a child that
+    # was created suspended and never ran, which still holds the shared memory and the port it inherited
+    $byId = @{}
+    foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
+    foreach ($p in @($all | Where-Object { $_.Name -eq 'postgres.exe' })) {
+        $parent = $byId[[int]$p.ParentProcessId]
+        # a parent ID that names a younger process is not the parent (Windows reuses process IDs)
+        if ($parent -and $parent.CreationDate -le $p.CreationDate) { continue }
+        Write-Log "orphaned postgres.exe $($p.ProcessId) (parent $($p.ParentProcessId) is gone, started $($p.CreationDate)), threads: $(Get-ThreadStates ([int]$p.ProcessId)); $($p.CommandLine)"
+    }
     $port = [int](Get-Config).db.port
     if ($port -le 0) { $port = 5432 }
-    & (Join-Path $env:SystemRoot 'System32\netstat.exe') -ano -p tcp 2>&1 | Select-String -SimpleMatch ":$port " | ForEach-Object { Write-Log "netstat: $_" }
+    # netstat names the process that created a socket, which may have ended: a child that inherited it keeps it open
+    & (Join-Path $env:SystemRoot 'System32\netstat.exe') -ano -p tcp 2>&1 | Select-String -SimpleMatch ":$port " | ForEach-Object { Write-Log "netstat (PID = the socket's creator): $_" }
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $Since } -ErrorAction SilentlyContinue |
         Sort-Object TimeCreated | ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
     Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $Since } -ErrorAction SilentlyContinue |
@@ -133,6 +216,8 @@ function Assert-Services([string]$Want) {
         if (-not $svc -or $svc.Status -ne 'Running') { Show-Logs; Fail "service $s is not running ($(if ($svc) { $svc.Status } else { 'missing' }))" }
         $cim = Get-CimInstance Win32_Service -Filter "Name='$s'"
         if ($cim.StartName -ne "NT SERVICE\$s") { Fail "service $s runs as $($cim.StartName), expected the virtual account NT SERVICE\$s" }
+        # setup and `raval service start` give back the start type `raval service stop` held as Disabled
+        if ($cim.StartMode -ne 'Auto') { Fail "service $s has start mode $($cim.StartMode), expected Auto" }
         Write-Log "service $s running as $($cim.StartName), start mode $($cim.StartMode)$(if ($cim.DelayedAutoStart) { ' (delayed)' })"
     }
     if ($Want -ne 'absent') {
@@ -225,6 +310,189 @@ function Invoke-Raval([string[]]$Arguments, [int[]]$OkCodes = @(0)) {
     return Invoke-Native -File $raval -Arguments ($Arguments + @('--data-dir', $DataDir)) -OkCodes $OkCodes
 }
 
+# RavalDB runs raval.exe db-service (PostgreSQL in its job object), not pg_ctl, and writes its own log in the cluster
+function Assert-DbServiceCommand {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    $want = "`"$raval`" db-service --data-dir `"$DataDir`""
+    if ($svc.PathName -ne $want) { Show-Logs; Fail "$dbService runs '$($svc.PathName)', expected '$want'" }
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$svc.ProcessId)"
+    $postmaster = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$svc.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' })
+    if (-not $p -or $p.Name -ne 'raval.exe' -or $postmaster.Count -ne 1) {
+        Show-RecoveryDiagnostics (Get-Date).AddMinutes(-10)
+        Fail "$dbService (process $($svc.ProcessId), $(if ($p) { $p.Name } else { 'gone' })) does not run exactly one PostgreSQL server process ($($postmaster.Count))"
+    }
+    $log = Join-Path $DataDir 'db\log\db-service.log'
+    if (-not (Test-Path -LiteralPath $log)) { Fail "$dbService wrote no $log" }
+    Write-Log "$dbService runs $($svc.PathName) (process $($svc.ProcessId), PostgreSQL's server process $($postmaster[0].ProcessId))"
+}
+
+# how often Raval's watch had to start RavalDB itself: its safety net for when Windows' service recovery does not
+function Get-WatchStarts {
+    $n = 0
+    foreach ($f in @(Get-ChildItem (Join-Path $DataDir 'logs') -Filter 'raval*.log' -File -ErrorAction SilentlyContinue)) {
+        $n += @(Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue | Select-String -SimpleMatch 'service recovery did not start it').Count
+    }
+    return $n
+}
+
+# PostgreSQL's server process ends unexpectedly. RavalDB ends what is left of PostgreSQL in its job object and stops with
+# an error; Windows' service recovery starts it again (after 5 s, 15 s, then 60 s) in a new process, without Raval's
+# watch, and nothing of the old PostgreSQL may be left. -FrozenChild first suspends the server process's checkpointer
+# (every thread, as a child created suspended in the kill window that never runs): it then outlives the server process
+# with the cluster's shared memory and port inherited, and only RavalDB's job can end it - with pg_ctl this state
+# blocked every restart. -Tree ends the whole tree children first (taskkill /T); whether the server process starts a
+# child in that gap is a race, so that run proves less.
+function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild) {
+    Write-Step "PostgreSQL crashes ($Label): Windows' service recovery starts RavalDB again"
+    $svc = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    $dbPid = [int]$svc.ProcessId
+    $appPid = [int](Get-CimInstance Win32_Service -Filter "Name='$appService'").ProcessId
+    $postmaster = Get-CimInstance Win32_Process -Filter "ParentProcessId=$dbPid" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
+    if (-not $postmaster) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "$dbService (process $dbPid) runs no PostgreSQL server process" }
+    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($postmaster.ProcessId)")
+    $frozen = $null
+    if ($FrozenChild) {
+        # the checkpointer never ends on its own while it is suspended (it cannot notice its server process is gone)
+        $frozen = $children | Where-Object { "$($_.CommandLine)" -match '--forkchild="checkpointer"' } | Select-Object -First 1
+        if (-not $frozen) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "PostgreSQL's server process $($postmaster.ProcessId) has no checkpointer: $(@($children | ForEach-Object { $_.CommandLine }) -join '; ')" }
+        Suspend-Process ([int]$frozen.ProcessId)
+        $deadline = (Get-Date).AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 500
+            $states = Get-ThreadStates ([int]$frozen.ProcessId)
+            $other = @($states -split ', ' | Where-Object { $_ -ne 'Wait/Suspended' })
+        } while ($other.Count -gt 0 -and (Get-Date) -lt $deadline)
+        if ($other.Count -gt 0) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "the checkpointer $($frozen.ProcessId) is not suspended: threads $states" }
+        Write-Log "the checkpointer postgres.exe $($frozen.ProcessId) is suspended (threads $states)"
+    }
+    $watchBefore = Get-WatchStarts
+    $killedAt = Get-Date
+    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+    if ($Tree) { Invoke-Native -File $taskkill -Arguments @('/PID', "$($postmaster.ProcessId)", '/T', '/F') -OkCodes @(0, 128) | Out-Null }
+    else { Invoke-Native -File $taskkill -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null }
+    Write-Log "PostgreSQL's server process ended (postgres.exe $($postmaster.ProcessId), $($children.Count) child processes$(if ($Tree) { ', killed with it' })); $dbService was process $dbPid, $appService process $appPid"
+
+    # back: RavalDB runs in a process created after the kill (Windows reuses process IDs, so the creation time decides)
+    $deadline = (Get-Date).AddMinutes(4)
+    $back = $false
+    $db = $null
+    $app = $null
+    while (-not $back -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 3
+        $db = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+        $app = Get-CimInstance Win32_Service -Filter "Name='$appService'"
+        if ($db.State -ne 'Running' -or $app.State -ne 'Running' -or [int]$db.ProcessId -le 0) { continue }
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$db.ProcessId)"
+        $back = [bool]($p -and $p.CreationDate -gt $killedAt)
+    }
+    if (-not $back) { Show-RecoveryDiagnostics $killedAt; Show-Logs; Fail "$dbService was not started again within 4 minutes after PostgreSQL's server process ended ($Label)" }
+    $took = [int]((Get-Date) - $killedAt).TotalSeconds
+    $how = 'Raval kept running'
+    if ([int]$app.ProcessId -ne $appPid) { $how = "Raval was restarted too (process $appPid ended)" }
+    Write-Log "$dbService runs again in process $($db.ProcessId) after $took s ($how)"
+
+    # nothing of the killed PostgreSQL is left: every postgres.exe of this installation belongs to the new server process
+    $pgExe = Join-Path $installDir 'pgsql\bin\postgres.exe'
+    $newServer = Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$db.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
+    if (-not $newServer) { Show-RecoveryDiagnostics $killedAt; Fail "$dbService runs again but no PostgreSQL server process under it" }
+    $strays = @(Get-CimInstance Win32_Process -Filter "Name='postgres.exe'" | Where-Object {
+        (Get-ProgramOf $_) -eq $pgExe -and $_.ProcessId -ne $newServer.ProcessId -and $_.ParentProcessId -ne $newServer.ProcessId })
+    if ($strays.Count -gt 0) {
+        Show-RecoveryDiagnostics $killedAt
+        Fail "postgres.exe processes of the killed server are still there: $(@($strays | ForEach-Object { "$($_.ProcessId) (parent $($_.ParentProcessId)): $($_.CommandLine)" }) -join '; ')"
+    }
+    # Windows' recovery brought it back, not Raval's safety net (which waits 75 s before it starts RavalDB itself)
+    if ((Get-WatchStarts) -gt $watchBefore) { Show-RecoveryDiagnostics $killedAt; Show-Logs; Fail "Windows' service recovery did not start $dbService again: Raval's watch had to" }
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $killedAt } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -match [regex]::Escape($dbService) } | Sort-Object TimeCreated |
+        ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
+    $serviceLog = @(Get-DbServiceLog $killedAt)
+    $serviceLog | Select-Object -First 60 | ForEach-Object { Write-Log "db-service.log: $_" }
+    # the Application event log, which more people read than the cluster's folder, gets why RavalDB stopped and where
+    # PostgreSQL's last log lines are - never the lines themselves (they can quote data); db-service.log has them
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = $dbService; StartTime = $killedAt } -ErrorAction SilentlyContinue)
+    foreach ($e in $events) {
+        $text = "$($e.Message) $(@($e.Properties | ForEach-Object { $_.Value }) -join ' ')"
+        if ($text -match 'Last lines of') { Fail "an Application event of $dbService carries PostgreSQL's log lines: $text" }
+    }
+    if (-not ($serviceLog | Where-Object { $_ -match '^Last lines of ' })) { Fail "db-service.log has no lines of PostgreSQL's log since the kill" }
+    Write-Log "$($events.Count) Application event(s) of $dbService since the kill, none with PostgreSQL's log lines (db-service.log has them)"
+    if ($frozen) {
+        # the suspended checkpointer is gone (a process with its ID now would be younger), and RavalDB's job ended it -
+        # not the cleanup by program path before the next start, which would also have found it
+        $frozenId = [int]$frozen.ProcessId
+        if (@(Get-CimInstance Win32_Process -Filter "ProcessId=$frozenId" | Where-Object { $_.CreationDate -eq $frozen.CreationDate }).Count -gt 0) {
+            Show-RecoveryDiagnostics $killedAt
+            Fail "the suspended checkpointer $frozenId is still there"
+        }
+        $ended = $serviceLog | Where-Object { $_ -match 'ended with the job' -and $_ -match "postgres\.exe $frozenId \([^)]*Wait/Suspended" } | Select-Object -First 1
+        if (-not $ended) { Show-RecoveryDiagnostics $killedAt; Fail "db-service.log does not name the suspended checkpointer $frozenId (threads Wait/Suspended) among the processes ended with the job" }
+        Write-Log "RavalDB's job ended the suspended checkpointer $frozenId"
+    }
+
+    $deadline = (Get-Date).AddMinutes(2)
+    while ((Get-Date) -lt $deadline) {
+        try { if ((Invoke-WebRequest -Uri "https://$($HostName):$https/api/health" -SkipCertificateCheck -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200) { break } } catch { }
+        Start-Sleep -Seconds 3
+    }
+    Assert-Health $https $http
+    Assert-SignIn | Out-Null
+}
+
+# PostgreSQL ends again, and the administrator (or the installer, before it replaces the files of an upgrade) runs
+# `raval service stop` while Windows' recovery has the restart of RavalDB queued: the stop holds both services (start
+# type Disabled), so that restart fails instead of starting raval.exe and PostgreSQL from the program folder, and
+# `raval service start` gives them their start types back. Run after the crashes above: from RavalDB's third failure of
+# the day on, Windows waits 60 s before it restarts it, time enough to stop the services first.
+function Test-StopHoldsQueuedRestart {
+    Write-Step "PostgreSQL crashes and raval service stop comes before Windows' queued restart of $dbService, which must not start it"
+    $svc = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    $postmaster = Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$svc.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
+    if (-not $postmaster) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "$dbService (process $($svc.ProcessId)) runs no PostgreSQL server process" }
+    $killedAt = Get-Date
+    Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Seconds 1
+        $db = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    } while ($db.State -ne 'Stopped' -and (Get-Date) -lt $deadline)
+    if ($db.State -ne 'Stopped' -or [int]$db.ExitCode -ne 1067) {
+        Show-RecoveryDiagnostics $killedAt
+        Fail "$dbService is $($db.State) (exit code $($db.ExitCode)) after its server process ended, expected Stopped with exit code 1067 (so that Windows' recovery restarts it)"
+    }
+    Write-Log "$dbService stopped with exit code $($db.ExitCode) $([int]((Get-Date) - $killedAt).TotalSeconds) s after the kill: Windows' recovery has its restart queued"
+    Invoke-Raval @('service', 'stop') | Out-Null
+    foreach ($s in @($dbService, $appService)) {
+        $w = Get-CimInstance Win32_Service -Filter "Name='$s'"
+        if ($w.State -ne 'Stopped' -or $w.StartMode -ne 'Disabled') { Show-RecoveryDiagnostics $killedAt; Fail "after raval service stop $s is $($w.State) with start mode $($w.StartMode), expected Stopped and Disabled" }
+    }
+    $status = (Invoke-Raval @('status', '--json') -OkCodes @(0, 1)) -join "`n" | ConvertFrom-Json
+    if (-not (@($status.problems) | Where-Object { "$_" -match 'held' })) { Fail "raval status does not say that the services are held: $(@($status.problems) -join '; ')" }
+    # past Windows' longest restart delay (60 s) after the crash
+    $until = $killedAt.AddSeconds(85)
+    while ((Get-Date) -lt $until) {
+        Start-Sleep -Seconds 5
+        foreach ($s in @($dbService, $appService)) {
+            $w = Get-CimInstance Win32_Service -Filter "Name='$s'"
+            if ($w.State -ne 'Stopped') { Show-RecoveryDiagnostics $killedAt; Fail "$s is $($w.State) again after raval service stop: the restart Windows' recovery had queued started it" }
+        }
+    }
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $killedAt } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -match [regex]::Escape($dbService) } | Sort-Object TimeCreated |
+        ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
+    Write-Log "$dbService and $appService stayed stopped and held $([int]((Get-Date) - $killedAt).TotalSeconds) s after the crash"
+    Invoke-Raval @('service', 'start') | Out-Null
+    Assert-Services 'running'
+    Assert-DbServiceCommand
+    $deadline = (Get-Date).AddMinutes(2)
+    while ((Get-Date) -lt $deadline) {
+        try { if ((Invoke-WebRequest -Uri "https://$($HostName):$https/api/health" -SkipCertificateCheck -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200) { break } } catch { }
+        Start-Sleep -Seconds 3
+    }
+    Assert-Health $https $http
+    Assert-SignIn | Out-Null
+}
+
 try {
     Write-Step "ports and host name ($HostName -> 127.0.0.1; 443 held like on a server that already runs a web site)"
     Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`r`n127.0.0.1 $HostName" -Encoding ASCII
@@ -253,6 +521,7 @@ try {
     $httpFirst = Get-FreePort 8085
     Invoke-Installer @("/DATADIR=`"$DataDir`"", "/HOST=$HostName", "/HTTPPORT=$httpFirst")
     Assert-Services 'running'
+    Assert-DbServiceCommand
     $cfg = Get-Config
     $https = [int]$cfg.server.httpsPort
     $http = [int]$cfg.server.httpPort
@@ -317,10 +586,28 @@ try {
     if ((Get-Recorded 'HttpPort') -ne "$httpMoved") { Fail "raval setup did not record HTTP port $httpMoved for the installer's next run" }
 
     # ----- 2. upgrade in place ---------------------------------------------------------------------------------------
-    Write-Step '2. the same installer again (upgrade in place: no parameters, the installation keeps its values)'
+    # older versions registered RavalDB with pg_ctl (pg_ctl runservice): the upgrade must turn that service into
+    # raval.exe db-service in place, keeping its account, start mode and recovery actions
+    Write-Step '2. an installation as older versions left it: RavalDB registered by pg_ctl (pg_ctl runservice)'
+    Assert-DbServiceCommand
+    $pgCtl = Join-Path $installDir 'pgsql\bin\pg_ctl.exe'
+    $legacy = "`"$pgCtl`" runservice -N `"$dbService`" -D `"$(Join-Path $DataDir 'db')`" -w -t 300"
+    $changed = Invoke-CimMethod -InputObject (Get-CimInstance Win32_Service -Filter "Name='$dbService'") -MethodName Change -Arguments @{ PathName = $legacy }
+    if ($changed.ReturnValue -ne 0) { Fail "Win32_Service.Change(PathName) of $dbService returned $($changed.ReturnValue)" }
+    Invoke-Raval @('service', 'restart') | Out-Null
+    $legacySvc = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+    $legacyProc = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$legacySvc.ProcessId)"
+    if ($legacySvc.State -ne 'Running' -or -not $legacyProc -or $legacyProc.Name -ne 'pg_ctl.exe') { Show-Logs; Fail "$dbService does not run pg_ctl: $($legacySvc.State), $($legacySvc.PathName)" }
+    Write-Log "$dbService runs $($legacySvc.PathName) (process $($legacySvc.ProcessId))"
+
+    Write-Step 'the same installer again (upgrade in place: no parameters, the installation keeps its values)'
     $before = Get-Config
     Invoke-Installer @()
     Assert-Services 'running'
+    Assert-DbServiceCommand
+    if (-not (Get-Content -LiteralPath (Join-Path $DataDir 'logs\setup.log') -ErrorAction SilentlyContinue | Select-String -SimpleMatch "$dbService ran pg_ctl")) {
+        Fail "setup.log does not say that $dbService was changed from pg_ctl to raval.exe db-service"
+    }
     $after = Get-Config
     if ([int]$after.server.httpPort -eq $httpFirst) { Fail "the upgrade put back HTTP port $httpFirst of the first installation over $httpMoved of raval setup" }
     if ([int]$after.server.httpsPort -ne $https -or [int]$after.server.httpPort -ne $http -or $after.db.port -ne $before.db.port) { Fail 'the upgrade changed the ports' }
@@ -334,52 +621,19 @@ try {
     if (-not (@(Invoke-Api GET '/api/workspaces' $null $s) | Where-Object { $_.key -eq 'smoke' })) { Fail 'the upgrade lost the workspace' }
     Save-Logs 'upgrade'
 
-    # pg_ctl's service wrapper reports "stopped" with exit code 0 when PostgreSQL ends, so RavalDB's own restart actions
-    # never apply: Raval notices and starts RavalDB again itself (setup lets its service account do so)
-    Write-Step 'PostgreSQL ends unexpectedly: Raval starts RavalDB again'
-    $killedAt = Get-Date
-    $dbPid = [int](Get-CimInstance Win32_Service -Filter "Name='$dbService'").ProcessId
-    $appPid = [int](Get-CimInstance Win32_Service -Filter "Name='$appService'").ProcessId
-    # the server process (postmaster) is pg_ctl's child, directly or through cmd.exe; pg_ctl (the service) stays
-    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$dbPid")
-    $postmaster = $children | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
-    if (-not $postmaster) {
-        foreach ($c in @($children | Where-Object { $_.Name -eq 'cmd.exe' })) {
-            $postmaster = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($c.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
-            if ($postmaster) { break }
-        }
-    }
-    if (-not $postmaster) { Fail "$dbService (pg_ctl, process $dbPid) runs no PostgreSQL: $(@($children | ForEach-Object Name) -join ', ')" }
-    # only the server process, the way it crashes: its children notice and end by themselves. Killing the whole tree
-    # children first (taskkill /T) is no crash: in the gap PostgreSQL starts a new logging process, which inherits the
-    # server's redirected output, outlives everything and keeps the shared memory, so no restart can succeed.
-    Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null
-    Write-Log "PostgreSQL's server process ended (postgres.exe $($postmaster.ProcessId)); $dbService was process $dbPid, $appService process $appPid"
-    # Raval looks every 10 s and starts RavalDB at once, then after 10, 20, 40 ... s while PostgreSQL's last processes
-    # still hold its port or shared memory; Raval itself keeps running
-    $deadline = (Get-Date).AddMinutes(4)
-    $back = $false
-    while (-not $back -and (Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 5
-        $db = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
-        $app = Get-CimInstance Win32_Service -Filter "Name='$appService'"
-        $back = $db.State -eq 'Running' -and $app.State -eq 'Running' -and [int]$db.ProcessId -ne $dbPid
-    }
-    if (-not $back) { Show-RecoveryDiagnostics $killedAt; Show-Logs; Fail "RavalDB was not started again within 4 minutes after PostgreSQL ended" }
-    $how = 'Raval started it'
-    if ([int]$app.ProcessId -ne $appPid) { $how = "Raval was restarted too (process $appPid ended)" }
-    Write-Log "$dbService runs again ($how; processes $($db.ProcessId), $($app.ProcessId)) after $([int]((Get-Date) - $killedAt).TotalSeconds) s"
-    $deadline = (Get-Date).AddMinutes(2)
-    while ((Get-Date) -lt $deadline) {
-        try { if ((Invoke-WebRequest -Uri "https://$($HostName):$https/api/health" -SkipCertificateCheck -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200) { break } } catch { }
-        Start-Sleep -Seconds 3
-    }
-    Assert-Health $https $http
-    Get-ChildItem (Join-Path $DataDir 'logs') -Filter 'raval*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 |
-        ForEach-Object { Get-Content $_.FullName -ErrorAction SilentlyContinue | Select-String -SimpleMatch $dbService | Select-Object -Last 5 } |
-        ForEach-Object { Write-Log "raval log: $_" }
-    $s = Assert-SignIn
+    # RavalDB stops with an error when PostgreSQL ends, so Windows' recovery actions (5 s, 15 s, then every minute)
+    # start it again; Raval keeps running and reconnects. The server process alone (the way it crashes); then alone
+    # while its checkpointer is suspended, the state in which a child that never ran kept every pg_ctl restart from
+    # working (deterministic: the job must end it); then the whole tree children first, which may or may not leave such
+    # a child; last, a stop before Windows' queued restart (60 s from the third failure on).
+    Test-CrashRecovery 'the server process'
     Save-Logs 'recovery'
+    Test-CrashRecovery 'the server process, while a child of it is suspended and never runs again' -FrozenChild
+    Save-Logs 'recovery-frozen'
+    Test-CrashRecovery 'the whole process tree, children first' -Tree
+    Save-Logs 'recovery-tree'
+    Test-StopHoldsQueuedRestart
+    Save-Logs 'recovery-held'
 
     # ----- 3. uninstall, data kept -----------------------------------------------------------------------------------
     Write-Step '3. uninstall (the data folder is kept)'
@@ -395,6 +649,7 @@ try {
     Write-Step '4. install again on the kept data (no parameters)'
     Invoke-Installer @()
     Assert-Services 'running'
+    Assert-DbServiceCommand
     if (Test-Path (Join-Path ([string]$edition.dataDir) ([string]$edition.configFile))) { Fail "the reinstallation set up a new installation in $($edition.dataDir) instead of using $DataDir" }
     if ([int](Get-Config).server.httpsPort -ne $https -or [int](Get-Config).server.httpPort -ne $http) { Fail 'the reinstallation did not keep the ports of raval.json' }
     $script:base = "https://$($HostName):$https"
@@ -416,5 +671,6 @@ try {
     }
 }
 # every check above throws on failure; reaching here is success. Without this the step would report the exit code of
-# the last native program the test ran on purpose (taskkill of PostgreSQL), which GitHub's PowerShell wrapper passes on.
+# the last native program the test ran on purpose (taskkill of PostgreSQL's tree exits with 128 when a child had
+# already ended), which GitHub's PowerShell wrapper passes on.
 exit 0

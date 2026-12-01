@@ -14,6 +14,7 @@ namespace Raval;
 ///   raval dev-init                write a development raval.json (Linux/macOS, local PostgreSQL)
 ///   raval reset-admin <username>  new random password for a local account (break-glass)
 ///   raval version
+///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
 /// Installation commands (setup, uninstall, backup, restore, status, models) live in App/Cli.
 /// </summary>
 public static class Program
@@ -72,6 +73,9 @@ public static class Program
                 }
                 case "reset-admin":
                     return await Cli.ResetAdmin(rest);
+                case Raval.App.Install.DbServicePlan.Verb:
+                    // the Windows service RavalDB: nothing of the web server is built or loaded
+                    return Raval.App.Install.DbServiceCommand.Run(rest);
                 default:
                     return await Cli.Run(verb, rest);
             }

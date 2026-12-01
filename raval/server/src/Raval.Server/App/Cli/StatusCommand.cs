@@ -44,16 +44,22 @@ internal static class StatusCommand
         {
             foreach (var name in new[] { names.DbService, names.AppService })
             {
-                var status = WinServices.Status(name);
-                serviceMode |= status is not null;
+                var look = WinServices.Look(name);
+                var status = look.Status;
+                serviceMode |= !look.Missing;
+                // held by `raval service stop` (or a setup that did not finish): disabled until `raval service start`
+                var held = look.Missing ? null : WinServices.HeldMode(name);
+                var mode = look.Missing ? null : WinServices.StartMode(name);
                 services.Add(new JsonObject
                 {
                     ["name"] = name,
-                    ["state"] = status?.ToString() ?? "not installed",
-                    ["start"] = status is null ? null : WinServices.StartMode(name),
-                    ["account"] = status is null ? null : WinServices.Account(name),
+                    ["state"] = status?.ToString() ?? (look.Missing ? "not installed" : $"unknown ({look.Reason})"),
+                    ["start"] = mode is not null && held is not null ? $"{mode}, held (was {held})" : mode,
+                    ["account"] = look.Missing ? null : WinServices.Account(name),
                 });
-                if (status is not null && status != System.ServiceProcess.ServiceControllerStatus.Running) problems.Add($"service {name} is {status}");
+                if (status is not null && status != System.ServiceProcess.ServiceControllerStatus.Running)
+                    problems.Add($"service {name} is {status}" + (held is null ? "" : " and held since `raval service stop` or an unfinished setup: `raval service start` starts it"));
+                else if (status is null && !look.Missing) problems.Add($"service {name}: {look.Reason}");
             }
         }
         report["services"] = services;

@@ -245,7 +245,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   ports with automatic fallback when busy, host name), PostgreSQL initdb (UTF8, locale C, `--auth=scram-sha-256`)
   with tuning from the hardware profile (`shared_buffers`, `effective_cache_size`, `work_mem`,
   `maintenance_work_mem`, `max_connections`, WAL), listen 127.0.0.1 only, `pg_hba` local scram only, service
-  `RavalDB` (`pg_ctl register`, virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
+  `RavalDB` (`raval.exe db-service`: PostgreSQL in a job object that ends all of it with the service, leftovers of
+  the installation ended before each start, an error exit code when PostgreSQL ends so Windows' recovery actions
+  restart it; virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
   + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations, TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model

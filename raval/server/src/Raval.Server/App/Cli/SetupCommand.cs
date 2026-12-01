@@ -58,6 +58,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
 
     private readonly InstallNames _names = InstallNames.Current;
     private readonly List<string> _wasRunning = [];
+    /// <summary>The services this run held (<see cref="WinServices.Hold"/>): configured again by it, or given their
+    /// start types back when it fails.</summary>
+    private readonly List<string> _held = [];
     private string _dataDir = "";
     private string _installDir = "";
     private RavalOptions? _existing;
@@ -199,11 +202,18 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         foreach (var s in new[] { _names.AppService, _names.DbService })
             if (WinServices.Status(s) is { } st && st != ServiceControllerStatus.Stopped) _wasRunning.Add(s);
         if (_wasRunning.Count > 0) log.Step("stopping " + string.Join(" and ", _wasRunning));
+        // held until this run configures them again (or gives them back when it fails): a restart Windows' recovery
+        // has already queued (RavalDB stops with an error after a crash or a failed start) would otherwise start them in
+        // the middle of the setup, with the old configuration, or while processes of the installation are ended
+        foreach (var s in new[] { _names.AppService, _names.DbService })
+            if (WinServices.Hold(s, log)) _held.Add(s);
         WinServices.Stop(_names.AppService, log, TimeSpan.FromMinutes(2));
-        WinServices.Stop(_names.DbService, log, TimeSpan.FromMinutes(3));
+        WinServices.Stop(_names.DbService, log, DbServicePlan.StopWait);
         if (o.NoService && _existing?.Db.PgBinDir is { } bin && _existing.Db.PgDataDir is { } pgData && File.Exists(Path.Combine(pgData, "postmaster.pid")))
             Proc.Run(PgServer.Exe(bin, "pg_ctl"), ["stop", "-D", pgData, "-m", "fast", "-w", "-t", "120"], log, new ProcOptions { Check = false });
-        // their child processes (postgres, llama-server) may outlive the services' stop by a moment
+        // their child processes (postgres, llama-server) may outlive the services' stop by a moment, and a PostgreSQL
+        // child left from a crash (even one that never ran) keeps the cluster's shared memory and port: found by the
+        // path of its program and ended
         ProcessTools.WaitForInstallation(_installDir, _names, TimeSpan.FromSeconds(30), log, kill: true);
     }
 
@@ -404,15 +414,19 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (Services)
         {
             // the service first: its virtual account (and so its SID) exists before any permission names it
-            RegisterDbService(bin, db);
+            RegisterDbService(db);
             var dbSid = ServiceSid.Of(_names.DbService);
-            // the cluster: only the database service's account (and Administrators, SYSTEM) - not the application
+            // the cluster: only the database service's account (and Administrators, SYSTEM) - not the application; the
+            // service writes its own log there too (<cluster>\log\db-service.log)
             if (grantedUser is not null || !WinAcl.IsProtected(db) || !WinAcl.Has(db, dbSid, FileSystemRights.FullControl, inherited: true))
                 WinAcl.LockFolder(db, log, (dbSid, "(OI)(CI)F"));
             if (grantedUser is not null && grantedUser != WinAcl.LocalSystem) WinAcl.Revoke(db, grantedUser, log);
+            // the data folder itself only, to reach the cluster: raval.json and the other folders stay closed to it
             if (!WinAcl.Has(_dataDir, dbSid, FileSystemRights.ReadAndExecute, inherited: false))
                 WinAcl.Grant(_dataDir, log, (dbSid, "(RX)"));
-            WinServices.Start(_names.DbService, log, TimeSpan.FromMinutes(5), () => PgServer.TailLog(db) ?? "PostgreSQL wrote no log: see the Application event log (source PostgreSQL)");
+            EnsureServiceCanRun(dbSid, $@"NT SERVICE\{_names.DbService}");
+            WinServices.Start(_names.DbService, log, DbServicePlan.StartWait,
+                () => PgServer.TailLog(db) ?? $"PostgreSQL wrote no log: see the Application event log (source {_names.DbService})");
         }
         else
         {
@@ -429,19 +443,49 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         await PgServer.Bootstrap(_cfg, _cfg.Db.AdminUsername!, AdminPassword(), _names.Extensions, log);
     }
 
+    /// <summary>
+    /// RavalDB runs `raval.exe db-service` (<see cref="DbServiceHost"/>) as NT SERVICE\RavalDB: PostgreSQL in a job
+    /// object that ends all of it with the service, leftovers of this installation ended before each start, and an error
+    /// exit code when PostgreSQL ends on its own, so that the recovery actions below restart it. A service pg_ctl
+    /// register created (`pg_ctl runservice`, which reports a clean stop whenever PostgreSQL ends) is changed in place.
+    /// </summary>
     [SupportedOSPlatform("windows")]
-    private void RegisterDbService(string bin, string db)
+    private void RegisterDbService(string db)
     {
         log.Step($"service {_names.DbService}");
         var account = $@"NT SERVICE\{_names.DbService}";
-        var pgCtl = PgServer.Exe(bin, "pg_ctl");
-        string? binPath = null;
-        if (!WinServices.Exists(_names.DbService))
-            Proc.Run(pgCtl, ["register", "-N", _names.DbService, "-U", account, "-S", "auto", "-D", db, "-w", "-t", "300"], log);
-        else
-            // the command line pg_ctl register writes, in place (the program folder may have moved)
-            binPath = $"\"{pgCtl}\" runservice -N \"{_names.DbService}\" -D \"{db}\" -w -t 300";
-        WinServices.Configure(_names.DbService, binPath, account, _names.DbServiceDisplayName, _names.DbServiceDescription, log);
+        var binPath = DbServicePlan.ServiceCommandLine(ExePath, _dataDir, db);
+        if (WinServices.BinPath(_names.DbService) is { } was && DbServicePlan.IsPgCtlService(was))
+            log.Info($"{_names.DbService} ran pg_ctl ({was}): from now on it runs raval.exe {DbServicePlan.Verb}, which keeps every PostgreSQL process in a job " +
+                     "object and stops with an error when PostgreSQL ends, so that Windows' service recovery starts it again");
+        WinServices.CreateOrUpdate(_names.DbService, binPath, account, delayedStart: false, dependsOn: null, _names.DbServiceDisplayName, _names.DbServiceDescription, log);
+        WinEventLog.Register(_names.DbService, PgEventDll(), log);
+    }
+
+    /// <summary>PostgreSQL's event message file (its event 0 is "%1"), which shows RavalDB's events as written.</summary>
+    private string? PgEventDll() =>
+        new[] { Path.Combine(_installDir, _names.PgsqlFolder, "lib", "pgevent.dll"), Path.Combine(_installDir, _names.PgsqlFolder, "bin", "pgevent.dll") }.FirstOrDefault(File.Exists);
+
+    /// <summary>The database service runs raval.exe and PostgreSQL from the program folder: when neither its own SID nor a
+    /// group every service is in may read and run them (an administrator narrowed the folder's permissions), it gets
+    /// read and execute on the program folder.</summary>
+    [SupportedOSPlatform("windows")]
+    private void EnsureServiceCanRun(string sid, string account)
+    {
+        foreach (var file in new[] { ExePath, PgServer.Exe(PgBin, "postgres") })
+        {
+            List<(string Sid, int Mask, bool Allow)> rules;
+            try { rules = WinAcl.DescribeFile(file); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                log.Warn($"the permissions of {file} could not be read ({e.Message}): {account} must be able to read and run it");
+                return;
+            }
+            if (FolderAccess.ServiceCanRun(rules, sid)) continue;
+            log.Info($"{account} may not read and run {file}: it gets read and execute on the program folder {_installDir}");
+            WinAcl.Grant(_installDir, log, (sid, "(OI)(CI)RX"));
+            return;
+        }
     }
 
     private async Task DevDatabase()
@@ -609,8 +653,8 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         var appSid = ServiceSid.Of(_names.AppService);
         if (!WinAcl.Has(_dataDir, appSid, FileSystemRights.Modify, inherited: true))
             WinAcl.Grant(_dataDir, log, (appSid, "(OI)(CI)M"));
-        // the application starts the database service again when PostgreSQL ends (pg_ctl then reports a clean stop, so
-        // Windows' recovery for RavalDB never applies): DatabaseServiceWatch
+        // Windows' recovery starts RavalDB again when PostgreSQL ends (it then stops with an error); should it stay
+        // stopped anyway, the application starts it itself: DatabaseServiceWatch
         WinServices.AllowStart(_names.DbService, appSid, log);
     }
 
@@ -713,16 +757,28 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Step($"{_names.Product} {AppInfo.Version} is {state}: {url}{next}{warned}");
     }
 
-    /// <summary>A failed run: the reason where people find it (logs\setup-error.txt), and services that ran before
-    /// started again.</summary>
+    /// <summary>A failed run: the reason where people find it (logs\setup-error.txt), the services this run held given
+    /// their start types back, and services that ran before started again.</summary>
     public void OnFailure(string reason)
     {
+        var stillHeld = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (var s in _held)
+            {
+                try { WinServices.Release(s, ServiceStartPlan.SetupMode(delayed: s == _names.AppService), log, enable: false); }
+                catch (Exception e) { log.Warn($"{s} is still held: {e.Message}"); }
+            }
+            // held before this run (`raval service stop`, which the installer runs before it replaces the files)
+            stillHeld.AddRange(new[] { _names.DbService, _names.AppService }.Where(s => WinServices.HeldMode(s) is not null));
+        }
         try
         {
             if (_dataDir.Length > 0 && Directory.Exists(Path.Combine(_dataDir, "logs")))
             {
                 var text = $"{_names.Product} setup failed ({DateTime.Now:yyyy-MM-dd HH:mm:ss}).\r\n\r\nReason: {log.Mask(reason)}\r\n\r\n" +
-                           $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n";
+                           $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n" +
+                           (stillHeld.Count > 0 ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held); `raval service start` starts them as they are.\r\n" : "");
                 File.WriteAllText(Path.Combine(_dataDir, "logs", "setup-error.txt"), text, new UTF8Encoding(false));
             }
         }
@@ -733,7 +789,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             try
             {
                 if (!WinServices.Exists(s)) continue;
-                WinServices.Start(s, log, TimeSpan.FromMinutes(3));
+                WinServices.Start(s, log, s == _names.DbService ? DbServicePlan.StartWait : TimeSpan.FromMinutes(3));
                 log.Info($"{s} started again");
             }
             catch (Exception e) { log.Warn($"{s} not started again: {e.Message}"); }
