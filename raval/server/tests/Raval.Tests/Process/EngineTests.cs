@@ -508,6 +508,31 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AnUnexpectedConnectorFailureBecomesARetryableIncident()
+    {
+        var u = await User("svcerr");
+        app.Ai.Responder = _ => throw new InvalidOperationException("model server crashed");
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.Service("ask", new { connector = new { type = "ai", prompt = "خلاصهٔ پرونده", resultVariable = "summary", retries = 1 } })}}
+                {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "ask", "next", "end")}}
+                """));
+            var r = await app.Start(p, u);
+            await app.RunJobs(); // not a dead job: an incident the monitor can retry
+            var incident = Assert.Single(await app.Incidents(r.InstanceId));
+            Assert.Equal("ask", incident.Node);
+            app.Ai.Responder = _ => "پرونده کامل است.";
+            var admin = ProcessTestApp.Ctx(await app.AdminId());
+            Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+            await app.RunJobs();
+            Assert.NotNull(await app.OneTask(r.InstanceId, "next"));
+            Assert.Equal("پرونده کامل است.", (await app.Instance(r.InstanceId)).Variables["summary"]!.GetValue<string>());
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task SoapConnectorUsesXPathMappings()
     {
         var u = await User("soap");

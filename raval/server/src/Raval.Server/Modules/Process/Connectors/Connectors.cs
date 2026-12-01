@@ -94,6 +94,13 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         catch (ExpressionException e) { return ConnectorOutcome.Fail(e.Message); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return ConnectorOutcome.Fail("مهلت پاسخ سرویس به پایان رسید."); }
         catch (HttpRequestException e) { return ConnectorOutcome.Fail("ارتباط با سرویس برقرار نشد: " + e.Message); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // SMTP/socket errors, bad addresses, AI gateway failures …: a failed call the engine retries and then turns into
+            // an incident (or an error boundary) — never an exception that kills the job and leaves the token waiting forever
+            log.LogWarning(e, "connector {Type} of {Node} failed", type, call.NodeName);
+            return ConnectorOutcome.Fail($"اتصال «{call.NodeName}» ناموفق بود: {e.Message}");
+        }
     }
 
     // ------------------------------------------------------------------------------------------ HTTP / REST
