@@ -170,6 +170,7 @@ const M = {
   emptyText: "متن جستجو خالی است.",
   badChar: (c: string) => `نویسهٔ «${c}» اینجا معنا ندارد.`,
   badNumber: (t: string) => `عدد «${clip(t)}» درست نیست.`,
+  longNumber: (t: string) => `عدد «${clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).`,
   badDate: (t: string) => `تاریخ «${clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.`,
   needField: (t: string) => `اینجا نام فیلد لازم است، نه «${clip(t)}».`,
   unknownField: (t: string) => `فیلد «${clip(t)}» شناخته نیست.`,
@@ -453,11 +454,41 @@ function numberText(text: string): string | null {
   return /^-?[0-9]+(\.[0-9]+)?$/.test(s) ? s : null;
 }
 
-const numberNode = (canonical: string) => Number(canonical) || 0;
+/** The largest numbers both parsers read exactly: at most 15 significant digits (what a JavaScript number keeps) and at most
+ * 28 digits before or after the point (what the server's decimal holds). */
+const MAX_SIGNIFICANT_DIGITS = 15;
+const MAX_NUMBER_DIGITS = 28;
 
+/** A canonical number (-?digits(.digits)?) as a number; null when it has too many digits. */
+function numberNode(canonical: string): number | null {
+  const s = canonicalNumber(canonical);
+  const [whole, fraction = ""] = s.replace(/^-/, "").split(".");
+  const significant = (whole + fraction).replace(/^0+/, "").replace(/0+$/, "");
+  if (whole.replace(/^0+/, "").length > MAX_NUMBER_DIGITS || fraction.length > MAX_NUMBER_DIGITS || significant.length > MAX_SIGNIFICANT_DIGITS) return null;
+  return Number(s);
+}
+
+/** A canonical number without leading zeros, trailing zeros after the point or a negative zero (00120.50 → 120.5). */
+function canonicalNumber(canonical: string): string {
+  const negative = canonical.startsWith("-");
+  const [w, f = ""] = (negative ? canonical.slice(1) : canonical).split(".");
+  const whole = w.replace(/^0+/, "");
+  const fraction = f.replace(/0+$/, "");
+  const text = (whole.length === 0 ? "0" : whole) + (fraction.length > 0 ? "." + fraction : "");
+  return negative && text !== "0" ? "-" + text : text;
+}
+
+/** A number in plain decimal notation (never 1e-7 or 1e+21, which the parser does not read). */
 function numberString(n: number): string {
   const s = String(n);
-  return s === "-0" ? "0" : s;
+  if (s === "-0") return "0";
+  const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+  if (!m) return s;
+  const digits = m[2] + (m[3] ?? "");
+  const point = parseInt(m[4], 10) + 1; // where the decimal point falls in the digits
+  if (point <= 0) return m[1] + "0." + "0".repeat(-point) + digits;
+  if (point >= digits.length) return m[1] + digits + "0".repeat(point - digits.length);
+  return m[1] + digits.slice(0, point) + "." + digits.slice(point);
 }
 
 // ================================================================== condition nodes
@@ -935,7 +966,8 @@ class Parser {
       case "number": {
         const canonical = v.kind === "num" ? v.text : v.kind === "str" ? numberText(v.text) : null;
         if (canonical === null) return this.err(M.notNumber(label, v.kind === "str" ? v.text : v.raw), v.start, v.end);
-        return leaf(f.key, jop, numberNode(canonical));
+        const number = numberNode(canonical);
+        return number !== null ? leaf(f.key, jop, number) : this.err(M.longNumber(v.kind === "str" ? v.text : v.raw), v.start, v.end);
       }
       case "choice":
       case "multi": {
@@ -1128,8 +1160,10 @@ class Parser {
   private rangeNumber(f: RqlField, v: Val): number | null {
     if (v.kind === "func") { this.error(M.functionNotFor(v.name!, f.label), v.start, v.end); return null; }
     const canonical = v.kind === "num" ? v.text : v.kind === "str" ? numberText(v.text) : null;
-    if (canonical !== null) return numberNode(canonical);
-    this.error(M.notNumber(f.label, v.kind === "str" ? v.text : v.raw), v.start, v.end);
+    if (canonical === null) { this.error(M.notNumber(f.label, v.kind === "str" ? v.text : v.raw), v.start, v.end); return null; }
+    const number = numberNode(canonical);
+    if (number !== null) return number;
+    this.error(M.longNumber(v.kind === "str" ? v.text : v.raw), v.start, v.end);
     return null;
   }
 
@@ -1323,7 +1357,7 @@ class Formatter {
       case "number": {
         if (typeof v === "number") return numberString(v);
         const t = numberText(s);
-        return t !== null ? numberString(Number(t)) : quote(s);
+        return t !== null ? canonicalNumber(t) : quote(s);
       }
       case "bool":
         return s === "true" || s === "false" ? s : quote(s);

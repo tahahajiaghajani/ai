@@ -1490,6 +1490,67 @@
       "formatFa": "«در» = «x» و حالت = «الف» و حالت = «الف»"
     },
     {
+      "name": "error: a number beyond a decimal",
+      "text": "amount = 79228162514264337593543950336",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «79228162514264337593543950336» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 9, "end": 38}]
+    },
+    {
+      "name": "error: a quoted number beyond a decimal",
+      "text": "amount = \"100000000000000000000000000000\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «100000000000000000000000000000» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 9, "end": 41}]
+    },
+    {
+      "name": "error: a long number in BETWEEN and in a list",
+      "text": "amount BETWEEN 1 AND 100000000000000000000000000000 OR amount IN (100000000000000000000000000000, 5)",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "عدد «100000000000000000000000000000» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 21, "end": 51},
+        {"message": "عدد «100000000000000000000000000000» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 66, "end": 96}
+      ]
+    },
+    {
+      "name": "error: more significant digits than a browser number keeps",
+      "text": "amount = 9007199254740993",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «9007199254740993» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).", "start": 9, "end": 25}]
+    },
+    {
+      "name": "large, small and long-written numbers within the bounds",
+      "text": "amount < 10,000,000,000,000,000 AND amount != 123456789012345 AND rate != 0.0000001 AND amount != 000000000000000000000000000000000001.500",
+      "condition": {
+        "all": [
+          {"field": "amount", "op": "lt", "value": 10000000000000000},
+          {"field": "amount", "op": "ne", "value": 123456789012345},
+          {"field": "rate", "op": "ne", "value": 0.0000001},
+          {"field": "amount", "op": "ne", "value": 1.5}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ < 10000000000000000 AND مبلغ != 123456789012345 AND نرخ != 0.0000001 AND مبلغ != 1.5",
+      "formatFa": "مبلغ < 10000000000000000 و مبلغ != 123456789012345 و نرخ != 0.0000001 و مبلغ != 1.5",
+      "matches": [0, 1, 2, 3]
+    },
+    {
+      "name": "format: numbers in plain notation",
+      "format": "مبلغ > 0.0000001 AND مبلغ < 7900000000000000000000000000 AND مبلغ != 12.5",
+      "formatFa": "مبلغ > 0.0000001 و مبلغ < 7900000000000000000000000000 و مبلغ != 12.5",
+      "formatCondition": {
+        "all": [
+          {"field": "amount", "op": "gt", "value": 1e-7},
+          {"field": "amount", "op": "lt", "value": 7.9e27},
+          {"field": "amount", "op": "ne", "value": "0012.50"}
+        ]
+      },
+      "formatKeys": "amount > 0.0000001 AND amount < 7900000000000000000000000000 AND amount != 12.5"
+    },
+    {
       "name": "format: ConditionBuilder conditions",
       "format": "مبلغ BETWEEN 1000 AND 2000 AND «نام و نام خانوادگی» ~ «علی*» AND ثبت‌کننده = currentUser() AND «تاریخ ثبت» >= -30d AND شعبه = user.attributes.branch AND (شعبه NOT IN («تهران», «شیراز») OR NOT برچسب‌ها ~ «ویژه») ORDER BY مبلغ DESC",
       "formatFa": "مبلغ بین 1000 و 2000 و «نام و نام خانوادگی» ~ «علی*» و ثبت‌کننده = currentUser() و «تاریخ ثبت» >= -30d و شعبه = user.attributes.branch و (شعبه نه در («تهران»، «شیراز») یا نه برچسب‌ها ~ «ویژه») مرتب بر اساس مبلغ نزولی",

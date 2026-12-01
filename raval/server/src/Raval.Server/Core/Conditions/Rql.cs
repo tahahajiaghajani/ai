@@ -303,6 +303,7 @@ public static class Rql
         public const string NoDirectory = "برای نوشتن نام افراد، گروه‌ها و واحدها دسترسی «مشاهدهٔ کاربران» لازم است.";
         public static string BadChar(string c) => $"نویسهٔ «{c}» اینجا معنا ندارد.";
         public static string BadNumber(string t) => $"عدد «{Clip(t)}» درست نیست.";
+        public static string LongNumber(string t) => $"عدد «{Clip(t)}» بیش از اندازه بزرگ یا پررقم است (حداکثر ۱۵ رقم معنادار).";
         public static string BadDate(string t) => $"تاریخ «{Clip(t)}» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.";
         public static string NeedField(string t) => $"اینجا نام فیلد لازم است، نه «{Clip(t)}».";
         public static string UnknownField(string t) => $"فیلد «{Clip(t)}» شناخته نیست.";
@@ -625,12 +626,37 @@ public static class Rql
         return Regex.IsMatch(s, "^-?[0-9]+(\\.[0-9]+)?$", RegexOptions.CultureInvariant) ? s : null;
     }
 
-    private static JsonNode NumberNode(string canonical)
+    /// <summary>
+    /// The largest numbers both parsers read exactly: at most 15 significant digits (what a JavaScript number keeps) and at
+    /// most 28 digits before or after the point (what a decimal holds).
+    /// </summary>
+    private const int MaxSignificantDigits = 15;
+    private const int MaxNumberDigits = 28;
+
+    /// <summary>A canonical number (-?digits(.digits)?) as JSON: a long or a decimal; null when it has too many digits.</summary>
+    private static JsonNode? NumberNode(string canonical)
     {
-        var s = canonical;
-        if (s.Contains('.')) s = s.TrimEnd('0').TrimEnd('.');
-        if (!s.Contains('.') && long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l)) return JsonValue.Create(l);
+        var s = CanonicalNumber(canonical);
+        var unsigned = s.TrimStart('-');
+        var point = unsigned.IndexOf('.');
+        var whole = point < 0 ? unsigned : unsigned[..point];
+        var fraction = point < 0 ? "" : unsigned[(point + 1)..];
+        var significant = (whole + fraction).TrimStart('0').TrimEnd('0');
+        if (whole.TrimStart('0').Length > MaxNumberDigits || fraction.Length > MaxNumberDigits || significant.Length > MaxSignificantDigits) return null;
+        if (point < 0 && long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l)) return JsonValue.Create(l);
         return JsonValue.Create(decimal.Parse(s, NumberStyles.Number, CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>A canonical number without leading zeros, trailing zeros after the point or a negative zero (00120.50 → 120.5).</summary>
+    private static string CanonicalNumber(string canonical)
+    {
+        var negative = canonical.StartsWith('-');
+        var s = negative ? canonical[1..] : canonical;
+        var point = s.IndexOf('.');
+        var whole = (point < 0 ? s : s[..point]).TrimStart('0');
+        var fraction = point < 0 ? "" : s[(point + 1)..].TrimEnd('0');
+        var text = (whole.Length == 0 ? "0" : whole) + (fraction.Length > 0 ? "." + fraction : "");
+        return negative && text != "0" ? "-" + text : text;
     }
 
     private static string NumberString(decimal d)
@@ -1203,7 +1229,7 @@ public static class Rql
                 {
                     var canonical = v.Kind == VK.Num ? v.Text : v.Kind == VK.Str ? NumberText(v.Text) : null;
                     if (canonical is null) return Err(M.NotNumber(label, v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
-                    return Leaf(f.Key, jop, NumberNode(canonical));
+                    return NumberNode(canonical) is { } number ? Leaf(f.Key, jop, number) : Err(M.LongNumber(v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
                 }
                 case "choice":
                 case "multi":
@@ -1448,8 +1474,9 @@ public static class Rql
         {
             if (v.Kind == VK.Func) { Error(M.FunctionNotFor(v.Name, f.Label), v.Start, v.End); return null; }
             var canonical = v.Kind == VK.Num ? v.Text : v.Kind == VK.Str ? NumberText(v.Text) : null;
-            if (canonical is not null) return NumberNode(canonical);
-            Error(M.NotNumber(f.Label, v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
+            if (canonical is null) { Error(M.NotNumber(f.Label, v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End); return null; }
+            if (NumberNode(canonical) is { } number) return number;
+            Error(M.LongNumber(v.Kind == VK.Str ? v.Text : v.Raw), v.Start, v.End);
             return null;
         }
 
@@ -1595,7 +1622,7 @@ public static class Rql
             {
                 case "number":
                     if (!isString && ConditionEvaluator.Num(v) is { } num) return NumberString(num);
-                    return NumberText(s) is { } t ? NumberString(decimal.Parse(t, CultureInfo.InvariantCulture)) : Quote(s);
+                    return NumberText(s) is { } t ? CanonicalNumber(t) : Quote(s);
                 case "bool":
                     return s is "true" or "false" ? s : Quote(s);
                 case "choice":
