@@ -1,6 +1,6 @@
 // The board (Kanban) layout: columns by a field with counts and WIP limits, swimlanes, cards moved by drag and drop
 // (HTML5) or from the keyboard (Alt+← / Alt+→, or the card's «انتقال به» menu). Server: RecordQuery.Grouped, RecordPatch.
-import { Fragment, useLayoutEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Dropdown, Empty, Spin, Tag, Tooltip } from "antd";
 import { MoreOutlined } from "@ant-design/icons";
@@ -11,7 +11,7 @@ import {
   appendCards, boardColumns, boardLanes, canMove, cellGroup, colorOf, fromServer, laneMovable, moveCard, moveSet, neighbour, nextOffset, NO_VALUE,
   replaceCard, valueOfKey, type BoardColumn, type BoardLane, type Cell,
 } from "./board";
-import { CardBody, useMove } from "./shared";
+import { CardBody, useKeepFocus, useMove } from "./shared";
 import type { BaseQuery, BoardOptions, GroupData, GroupedList, LayoutRecord } from "./types";
 
 const PAGE = 20;
@@ -43,21 +43,28 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
   const [drag, setDrag] = useState<{ card: LayoutRecord; from: Cell } | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const keepFocus = useKeepFocus(root);
 
   const columns = boardColumns({ field, fieldDef, configured: options.columns, groups, hideEmpty: options.hideEmpty });
   const lanes: BoardLane[] = lane ? boardLanes(groups) : [{ key: NO_VALUE, value: null, label: "", count: list.data?.total ?? 0 }];
   if (lane && lanes.length === 0) lanes.push({ key: NO_VALUE, value: null, label: "", count: 0 });
 
-  const doMove = async (card: LayoutRecord, from: Cell, to: Cell) => {
+  /** A move: shown at once, then the server's answer (or the card back where it was). One moved from the keyboard or its
+   * menu keeps the focus wherever it is drawn, so the next Alt+arrow moves it on. */
+  const doMove = async (card: LayoutRecord, from: Cell, to: Cell, via: "drag" | "key" | "menu" = "drag") => {
     if (!card.editable || !canMove({ field, from, to, laneMovable: acrossLanes })) return;
+    const follow = (first = false) => { if (via !== "drag") keepFocus(card.id, first && via === "menu"); };
     const before = groups;
     const column = columns.find((c) => c.key === to.column);
+    follow(true);
     setGroups(moveCard(groups, card, from, to, { label: column?.label ?? "", laneLabel: lanes.find((l) => l.key === to.lane)?.label }));
     const o = await move(card, moveSet(field, from, to, lane));
-    if (o.kind === "refused") { setGroups(before); return; }
+    if (o.kind === "refused") { follow(); setGroups(before); return; }
     // a later move of the card is on its way (its answer shows), or this one was never sent (an earlier one was refused)
     if (o.kind !== "done" || !o.latest) return;
     const r = o.result;
+    follow();
     if (r.readable && r.record) setGroups((gs) => replaceCard(gs, r.record!));
     else setGroups((gs) => gs.map((g) => ({ ...g, count: g.records.some((x) => x.id === card.id) ? g.count - 1 : g.count, records: g.records.filter((x) => x.id !== card.id) })));
   };
@@ -88,14 +95,14 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
     if (!step) return;
     e.preventDefault();
     const next = neighbour(columns, cell.column, step as 1 | -1);
-    if (next) void doMove(card, cell, { column: next.key, lane: cell.lane });
+    if (next) void doMove(card, cell, { column: next.key, lane: cell.lane }, "key");
   };
 
   const renderCard = (card: LayoutRecord, cell: Cell) => {
     const color = colorOf(options.colorField, options.colorField ? fieldMap.get(options.colorField) : undefined, card);
     const targets = columns.filter((c) => canMove({ field, from: cell, to: { column: c.key, lane: cell.lane }, laneMovable: acrossLanes }));
     return (
-      <div key={card.id} className={`rv-card${drag?.card.id === card.id ? " rv-dragging" : ""}${card.editable ? " rv-movable" : ""}`}
+      <div key={card.id} data-id={card.id} className={`rv-card${drag?.card.id === card.id ? " rv-dragging" : ""}${card.editable ? " rv-movable" : ""}`}
         style={color ? { borderInlineStartColor: color } : undefined}
         draggable={!!card.editable} tabIndex={0} role="button"
         aria-label={`${card.title ?? card.number ?? ""}${card.editable ? " — با Alt و پیکان‌های چپ و راست جابه‌جا می‌شود" : ""}`}
@@ -111,7 +118,7 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
           <span className="rv-card-menu" onClick={(e) => e.stopPropagation()}>
             <Dropdown trigger={["click"]} menu={{
               items: [{ key: "to", type: "group", label: "انتقال به", children: targets.map((c) => ({ key: c.key, label: c.label })) }],
-              onClick: ({ key }) => void doMove(card, cell, { column: key, lane: cell.lane }),
+              onClick: ({ key }) => void doMove(card, cell, { column: key, lane: cell.lane }, "menu"),
             }}>
               <Button size="small" type="text" icon={<MoreOutlined />} aria-label="انتقال به ستون دیگر" />
             </Dropdown>
@@ -156,7 +163,7 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
 
   if (columns.length === 0) return <Empty description="ستونی برای نشان دادن نیست." />;
   return (
-    <div className="rv-board-scroll">
+    <div className="rv-board-scroll" ref={root}>
       <div className="rv-board" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(240px, 280px))` }}>
         {columns.map((c) => (
           <div key={c.key} className={`rv-col-head${c.over ? " rv-wip-over" : ""}`}>

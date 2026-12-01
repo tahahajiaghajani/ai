@@ -1,7 +1,7 @@
 // The calendar layout: Jalali month and week grids (Saturday first, Tehran time) with records on the days they cover;
 // a record moves to another day by drag and drop, or from the keyboard (Alt + arrows: a day, or a week up and down).
 // Server: RecordQuery.Windowed (the window of the grid), RecordPatch.
-import { useLayoutEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Popover, Segmented, Space, Spin, Typography } from "antd";
 import { LeftOutlined, RightOutlined } from "@ant-design/icons";
@@ -15,7 +15,7 @@ import {
   type GridDay,
 } from "./dates";
 import { dateKind, dateValue, movableDate, placeOnDays, recordTitle, shiftSet, spanOf, type Span } from "./records";
-import { useMove } from "./shared";
+import { useKeepFocus, useMove } from "./shared";
 import type { BaseQuery, CalendarOptions, LayoutRecord, WindowList } from "./types";
 
 type Mode = "month" | "week";
@@ -62,19 +62,25 @@ export function CalendarView({ formId, query, options, fields, onOpen }: {
   const [drag, setDrag] = useState<{ record: LayoutRecord; day: string } | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const movable = (r: LayoutRecord) => !!r.editable && movableDate(start, r);
+  const root = useRef<HTMLDivElement>(null);
+  const keepFocus = useKeepFocus(root);
 
-  /** A record moved by whole days: its start, and its end with it. */
-  const doMove = async (r: LayoutRecord, days: number) => {
+  /** A record moved by whole days: its start, and its end with it. One moved from the keyboard keeps the focus on the day
+   * it is drawn on now, so the next Alt+arrow moves it on. */
+  const doMove = async (r: LayoutRecord, days: number, fromKeyboard = false) => {
     if (!days || !movable(r)) return;
     const set = shiftSet(r, start, end, days, days, fieldMap);
     if (Object.keys(set).length === 0) return;
+    const follow = () => { if (fromKeyboard) keepFocus(r.id); };
     const before = items;
+    follow();
     setItems(items.map((x) => (x.id === r.id ? { ...x, data: { ...x.data, ...set } } : x)));
     const o = await move(r, set);
-    if (o.kind === "refused") { setItems(before); return; }
+    if (o.kind === "refused") { follow(); setItems(before); return; }
     // a later move of the record is on its way (its answer shows), or this one was never sent (an earlier one was refused)
     if (o.kind !== "done" || !o.latest) return;
     const res = o.result;
+    follow();
     if (res.readable && res.record) setItems((xs) => xs.map((x) => (x.id === r.id ? res.record! : x)));
     else setItems((xs) => xs.filter((x) => x.id !== r.id));
   };
@@ -91,7 +97,7 @@ export function CalendarView({ formId, query, options, fields, onOpen }: {
     const days = KEY_DAYS[e.key];
     if (!days) return;
     e.preventDefault();
-    void doMove(r, days);
+    void doMove(r, days, true);
   };
 
   const chip = (r: LayoutRecord, day: string) => {
@@ -99,7 +105,7 @@ export function CalendarView({ formId, query, options, fields, onOpen }: {
     const time = mode === "week" && dateKind(start, fieldMap.get(start)) === "datetime" ? timeText(dateValue(r, start)) : "";
     const title = recordTitle(r, options.titleField, fieldMap);
     return (
-      <div key={r.id} className={`rv-event${movable(r) ? " rv-movable" : ""}${drag?.record.id === r.id ? " rv-dragging" : ""}`}
+      <div key={r.id} data-id={r.id} className={`rv-event${movable(r) ? " rv-movable" : ""}${drag?.record.id === r.id ? " rv-dragging" : ""}`}
         style={color ? { borderInlineStartColor: color } : undefined} title={title}
         draggable={movable(r)} tabIndex={0} role="button"
         aria-label={`${title}${movable(r) ? " — با Alt و پیکان‌ها جابه‌جا می‌شود" : ""}`}
@@ -144,7 +150,7 @@ export function CalendarView({ formId, query, options, fields, onOpen }: {
   };
 
   return (
-    <div className="rv-calendar">
+    <div className="rv-calendar" ref={root}>
       <div className="rv-toolbar">
         <Space wrap>
           <Button onClick={() => setAnchor(todayIso())}>امروز</Button>

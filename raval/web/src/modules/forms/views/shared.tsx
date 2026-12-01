@@ -1,5 +1,5 @@
 // Pieces the board, calendar and timeline share: moves (PATCH) with the server's Persian messages, the card's body.
-import { useCallback, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
 import { App } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "@/app/api";
@@ -65,6 +65,29 @@ export function useMove(formId: string) {
     queue.tail = outcome.then((o) => o.kind === "done" && o.result.readable);
     return outcome;
   }, [formId, message, qc]);
+}
+
+/**
+ * The focus of a record moved from the keyboard (or its menu): its element mounts afresh where it now is, so the focus is
+ * put back on it there — then the next Alt+arrow moves it on. keep(id) before each change that moves it (the move, the
+ * server's answer, a refused move put back); the element is the first one under root whose data-id is the record's.
+ * Nothing happens when the focus has gone to something else meanwhile, unless forced (a menu of the record had it).
+ */
+export function useKeepFocus(root: RefObject<HTMLElement | null>) {
+  const pending = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const id = pending.current;
+    if (!id) return;
+    pending.current = null;
+    const el = [...(root.current?.querySelectorAll<HTMLElement>("[data-id]") ?? [])].find((x) => x.dataset.id === id);
+    if (el && document.activeElement !== el) el.focus();
+  });
+  return useCallback((id: string, force = false) => {
+    let active = document.activeElement as HTMLElement | null;
+    const lost = !active || active === document.body || !active.isConnected;
+    while (active && active.dataset?.id !== id) active = active.parentElement;
+    if (force || lost || active) pending.current = id;
+  }, []);
 }
 
 /** The face of a card: title, number, the chosen fields (values as the person may read them). */

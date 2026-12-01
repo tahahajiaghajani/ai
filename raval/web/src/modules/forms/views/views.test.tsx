@@ -93,6 +93,12 @@ async function dragTo(card: Element, target: Element) {
   await fire(card, "dragend");
 }
 
+/** The focused element, named for a failing expectation. */
+const focused = (cls: string, text: string) => {
+  const a = document.activeElement as HTMLElement | null;
+  return a?.classList.contains(cls) && a.textContent!.includes(text) ? `the ${text}` : `<${a?.tagName.toLowerCase()}>`;
+};
+
 const record = (id: string, data: Record<string, unknown>, extra: Partial<LayoutRecord> = {}): LayoutRecord => ({
   id, formId: "f1", formVersion: 1, number: `LN-${id}`, title: `وام ${id}`, status: "submitted", version: 2, data,
   createdAt: "2025-11-01T08:00:00Z", updatedAt: "2025-11-01T08:00:00Z", uniquePermissions: false, editable: true, ...extra,
@@ -236,6 +242,36 @@ describe("the board", () => {
     expect(cardIn(2)).toBeDefined();
     await page.unmount();
   });
+
+  it("keeps the focus on a card moved from the keyboard, so the next Alt+arrow moves it on", async () => {
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }),
+      "PATCH /forms/f1/records/a": (body) => ({
+        data: { id: "a", readable: true, version: body.expectedVersion + 1, record: record("a", { status: body.set.status, amount: 5000 }, { version: body.expectedVersion + 1 }) },
+      }),
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const card = page.div.querySelector<HTMLElement>(".rv-card")!;
+    card.focus();
+    expect(document.activeElement).toBe(card);
+
+    await key(card, "ArrowLeft");
+    await waitFor(() => page.div.querySelectorAll(".rv-cell")[1].textContent!.includes("وام a"), "the card in its new column");
+    expect(focused("rv-card", "وام a")).toBe("the وام a");
+    await settle(); // the server's answer re-renders the card: still focused
+    expect(focused("rv-card", "وام a")).toBe("the وام a");
+
+    await key(document.activeElement!, "ArrowLeft");
+    await waitFor(() => page.div.querySelectorAll(".rv-cell")[2].textContent!.includes("وام a"), "the card a column further");
+    await settle();
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { set: { status: "review" }, expectedVersion: 2 },
+      { set: { status: "rejected" }, expectedVersion: 3 },
+    ]);
+    expect(focused("rv-card", "وام a")).toBe("the وام a");
+    await page.unmount();
+  });
 });
 
 // ------------------------------------------------------------------------------------------ timeline
@@ -323,6 +359,38 @@ describe("the calendar", () => {
     await waitFor(() => calls.some((c) => c.method === "PATCH"), "the move");
     expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({ set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 });
     await waitFor(() => days[12].querySelector(".rv-event") !== null && days[9].querySelector(".rv-event") === null, "the record a day later");
+    await page.unmount();
+  });
+
+  it("keeps the focus on a record moved from the keyboard", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:00:00Z")); // ۱۰ آذر ۱۴۰۴
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01" })], total: 1, pageSize: 500 } }),
+      "PATCH /forms/f1/records/a": (body) => ({
+        data: { id: "a", readable: true, version: body.expectedVersion + 1, record: record("a", body.set, { version: body.expectedVersion + 1 }) },
+      }),
+    });
+    const page = await render(<CalendarView formId="f1" query={{}} options={{ start: "start" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-event").length > 0, "the record");
+    const days = () => [...page.div.querySelectorAll<HTMLElement>(".rv-day")];
+    const chip = page.div.querySelector<HTMLElement>(".rv-event")!;
+    chip.focus();
+    expect(document.activeElement).toBe(chip);
+
+    await key(chip, "ArrowLeft"); // a day later: the chip is drawn in the next day's cell
+    await waitFor(() => days()[10].querySelector(".rv-event") !== null, "the record a day later");
+    expect(focused("rv-event", "وام a")).toBe("the وام a");
+    await settle();
+    expect(focused("rv-event", "وام a")).toBe("the وام a");
+    await key(document.activeElement!, "ArrowDown"); // and a week later from there
+    await waitFor(() => days()[17].querySelector(".rv-event") !== null, "the record a week later");
+    await settle();
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { set: { start: "2025-12-02" }, expectedVersion: 2 },
+      { set: { start: "2025-12-09" }, expectedVersion: 3 },
+    ]);
+    expect(focused("rv-event", "وام a")).toBe("the وام a");
     await page.unmount();
   });
 
