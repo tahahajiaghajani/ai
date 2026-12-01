@@ -240,7 +240,7 @@ raval restore D:\RavalData\backups\raval-backup-20261201-020000 --yes
 
 | مورد | مقدار |
 |---|---|
-| سرویس پایگاه داده | `RavalDB` — حساب `NT SERVICE\RavalDB`، شروع خودکار، `pg_ctl runservice` |
+| سرویس پایگاه داده | `RavalDB` — حساب `NT SERVICE\RavalDB`، شروع خودکار، `pg_ctl runservice`؛ اگر PostgreSQL ناگهان متوقف شود، سرویس `Raval` خود را با خطا پایان می‌دهد تا ویندوز هر دو را دوباره راه‌اندازی کند (`pg_ctl` توقف PostgreSQL را خطا گزارش نمی‌کند) |
 | سرویس برنامه | `Raval` — حساب `NT SERVICE\Raval`، شروع خودکار با تأخیر، وابسته به `RavalDB`، راه‌اندازی دوبارهٔ خودکار پس از خطا |
 | HTTPS | 443 (یا 8443، 9443 و ...) — قاعدهٔ دیوارهٔ آتش «Raval web server» |
 | HTTP | 80 (یا 8080، 8081 و ...) — فقط هدایت به HTTPS |

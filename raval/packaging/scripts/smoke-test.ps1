@@ -6,7 +6,8 @@
 #      (the certificate names the host) -> HTTP redirects to HTTPS -> /api/meta firstRun -> the first administrator with
 #      the token of setup-url.txt -> sign-in -> a workspace -> raval status / backup / models list -> the administrator
 #      moves HTTP to another port with `raval setup`
-#   2. the same installer again: an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data
+#   2. the same installer again: an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data;
+#      then PostgreSQL is killed and Windows' service recovery must bring RavalDB and Raval back
 #   3. uninstall: services and firewall rule removed, the data folder kept
 #   4. install again without parameters: the kept data folder is found (the administrator signs in as before), then
 #      uninstall with /PURGE=1
@@ -309,6 +310,39 @@ try {
     $s = Assert-SignIn
     if (-not (@(Invoke-Api GET '/api/workspaces' $null $s) | Where-Object { $_.key -eq 'smoke' })) { Fail 'the upgrade lost the workspace' }
     Save-Logs 'upgrade'
+
+    # pg_ctl's service wrapper reports "stopped" with exit code 0 when PostgreSQL ends, so RavalDB's own restart actions
+    # never apply: Raval notices and ends as failed, Windows restarts it, and starting Raval starts RavalDB first
+    Write-Step 'PostgreSQL ends unexpectedly: Windows restarts Raval and RavalDB with it'
+    $dbPid = [int](Get-CimInstance Win32_Service -Filter "Name='$dbService'").ProcessId
+    $appPid = [int](Get-CimInstance Win32_Service -Filter "Name='$appService'").ProcessId
+    # pg_ctl (the service's process) runs the postmaster through cmd.exe: its child trees are PostgreSQL, pg_ctl stays
+    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$dbPid")
+    if (-not ($children | Where-Object { $_.Name -in @('cmd.exe', 'postgres.exe') })) { Fail "$dbService (pg_ctl, process $dbPid) runs no PostgreSQL: $(@($children | ForEach-Object Name) -join ', ')" }
+    foreach ($c in $children) {
+        Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($c.ProcessId)", '/T', '/F') -OkCodes @(0, 128) | Out-Null
+    }
+    Write-Log "PostgreSQL ended ($(@($children | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ') with their processes); $dbService was process $dbPid, $appService process $appPid"
+    $deadline = (Get-Date).AddMinutes(4)
+    $back = $false
+    while (-not $back -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 5
+        $db = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
+        $app = Get-CimInstance Win32_Service -Filter "Name='$appService'"
+        $back = $db.State -eq 'Running' -and $app.State -eq 'Running' -and [int]$db.ProcessId -ne $dbPid -and [int]$app.ProcessId -ne $appPid
+    }
+    if (-not $back) { Show-Logs; Fail "RavalDB and Raval were not started again within 4 minutes after PostgreSQL ended" }
+    Write-Log "$dbService and $appService run again (processes $($db.ProcessId), $($app.ProcessId))"
+    $deadline = (Get-Date).AddMinutes(2)
+    while ((Get-Date) -lt $deadline) {
+        try { if ((Invoke-WebRequest -Uri "https://$($HostName):$https/api/health" -SkipCertificateCheck -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200) { break } } catch { }
+        Start-Sleep -Seconds 3
+    }
+    Assert-Health $https $http
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7031 } -MaxEvents 3 -ErrorAction SilentlyContinue |
+        ForEach-Object { Write-Log "service recovery: $($_.Message)" }
+    $s = Assert-SignIn
+    Save-Logs 'recovery'
 
     # ----- 3. uninstall, data kept -----------------------------------------------------------------------------------
     Write-Step '3. uninstall (the data folder is kept)'

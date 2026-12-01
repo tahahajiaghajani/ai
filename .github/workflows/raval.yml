@@ -131,7 +131,7 @@ jobs:
         run: ./raval/packaging/scripts/build-pgvector.ps1
       - name: Build the installer (raval.exe, web app, Inno Setup)
         run: ./raval/packaging/scripts/build-installer.ps1
-      - name: Smoke test (silent install with 443 held and no Internet, first run, upgrade, uninstall, reinstall, purge)
+      - name: Smoke test (silent install with 443 held and no Internet, first run, upgrade, PostgreSQL crash recovery, uninstall, reinstall, purge)
         run: |
           $setup = Get-ChildItem raval/packaging/out/Raval-Setup-*.exe | Select-Object -First 1
           Write-Host "installer: $($setup.Name) $([math]::Round($setup.Length / 1MB, 1)) MB"
