@@ -133,13 +133,15 @@ public sealed class RecordSecurity(Db db, AccessService access)
     // ------------------------------------------------------------------ field resolution (conditions, sorting)
 
     /// <summary>SQL of a field or system column for conditions; null when unknown or (for people without ViewSensitive) sensitive.
-    /// A grid's rows are read without their sensitive cells then (text operators would otherwise probe them).</summary>
-    public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive)
+    /// A grid's rows are read without their sensitive cells then — the schema's and <paramref name="secretCells"/>, cells
+    /// other versions made sensitive (text operators would otherwise probe them).</summary>
+    public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive, IEnumerable<string>? secretCells = null)
     {
         if (SystemFields.ByKey.TryGetValue(name, out var s)) return (s.Sql, s.Kind);
         var f = schema.Field(name);
         if (f is null || (f.Sensitive && !allowSensitive)) return null;
-        if (!allowSensitive && f.Type == "grid" && f.Components?.Where(c => c.Sensitive).Select(c => c.Key).ToList() is { Count: > 0 } secret)
+        if (!allowSensitive && f.Type == "grid"
+            && (f.Components ?? []).Where(c => c.Sensitive).Select(c => c.Key).Concat(secretCells ?? []).Distinct().ToList() is { Count: > 0 } secret)
             return (GridRows(f, "r.data", secret), FieldKind.TextArray);
         return FieldSql(f, "r.data");
     }
@@ -216,11 +218,15 @@ public sealed class RecordSecurity(Db db, AccessService access)
     // ------------------------------------------------------------------ field access by principal
 
     /// <summary>Fields hidden or read-only for this person (schema "access" of each field).</summary>
-    public async Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, CancellationToken ct = default)
+    public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, CancellationToken ct = default) =>
+        FieldAccess(who, schema.Fields, ct);
+
+    /// <summary>The same for some fields of a schema.</summary>
+    public async Task<Dictionary<string, string>> FieldAccess(UserContext who, IEnumerable<FieldDef> of, CancellationToken ct = default)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         if (who.IsSystem || who.User is null) return result;
-        var fields = schema.Fields.Where(f => f.Access is { } a && (a.HiddenFor.Count > 0 || a.ReadOnlyFor.Count > 0)).ToList();
+        var fields = of.Where(f => f.Access is { } a && (a.HiddenFor.Count > 0 || a.ReadOnlyFor.Count > 0)).ToList();
         if (fields.Count == 0) return result;
         var p = await access.Principals(who.User.Id, ct);
         foreach (var f in fields)
