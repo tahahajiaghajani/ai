@@ -85,7 +85,16 @@ public static class Jalali
     }
 
     public static DateTime ToTehran(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), Tehran);
-    public static DateTime FromTehran(DateTime local) => TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), Tehran);
+
+    /// <summary>Tehran wall-clock time as UTC. A time the clocks skipped (00:00–01:00 on ۲ فروردین in the years of daylight
+    /// saving, before 1401) reads with the offset before the change, i.e. as the change's instant — a day that lost its
+    /// midnight still starts, at 01:00 — instead of throwing.</summary>
+    public static DateTime FromTehran(DateTime local)
+    {
+        var l = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
+        if (Tehran.IsInvalidTime(l)) return DateTime.SpecifyKind(l - Tehran.GetUtcOffset(l.AddDays(-1)), DateTimeKind.Utc);
+        return TimeZoneInfo.ConvertTimeToUtc(l, Tehran);
+    }
 
     public static (int Year, int Month, int Day) Parts(DateTime utc)
     {
@@ -105,7 +114,8 @@ public static class Jalali
     public static DateTime ToUtc(int year, int month, int day, int hour = 0, int minute = 0) =>
         FromTehran(Cal.ToDateTime(year, month, day, hour, minute, 0, 0));
 
-    /// <summary>Parses 1405/09/10 or 1405-09-10 (Persian or Latin digits) as Tehran midnight in UTC.</summary>
+    /// <summary>Parses 1405/09/10 or 1405-09-10 (Persian or Latin digits) as Tehran midnight in UTC, with an optional time
+    /// (1405/09/10 14:30). A time that is no time of day (25:00, 10:99) makes the text no date.</summary>
     public static bool TryParse(string? s, out DateTime utc)
     {
         utc = default;
@@ -115,6 +125,7 @@ public static class Jalali
         if (y < 1200 || y > 1600 || m is < 1 or > 12 || d < 1 || d > Cal.GetDaysInMonth(y, m)) return false;
         int hh = 0, mm = 0;
         if (parts.Length > 3 && parts[3].Split(':') is { Length: >= 2 } t) { int.TryParse(t[0], out hh); int.TryParse(t[1], out mm); }
+        if (hh is < 0 or > 23 || mm is < 0 or > 59) return false;
         utc = ToUtc(y, m, d, hh, mm);
         return true;
     }

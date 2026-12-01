@@ -790,8 +790,8 @@ public sealed class RecordStore(
                 var f = schema.Field(k) ?? current.Field(k);
                 result[k] = new JsonObject
                 {
-                    ["label"] = k == "$status" ? "وضعیت" : f?.Label ?? k,
-                    ["type"] = k == "$status" ? "status" : f?.Type,
+                    ["label"] = k == "$status" ? "وضعیت" : f?.Label ?? (SystemFields.ByKey.TryGetValue(k, out var sys) ? sys.Label : k),
+                    ["type"] = k == "$status" ? "status" : f?.Type ?? (SystemFields.ByKey.TryGetValue(k, out var st) ? st.Type : null),
                     ["from"] = safeFrom[k]?.DeepClone(),
                     ["to"] = safeTo[k]?.DeepClone(),
                     ["masked"] = mf.Contains(k) || mt.Contains(k),

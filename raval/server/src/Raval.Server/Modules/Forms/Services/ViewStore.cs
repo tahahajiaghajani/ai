@@ -24,9 +24,12 @@ public sealed class ViewRow
 public sealed record ViewInput(string Name, bool Shared, JsonObject? Definition, bool IsDefault);
 
 /// <summary>
-/// Saved list views: columns, a condition filter, sort, group by and page size. Personal views (owner = the person)
-/// need only to see the form; shared views (owner null) are managed by list designers (ManageLists).
-/// Definition: { columns: string[], filter: Condition|null, sort: [{field, dir}], groupBy: string|null, pageSize: number }.
+/// Saved list views: a layout, columns, a condition filter, the advanced search's RQL text, sort, group by and page
+/// size, plus one options object per layout. Personal views (owner = the person) need only to see the form; shared
+/// views (owner null) are managed by list designers (ManageLists).
+/// Definition: { layout: "table" | "board" | "calendar" | "timeline", columns: string[], filter: Condition|null,
+/// rql: string|null, sort: [{field, dir}], groupBy: string|null, pageSize: number, board: {…}|null, calendar: {…}|null,
+/// timeline: {…}|null } (docs/spec/WORK.md §A). Views saved before layouts existed read as tables.
 /// </summary>
 public sealed class ViewStore(Db db, AccessService access, AuditService audit, FormStore forms)
 {
@@ -110,6 +113,13 @@ public sealed class ViewStore(Db db, AccessService access, AuditService audit, F
         bool Known(string k) => SystemFields.ByKey.ContainsKey(k) || schema.Field(k) is not null;
         var d = input.Definition ?? new JsonObject();
         var def = new JsonObject();
+        var layout = J.Str(d, "layout") ?? ViewLayouts.Table;
+        if (!ViewLayouts.All.Contains(layout))
+        {
+            errors["layout"] = ["چیدمان نما شناخته نیست؛ جدول، بورد، تقویم یا زمان‌بندی را انتخاب کنید."];
+            layout = ViewLayouts.Table;
+        }
+        def["layout"] = layout;
         var columns = (d["columns"] as JsonArray ?? []).Select(J.Text).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().ToList();
         var unknown = columns.Where(c => !Known(c!)).ToList();
         if (unknown.Count > 0) errors["columns"] = [$"ستون‌های ناشناخته: {string.Join("، ", unknown)}"];
@@ -121,6 +131,16 @@ public sealed class ViewStore(Db db, AccessService access, AuditService audit, F
             def["filter"] = filter.DeepClone();
         }
         else def["filter"] = null;
+        // the advanced search's text: kept as written (relative dates and functions stay relative) and parsed for the
+        // reader at every query, where it narrows the rows they may read like the request's own RQL
+        var rql = J.Str(d, "rql")?.Trim();
+        if (!string.IsNullOrEmpty(rql))
+        {
+            var parsed = Rql.Parse(rql, RecordQuery.RqlFields(schema, canSensitive: true, new HashSet<string>()));
+            if (!parsed.Ok) errors["rql"] = [.. parsed.Errors.Select(e => e.Message).Distinct()];
+            def["rql"] = rql;
+        }
+        else def["rql"] = null;
         var sort = new JsonArray();
         foreach (var s in (d["sort"] as JsonArray ?? []).OfType<JsonObject>())
         {
@@ -133,9 +153,174 @@ public sealed class ViewStore(Db db, AccessService access, AuditService audit, F
         if (!string.IsNullOrWhiteSpace(groupBy) && !Known(groupBy)) errors["groupBy"] = [$"ستون گروه‌بندی «{groupBy}» شناخته نیست."];
         def["groupBy"] = string.IsNullOrWhiteSpace(groupBy) ? null : groupBy;
         def["pageSize"] = Math.Clamp(J.Int(d, "pageSize") ?? 50, 5, 500);
+
+        // one options object per layout (switching a view's layout keeps the others); the chosen one is required
+        var check = new LayoutCheck(schema, errors);
+        def["board"] = d["board"] is JsonObject board ? check.Board(board) : null;
+        def["calendar"] = d["calendar"] is JsonObject calendar ? check.Calendar(calendar) : null;
+        def["timeline"] = d["timeline"] is JsonObject timeline ? check.Timeline(timeline) : null;
+        if (layout != ViewLayouts.Table && def[layout] is null && !errors.Keys.Any(k => k.StartsWith(layout + ".", StringComparison.Ordinal)))
+            errors[layout] = [$"تنظیمات چیدمان «{ViewLayouts.Label(layout)}» لازم است."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         return def;
     }
 
-    public static object Json(ViewRow v) => new { v.Id, v.Name, shared = v.OwnerId is null, v.OwnerId, v.Definition, v.IsDefault, v.CreatedAt };
+    /// <summary>A definition as readers get it: views saved before layouts existed are tables.</summary>
+    public static JsonObject Normalize(JsonObject? definition)
+    {
+        var def = definition?.DeepClone() as JsonObject ?? new JsonObject();
+        if (J.Str(def, "layout") is not { } layout || !ViewLayouts.All.Contains(layout)) def["layout"] = ViewLayouts.Table;
+        return def;
+    }
+
+    public static object Json(ViewRow v) => new { v.Id, v.Name, shared = v.OwnerId is null, v.OwnerId, Definition = Normalize(v.Definition), v.IsDefault, v.CreatedAt };
+
+    /// <summary>Checks and normalises the options of the board, calendar and timeline layouts against the form's fields.</summary>
+    private sealed class LayoutCheck(ParsedSchema schema, Dictionary<string, string[]> errors)
+    {
+        private string Label(string key) => SystemFields.ByKey.TryGetValue(key, out var s) ? s.Label : schema.Field(key)?.Label ?? key;
+        private bool Known(string k) => SystemFields.ByKey.ContainsKey(k) || schema.Field(k) is not null;
+        private void Error(string key, string message) => errors.TryAdd(key, [message]);
+
+        /// <summary>An optional field key of the right kind (null when absent or wrong, with an error for the latter).</summary>
+        private string? Field(JsonObject o, string prop, string errorKey, Func<string, bool> fits, string wrong)
+        {
+            var key = J.Str(o, prop);
+            if (string.IsNullOrWhiteSpace(key)) return null;
+            if (!Known(key)) { Error(errorKey, $"فیلد «{key}» در این فرم نیست."); return null; }
+            if (!fits(key)) { Error(errorKey, $"«{Label(key)}» {wrong}"); return null; }
+            return key;
+        }
+
+        private List<string> FieldList(JsonObject o, string prop, string errorKey, int max)
+        {
+            var list = (o[prop] as JsonArray ?? []).Select(J.Text).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).Distinct().ToList();
+            var unknown = list.Where(k => !Known(k)).ToList();
+            if (unknown.Count > 0) Error(errorKey, $"فیلدهای ناشناخته: {string.Join("، ", unknown)}");
+            if (list.Count > max) Error(errorKey, $"حداکثر {FormatNumber(max)} فیلد روی کارت نشان داده می‌شود.");
+            return list.Where(Known).Take(max).ToList();
+        }
+
+        private static string FormatNumber(int n) => Raval.Core.Persian.PersianText.ToPersianDigits(n.ToString());
+
+        private static JsonArray Keys(IEnumerable<string> keys) => new(keys.Select(k => (JsonNode?)k).ToArray());
+
+        public JsonObject Board(JsonObject b)
+        {
+            const string wrong = "برای ستون‌های بورد مناسب نیست؛ فیلد فهرستی، گزینه‌ای، کاربر، واحد سازمانی، وضعیت یا مالک انتخاب کنید.";
+            var field = Field(b, "field", "board.field", k => ViewLayouts.IsBoardField(schema, k), wrong);
+            if (field is null && string.IsNullOrWhiteSpace(J.Str(b, "field"))) Error("board.field", "فیلدی که ستون‌های بورد را می‌سازد انتخاب کنید.");
+            var columns = new JsonArray();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var c in (b["columns"] as JsonArray ?? []).OfType<JsonObject>().Take(101))
+            {
+                var value = c["value"] is null ? null : J.Text(c["value"]);
+                if (!seen.Add(value ?? "\u0000")) { Error("board.columns", "هر ستون یک بار می‌آید."); continue; }
+                if (value is not null && field is not null && !ViewLayouts.ColumnValueFits(schema, field, value))
+                {
+                    Error("board.columns", $"«{value}» مقداری از «{Label(field)}» نیست.");
+                    continue;
+                }
+                var label = J.Str(c, "label")?.Trim();
+                if (label is { Length: > 100 }) label = label[..100];
+                var wip = J.Num(c, "wip");
+                if (wip is { } w && (w < 1 || w > 100_000 || w != Math.Floor(w))) { Error("board.columns", "سقف کار در جریان باید عددی درست و مثبت باشد."); wip = null; }
+                columns.Add(new JsonObject { ["value"] = value, ["label"] = string.IsNullOrEmpty(label) ? null : label, ["wip"] = wip is { } n ? (int)n : null });
+            }
+            if (columns.Count > 100) Error("board.columns", "بورد حداکثر ۱۰۰ ستون دارد.");
+            var lane = Field(b, "swimlane", "board.swimlane", k => ViewLayouts.IsLaneField(schema, k), "برای ردیف‌بندی بورد مناسب نیست.");
+            if (lane is not null && lane == field) { Error("board.swimlane", "ردیف‌ها و ستون‌های بورد با یک فیلد ساخته نمی‌شوند."); lane = null; }
+            return new JsonObject
+            {
+                ["field"] = field,
+                ["columns"] = columns.Count > 0 ? columns : null,
+                ["hideEmpty"] = J.Bool(b, "hideEmpty"),
+                ["swimlane"] = lane,
+                ["cardFields"] = Keys(FieldList(b, "cardFields", "board.cardFields", 8)),
+                ["colorField"] = Field(b, "colorField", "board.colorField", k => ViewLayouts.IsColorField(schema, k), "برای رنگ کارت‌ها مناسب نیست؛ فیلد فهرستی یا گزینه‌ای انتخاب کنید."),
+            };
+        }
+
+        public JsonObject Calendar(JsonObject c)
+        {
+            const string notDate = "فیلد تاریخ نیست.";
+            var start = Field(c, "start", "calendar.start", k => ViewLayouts.IsDateField(schema, k), notDate);
+            if (start is null && string.IsNullOrWhiteSpace(J.Str(c, "start"))) Error("calendar.start", "فیلد تاریخی که رکوردها را در تقویم می‌نشاند انتخاب کنید.");
+            var end = Field(c, "end", "calendar.end", k => ViewLayouts.IsDateField(schema, k), notDate);
+            if (end is not null && end == start) end = null;
+            return new JsonObject
+            {
+                ["start"] = start,
+                ["end"] = end,
+                ["titleField"] = Field(c, "titleField", "calendar.titleField", _ => true, ""),
+                ["colorField"] = Field(c, "colorField", "calendar.colorField", k => ViewLayouts.IsColorField(schema, k), "برای رنگ مناسب نیست؛ فیلد فهرستی یا گزینه‌ای انتخاب کنید."),
+            };
+        }
+
+        public JsonObject Timeline(JsonObject t)
+        {
+            const string notDate = "فیلد تاریخ نیست.";
+            var start = Field(t, "start", "timeline.start", k => ViewLayouts.IsDateField(schema, k), notDate);
+            if (start is null && string.IsNullOrWhiteSpace(J.Str(t, "start"))) Error("timeline.start", "فیلد تاریخ آغاز را انتخاب کنید.");
+            var end = Field(t, "end", "timeline.end", k => ViewLayouts.IsDateField(schema, k), notDate);
+            if (end is null && string.IsNullOrWhiteSpace(J.Str(t, "end"))) Error("timeline.end", "فیلد تاریخ پایان را انتخاب کنید.");
+            if (end is not null && end == start) { Error("timeline.end", "آغاز و پایان دو فیلد جدا هستند."); end = null; }
+            return new JsonObject
+            {
+                ["start"] = start,
+                ["end"] = end,
+                ["groupBy"] = Field(t, "groupBy", "timeline.groupBy", k => ViewLayouts.IsLaneField(schema, k), "برای گروه‌بندی ردیف‌ها مناسب نیست."),
+                ["titleField"] = Field(t, "titleField", "timeline.titleField", _ => true, ""),
+                ["colorField"] = Field(t, "colorField", "timeline.colorField", k => ViewLayouts.IsColorField(schema, k), "برای رنگ مناسب نیست؛ فیلد فهرستی یا گزینه‌ای انتخاب کنید."),
+            };
+        }
+    }
+}
+
+/// <summary>Layouts of a view and the fields each may use (shared by <see cref="ViewStore"/> and <see cref="RecordQuery"/>).</summary>
+public static class ViewLayouts
+{
+    public const string Table = "table";
+    public const string Board = "board";
+    public const string Calendar = "calendar";
+    public const string Timeline = "timeline";
+
+    public static readonly string[] All = [Table, Board, Calendar, Timeline];
+
+    public static string Label(string layout) => layout switch
+    {
+        Board => "بورد",
+        Calendar => "تقویم",
+        Timeline => "زمان‌بندی",
+        _ => "جدول",
+    };
+
+    /// <summary>Columns of a board: a choice, a person or a unit (moving a card sets it), the status or the owner.</summary>
+    public static bool IsBoardField(ParsedSchema schema, string key) =>
+        key is "$status" or "$owner" || schema.Field(key)?.Type is "select" or "radio" or "user" or "orgUnit";
+
+    /// <summary>Swimlanes and timeline rows: one comparable value per record.</summary>
+    public static bool IsLaneField(ParsedSchema schema, string key) =>
+        key is "$status" or "$owner" or "$createdBy" or "$orgUnit"
+        || schema.Field(key)?.Type is "select" or "radio" or "checkbox" or "switch" or "user" or "group" or "orgUnit" or "lookup";
+
+    public static bool IsDateField(ParsedSchema schema, string key) =>
+        key is "$createdAt" or "$updatedAt" || schema.Field(key)?.Type is "date" or "datetime";
+
+    public static bool IsColorField(ParsedSchema schema, string key) =>
+        key is "$status" || schema.Field(key)?.Type is "select" or "radio";
+
+    /// <summary>Whether a configured column value can be a value of the board field.</summary>
+    public static bool ColumnValueFits(ParsedSchema schema, string key, string value)
+    {
+        if (key == "$status") return SystemFields.StatusLabels.ContainsKey(value);
+        if (key == "$owner") return Guid.TryParse(value, out _);
+        var f = schema.Field(key);
+        return f?.Type switch
+        {
+            "select" or "radio" => !f.HasStaticOptions || f.Options!.Any(o => o.Value == value),
+            "user" or "orgUnit" => Guid.TryParse(value, out _),
+            _ => false,
+        };
+    }
 }

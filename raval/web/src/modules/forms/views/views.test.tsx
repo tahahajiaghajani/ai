@@ -1,0 +1,418 @@
+// The board and the calendar as people use them: columns, counts and WIP limits, which cards move, moves from the
+// keyboard sent with the version the person saw, refused moves put back with the form's message, records on their
+// Jalali days. Run: npx vitest run src/modules/forms/views
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { App as AntApp, ConfigProvider } from "antd";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FieldComponent } from "@/components/forms/schema";
+import { BoardView } from "./BoardView";
+import { CalendarView } from "./CalendarView";
+import { TimelineView } from "./TimelineView";
+import type { GroupData, LayoutRecord } from "./types";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  document.body.innerHTML = "";
+});
+
+// ------------------------------------------------------------------------------------------ a page with a fake /api
+
+interface Call { method: string; path: string; body?: any }
+type Answer = { status?: number; data: unknown };
+
+function fakeApi(routes: Record<string, (body: any) => Answer | Promise<Answer>>): Call[] {
+  const calls: Call[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+    const url = new URL(input, "http://raval.test");
+    const path = url.pathname.replace(/^\/api/, "");
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ method, path, body });
+    const handler = routes[`${method} ${path}`];
+    const r = handler ? await handler(body) : { status: 404, data: { status: 404, code: "not_found", title: "پیدا نشد." } };
+    const status = r.status ?? 200;
+    return { ok: status < 400, status, text: async () => JSON.stringify(r.data) };
+  }));
+  return calls;
+}
+
+async function render(node: React.ReactNode) {
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  if (!window.matchMedia)
+    (window as any).matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false });
+  if (!(globalThis as any).ResizeObserver) (globalThis as any).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  const div = document.createElement("div");
+  document.body.appendChild(div);
+  const root = createRoot(div);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => {
+    root.render(
+      <ConfigProvider direction="rtl">
+        <AntApp>
+          <QueryClientProvider client={client}>{node}</QueryClientProvider>
+        </AntApp>
+      </ConfigProvider>,
+    );
+  });
+  return { div, unmount: () => act(async () => root.unmount()) };
+}
+
+async function waitFor(check: () => boolean, what: string, ms = 8000) {
+  const until = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  }
+}
+
+async function key(el: Element, k: string) {
+  await act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, altKey: true, bubbles: true })); });
+}
+
+/** Lets fetches answer and React settle. */
+async function settle(ms = 50) {
+  await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+}
+
+/** An HTML5 drag of a card onto a cell (jsdom has no DragEvent: plain events carrying a dataTransfer). */
+async function dragTo(card: Element, target: Element) {
+  const data: Record<string, string> = {};
+  const transfer = { setData: (t: string, v: string) => { data[t] = v; }, getData: (t: string) => data[t] ?? "", effectAllowed: "all", dropEffect: "none" };
+  const fire = async (el: Element, type: string) => {
+    const e = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "dataTransfer", { value: transfer });
+    await act(async () => { el.dispatchEvent(e); });
+  };
+  await fire(card, "dragstart");
+  await fire(target, "dragenter");
+  await fire(target, "dragover");
+  await fire(target, "drop");
+  await fire(card, "dragend");
+}
+
+/** The focused element, named for a failing expectation. */
+const focused = (cls: string, text: string) => {
+  const a = document.activeElement as HTMLElement | null;
+  return a?.classList.contains(cls) && a.textContent!.includes(text) ? `the ${text}` : `<${a?.tagName.toLowerCase()}>`;
+};
+
+const record = (id: string, data: Record<string, unknown>, extra: Partial<LayoutRecord> = {}): LayoutRecord => ({
+  id, formId: "f1", formVersion: 1, number: `LN-${id}`, title: `وام ${id}`, status: "submitted", version: 2, data,
+  createdAt: "2025-11-01T08:00:00Z", updatedAt: "2025-11-01T08:00:00Z", uniquePermissions: false, editable: true, ...extra,
+});
+
+const fields: FieldComponent[] = [
+  { type: "select", key: "status", label: "وضعیت وام", options: [{ value: "new", label: "ثبت‌شده" }, { value: "review", label: "در حال بررسی" }, { value: "rejected", label: "ردشده" }] },
+  { type: "currency", key: "amount", label: "مبلغ" },
+  { type: "date", key: "start", label: "آغاز" },
+  { type: "date", key: "due", label: "سررسید" },
+];
+
+// ------------------------------------------------------------------------------------------ board
+
+describe("the board", () => {
+  const groups = (): GroupData[] => [
+    { value: "new", label: "ثبت‌شده", lane: null, laneLabel: null, count: 3, records: [record("a", { status: "new", amount: 5000 }), record("b", { status: "new" }, { editable: false })] },
+    { value: "review", label: "در حال بررسی", lane: null, laneLabel: null, count: 1, records: [record("c", { status: "review" })] },
+  ];
+  const options = { field: "status", columns: [{ value: "new", wip: 2 }, { value: "review" }, { value: "rejected" }], cardFields: ["amount"] };
+
+  it("shows the columns with their counts, turns a column over its WIP limit red and lets only editable cards move", async () => {
+    const calls = fakeApi({ "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }) });
+    const page = await render(<BoardView formId="f1" query={{ rql: "amount > 1000" }} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    // the page's query goes along (RQL included) with the board's grouping
+    expect(calls[0].body).toMatchObject({ rql: "amount > 1000", group: { field: "status", lane: null, limit: 20 } });
+    const heads = [...page.div.querySelectorAll(".rv-col-head")];
+    expect(heads.map((h) => h.querySelector(".rv-col-title")!.textContent)).toEqual(["ثبت‌شده", "در حال بررسی", "ردشده"]);
+    expect(heads.map((h) => h.querySelector(".ant-tag")!.textContent)).toEqual(["۳ / ۲", "۱", "۰"]);
+    expect(heads[0].classList.contains("rv-wip-over")).toBe(true);
+    expect(heads[1].classList.contains("rv-wip-over")).toBe(false);
+    // a column holds more cards than it shows: the rest load on demand
+    expect(page.div.textContent).toContain("۱ کارت دیگر");
+    // card fields, and who may be dragged
+    const cards = [...page.div.querySelectorAll<HTMLElement>(".rv-card")];
+    expect(cards[0].textContent).toContain("۵٬۰۰۰ ریال");
+    expect(cards.map((c) => c.getAttribute("draggable"))).toEqual(["true", "false", "true"]);
+    await page.unmount();
+  });
+
+  it("moves a card from the keyboard with the version the person saw, and puts a refused card back with the form's message", async () => {
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }),
+      "PATCH /forms/f1/records/a": (body) => ({ data: { id: "a", readable: true, version: 3, record: record("a", { status: body.set.status, amount: 5000 }, { version: 3 }) } }),
+      "PATCH /forms/f1/records/c": () => ({ status: 422, data: { status: 422, code: "validation", title: "اطلاعات واردشده درست نیست.", errors: { rejectReason: ["«دلیل رد» لازم است."] } } }),
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const column = (i: number) => page.div.querySelectorAll(".rv-cell")[i];
+
+    // Alt+← : the next column in a right-to-left page
+    await key(page.div.querySelector(".rv-card")!, "ArrowLeft");
+    await waitFor(() => calls.some((c) => c.method === "PATCH"), "the move");
+    expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ path: "/forms/f1/records/a", body: { set: { status: "review" }, expectedVersion: 2 } });
+    await waitFor(() => column(1).textContent!.includes("وام a"), "the card in its new column");
+    expect(page.div.querySelectorAll(".rv-col-head .ant-tag")[1].textContent).toBe("۲");
+
+    // a move the server refuses: the card goes back, the person reads why
+    const c = [...page.div.querySelectorAll<HTMLElement>(".rv-card")].find((x) => x.textContent!.includes("وام c"))!;
+    await key(c, "ArrowLeft");
+    await waitFor(() => document.body.textContent!.includes("«دلیل رد» لازم است."), "the form's message");
+    await waitFor(() => column(1).textContent!.includes("وام c"), "the card back in place");
+    expect(column(2).textContent).not.toContain("وام c");
+    await page.unmount();
+  });
+
+  it("loads a column's next cards from where the server's order left off, also after a card moved into it", async () => {
+    // «در حال بررسی» holds r01…r25 in the server's order; the card m, the oldest record, sorts last there once it has moved
+    const review = Array.from({ length: 25 }, (_, i) => record(`r${String(i + 1).padStart(2, "0")}`, { status: "review" }));
+    let moved = false;
+    const m = () => record("m", { status: moved ? "review" : "new" }, { version: moved ? 3 : 2 });
+    fakeApi({
+      "POST /forms/f1/records/query": (body) => {
+        const all: GroupData[] = [
+          ...(moved ? [] : [{ value: "new", label: "ثبت‌شده", lane: null, laneLabel: null, count: 1, records: [m()] }]),
+          { value: "review", label: "در حال بررسی", lane: null, laneLabel: null, count: moved ? 26 : 25, records: moved ? [...review, m()] : review },
+        ];
+        const g = body.group;
+        const offset = g.offset ?? 0;
+        const asked = g.values ? all.filter((x) => g.values.includes(x.value)) : all;
+        return { data: { groups: asked.map((x) => ({ ...x, records: x.records.slice(offset, offset + g.limit) })), total: 26, field: "status", limit: g.limit, offset } };
+      },
+      "PATCH /forms/f1/records/m": (body) => {
+        moved = true;
+        return { data: { id: "m", readable: true, version: 3, record: record("m", { status: body.set.status }, { version: 3 }) } };
+      },
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={{ field: "status", columns: [{ value: "new" }, { value: "review" }] }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 21, "the cards");
+    const cell = () => page.div.querySelectorAll(".rv-cell")[1];
+    const shown = () => [...cell().querySelectorAll(".rv-card-title")].map((t) => t.textContent!.replace("وام ", ""));
+    const more = () => [...cell().querySelectorAll("button")].find((b) => b.textContent!.includes("کارت دیگر"));
+
+    await key(page.div.querySelector(".rv-card")!, "ArrowLeft"); // m → «در حال بررسی», on top
+    await waitFor(() => shown().includes("m"), "the moved card");
+    await settle();
+    for (let i = 0; i < 3 && more(); i++) {
+      await act(async () => { more()!.click(); });
+      await settle();
+    }
+    const missing = review.map((r) => r.id).filter((id) => !shown().includes(id));
+    expect({ missing, remaining: more()?.textContent ?? "(no button)" }).toEqual({ missing: [], remaining: "(no button)" });
+    expect(shown()).toHaveLength(26);
+    await page.unmount();
+  });
+
+  it("sends a second move made before the first one's answer with the version that answer gave", async () => {
+    // the server answers after 150 ms and keeps the record's version as RecordPatch does (409 for a stale one)
+    let version = 2;
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }),
+      "PATCH /forms/f1/records/a": async (body) => {
+        await new Promise((r) => setTimeout(r, 150));
+        if (body.expectedVersion !== version)
+          return { status: 409, data: { status: 409, code: "version_conflict", title: "این رکورد را شخص دیگری در این فاصله تغییر داده است.", extra: { version } } };
+        version += 1;
+        return { data: { id: "a", readable: true, version, record: record("a", { status: body.set.status, amount: 5000 }, { version }) } };
+      },
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const cells = () => [...page.div.querySelectorAll(".rv-cell")];
+    const cardIn = (i: number) => [...cells()[i].querySelectorAll(".rv-card")].find((x) => x.textContent!.includes("وام a"));
+    const patches = () => calls.filter((c) => c.method === "PATCH").map((c) => c.body);
+
+    await dragTo(cardIn(0)!, cells()[1]);
+    await waitFor(() => !!cardIn(1), "the card in «در حال بررسی»");
+    expect(patches()).toHaveLength(1);
+    await dragTo(cardIn(1)!, cells()[2]); // on to «ردشده» before the first answer
+    await waitFor(() => !!cardIn(2), "the card in «ردشده»");
+    await waitFor(() => patches().length === 2, "the second move");
+    await settle(250);
+    const message = document.body.textContent!.includes("شخص دیگری") ? "a conflict" : "";
+    expect({ first: patches()[0], second: patches()[1], message }).toEqual({
+      first: { set: { status: "review" }, expectedVersion: 2 },
+      second: { set: { status: "rejected" }, expectedVersion: 3 },
+      message: "",
+    });
+    expect(version).toBe(4);
+    expect(cardIn(2)).toBeDefined();
+    await page.unmount();
+  });
+
+  it("keeps the focus on a card moved from the keyboard, so the next Alt+arrow moves it on", async () => {
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }),
+      "PATCH /forms/f1/records/a": (body) => ({
+        data: { id: "a", readable: true, version: body.expectedVersion + 1, record: record("a", { status: body.set.status, amount: 5000 }, { version: body.expectedVersion + 1 }) },
+      }),
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const card = page.div.querySelector<HTMLElement>(".rv-card")!;
+    card.focus();
+    expect(document.activeElement).toBe(card);
+
+    await key(card, "ArrowLeft");
+    await waitFor(() => page.div.querySelectorAll(".rv-cell")[1].textContent!.includes("وام a"), "the card in its new column");
+    expect(focused("rv-card", "وام a")).toBe("the وام a");
+    await settle(); // the server's answer re-renders the card: still focused
+    expect(focused("rv-card", "وام a")).toBe("the وام a");
+
+    await key(document.activeElement!, "ArrowLeft");
+    await waitFor(() => page.div.querySelectorAll(".rv-cell")[2].textContent!.includes("وام a"), "the card a column further");
+    await settle();
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { set: { status: "review" }, expectedVersion: 2 },
+      { set: { status: "rejected" }, expectedVersion: 3 },
+    ]);
+    expect(focused("rv-card", "وام a")).toBe("the وام a");
+    await page.unmount();
+  });
+});
+
+// ------------------------------------------------------------------------------------------ timeline
+
+describe("the timeline", () => {
+  it("draws bars over the Jalali month with today's line, and moves or stretches them from the keyboard", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:30:00Z")); // ۱۰ آذر ۱۴۰۴, noon in Tehran
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01", due: "2025-12-03" })], total: 1, pageSize: 1000 } }),
+      "PATCH /forms/f1/records/a": (body) => ({ data: { id: "a", readable: true, version: 3, record: record("a", { start: "2025-12-01", due: "2025-12-03", ...body.set }, { version: 3 }) } }),
+    });
+    const page = await render(<TimelineView formId="f1" query={{}} options={{ start: "start", end: "due" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => !!page.div.querySelector(".rv-bar"), "the bar");
+    expect(calls[0].body.window).toEqual({ field: "start", end: "due", from: "2025-11-22", to: "2025-12-21" });
+    expect(page.div.textContent).toContain("آذر ۱۴۰۴");
+    // three days of 34 px (two pixels of gap), and a today line in the scale and in the row
+    expect((page.div.querySelector(".rv-bar") as HTMLElement).style.width).toBe("100px");
+    expect(page.div.querySelectorAll(".rv-tl-today").length).toBeGreaterThanOrEqual(2);
+
+    const bar = () => page.div.querySelector(".rv-bar")!;
+    await key(bar(), "ArrowLeft"); // a day later, both ends
+    await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 1, "the move");
+    expect(calls.filter((c) => c.method === "PATCH")[0].body).toEqual({ set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); }); // the answer (version 3) is taken
+    await act(async () => { bar().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, shiftKey: true, bubbles: true })); });
+    await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 2, "the stretch");
+    expect(calls.filter((c) => c.method === "PATCH")[1].body).toEqual({ set: { due: "2025-12-05" }, expectedVersion: 3 });
+    await page.unmount();
+  });
+
+  it("sends a second move of a bar made before the first one's answer after it, with that answer's version", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:30:00Z"));
+    let version = 2;
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01", due: "2025-12-03" })], total: 1, pageSize: 1000 } }),
+      "PATCH /forms/f1/records/a": async (body) => {
+        await new Promise((r) => setTimeout(r, 150));
+        if (body.expectedVersion !== version) return { status: 409, data: { status: 409, code: "version_conflict", title: "تعارض", extra: { version } } };
+        version += 1;
+        return { data: { id: "a", readable: true, version, record: record("a", body.set, { version }) } };
+      },
+    });
+    const page = await render(<TimelineView formId="f1" query={{}} options={{ start: "start", end: "due" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => !!page.div.querySelector(".rv-bar"), "the bar");
+    await key(page.div.querySelector(".rv-bar")!, "ArrowLeft");
+    await key(page.div.querySelector(".rv-bar")!, "ArrowLeft"); // a day more, before the first answer
+    await waitFor(() => calls.filter((c) => c.method === "PATCH").length === 2, "the second move");
+    await settle(250);
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 },
+      { set: { start: "2025-12-03", due: "2025-12-05" }, expectedVersion: 3 },
+    ]);
+    expect(version).toBe(4);
+    expect(document.body.textContent).not.toContain("شخص دیگری");
+    await page.unmount();
+  });
+});
+
+// ------------------------------------------------------------------------------------------ calendar
+
+describe("the calendar", () => {
+  it("shows records on their Jalali days (Saturday first, Tehran time) and moves them by days from the keyboard", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:00:00Z")); // ۱۰ آذر ۱۴۰۴
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01", due: "2025-12-03" })], total: 1, pageSize: 500 } }),
+      "PATCH /forms/f1/records/a": (body) => ({ data: { id: "a", readable: true, version: 3, record: record("a", body.set, { version: 3 }) } }),
+    });
+    const page = await render(<CalendarView formId="f1" query={{}} options={{ start: "start", end: "due" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-event").length > 0, "the record");
+    // the window of the month grid: 1 Azar 1404 is a Saturday, the grid ends on Friday 5 Dey
+    expect(calls[0].body.window).toEqual({ field: "start", end: "due", from: "2025-11-22", to: "2025-12-26" });
+    expect(page.div.textContent).toContain("آذر ۱۴۰۴");
+    expect(page.div.querySelector(".rv-cal-head")!.textContent).toBe("شنبه");
+    const days = [...page.div.querySelectorAll<HTMLElement>(".rv-day")];
+    expect(days).toHaveLength(35);
+    const withRecord = days.filter((d) => d.querySelector(".rv-event")).map((d) => d.querySelector(".rv-day-num")!.textContent);
+    expect(withRecord).toEqual(["۱۰", "۱۱", "۱۲"]);
+    expect(days[9].classList.contains("rv-today")).toBe(true);
+
+    // Alt+← : a day later (right to left); the end moves with the start
+    await key(page.div.querySelector(".rv-event")!, "ArrowLeft");
+    await waitFor(() => calls.some((c) => c.method === "PATCH"), "the move");
+    expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({ set: { start: "2025-12-02", due: "2025-12-04" }, expectedVersion: 2 });
+    await waitFor(() => days[12].querySelector(".rv-event") !== null && days[9].querySelector(".rv-event") === null, "the record a day later");
+    await page.unmount();
+  });
+
+  it("keeps the focus on a record moved from the keyboard", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-12-01T08:00:00Z")); // ۱۰ آذر ۱۴۰۴
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { start: "2025-12-01" })], total: 1, pageSize: 500 } }),
+      "PATCH /forms/f1/records/a": (body) => ({
+        data: { id: "a", readable: true, version: body.expectedVersion + 1, record: record("a", body.set, { version: body.expectedVersion + 1 }) },
+      }),
+    });
+    const page = await render(<CalendarView formId="f1" query={{}} options={{ start: "start" }} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-event").length > 0, "the record");
+    const days = () => [...page.div.querySelectorAll<HTMLElement>(".rv-day")];
+    const chip = page.div.querySelector<HTMLElement>(".rv-event")!;
+    chip.focus();
+    expect(document.activeElement).toBe(chip);
+
+    await key(chip, "ArrowLeft"); // a day later: the chip is drawn in the next day's cell
+    await waitFor(() => days()[10].querySelector(".rv-event") !== null, "the record a day later");
+    expect(focused("rv-event", "وام a")).toBe("the وام a");
+    await settle();
+    expect(focused("rv-event", "وام a")).toBe("the وام a");
+    await key(document.activeElement!, "ArrowDown"); // and a week later from there
+    await waitFor(() => days()[17].querySelector(".rv-event") !== null, "the record a week later");
+    await settle();
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { set: { start: "2025-12-02" }, expectedVersion: 2 },
+      { set: { start: "2025-12-09" }, expectedVersion: 3 },
+    ]);
+    expect(focused("rv-event", "وام a")).toBe("the وام a");
+    await page.unmount();
+  });
+
+  it("puts an instant of a daylight-saving summer (before 1401) on its Tehran day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2021-06-25T08:00:00Z")); // ۴ تیر ۱۴۰۰
+    // the server's window (Asia/Tehran: +04:30 that summer) holds a meeting at 00:30 on Saturday ۲۹ خرداد, the grid's first day
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { items: [record("a", { meeting: "2021-06-18T20:00:00Z" })], total: 1, pageSize: 500 } }),
+    });
+    const withMeeting: FieldComponent[] = [...fields, { type: "datetime", key: "meeting", label: "جلسه" }];
+    const page = await render(<CalendarView formId="f1" query={{}} options={{ start: "meeting" }} fields={withMeeting} onOpen={() => {}} />);
+    await waitFor(() => calls.length > 0, "the month's query");
+    expect(calls[0].body.window.from).toBe("2021-06-19");
+    await settle();
+    const days = [...page.div.querySelectorAll<HTMLElement>(".rv-day")];
+    expect(days.filter((d) => d.querySelector(".rv-event")).map((d) => d.querySelector(".rv-day-num")!.textContent)).toEqual(["۲۹"]);
+    // the week of today (۲۹ خرداد to ۴ تیر): the chip reads its Tehran time
+    const week = [...page.div.querySelectorAll<HTMLElement>(".ant-segmented-item")].find((x) => x.textContent === "هفته")!;
+    await act(async () => { week.querySelector("input")!.click(); });
+    await settle();
+    expect(page.div.querySelector(".rv-event")?.textContent).toContain("۰۰:۳۰");
+    await page.unmount();
+  });
+});

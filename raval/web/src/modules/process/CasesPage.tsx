@@ -10,6 +10,7 @@ import { faNum } from "@/lib/persian";
 import { processApi, useKartableLive } from "./api";
 import { CaseNumber, DateText, INSTANCE_STATUS, SLA, SlaTag, StatusTag } from "./shared";
 import { StartMenu } from "./KartablePage";
+import { CasesBoard } from "./CasesBoard";
 
 export interface InstanceListItem {
   id: string;
@@ -28,6 +29,8 @@ export interface InstanceListItem {
   initiatorName?: string;
   incidents: number;
   currentSteps?: string;
+  /** the open steps one by one (the board's columns) */
+  currentStepNames?: string[];
 }
 
 /**
@@ -51,6 +54,8 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
   useKartableLive();
   const [q, setQ] = useState(params.get("q") ?? "");
   const scope = embedded ? "all" : params.get("scope") ?? "mine";
+  // «بورد»: open cases by their current step, and the finished ones (CasesBoard; read-only)
+  const board = params.get("layout") === "board";
   const filters = {
     processId: fixedProcess ?? params.get("process") ?? undefined,
     status: statusFilter(params.get("status"), embedded),
@@ -73,11 +78,16 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
     queryKey: ["instances", filters],
     queryFn: () => api.get<Paged<InstanceListItem>>("/instances", filters as any),
     placeholderData: (prev) => prev,
+    enabled: !board,
   });
 
   const body = (
     <>
       <Row gutter={[8, 8]} style={{ marginBottom: 12 }}>
+        <Col>
+          <Segmented value={board ? "board" : "list"} onChange={(v) => set("layout", v === "board" ? "board" : null)}
+            options={[{ value: "list", label: "فهرست" }, { value: "board", label: "بورد" }]} />
+        </Col>
         {!embedded && (
           <Col>
             <Segmented value={scope} onChange={(v) => set("scope", String(v))}
@@ -93,10 +103,10 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
               onChange={(v) => set("process", v)} options={(processes.data ?? []).map((p) => ({ value: p.id, label: p.name }))} />
           </Col>
         )}
-        <Col flex="260px">
+        {!board && <Col flex="260px">
           <Select mode="multiple" allowClear style={{ width: "100%" }} placeholder="وضعیت" value={filters.status?.split(",").filter(Boolean)}
             onChange={(v: string[]) => set("status", v.length ? v.join(",") : ALL)} options={Object.entries(INSTANCE_STATUS).map(([value, s]) => ({ value, label: s.label }))} />
-        </Col>
+        </Col>}
         <Col flex="160px">
           <Select allowClear style={{ width: "100%" }} placeholder="مهلت" value={filters.sla} onChange={(v) => set("sla", v)}
             options={Object.entries(SLA).map(([value, s]) => ({ value, label: s.label }))} />
@@ -104,7 +114,8 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
         <Col flex="150px"><JalaliDateInput placeholder="آغاز از" value={filters.from} onChange={(v) => set("from", v)} /></Col>
         <Col flex="150px"><JalaliDateInput placeholder="تا" value={params.get("to")} onChange={(v) => set("to", v)} /></Col>
       </Row>
-      <Table<InstanceListItem>
+      {board && <CasesBoard filters={{ processId: filters.processId, sla: filters.sla, q: filters.q, from: filters.from, to: filters.to, mine: filters.mine }} showProcess={!fixedProcess} />}
+      {!board && <Table<InstanceListItem>
         size="small"
         rowKey="id"
         loading={list.isFetching}
@@ -125,7 +136,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
           { title: "آغاز", key: "st", render: (r) => <DateText value={r.startedAt} /> },
           { title: "مهلت", key: "d", render: (r) => r.status === "active" ? <SlaTag status={r.slaStatus} dueAt={r.dueAt} /> : <DateText value={r.endedAt} /> },
         ]}
-      />
+      />}
     </>
   );
   if (embedded) return body;

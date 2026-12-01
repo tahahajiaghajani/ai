@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import {
   Alert, Badge, Button, Checkbox, Drawer, Dropdown, Form, Input, Modal, Popconfirm, Select, Space, Spin, Table, Tag, Tooltip, Typography, message,
@@ -21,6 +21,7 @@ import { OPERATORS, type Condition } from "@/lib/conditions";
 import { faNum } from "@/lib/persian";
 import { can, conditionFields, useFormDetail, useFormFields, useViews, type RecordItem, type RecordList, type SavedView, type ViewDefinition } from "./api";
 import { ImportWizard } from "./ImportWizard";
+import { LayoutBar, LayoutBody, layoutDefinition, useLayout } from "./views/LayoutSwitch";
 
 const STATUS_COLOR: Record<string, string> = { draft: "default", submitted: "blue", archived: "purple" };
 
@@ -83,6 +84,9 @@ export function RecordsPage() {
   }, [views.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const view = views.data?.find((v) => v.id === viewId);
+  // board, calendar or timeline instead of the table (views/LayoutSwitch.tsx); the recycle bin stays a table
+  const layouts = useLayout(view);
+  const layout = deleted ? "table" : layouts.layout;
   useEffect(() => {
     // a chosen view resets ad-hoc choices
     setColumns(null);
@@ -91,13 +95,29 @@ export function RecordsPage() {
     setPage(1);
     setPageSize(undefined);
   }, [viewId]);
+  // a saved view's RQL text comes back into the advanced search box (the server runs the view's text unless the page
+  // sends its own: the box's text, or "" once the box is emptied)
+  const viewRql = view?.definition.rql ?? null;
+  const shownRql = useRef<string | null>(null);
+  useEffect(() => {
+    if (viewRql) {
+      setAdvanced(true);
+      setRql(viewRql);
+      setRqlRun({ text: viewRql, condition: null });
+    } else if (shownRql.current) {
+      setRql("");
+      setRqlRun(null);
+    }
+    shownRql.current = viewRql;
+  }, [viewId, viewRql]);
 
   const activeFilter = finishedRules(filter);
-  const query = { viewId, filter: activeFilter, q: advanced ? undefined : q || undefined, rql: advanced ? rqlRun?.text || undefined : undefined, sort, groupBy, page, pageSize, deleted };
+  const base = { viewId, filter: activeFilter, q: advanced ? undefined : q || undefined, rql: advanced ? rqlRun?.text ?? "" : undefined, sort };
+  const query = { ...base, groupBy, page, pageSize, deleted };
   const list = useQuery({
     queryKey: ["records", id, query],
     queryFn: () => api.post<RecordList>(`/forms/${id}/records/query`, query),
-    enabled: !!id,
+    enabled: !!id && layout === "table",
     placeholderData: (prev) => prev,
   });
 
@@ -118,7 +138,7 @@ export function RecordsPage() {
     if (viewId) p.set("viewId", viewId);
     if (activeFilter) p.set("filter", JSON.stringify(activeFilter));
     if (q && !advanced) p.set("q", q);
-    if (advanced && rqlRun?.text) p.set("rql", rqlRun.text);
+    if (advanced) p.set("rql", rqlRun?.text ?? "");
     if (sort) p.set("sort", sort);
     return `/api/forms/${id}/export?${p}`;
   };
@@ -169,6 +189,7 @@ export function RecordsPage() {
           options={(views.data ?? []).map((v) => ({ value: v.id, label: <span>{v.name}{v.shared ? "" : " (شخصی)"}{v.isDefault ? " ★" : ""}</span> }))}
         />
         <Button icon={<SaveOutlined />} onClick={() => setSaveView(true)}>ذخیرهٔ نما</Button>
+        <LayoutBar layout={layout} onLayout={layouts.setLayout} options={layouts.options} onOptions={layouts.setOptions} fields={schemaFields} disabled={deleted} />
         {advanced
           ? <RqlInput style={{ width: 460 }} value={rql} onChange={setRql} source={{ formId: id }}
               onSubmit={(text, r) => { setRqlRun(text.trim() ? { text, condition: r.condition } : null); setPage(1); }} />
@@ -179,6 +200,7 @@ export function RecordsPage() {
         <Badge dot={!!activeFilter}>
           <Button icon={<FilterOutlined />} onClick={() => setFilterOpen(true)}>فیلتر</Button>
         </Badge>
+        {layout === "table" && <>
         <ColumnPicker all={[...SYSTEM_FIELDS.map((s) => ({ key: s.key, label: s.label })), ...schemaFields.map((f) => ({ key: f.key, label: f.label }))]} value={shown} onChange={setColumns} />
         <Select
           style={{ minWidth: 160 }}
@@ -191,9 +213,11 @@ export function RecordsPage() {
             ...schemaFields.filter((f) => ["select", "radio", "checkbox", "switch", "user", "group", "orgUnit", "lookup", "date", "text"].includes(f.type) && !f.sensitive).map((f) => ({ value: f.key, label: f.label })),
           ]}
         />
+        </>}
       </Space>
       {list.error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={errorMessage(list.error)} />}
-      {groups && groups.length > 0 && (
+      {layout !== "table" && <LayoutBody layout={layout} options={layouts.options} formId={id!} query={base} fields={schemaFields} onOpen={(r) => nav(`/forms/${id}/records/${r.id}`)} />}
+      {layout === "table" && groups && groups.length > 0 && (
         <div style={{ marginBottom: 12 }}>
           <Space wrap>
             {groups.map((g) => (
@@ -210,7 +234,7 @@ export function RecordsPage() {
           </Space>
         </div>
       )}
-      <Table<RecordItem>
+      {layout === "table" && <Table<RecordItem>
         size="small"
         rowKey="id"
         loading={list.isFetching}
@@ -239,7 +263,7 @@ export function RecordsPage() {
         locale={{ emptyText: list.error ? "فهرست بارگذاری نشد." : narrowed
           ? (deleted ? "موردی با این نما، فیلتر یا جستجو در سطل بازیافت نیست." : "رکوردی با این نما، فیلتر یا جستجو نیست.")
           : (deleted ? "سطل بازیافت خالی است." : "رکوردی نیست.") }}
-      />
+      />}
 
       <Drawer title="فیلتر" open={filterOpen} onClose={() => setFilterOpen(false)} size="large"
         extra={<Space><Button onClick={() => { setFilter(null); setPage(1); }}>پاک کردن</Button><Button type="primary" onClick={() => setFilterOpen(false)}>بستن</Button></Space>}>
@@ -250,7 +274,8 @@ export function RecordsPage() {
       </Drawer>
 
       <SaveViewModal open={saveView} onClose={() => setSaveView(false)} formId={id!} canShare={can(form, "manage_lists")} current={view}
-        definition={{ columns: shown, filter: (advanced && rqlRun?.condition ? (activeFilter ? { all: [activeFilter, rqlRun.condition] } : rqlRun.condition) : activeFilter) ?? view?.definition.filter ?? null, sort: sort ? [{ field: sort.split(":")[0], dir: sort.endsWith(":asc") ? "asc" : "desc" }] : view?.definition.sort ?? [], groupBy: effectiveGroup ?? null, pageSize: list.data?.pageSize ?? 50 }}
+        definition={{ ...layoutDefinition(layout, layouts.options, schemaFields), columns: shown, filter: activeFilter ?? view?.definition.filter ?? null,
+          rql: advanced ? rqlRun?.text || null : view?.definition.rql ?? null, sort: sort ? [{ field: sort.split(":")[0], dir: sort.endsWith(":asc") ? "asc" : "desc" }] : view?.definition.sort ?? [], groupBy: effectiveGroup ?? null, pageSize: list.data?.pageSize ?? 50 }}
         onSaved={async (vid) => { await qc.invalidateQueries({ queryKey: ["form-views", id] }); setViewId(vid); setFilter(null); }}
         onDeleted={() => { setViewId(undefined); setParams({}); }} />
 
@@ -337,7 +362,7 @@ function SaveViewModal({ open, onClose, formId, canShare, current, definition, o
         <Form.Item name="name" label="نام" rules={[{ required: true, message: "نام نما لازم است" }]}><Input /></Form.Item>
         {canShare && <Form.Item name="shared" valuePropName="checked"><Checkbox>مشترک (برای همهٔ کاربران این فهرست)</Checkbox></Form.Item>}
         <Form.Item name="isDefault" valuePropName="checked"><Checkbox>نمای پیش‌فرض</Checkbox></Form.Item>
-        <Typography.Text type="secondary">ستون‌ها، فیلتر، مرتب‌سازی، گروه‌بندی و اندازهٔ صفحهٔ فعلی ذخیره می‌شود.</Typography.Text>
+        <Typography.Text type="secondary">چیدمان (جدول، بورد، تقویم یا زمان‌بندی)، ستون‌ها، فیلتر، جستجوی پیشرفته، مرتب‌سازی، گروه‌بندی و اندازهٔ صفحهٔ فعلی ذخیره می‌شود.</Typography.Text>
       </Form>
     </Modal>
   );

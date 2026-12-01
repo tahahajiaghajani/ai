@@ -17,7 +17,7 @@ namespace Raval.Modules.Forms;
 public sealed record LintRequest(JsonNode? Schema);
 public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId);
 public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine,
-    string? Rql = null);
+    string? Rql = null, GroupQuery? Group = null, WindowQuery? Window = null);
 
 /// <summary>/api/forms: forms, versions, records, history, comments, views, export/import and AI helpers.</summary>
 public static class FormEndpoints
@@ -252,7 +252,8 @@ public static class FormEndpoints
 
     // ================================================================== records
 
-    private static ListQuery ToQuery(QueryRequest r) => new(r.Filter, r.Q, r.Sort, r.Page ?? 1, r.PageSize, r.ViewId, r.Status, r.GroupBy, r.Deleted == true, r.Mine == true, r.Rql);
+    private static ListQuery ToQuery(QueryRequest r) => new(r.Filter, r.Q, r.Sort, r.Page ?? 1, r.PageSize, r.ViewId, r.Status, r.GroupBy, r.Deleted == true, r.Mine == true, r.Rql,
+        r.Group, r.Window);
 
     private static void MapRecords(RouteGroupBuilder g)
     {
@@ -288,6 +289,13 @@ public static class FormEndpoints
             await records.Readable(who, form, rid, ct: ct);
             var r = await records.SaveFromApi(who, form, rid, input, ct);
             return Results.Ok(new { id = r.RecordId, number = r.Number, version = r.Version });
+        });
+
+        // a few values from a board, calendar or timeline (RecordPatch): validated whole, 409 with the current version when stale
+        g.MapPatch("/{id:guid}/records/{rid:guid}", async (Guid id, Guid rid, RecordPatchInput input, UserContext who, FormStore forms, RecordPatch patch, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await patch.Apply(who, form, rid, input, ct));
         });
 
         g.MapDelete("/{id:guid}/records/{rid:guid}", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
