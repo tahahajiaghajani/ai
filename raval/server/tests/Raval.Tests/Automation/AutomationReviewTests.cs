@@ -364,4 +364,119 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.False(dry["triggerMatched"]!.GetValue<bool>());
         Assert.False(dry["wouldRun"]!.GetValue<bool>());
     }
+
+    // ------------------------------------------------------------------------------------------ condition as RQL text
+
+    /// <summary>WORK.md §C: the condition is "Condition JSON or RQL text"; the builder offers a text box for the query
+    /// language. A rule saved with RQL text only ran on every record.</summary>
+    [DbFact]
+    public async Task AnRqlConditionTextIsAppliedOrRefused()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        var resp = await Rules.TryCreate(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "شرط متنی",
+            trigger = new { type = "record.created" },
+            conditionText = "amount > 5000000000",
+            actions = new object[] { new { type = "setField", field = "status", mode = "value", value = "needs_approval" } },
+        });
+        if ((int)resp.StatusCode == 422) return; // refused: acceptable
+        Assert.True(resp.IsSuccessStatusCode, await resp.Text());
+        var small = await AutomationWorld.Record(w.Clerk, form, new { customer = "کوچک", amount = 1_000_000, status = "registered" });
+        await app.Automate();
+        Assert.Equal("registered", Str((await app.Record(small))["status"])); // amount 1,000,000 is not > 5,000,000,000
+    }
+
+    /// <summary>The RQL text runs with the condition JSON (AND): Persian labels and digits, records it does not select
+    /// skipped for the condition, the dry run agrees, and the text is compiled again at each run (not frozen when saved).</summary>
+    [DbFact]
+    public async Task TheRqlConditionTextSelectsTheRecordsARuleActsOn()
+    {
+        var w = await World();
+        var form = await w.Loan("rqlcond");
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "وام‌های بزرگ (RQL)",
+            trigger = new { type = "record.created" },
+            conditionText = "مبلغ > ۵٬۰۰۰٬۰۰۰٬۰۰۰ و شعبه در («الف»)",
+            condition = J("""{"field":"customer","op":"ne","value":"معاف"}"""),
+            actions = new object[] { new { type = "setField", field = "status", mode = "value", value = "needs_approval" } },
+        });
+        var stored = await w.Designer.GetJson($"/api/automation/rules/{rule}");
+        Assert.Equal("مبلغ > ۵٬۰۰۰٬۰۰۰٬۰۰۰ و شعبه در («الف»)", Str(stored["conditionText"]));
+        Assert.Equal("customer", Str(stored["condition"]!["field"])); // the JSON condition is kept as it was; the text is compiled at runs
+        var small = await AutomationWorld.Record(w.Clerk, form, new { customer = "شرکت بتا", amount = 1_000_000_000, branch = "A", status = "registered" });
+        var otherBranch = await AutomationWorld.Record(w.Clerk, form, new { customer = "شرکت گاما", amount = 9_000_000_000, branch = "B", status = "registered" });
+        var exempt = await AutomationWorld.Record(w.Clerk, form, new { customer = "معاف", amount = 9_000_000_000, branch = "A", status = "registered" });
+        var big = await AutomationWorld.Record(w.Clerk, form, new { customer = "شرکت آلفا", amount = 9_000_000_000, branch = "A", status = "registered" });
+        await app.Automate();
+        Assert.Equal("registered", Str((await app.Record(small))["status"]));
+        Assert.Equal("registered", Str((await app.Record(otherBranch))["status"]));
+        Assert.Equal("registered", Str((await app.Record(exempt))["status"]));
+        Assert.Equal("needs_approval", Str((await app.Record(big))["status"]));
+        var runs = await app.Runs(rule);
+        Assert.Equal(SkipCodes.Condition, runs.Single(r => r.RecordId == small).SkipCode);
+        Assert.Equal("ok", runs.Single(r => r.RecordId == big).Status);
+        var dry = await w.Designer.PostJson("/api/automation/dry-run", new { ruleId = rule, recordId = small });
+        Assert.False(dry["conditionMet"]!.GetValue<bool>());
+
+        // relative dates stay relative: compiled again for each occurrence of a schedule
+        var today = Raval.Core.Persian.Jalali.ToTehran(DateTime.UtcNow).Date;
+        var overdue = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "سررسید گذشته (RQL)",
+            trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+            conditionText = "سررسید < today() AND status != rejected",
+            actions = new object[] { new { type = "setField", field = "note", mode = "value", value = "سررسید گذشته است" } },
+        });
+        var late = await AutomationWorld.Record(w.Clerk, form, new { customer = "دیر", due = today.AddDays(-1).ToString("yyyy-MM-dd"), status = "registered" });
+        var due = await AutomationWorld.Record(w.Clerk, form, new { customer = "امروز", due = today.ToString("yyyy-MM-dd"), status = "registered" });
+        var rejected = await AutomationWorld.Record(w.Clerk, form, new { customer = "رد", due = today.AddDays(-3).ToString("yyyy-MM-dd"), status = "rejected" });
+        await app.Automate();
+        await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @overdue", new { overdue });
+        Assert.Equal(1, await app.Schedule());
+        await app.RunJobs();
+        Assert.Equal("سررسید گذشته است", Str((await app.Record(late))["note"]));
+        Assert.Null((await app.Record(due))["note"]);
+        Assert.Null((await app.Record(rejected))["note"]);
+        Assert.Null(await app.Database.Db.Scalar<string?>("select condition::text from auto.rules where id = @overdue", new { overdue }));
+    }
+
+    /// <summary>A wrong text is refused when saved with the parser's Persian messages (under "conditionText"), as is a
+    /// field the author may not filter on and a sort; a text that no longer compiles at a run fails the run and flags the rule.</summary>
+    [DbFact]
+    public async Task AWrongRqlConditionTextIsRefusedAndOneThatBreaksLaterFlagsTheRule()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        object Rule(string text) => new
+        {
+            workspaceId = w.Workspace, formId = form, name = "متن", trigger = new { type = "record.created" }, conditionText = text,
+            actions = new object[] { new { type = "comment", body = "x" } },
+        };
+        Assert.Contains("conditionText: فیلد «مبلق» شناخته نیست", await Refusal(await Rules.TryCreate(w.Designer, Rule("مبلق > 5"))));
+        Assert.Contains("conditionText: ", await Refusal(await Rules.TryCreate(w.Designer, Rule("مبلغ >"))));
+        Assert.Contains("conditionText: جستجو روی «کد ملی» برای شما مجاز نیست.", await Refusal(await Rules.TryCreate(w.Designer, Rule("«کد ملی» = 0499370899"))));
+        Assert.Contains("conditionText: «مرتب بر اساس» در شرط قاعده معنا ندارد", await Refusal(await Rules.TryCreate(w.Designer, Rule("amount > 5 ORDER BY amount"))));
+        var check = await w.Designer.PostJson("/api/automation/rules/validate", new { rule = Rule("مبلق > 5") });
+        Assert.False(check["valid"]!.GetValue<bool>());
+        Assert.NotNull(check["errors"]!["conditionText"]);
+
+        // the field the text names is removed from the form later: runs fail and say why, the rule is flagged
+        var rule = await Create(w.Designer, Rule("شمارنده > 5"));
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        var schema = JsonNode.Parse(AutomationWorld.LoanSchema)!;
+        var components = schema["components"]!.AsArray();
+        components.Remove(components.Single(c => Str(c!["key"]) == "counter"));
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema, rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "شمارنده حذف شد" });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "پس از حذف" });
+        await app.Automate();
+        var run = Assert.Single(await app.Runs(rule));
+        Assert.Equal("failed", run.Status);
+        Assert.Contains("متن شرط قاعده دیگر درست نیست", run.Error);
+        Assert.Contains("متن شرط قاعده دیگر درست نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{rule}"))["lastError"]));
+        Assert.Equal(0, await app.Count("select count(*) from forms.record_comments where record_id = @rec", new { rec }));
+    }
 }

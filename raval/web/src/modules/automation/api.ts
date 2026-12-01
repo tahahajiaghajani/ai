@@ -87,7 +87,7 @@ export interface Rule {
   enabled: boolean;
   trigger: Trigger;
   condition: Condition | null;
-  /** the RQL text the condition was written in (optional; the condition JSON is what runs) */
+  /** RQL condition text (optional): applied together with `condition` (AND), compiled by the server at every run */
   conditionText?: string | null;
   actions: RuleAction[];
   runAs: "owner" | "system";

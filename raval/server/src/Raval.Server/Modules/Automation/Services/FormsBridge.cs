@@ -69,6 +69,14 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security)
     public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive) =>
         RecordSecurity.Resolve(schema, name, allowSensitive);
 
+    private static readonly ParsedSchema NoFields = ParsedSchema.Parse(new JsonObject());
+
+    /// <summary>The fields RQL may name (the records list's own list): the form's current fields and the record's system
+    /// columns — only the system columns for a rule of every form (<paramref name="schema"/> null). Hidden fields and,
+    /// without ViewSensitive, sensitive ones are known but may not be filtered on.</summary>
+    public static List<RqlField> RqlFields(ParsedSchema? schema, bool canSensitive, IReadOnlySet<string> hidden) =>
+        RecordQuery.RqlFields(schema ?? NoFields, canSensitive, hidden);
+
     public static JsonNode Mask(FieldDef f, JsonNode? v) => RecordSecurity.Mask(f, v);
 
     public static bool Empty(JsonNode? v) => FormValidator.Empty(v);

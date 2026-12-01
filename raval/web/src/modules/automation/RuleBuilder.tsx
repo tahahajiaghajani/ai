@@ -6,13 +6,14 @@ import { useNavigate, useParams, useSearchParams } from "react-router";
 import { ApiError, errorMessage } from "@/app/api";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { PageHeader } from "@/components/PageHeader";
+import { RqlInput } from "@/components/RqlInput";
 import { faNum } from "@/lib/persian";
 import { automationApi, type FieldInfo, type Rule, type RuleAction, type Trigger, type TriggerType } from "./api";
 import { ActionEditor, type ActionContext } from "./ActionEditor";
 import { DryRunPanel } from "./DryRunPanel";
 import {
-  ACTIONS, RECORD_STATUSES, TRIGGERS, WEEKDAYS, actionLabel, conditionFields, defaultTrigger, describeAction, describeTrigger, emptyRule, errorsFor,
-  move, newAction, otherErrors, quickCheck,
+  ACTIONS, RECORD_STATUSES, SYSTEM_RQL_FIELDS, TRIGGERS, WEEKDAYS, actionLabel, conditionFields, defaultTrigger, describeAction, describeTrigger, emptyRule,
+  errorsFor, move, newAction, otherErrors, quickCheck,
 } from "./model";
 
 /** «قاعدهٔ اتوماسیون»: trigger → condition → ordered actions, a live check against the server and a dry run. */
@@ -102,7 +103,7 @@ function Builder({ initial }: { initial: Rule }) {
     }
   };
 
-  const shownKeys = ["trigger", "condition", "actions"];
+  const shownKeys = ["trigger", "condition", "conditionText", "actions"];
   const general = otherErrors(errors, shownKeys);
 
   return (
@@ -172,10 +173,13 @@ function Builder({ initial }: { initial: Rule }) {
                 «کاربر» در شرط یعنی هویتی که قاعده با آن اجرا می‌شود.
               </Typography.Paragraph>
               <ConditionBuilder value={rule.condition} onChange={(condition) => set({ condition })} fields={conditionFields(usable, rule.trigger.type)} allowUserRefs />
-              <Form.Item label="متن شرط (اختیاری، برای یادداشت یا زبان پرس‌وجو)" style={{ marginTop: 12, marginBottom: 0 }}>
-                <Input className="ltr" value={rule.conditionText ?? ""} onChange={(e) => set({ conditionText: e.target.value || null })} />
+              <Form.Item label="شرط به زبان پرس‌وجو (RQL، اختیاری)" style={{ marginTop: 12, marginBottom: 0 }}
+                extra="با شرط بالا با هم سنجیده می‌شود؛ تاریخ‌های نسبی مثل today() در هر اجرا دوباره حساب می‌شوند.">
+                <RqlInput value={rule.conditionText ?? ""} onChange={(text) => set({ conditionText: text.trim() ? text : null })}
+                  source={rule.formId ? { formId: rule.formId } : undefined} fields={rule.formId ? undefined : SYSTEM_RQL_FIELDS}
+                  placeholder="مثلاً: مبلغ > 5,000,000,000 و سررسید < today()" style={{ width: "100%" }} />
               </Form.Item>
-              <Errors list={errorsFor(errors, "condition")} />
+              <Errors list={[...errorsFor(errors, "condition"), ...errorsFor(errors, "conditionText")]} />
             </Card>
 
             <Card size="small" title="۴. اقدام‌ها: چه کاری؟ (به ترتیب)"

@@ -25,6 +25,7 @@ public sealed class AutomationModule : IModule
         services.AddSingleton<FormsBridge>();
         services.AddSingleton<Identities>();
         services.AddSingleton<WebhookSender>();
+        services.AddSingleton<RuleConditions>();
         services.AddSingleton<RuleValidator>();
         services.AddSingleton<RuleStore>();
         services.AddSingleton<RunQueue>();

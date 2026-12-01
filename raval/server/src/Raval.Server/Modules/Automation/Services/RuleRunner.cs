@@ -49,6 +49,7 @@ public sealed class RuleRunner(
     SettingsService settings,
     Identities identities,
     WebhookSender webhooks,
+    RuleConditions conditions,
     IServiceProvider services,
     ILogger<RuleRunner> log)
 {
@@ -178,6 +179,13 @@ public sealed class RuleRunner(
         var form = await forms.Form(run.FormId, ct);
         if (form is null) return Outcome.Skip(SkipCodes.Deleted, "فرم رکورد حذف شده است.");
         var current = await forms.Current(form, ct);
+        // the condition JSON and the RQL text (compiled now: relative dates stay relative)
+        var (condition, conditionError) = await conditions.Effective(rule, who, current, ct);
+        if (conditionError is not null)
+        {
+            await conditions.Flag(rule.Id, conditionError, ct);
+            return new Outcome("failed", null, conditionError, []);
+        }
         var ev = await LoadEvent(run.EventKey, run.ActorId, ct);
         var x = new Exec { Dry = false, RunId = run.Id, Depth = run.Depth, Rule = rule };
         RuleContext? ctx = null;
@@ -197,7 +205,7 @@ public sealed class RuleRunner(
                 ctx = await Context(tx, rule, form, current, row, who, ev, ct);
                 // the event as the identity may know it: not a change of fields hidden from it
                 if (ctx.TriggerHidden(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
-                if (!ctx.Matches(rule.Condition)) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
+                if (!ctx.Matches(condition)) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
                 await Internal(tx, ctx, x, ct);
                 // the log committed with the changes: a restarted run knows they are done
                 await c.ExecuteAsync(tx.Cmd("update auto.runs set actions = @log where id = @id", new { id = run.Id, log = new Jsonb(x.Ordered()) }, ct));
@@ -230,9 +238,11 @@ public sealed class RuleRunner(
         var rule = new RuleRow
         {
             Id = ruleId ?? Guid.Empty, WorkspaceId = v.WorkspaceId, FormId = v.FormId, Name = v.Name, Enabled = true, TriggerType = v.TriggerType,
-            Trigger = v.Trigger, Condition = v.Condition, Actions = v.Actions, RunAs = v.RunAs, OwnerId = requester.Id, RateLimit = v.RateLimit,
+            Trigger = v.Trigger, Condition = v.Condition, ConditionText = v.ConditionText, Actions = v.Actions, RunAs = v.RunAs, OwnerId = requester.Id,
+            RateLimit = v.RateLimit,
         };
         var def = rule.Def;
+        var (condition, conditionError) = await conditions.Effective(rule, who, current, ct);
 
         // the event the run would see: the record's latest change (or comment); a button and a schedule have none
         string eventKey = "m:dry", description;
@@ -280,8 +290,9 @@ public sealed class RuleRunner(
                     triggerMatched = ctx.TriggerHidden(def) is null && TriggerMatch.Matches(def, ev.HistoryAction ?? "", ev.WasDraft, row.Status, ctx.VisibleChanges);
                     result["triggerMatched"] = triggerMatched;
                 }
-                var met = ctx.Matches(rule.Condition);
+                var met = conditionError is null && ctx.Matches(condition);
                 result["conditionMet"] = met;
+                failure = conditionError;
                 try
                 {
                     await Internal(tx, ctx, x, ct);

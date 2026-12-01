@@ -34,9 +34,10 @@ public sealed record ValidatedRule(
 
 /// <summary>
 /// Validates a rule when it is saved (and before a dry run), as its author: fields exist and values fit their types,
-/// templates name known fields, expressions parse, targets exist and the author may use them (start the process,
-/// create records in the form, read sensitive fields used in conditions), webhook hosts are on the allow-list. Every
-/// message is Persian; keys name the part of the builder ("trigger", "condition", "actions.2" …).
+/// templates name known fields, expressions parse, the RQL condition text compiles, targets exist and the author may
+/// use them (start the process, create records in the form, read sensitive fields used in conditions), webhook hosts
+/// are on the allow-list. Every message is Persian; keys name the part of the builder ("trigger", "condition",
+/// "conditionText", "actions.2" …).
 /// </summary>
 public sealed partial class RuleValidator(
     Db db,
@@ -45,7 +46,8 @@ public sealed partial class RuleValidator(
     ExpressionEngine expressions,
     SettingsService settings,
     Identities identities,
-    WebhookSender webhooks)
+    WebhookSender webhooks,
+    RuleConditions conditions)
 {
     public const int MaxActions = 20;
 
@@ -153,6 +155,14 @@ public sealed partial class RuleValidator(
         };
         TriggerFields(scope);
         var condition = ValidateCondition(input.Condition, scope);
+        if (conditionText is { Length: <= Rql.MaxLength })
+        {
+            // RQL: applied with the condition above (AND), compiled again at every run (relative dates stay relative)
+            var parsed = await conditions.Parse(author, conditionText, schema, canSensitive, fieldAccess, ct);
+            foreach (var err in parsed.Errors) e.Add("conditionText", err.Message);
+            if (parsed.Ok && parsed.Sort.Count > 0) e.Add("conditionText", "«مرتب بر اساس» در شرط قاعده معنا ندارد؛ آن را از متن شرط بردارید.");
+            if (parsed.Ok && parsed.Condition is { } compiled) ValidateCondition(compiled, scope, "conditionText");
+        }
         var actions = await ValidateActions(input.Actions, scope, ct);
 
         if (e.Map.Count > 0) return (null, e.ToDictionary());
@@ -234,7 +244,7 @@ public sealed partial class RuleValidator(
     private static readonly HashSet<string> SystemConditionFields =
         ["$number", "$title", "$status", "$createdAt", "$updatedAt", "$createdBy", "$owner", "$orgUnit", "$updatedBy"];
 
-    private static JsonNode? ValidateCondition(JsonNode? condition, Scope c)
+    private static JsonNode? ValidateCondition(JsonNode? condition, Scope c, string part = "condition")
     {
         if (condition is null || condition is JsonValue jv && jv.GetValueKind() == JsonValueKind.Null || Condition.IsEmpty(condition)) return null;
         var type = c.Trigger.Type;
@@ -253,18 +263,18 @@ public sealed partial class RuleValidator(
         List<string> errors;
         try { errors = Condition.Validate(condition, Known); }
         catch (Exception e) when (e is InvalidOperationException or FormatException) { errors = ["شرط درست نیست (نام فیلد و عملگر باید متن باشند)."]; }
-        foreach (var err in errors) c.E.Add("condition", err);
+        foreach (var err in errors) c.E.Add(part, err);
         if (errors.Count == 0)
             foreach (var name in Fields(condition).Distinct())
             {
                 var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
                     : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
                 if (c.Field(key) is not { } f) continue;
-                if (c.SensitiveForAuthor(f)) c.E.Add("condition", $"شرط از {Scope.SensitiveLabel(f)} استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
-                if (c.HiddenForAuthor(f)) c.E.Add("condition", $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در شرط به کار نمی‌رود.");
+                if (c.SensitiveForAuthor(f)) c.E.Add(part, $"شرط از {Scope.SensitiveLabel(f)} استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
+                if (c.HiddenForAuthor(f)) c.E.Add(part, $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در شرط به کار نمی‌رود.");
             }
         if (type == TriggerTypes.Schedule && Fields(condition).Any(n => n.StartsWith("user.", StringComparison.Ordinal)))
-            c.E.Add("condition", "در زمان‌بندی، شرط‌های «کاربر» به نویسندهٔ قاعده اشاره می‌کنند؛ آن‌ها را با شرط روی فیلدها جایگزین کنید.");
+            c.E.Add(part, "در زمان‌بندی، شرط‌های «کاربر» به نویسندهٔ قاعده اشاره می‌کنند؛ آن‌ها را با شرط روی فیلدها جایگزین کنید.");
         return condition.DeepClone();
     }
 
