@@ -317,12 +317,19 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
     }
 
     /// <summary>Is the document visible to the person (same SQL as lists and search), and which version do they see?</summary>
-    public async Task<Guid?> VisibleVersion(UserContext who, Guid documentId, LibraryRow lib, bool includeDeleted = false, CancellationToken ct = default)
+    public async Task<Guid?> VisibleVersion(UserContext who, Guid documentId, LibraryRow lib, bool includeDeleted = false, CancellationToken ct = default) =>
+        (await Visibility(who, documentId, lib, includeDeleted, ct))?.Version;
+
+    /// <summary>The version the person sees, and whether they see drafts (<see cref="ReadScope.DraftSql"/>: the current
+    /// draft or pending version and, in the history, drafts and rejected versions). A reader's version is the current
+    /// one as soon as it is published, so "sees the current version" does not tell readers from editors.</summary>
+    public async Task<(Guid Version, bool Drafts)?> Visibility(UserContext who, Guid documentId, LibraryRow lib, bool includeDeleted = false, CancellationToken ct = default)
     {
         var scope = await Scope(who, [lib], ct: ct);
         var where = includeDeleted ? $"(l.deleted_at is null and vis.vid is not null and {scope.AccessSql})" : scope.Where;
-        return await db.Scalar<Guid?>($"select vis.vid from docs.documents d {scope.Joins} where d.id = @documentId and {where}",
+        var row = await db.One<(Guid? Version, bool Drafts)>($"select vis.vid, {scope.DraftSql} from docs.documents d {scope.Joins} where d.id = @documentId and {where}",
             scope.Args(new { documentId }), ct);
+        return row.Version is { } v ? (v, row.Drafts) : null;
     }
 
     /// <summary>Of <paramref name="documentIds"/>, those visible to the person (citations of stored answers).</summary>

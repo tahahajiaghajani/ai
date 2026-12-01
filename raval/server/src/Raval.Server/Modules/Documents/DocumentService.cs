@@ -48,9 +48,16 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     /// <summary>Loads a document the person can see (404 otherwise, so existence is not revealed) and the version they see.</summary>
     public async Task<(DocumentRow Doc, LibraryRow Lib, Guid Visible)> LoadVisible(UserContext who, Guid id, CancellationToken ct = default)
     {
-        var (d, lib) = await Load(id, ct: ct);
-        var v = await docAccess.VisibleVersion(who, id, lib, ct: ct) ?? throw ApiException.NotFound("سند پیدا نشد.");
+        var (d, lib, v, _) = await LoadView(who, id, ct);
         return (d, lib, v);
+    }
+
+    /// <summary><see cref="LoadVisible"/> and whether the person sees drafts (<see cref="DocAccess.Visibility"/>).</summary>
+    public async Task<(DocumentRow Doc, LibraryRow Lib, Guid Visible, bool Drafts)> LoadView(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        var (d, lib) = await Load(id, ct: ct);
+        var v = await docAccess.Visibility(who, id, lib, ct: ct) ?? throw ApiException.NotFound("سند پیدا نشد.");
+        return (d, lib, v.Version, v.Drafts);
     }
 
     // ------------------------------------------------------------------------------------------ upload
@@ -272,9 +279,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
 
     public async Task<List<JsonObject>> Versions(UserContext who, Guid documentId, CancellationToken ct = default)
     {
-        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, _, drafts) = await LoadView(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.ViewVersions, ct, "دسترسی «مشاهدهٔ نسخه‌ها» را ندارید.");
-        var drafts = visible == doc.CurrentVersionId;
         return await db.Rows("""
             select v.id, v.major, v.minor, v.label, v.size, v.comment, v.file_name, v.content_type, v.status, v.approved_at, v.approval_comment,
                    v.index_status, v.index_error, v.pages, v.created_at, v.created_by, u.display_name as created_by_name, a.display_name as approved_by_name,
@@ -291,14 +297,14 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     /// not see drafts only get published versions.</summary>
     public async Task<(DocumentRow Doc, LibraryRow Lib, VersionRow Version)> OpenVersion(UserContext who, Guid documentId, Guid? versionId, CancellationToken ct = default)
     {
-        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, visible, drafts) = await LoadView(who, documentId, ct);
         var vid = versionId ?? visible;
         var v = await db.One<VersionRow>("select * from docs.document_versions where id = @vid and document_id = @documentId", new { vid, documentId }, ct)
                 ?? throw ApiException.NotFound("نسخه پیدا نشد.");
         if (vid != visible)
         {
+            if (!drafts && v.Status != DocStatus.Published) throw ApiException.NotFound("نسخه پیدا نشد.");
             await docAccess.Demand(who, doc, lib, Perm.ViewVersions, ct, "دسترسی «مشاهدهٔ نسخه‌ها» را ندارید.");
-            if (visible != doc.CurrentVersionId && v.Status != DocStatus.Published) throw ApiException.NotFound("نسخه پیدا نشد.");
         }
         return (doc, lib, v);
     }

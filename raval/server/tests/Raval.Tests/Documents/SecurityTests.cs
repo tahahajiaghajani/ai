@@ -81,6 +81,52 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(200, (int)(await manager.GetAsync($"/api/documents/{single}")).StatusCode);
     }
 
+    [DbFact]
+    public async Task ReadersNeverOpenDraftOrRejectedVersions()
+    {
+        var (admin, ws) = await Setup("drv");
+        var lib = await Library(admin, ws, "policies", new { versioning = "major_minor", contentApproval = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (authorId, author) = await Person("drv_author");
+        var (approverId, approver) = await Person("drv_approver");
+        var (readerId, reader) = await Person("drv_reader");
+        await Grant(admin, libSec, authorId, Contribute);
+        await Grant(admin, libSec, approverId, Approve);
+        await Grant(admin, libSec, readerId, Read);
+
+        async Task<Guid> Current(Guid d) => (await author.GetJson($"/api/documents/{d}"))["currentVersionId"].G();
+        async Task Publish(Guid d)
+        {
+            await author.PostJson($"/api/documents/{d}/submit", new { versionId = await Current(d) });
+            await approver.PostJson($"/api/documents/{d}/approve", new { versionId = await Current(d), comment = "" });
+        }
+
+        // 0.1 holds a confidential table; 0.2 is what gets published as 1.0
+        var doc = (await Upload(author, lib, "policy.txt", TestFiles.Utf8("پیش‌نویس با جدول محرمانهٔ حقوق مدیران"), fields: new() { ["comment"] = "جدول محرمانه" }))["documentId"].G();
+        var draft = await Current(doc);
+        (await NewVersion(author, doc, "policy.txt", TestFiles.Utf8("سیاست اعتباری نهایی"))).EnsureSuccessStatusCode();
+        await Publish(doc);
+        Assert.Equal("1.0", (await reader.GetJson($"/api/documents/{doc}"))["versionLabel"].S());
+
+        // the current version is the published one: readers still get published versions only
+        Assert.Equal(["1.0"], (await reader.GetJson($"/api/documents/{doc}/versions")).AsArray().Select(v => v!["label"].S()));
+        foreach (var route in new[] { "preview", "content", "download" })
+            Assert.Equal(404, (int)(await reader.GetAsync($"/api/documents/{doc}/{route}?versionId={draft}")).StatusCode);
+
+        // a rejected major version stays hidden once a later one is approved
+        (await NewVersion(author, doc, "policy.txt", TestFiles.Utf8("نسخهٔ ردشده با سقف نادرست"))).EnsureSuccessStatusCode();
+        await author.PostJson($"/api/documents/{doc}/submit", new { versionId = await Current(doc) });
+        var rejected = await Current(doc);
+        await approver.PostJson($"/api/documents/{doc}/reject", new { versionId = rejected, comment = "سقف نادرست است" });
+        (await NewVersion(author, doc, "policy.txt", TestFiles.Utf8("سیاست اعتباری اصلاح‌شده"))).EnsureSuccessStatusCode();
+        await Publish(doc);
+        Assert.Equal(["3.0", "1.0"], (await reader.GetJson($"/api/documents/{doc}/versions")).AsArray().Select(v => v!["label"].S()));
+        Assert.Equal(404, (int)(await reader.GetAsync($"/api/documents/{doc}/content?versionId={rejected}")).StatusCode);
+        // people who may edit or approve see every version
+        Assert.Equal(["3.0", "2.0", "1.0", "0.1"], (await approver.GetJson($"/api/documents/{doc}/versions")).AsArray().Select(v => v!["label"].S()));
+        Assert.Equal(200, (int)(await approver.GetAsync($"/api/documents/{doc}/content?versionId={draft}")).StatusCode);
+    }
+
     /// <summary>Uploads one file with the part's Content-Type the client chooses.</summary>
     private static async Task<JsonNode> UploadAs(HttpClient c, Guid libraryId, string name, string text, string contentType)
     {
