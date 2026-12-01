@@ -32,6 +32,22 @@ public class CalendarTests
     }
 
     [Fact]
+    public void MonthsAndYearsAreJalali()
+    {
+        var cal = Cal();
+        // Monday 31 Farvardin 1405, 10:00: one Jalali month later is 31 Ordibehesht (a Thursday), not 30 Ordibehesht (20 May)
+        var start = Jalali.ToUtc(1405, 1, 31, 10);
+        Assert.Equal(Jalali.ToUtc(1405, 2, 31, 10), cal.Add(start, IsoDuration.Parse("P1M"), business: false));
+        // in working time the clock then starts at the next working moment: Saturday 2 Khordad 07:30
+        Assert.Equal(Jalali.ToUtc(1405, 3, 2, 7, 30), cal.Add(start, IsoDuration.Parse("P1M"), business: true));
+        // 30 Azar + P1M = 30 Dey (not 1 Bahman); 31 Shahrivar + P1M = 30 Mehr (the day is clamped to the month)
+        Assert.Equal(Jalali.ToUtc(1405, 10, 30, 9), cal.Add(Jalali.ToUtc(1405, 9, 30, 9), IsoDuration.Parse("P1M"), business: false));
+        Assert.Equal(Jalali.ToUtc(1405, 7, 30, 9), cal.Add(Jalali.ToUtc(1405, 6, 31, 9), IsoDuration.Parse("P1M"), business: false));
+        // a Jalali year
+        Assert.Equal(Jalali.ToUtc(1406, 1, 31, 10), cal.Add(start, IsoDuration.Parse("P1Y"), business: false));
+    }
+
+    [Fact]
     public void HoursCountWorkingHoursAcrossTheWeekend()
     {
         var cal = Cal();
