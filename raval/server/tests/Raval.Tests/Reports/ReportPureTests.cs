@@ -134,6 +134,11 @@ public class ReportPureTests
         Assert.Equal(("users", "orgUnit"), (p.Spec!.Dataset, p.Spec.Dimensions.Single().Field));
         Assert.Equal("active", Filter(p.Spec, "status")!["value"]!.ToString());
 
+        p = Parse("تعداد وام‌ها به تفکیک نوع وام و شعبه به صورت انباشته");
+        Assert.Equal(["loanType", "branch"], p.Spec!.Dimensions.Select(d => d.Field));
+        Assert.Equal("stacked", p.Spec.Chart);
+        Assert.Empty(p.Unknown);
+
         p = Parse("بیشترین مبلغ وام");
         Assert.Equal(("max", "amount"), (p.Spec!.Measures[0].Agg, p.Spec.Measures[0].Field));
         Assert.Empty(p.Spec.Dimensions);
@@ -262,6 +267,7 @@ public class ReportPureTests
         {
             Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", Columns = cols,
             Rows = rows.Select(x => new JsonObject { ["d0"] = x.Key, ["d0Label"] = x.Label, ["m0"] = x.Value }).ToList(),
+            AsOf = Now,
         };
         r.Totals = new JsonObject { ["m0"] = total ?? rows.Sum(x => x.Value) };
         return r;
@@ -305,6 +311,26 @@ public class ReportPureTests
         Assert.True(Narrative.Verify("بیشترین درخواست‌ها از تهران بوده (۴۵٪ از ۱٬۰۰۰ مورد).", facts));
         Assert.False(Narrative.Verify("تهران ۵۲٪ درخواست‌ها را دارد.", facts));
         Assert.False(Narrative.Verify("حدود ۱۲۰۰ درخواست ثبت شد.", facts));
+    }
+
+    [Fact]
+    public void NarrativesLeaveOutPartialPeriodsAndReadRankingsAsCategories()
+    {
+        var spec = new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] };
+        // rows in any order; Azar 1405 (the current month, Now = 10 Azar) is not over
+        (string, string, double)[] months = [.. new[] { 3, 4, 5, 6, 7, 8, 9 }.Reverse().Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), i == 9 ? 12.0 : 100.0 + i * 10))];
+        var facts = Narrative.Facts(Result("jalali_month", months), spec);
+        Assert.Contains(facts, f => f.Kind == "partial" && f.Text.StartsWith("آذر ۱۴۰۵ هنوز تمام نشده است (۱۲ تا امروز)", StringComparison.Ordinal));
+        Assert.Contains(facts, f => f.Kind == "change" && f.Text.Contains("از ۱۳۰ در خرداد ۱۴۰۵") && f.Text.Contains("۱۸۰ در آبان ۱۴۰۵"));
+        Assert.Contains(facts, f => f.Kind == "trend" && f.Text.Contains("افزایشی"));
+        Assert.DoesNotContain(facts, f => f.Text.Contains("کاهش"));
+
+        // «the 3 busiest days»: a time dimension sorted by the measure is a ranking, not a trend
+        var ranked = new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "day" }], Sort = [new SortSpec { By = "m0", Dir = "desc" }], Limit = 3 };
+        var days = Result("day", [("1405-08-20", "۲۰ آبان ۱۴۰۵", 30), ("1405-08-03", "۳ آبان ۱۴۰۵", 25), ("1405-08-11", "۱۱ آبان ۱۴۰۵", 21)]);
+        var rf = Narrative.Facts(days, ranked);
+        Assert.Contains(rf, f => f.Kind == "max" && f.Text.Contains("«۲۰ آبان ۱۴۰۵»"));
+        Assert.DoesNotContain(rf, f => f.Kind is "trend" or "change" or "last");
     }
 
     [Fact]

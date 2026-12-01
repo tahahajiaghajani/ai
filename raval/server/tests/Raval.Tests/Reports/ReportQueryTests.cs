@@ -198,12 +198,15 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         spec.Compare = "previous_period";
         var r = await fx.Run(S.Admin, spec);
         var p = Periods.Resolve(spec.TimeRange, now)!;
-        var prev = Periods.Previous(p, "previous_period");
+        // the current period is not over: it is compared with the same elapsed part of the previous one
+        var prev = r.ComparePeriod!;
+        Assert.Equal(Periods.Previous(p, "previous_period").From, prev.From);
+        Assert.True(Math.Abs((prev.To - now.AddDays(-30)).TotalMinutes) < 2, $"previous period ends {prev.To:O}");
+        Assert.EndsWith("تا روز مشابه", prev.Label);
         var cur = S.Records.Count(x => x.CreatedAt >= p.From && x.CreatedAt < p.To);
         var before = S.Records.Count(x => x.CreatedAt >= prev.From && x.CreatedAt < prev.To);
         Assert.Equal(cur, N(r.Rows[0]["m0"]));
         Assert.Equal(before, N(r.Rows[0]["m0Prev"]));
-        Assert.NotNull(r.ComparePeriod);
 
         // Jalali custom range with Persian digits
         var custom = ReportsFixture.Spec(ReportSeed.Dataset);
@@ -228,7 +231,7 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         byBranch.TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 3, Unit = "month" };
         byBranch.Compare = "previous_period";
         var bb = await fx.Run(S.Admin, byBranch);
-        var bp = Periods.Previous(Periods.Resolve(byBranch.TimeRange, now)!, "previous_period");
+        var bp = bb.ComparePeriod!;
         foreach (var row in bb.Rows)
             Assert.Equal(S.Records.Count(x => x.Branch == row["d0"]!.ToString() && x.CreatedAt >= bp.From && x.CreatedAt < bp.To), N(row["m0Prev"]));
     }

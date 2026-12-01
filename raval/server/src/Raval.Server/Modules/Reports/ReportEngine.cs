@@ -35,6 +35,8 @@ public sealed class QueryResult
     public bool Truncated { get; init; }
     public bool Cached { get; init; }
     public long ElapsedMs { get; init; }
+    /// <summary>The moment the result describes ("today" for partial periods).</summary>
+    public DateTime AsOf { get; init; } = DateTime.UtcNow;
     public List<string> Warnings { get; init; } = [];
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
@@ -106,7 +108,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         var result = new QueryResult
         {
             Dataset = ds.Key, DatasetLabel = ds.Label, Noun = ds.Noun, Columns = q.Columns, Rows = rows, Totals = totals,
-            Period = PeriodInfo.Of(period), Truncated = truncated, Cached = raw.Cached, ElapsedMs = raw.ElapsedMs,
+            Period = PeriodInfo.Of(period), Truncated = truncated, Cached = raw.Cached, ElapsedMs = raw.ElapsedMs, AsOf = sc.NowUtc,
         };
         await Label(result.Columns, result.Rows, ct);
         if (!truncated) GapFill(result, spec, period, sc.NowUtc);
@@ -115,6 +117,12 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         if (spec.Compare is { } mode && period is not null && spec.Measures.Count > 0)
         {
             var prevPeriod = Periods.Previous(period, mode);
+            if (period.From < sc.NowUtc && period.To > sc.NowUtc)
+            {
+                // the current period is not over: compare with the same elapsed part of the previous one
+                var cut = prevPeriod.From + (sc.NowUtc - period.From);
+                if (cut < prevPeriod.To) prevPeriod = new Period(prevPeriod.From, cut, prevPeriod.Label + " تا روز مشابه");
+            }
             var pq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows);
             var prevRows = ToRows(pq.Columns, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
             var prev = new QueryResult { Columns = pq.Columns, Rows = prevRows };

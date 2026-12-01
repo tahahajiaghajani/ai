@@ -217,6 +217,7 @@ public static partial class NlParser
         "داشته", "دارد", "دارند", "داشتند", "داشت", "کرده", "بوده", "میزان", "مقدار", "می", "خواهم", "میخواهم", "بیاور", "ببینم", "بگو", "بگید",
         "رسم", "بکش", "اطلاعات", "داده", "کل", "همه", "تمام", "تمامی", "کلیه", "ثبت", "شده", "اند", "بر", "مربوط", "مرتبط", "طی", "طول", "توسط",
         "چند", "آیا", "ها", "ی", "نمودار", "ارائه", "تهیه", "لیست", "فهرست", "باشد", "هستند", "بودند", "شدند", "شده‌اند", "شدن", "شود",
+        "صورت", "شکل", "قالب", "کنید", "بکشید",
     ];
 
     // ------------------------------------------------------------------------------------------ numbers and dates
@@ -482,6 +483,7 @@ public static partial class NlParser
         string? pendingAgg = null;
         var pendingAggEnd = -10;
         var pendingDimEnd = -10;
+        var chainEnd = -10;
         var negEnd = -10;
         string? pendingOp = null;
         var pendingOpEnd = -10;
@@ -701,7 +703,8 @@ public static partial class NlParser
                         }
                         if (agg == "count_distinct") { AddMeasure("count_distinct", f); break; }
                     }
-                    if (h.Start - pendingDimEnd <= 2) { AddDim(f); pendingDimEnd = -10; break; }
+                    if (h.Start - pendingDimEnd <= 2) { AddDim(f); pendingDimEnd = -10; chainEnd = h.End; break; }
+                    if (chainEnd >= 0 && h.Start == chainEnd + 1 && toks[chainEnd].Stem == "و" && (f.Dimension || f.IsTime)) { AddDim(f); chainEnd = h.End; break; }
                     if (next?.Kind is K.Comparator or K.Number && Near(next, 1) && f.IsNumeric) break;
                     if (f.Type == FieldType.Bool) { AddFilter(f, "eq", !negated); break; }
                     if (f.IsTime) { b.TimeField ??= f; break; }
@@ -775,7 +778,7 @@ public static partial class NlParser
             b.Dimensions.Insert(0, new DimensionSpec { Field = timeField.Key, Bucket = b.Bucket });
         if (b.Dimensions.Count > QueryCompiler.MaxDimensions) b.Dimensions.RemoveRange(QueryCompiler.MaxDimensions, b.Dimensions.Count - QueryCompiler.MaxDimensions);
 
-        var spec = new QuerySpec { Dataset = ds.Key, Measures = b.Measures, Dimensions = b.Dimensions, Chart = b.Chart };
+        var spec = new QuerySpec { Dataset = ds.Key, Measures = b.Measures, Dimensions = b.Dimensions, Chart = b.Chart ?? (b.Trend && b.Dimensions.Count > 0 ? "line" : null) };
         if (b.Filters.Count > 0) spec.Filters = new JsonObject { ["all"] = new JsonArray(b.Filters.Select(x => (JsonNode)x).ToArray()) };
         if (b.Time is not null && timeField is not null)
         {

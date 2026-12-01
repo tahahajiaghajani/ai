@@ -68,6 +68,7 @@ public static class ChartAdvisor
             return new ChartChoice("kpi", "یک عدد خلاصه", Alt("kpi"));
         }
         var additive = measures.All(m => Aggregations.Additive(m.Agg ?? ""));
+        if (n <= 1) return new ChartChoice("kpi", "فقط یک گروه دارد", Alt("kpi"));
         if (dims.Count == 1)
         {
             var d = dims[0];

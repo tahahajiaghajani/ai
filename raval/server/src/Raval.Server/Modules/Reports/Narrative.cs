@@ -71,13 +71,13 @@ public static class Fmt
 {
     public static string Number(double v, int decimals)
     {
-        var rounded = Math.Round(v, decimals);
+        var rounded = Math.Round(v, decimals, MidpointRounding.AwayFromZero);
         var s = PersianText.FormatNumber((decimal)rounded, decimals);
         if (decimals > 0 && s.Contains('٫')) s = s.TrimEnd('۰').TrimEnd('٫');
         return s;
     }
 
-    public static string Percent(double ratio) => Number(ratio * 100, Math.Abs(ratio) < 0.1 ? 1 : 0) + "٪";
+    public static string Percent(double ratio) => Number(ratio * 100, Math.Abs(ratio) < 1 ? 1 : 0) + "٪";
 
     /// <summary>A measure value as people read it: «۱۲٫۵ میلیارد ریال», «۳٫۲ روز», «۸۵٪».</summary>
     public static string Value(double v, string? format, string? unit)
@@ -144,7 +144,7 @@ public static partial class Narrative
                 if (prev is not null && r.ComparePeriod is not null)
                     facts.Add(new Fact("compare", prev.Value == 0
                         ? $"در {r.ComparePeriod.Label} مقدار آن صفر بود."
-                        : $"نسبت به {r.ComparePeriod.Label} ({Fmt.Value(prev.Value, mm.Format, mm.Unit)}) {Fmt.Change((v.Value - prev.Value) / Math.Abs(prev.Value))} داشته است."));
+                        : $"نسبت به {r.ComparePeriod.Label} ({Fmt.Value(prev.Value, mm.Format, mm.Unit)})، {Fmt.Change((v.Value - prev.Value) / Math.Abs(prev.Value))} داشته است."));
             }
             return facts.Take(MaxFacts).ToList();
         }
@@ -152,28 +152,41 @@ public static partial class Narrative
         var total = D(r.Totals?[m.Key]);
         var additive = Aggregations.Additive(m.Agg ?? "");
         var timeIdx = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
+        // a time dimension ranked by a measure («۵ روز با بیشترین …») is read as categories, not as a series
+        if (timeIdx >= 0 && spec.Sort.Count > 0 && QueryCompiler.SortPosition(spec, spec.Sort[0].By) > spec.Dimensions.Count) timeIdx = -1;
         if (rows.Count == 0)
         {
             facts.Add(new Fact("empty", $"برای این گزارش{period} داده‌ای پیدا نشد."));
             return facts;
         }
+        var what = Subject(m);
         if (total is not null && m.Format != "date")
-            facts.Add(new Fact("total", additive
-                ? $"جمع کل {m.Label}{period}: {V(total.Value)}."
-                : $"{m.Label} در کل{period}: {V(total.Value)}."));
+            facts.Add(new Fact("total", m.Agg switch
+            {
+                "count" => $"تعداد کل {what}{period}: {V(total.Value)}.",
+                "sum" => $"جمع کل {what}{period}: {V(total.Value)}.",
+                _ => $"{m.Label} در کل{period}: {V(total.Value)}.",
+            }));
 
         if (timeIdx >= 0)
         {
-            // one series over time (other dimension summed for additive measures)
+            // one series over time (other dimension summed for additive measures); buckets cut by the period's start or by
+            // today are incomplete and stay out of changes, trends and outliers
             var tk = dims[timeIdx].Key;
-            var series = rows.GroupBy(x => x[tk]?.ToJsonString() ?? "")
-                .Select(g => (Label: g.First()[tk + "Label"]?.ToString() ?? "", Value: additive || dims.Count == 1 ? g.Sum(x => D(x[m.Key]) ?? 0) : g.Average(x => D(x[m.Key]) ?? 0)))
+            var bucket = dims[timeIdx].Bucket!;
+            var all = rows.GroupBy(x => x[tk] is JsonNode n ? Raval.Core.Conditions.ConditionEvaluator.Str(n) : "")
+                .Select(g => (Key: g.Key, Label: g.First()[tk + "Label"]?.ToString() ?? "", Value: additive || dims.Count == 1 ? g.Sum(x => D(x[m.Key]) ?? 0) : g.Average(x => D(x[m.Key]) ?? 0)))
+                .OrderBy(x => x.Key, StringComparer.Ordinal) // keys of continuous buckets sort in time order
                 .ToList();
+            var partialLast = all.Count > 0 && all[^1].Key == Buckets.KeyOf(bucket, r.AsOf);
+            var partialFirst = all.Count > 1 && r.Period is not null && Buckets.StartOf(bucket, all[0].Key) is { } firstStart && firstStart < r.Period.From;
+            var series = all.Skip(partialFirst ? 1 : 0).Take(Math.Max(0, all.Count - (partialFirst ? 1 : 0) - (partialLast ? 1 : 0))).ToList();
+            if (partialLast)
+                facts.Add(new Fact("partial", $"{all[^1].Label} هنوز تمام نشده است ({V(all[^1].Value)} تا امروز) و در روند حساب نشده است."));
             if (series.Count >= 2)
             {
                 var first = series[0];
                 var last = series[^1];
-                var partial = r.Period is not null && r.Period.To > DateTime.UtcNow;
                 if (first.Value != 0)
                     facts.Add(new Fact("change", $"از {V(first.Value)} در {first.Label} به {V(last.Value)} در {last.Label} رسیده است ({Fmt.Change((last.Value - first.Value) / Math.Abs(first.Value))})."));
                 var (slope, _, r2) = Stats.Trend(series.Select(x => x.Value).ToList());
@@ -186,7 +199,7 @@ public static partial class Narrative
                 facts.Add(new Fact("max", $"بیشترین مقدار در {peak.Label} ({V(peak.Value)}) بوده است."));
                 var prev = series[^2];
                 if (prev.Value != 0)
-                    facts.Add(new Fact("last", $"{last.Label} نسبت به {prev.Label} {Fmt.Change((last.Value - prev.Value) / Math.Abs(prev.Value))} داشته است{(partial ? " (دورهٔ جاری هنوز تمام نشده است)" : "")}."));
+                    facts.Add(new Fact("last", $"{last.Label} نسبت به {prev.Label} {Fmt.Change((last.Value - prev.Value) / Math.Abs(prev.Value))} داشته است."));
                 if (series.Count >= 8)
                 {
                     var values = series.Select(x => x.Value).ToList();
@@ -211,9 +224,10 @@ public static partial class Narrative
             var items = rows.Select(x => (Label: Labels(x, dims), Value: D(x[m.Key]))).Where(x => x.Value is not null).Select(x => (x.Label, Value: x.Value!.Value)).ToList();
             if (items.Count > 0 && m.Format != "date")
             {
-                var share = additive && total is > 0;
+                var share = additive && total is > 0 && items.Count > 1;
                 var max = items.MaxBy(x => x.Value);
-                facts.Add(new Fact("max", $"بیشترین {m.Label} مربوط به «{max.Label}» با {V(max.Value)}{(share ? $" ({Fmt.Percent(max.Value / total!.Value)} از کل)" : "")} است."));
+                var maxWhat = m.Agg is "count" or "sum" ? what : m.Label;
+                facts.Add(new Fact("max", $"بیشترین {maxWhat} مربوط به «{max.Label}» با {V(max.Value)}{(share ? $" ({Fmt.Percent(max.Value / total!.Value)} از کل)" : "")} است."));
                 if (items.Count >= 3)
                 {
                     var min = items.MinBy(x => x.Value);
@@ -249,6 +263,14 @@ public static partial class Narrative
         if (r.ComparePeriod is not null && D(r.Totals?[m.Key]) is { } t && D(r.Totals?[m.Key + "Prev"]) is { } p && p != 0)
             facts.Add(new Fact("compare", $"کل دوره نسبت به {r.ComparePeriod.Label} {Fmt.Change((t - p) / Math.Abs(p))} داشته است."));
         return facts.Take(MaxFacts).ToList();
+    }
+
+    /// <summary>What a count or a sum is of: «درخواست وام» for «تعداد درخواست وام», «مبلغ وام» for «مجموع مبلغ وام».</summary>
+    private static string Subject(ResultColumn m)
+    {
+        if (m.Agg == "count" && m.Label.StartsWith("تعداد ", StringComparison.Ordinal)) return m.Label["تعداد ".Length..];
+        if (m.Agg == "sum" && m.Label.StartsWith("مجموع ", StringComparison.Ordinal)) return m.Label["مجموع ".Length..];
+        return m.Label;
     }
 
     private static string Labels(JsonObject row, List<ResultColumn> dims) =>
