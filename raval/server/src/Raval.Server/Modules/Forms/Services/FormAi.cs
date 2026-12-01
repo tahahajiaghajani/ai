@@ -452,20 +452,49 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
     }
 
     /// <summary>Identifiers of the types that are sensitive in this form are removed before the text reaches a model.</summary>
-    private static string Redact(string text, ParsedSchema schema)
+    internal static string Redact(string text, ParsedSchema schema)
     {
+        const string secret = "[محرمانه]";
         var types = schema.Fields.Where(f => f.Sensitive).Select(f => f.Type).ToHashSet();
         if (types.Count == 0) return text;
         var t = PersianText.ToLatinDigits(text);
-        if (types.Contains("sheba")) t = ShebaRe().Replace(t, "[محرمانه]");
-        if (types.Contains("card")) t = CardRe().Replace(t, m => IranValidators.CardNumber(m.Value) ? "[محرمانه]" : m.Value);
-        if (types.Contains("nationalCode")) t = TenDigits().Replace(t, m => IranValidators.NationalCode(m.Value) ? "[محرمانه]" : m.Value);
-        if (types.Contains("legalId")) t = ElevenDigits().Replace(t, m => IranValidators.LegalNationalId(m.Value) ? "[محرمانه]" : m.Value);
-        if (types.Contains("mobile")) t = MobileRe().Replace(t, "[محرمانه]");
-        if (types.Contains("email")) t = EmailRe().Replace(t, "[محرمانه]");
-        if (types.Contains("postalCode")) t = TenDigits().Replace(t, m => IranValidators.PostalCode(m.Value) ? "[محرمانه]" : m.Value);
+        if (types.Contains("sheba")) t = ShebaRe().Replace(t, secret);
+        if (types.Contains("card")) t = CardRe().Replace(t, m => IranValidators.CardNumber(m.Value) ? secret : m.Value);
+        // identifiers as people print them: digits in groups split by spaces or dashes («۰۰۱-۲۳۴۵۶۷-۸», «0912 345 6789»,
+        // «11936-53471»), national codes without their leading zeros; each run of groups is searched for consecutive groups
+        // that make a valid identifier (checksums keep amounts and other numbers)
+        bool Identifier(string d) =>
+            (types.Contains("nationalCode") && IranValidators.NationalCode(d))
+            || (types.Contains("legalId") && IranValidators.LegalNationalId(d))
+            || (types.Contains("postalCode") && IranValidators.PostalCode(d))
+            || (types.Contains("mobile") && IranValidators.Mobile(d))
+            || (types.Contains("phone") && d.TrimStart('+').Length is >= 8 and <= 15);
+        t = DigitGroups().Replace(t, m => RedactGroups(m.Value, Identifier, secret));
+        if (types.Contains("email")) t = EmailRe().Replace(t, secret);
         return t;
     }
+
+    /// <summary>The longest runs of consecutive digit groups that <paramref name="identifier"/> accepts, replaced.</summary>
+    private static string RedactGroups(string run, Func<string, bool> identifier, string secret)
+    {
+        var groups = DigitGroup().Matches(run);
+        var sb = new StringBuilder();
+        var pos = 0;
+        for (var i = 0; i < groups.Count;)
+        {
+            var hit = -1;
+            for (var j = Math.Min(groups.Count - 1, i + 7); j >= i && hit < 0; j--)
+                if (identifier(string.Concat(Enumerable.Range(i, j - i + 1).Select(k => groups[k].Value)))) hit = j;
+            if (hit < 0) { i++; continue; }
+            sb.Append(run, pos, groups[i].Index - pos).Append(secret);
+            pos = groups[hit].Index + groups[hit].Length;
+            i = hit + 1;
+        }
+        return sb.Append(run, pos, run.Length - pos).ToString();
+    }
+
+    [GeneratedRegex(@"(?<!\d)\+?\d+(?:[ \-]\+?\d+)*")] private static partial Regex DigitGroups();
+    [GeneratedRegex(@"\+?\d+")] private static partial Regex DigitGroup();
 
     /// <summary>Values found by patterns with checksums: a type with exactly one field gets the first valid match.</summary>
     public static Dictionary<string, JsonNode?> RuleExtract(string text, IReadOnlyList<FieldDef> fields)

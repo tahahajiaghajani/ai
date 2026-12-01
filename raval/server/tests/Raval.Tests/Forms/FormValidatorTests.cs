@@ -186,6 +186,27 @@ public class FormValidatorTests
     }
 
     [Fact]
+    public void RedactionFindsIdentifiersAsPeoplePrintThem()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"nationalCode","key":"nc","label":"کد ملی","sensitive":true},
+              {"type":"mobile","key":"m","label":"همراه","sensitive":true},
+              {"type":"postalCode","key":"p","label":"کد پستی","sensitive":true},
+              {"type":"currency","key":"amount","label":"مبلغ"}
+            ]}
+            """);
+        string R(string text) => Raval.Modules.Forms.Services.FormAi.Redact(text, s);
+        Assert.Equal("کد ملی: [محرمانه]", R("کد ملی: ۰۰۱-۲۳۴۵۶۷-۹"));          // the ID-card layout
+        Assert.Equal("کد ملی [محرمانه].", R("کد ملی 12345679."));               // eight digits, no leading zeros
+        Assert.Equal("همراه [محرمانه]", R("همراه 0912 345 6789"));
+        Assert.Equal("همراه [محرمانه]", R("همراه +98 912 345 6789"));
+        Assert.Equal("کد پستی [محرمانه]", R("کد پستی 11936-53471"));
+        Assert.Equal("[محرمانه] [محرمانه]", R("0012345679 09121234567"));     // adjacent identifiers apart
+        Assert.Equal("مبلغ 75,000,000 ریال، 2000 عدد", R("مبلغ ۷۵,۰۰۰,۰۰۰ ریال، 2000 عدد"));
+    }
+
+    [Fact]
     public void Normalizer()
     {
         FieldDef F(string type, int? decimals = null) => new() { Type = type, Key = "k", Label = "k", Decimals = decimals };
