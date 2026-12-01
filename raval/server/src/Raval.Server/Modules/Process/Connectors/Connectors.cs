@@ -92,6 +92,7 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
             };
         }
         catch (ExpressionException e) { return ConnectorOutcome.Fail(e.Message); }
+        catch (ConnectorRefused e) { return ConnectorOutcome.Fail(e.Message); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return ConnectorOutcome.Fail("مهلت پاسخ سرویس به پایان رسید."); }
         catch (HttpRequestException e) { return ConnectorOutcome.Fail("ارتباط با سرویس برقرار نشد: " + e.Message); }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -111,17 +112,10 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         var url = Templates.Render(c["url"].S(), call.Vars, expressions, TemplateMode.Url);
         if (CheckUrl(url, s) is { } bad) return ConnectorOutcome.Fail(bad);
         var method = new HttpMethod((c["method"].S() ?? "GET").ToUpperInvariant());
-        using var req = new HttpRequestMessage(method, url);
-        if (c["headers"] is JsonObject headers)
-            foreach (var (k, v) in headers)
-                req.Headers.TryAddWithoutValidation(k, Templates.Render(v.S(), call.Vars, expressions));
         var bodyTemplate = c["body"] is JsonObject or JsonArray ? c["body"]!.ToJsonString() : c["body"].S();
-        if (!string.IsNullOrWhiteSpace(bodyTemplate) && method != HttpMethod.Get)
-        {
-            var body = Templates.Render(bodyTemplate, call.Vars, expressions, TemplateMode.Json);
-            req.Content = new StringContent(body, Encoding.UTF8, c["contentType"].S() ?? "application/json");
-        }
-        var (status, respHeaders, text, contentType) = await Send(req, c, s, ct);
+        var body = !string.IsNullOrWhiteSpace(bodyTemplate) && method != HttpMethod.Get ? Templates.Render(bodyTemplate, call.Vars, expressions, TemplateMode.Json) : null;
+        var request = new Outgoing(method, url, Headers(c, call), body, c["contentType"].S() ?? "application/json");
+        var (status, respHeaders, text, contentType) = await Send(request, c, s, ct);
         JsonNode? parsedBody = text;
         if (contentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true || text.TrimStart().StartsWith('{') || text.TrimStart().StartsWith('['))
             try { parsedBody = JsonNode.Parse(text); } catch (JsonException) { parsedBody = text; }
@@ -153,20 +147,83 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         return ConnectorOutcome.Ok(result);
     }
 
-    private async Task<(int Status, JsonObject Headers, string Body, string? ContentType)> Send(HttpRequestMessage req, JsonObject c, ProcessSettings s, CancellationToken ct)
+    /// <summary>A request as configured. It is built again for every redirect hop (a sent request message cannot be sent twice).</summary>
+    private sealed record Outgoing(HttpMethod Method, string Url, IReadOnlyList<(string Name, string Value)> Headers, string? Body, string MediaType,
+        string? ContentType = null, string? SoapAction = null);
+
+    private sealed class ConnectorRefused(string message) : Exception(message);
+
+    private const int MaxRedirects = 5;
+
+    private List<(string Name, string Value)> Headers(JsonObject c, ConnectorCall call)
+    {
+        var list = new List<(string, string)>();
+        if (c["headers"] is JsonObject headers)
+            foreach (var (k, v) in headers) list.Add((k, Templates.Render(v.S(), call.Vars, expressions)));
+        return list;
+    }
+
+    private static HttpRequestMessage Build(Outgoing o, Uri url, HttpMethod method, bool configuredHeaders, bool body)
+    {
+        var req = new HttpRequestMessage(method, url);
+        if (o.SoapAction is { } action) req.Headers.TryAddWithoutValidation("SOAPAction", action);
+        if (configuredHeaders) foreach (var (k, v) in o.Headers) req.Headers.TryAddWithoutValidation(k, v);
+        if (body && o.Body is not null)
+        {
+            req.Content = new StringContent(o.Body, Encoding.UTF8, o.MediaType);
+            if (o.ContentType is { } full) req.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(full);
+        }
+        return req;
+    }
+
+    /// <summary>
+    /// Sends a request and follows redirects itself (the client never does): every hop must pass the allowed hosts
+    /// (<see cref="CheckUrl"/>), https never drops to http, and the configured headers — where credentials live — are not
+    /// sent on once the host changes. 301/302/303 continue as GET without a body, 307/308 keep both.
+    /// </summary>
+    private async Task<(int Status, JsonObject Headers, string Body, string? ContentType)> Send(Outgoing o, JsonObject c, ProcessSettings s, CancellationToken ct)
     {
         var client = http.CreateClient(HttpClientName);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(c["timeoutSeconds"].I() ?? s.ConnectorTimeoutSeconds, 1, 600)));
-        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        var url = new Uri(o.Url);
+        var method = o.Method;
+        var configuredHeaders = true;
+        var body = true;
+        for (var hop = 0; ; hop++)
+        {
+            using var req = Build(o, url, method, configuredHeaders, body);
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            if ((int)resp.StatusCode is 300 or 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is { } location)
+            {
+                if (hop >= MaxRedirects) throw new ConnectorRefused("سرویس بیش از پنج بار به نشانی دیگری ارجاع داد.");
+                var next = location.IsAbsoluteUri ? location : new Uri(url, location);
+                if (CheckUrl(next.ToString(), s) is { } bad) throw new ConnectorRefused("ارجاع سرویس به نشانی دیگر پذیرفته نشد: " + bad);
+                if (url.Scheme == Uri.UriSchemeHttps && next.Scheme != Uri.UriSchemeHttps)
+                    throw new ConnectorRefused($"سرویس از https به «{next}» ارجاع داد؛ ارجاع به http پذیرفته نمی‌شود.");
+                if (!string.Equals(next.IdnHost, url.IdnHost, StringComparison.OrdinalIgnoreCase) || next.Port != url.Port) configuredHeaders = false;
+                if ((int)resp.StatusCode is not (307 or 308) && method != HttpMethod.Head)
+                {
+                    method = HttpMethod.Get;
+                    body = false;
+                }
+                url = next;
+                continue;
+            }
+            return await Read(resp, s, cts.Token);
+        }
+    }
+
+    private static async Task<(int Status, JsonObject Headers, string Body, string? ContentType)> Read(HttpResponseMessage resp, ProcessSettings s, CancellationToken ct)
+    {
         var headers = new JsonObject();
         foreach (var h in resp.Headers.Concat(resp.Content.Headers)) headers[h.Key] = string.Join(", ", h.Value);
         var max = Math.Max(16, s.ConnectorMaxResponseKb) * 1024;
-        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         var buffer = new MemoryStream();
         var chunk = new byte[16 * 1024];
         int n;
-        while ((n = await stream.ReadAsync(chunk, cts.Token)) > 0)
+        while ((n = await stream.ReadAsync(chunk, ct)) > 0)
         {
             if (buffer.Length + n > max) throw new HttpRequestException($"پاسخ سرویس بزرگ‌تر از {s.ConnectorMaxResponseKb} کیلوبایت است.");
             buffer.Write(chunk, 0, n);
@@ -205,20 +262,10 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         var envelope = Templates.Render(c["envelope"].S(), call.Vars, expressions, TemplateMode.Xml);
         var v12 = c["soapVersion"].S() == "1.2";
         var action = c["soapAction"].S() ?? "";
-        using var req = new HttpRequestMessage(HttpMethod.Post, url);
-        if (v12)
-        {
-            req.Content = new StringContent(envelope, Encoding.UTF8);
-            req.Content.Headers.ContentType = MediaTypeHeaderValue.Parse($"application/soap+xml; charset=utf-8; action=\"{action}\"");
-        }
-        else
-        {
-            req.Content = new StringContent(envelope, Encoding.UTF8, "text/xml");
-            req.Headers.TryAddWithoutValidation("SOAPAction", $"\"{action}\"");
-        }
-        if (c["headers"] is JsonObject headers)
-            foreach (var (k, v) in headers) req.Headers.TryAddWithoutValidation(k, Templates.Render(v.S(), call.Vars, expressions));
-        var (status, _, text, _) = await Send(req, c, s, ct);
+        var request = v12
+            ? new Outgoing(HttpMethod.Post, url, Headers(c, call), envelope, "application/soap+xml", ContentType: $"application/soap+xml; charset=utf-8; action=\"{action}\"")
+            : new Outgoing(HttpMethod.Post, url, Headers(c, call), envelope, "text/xml", SoapAction: $"\"{action}\"");
+        var (status, _, text, _) = await Send(request, c, s, ct);
         XDocument doc;
         try { doc = BpmnParser.Load(text); }
         catch (XmlException) { return ConnectorOutcome.Fail($"پاسخ سرویس SOAP خوانا نیست (وضعیت {status})."); }
