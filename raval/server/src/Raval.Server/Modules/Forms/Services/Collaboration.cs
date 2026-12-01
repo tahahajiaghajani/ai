@@ -657,19 +657,39 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         return sent;
     }, ct);
 
-    /// <summary>People put into (or taken out of) a «مسئول» field keep watching the record (unless they unwatched it):
-    /// whoever was assigned hears of the change that reassigned them too.</summary>
+    /// <summary>
+    /// People put into (or taken out of) a «مسئول» field keep watching the record (unless they unwatched it): whoever was
+    /// assigned hears of the change that reassigned them too. Being put into one is news that overrides an «unwatch» from
+    /// before it (the record was not theirs then); an «unwatch» after it stands.
+    /// </summary>
     private static async Task KeepAssignees(NpgsqlTransaction tx, RecordRow row, ParsedSchema schema, ParsedSchema current, List<HistoryRow> history, CancellationToken ct)
     {
         var fields = ResponsibleFields(schema, current).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
         if (fields.Count == 0) return;
         var people = new Dictionary<Guid, string>();
+        var assigned = new Dictionary<Guid, (string Field, DateTime At)>();
         foreach (var h in history)
             foreach (var (key, change) in h.Changes)
                 if (fields.Contains(key) && change is JsonObject fromTo)
-                    foreach (var u in UserIds(fromTo["from"]).Concat(UserIds(fromTo["to"]))) people.TryAdd(u, key);
+                {
+                    var was = UserIds(fromTo["from"]).ToHashSet();
+                    foreach (var u in UserIds(fromTo["to"]))
+                    {
+                        people.TryAdd(u, key);
+                        if (!was.Contains(u)) assigned[u] = (key, h.ChangedAt);
+                    }
+                    foreach (var u in was) people.TryAdd(u, key);
+                }
         if (people.Count == 0) return;
-        await tx.Connection!.ExecuteAsync(tx.Cmd("""
+        var c = tx.Connection!;
+        if (assigned.Count > 0)
+            await c.ExecuteAsync(tx.Cmd("""
+                update forms.record_watchers w set watching = true, reason = 'assignee', field_key = t.field, updated_at = now()
+                from unnest(@users::uuid[], @keys::text[], @ats::timestamptz[]) as t(uid, field, at)
+                where w.record_id = @recordId and w.user_id = t.uid and not w.watching and w.updated_at < t.at
+                """, new { recordId = row.Id, users = assigned.Keys.ToArray(), keys = assigned.Values.Select(a => a.Field).ToArray(),
+                    ats = assigned.Values.Select(a => a.At).ToArray() }, ct));
+        await c.ExecuteAsync(tx.Cmd("""
             insert into forms.record_watchers (record_id, user_id, watching, reason, field_key)
             select @recordId, u.id, true, 'assignee', t.field from unnest(@users::uuid[], @keys::text[]) as t(uid, field) join iam.users u on u.id = t.uid
             on conflict (record_id, user_id) do nothing

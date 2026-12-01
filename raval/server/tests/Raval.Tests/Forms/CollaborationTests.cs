@@ -325,6 +325,41 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task PeopleAssignedAfterTheyUnwatchedWatchAgainUntilTheyUnwatchOnceMore()
+    {
+        var s = await Init();
+        var rev1 = await app.Login("co_rev1");
+        var rid = await Loan(s, "شرکت واگذاری");
+        // the first reviewer unwatched the record before it concerned them
+        await rev1.DeleteAsync(Url(s, rid, "/watch"));
+        Assert.False((await rev1.GetJson(Url(s, rid, "/watchers")))["watching"]!.GetValue<bool>());
+
+        // now it is assigned to them: they hear of it and watch it
+        await Edit(s, s.Admin, rid, new { reviewer = User(s.Rev1Id) });
+        await SendDue();
+        Assert.Contains("«بررسی‌کننده»: بررسی‌کنندهٔ یکم", Assert.Single(await Notes(s.Rev1Id, "forms.watch", rid)).Body);
+        var theirs = await rev1.GetJson(Url(s, rid, "/watchers"));
+        Assert.True(theirs["watching"]!.GetValue<bool>());
+        Assert.Equal(["responsible"], theirs["reasons"]!.AsArray().Select(r => r!.GetValue<string>()).ToArray());
+
+        // unwatching once assigned is their choice, and it stands
+        await rev1.DeleteAsync(Url(s, rid, "/watch"));
+        await Edit(s, s.Admin, rid, new { amount = 5_000_000 });
+        await SendDue();
+        Assert.False((await rev1.GetJson(Url(s, rid, "/watchers")))["watching"]!.GetValue<bool>());
+        Assert.Single(await Notes(s.Rev1Id, "forms.watch", rid));
+
+        // as does unwatching right after an assignment, before anyone was told of it
+        var rev2 = await app.Login("co_rev2");
+        var other = await Loan(s, "شرکت واگذاری دوم");
+        await Edit(s, s.Admin, other, new { reviewer = User(s.Rev2Id) });
+        await rev2.DeleteAsync(Url(s, other, "/watch"));
+        await SendDue();
+        Assert.False((await rev2.GetJson(Url(s, other, "/watchers")))["watching"]!.GetValue<bool>());
+        Assert.Empty(await Notes(s.Rev2Id, "forms.watch", other));
+    }
+
+    [DbFact]
     public async Task MaskedValuesAndCodesReadLeftToRightInNotifications()
     {
         var s = await Init();
