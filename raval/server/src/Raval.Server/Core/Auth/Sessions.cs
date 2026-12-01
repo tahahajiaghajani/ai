@@ -236,7 +236,7 @@ public static class PasswordPolicy
     {
         password ??= ""; // a missing field is a too-short password, not a server error
         var errors = new List<string>();
-        if (password.Length < s.PasswordMinLength) errors.Add($"گذرواژه باید دست‌کم {s.PasswordMinLength} نویسه باشد.");
+        if (password.Length < s.PasswordMinLength) errors.Add($"گذرواژه باید دست‌کم {Persian.PersianText.ToPersianDigits(s.PasswordMinLength.ToString())} نویسه باشد.");
         if (s.PasswordRequireDigit && !password.Any(char.IsDigit)) errors.Add("گذرواژه باید عدد داشته باشد.");
         if (s.PasswordRequireUpper && !password.Any(char.IsUpper)) errors.Add("گذرواژه باید حرف بزرگ لاتین داشته باشد.");
         if (s.PasswordRequireSymbol && password.All(char.IsLetterOrDigit)) errors.Add("گذرواژه باید نماد (مثل ! یا #) داشته باشد.");

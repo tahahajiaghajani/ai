@@ -46,4 +46,14 @@ public class PasswordPolicyTests(AdminApp app) : IClassFixture<AdminApp>
         var p = await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "pp_code", password = "Wrong-Pass-1234", mfaCode = wrong });
         Assert.Equal("نام کاربری یا گذرواژه درست نیست.", p.Body.Str("title"));
     }
+
+    [DbFact]
+    public async Task ThePolicyMessageWritesItsNumberInPersianDigits()
+    {
+        await app.User("pp_digits", password: "Digits-Pass-1234");
+        var c = await app.Login("pp_digits", "Digits-Pass-1234");
+        var r = await c.Send(HttpMethod.Post, "/api/auth/change-password", new { current = "Digits-Pass-1234", @new = "short1" });
+        Assert.Equal(422, r.Status);
+        Assert.Contains("گذرواژه باید دست‌کم ۱۰ نویسه باشد.", r.Body!["errors"]!["new"]!.AsArray().Select(x => x!.GetValue<string>()));
+    }
 }
