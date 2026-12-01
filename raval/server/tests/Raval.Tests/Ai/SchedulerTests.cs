@@ -60,11 +60,13 @@ public class SchedulerTests
     private readonly GateExecutor _exec = new();
     private readonly FakeResources _res = new();
     private readonly ManualTime _time = new();
+    private readonly AiMetrics _metrics;
     private readonly AiScheduler _s;
 
     public SchedulerTests()
     {
-        _s = new AiScheduler(_exec, _res, new AiMetrics(_time), _time, NullLogger<AiScheduler>.Instance);
+        _metrics = new AiMetrics(_time);
+        _s = new AiScheduler(_exec, _res, _metrics, _time, NullLogger<AiScheduler>.Instance);
         _s.Policy = new SchedulerPolicy { ReservedInteractiveSlots = 1, PerUserConcurrency = 2, MaxQueue = 100, MaxQueuePerUser = 50, MaxInteractiveWaitSeconds = 0, AgingSeconds = 60 };
     }
 
@@ -446,6 +448,26 @@ public class SchedulerTests
         await Wait.Until(() => w.IsFinished, what: "third attempt");
         Assert.Equal(WorkOutcome.Ok, w.Outcome);
         Assert.Equal(3, w.Attempts);
+    }
+
+    [Fact]
+    public async Task TimeOnAFailedProviderIsNotQueueTime()
+    {
+        Targets(Target("a"), Target("b", group: 1));
+        var w = Chat(1, target: "a", fallback: ["b"]);
+        _s.Enqueue(w);
+        await Wait.Until(() => _exec.IsRunning(w), what: "running on a");
+        // provider a stalls for two minutes, then the call succeeds on b in three seconds
+        _time.Advance(TimeSpan.FromSeconds(120));
+        _exec.Finish(w, ExecResult.Fallback(new AiUnavailableException("پاسخ نداد")));
+        await Wait.Until(() => _exec.IsRunning(w) && w.Target?.Id == "b", what: "running on b");
+        _time.Advance(TimeSpan.FromSeconds(3));
+        _exec.Finish(w);
+        await Wait.Until(() => w.IsFinished);
+        Assert.Equal(WorkOutcome.Ok, w.Outcome);
+        Assert.Equal(TimeSpan.Zero, w.QueueTime); // it never waited in a queue
+        Assert.Equal(TimeSpan.FromSeconds(3), w.RunTime);
+        Assert.Equal(0, _metrics.Snapshot().WaitP95Ms);
     }
 
     [Fact]

@@ -211,7 +211,7 @@ internal sealed class AiScheduler : IDisposable
             }
             if (refused is null)
             {
-                item.EnqueuedAt = now;
+                item.EnqueuedAt = item.WaitingSince = now;
                 item.Target = target;
                 item.State = WorkState.Waiting;
                 AddWaiting(target, item, front: false);
@@ -421,7 +421,7 @@ internal sealed class AiScheduler : IDisposable
             item.StartedAt = now;
             item.StartSeq = ++_seq;
             item.Attempts++;
-            _metrics.Waited(item.Class, now - item.EnqueuedAt);
+            _metrics.Waited(item.Class, now - item.WaitingSince);
             if (item.Priority == AiPriority.Bulk && (bulk || (now < _bulkLatchUntil && _resources.ActiveRequests <= 2)))
                 _bulkLatchUntil = now + SchedulerPolicy.BulkLatch;
             item.Push(new AiQueueStatus("running", 0, 0));
@@ -555,6 +555,9 @@ internal sealed class AiScheduler : IDisposable
         }
         item.Target = next;
         item.State = WorkState.Waiting;
+        // the attempt's run time is not queue time: the call counts as having entered the queue that much later
+        if (item.StartedAt is { } ran) item.EnqueuedAt += now - ran;
+        item.WaitingSince = now;
         item.StartedAt = null;
         // an overloaded provider is asked again after a pause (its Retry-After, else 1, 2, 4 … 30 s), not at once: the
         // freed slot would otherwise send the call straight back and spend every attempt within milliseconds
