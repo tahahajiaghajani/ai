@@ -285,11 +285,14 @@ public sealed class ReportsModule : IModule
             }
             return Results.Ok(new { id, widgets, timeRange = time });
         });
-        d.MapGet("/{id:guid}/export", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, CancellationToken ct) =>
+        // the Excel file of a dashboard as the viewer sees it: the same run-time period and unit as /run (POST), or the stored
+        // filters as the dashboard opens (GET)
+        async Task<IResult> ExportDashboard(Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
+            CancellationToken ct)
         {
             var (dash, _) = await store.DashboardFor(who, id, Perm.ExportData, ct);
             var sc = engine.Context(who);
-            var (time, filters) = Globals(dash, null);
+            var (time, filters) = Globals(dash, input);
             var sheets = new List<ExportSheet>();
             foreach (var w in dash.Layout.OfType<JsonObject>())
             {
@@ -306,9 +309,13 @@ public sealed class ReportsModule : IModule
                 catch (ApiException) { /* widget not available to this person */ }
             }
             var bytes = ExcelExport.Workbook(sheets, who.DisplayName);
-            await audit.Write(who, "dashboard.exported", "dashboard", id.ToString(), new { dash.Title, sheets = sheets.Count }, dash.WorkspaceId, ct: ct);
+            await audit.Write(who, "dashboard.exported", "dashboard", id.ToString(), new { dash.Title, sheets = sheets.Count, timeRange = time, filters }, dash.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(dash.Title));
-        });
+        }
+        d.MapGet("/{id:guid}/export", (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, CancellationToken ct) =>
+            ExportDashboard(id, null, who, store, engine, access, audit, ct));
+        d.MapPost("/{id:guid}/export", (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
+            CancellationToken ct) => ExportDashboard(id, input, who, store, engine, access, audit, ct));
         d.MapGet("/{id:guid}/schedules", async (Guid id, UserContext who, ReportStore store, CancellationToken ct) =>
         {
             await store.DashboardFor(who, id, Perm.ManageReports, ct);

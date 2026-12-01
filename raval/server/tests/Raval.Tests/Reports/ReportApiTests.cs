@@ -321,6 +321,51 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(In(new TimeRangeSpec { Preset = "last_month" }), Count(lastMonth));
     }
 
+    [DbFact]
+    public async Task DashboardExcelHasThePeriodAndUnitTheViewerSees()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var byBranch = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها به تفکیک شعبه",
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } },
+        }))["id"]!.ToString();
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد شعبه‌ها",
+            layout = new object[] { new { type = "report", reportId = byBranch, span = 12 } },
+            filters = new object[] { new { type = "time", value = new { preset = "this_year" } }, new { field = "@unit", op = "eq", label = "واحد" } },
+        }))["id"]!.ToString();
+        static decimal Total(XLWorkbook wb) =>
+            decimal.Parse(wb.Worksheets.First().RowsUsed().Single(r => r.Cell(1).GetString() == "جمع کل").Cell(2).GetString(), System.Globalization.CultureInfo.InvariantCulture);
+        async Task<decimal> Exported(HttpResponseMessage response)
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(ExcelExport.ContentType, response.Content.Headers.ContentType!.MediaType);
+            using var wb = new XLWorkbook(await response.Content.ReadAsStreamAsync());
+            return Total(wb);
+        }
+        var thisYear = Periods.Resolve(new TimeRangeSpec { Preset = "this_year" }, DateTime.UtcNow)!;
+        var stored = S.Records.Count(x => !x.Shared && x.CreatedAt >= thisYear.From && x.CreatedAt < thisYear.To);
+        var isfahanAllTime = S.Records.Count(x => !x.Shared && x.Branch != "tehran");
+        Assert.NotEqual(stored, isfahanAllTime);
+
+        // the viewer picks «همهٔ زمان‌ها» and the Isfahan unit: the dashboard shows that, and its Excel file holds the same
+        var chosen = new { timeRange = new { preset = "all" }, filters = new[] { new { field = "@unit", op = "eq", value = S.UnitIsfahan.ToString() } } };
+        var run = await analyst.PostJson($"/api/dashboards/{d}/run", chosen);
+        Assert.Equal(isfahanAllTime, N(run["widgets"]![0]!["output"]!["result"]!["totals"]!["m0"]));
+        Assert.Equal(isfahanAllTime, await Exported(await analyst.PostAsJsonAsync($"/api/dashboards/{d}/export", chosen)));
+        // nothing chosen: the stored period, as the dashboard opens
+        Assert.Equal(stored, await Exported(await analyst.PostAsJsonAsync($"/api/dashboards/{d}/export", new { })));
+        Assert.Equal(stored, await Exported(await analyst.GetAsync($"/api/dashboards/{d}/export")));
+        // every file is an audited export, with the period it was made for
+        var audited = (await fx.App.Database.Db.Query<string>(
+            "select details::text from core.audit_log where action = 'dashboard.exported' and object_id = @d order by id", new { d })).ToList();
+        Assert.Equal(3, audited.Count);
+        Assert.DoesNotContain("this_year", audited[0]);
+        Assert.Contains("this_year", audited[1]);
+    }
+
     private async Task<JsonNode> RunSchedule(string sid)
     {
         using var scope = fx.App.Services.CreateScope();

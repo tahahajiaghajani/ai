@@ -280,9 +280,17 @@ export const reportsApi = {
   createDashboard: (body: any) => api.post<{ id: string }>("/dashboards", body),
   updateDashboard: (id: string, body: any) => api.put(`/dashboards/${id}`, body),
   removeDashboard: (id: string) => api.del(`/dashboards/${id}`),
-  runDashboard: (id: string, input?: { timeRange?: TimeRange | null; filters?: any }) =>
+  runDashboard: (id: string, input?: DashboardInput) =>
     api.post<{ id: string; widgets: WidgetRun[] }>(`/dashboards/${id}/run`, input ?? {}),
+  /** The dashboard's Excel file, made with the same run-time period and filters as the run the viewer sees. */
+  exportDashboard: (id: string, input?: DashboardInput) => downloadPost(`/dashboards/${id}/export`, input ?? {}, "dashboard.xlsx"),
 };
+
+/** Run-time choices of a dashboard's viewer (its period and global filters), for its run and its Excel file alike. */
+export interface DashboardInput {
+  timeRange?: TimeRange | null;
+  filters?: any;
+}
 
 /** Downloads a file from a POST endpoint (Excel of an ad-hoc report). */
 export async function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {

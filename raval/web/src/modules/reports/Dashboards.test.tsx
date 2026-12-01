@@ -57,6 +57,48 @@ describe("a dashboard's period", () => {
     expect(runTimeRange(null)).toEqual({ preset: "all" });
     expect(runTimeRange({ preset: "last_month" })).toEqual({ preset: "last_month" });
   });
+
+  it("and its unit make the Excel file too: «اکسل» exports what the viewer sees", async () => {
+    const calls = fakeApi({
+      "GET /dashboards/d1": () => dashboard(),
+      "POST /dashboards/d1/run": () => ({ id: "d1", widgets: [] }),
+    });
+    // the file answer (a blob with its name), behind the fake JSON api
+    const json = globalThis.fetch;
+    const exports: { method: string; body: any }[] = [];
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      if (!new URL(input, "http://raval.test").pathname.endsWith("/dashboards/d1/export")) return json(input, init);
+      exports.push({ method: init?.method ?? "GET", body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+      return {
+        ok: true, status: 200, blob: async () => new Blob(["xlsx"]),
+        headers: new Headers({ "Content-Disposition": "attachment; filename*=UTF-8''%D8%AF%D8%A7%D8%B4%D8%A8%D9%88%D8%B1%D8%AF.xlsx" }),
+      };
+    });
+    // jsdom has no object URLs: stand-ins, left in place (the saved file's URL is revoked later, on a timer)
+    Object.assign(URL, { createObjectURL: () => "blob:dashboard", revokeObjectURL: () => {} });
+    const saved: string[] = [];
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(this.download); });
+    const runs = () => calls.filter((c) => c.method === "POST" && c.path === "/dashboards/d1/run");
+    const page = await renderRoutes(routes, "/dashboards/d1");
+    await waitFor(() => runs().length > 0, "the first run");
+
+    // nothing chosen: the stored «امسال», as the dashboard shows it
+    await click(button(page.div, "اکسل"));
+    await waitFor(() => exports.length === 1, "the first export");
+    expect(exports[0]).toEqual({ method: "POST", body: runs().at(-1)!.body });
+    expect(exports[0].body.timeRange).toEqual({ preset: "this_year" });
+
+    // «همهٔ زمان‌ها» chosen: the file is made for it, not for the stored range
+    await pick(selectWith(page.div, "امسال"), "همهٔ زمان‌ها");
+    await waitFor(() => runs().length > 1, "the run for «همهٔ زمان‌ها»");
+    await click(button(page.div, "اکسل"));
+    await waitFor(() => exports.length === 2, "the second export");
+    expect(exports[1]).toEqual({ method: "POST", body: runs().at(-1)!.body });
+    expect(exports[1].body.timeRange).toEqual({ preset: "all" });
+    expect(saved).toEqual(["داشبورد.xlsx", "داشبورد.xlsx"]);
+    anchorClick.mockRestore();
+    await page.unmount();
+  });
 });
 
 describe("a scheduled delivery's link", () => {
