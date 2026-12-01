@@ -170,6 +170,7 @@ internal sealed class AiGateway(
         try { scheduler.Enqueue(item); }
         catch (Exception e) when (e is AiBusyException or AiUnavailableException)
         {
+            item.RunCts.Dispose(); // never queued: release the link to the caller's token
             throw Rejected(item.Caller, Capability(item), e);
         }
     }
