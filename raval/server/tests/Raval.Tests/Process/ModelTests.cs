@@ -191,6 +191,37 @@ public class ModelTests
     }
 
     [Fact]
+    public void FlowLabelsOfTheAutoLayoutSitOnTheirOwnFlow()
+    {
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            Steps = [new ApprovalStep { Name = "تأیید مدیر مستقیم", Assignment = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject() }],
+        });
+        var doc = System.Xml.Linq.XDocument.Parse(BpmnWriter.Write(model));
+        (double X, double Y) Label(string flowName)
+        {
+            var id = doc.Descendants(BpmnParser.Bpmn + "sequenceFlow").Single(f => (string?)f.Attribute("name") == flowName).Attribute("id")!.Value;
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNEdge").Single(e => (string?)e.Attribute("bpmnElement") == id)
+                .Element(BpmnParser.BpmnDi + "BPMNLabel")!.Element(BpmnParser.Dc + "Bounds")!;
+            return (double.Parse(b.Attribute("x")!.Value), double.Parse(b.Attribute("y")!.Value));
+        }
+        double Row(string nodeId)
+        {
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNShape").Single(s => (string?)s.Attribute("bpmnElement") == nodeId).Element(BpmnParser.Dc + "Bounds")!;
+            return double.Parse(b.Attribute("y")!.Value) + double.Parse(b.Attribute("height")!.Value) / 2;
+        }
+        var approve = Label("تأیید");
+        var reject = Label("رد");
+        var gatewayRow = Row("Gateway_Outcome1");
+        var rejectedRow = Row("EndEvent_Rejected");
+        Assert.True(rejectedRow > gatewayRow);
+        // the reject label sits on the part of its flow that goes down to «رد شد», not on the approve row
+        Assert.InRange(reject.Y, gatewayRow + 1, rejectedRow - 1);
+        Assert.True(Math.Abs(approve.Y - reject.Y) > 20 || Math.Abs(approve.X - reject.X) > 90, $"labels overlap: {approve} {reject}");
+    }
+
+    [Fact]
     public void NormalizeRepairsAiOutput()
     {
         var m = BpmnWriter.Normalize(new SimpleModel
