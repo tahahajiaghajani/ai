@@ -70,6 +70,38 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintMessagesArePersianAndPointIntoThePersonsText()
+    {
+        var u = Guid.NewGuid();
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.Xor("gw", "f_gw_b")}}{{B.Script("calc", "vars.total = 1;\nvars.a = ;")}}
+            {{B.User("b", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "gw")}}{{B.Flow("gw", "calc", "amount >", name: "شرط ناقص")}}{{B.Flow("gw", "b", id: "f_gw_b")}}{{B.Flows("calc", "end")}}{{B.Flows("b", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, null);
+        var condition = Assert.Single(r.Issues, i => i.ElementId == "f_gw_calc").Message;
+        var script = Assert.Single(r.Issues, i => i.Code == "script_syntax").Message;
+        foreach (var m in new[] { condition, script })
+        {
+            Assert.Contains("خطای نگارشی", m);
+            Assert.DoesNotContain("<anonymous>", m);
+            Assert.DoesNotContain("Could not prepare", m);
+        }
+        Assert.Contains("ناتمام", condition); // the person typed no ')' — the expression just ends too early
+        Assert.Contains("سطر ۲", script); // the second line of the script, not of a wrapper around it
+        Assert.Contains("«;»", script);
+
+        // XML that cannot be read: Persian, with the place in the file
+        var truncated = BpmnParser.Parse(xml[..(xml.Length / 2)]).Issues.Single();
+        Assert.Equal("xml", truncated.Code);
+        Assert.Contains("سطر", truncated.Message);
+        Assert.DoesNotContain("Unexpected", truncated.Message);
+        var dtd = BpmnParser.Parse("""<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e "x">]><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"/>""").Issues.Single();
+        Assert.Contains("DTD", dtd.Message);
+        Assert.DoesNotContain("XmlReaderSettings", dtd.Message);
+    }
+
+    [Fact]
     public async Task LintFindsTheUsualMistakes()
     {
         var xml = B.Doc($$"""

@@ -63,13 +63,23 @@ public static class BpmnParser
         return (doc.Declaration is { } d ? d + "\n" : "") + doc.Root!.ToString(SaveOptions.DisableFormatting);
     }
 
+    /// <summary>An unreadable BPMN file, in Persian and at its place in the file (the XML reader's own text is English and technical).</summary>
+    public static string XmlProblem(XmlException e)
+    {
+        if (e.Message.Contains("DTD", StringComparison.OrdinalIgnoreCase))
+            return "فایل BPMN نباید DTD (تعریف نوع سند) داشته باشد؛ آن را از ابتدای فایل بردارید.";
+        if (e.LineNumber <= 0) return e.Message.Any(c => c is >= '\u0600' and <= '\u06FF') ? e.Message : "فایل BPMN خوانا نیست.";
+        static string Fa(int n) => global::Raval.Core.Persian.PersianText.ToPersianDigits(n.ToString());
+        return $"فایل BPMN خوانا نیست: ساختار XML در سطر {Fa(e.LineNumber)}، ستون {Fa(e.LinePosition)} درست نیست یا فایل ناقص است.";
+    }
+
     public static ParseResult Parse(string? xml)
     {
         var issues = new List<LintIssue>();
         if (string.IsNullOrWhiteSpace(xml)) return new(null, [LintIssue.Error("empty", "نمودار فرایند خالی است.")]);
         XDocument doc;
         try { doc = Load(xml); }
-        catch (XmlException e) { return new(null, [LintIssue.Error("xml", "فایل BPMN خوانا نیست: " + e.Message)]); }
+        catch (XmlException e) { return new(null, [LintIssue.Error("xml", XmlProblem(e))]); }
 
         var defs = doc.Root;
         if (defs is null || defs.Name != Bpmn + "definitions")
