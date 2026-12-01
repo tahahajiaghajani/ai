@@ -1,0 +1,97 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Raval.Core.Persian;
+using Raval.Modules.Forms.Validation;
+
+namespace Raval.Modules.Forms.Model;
+
+/// <summary>Values as text for people: titles, search text, Excel cells and history (Jalali dates, option labels, names).</summary>
+public static class ValueText
+{
+    public static string Display(FieldDef f, JsonNode? v)
+    {
+        if (v is null || FormValidator.Empty(v)) return "";
+        switch (f.Type)
+        {
+            case "select" or "radio":
+                return f.OptionLabel(J.Text(v)) ?? "";
+            case "multiselect" or "checkboxes":
+                return v is JsonArray a ? string.Join("، ", a.Select(x => f.OptionLabel(J.Text(x)) ?? "")) : J.Text(v) ?? "";
+            case "checkbox" or "switch":
+                return ValueNormalizer.Bool(v) switch { true => "بله", false => "خیر", _ => J.Text(v) ?? "" };
+            case "date":
+                return J.Text(v) is { } d && DateTime.TryParseExact(d, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
+                    ? Jalali.Format(Jalali.FromTehran(day)) : J.Text(v) ?? "";
+            case "datetime":
+                return J.Text(v) is { } dt && DateTimeOffset.TryParse(dt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
+                    ? Jalali.Format(at.UtcDateTime, withTime: true) : J.Text(v) ?? "";
+            case "user" or "group" or "orgUnit" or "file" or "image" or "signature":
+                return v is JsonObject o ? J.Str(o, "name") ?? "" : J.Text(v) ?? "";
+            case "users" or "files":
+                return v is JsonArray arr ? string.Join("، ", arr.Select(x => x is JsonObject xo ? J.Str(xo, "name") ?? "" : J.Text(x) ?? "")) : "";
+            case "lookup":
+                return v is JsonObject lo ? J.Str(lo, "label") ?? J.Text(lo["value"]) ?? "" : J.Text(v) ?? "";
+            case "grid":
+                return v is JsonArray rows ? $"{rows.Count} ردیف" : "";
+            case "number" or "currency" or "percent" or "rating" or "slider":
+                return J.Num(v) is { } n ? n.ToString("0.##########", CultureInfo.InvariantCulture) : J.Text(v) ?? "";
+            default:
+                return v switch
+                {
+                    JsonValue => J.Text(v) ?? "",
+                    JsonObject o2 => J.Str(o2, "label") ?? J.Str(o2, "name") ?? o2.ToJsonString(),
+                    _ => v.ToJsonString(),
+                };
+        }
+    }
+
+    /// <summary>Text of a grid for search and history: "column: value" of each row.</summary>
+    public static string GridText(FieldDef grid, JsonNode? v)
+    {
+        if (v is not JsonArray rows) return "";
+        var sb = new StringBuilder();
+        foreach (var row in rows.OfType<JsonObject>())
+            foreach (var c in grid.Components ?? [])
+                if (!c.Sensitive && Display(c, row[c.Key]) is { Length: > 0 } t) sb.Append(t).Append(' ');
+        return sb.ToString();
+    }
+
+    private static readonly Regex Template = new(@"\{\{\s*([A-Za-z$][A-Za-z0-9_]*)\s*\}\}", RegexOptions.Compiled);
+
+    /// <summary>"{{fullName}} — {{amount}}": sensitive fields masked, system values $number/$status.</summary>
+    public static string? Title(string? template, ParsedSchema schema, JsonObject data, string? number)
+    {
+        if (string.IsNullOrWhiteSpace(template)) return null;
+        var s = Template.Replace(template, m =>
+        {
+            var key = m.Groups[1].Value;
+            if (key == "$number") return number ?? "";
+            var f = schema.Field(key);
+            if (f is null) return "";
+            if (f.Sensitive) return FormValidator.Empty(data[key]) ? "" : J.Text(Services.RecordSecurity.Mask(f, data[key])) ?? "";
+            return Display(f, data[key]);
+        }).Trim();
+        s = Regex.Replace(s, @"\s{2,}", " ");
+        return s.Length == 0 ? null : s.Length > 300 ? s[..300] : s;
+    }
+
+    /// <summary>Text indexed for full-text search: number, title and every non-sensitive value.</summary>
+    public static string Search(ParsedSchema schema, JsonObject data, string? number, string? title)
+    {
+        var sb = new StringBuilder();
+        if (number is not null) sb.Append(number).Append(' ');
+        if (title is not null) sb.Append(title).Append(' ');
+        foreach (var f in schema.Fields)
+        {
+            if (f.Sensitive || f.Type is "hidden") continue;
+            var t = f.Type == "grid" ? GridText(f, data[f.Key]) : Display(f, data[f.Key]);
+            if (t.Length > 0) sb.Append(t).Append(' ');
+            if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) sb.Append(raw).Append(' ');
+            if (sb.Length > 100_000) break;
+        }
+        return sb.ToString();
+    }
+}
