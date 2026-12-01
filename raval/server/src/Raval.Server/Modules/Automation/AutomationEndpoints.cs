@@ -153,7 +153,7 @@ public static class AutomationEndpoints
                 throw ApiException.BadRequest("این قاعده دکمه‌ای برای این رکورد ندارد.");
             if (!rule.Enabled) throw ApiException.BadRequest("این قاعده غیرفعال است.");
             if (row.Status == "draft") throw ApiException.BadRequest("رکورد پیش‌نویس است؛ قاعده‌ها روی رکوردهای ثبت‌شده اجرا می‌شوند.");
-            if (!await forms.Can(who, form, current, row.Id, Perm.EditItems, null, ct)) throw ApiException.Forbidden("برای اجرای این دکمه اجازهٔ ویرایش رکورد لازم است.");
+            if (!await forms.CanEdit(who, form, current, row, null, ct)) throw ApiException.Forbidden("برای اجرای این دکمه اجازهٔ ویرایش رکورد لازم است.");
             var s = await settings.Get<AutomationSettings>(ct);
             if (!s.Enabled) throw ApiException.BadRequest("اتوماسیون در تنظیمات سامانه خاموش است.");
             RunQueue.Created? created = null;
@@ -192,7 +192,7 @@ public static class AutomationEndpoints
             if (row is null || form is null) throw ApiException.NotFound("رکورد پیدا نشد.");
             var current = await forms.Current(form, ct);
             if (!await forms.CanRead(who, form, current, row, null, ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
-            if (row.DeletedAt is not null || row.Status == "draft" || !await forms.Can(who, form, current, rid, Perm.EditItems, null, ct)) return Results.Ok(Array.Empty<object>());
+            if (row.DeletedAt is not null || row.Status == "draft" || !await forms.CanEdit(who, form, current, row, null, ct)) return Results.Ok(Array.Empty<object>());
             var rules = await db.Query<RuleRow>($"""
                 select {RuleRow.Columns} from auto.rules r
                 where r.deleted_at is null and r.enabled and r.trigger_type = 'manual'

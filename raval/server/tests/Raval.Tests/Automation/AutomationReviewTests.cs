@@ -610,4 +610,61 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
             where h.record_id = @caseRecord and h.version = 1
             """, new { caseRecord, rule }));
     }
+
+    // ------------------------------------------------------------------------------------------ the manual button
+
+    /// <summary>
+    /// The forms module does not let a person edit a record connected to a process case unless they design the list
+    /// (RecordStore.Save; the record page says edit = false). The manual button checked only the EditItems predicate: a
+    /// clerk pressed a rule on such a record and the rule changed it as its author.
+    /// </summary>
+    [DbFact]
+    public async Task TheManualButtonNeedsTheRightToEditTheRecord()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        var formKey = Str((await w.Admin.GetJson($"/api/forms/{form}"))["form"]!["key"]);
+        var processKey = "case" + Guid.NewGuid().ToString("N")[..6];
+        await app.WithScope(async sp =>
+        {
+            var defs = sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>();
+            var who = AutomationWorld.Ctx(w.AdminId, "a_admin", admin: true);
+            var id = await defs.Create(who, new Raval.Modules.Bpm.Api.ProcessInput(w.Workspace, processKey, "پرونده", null, null, null, null), default);
+            await defs.Publish(who, id, new Raval.Modules.Bpm.Api.PublishInput(
+                B.Doc($$"""{{B.Start("start", new { form = new { key = formKey } })}}{{B.User("review", B.UserTask(w.ManagerId))}}{{B.End()}}{{B.Flows("start", "review", "end")}}"""), "test"), default);
+            return id;
+        });
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "دکمه",
+            trigger = new { type = "manual", label = "یادداشت" },
+            actions = new object[] { new { type = "setField", field = "note", mode = "value", value = "با دکمه" } },
+        });
+        // the clerk starts a case: its start record is attached to the case
+        var started = await app.WithScope(async sp =>
+        {
+            var p = await app.Database.Db.One<Raval.Modules.Bpm.Engine.ProcessRow>($"select {Raval.Modules.Bpm.Engine.ProcessRow.Columns} from bpm.processes where key = @processKey", new { processKey });
+            return await sp.GetRequiredService<Raval.Modules.Bpm.Engine.ProcessEngine>().Start(AutomationWorld.Ctx(w.ClerkId, "a_clerk"), p!, new Raval.Modules.Bpm.Engine.StartInput(new JsonObject { ["customer"] = "پرونده" }), default);
+        });
+        var rec = await app.Database.Db.Scalar<Guid>("select record_id from bpm.instances where id = @id", new { id = started.InstanceId });
+        var view = await w.Clerk.GetJson($"/api/forms/{form}/records/{rec}");
+        Assert.False(view["permissions"]!["edit"]!.GetValue<bool>()); // the forms module: not editable by the clerk
+        var direct = await w.Clerk.PutAsJsonAsync($"/api/forms/{form}/records/{rec}", new { data = new { note = "مستقیم" } });
+        Assert.Equal(403, (int)direct.StatusCode);
+
+        var buttons = (await w.Clerk.GetJson($"/api/automation/records/{rec}/manual")).AsArray();
+        var press = await w.Clerk.PostAsJsonAsync($"/api/automation/rules/{rule}/run", new { recordId = rec });
+        await app.RunJobs();
+        var note = Str((await app.Record(rec))["note"]);
+        Assert.True((int)press.StatusCode == 403 && buttons.Count == 0 && note != "با دکمه",
+            $"buttons offered: {buttons.Count}; press answered {(int)press.StatusCode}; the record's note is now «{note}»");
+
+        // the designer of the list may edit it (record page: edit = true): the button is theirs
+        Assert.True((await w.Designer.GetJson($"/api/forms/{form}/records/{rec}"))["permissions"]!["edit"]!.GetValue<bool>());
+        Assert.Single((await w.Designer.GetJson($"/api/automation/records/{rec}/manual")).AsArray());
+        var byDesigner = await w.Designer.PostAsJsonAsync($"/api/automation/rules/{rule}/run", new { recordId = rec });
+        Assert.True(byDesigner.IsSuccessStatusCode, await byDesigner.Text());
+        await app.RunJobs();
+        Assert.Equal("با دکمه", Str((await app.Record(rec))["note"]));
+    }
 }
