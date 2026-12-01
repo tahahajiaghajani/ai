@@ -119,9 +119,17 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var rework2 = Assert.Single(await app.OpenTasks(r.InstanceId));
         await app.Complete(init, rework2.Id, "withdraw");
         Assert.Equal("cancelled", (await app.Instance(r.InstanceId)).Status);
-        // a timeline exists for the case page
+        // a timeline exists for the case page, with the initiator's corrections in it
         var timeline = await Q(q => q.Timeline(r.InstanceId, default));
         Assert.Contains(timeline, x => x["action"]?.GetValue<string>() == "return");
+        var resubmitted = Assert.Single(timeline, x => x["taskId"]?.GetValue<Guid>() == rework.Id);
+        Assert.Equal("resubmit", resubmitted["outcome"]!.GetValue<string>());
+        Assert.Equal("activity", resubmitted["type"]!.GetValue<string>());
+        Assert.NotNull(resubmitted["actorName"]);
+        var i1 = timeline.FindIndex(x => x["taskId"]?.GetValue<Guid>() == rework.Id);
+        var i2 = timeline.FindIndex(x => x["type"]!.GetValue<string>() == "activity" && x["taskId"]?.GetValue<Guid>() == resumed.Id);
+        Assert.True(i1 < i2, "the resubmission comes before the step it sent the case back to");
+        Assert.Equal("withdraw", Assert.Single(timeline, x => x["taskId"]?.GetValue<Guid>() == rework2.Id)["outcome"]!.GetValue<string>());
     }
 
     [DbFact]

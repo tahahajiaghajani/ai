@@ -424,7 +424,19 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             from bpm.comments c left join iam.users u on u.id = c.author_id left join bpm.tasks t on t.id = c.task_id
             where c.instance_id = @instanceId and c.deleted_at is null
             """, new { instanceId }, ct);
-        return [.. activities.Concat(actions).Concat(comments).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
+        // the initiator's corrections after «برگشت به آغازگر» are tasks, not nodes of the model: listed as steps of their own,
+        // at the time they were sent again (an open one right after the return that created it)
+        var reworks = await db.Rows("""
+            select 'activity' as type, t.id::text as key, t.node_id, 'userTask' as node_type, t.name as node_name,
+                   case when t.status = 'open' then t.created_at + interval '1 millisecond' else coalesce(t.completed_at, t.created_at) end as at,
+                   t.completed_at as ended_at, case when t.status = 'cancelled' then 'cancelled' else t.outcome end as outcome, t.id as task_id,
+                   u.display_name as actor_name, ob.display_name as on_behalf_of_name
+            from bpm.tasks t
+            left join iam.users u on u.id = coalesce(t.completed_by, t.assignee_id)
+            left join iam.users ob on ob.id = t.on_behalf_of
+            where t.instance_id = @instanceId and t.kind = 'rework'
+            """, new { instanceId }, ct);
+        return [.. reworks.Concat(activities).Concat(actions).Concat(comments).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
     }
 
     // ====================================================================================== task detail
