@@ -287,6 +287,12 @@ internal sealed class DbServiceHost : ServiceBase
     private string EndRest()
     {
         if (_job is null) return "";
+        if (_pm is { InJob: false })
+        {
+            Thread.Sleep(2000);
+            EndLeftovers("after its server process ended");
+            return "PostgreSQL ran outside the job object: what was left of it was ended by program path.";
+        }
         var until = DateTime.UtcNow + TimeSpan.FromSeconds(2);
         while (_job.Active() > 0 && DateTime.UtcNow < until) Thread.Sleep(100);
         var left = Report(_job.ProcessIds());
@@ -299,6 +305,11 @@ internal sealed class DbServiceHost : ServiceBase
     private void EndJob()
     {
         if (_job is null) return;
+        if (_pm is { InJob: false })
+        {
+            EndLeftovers("to stop it");
+            return;
+        }
         var left = Report(_job.ProcessIds());
         _job.Terminate(TimeSpan.FromSeconds(10));
         if (left.Count > 0) _log.Warn($"ended with the job: {string.Join("; ", left)}");
@@ -324,7 +335,7 @@ internal sealed class DbServiceHost : ServiceBase
 
     /// <summary>Ends postgres.exe processes of this installation that are still there (never another installation's:
     /// the program path must be this installation's pgsql\bin\postgres.exe).</summary>
-    private void EndLeftovers()
+    private void EndLeftovers(string when = "before the start")
     {
         var leftovers = DbServicePlan.Leftovers(WinProcesses.Images("postgres"), _postgresExe);
         if (leftovers.Count == 0) return;
@@ -338,7 +349,7 @@ internal sealed class DbServiceHost : ServiceBase
             else ended.Add(described);
         }
         if (ended.Count > 0)
-            _log.Warn($"ended {ended.Count} postgres.exe process(es) of this installation left from before (they keep the cluster's shared memory and port, so no server could start): {string.Join("; ", ended)}");
+            _log.Warn($"ended {ended.Count} postgres.exe process(es) of this installation {when} (left over, they keep the cluster's shared memory and port, so no server could start): {string.Join("; ", ended)}");
         if (failed.Count > 0)
             _log.Error($"{failed.Count} postgres.exe process(es) of this installation could not be ended and may keep PostgreSQL from starting (end them in Task Manager or restart Windows): {string.Join("; ", failed)}");
     }

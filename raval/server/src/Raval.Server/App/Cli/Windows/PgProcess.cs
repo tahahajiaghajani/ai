@@ -93,11 +93,13 @@ internal sealed class PgJob : IDisposable
 
 /// <summary>PostgreSQL's server process as the database service started it.</summary>
 [SupportedOSPlatform("windows")]
-internal sealed class Postmaster(int pid, SafeProcessHandle handle, DateTime launchedUtc) : IDisposable
+internal sealed class Postmaster(int pid, SafeProcessHandle handle, DateTime launchedUtc, bool inJob) : IDisposable
 {
     public int Pid { get; } = pid;
     public SafeProcessHandle Handle { get; } = handle;
     public DateTime LaunchedUtc { get; } = launchedUtc;
+    /// <summary>It (and so every process it starts) is in the service's job object.</summary>
+    public bool InJob { get; } = inJob;
     public WaitHandle Exited { get; } = new ProcessExitWaitHandle(handle);
 
     public bool HasExited => Win32.WaitForSingleObject(Handle, 0) == Win32.WAIT_OBJECT_0;
@@ -165,13 +167,17 @@ internal static class PgLauncher
                 throw new InvalidOperationException($"{postgresExe} could not be started: {new Win32Exception(error).Message} (error {error})");
             }
             var process = new SafeProcessHandle(pi.hProcess, ownsHandle: true);
+            var inJob = true;
             try
             {
                 try { job.Assign(process); }
                 catch (Win32Exception e)
                 {
-                    Win32.TerminateProcess(process, 1);
-                    throw new InvalidOperationException($"PostgreSQL's server process could not be put in the service's job object: {e.Message}");
+                    // better a database without the job than none: what is left of it after a crash is then ended by
+                    // program path (before the next start, and when the server process ends)
+                    inJob = false;
+                    warn($"PostgreSQL's server process could not be put in the service's job object ({e.Message}): it runs without it, and what is " +
+                         "left of PostgreSQL after it ends is found by program path instead");
                 }
                 if (Win32.ResumeThread(pi.hThread) == uint.MaxValue)
                 {
@@ -186,7 +192,7 @@ internal static class PgLauncher
                 throw;
             }
             finally { Win32.CloseHandle(pi.hThread); }
-            return new Postmaster(pi.dwProcessId, process, launched);
+            return new Postmaster(pi.dwProcessId, process, launched, inJob);
         }
         finally
         {
