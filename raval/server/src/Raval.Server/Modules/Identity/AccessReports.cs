@@ -156,7 +156,9 @@ public sealed class AccessReportService(Db db, AccessService access, PrincipalDi
     };
 
     // ------------------------------------------------------------------------------------------ oversharing
-    private const Perm Exposure = Perm.ViewItems | Perm.EditItems | Perm.DeleteItems | Perm.ExportData | Perm.ViewSensitive | Perm.ManagePermissions;
+    /// <summary>Rights that expose data: a grant to everyone (or a very large group) counts as oversharing only with one of
+    /// them (the administration home counts the same).</summary>
+    public const Perm Exposure = Perm.ViewItems | Perm.EditItems | Perm.DeleteItems | Perm.ExportData | Perm.ViewSensitive | Perm.ManagePermissions;
 
     public async Task<object> Oversharing(int largeGroup, int uniqueLimit, CancellationToken ct)
     {
