@@ -15,7 +15,8 @@ using Raval.Core.Storage;
 
 namespace Raval.Modules.Reports;
 
-public sealed record QueryRequest(JsonNode? Spec);
+/// <summary>A spec to run; <c>Rql</c> optionally narrows it (AND-ed with the filters, its ORDER BY becomes the sort).</summary>
+public sealed record QueryRequest(JsonNode? Spec, string? Rql = null);
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
 public sealed record ExportRequest(JsonNode? Spec, string? Title);
@@ -103,7 +104,8 @@ public sealed class ReportsModule : IModule
         {
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
-            var (ds, _) = await engine.Resolve(sc, spec.Dataset, ct);
+            var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
+            if (!string.IsNullOrWhiteSpace(req.Rql)) spec = await RqlFilter.Apply(spec, ds, scope, req.Rql, sc, ct);
             var result = await engine.Run(sc, spec, ct);
             return Results.Ok(Present(ds, spec, result));
         });

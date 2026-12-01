@@ -13,6 +13,7 @@ import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
+import { RqlInput } from "@/components/RqlInput";
 import { formatSystem, formatValue } from "@/components/forms/format";
 import { flattenFields, STATUS_LABELS, SYSTEM_FIELDS, type FieldComponent, type FormSchema } from "@/components/forms/schema";
 import { OPERATORS, type Condition } from "@/lib/conditions";
@@ -60,6 +61,10 @@ export function RecordsPage() {
   const [saveView, setSaveView] = useState(false);
   const [importing, setImporting] = useState(false);
   const [perm, setPerm] = useState(false);
+  // «پیشرفته»: RQL text instead of the search box (the text that ran and its parsed condition, for saved views)
+  const [advanced, setAdvanced] = useState(false);
+  const [rql, setRql] = useState("");
+  const [rqlRun, setRqlRun] = useState<{ text: string; condition: Condition | null } | null>(null);
 
   // the default view when nothing was chosen
   useEffect(() => {
@@ -80,7 +85,7 @@ export function RecordsPage() {
   }, [viewId]);
 
   const activeFilter = finishedRules(filter);
-  const query = { viewId, filter: activeFilter, q: q || undefined, sort, groupBy, page, pageSize, deleted };
+  const query = { viewId, filter: activeFilter, q: advanced ? undefined : q || undefined, rql: advanced ? rqlRun?.text || undefined : undefined, sort, groupBy, page, pageSize, deleted };
   const list = useQuery({
     queryKey: ["records", id, query],
     queryFn: () => api.post<RecordList>(`/forms/${id}/records/query`, query),
@@ -104,7 +109,8 @@ export function RecordsPage() {
     p.set("format", format);
     if (viewId) p.set("viewId", viewId);
     if (activeFilter) p.set("filter", JSON.stringify(activeFilter));
-    if (q) p.set("q", q);
+    if (q && !advanced) p.set("q", q);
+    if (advanced && rqlRun?.text) p.set("rql", rqlRun.text);
     if (sort) p.set("sort", sort);
     return `/api/forms/${id}/export?${p}`;
   };
@@ -153,7 +159,13 @@ export function RecordsPage() {
           options={(views.data ?? []).map((v) => ({ value: v.id, label: <span>{v.name}{v.shared ? "" : " (شخصی)"}{v.isDefault ? " ★" : ""}</span> }))}
         />
         <Button icon={<SaveOutlined />} onClick={() => setSaveView(true)}>ذخیرهٔ نما</Button>
-        <Input.Search allowClear placeholder="جستجو در متن و شماره" style={{ width: 240 }} onSearch={(v) => { setQ(v.trim()); setPage(1); }} />
+        {advanced
+          ? <RqlInput style={{ width: 460 }} value={rql} onChange={setRql} source={{ formId: id }}
+              onSubmit={(text, r) => { setRqlRun(text.trim() ? { text, condition: r.condition } : null); setPage(1); }} />
+          : <Input.Search allowClear placeholder="جستجو در متن و شماره" style={{ width: 240 }} onSearch={(v) => { setQ(v.trim()); setPage(1); }} />}
+        <Tooltip title="جستجوی پیشرفته با RQL (زبان پرس‌وجو)">
+          <Button type={advanced ? "primary" : "default"} ghost={advanced} onClick={() => { setAdvanced(!advanced); setPage(1); }}>پیشرفته</Button>
+        </Tooltip>
         <Badge dot={!!activeFilter}>
           <Button icon={<FilterOutlined />} onClick={() => setFilterOpen(true)}>فیلتر</Button>
         </Badge>
@@ -170,6 +182,7 @@ export function RecordsPage() {
           ]}
         />
       </Space>
+      {advanced && list.error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={errorMessage(list.error)} />}
       {groups && groups.length > 0 && (
         <div style={{ marginBottom: 12 }}>
           <Space wrap>
@@ -225,7 +238,7 @@ export function RecordsPage() {
       </Drawer>
 
       <SaveViewModal open={saveView} onClose={() => setSaveView(false)} formId={id!} canShare={can(form, "manage_lists")} current={view}
-        definition={{ columns: shown, filter: activeFilter ?? view?.definition.filter ?? null, sort: sort ? [{ field: sort.split(":")[0], dir: sort.endsWith(":asc") ? "asc" : "desc" }] : view?.definition.sort ?? [], groupBy: effectiveGroup ?? null, pageSize: list.data?.pageSize ?? 50 }}
+        definition={{ columns: shown, filter: (advanced && rqlRun?.condition ? (activeFilter ? { all: [activeFilter, rqlRun.condition] } : rqlRun.condition) : activeFilter) ?? view?.definition.filter ?? null, sort: sort ? [{ field: sort.split(":")[0], dir: sort.endsWith(":asc") ? "asc" : "desc" }] : view?.definition.sort ?? [], groupBy: effectiveGroup ?? null, pageSize: list.data?.pageSize ?? 50 }}
         onSaved={async (vid) => { await qc.invalidateQueries({ queryKey: ["form-views", id] }); setViewId(vid); setFilter(null); }} />
 
       {importing && <ImportWizard formId={id!} open={importing} onClose={(changed) => { setImporting(false); if (changed) qc.invalidateQueries({ queryKey: ["records", id] }); }} />}

@@ -21,7 +21,9 @@ public sealed record ListQuery(
     string? Status = null,
     string? GroupBy = null,
     bool Deleted = false,
-    bool Mine = false);
+    bool Mine = false,
+    // RQL text (Core/Conditions/Rql.cs): AND-ed with the other filters; its ORDER BY replaces the sort
+    string? Rql = null);
 
 /// <summary>
 /// Lists of records: the person's visibility predicate (<see cref="RecordSecurity"/>) AND the view's filter AND the
@@ -54,6 +56,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         // fields hidden for this person (field access) can no more be probed by filter, sort or group than sensitive ones
         var hidden = (await security.FieldAccess(who, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
         var compiler = new ConditionSql(f => hidden.Contains(f) ? null : RecordSecurity.Resolve(schema, f, canSensitive), ctx, args, "qf");
+        var hintSet = 0;
         foreach (var filter in new[] { def?["filter"], q.Filter })
         {
             if (filter is null || Condition.IsEmpty(filter)) continue;
@@ -61,7 +64,20 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (errs.Count > 0) throw ApiException.BadRequest("فیلتر درست نیست: " + string.Join(" ", errs));
             var normalized = RecordSecurity.NormalizeCondition(filter, schema);
             where.Add(compiler.Compile(normalized));
-            if (hidden.Count == 0) where.AddRange(IndexHints(normalized, schema, canSensitive, args));
+            if (hidden.Count == 0) where.AddRange(IndexHints(normalized, schema, canSensitive, args, $"ih{hintSet++}_"));
+        }
+        // RQL narrows the rows the person can already read (the security predicate above stays); ORDER BY replaces the sort
+        List<RqlSort>? rqlSort = null;
+        if (!string.IsNullOrWhiteSpace(q.Rql))
+        {
+            var parsed = await Rql.ParseResolved(db, access, who, q.Rql, RqlFields(schema, canSensitive, hidden), ctx.NowUtc, ct);
+            if (!parsed.Ok) throw Rql.Problem(parsed);
+            if (parsed.Condition is { } rql)
+            {
+                where.Add(compiler.Compile(rql));
+                if (hidden.Count == 0) where.AddRange(IndexHints(rql, schema, canSensitive, args, "ihr_"));
+            }
+            if (parsed.Sort.Count > 0) rqlSort = parsed.Sort;
         }
         if (q.Status is { Length: > 0 } st)
         {
@@ -92,6 +108,11 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         else if (def?["sort"] is JsonArray vs)
             foreach (var s in vs.OfType<JsonObject>())
                 if (J.Str(s, "field") is { } sf) sorts.Add((sf, J.Str(s, "dir") != "asc"));
+        if (rqlSort is not null)
+        {
+            sorts.Clear();
+            sorts.AddRange(rqlSort.Select(s => (s.Field, s.Dir == "desc")));
+        }
 
         var groupBy = q.GroupBy ?? J.Str(def ?? [], "groupBy");
         string? groupExpr = null;
@@ -108,8 +129,29 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         return new Built(string.Join(" and ", where), args, string.Join(", ", order), groupExpr, groupField, groupSystem, schema, canSensitive, view, def);
     }
 
-    /// <summary>Extra predicates an expression index can serve (implied by the condition, so results do not change).</summary>
-    private static IEnumerable<string> IndexHints(JsonNode? cond, ParsedSchema schema, bool canSensitive, DynamicParameters args)
+    /// <summary>The fields RQL may name in this form for this person: the current schema and the record's system columns;
+    /// sensitive fields (without ViewSensitive) and fields hidden from the person are known but not filterable.</summary>
+    public async Task<List<RqlField>> RqlFields(UserContext who, FormRow form, CancellationToken ct = default)
+    {
+        var perms = await access.Effective(who, form.SecurableId, ct);
+        var schema = (await forms.Current(form, ct)).Parsed;
+        var hidden = (await security.FieldAccess(who, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        return RqlFields(schema, who.IsSystem || perms.Has(Perm.ViewSensitive), hidden);
+    }
+
+    public static List<RqlField> RqlFields(ParsedSchema schema, bool canSensitive, IReadOnlySet<string> hidden)
+    {
+        var list = schema.Fields.Where(f => !FieldTypes.NonValue.Contains(f.Type)).Select(f => new RqlField(f.Key, f.Label, f.Type,
+            f.HasStaticOptions ? f.Options!.Select(o => new RqlOption(o.Value, o.Label)).ToList() : null,
+            (!f.Sensitive || canSensitive) && !hidden.Contains(f.Key), f.Sensitive)).ToList();
+        list.AddRange(SystemFields.All.Select(s => new RqlField(s.Key, s.Label, s.Type,
+            s.Key == "$status" ? SystemFields.StatusLabels.Select(x => new RqlOption(x.Key, x.Value)).ToList() : null)));
+        return list;
+    }
+
+    /// <summary>Extra predicates an expression index can serve (implied by the condition, so results do not change).
+    /// Each condition gets its own parameter prefix.</summary>
+    private static IEnumerable<string> IndexHints(JsonNode? cond, ParsedSchema schema, bool canSensitive, DynamicParameters args, string prefix)
     {
         IEnumerable<JsonObject> Leaves(JsonNode? c) =>
             c is JsonObject o && o["all"] is JsonArray all ? all.SelectMany(Leaves) : c is JsonObject leaf && leaf.ContainsKey("field") ? [leaf] : [];
@@ -119,7 +161,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (J.Str(leaf, "op") != "eq" || leaf.ContainsKey("ref") || leaf["value"] is not JsonValue v || J.Text(v) is not { Length: > 0 } text) continue;
             if (schema.Field(J.Str(leaf, "field") ?? "") is not { Indexed: true } f || (f.Sensitive && !canSensitive)) continue;
             var kind = FieldTypes.Kind(f.Type);
-            var name = "ih" + i++;
+            var name = prefix + i++;
             if (kind == FieldKind.Number && ConditionEvaluator.Num(v) is { } n)
             {
                 args.Add(name, n);
