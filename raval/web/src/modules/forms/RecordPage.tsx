@@ -36,6 +36,10 @@ export function RecordPage() {
   const [permOpen, setPermOpen] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
   const fields = useFormFields(permOpen ? id : undefined);
+  // a mention's link (?comment=…) opens the activity tab, also when the record is already open
+  const focusComment = params.get("comment");
+  const [tab, setTab] = useState(focusComment ? "activity" : "data");
+  useEffect(() => { if (focusComment) setTab("activity"); }, [focusComment]);
 
   useEffect(() => {
     if (view.data) setData(view.data.record.data);
@@ -140,7 +144,8 @@ export function RecordPage() {
         </>}
       />
       <Tabs
-        defaultActiveKey={params.get("comment") ? "activity" : undefined}
+        activeKey={tab}
+        onChange={setTab}
         items={[
           {
             key: "data",

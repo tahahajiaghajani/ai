@@ -51,7 +51,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     public const int MaxMentions = 20;
     private const int MaxSuggestions = 8;
     private const int SuggestionScan = 40;
-    private const int MaxWatchers = 300;
+    /// <summary>Watchers one record notifies (by name), and watchers its page lists (each one's access is checked).</summary>
+    private const int MaxNotified = 500, MaxListed = 100;
 
     // ================================================================== readers
 
@@ -115,9 +116,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
 
     /// <summary>
     /// Who watches the record and why: explicit choices, the creator, the owner and the people now in «مسئول» fields,
-    /// minus whoever unwatched; active people only (at most <see cref="MaxWatchers"/>, by name).
+    /// minus whoever unwatched; active people only (at most <paramref name="max"/>, by name).
     /// </summary>
-    private async Task<List<Watcher>> EffectiveWatchers(NpgsqlTransaction? tx, RecordRow row, ParsedSchema schema, ParsedSchema current, CancellationToken ct)
+    private async Task<List<Watcher>> EffectiveWatchers(NpgsqlTransaction? tx, RecordRow row, ParsedSchema schema, ParsedSchema current, int max, CancellationToken ct)
     {
         const string sql = "select user_id, watching, reason, field_key from forms.record_watchers where record_id = @id";
         var explicitRows = (tx is not null
@@ -141,7 +142,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             select id, display_name from iam.users where id = any(@ids) and status = 'active' and deleted_at is null
             order by display_name, id limit @max
             """;
-        var args = new { ids = reasons.Keys.ToArray(), max = MaxWatchers };
+        var args = new { ids = reasons.Keys.ToArray(), max };
         var active = tx is not null
             ? await tx.Connection!.QueryAsync<(Guid Id, string Name)>(tx.Cmd(people, args, ct))
             : await db.Query<(Guid Id, string Name)>(people, args, ct);
@@ -170,7 +171,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var list = new JsonArray();
         var mine = new JsonArray();
         var watching = false;
-        foreach (var w in await EffectiveWatchers(null, row, schema, current, ct))
+        foreach (var w in await EffectiveWatchers(null, row, schema, current, MaxListed, ct))
         {
             var shown = w.Reasons.Where(Known).Select(r => r.Reason).Distinct().ToList();
             if (w.Id == me)
@@ -554,22 +555,24 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     }
 
     /// <summary>
-    /// Sends the notifications of records that are due at <paramref name="nowUtc"/>: quiet for <see cref="Debounce"/>, or
-    /// waiting <see cref="MaxWait"/> since their first unsent event (at most <paramref name="maxRecords"/> records).
+    /// Sends the notifications of records that are due at <paramref name="nowUtc"/> (default: the database's clock, which
+    /// stamped the events): quiet for <see cref="Debounce"/>, or waiting <see cref="MaxWait"/> since their first unsent
+    /// event (at most <paramref name="maxRecords"/> records).
     /// </summary>
-    public async Task<DigestResult> SendDue(DateTime nowUtc, Notifier notifier, int maxRecords = 200, CancellationToken ct = default)
+    public async Task<DigestResult> SendDue(Notifier notifier, DateTime? nowUtc = null, int maxRecords = 200, CancellationToken ct = default)
     {
+        var now = nowUtc ?? await db.Scalar<DateTime>("select now()", ct: ct);
         var due = (await db.Query<Guid>("""
             select record_id from forms.watch_events group by record_id
             having max(at) <= @quiet or min(at) <= @stale
             order by min(at) limit @n
-            """, new { quiet = nowUtc - Debounce, stale = nowUtc - MaxWait, n = maxRecords + 1 }, ct)).ToList();
+            """, new { quiet = now - Debounce, stale = now - MaxWait, n = maxRecords + 1 }, ct)).ToList();
         int done = 0, sent = 0;
         foreach (var recordId in due.Take(maxRecords))
         {
             try
             {
-                sent += await Digest(recordId, nowUtc, notifier, ct);
+                sent += await Digest(recordId, now, notifier, ct);
                 done++;
             }
             catch (Exception e) when (e is not OperationCanceledException)
@@ -596,11 +599,14 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (row is null || form is null) return 0;
         var current = (await forms.Current(form, ct)).Parsed;
         var schema = (await forms.Version(form.Id, row.FormVersion, ct, tx))?.Parsed ?? current;
+        // a draft is its writer's work in progress: its changes are announced once it is submitted (as automation does);
+        // comments on it are still news for its watchers
+        var historyIds = row.Status == "draft" ? [] : events.Where(e => e.HistoryId is not null).Select(e => e.HistoryId!.Value).ToArray();
         var history = (await c.QueryAsync<HistoryRow>(tx.Cmd("""
             select h.id, h.action, h.changes, h.changed_by, u.display_name as changed_by_name, h.changed_at
             from forms.record_history h left join iam.users u on u.id = h.changed_by
             where h.id = any(@ids) and h.record_id = @recordId order by h.id
-            """, new { ids = events.Where(e => e.HistoryId is not null).Select(e => e.HistoryId!.Value).ToArray(), recordId }, ct))).ToList();
+            """, new { ids = historyIds, recordId }, ct))).ToList();
         var comments = (await c.QueryAsync<CommentRow>(tx.Cmd("""
             select x.id, x.author_id, u.display_name as author_name, x.body, x.created_at
             from forms.record_comments x left join iam.users u on u.id = x.author_id
@@ -609,7 +615,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (history.Count == 0 && comments.Count == 0) return 0;
 
         await KeepAssignees(tx, row, schema, current, history, ct);
-        var watchers = await EffectiveWatchers(tx, row, schema, current, ct);
+        var watchers = await EffectiveWatchers(tx, row, schema, current, MaxNotified, ct);
         if (watchers.Count == 0) return 0;
         var mentioned = comments.Count == 0 ? [] : (await c.QueryAsync<(Guid CommentId, Guid UserId)>(tx.Cmd(
             "select comment_id, user_id from forms.comment_mentions where comment_id = any(@ids)", new { ids = comments.Select(x => x.Id).ToArray() }, ct))).ToHashSet();
@@ -665,6 +671,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     {
         var lines = new List<string>();
         int changes = 0, said = 0;
+        string? only = null;
         foreach (var h in history)
         {
             var actor = h.ChangedByName ?? "سامانه";
@@ -677,6 +684,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             };
             if (line is null) continue;
             changes++;
+            only = h.Action;
             if (lines.Count < MaxLines) lines.Add(line);
         }
         foreach (var x in comments)
@@ -688,7 +696,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (count == 0) return null;
         if (count > lines.Count) lines.Add($"و {Fa(count - lines.Count)} رویداد دیگر");
         var name = Name(row, form);
-        var title = said == 0 ? (count == 1 ? $"«{name}» تغییر کرد" : $"{Fa(count)} تغییر در «{name}»")
+        var title = said == 0
+            ? count > 1 ? $"{Fa(count)} تغییر در «{name}»"
+              : only switch { "create" => $"«{name}» ثبت شد", "delete" => $"«{name}» حذف شد", "restore" => $"«{name}» بازگردانده شد", _ => $"«{name}» تغییر کرد" }
             : changes == 0 ? (count == 1 ? $"نظر تازه روی «{name}»" : $"{Fa(count)} نظر تازه روی «{name}»")
             : $"{Fa(count)} رویداد تازه در «{name}»";
         var body = string.Join("\n", lines);
@@ -726,17 +736,22 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     }
 }
 
-/// <summary>«forms.watch.digest» (lane notify, every 30 seconds): the debounced notifications of record watchers.</summary>
+/// <summary>
+/// «forms.watch.digest» (lane notify): the debounced notifications of record watchers. It keeps itself going — every pass
+/// ends with Continue (at once while more records are due, else after <see cref="Idle"/>) — so the queue holds one row; the
+/// recurring registration only starts it and revives it if it ever dies.
+/// </summary>
 public sealed class WatchDigestJob(Collaboration collab, Notifier notifier, ILogger<WatchDigestJob> log) : IJobHandler
 {
     public const string KindName = "forms.watch.digest";
+    public static readonly TimeSpan Idle = TimeSpan.FromSeconds(20);
     public string Kind => KindName;
     public string Lane => Lanes.Notify;
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
-        var r = await collab.SendDue(DateTime.UtcNow, notifier, ct: ct);
+        var r = await collab.SendDue(notifier, ct: ct);
         try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "watchers: live push failed"); }
-        return r.More ? JobOutcome.Continue(TimeSpan.Zero) : JobOutcome.Done(new JsonObject { ["records"] = r.Records, ["notifications"] = r.Notifications });
+        return JobOutcome.Continue(r.More ? TimeSpan.Zero : Idle);
     }
 }

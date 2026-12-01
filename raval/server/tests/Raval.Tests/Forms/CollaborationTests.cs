@@ -88,7 +88,7 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
     {
         using var scope = app.Services.CreateScope();
         var notifier = scope.ServiceProvider.GetRequiredService<Notifier>();
-        var r = await app.Services.GetRequiredService<Collaboration>().SendDue(DateTime.UtcNow + (ahead ?? Collaboration.Debounce + TimeSpan.FromSeconds(5)), notifier);
+        var r = await app.Services.GetRequiredService<Collaboration>().SendDue(notifier, DateTime.UtcNow + (ahead ?? Collaboration.Debounce + TimeSpan.FromSeconds(5)));
         await notifier.Flush();
         return r;
     }
@@ -252,6 +252,45 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         await Edit(s, s.Admin, rid, new { amount = 9_000_000 });
         await SendDue();
         Assert.Equal(3, (await Notes(s.Rev1Id, "forms.watch", rid)).Count);
+    }
+
+    [DbFact]
+    public async Task DraftsAreAnnouncedOnceSubmitted()
+    {
+        var s = await Init();
+        var rid = (await FormsKit.Create(s.Clerk, s.FormId, new { customer = "شرکت پیش‌نویس", branch = "A", reviewer = User(s.Rev1Id) }, status: "draft"))["id"]!.GetValue<string>();
+        await Edit(s, s.Clerk, rid, new { amount = 3_000_000 });
+        await SendDue();
+        Assert.Empty(await Notes(s.Rev1Id, "forms.watch", rid));
+
+        // a comment on the draft is news for its watchers all the same
+        await s.Full.PostJson(Url(s, rid, "/comments"), new { body = "لطفاً پیش از ثبت، مبلغ را بازبینی کنید." });
+        await SendDue();
+        Assert.StartsWith("نظر تازه روی", Assert.Single(await Notes(s.ClerkId, "forms.watch", rid)).Title);
+        Assert.Single(await Notes(s.Rev1Id, "forms.watch", rid));
+
+        await s.Clerk.PutJson(Url(s, rid), new { data = new { }, status = "submitted" });
+        await SendDue();
+        var notes = await Notes(s.Rev1Id, "forms.watch", rid);
+        Assert.Equal(2, notes.Count);
+        Assert.Contains("وضعیت: «ثبت‌شده»", notes[1].Body);
+    }
+
+    [DbFact]
+    public async Task TheDigestJobKeepsItselfGoing()
+    {
+        await Init();
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        while (true)
+        {
+            await using var c = await app.Database.Db.OpenAsync();
+            var job = await c.QueryFirstOrDefaultAsync<(string Status, DateTime? StartedAt, string? LastError)>(
+                "select status, started_at, last_error from core.jobs where kind = @k order by created_at desc limit 1", new { k = WatchDigestJob.KindName });
+            Assert.Null(job.LastError);
+            if (job.StartedAt is not null && job.Status == "queued") break;   // it ran, and waits for its next pass
+            Assert.True(DateTime.UtcNow < until, "the watcher job did not run");
+            await Task.Delay(200);
+        }
     }
 
     // ------------------------------------------------------------------ mentions
