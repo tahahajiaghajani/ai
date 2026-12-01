@@ -92,15 +92,21 @@ public sealed partial class ProcessEngine
     /// <summary>Maker-checker preview for the task page (outside an engine transaction).</summary>
     public async Task<bool> MakerCheckerBlocked(TaskRow task, InstanceRow inst, Acting acting, CancellationToken ct)
     {
-        if (!task.Approval || !(await settings.Get<Raval.Core.Settings.SecuritySettings>(ct)).MakerChecker) return false;
-        var excluded = (await db.Query<Guid?>("""
+        var excluded = await MakerCheckerExcluded(task, inst, ct);
+        return excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b);
+    }
+
+    /// <summary>The people who may not hold this approval step (empty when it is not one or maker-checker is off).</summary>
+    public async Task<HashSet<Guid>> MakerCheckerExcluded(TaskRow task, InstanceRow inst, CancellationToken ct)
+    {
+        if (!task.Approval || !(await settings.Get<Raval.Core.Settings.SecuritySettings>(ct)).MakerChecker) return [];
+        return (await db.Query<Guid?>("""
             select initiator_id from bpm.instances where id = @id
             union
             select x from bpm.tasks t join bpm.instances i on i.id = t.instance_id
               cross join lateral (values (t.completed_by), (t.on_behalf_of)) v(x)
             where i.root_instance_id = @root and t.status = 'completed' and coalesce((t.config->>'exclusive')::boolean, false)
             """, new { id = inst.Id, root = inst.RootInstanceId ?? inst.Id }, ct)).Where(x => x is not null).Select(x => x!.Value).ToHashSet();
-        return excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b);
     }
 
     private static void Allowed(TaskRow task, string action, string label)

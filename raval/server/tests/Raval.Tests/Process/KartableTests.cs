@@ -66,6 +66,29 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AssigneeSuggestionsLeaveOutTheHolder()
+    {
+        var holder = await app.CreateUser(Uniq("sg_holder"));
+        var other = await app.CreateUser(Uniq("sg_other"));
+        var init = await app.CreateUser(Uniq("sg_init"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("approve", new { assignment = new { rule = "variable", variable = "who" } })}}{{B.End()}}{{B.Flows("start", "approve", "end")}}
+            """));
+        // both did this step before
+        foreach (var u in new[] { holder, other })
+        {
+            var past = await app.Start(p, init, new { who = u.ToString() });
+            await app.Complete(u, (await app.OneTask(past.InstanceId)).Id);
+        }
+        var r = await app.Start(p, init, new { who = holder.ToString() });
+        var t = await app.OneTask(r.InstanceId);
+        var items = J(await app.WithScope<object>(async sp => await sp.GetRequiredService<ProcessAi>().SuggestAssignees(Ctx(holder), t.Id, default)))["items"]!.AsArray();
+        var ids = items.Select(x => x!["userId"]!.GetValue<Guid>()).ToList();
+        Assert.DoesNotContain(holder, ids); // forwarding to oneself is refused anyway
+        Assert.Contains(other, ids);
+    }
+
+    [DbFact]
     public async Task CcOnlyFromOpenTasks()
     {
         var a = await app.CreateUser(Uniq("cco_a"));
