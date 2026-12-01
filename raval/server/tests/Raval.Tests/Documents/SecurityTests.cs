@@ -127,6 +127,39 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(200, (int)(await approver.GetAsync($"/api/documents/{doc}/content?versionId={draft}")).StatusCode);
     }
 
+    [DbFact]
+    public async Task ApprovalDecidesOnlyTheReviewedVersion()
+    {
+        var (admin, ws) = await Setup("rev");
+        var lib = await Library(admin, ws, "circulars", new { versioning = "major", contentApproval = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (authorId, author) = await Person("rev_author");
+        var (approverId, approver) = await Person("rev_approver");
+        var (readerId, reader) = await Person("rev_reader");
+        await Grant(admin, libSec, authorId, Contribute);
+        await Grant(admin, libSec, approverId, Approve);
+        await Grant(admin, libSec, readerId, Read);
+
+        var doc = (await Upload(author, lib, "circular.txt", TestFiles.Utf8("بخشنامهٔ بررسی‌شده")))["documentId"].G();
+        var reviewed = await CurrentVersion(approver, doc);
+        // while the approver reads 1.0, a new major version (2.0, pending as well) replaces it
+        (await NewVersion(author, doc, "circular.txt", TestFiles.Utf8("متن بررسی‌نشده"))).EnsureSuccessStatusCode();
+        var late = await approver.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = reviewed, comment = "" });
+        Assert.Equal(409, (int)late.StatusCode);
+        Assert.Contains("version_changed", await late.Content.ReadAsStringAsync());
+        Assert.Equal(409, (int)(await approver.PostAsJsonAsync($"/api/documents/{doc}/reject", new { versionId = reviewed, comment = "نادرست" })).StatusCode);
+        Assert.Equal(404, (int)(await reader.GetAsync($"/api/documents/{doc}")).StatusCode); // nothing was published
+        Assert.Equal(422, (int)(await approver.PostAsJsonAsync($"/api/documents/{doc}/approve", new { comment = "" })).StatusCode); // which version?
+
+        // submitting is tied to the version too
+        var current = await CurrentVersion(approver, doc);
+        await approver.PostJson($"/api/documents/{doc}/reject", new { versionId = current, comment = "جدول ناقص است" });
+        Assert.Equal(409, (int)(await author.PostAsJsonAsync($"/api/documents/{doc}/submit", new { versionId = reviewed })).StatusCode);
+        await author.PostJson($"/api/documents/{doc}/submit", new { versionId = current });
+        await approver.PostJson($"/api/documents/{doc}/approve", new { versionId = current, comment = "" });
+        Assert.Equal("2.0", (await reader.GetJson($"/api/documents/{doc}"))["versionLabel"].S());
+    }
+
     /// <summary>Uploads one file with the part's Content-Type the client chooses.</summary>
     private static async Task<JsonNode> UploadAs(HttpClient c, Guid libraryId, string name, string text, string contentType)
     {

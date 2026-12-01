@@ -16,6 +16,7 @@ import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
 import { CheckoutTag, documentFields, FileIcon, folderTree, IndexTag, metaText, ROOT, STATUS_LABEL, StatusTag } from "./bits";
+import { commentAction } from "./commentAction";
 import { LibrarySettingsDrawer } from "./Libraries";
 import { can, fileSize, type DocItem, type Folder, type Library, type UploadItem } from "./types";
 
@@ -78,30 +79,6 @@ export function VersionDialog({ doc, mode, minor, open, onClose, onDone }: {
   );
 }
 
-/** Asks for a comment (approve / reject / submit) and posts it. */
-export function commentAction(title: string, url: string, onDone: () => void, required = false) {
-  let comment = "";
-  Modal.confirm({
-    title,
-    content: <Input.TextArea rows={3} placeholder={required ? "دلیل (لازم)" : "توضیح (اختیاری)"} onChange={(e) => (comment = e.target.value)} />,
-    okText: "تأیید",
-    cancelText: "انصراف",
-    onOk: async () => {
-      if (required && !comment.trim()) {
-        message.warning("دلیل را بنویسید");
-        throw new Error("comment required");
-      }
-      try {
-        await api.post(url, { comment });
-        onDone();
-      } catch (e) {
-        message.error(errorMessage(e));
-        throw e;
-      }
-    },
-  });
-}
-
 /** The actions on one document as a menu (the server checks every permission again). */
 export function useDocumentActions(lib: Library | undefined, refresh: () => void) {
   const { me } = useAuth();
@@ -130,15 +107,15 @@ export function useDocumentActions(lib: Library | undefined, refresh: () => void
       if (mine) list.push({ key: "checkin", label: "ثبت و باز کردن قفل", onClick: () => setVersionFor({ doc: d, mode: "checkin" }) });
       if (!d.checkedOutBy || mine) list.push({ key: "version", label: "بارگذاری نسخهٔ جدید", onClick: () => setVersionFor({ doc: d, mode: "version" }) });
       if (d.status === "draft" || d.status === "rejected")
-        list.push({ key: "submit", label: lib?.settings.contentApproval ? "ارسال برای تأیید" : "انتشار", onClick: () => commentAction(lib?.settings.contentApproval ? "ارسال برای تأیید" : "انتشار نسخهٔ اصلی", `/documents/${d.id}/submit`, refresh) });
+        list.push({ key: "submit", label: lib?.settings.contentApproval ? "ارسال برای تأیید" : "انتشار", onClick: () => commentAction(lib?.settings.contentApproval ? "ارسال برای تأیید" : "انتشار نسخهٔ اصلی", `/documents/${d.id}/submit`, refresh, { versionId: d.visibleVersionId }) });
       list.push({ key: "move", label: "انتقال به پوشهٔ دیگر", onClick: () => setMoving(d) });
     }
     if (d.checkedOutBy && (mine || can(p, "approve") || can(p, "manage_lists")))
       list.push({ key: "discard", label: "لغو قفل", onClick: () => run(() => api.post(`/documents/${d.id}/discard-checkout`), "قفل لغو شد") });
     if (can(p, "approve") && d.status === "pending_approval") {
       list.push({ type: "divider" });
-      list.push({ key: "approve", label: "تأیید و انتشار", onClick: () => commentAction("تأیید و انتشار سند", `/documents/${d.id}/approve`, refresh) });
-      list.push({ key: "reject", label: "رد", danger: true, onClick: () => commentAction("رد سند", `/documents/${d.id}/reject`, refresh, true) });
+      list.push({ key: "approve", label: "تأیید و انتشار", onClick: () => commentAction("تأیید و انتشار سند", `/documents/${d.id}/approve`, refresh, { versionId: d.visibleVersionId }) });
+      list.push({ key: "reject", label: "رد", danger: true, onClick: () => commentAction("رد سند", `/documents/${d.id}/reject`, refresh, { required: true, versionId: d.visibleVersionId }) });
     }
     if (can(p, "delete")) {
       list.push({ type: "divider" });

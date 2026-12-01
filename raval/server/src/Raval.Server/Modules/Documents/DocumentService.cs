@@ -24,7 +24,8 @@ public sealed record UploadItem(string Name, string Outcome, Guid? DocumentId = 
 
 public sealed record DocumentUpdate(string? Name, string? Title, JsonObject? Metadata, List<string>? Tags);
 public sealed record MoveRequest(Guid? FolderId);
-public sealed record CommentRequest(string? Comment);
+/// <summary>Submit / approve / reject: a comment and the version the person reviewed (the current one when they acted).</summary>
+public sealed record CommentRequest(string? Comment, Guid? VersionId = null);
 public sealed record ListQuery(Guid? FolderId, bool Recursive = false, string? Q = null, string? Tags = null, string? Status = null, string? Filter = null,
     string? Sort = null, bool Desc = false, int Page = 1, int PageSize = 50);
 
@@ -378,15 +379,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     // ------------------------------------------------------------------------------------------ content approval
 
     /// <summary>Publish the current draft: a minor version becomes the next major; with content approval it waits for
-    /// an approver, otherwise readers see it at once.</summary>
-    public async Task Submit(UserContext who, Guid documentId, string? comment, CancellationToken ct = default)
+    /// an approver, otherwise readers see it at once. <paramref name="versionId"/> is the version the person looked at:
+    /// a newer one saved meanwhile is not published in its place.</summary>
+    public async Task Submit(UserContext who, Guid documentId, Guid? versionId, string? comment, CancellationToken ct = default)
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct);
+        var reviewed = ReviewedVersion(versionId);
         var s = lib.Parsed;
         await db.Tx(async (c, tx) =>
         {
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
+            SameVersion(d, reviewed);
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, s, who, ct);
             if (d.Status is DocStatus.Published or DocStatus.Pending) throw ApiException.BadRequest(d.Status == DocStatus.Pending ? "سند در انتظار تأیید است." : "سند منتشر شده است.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
@@ -404,14 +408,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         }, ct);
     }
 
-    public async Task Approve(UserContext who, Guid documentId, bool approve, string? comment, CancellationToken ct = default)
+    /// <summary>Approves (publishes) or rejects the pending version <paramref name="versionId"/>, the one the approver
+    /// reviewed: if another version became current meanwhile, nothing is decided (409).</summary>
+    public async Task Approve(UserContext who, Guid documentId, bool approve, Guid? versionId, string? comment, CancellationToken ct = default)
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.ApproveItems, ct, "دسترسی «تأیید محتوا» را ندارید.");
+        var reviewed = ReviewedVersion(versionId);
         if (!approve && string.IsNullOrWhiteSpace(comment)) throw ApiException.Validation(new Dictionary<string, string[]> { ["comment"] = ["دلیل رد را بنویسید."] });
         await db.Tx(async (c, tx) =>
         {
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
+            SameVersion(d, reviewed);
             if (d.Status != DocStatus.Pending) throw ApiException.BadRequest("این سند در انتظار تأیید نیست.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
             if (cur.CreatedBy == who.User?.Id && (await settings.Get<SecuritySettings>(ct)).MakerChecker)
@@ -432,6 +440,16 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             await audit.Write(who, approve ? "documents.approved" : "documents.rejected", "document", documentId.ToString(),
                 new { version = cur.Label, comment }, lib.WorkspaceId, tx, ct);
         }, ct);
+    }
+
+    private static Guid ReviewedVersion(Guid? versionId) =>
+        versionId ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["versionId"] = ["نسخه‌ای را که بررسی کردید مشخص کنید."] });
+
+    /// <summary>Inside the locked transaction: the version acted on is still the current one.</summary>
+    private static void SameVersion(DocumentRow d, Guid reviewed)
+    {
+        if (d.CurrentVersionId != reviewed)
+            throw ApiException.Conflict("پس از باز کردن شما نسخهٔ تازه‌ای از این سند ثبت شده است؛ نسخهٔ تازه را ببینید و دوباره تصمیم بگیرید.", "version_changed");
     }
 
     // ------------------------------------------------------------------------------------------ metadata, move, delete

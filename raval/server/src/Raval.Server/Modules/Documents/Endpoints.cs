@@ -253,19 +253,19 @@ internal static class DocumentEndpoints
 
         g.MapPost("/{id:guid}/submit", async (Guid id, CommentRequest req, UserContext who, DocumentService documents, CancellationToken ct) =>
         {
-            await documents.Submit(who, id, req.Comment, ct);
+            await documents.Submit(who, id, req.VersionId, req.Comment, ct);
             return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/approve", async (Guid id, CommentRequest req, UserContext who, DocumentService documents, CancellationToken ct) =>
         {
-            await documents.Approve(who, id, true, req.Comment, ct);
+            await documents.Approve(who, id, true, req.VersionId, req.Comment, ct);
             return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/reject", async (Guid id, CommentRequest req, UserContext who, DocumentService documents, CancellationToken ct) =>
         {
-            await documents.Approve(who, id, false, req.Comment, ct);
+            await documents.Approve(who, id, false, req.VersionId, req.Comment, ct);
             return Results.Ok(new { ok = true });
         });
 

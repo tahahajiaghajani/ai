@@ -142,14 +142,14 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Null(d["checkedOutBy"]);
 
         // publish → 1.0 waiting for approval
-        await author.PostJson($"/api/documents/{doc}/submit", new { comment = "لطفاً بررسی شود" });
+        await author.PostJson($"/api/documents/{doc}/submit", new { versionId = await CurrentVersion(author, doc), comment = "لطفاً بررسی شود" });
         d = await author.GetJson($"/api/documents/{doc}");
         Assert.Equal("pending_approval", d["status"].S());
         Assert.Equal("1.0", d["versionLabel"].S());
         Assert.Equal(404, (int)(await reader.GetAsync($"/api/documents/{doc}")).StatusCode);
-        Assert.Equal(403, (int)(await author.PostAsJsonAsync($"/api/documents/{doc}/approve", new { comment = "" })).StatusCode);
+        Assert.Equal(403, (int)(await author.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = await CurrentVersion(author, doc), comment = "" })).StatusCode);
 
-        await approver.PostJson($"/api/documents/{doc}/approve", new { comment = "تأیید شد" });
+        await approver.PostJson($"/api/documents/{doc}/approve", new { versionId = await CurrentVersion(approver, doc), comment = "تأیید شد" });
         var r = await reader.GetJson($"/api/documents/{doc}");
         Assert.Equal("1.0", r["versionLabel"].S());
         Assert.Equal("published", r["status"].S());
@@ -173,9 +173,9 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(404, (int)(await reader.GetAsync($"/api/documents/{doc}/preview?versionId={draftId}")).StatusCode);
 
         // reject (with a reason), restore an old version, delete a version
-        await author.PostJson($"/api/documents/{doc}/submit", new { });
-        Assert.Equal(422, (int)(await approver.PostAsJsonAsync($"/api/documents/{doc}/reject", new { comment = "" })).StatusCode);
-        await approver.PostJson($"/api/documents/{doc}/reject", new { comment = "سقف با مصوبه نمی‌خواند" });
+        await author.PostJson($"/api/documents/{doc}/submit", new { versionId = await CurrentVersion(author, doc) });
+        Assert.Equal(422, (int)(await approver.PostAsJsonAsync($"/api/documents/{doc}/reject", new { versionId = await CurrentVersion(approver, doc), comment = "" })).StatusCode);
+        await approver.PostJson($"/api/documents/{doc}/reject", new { versionId = await CurrentVersion(approver, doc), comment = "سقف با مصوبه نمی‌خواند" });
         Assert.Equal("rejected", (await author.GetJson($"/api/documents/{doc}"))["status"].S());
         Assert.Equal("1.0", (await reader.GetJson($"/api/documents/{doc}"))["versionLabel"].S());
         var v01 = allVersions[2]!["id"].G();
@@ -195,7 +195,7 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         // maker-checker: an approver cannot approve their own version
         var own = await Upload(approver, lib, "own.txt", TestFiles.Utf8("متن"), query: "&publish=true");
         Assert.Equal("pending_approval", own["status"].S());
-        var denied = await approver.PostAsJsonAsync($"/api/documents/{own["documentId"].G()}/approve", new { comment = "" });
+        var denied = await approver.PostAsJsonAsync($"/api/documents/{own["documentId"].G()}/approve", new { versionId = await CurrentVersion(approver, own["documentId"].G()), comment = "" });
         Assert.Equal(403, (int)denied.StatusCode);
         Assert.Contains("چهار چشم", await denied.Content.ReadAsStringAsync());
     }

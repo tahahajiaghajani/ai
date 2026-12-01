@@ -144,7 +144,7 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
         Assert.Empty(DocumentIds(await Search(reader, "کارمزد حواله پایا")));
         Assert.Single(DocumentIds(await Search(approver, "کارمزد حواله پایا")));
 
-        await approver.PostJson($"/api/documents/{item["documentId"].G()}/approve", new { comment = "" });
+        await approver.PostJson($"/api/documents/{item["documentId"].G()}/approve", new { versionId = await CurrentVersion(approver, item["documentId"].G()), comment = "" });
         Assert.Single(DocumentIds(await Search(reader, "کارمزد حواله پایا")));
     }
 }

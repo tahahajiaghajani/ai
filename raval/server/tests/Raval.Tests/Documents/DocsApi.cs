@@ -103,6 +103,9 @@ public static class DocsApi
     public static Guid G(this JsonNode? n) => n!.GetValue<Guid>();
     public static string S(this JsonNode? n) => n!.GetValue<string>();
 
+    /// <summary>The current version of a document as its editors and approvers see it (what submit/approve/reject name).</summary>
+    public static async Task<Guid> CurrentVersion(HttpClient c, Guid documentId) => (await c.GetJson($"/api/documents/{documentId}"))["currentVersionId"].G();
+
     public static async Task<JsonNode> Search(HttpClient c, string q, string extra = "") => await c.GetJson($"/api/rag/search?q={Uri.EscapeDataString(q)}{extra}");
 
     public static List<Guid> DocumentIds(JsonNode search) => search["results"]!.AsArray().Select(r => r!["documentId"].G()).Distinct().ToList();

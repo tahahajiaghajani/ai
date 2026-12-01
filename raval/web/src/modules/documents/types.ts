@@ -76,6 +76,8 @@ export interface DocItem {
   updatedByName?: string | null;
   uniquePermissions?: boolean;
   seesCurrent?: boolean;
+  /** the version the person sees (what submit / approve / reject name) */
+  visibleVersionId?: string;
   securableId?: string | null;
 }
 
