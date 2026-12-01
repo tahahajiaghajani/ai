@@ -185,7 +185,7 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         var page = (await UploadAs(contributor, lib, "page.html", "<script src=\"/api/files/x\"></script>", "text/html"))["documentId"].G();
         var script = (await UploadAs(contributor, lib, "x.txt", "fetch('/api/securables')", "text/javascript"))["documentId"].G();
         Guid pageBlob, scriptBlob;
-        string scriptType;
+        string? scriptType;
         await using (var c = await app.Database.Db.OpenAsync())
         {
             pageBlob = await c.ExecuteScalarAsync<Guid>("select blob_id from docs.document_versions where document_id = @page", new { page });

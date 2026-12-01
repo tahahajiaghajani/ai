@@ -253,7 +253,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
     }
 
     private static string SearchAnswer(List<Source> sources) =>
-        SearchAnswer(sources.Select(x => (x.N, x.P.DisplayTitle, x.P.Page, x.P.Heading, (string?)x.P.Snippet)));
+        SearchAnswer(sources.Select(x => (x.N, (string?)x.P.DisplayTitle, x.P.Page, x.P.Heading, (string?)x.P.Snippet)));
 
     /// <summary>The answer of search mode: the passages' excerpts, numbered as their citations.</summary>
     private static string SearchAnswer(IEnumerable<(int N, string? Title, int? Page, string? Heading, string? Snippet)> passages)
