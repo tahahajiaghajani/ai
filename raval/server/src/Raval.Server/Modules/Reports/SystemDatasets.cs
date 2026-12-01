@@ -293,7 +293,7 @@ public static partial class SystemDatasets
     /// </summary>
     public static async Task<Scope> ProcessScope(ScopeContext sc, CancellationToken ct)
     {
-        if (await sc.SeesEverything(ct)) return new Scope { Predicate = "true" };
+        if (await sc.SeesEverything(ct)) return new Scope { Predicate = sc.ContainerOnly ? InstanceInherits : "true" };
         var p = await sc.Principals(ct);
         if (p is null || !p.Active) return Scope.Hidden;
         var ps = new SqlParams("sp");

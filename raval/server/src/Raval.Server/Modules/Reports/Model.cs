@@ -168,6 +168,12 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     public AccessService Access { get; } = access;
     public Db Db { get; } = db;
     public DateTime NowUtc { get; init; } = RoundToMinute(DateTime.UtcNow);
+    /// <summary>
+    /// For numbers shown to everyone who reads all of a container (daily insights, computed in the system context): only
+    /// items that follow the container's permissions count — records and cases with unique permissions of their own are
+    /// left out, since such readers may not see them.
+    /// </summary>
+    public bool ContainerOnly { get; init; }
     public bool IsSystem => Who.IsSystem;
     public Guid UserId => Who.User?.Id ?? Guid.Empty;
 

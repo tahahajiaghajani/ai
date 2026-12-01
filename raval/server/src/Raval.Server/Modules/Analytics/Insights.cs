@@ -17,9 +17,10 @@ namespace Raval.Modules.Analytics;
 public sealed record InsightDraft(string Kind, string Fingerprint, JsonObject Scope, Guid? SecurableId, string Title, string Body, JsonNode? Data, string Severity, TimeSpan ValidFor);
 
 /// <summary>
-/// Insights («بینش‌ها»): computed daily from real data by <see cref="InsightsJob"/> and read with security trimming —
-/// insights about a process need the monitor permission on it, about a form all of its records, others are for
-/// system administrators.
+/// Insights («بینش‌ها»): computed daily from real data by <see cref="InsightsJob"/> over the items that follow their
+/// container's permissions, and read with security trimming — insights about a process need the monitor permission
+/// on all of its cases, about a form the reading of all of its records (not narrowed to one's own by «own items»),
+/// others are for system administrators.
 /// </summary>
 public sealed class InsightStore(Db db, AccessService access)
 {
@@ -51,9 +52,18 @@ public sealed class InsightStore(Db db, AccessService access)
         return s.Type switch
         {
             "process" => (await access.Rows(who, sid, Perm.MonitorInstances, ct)).All,
-            "form" => (await access.Rows(who, sid, Perm.ViewItems, ct)).All,
+            "form" => (await access.Rows(who, sid, Perm.ViewItems, ct)).All && !await OwnItemsOnly(who, sid, ct),
             _ => (await access.Effective(who, sid, ct)).Has(Perm.ViewReports),
         };
+    }
+
+    /// <summary>The form's «own items» reading setting narrows the person to their own records (designers excepted),
+    /// as the forms module's record rule does.</summary>
+    private async Task<bool> OwnItemsOnly(UserContext who, Guid formSecurable, CancellationToken ct)
+    {
+        var read = await db.Scalar<string?>("select settings->'itemLevel'->>'read' from forms.forms where securable_id = @formSecurable and deleted_at is null",
+            new { formSecurable }, ct);
+        return read == "own" && !(await access.Effective(who, formSecurable, ct)).Has(Perm.ManageLists);
     }
 
     public async Task<List<JsonObject>> Read(UserContext who, int limit, Guid? processId, string? kind, CancellationToken ct)
@@ -120,7 +130,8 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
 
     public async Task<List<InsightDraft>> Generate(CancellationToken ct)
     {
-        var sc = engine.Context(UserContext.System());
+        // insights are read by everyone who reads all of the process or form (InsightStore.CanRead): count only what they all see
+        var sc = engine.Context(UserContext.System(), containerOnly: true);
         var drafts = new List<InsightDraft>();
         var processes = await db.Query<ProcessRow>("""
             select p.id, p.key, p.name, p.securable_id, p.current_version from bpm.processes p

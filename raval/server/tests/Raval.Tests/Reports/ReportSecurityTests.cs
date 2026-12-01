@@ -463,4 +463,55 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'dashboard.exported' and object_id = @dashboard and actor_id = @user",
             new { dashboard, user = S.TehranReader }));
     }
+
+    private async Task GenerateInsights()
+    {
+        using var scope = fx.App.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<Raval.Modules.Analytics.InsightsJob>().Handle(new Raval.Core.Jobs.JobContext
+        {
+            Id = Guid.NewGuid(), Kind = Raval.Modules.Analytics.InsightsJob.KindName, Lane = Raval.Core.Jobs.Lanes.Reports, Payload = new JsonObject { ["force"] = true },
+            Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+    }
+
+    private async Task<List<JsonNode>> Insights(string username, string kind) =>
+        (await (await fx.Client(username)).GetJson($"/api/analytics/insights?kind={kind}&limit=200")).AsArray().Select(x => x!).ToList();
+
+    [DbFact]
+    public async Task InsightsCountOnlyWhatTheirReadersSee()
+    {
+        // a form whose staff read only their own records; yesterday a burst of records, some of them with unique permissions
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        var (form, _) = await NewForm("rpt-complaint", BranchSchema, JsonNode.Parse("""{"itemLevel":{"read":"own"}}""")!.AsObject(),
+            (S.Clerk1, contribute, null), (S.Clerk2, contribute, null), (S.Manager, BuiltinLevels.Design.Id, null));
+        var today = Periods.Utc(Periods.LocalToday(DateTime.UtcNow));
+        await Db.Exec("""
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+            select gen_random_uuid(), @form, 1, 'D-' || d, '{"branch":"tehran"}'::jsonb, 'submitted', @clerk1, @clerk1, @today - make_interval(days => d) + interval '12 hours', now()
+            from generate_series(2, 61) d;
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+            select gen_random_uuid(), @form, 1, 'Y-' || n, '{"branch":"isfahan"}'::jsonb, 'submitted', @clerk2, @clerk2, @today - interval '12 hours', now()
+            from generate_series(1, 30) n;
+            -- ten of yesterday's records carry their own permissions (only the manager reads them)
+            with picked as (select id from forms.records where form_id = @form and number like 'Y-%' order by number limit 10),
+                 sec as (insert into iam.securables (id, type, parent_id, acl_id, inherits, workspace_id, title)
+                         select p.id, 'record', @formSec, p.id, false, @ws, 'r' from picked p returning id)
+            update forms.records r set securable_id = r.id from sec where sec.id = r.id;
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id)
+            select gen_random_uuid(), r.id, 'user', @manager, @level from forms.records r where r.form_id = @form and r.securable_id is not null;
+            """, new { form, today, clerk1 = S.Clerk1, clerk2 = S.Clerk2, manager = S.Manager, level = BuiltinLevels.ReadLevel.Id,
+                   formSec = await Db.Scalar<Guid>("select securable_id from forms.forms where id = @form", new { form }), ws = S.Workspace });
+        Fresh();
+        await GenerateInsights();
+        var dataset = FormDatasets.KeyOf("rpt-complaint");
+        bool Of(JsonNode i) => i["scope"]?["dataset"]?.ToString() == dataset;
+
+        // the burst is counted over the records every reader of the whole form sees: not the ten with their own permissions
+        var forManager = (await Insights("rpt_manager", "anomaly")).Where(Of).ToList();
+        var burst = Assert.Single(forManager);
+        Assert.Equal(20, burst["data"]!["value"]!.GetValue<double>());
+        // staff who read only their own records do not get the form-wide numbers
+        Assert.DoesNotContain(await Insights("rpt_clerk2", "anomaly"), Of);
+        Assert.DoesNotContain(await Insights("rpt_clerk1", "anomaly"), Of);
+    }
 }

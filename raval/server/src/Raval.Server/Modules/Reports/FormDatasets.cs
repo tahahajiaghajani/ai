@@ -232,7 +232,8 @@ public static class FormDatasets
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
         var hidden = (await new RecordSecurity(sc.Db, sc.Access).FieldAccess(sc.Who, schema, ct))
             .Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
-        if (await sc.SeesEverything(ct)) return new Scope { Predicate = basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden };
+        if (await sc.SeesEverything(ct))
+            return new Scope { Predicate = sc.ContainerOnly ? $"{basePredicate} and {RecordInherits}" : basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden };
         var p = await sc.Principals(ct);
         if (p is null || !p.Active) return Scope.Hidden;
         var eff = await sc.Effective(form.SecurableId, ct);
