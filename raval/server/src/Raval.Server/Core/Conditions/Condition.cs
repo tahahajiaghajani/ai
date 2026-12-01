@@ -207,19 +207,34 @@ public static class ConditionEvaluator
         return Jalali.TryParse(s, out var j) ? j : null;
     }
 
+    /// <summary>
+    /// Equality as <see cref="ConditionSql"/> and web/src/lib/conditions.ts see it: a missing or blank value equals only
+    /// another one (SQL turns eq/ne with a blank side into empty/notEmpty); a number equals a number or text of that number;
+    /// two texts are equal as normalised text, as a text column compares (09121234567 is not 9121234567, 1,500 not 1500).
+    /// </summary>
     private static bool EqualsLoose(JsonNode? a, JsonNode? b)
     {
-        if (a is null || b is null) return IsBlank(a) && IsBlank(b);
-        if (Num(a) is { } x && Num(b) is { } y && a is JsonValue && b is JsonValue && !IsBoolean(a) && !IsBoolean(b)) return x == y;
+        if (IsBlank(a) || IsBlank(b)) return IsBlank(a) && IsBlank(b);
+        if ((IsNumber(a) || IsNumber(b)) && Num(a) is { } x && Num(b) is { } y && a is JsonValue && b is JsonValue && !IsBoolean(a!) && !IsBoolean(b!))
+            return x == y;
         return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
     }
 
     private static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
 
+    private static bool IsNumber(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.Number;
+
+    private static readonly System.Text.RegularExpressions.Regex IsoDay = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>A value written as an ISO date or instant (2025-10-07, 2025-10-07T10:00:00Z), as date fields store them.</summary>
+    private static bool IsIsoDate(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.String && IsoDay.IsMatch(v.GetValue<string>());
+
+    /// <summary>Ordering: numbers (or text of numbers) as numbers, ISO dates as instants, other text by code points — as a
+    /// text column orders in SQL and as web/src/lib/conditions.ts does (1404/7/5 or 10/2/2025 in a text field are text).</summary>
     private static int Compare(JsonNode? a, JsonNode? b)
     {
         if (Num(a) is { } x && Num(b) is { } y) return x.CompareTo(y);
-        if (AsDate(a) is { } d1 && AsDate(b) is { } d2) return d1.CompareTo(d2);
+        if (IsIsoDate(a) && IsIsoDate(b) && AsDate(a) is { } d1 && AsDate(b) is { } d2) return d1.CompareTo(d2);
         return string.CompareOrdinal(Norm(a), Norm(b));
     }
 }
@@ -292,17 +307,18 @@ public sealed class ConditionSql
 
         switch (op)
         {
+            // text of spaces only is empty, as the evaluator's IsBlank reads it
             case "empty":
                 return kind switch
                 {
-                    FieldKind.Text => $"coalesce({col}, '') = ''",
+                    FieldKind.Text => $"(coalesce({col}::text ~ '[^[:space:]]', false) is not true)",
                     FieldKind.TextArray or FieldKind.UuidArray => $"coalesce(cardinality({col}), 0) = 0",
                     _ => $"{col} is null",
                 };
             case "notEmpty":
                 return kind switch
                 {
-                    FieldKind.Text => $"coalesce({col}, '') <> ''",
+                    FieldKind.Text => $"coalesce({col}::text ~ '[^[:space:]]', false)",
                     FieldKind.TextArray or FieldKind.UuidArray => $"coalesce(cardinality({col}), 0) > 0",
                     _ => $"{col} is not null",
                 };

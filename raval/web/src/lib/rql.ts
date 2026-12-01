@@ -1049,7 +1049,8 @@ class Parser {
           const l = leaf(f.key, kind, core);
           return op === "~" ? l : notOf(l);
         }
-        if (s.length === 0) {
+        // a text of spaces only is no value: = « » is IS EMPTY (the way SQL reads a blank value), never a literal
+        if (trimSpace(s).length === 0) {
           if (op === "=") return bare(f.key, "empty");
           if (op === "!=") return bare(f.key, "notEmpty");
           return this.err(M.emptyText, v.start, v.end);

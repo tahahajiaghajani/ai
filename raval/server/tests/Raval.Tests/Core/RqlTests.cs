@@ -280,7 +280,10 @@ public class RqlTests(TestDb db) : IClassFixture<TestDb>
         };
     }
 
-    private static List<JsonObject> Records() => File.Value["records"]!.AsArray().Select(r => (JsonObject)r!.DeepClone()).ToList();
+    /// <summary>The records a case is matched against: its own set (recordSets) or the file's.</summary>
+    private static List<JsonObject> Records(JsonObject c) =>
+        (c["records"] is { } set ? File.Value["recordSets"]![set.GetValue<string>()]! : File.Value["records"]!).AsArray()
+        .Select(r => (JsonObject)r!.DeepClone()).ToList();
 
     /// <summary>A record's value as RecordSecurity.FieldSql reads it: principals by id, lookups by value, system columns as they are.</summary>
     private static JsonNode? Value(JsonObject record, string key)
@@ -310,7 +313,7 @@ public class RqlTests(TestDb db) : IClassFixture<TestDb>
         var c = Case(name);
         var cond = ParseCase(c).Condition;
         var ctx = Context(c);
-        var got = Records().Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(cond, k => Value(x.r, k), ctx)).Select(x => x.i).ToList();
+        var got = Records(c).Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(cond, k => Value(x.r, k), ctx)).Select(x => x.i).ToList();
         Assert.Equal(c["matches"]!.AsArray().Select(x => x!.GetValue<int>()).ToList(), got);
     }
 
@@ -323,7 +326,7 @@ public class RqlTests(TestDb db) : IClassFixture<TestDb>
         var cond = ParseCase(c).Condition;
         var args = new DynamicParameters();
         var where = new ConditionSql(Column, Context(c), args).Compile(cond);
-        args.Add("rows", Records().Select(r => r.ToJsonString()).ToArray());
+        args.Add("rows", Records(c).Select(r => r.ToJsonString()).ToArray());
         await using var conn = await db.Db.OpenAsync();
         var got = (await conn.QueryAsync<int>($"select (t.i - 1)::int from unnest(@rows::jsonb[]) with ordinality as t(data, i) where {where} order by 1", args)).ToList();
         Assert.Equal(c["matches"]!.AsArray().Select(x => x!.GetValue<int>()).ToList(), got);

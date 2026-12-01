@@ -1375,7 +1375,8 @@ public static class Rql
                         var leaf = Leaf(f.Key, kind, core);
                         return op == "~" ? leaf : NotOf(leaf);
                     }
-                    if (s.Length == 0)
+                    // a text of spaces only is no value: = « » is IS EMPTY (the way SQL reads a blank value), never a literal
+                    if (TrimSpace(s).Length == 0)
                     {
                         if (op == "=") return Bare(f.Key, "empty");
                         if (op == "!=") return Bare(f.Key, "notEmpty");

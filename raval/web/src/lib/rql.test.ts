@@ -25,6 +25,8 @@ interface Case {
   parity?: boolean;
   formatCondition?: Condition;
   formatSort?: RqlSort[];
+  /** the name of its own record set (recordSets), else the file's records */
+  records?: string;
 }
 
 // the test file's own location when it is a file: URL, else the project folder vitest runs in (raval/web)
@@ -35,6 +37,7 @@ const file = JSON.parse(readFileSync(where, "utf8")) as {
   context: { userId: string; username: string; orgUnitId: string; groups: string[]; attributes: Record<string, unknown> };
   fieldSets: Record<string, RqlField[]>;
   records: Record<string, any>[];
+  recordSets: Record<string, Record<string, any>[]>;
   cases: Case[];
 };
 
@@ -137,7 +140,8 @@ describe("compiled conditions in the browser evaluator", () => {
     const condition = parse(c.text!, loan, { now: nowOf(c) }).condition;
     if (!refs(condition).every(known)) continue;
     it(c.name, () => {
-      const got = file.records.map((r, i) => (evaluate(condition, (k) => value(r, k), { ...ctx, now: nowOf(c) }) ? i : -1)).filter((i) => i >= 0);
+      const records = c.records ? file.recordSets[c.records] : file.records;
+      const got = records.map((r, i) => (evaluate(condition, (k) => value(r, k), { ...ctx, now: nowOf(c) }) ? i : -1)).filter((i) => i >= 0);
       expect(got).toEqual(c.matches);
     });
   }

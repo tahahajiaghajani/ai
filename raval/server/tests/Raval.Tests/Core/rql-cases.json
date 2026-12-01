@@ -169,6 +169,15 @@
       "$updatedBy": "22222222-2222-2222-2222-222222222222"
     }
   ],
+  "recordSets": {
+    "texts": [
+      {"fullName": "", "nationalCode": "0012345679"},
+      {"fullName": "  ", "nationalCode": "1,500"},
+      {"fullName": "علی", "nationalCode": "1404/7/5"},
+      {"fullName": "مریم", "nationalCode": "10/2/2025"},
+      {"nationalCode": "12345679"}
+    ]
+  },
   "cases": [
     {
       "name": "acceptance: Persian keywords, labels, option labels, thousands separators",
@@ -1737,6 +1746,61 @@
         {"message": "فیلد «İ» شناخته نیست؛ منظورتان «در» است؟", "start": 4, "end": 5},
         {"message": "پس از «İ» عملگر لازم است (مثل = یا > یا IN).", "start": 5, "end": 5}
       ]
+    },
+    {
+      "name": "texts: a text of spaces only is IS EMPTY",
+      "records": "texts",
+      "text": "fullName = « »",
+      "condition": {"field": "fullName", "op": "empty"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» IS EMPTY",
+      "formatFa": "«نام و نام خانوادگی» خالی است",
+      "matches": [0, 1, 4]
+    },
+    {
+      "name": "texts: != a text of spaces only is IS NOT EMPTY",
+      "records": "texts",
+      "text": "fullName != \" \"",
+      "condition": {"field": "fullName", "op": "notEmpty"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» IS NOT EMPTY",
+      "formatFa": "«نام و نام خانوادگی» خالی نیست",
+      "matches": [2, 3]
+    },
+    {
+      "name": "texts: a text field holding digits compares as text (leading zeros count)",
+      "records": "texts",
+      "text": "nationalCode = 12345679",
+      "condition": {"field": "nationalCode", "op": "eq", "value": "12345679"},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» = «12345679»",
+      "formatFa": "«کد ملی» = «12345679»",
+      "matches": [4]
+    },
+    {
+      "name": "texts: 1,500 in a text field is not 1500",
+      "records": "texts",
+      "text": "nationalCode = 1500 OR nationalCode IN (1500, 7)",
+      "condition": {"any": [{"field": "nationalCode", "op": "eq", "value": "1500"}, {"field": "nationalCode", "op": "in", "value": ["1500", "7"]}]},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» = «1500» OR «کد ملی» IN («1500», «7»)",
+      "formatFa": "«کد ملی» = «1500» یا «کد ملی» در («1500»، «7»)",
+      "matches": []
+    },
+    {
+      "name": "texts: dates written in a text field order as text",
+      "records": "texts",
+      "text": "nationalCode < «1404/07/15» OR nationalCode > «9/30/2025»",
+      "condition": {"any": [{"field": "nationalCode", "op": "lt", "value": "1404/07/15"}, {"field": "nationalCode", "op": "gt", "value": "9/30/2025"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» < «1404/07/15» OR «کد ملی» > «9/30/2025»",
+      "formatFa": "«کد ملی» < «1404/07/15» یا «کد ملی» > «9/30/2025»",
+      "matches": [0, 1, 3, 4]
     },
     {
       "name": "error: a number beyond a decimal",
