@@ -3,12 +3,14 @@
 import { api } from "@/app/api";
 import type { MentionPerson } from "./mentions";
 
-export type WatchReason = "manual" | "commenter" | "responsible" | "creator" | "owner";
+/** former: was in a «مسئول» field and has since been taken out of it (told only to people who may read the history) */
+export type WatchReason = "manual" | "commenter" | "responsible" | "former" | "creator" | "owner";
 
 export const WATCH_REASON_LABELS: Record<WatchReason, string> = {
   manual: "دنبال‌کننده",
   commenter: "نظر داده",
   responsible: "مسئول",
+  former: "پیش‌تر مسئول",
   creator: "ثبت‌کننده",
   owner: "مالک",
 };

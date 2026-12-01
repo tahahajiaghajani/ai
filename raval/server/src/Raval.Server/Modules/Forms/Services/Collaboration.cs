@@ -86,7 +86,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
 
     // ================================================================== watchers
 
-    public const string Manual = "manual", Commenter = "commenter", Responsible = "responsible", Creator = "creator", Owner = "owner";
+    public const string Manual = "manual", Commenter = "commenter", Responsible = "responsible", Creator = "creator", Owner = "owner",
+        Former = "former";
 
     public sealed record Watcher(Guid Id, string Name, List<(string Reason, string? Field)> Reasons);
 
@@ -117,8 +118,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     };
 
     /// <summary>
-    /// Who watches the record and why: explicit choices, the creator, the owner and the people now in «مسئول» fields,
-    /// minus whoever unwatched; active people only (at most <paramref name="max"/>, by name).
+    /// Who watches the record and why: explicit choices, the creator, the owner and the people now in «مسئول» fields
+    /// (people once put into one and since taken out watch on as former assignees), minus whoever unwatched; active
+    /// people only (at most <paramref name="max"/>, by name).
     /// </summary>
     private async Task<List<Watcher>> EffectiveWatchers(NpgsqlTransaction? tx, RecordRow row, ParsedSchema schema, ParsedSchema current, int max, CancellationToken ct)
     {
@@ -132,12 +134,17 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             if (!reasons.TryGetValue(user, out var list)) reasons[user] = list = [];
             if (!list.Contains((reason, field))) list.Add((reason, field));
         }
+        var inFields = ResponsibleFields(schema, current).ToDictionary(f => f.Key, f => UserIds(row.Data[f.Key]).ToHashSet(), StringComparer.Ordinal);
         foreach (var w in explicitRows.Where(w => w.Watching))
-            Add(w.UserId, w.Reason == "assignee" ? Responsible : w.Reason is Commenter ? Commenter : Manual, w.Reason == "assignee" ? w.FieldKey : null);
+        {
+            if (w.Reason != "assignee") Add(w.UserId, w.Reason is Commenter ? Commenter : Manual, null);
+            // «مسئول» while they are in the field (below), a former assignee once taken out of it
+            else if (w.FieldKey is null || !inFields.TryGetValue(w.FieldKey, out var now) || !now.Contains(w.UserId)) Add(w.UserId, Former, w.FieldKey);
+        }
         if (row.CreatedBy is { } creator) Add(creator, Creator, null);
         if (row.OwnerId is { } owner) Add(owner, Owner, null);
-        foreach (var f in ResponsibleFields(schema, current))
-            foreach (var u in UserIds(row.Data[f.Key])) Add(u, Responsible, f.Key);
+        foreach (var (key, users) in inFields)
+            foreach (var u in users) Add(u, Responsible, key);
         foreach (var w in explicitRows.Where(w => !w.Watching)) reasons.Remove(w.UserId);
         if (reasons.Count == 0) return [];
         const string people = """
@@ -157,34 +164,54 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                && (canSensitive || (schema.Field(key)?.Sensitive != true && current.Field(key)?.Sensitive != true));
 
     /// <summary>
+    /// What a person may know of why others watch a record: who is in a «مسئول» field whose value they see, who was in
+    /// one before (the record's history: ViewVersions, or owning the record), and who chose to watch (colleagues at all:
+    /// ViewDirectory). <see cref="Shown"/> gives a watcher's reasons as far as the person may know them.
+    /// </summary>
+    private sealed record Knowledge(Guid? Me, Func<string, bool> Visible, bool History, bool Directory)
+    {
+        public List<string> Shown(Watcher w) => w.Reasons.Select(r => r.Reason switch
+        {
+            Responsible => r.Field is null || Visible(r.Field) ? Responsible : null,
+            // having been in a «مسئول» field is a past value of it: said to those who may read the history (and see the
+            // field); to anyone else it is a choice to watch like any other
+            Former => History && r.Field is not null && Visible(r.Field) ? Former : Directory || w.Id == Me ? Manual : null,
+            // one's own choice to watch is no secret to oneself
+            Manual => Directory || w.Id == Me ? Manual : null,
+            _ => r.Reason,
+        }).OfType<string>().Distinct().ToList();
+    }
+
+    private async Task<Knowledge> KnowledgeOf(UserContext who, FormRow form, RecordRow row, ParsedSchema schema, ParsedSchema current, CancellationToken ct)
+    {
+        var me = who.User?.Id;
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        var visible = FieldVisible(schema, current, who.IsSystem || perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct));
+        return new Knowledge(me, visible, who.IsSystem || perms.Has(Perm.ViewVersions) || (me is not null && row.OwnerId == me),
+            (await access.Global(who, ct)).Has(Perm.ViewDirectory));
+    }
+
+    /// <summary>
     /// The watchers of a record, for its page: the person's own state, and every watcher who can still read the record,
-    /// with the reasons the person may know — being in a «مسئول» field whose value is hidden or masked for them is not
-    /// shown (nor a watcher whose only reason that is), so the list never reveals such a value; people who only chose
-    /// to watch are named to those who may browse colleagues (ViewDirectory), everyone else in the list is on the page
-    /// anyway (writer, owner, commenters, people in visible fields).
+    /// with the reasons the person may know (<see cref="Knowledge"/>) — being in a «مسئول» field whose value is hidden or
+    /// masked for them is not shown (nor a watcher whose only reason that is), so the list never reveals such a value,
+    /// nor having been in one to those who may not read the history; people who only chose to watch are named to those
+    /// who may browse colleagues (ViewDirectory), everyone else in the list is on the page anyway (writer, owner,
+    /// commenters, people in visible fields).
     /// </summary>
     public async Task<JsonObject> Watchers(UserContext who, FormRow form, Guid recordId, CancellationToken ct)
     {
         var me = who.Require().Id;
         var (row, schema, _) = await records.Readable(who, form, recordId, includeDeleted: true, ct);
         var current = (await forms.Current(form, ct)).Parsed;
-        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        var visible = FieldVisible(schema, current, who.IsSystem || perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct));
-        var directory = (await access.Global(who, ct)).Has(Perm.ViewDirectory);
-        bool Known((string Reason, string? Field) r) => r.Reason switch
-        {
-            Responsible => r.Field is null || visible(r.Field),
-            Manual => directory,
-            _ => true,
-        };
+        var knowledge = await KnowledgeOf(who, form, row, schema, current, ct);
         var deleted = row.DeletedAt is not null;
         var list = new JsonArray();
         var mine = new JsonArray();
         var watching = false;
         foreach (var w in await EffectiveWatchers(null, row, schema, current, MaxListed, ct))
         {
-            // one's own choice to watch is no secret to oneself
-            var shown = w.Reasons.Where(r => Known(r) || (w.Id == me && r.Reason == Manual)).Select(r => r.Reason).Distinct().ToList();
+            var shown = knowledge.Shown(w);
             if (w.Id == me)
             {
                 watching = true;

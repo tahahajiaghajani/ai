@@ -325,6 +325,39 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task PeopleTakenOutOfAResponsibleFieldAreNoLongerCalledResponsible()
+    {
+        var s = await Init();
+        var rid = await Loan(s, "شرکت جانشین", reviewer: s.Rev1Id);
+        await Edit(s, s.Admin, rid, new { reviewer = User(s.Rev2Id) });
+        await SendDue();
+        JsonNode? Listed(JsonNode w, Guid id) => w["watchers"]!.AsArray().FirstOrDefault(x => x!["userId"]!.GetValue<string>() == id.ToString());
+        string[] Reasons(JsonNode? x) => x?["reasons"]!.AsArray().Select(r => r!.GetValue<string>()).ToArray() ?? [];
+
+        // the field holds the second reviewer only; the view-only person may not read who held it before
+        Assert.Equal(s.Rev2Id.ToString(), (await s.ViewOnly.GetJson(Url(s, rid)))["record"]!["data"]!["reviewer"]!["id"]!.GetValue<string>());
+        Assert.Equal(403, await s.ViewOnly.GetAsync(Url(s, rid, "/history")).Status());
+        var viewOnly = await s.ViewOnly.GetJson(Url(s, rid, "/watchers"));
+        Assert.Equal(["responsible"], Reasons(Listed(viewOnly, s.Rev2Id)));
+        // the first reviewer still watches: to them it is a watcher like any other, neither «مسئول» nor «پیش‌تر مسئول»
+        Assert.Equal(["manual"], Reasons(Listed(viewOnly, s.Rev1Id)));
+
+        // someone who reads the history is told why they still watch
+        var reader = await s.Reader.GetJson(Url(s, rid, "/watchers"));
+        Assert.Equal(["former"], Reasons(Listed(reader, s.Rev1Id)));
+        Assert.Equal(["responsible"], Reasons(Listed(reader, s.Rev2Id)));
+        var rev1 = await app.Login("co_rev1");
+        var theirs = await rev1.GetJson(Url(s, rid, "/watchers"));
+        Assert.True(theirs["watching"]!.GetValue<bool>());
+        Assert.Equal(["former"], theirs["reasons"]!.AsArray().Select(r => r!.GetValue<string>()).ToArray());
+
+        // put back into the field, they are «مسئول» again
+        await Edit(s, s.Admin, rid, new { reviewer = User(s.Rev1Id) });
+        await SendDue();
+        Assert.Equal(["responsible"], Reasons(Listed(await s.ViewOnly.GetJson(Url(s, rid, "/watchers")), s.Rev1Id)));
+    }
+
+    [DbFact]
     public async Task PeopleAssignedAfterTheyUnwatchedWatchAgainUntilTheyUnwatchOnceMore()
     {
         var s = await Init();
