@@ -1514,6 +1514,63 @@
       "errors": [{"message": "تاریخ «1503/12/30» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.", "start": 10, "end": 20}]
     },
     {
+      "name": "a day of a date-time field in a summer of daylight saving before 1401 (+04:30)",
+      "text": "signedAt = 1400/03/12",
+      "condition": {"all": [{"field": "signedAt", "op": "gte", "value": "2021-06-01T19:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2021-06-02T19:30:00Z"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1400/03/12 AND «زمان امضا» < 1400/03/13",
+      "formatFa": "«زمان امضا» >= 1400/03/12 و «زمان امضا» < 1400/03/13"
+    },
+    {
+      "name": "the day whose midnight the clocks skipped (1400/01/02) and the day an hour longer (1400/06/30)",
+      "text": "signedAt = 1400/01/02 OR signedAt = 1400/06/30",
+      "condition": {
+        "any": [
+          {"all": [{"field": "signedAt", "op": "gte", "value": "2021-03-21T20:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2021-03-22T19:30:00Z"}]},
+          {"all": [{"field": "signedAt", "op": "gte", "value": "2021-09-20T19:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2021-09-21T20:30:00Z"}]}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "(«زمان امضا» >= 1400/01/02 AND «زمان امضا» < 1400/01/03) OR («زمان امضا» >= 1400/06/30 AND «زمان امضا» < 1400/06/31)",
+      "formatFa": "(«زمان امضا» >= 1400/01/02 و «زمان امضا» < 1400/01/03) یا («زمان امضا» >= 1400/06/30 و «زمان امضا» < 1400/06/31)"
+    },
+    {
+      "name": "a Tehran wall-clock time in a summer before 1401",
+      "text": "signedAt >= \"1400/03/12 00:15\"",
+      "condition": {"field": "signedAt", "op": "gte", "value": "2021-06-01T19:45:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= «2021-06-01T19:45:00Z»",
+      "formatFa": "«زمان امضا» >= «2021-06-01T19:45:00Z»"
+    },
+    {
+      "name": "today() and startOfMonth(1) when now is 00:15 of a summer day before 1401",
+      "now": "2021-06-01T19:45:00Z",
+      "text": "signedAt >= today() AND dueDate = today() AND signedAt < startOfMonth(1)",
+      "condition": {
+        "all": [
+          {"field": "signedAt", "op": "gte", "value": "2021-06-01T19:30:00Z"},
+          {"field": "dueDate", "op": "eq", "value": "2021-06-02"},
+          {"field": "signedAt", "op": "lt", "value": "2021-06-21T19:30:00Z"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1400/03/12 AND سررسید = 1400/03/12 AND «زمان امضا» < 1400/04/01",
+      "formatFa": "«زمان امضا» >= 1400/03/12 و سررسید = 1400/03/12 و «زمان امضا» < 1400/04/01"
+    },
+    {
+      "name": "a day before 1314 (Tehran's local mean time, +03:26 in whole minutes)",
+      "text": "signedAt = 1250/01/01",
+      "condition": {"all": [{"field": "signedAt", "op": "gte", "value": "1871-03-20T20:34:00Z"}, {"field": "signedAt", "op": "lt", "value": "1871-03-21T20:34:00Z"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1250/01/01 AND «زمان امضا» < 1250/01/02",
+      "formatFa": "«زمان امضا» >= 1250/01/01 و «زمان امضا» < 1250/01/02"
+    },
+    {
       "name": "error: relative dates and date functions beyond the years dates may name",
       "text": "dueDate >= startOfYear(-1500) OR dueDate = endOfYear(8000) OR signedAt >= startOfMonth(99999) OR dueDate < -1500y OR signedAt >= -20000m",
       "condition": null,

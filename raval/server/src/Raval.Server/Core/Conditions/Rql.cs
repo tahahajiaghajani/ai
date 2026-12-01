@@ -73,7 +73,8 @@ public sealed class RqlFormatOptions
 /// </code>
 /// No new evaluator: the compiled condition runs through <see cref="ConditionEvaluator"/> and <see cref="ConditionSql"/>.
 /// Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (UTC+03:30).
+/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (<see cref="Jalali"/>: Asia/Tehran, +03:30
+/// and +04:30 in the summers of daylight saving before 1401).
 /// web/src/lib/rql.ts is the same parser, compiler and formatter; both pass tests/Raval.Tests/Core/rql-cases.json.
 /// Guide: docs/RQL_FA.md.
 /// </summary>
@@ -81,7 +82,6 @@ public static class Rql
 {
     public const int MaxLength = 4000;
     private const int MaxDepth = 16;
-    private const int TehranMinutes = 210;
 
     public static RqlResult Parse(string? text, IReadOnlyList<RqlField> fields, RqlOptions? options = null) =>
         new Parser(text ?? "", fields, options ?? new RqlOptions()).Run();
@@ -544,15 +544,15 @@ public static class Rql
         return null;
     }
 
-    // ================================================================== calendar (Tehran = UTC+03:30, as web/src/lib/jalali.ts)
+    // ================================================================== calendar (Tehran time as Jalali and web/src/lib/jalali.ts)
 
     private readonly record struct Day(int Y, int M, int D)
     {
         public DateTime Date => new(Y, M, D, 0, 0, 0, DateTimeKind.Utc);
         public Day Add(int days) { var x = Date.AddDays(days); return new Day(x.Year, x.Month, x.Day); }
         public string Iso => $"{Y:0000}-{M:00}-{D:00}";
-        /// <summary>Tehran midnight of this day as a UTC instant.</summary>
-        public string Start => Instant(Date.AddMinutes(-TehranMinutes));
+        /// <summary>Tehran midnight of this day as a UTC instant (01:00 on a day whose midnight the clocks skipped).</summary>
+        public string Start => Instant(Jalali.FromTehran(Date));
         public int DaysSinceSaturday => ((int)Date.DayOfWeek + 1) % 7;
     }
 
@@ -627,7 +627,7 @@ public static class Rql
 
     private static Day TodayOf(DateTime nowUtc)
     {
-        var t = DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc).AddMinutes(TehranMinutes);
+        var t = Jalali.ToTehran(nowUtc);
         return new Day(t.Year, t.Month, t.Day);
     }
 
@@ -651,7 +651,7 @@ public static class Rql
             var d = ValidDate(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value));
             int hh = int.Parse(m.Groups[4].Value), mm = int.Parse(m.Groups[5].Value), ss = m.Groups[6].Success ? int.Parse(m.Groups[6].Value) : 0;
             if (d is null || hh > 23 || mm > 59 || ss > 59) return (null, null);
-            return (null, Instant(d.Value.Date.AddHours(hh).AddMinutes(mm - TehranMinutes).AddSeconds(ss)));
+            return (null, Instant(Jalali.FromTehran(d.Value.Date.AddHours(hh).AddMinutes(mm).AddSeconds(ss))));
         }
         m = ZonedRx.Match(s);
         if (m.Success)
@@ -1733,15 +1733,17 @@ public static class Rql
             return $"{jy:0000}/{jm:00}/{jd:00}";
         }
 
-        /// <summary>An instant that is a Tehran midnight, written as that Jalali day.</summary>
+        /// <summary>An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped),
+        /// written as that Jalali day.</summary>
         private static string? MidnightDay(string s)
         {
             var (_, instant) = DateText(s);
             if (instant is null || !DateTime.TryParseExact(instant, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var utc)) return null;
-            var local = utc.AddMinutes(TehranMinutes);
-            if (local.TimeOfDay != TimeSpan.Zero) return null;
-            var (jy, jm, jd) = ToJalali(new Day(local.Year, local.Month, local.Day));
+            var local = Jalali.ToTehran(utc);
+            var day = new Day(local.Year, local.Month, local.Day);
+            if (day.Start != instant) return null;
+            var (jy, jm, jd) = ToJalali(day);
             return $"{jy:0000}/{jm:00}/{jd:00}";
         }
     }

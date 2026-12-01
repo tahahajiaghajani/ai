@@ -6,10 +6,11 @@
 //   amount > 500000000 AND status IN ("ثبت‌شده", "در حال بررسی") ORDER BY amount DESC
 //
 // Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (UTC+03:30). Guide: docs/RQL_FA.md.
+// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (Asia/Tehran: +03:30, +04:30 in the
+// summers of daylight saving before 1401). Guide: docs/RQL_FA.md.
 import type { Condition } from "./conditions";
 import { normalize } from "./persian";
-import { toGregorian, toJalaali } from "./jalali";
+import { fromTehran, tehranOffset, toGregorian, toJalaali } from "./jalali";
 
 export interface RqlOption { value: string; label: string }
 
@@ -49,7 +50,6 @@ export interface RqlFormatOptions {
 
 export const MAX_LENGTH = 4000;
 const MAX_DEPTH = 16;
-const TEHRAN_MINUTES = 210;
 const ZWNJ = String.fromCharCode(0x200c);
 const HAMZA_ABOVE = String.fromCharCode(0x0654);
 
@@ -373,7 +373,7 @@ function dateToken(s: string, i: number): Tok | null {
   return t;
 }
 
-// ================================================================== calendar (Tehran = UTC+03:30, as lib/jalali.ts)
+// ================================================================== calendar (Tehran time as lib/jalali.ts and the server's Jalali)
 
 const pad = (n: number, w = 2) => String(n).padStart(w, "0");
 const dayMs = (d: Day) => Date.UTC(d.y, d.m - 1, d.d);
@@ -382,7 +382,7 @@ const addDays = (d: Day, days: number) => fromMs(dayMs(d) + days * 86400000);
 const iso = (d: Day) => `${pad(d.y, 4)}-${pad(d.m)}-${pad(d.d)}`;
 const instant = (ms: number) => new Date(ms).toISOString().slice(0, 19) + "Z";
 /** Tehran midnight of a day as a UTC instant. */
-const dayStart = (d: Day) => instant(dayMs(d) - TEHRAN_MINUTES * 60000);
+const dayStart = (d: Day) => instant(fromTehran(dayMs(d)));
 const daysSinceSaturday = (d: Day) => (new Date(dayMs(d)).getUTCDay() + 1) % 7;
 
 function fromJalali(y: number, m: number, d: number): Day {
@@ -425,7 +425,7 @@ function validDate(y: number, m: number, d: number): Day | null {
 }
 
 function todayOf(now: Date): Day {
-  return fromMs(now.getTime() + TEHRAN_MINUTES * 60000);
+  return fromMs(now.getTime() + tehranOffset(now.getTime()) * 60000);
 }
 
 const DAY_RX = /^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})$/;
@@ -442,7 +442,7 @@ function dateText(text: string): { day: Day | null; instant: string | null } {
     const d = validDate(+m[1], +m[2], +m[3]);
     const hh = +m[4], mm = +m[5], ss = m[6] ? +m[6] : 0;
     if (!d || hh > 23 || mm > 59 || ss > 59) return { day: null, instant: null };
-    return { day: null, instant: instant(dayMs(d) + ((hh * 60 + mm - TEHRAN_MINUTES) * 60 + ss) * 1000) };
+    return { day: null, instant: instant(fromTehran(dayMs(d) + ((hh * 60 + mm) * 60 + ss) * 1000)) };
   }
   m = ZONED_RX.exec(s);
   if (m) {
@@ -1292,12 +1292,14 @@ function dayText(s: string): string | null {
   return `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}`;
 }
 
+/** An instant that starts a Tehran day (its midnight, or 01:00 on a day whose midnight the clocks skipped), as that day. */
 function midnightDay(s: string): string | null {
   const { instant: at } = dateText(s);
   if (at === null) return null;
-  const local = Date.parse(at) + TEHRAN_MINUTES * 60000;
-  if (local % 86400000 !== 0) return null;
-  const j = toJalali(fromMs(local));
+  const ms = Date.parse(at);
+  const day = fromMs(ms + tehranOffset(ms) * 60000);
+  if (dayStart(day) !== at) return null;
+  const j = toJalali(day);
   return `${pad(j.y, 4)}/${pad(j.m)}/${pad(j.d)}`;
 }
 

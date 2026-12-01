@@ -47,9 +47,39 @@ export function toGregorian(jy: number, jm: number, jd: number): { gy: number; g
 
 export const MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"];
 
-/** Tehran wall-clock parts of an instant (UTC+03:30, no DST since 1401). */
+/** Tehran's clock from the browser's own time-zone data (ICU, no network): Asia/Tehran, as the server and PostgreSQL. */
+const TEHRAN_CLOCK: Intl.DateTimeFormat | null = (() => {
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Tehran", hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+    });
+  } catch {
+    return null;
+  }
+})();
+
+/**
+ * Minutes Tehran's clock is ahead of UTC at an instant (ms): 210 (+03:30), and 270 in the summers of daylight saving before
+ * 1401. Whole minutes, as the server's TimeZoneInfo rounds them (the local mean time before 1314 is +03:26). An engine
+ * without time-zone data falls back to +03:30.
+ */
+export function tehranOffset(t: number): number {
+  if (!TEHRAN_CLOCK) return 210;
+  const p: Record<string, number> = {};
+  for (const part of TEHRAN_CLOCK.formatToParts(t)) if (part.type !== "literal") p[part.type] = Number(part.value);
+  const wall = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
+  return Math.round((wall - Math.floor(t / 1000) * 1000) / 60_000);
+}
+
+/** The instant (ms) of a Tehran wall-clock time given as if it were UTC. A time the clocks skipped (00:00–01:00 on
+ * ۲ فروردین before 1401) reads with the offset before the change, as the server's Jalali.FromTehran. */
+export function fromTehran(wall: number): number {
+  return wall - tehranOffset(wall - tehranOffset(wall) * 60_000) * 60_000;
+}
+
+/** Tehran wall-clock parts of an instant. */
 function tehran(d: Date) {
-  const t = new Date(d.getTime() + 210 * 60_000);
+  const t = new Date(d.getTime() + tehranOffset(d.getTime()) * 60_000);
   return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate(), hh: t.getUTCHours(), mm: t.getUTCMinutes() };
 }
 

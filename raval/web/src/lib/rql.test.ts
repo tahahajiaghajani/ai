@@ -9,6 +9,8 @@ import { format, parse, scan, suggest, type RqlField, type RqlSort } from "./rql
 
 interface Case {
   name: string;
+  /** its own now (e.g. in a summer of daylight saving), else the file's */
+  now?: string;
   fields?: string;
   text?: string;
   condition?: Condition | null;
@@ -38,6 +40,7 @@ const file = JSON.parse(readFileSync(where, "utf8")) as {
 
 const now = new Date(file.now);
 const fieldsOf = (c: Case) => file.fieldSets[c.fields ?? "loan"];
+const nowOf = (c: Case) => (c.now ? new Date(c.now) : now);
 const loan = file.fieldSets.loan;
 
 describe("RQL cases shared with the server (rql-cases.json)", () => {
@@ -46,7 +49,7 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
   for (const c of file.cases.filter((x) => x.text !== undefined)) {
     it(c.name, () => {
       const fields = fieldsOf(c);
-      const r = parse(c.text!, fields, { now });
+      const r = parse(c.text!, fields, { now: nowOf(c) });
       expect(r.condition).toEqual(c.condition);
       expect(r.sort).toEqual(c.sort);
       expect(r.errors).toEqual(c.errors);
@@ -60,7 +63,7 @@ describe("RQL cases shared with the server (rql-cases.json)", () => {
       // the text of a condition reads back as the same condition and sort
       for (const options of [{}, { persian: true }, { useKeys: true }]) {
         const text = format(r.condition, r.sort, fields, options);
-        const back = parse(text, fields, { now });
+        const back = parse(text, fields, { now: nowOf(c) });
         expect(back.errors).toEqual([]);
         expect(back.condition).toEqual(r.condition);
         expect(back.sort).toEqual(r.sort);
@@ -93,10 +96,10 @@ describe("compiled conditions in the browser evaluator", () => {
     return v;
   };
   for (const c of file.cases.filter((x) => x.matches !== undefined)) {
-    const condition = parse(c.text!, loan, { now }).condition;
+    const condition = parse(c.text!, loan, { now: nowOf(c) }).condition;
     if (!refs(condition).every(known)) continue;
     it(c.name, () => {
-      const got = file.records.map((r, i) => (evaluate(condition, (k) => value(r, k), ctx) ? i : -1)).filter((i) => i >= 0);
+      const got = file.records.map((r, i) => (evaluate(condition, (k) => value(r, k), { ...ctx, now: nowOf(c) }) ? i : -1)).filter((i) => i >= 0);
       expect(got).toEqual(c.matches);
     });
   }
