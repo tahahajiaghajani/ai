@@ -51,6 +51,13 @@ export interface HomeWidget {
   render: () => ReactNode;
 }
 
+/** A panel under a record's page (automation runs and buttons …); it renders nothing when it has nothing to show. */
+export interface RecordPanel {
+  key: string;
+  order?: number;
+  render: (record: { formId: string; recordId: string }) => ReactNode;
+}
+
 /**
  * A feature module of the web app. Every file src/modules/<name>/index.tsx default-exports one; they are
  * discovered with import.meta.glob, so adding a module never edits a shared file.
@@ -62,6 +69,7 @@ export interface RavalModule {
   routes?: RouteObject[];
   workspaceTabs?: WorkspaceTab[];
   homeWidgets?: HomeWidget[];
+  recordPanels?: RecordPanel[];
 }
 
 const found = import.meta.glob<{ default: RavalModule }>("../modules/*/index.tsx", { eager: true });
@@ -76,3 +84,5 @@ export const allWorkspaceTabs = (): WorkspaceTab[] =>
   modules.flatMap((m) => m.workspaceTabs ?? []).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 export const allHomeWidgets = (): HomeWidget[] =>
   modules.flatMap((m) => m.homeWidgets ?? []).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+export const allRecordPanels = (): RecordPanel[] =>
+  modules.flatMap((m) => m.recordPanels ?? []).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));

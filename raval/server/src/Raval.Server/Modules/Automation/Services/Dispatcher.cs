@@ -11,12 +11,17 @@ public sealed record DispatchResult(int History, int Comments, int Runs, bool Mo
 
 /// <summary>
 /// The outbox reader («automation.dispatch»): reads forms.record_history (bigserial) and forms.record_comments after
-/// the row-locked cursor (auto.cursor), matches enabled rules and queues their runs, all in one transaction.
+/// the cursor (auto.cursor; one dispatcher at a time by an advisory lock), matches enabled rules and queues their
+/// runs, all in one transaction.
 /// <para>History ids are handed out before the writing transaction commits, so a smaller id can appear after a
 /// bigger one. The cursor only moves over consecutive ids; a missing id (a transaction still open, or one rolled
-/// back) is waited for until every transaction that was running when the gap was first seen has finished
-/// (no transaction older than the snapshot xmax recorded then is still in progress) — after that it can never
-/// appear, and is skipped.</para>
+/// back) is waited for. Whoever took it had a transaction id before the snapshot that first saw the gap was taken
+/// (every history row follows its record write, which assigned the id, and the missing id was handed out before the
+/// next one was committed). So when the gap is first seen the dispatcher takes a transaction id of its own — after
+/// that snapshot, hence larger than any of theirs — and passes the gap only in a later snapshot in which every
+/// transaction up to that id has ended (snapshot xmin above it): the missing rows are then either visible or never
+/// coming. Transaction ids are not ordered like history ids, and a running transaction whose id is not below the
+/// snapshot's xmax is not listed in it, so neither of those can bound the wait.</para>
 /// <para>Comment ids are time-ordered uuids: comments of the last minutes are read again and the ones already
 /// handled are kept in auto.seen_comments.</para>
 /// </summary>
@@ -24,6 +29,9 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
 {
     public const int Batch = 500;
     public static readonly TimeSpan CommentWindow = TimeSpan.FromMinutes(10);
+    /// <summary>"RAVAL" + 7 (automation): one dispatcher at a time. An advisory lock takes no transaction id, unlike a
+    /// row lock on the cursor, so the dispatcher's own id is still free to be taken after the outbox snapshot.</summary>
+    private const long LockKey = 0x52_41_56_41_4C_07;
 
     private sealed class CursorRow
     {
@@ -35,9 +43,8 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
 
     private sealed class HistoryRow
     {
-        public long Xmax { get; set; }
-        /// <summary>The oldest transaction still in progress besides this one (null: none).</summary>
-        public long? Busy { get; set; }
+        /// <summary>The snapshot's xmin: every transaction below it had ended when the rows were read.</summary>
+        public long Xmin { get; set; }
         // the lateral side is all nulls when nothing is new: every column nullable
         public long? Id { get; set; }
         public Guid? RecordId { get; set; }
@@ -85,9 +92,12 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
         var s = await settings.Get<AutomationSettings>(ct);
         var result = await db.Tx(async (c, tx) =>
         {
+            // no row lock (it would take a transaction id now, before the outbox snapshot — see History)
+            if (!await c.ExecuteScalarAsync<bool>(tx.Cmd("select pg_try_advisory_xact_lock(@k)", new { k = LockKey }, ct)))
+                return new DispatchResult(0, 0, 0, false); // another dispatcher is at work
             var cursor = await c.QueryFirstOrDefaultAsync<CursorRow>(tx.Cmd(
-                "select history_id, gap_at, gap_xmax, comments_since from auto.cursor where id = 1 for update skip locked", ct: ct));
-            if (cursor is null) return new DispatchResult(0, 0, 0, false); // another dispatcher holds the cursor
+                "select history_id, gap_at, gap_xmax, comments_since from auto.cursor where id = 1", ct: ct));
+            if (cursor is null) return new DispatchResult(0, 0, 0, false);
             var rules = s.Enabled
                 ? (await c.QueryAsync<RuleInfoRow>(tx.Cmd("""
                     select id, workspace_id, form_id, trigger_type, trigger, enabled_at, owner_id, rate_limit from auto.rules
@@ -114,12 +124,10 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
         var c = tx.Connection!;
         var forms = rules.Where(r => r.FormId is not null).Select(r => r.FormId!.Value).Distinct().ToArray();
         var workspaces = rules.Where(r => r.FormId is null).Select(r => r.WorkspaceId).Distinct().ToArray();
-        // the snapshot bounds come from the same statement as the rows (READ COMMITTED: one snapshot per statement)
+        // the snapshot's xmin comes from the same statement as the rows (READ COMMITTED: one snapshot per statement)
         var rows = (await c.QueryAsync<HistoryRow>(tx.Cmd("""
-            select s.xmax, s.busy, h.*
-            from (select pg_snapshot_xmax(c.s)::text::bigint as xmax,
-                         (select min(x::text::bigint) from pg_snapshot_xip(c.s) x) as busy
-                  from (select pg_current_snapshot() as s) c) s
+            select s.xmin, h.*
+            from (select pg_snapshot_xmin(pg_current_snapshot())::text::bigint as xmin) s
             left join lateral (
               select h.id, h.record_id, h.action, h.changed_by, h.changed_at, r.form_id, f.workspace_id,
                      r.status as record_status, (r.deleted_at is not null) as deleted,
@@ -147,19 +155,23 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
         {
             if (e.Id != expected)
             {
-                // ids expected … e.Id-1 are missing. Whoever took them did so before a later id was committed, so it held
-                // a transaction id below the xmax of the snapshot that first saw the gap. Once no transaction that old
-                // is in progress, the missing rows can never appear (rolled back): skip them. With nothing else in
-                // progress at all, that is already true now.
-                var bound = cursor.GapAt == expected && cursor.GapXmax is { } gx ? gx : snapshot.Xmax;
-                if ((snapshot.Busy ?? long.MaxValue) >= bound)
+                // ids expected … e.Id-1 are missing. Whoever took them got its transaction id before this snapshot (see
+                // the class remarks). A gap seen before is passed once every transaction up to the id taken then has
+                // ended as of this snapshot: the missing rows would be visible now, so they were rolled back.
+                if (cursor.GapAt == expected && cursor.GapXmax is { } bound && snapshot.Xmin > bound)
                 {
                     cursor.GapAt = null;
                     cursor.GapXmax = null;
                 }
                 else
                 {
-                    if (cursor.GapAt != expected) { cursor.GapAt = expected; cursor.GapXmax = snapshot.Xmax; }
+                    if (cursor.GapAt != expected || cursor.GapXmax is null)
+                    {
+                        // first seen now: an id assigned after the snapshot, larger than theirs (this transaction has
+                        // written nothing yet, so it is assigned here)
+                        cursor.GapAt = expected;
+                        cursor.GapXmax = await c.ExecuteScalarAsync<long>(tx.Cmd("select pg_current_xact_id()::text::bigint", ct: ct));
+                    }
                     blocked = true;
                     break;
                 }

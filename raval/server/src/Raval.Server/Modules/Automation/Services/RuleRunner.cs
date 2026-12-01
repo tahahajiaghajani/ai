@@ -49,6 +49,7 @@ public sealed class RuleRunner(
     SettingsService settings,
     Identities identities,
     WebhookSender webhooks,
+    RuleConditions conditions,
     IServiceProvider services,
     ILogger<RuleRunner> log)
 {
@@ -135,6 +136,12 @@ public sealed class RuleRunner(
         try
         {
             var outcome = await Execute(run, ct);
+            if (outcome.Status == Discarded)
+            {
+                // a run whose mere existence would tell a hidden value (see RuleContext.TriggerOnHiddenField): not kept
+                await db.Exec("delete from auto.runs where id = @runId", new { runId }, ct);
+                return JobOutcome.Done(new JsonObject { ["status"] = "discarded" });
+            }
             await Finish(run.Id, outcome, sw.ElapsedMilliseconds, ct);
             return JobOutcome.Done(new JsonObject { ["status"] = outcome.Status });
         }
@@ -178,10 +185,18 @@ public sealed class RuleRunner(
         var form = await forms.Form(run.FormId, ct);
         if (form is null) return Outcome.Skip(SkipCodes.Deleted, "فرم رکورد حذف شده است.");
         var current = await forms.Current(form, ct);
+        // the condition JSON and the RQL text (compiled now: relative dates stay relative)
+        var (condition, conditionError) = await conditions.Effective(rule, who, current, ct);
+        if (conditionError is not null)
+        {
+            await conditions.Flag(rule.Id, conditionError, ct);
+            return new Outcome("failed", null, conditionError, []);
+        }
         var ev = await LoadEvent(run.EventKey, run.ActorId, ct);
         var x = new Exec { Dry = false, RunId = run.Id, Depth = run.Depth, Rule = rule };
         RuleContext? ctx = null;
         Outcome? skipped = null;
+        string? missing = null;
         try
         {
             await db.Tx(async (c, tx) =>
@@ -195,7 +210,14 @@ public sealed class RuleRunner(
                     return;
                 }
                 ctx = await Context(tx, rule, form, current, row, who, ev, ct);
-                if (!ctx.Matches(rule.Condition)) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
+                // fields the form no longer has read as false (as in a schedule's SQL): the rules list says so
+                var c0 = ctx;
+                missing = RuleContext.MissingFieldsWarning(condition, current, k => c0.Field(k)?.Label);
+                // the event as the identity may know it: not a change of fields hidden from it
+                if (ctx.TriggerOnHiddenField(rule.Def) is { } problem) { skipped = new Outcome(Discarded, null, problem, []); return; }
+                if (ctx.OnlyHiddenChanges(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
+                if (Matches(ctx, condition) is not { } matched) { skipped = new Outcome("failed", null, BadCondition, []); return; }
+                if (!matched) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
                 await Internal(tx, ctx, x, ct);
                 // the log committed with the changes: a restarted run knows they are done
                 await c.ExecuteAsync(tx.Cmd("update auto.runs set actions = @log where id = @id", new { id = run.Id, log = new Jsonb(x.Ordered()) }, ct));
@@ -206,6 +228,8 @@ public sealed class RuleRunner(
             x.RolledBack(f.Index, f.Message);
             return new Outcome("failed", null, f.Message, x.Ordered());
         }
+        if (skipped is { Error: BadCondition } or { Status: Discarded }) await conditions.Flag(rule.Id, skipped.Error!, ct);
+        else if (missing is not null) await conditions.Flag(rule.Id, missing, ct);
         if (skipped is not null) return skipped;
         try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "automation: live push failed"); }
         await External(ctx!, x, ct);
@@ -228,21 +252,25 @@ public sealed class RuleRunner(
         var rule = new RuleRow
         {
             Id = ruleId ?? Guid.Empty, WorkspaceId = v.WorkspaceId, FormId = v.FormId, Name = v.Name, Enabled = true, TriggerType = v.TriggerType,
-            Trigger = v.Trigger, Condition = v.Condition, Actions = v.Actions, RunAs = v.RunAs, OwnerId = requester.Id, RateLimit = v.RateLimit,
+            Trigger = v.Trigger, Condition = v.Condition, ConditionText = v.ConditionText, Actions = v.Actions, RunAs = v.RunAs, OwnerId = requester.Id,
+            RateLimit = v.RateLimit,
         };
         var def = rule.Def;
+        var (condition, conditionError) = await conditions.Effective(rule, who, current, ct);
 
         // the event the run would see: the record's latest change (or comment); a button and a schedule have none
         string eventKey = "m:dry", description;
         bool? triggerMatched = null;
         Guid? actor = requester.User?.Id;
+        var fromHistory = false;
         if (TriggerTypes.FromHistory(def.Type))
         {
             var h = await db.One<(long Id, string Action)>("select id, action from forms.record_history where record_id = @recordId order by id desc limit 1", new { recordId }, ct);
             eventKey = h.Id > 0 ? "h:" + h.Id : "m:dry";
             var ev0 = await LoadEvent(eventKey, null, ct);
             actor = ev0.ActorId;
-            triggerMatched = h.Id > 0 && TriggerMatch.Matches(def, ev0.HistoryAction ?? "", ev0.WasDraft, row.Status, ev0.Changes);
+            fromHistory = h.Id > 0;
+            triggerMatched = h.Id > 0 ? null : false; // decided below, on the changes as the identity may know them
             description = h.Id > 0 ? "آخرین تغییر ثبت‌شدهٔ رکورد به‌جای رویداد به کار رفت." : "رکورد تاریخچه‌ای ندارد.";
         }
         else if (def.Type == TriggerTypes.Commented)
@@ -270,8 +298,15 @@ public sealed class RuleRunner(
             {
                 var locked = await forms.Record(recordId, tx, lockRow: true, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
                 var ctx = await Context(tx, rule, form, current, locked, who, ev, ct);
-                var met = ctx.Matches(rule.Condition);
-                result["conditionMet"] = met;
+                if (fromHistory)
+                {
+                    // the change as the identity may know it (changes of fields hidden from it are not theirs to see)
+                    triggerMatched = ctx.TriggerHidden(def) is null && TriggerMatch.Matches(def, ev.HistoryAction ?? "", ev.WasDraft, row.Status, ctx.VisibleChanges);
+                    result["triggerMatched"] = triggerMatched;
+                }
+                var matched = conditionError is null ? Matches(ctx, condition) : false;
+                result["conditionMet"] = matched == true;
+                failure = conditionError ?? (matched is null ? BadCondition : null);
                 try
                 {
                     await Internal(tx, ctx, x, ct);
@@ -298,6 +333,23 @@ public sealed class RuleRunner(
 
     // ================================================================================== shared
 
+    /// <summary>An outcome whose run is deleted instead of logged (the rule is flagged with the reason).</summary>
+    private const string Discarded = "discarded";
+
+    /// <summary>A condition the evaluator cannot read (saved before rules were checked for it): the run fails in Persian.</summary>
+    public const string BadCondition = "شرط قاعده درست نیست (مقدار یا مرجعی در آن خوانده نمی‌شود)؛ قاعده کاری انجام نداد. شرط قاعده را اصلاح کنید.";
+
+    /// <summary>Whether the condition holds (null: it cannot be evaluated).</summary>
+    private bool? Matches(RuleContext ctx, JsonNode? condition)
+    {
+        try { return ctx.Matches(condition); }
+        catch (Exception e) when (e is InvalidOperationException or FormatException)
+        {
+            log.LogWarning(e, "automation: the condition of rule {Rule} cannot be evaluated", ctx.Rule.Id);
+            return null;
+        }
+    }
+
     private async Task<EventData> LoadEvent(string eventKey, Guid? actor, CancellationToken ct)
     {
         if (eventKey.StartsWith("h:", StringComparison.Ordinal) && long.TryParse(eventKey[2..], out var hid))
@@ -322,7 +374,8 @@ public sealed class RuleRunner(
     {
         var schema = await forms.Version(form.Id, row.FormVersion, ct, tx) ?? current;
         var canSensitive = who.IsSystem || (await forms.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ViewSensitive);
-        IReadOnlyDictionary<string, string> fieldAccess = who.IsSystem ? new Dictionary<string, string>() : await forms.FieldAccess(who, schema, ct);
+        // a field hidden from the identity in the record's version or in the current one (as the record page decides)
+        IReadOnlyDictionary<string, string> fieldAccess = who.IsSystem ? new Dictionary<string, string>() : await forms.FieldAccess(who, schema, current, ct);
         var principal = who.User is { } u ? (await access.Principals(u.Id, ct)).Context() : new ConditionContext();
         var people = new[] { row.OwnerId, row.CreatedBy, row.UpdatedBy, ev.ActorId }.Where(g => g is not null).Select(g => g!.Value).Distinct().ToArray();
         var names = (await tx.Connection!.QueryAsync<(Guid Id, string Name)>(tx.Cmd("""
@@ -477,9 +530,9 @@ public sealed class RuleRunner(
     {
         var s = await settings.Get<AutomationSettings>(ct);
         var (people, excluded) = await Recipients(tx, ctx, a, Math.Clamp(s.MaxRecipients, 1, 5000), ct);
-        var title = ctx.Render(Js.Str(a, "title"), 200);
+        var title = ctx.Render(Js.Str(a, "title"), 200, reading: true);
         if (string.IsNullOrWhiteSpace(title)) title = ctx.Rule.Name;
-        var body = ctx.Render(Js.Str(a, "body"), 1000);
+        var body = ctx.Render(Js.Str(a, "body"), 1000, reading: true);
         if (!x.Dry)
             foreach (var p in people)
                 await notifier.Add(tx, new NotificationInput(p.Id, "automation", title, string.IsNullOrWhiteSpace(body) ? null : body, ctx.Link,
@@ -557,7 +610,7 @@ public sealed class RuleRunner(
 
     private async Task Comment(NpgsqlTransaction tx, RuleContext ctx, JsonObject a, int i, Exec x, CancellationToken ct)
     {
-        var body = ctx.Render(Js.Str(a, "body"), 4000);
+        var body = ctx.Render(Js.Str(a, "body"), 4000, reading: true);
         if (string.IsNullOrWhiteSpace(body)) throw ApiException.BadRequest("متن نظر پس از جای‌گذاری خالی ماند.");
         if (!ctx.Who.IsSystem)
         {
@@ -692,13 +745,15 @@ public sealed class RuleRunner(
             return;
         }
         var engine = services.GetRequiredService<ProcessEngine>();
-        var started = await engine.Start(ctx.Who, p, new StartInput(data, businessKey), ct);
-        // the case's start record is this run's doing too (a rule on that form must not loop back here)
-        if (await db.Scalar<Guid?>("select record_id from bpm.instances where id = @id", new { id = started.InstanceId }, ct) is { } recordId)
-        {
-            await using var c = await db.OpenAsync(ct);
-            await MarkHistory(c, null, recordId, 1, x, ct);
-        }
+        // the case's start record is this run's doing too (a rule on that form must not loop back here, and chains count
+        // on): marked in the case's own transaction, so the outbox never sees the record without the mark
+        await engine.Start(ctx.Who, p, new StartInput(data, businessKey), ct, (run, instanceId) => run.C.ExecuteAsync(run.Tx.Cmd("""
+            insert into auto.produced (event_key, record_id, rule_id, run_id, depth)
+            select 'h:' || h.id, h.record_id, @rule, @run, @depth
+            from bpm.instances i join forms.record_history h on h.record_id = i.record_id
+            where i.id = @instanceId
+            on conflict (event_key) do nothing
+            """, new { instanceId, rule = x.Rule.Id, run = x.RunId, depth = x.Depth }, ct)));
         x.Ok(i, $"پروندهٔ فرایند «{p.Name}» شروع شد.");
     }
 
@@ -739,11 +794,12 @@ public sealed class RuleRunner(
         else x.Fail(i, $"«{host}»: {delivery.Message}");
     }
 
-    /// <summary>The JSON a webhook posts: record facts and the chosen fields — never sensitive fields, nor fields hidden from anyone.</summary>
+    /// <summary>The JSON a webhook posts: record facts and the chosen fields — never sensitive fields, nor fields hidden
+    /// from anyone (in the record's version or in the current one).</summary>
     private static JsonObject WebhookBody(RuleContext ctx, JsonObject a, Exec x)
     {
         var chosen = a["fields"] is JsonArray ? Js.StrList(a["fields"]) : ctx.Schema.Fields.Select(f => f.Key).ToList();
-        var allowed = chosen.Select(ctx.Field).Where(f => f is not null && !f.Sensitive && !(f.Access?.HiddenFor.Count > 0) && !ctx.Invisible(f)
+        var allowed = chosen.Select(ctx.Field).Where(f => f is not null && !ctx.Sensitive(f.Key) && !ctx.HiddenForSome(f.Key) && !ctx.Invisible(f)
             && !FormsBridge.IsFileOrGrid(f) && f.Type is not "signature").Select(f => f!).ToList();
         var data = new JsonObject();
         foreach (var f in allowed) data[f.Key] = ctx.Data[f.Key]?.DeepClone();

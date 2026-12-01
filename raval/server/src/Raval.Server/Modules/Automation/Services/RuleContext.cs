@@ -13,9 +13,12 @@ namespace Raval.Modules.Automation.Services;
 
 /// <summary>
 /// One record as a rule sees it, as its run-as identity: fields hidden for that identity and sensitive fields it may
-/// not view are absent from conditions, expressions and mappings; templates (texts people read) always show
-/// sensitive values masked and never show fields hidden from anyone. The working copy <see cref="Data"/> follows the
-/// run's own setField actions, so later actions see them; <c>previous.x</c> is the value before the event.
+/// not view are absent from conditions, expressions and mappings (sensitive cells of a grid are masked, or left out
+/// of conditions as the SQL side reads them); templates (texts people read) always show sensitive values masked and
+/// never show fields hidden from anyone. A field is sensitive, or hidden from some people, when it is so in the
+/// record's version or in the current one — the forms module masks and hides it on old records the same way. The
+/// working copy <see cref="Data"/> follows the run's own setField actions, so later actions see them;
+/// <c>previous.x</c> is the value before the event.
 /// </summary>
 public sealed partial class RuleContext
 {
@@ -51,22 +54,109 @@ public sealed partial class RuleContext
 
     public FieldDef? Field(string key) => Schema.Field(key) ?? Current.Field(key);
 
-    /// <summary>A field the identity may not read: hidden for it, or sensitive without ViewSensitive.</summary>
-    public bool Invisible(FieldDef f) => (f.Sensitive && !CanViewSensitive) || FieldAccess.GetValueOrDefault(f.Key) == "hidden";
+    /// <summary>The definition that makes the field sensitive — of the record's version or of the current one (null: not sensitive).</summary>
+    public FieldDef? SensitiveDef(string key) =>
+        Schema.Field(key) is { Sensitive: true } f ? f : Current.Field(key) is { Sensitive: true } cf ? cf : null;
 
-    public IReadOnlyList<string> ChangedKeys => Changes?.Select(x => x.Key).ToList() ?? [];
+    public bool Sensitive(string key) => SensitiveDef(key) is not null;
+
+    /// <summary>Hidden from some people (field access) in the record's version or in the current one.</summary>
+    public bool HiddenForSome(string key) => Schema.Field(key)?.Access?.HiddenFor.Count > 0 || Current.Field(key)?.Access?.HiddenFor.Count > 0;
+
+    /// <summary>Sensitive columns of a grid, in the record's version or in the current one.</summary>
+    public List<FieldDef> SensitiveCells(string key) =>
+        new[] { Schema.Field(key), Current.Field(key) }.Where(g => g?.Type == "grid").SelectMany(g => g!.Components ?? [])
+            .Where(c => c.Sensitive).DistinctBy(c => c.Key).ToList();
+
+    /// <summary>A field the identity may not read: hidden for it, or sensitive without ViewSensitive.</summary>
+    public bool Invisible(FieldDef f) => (Sensitive(f.Key) && !CanViewSensitive) || FieldAccess.GetValueOrDefault(f.Key) == "hidden";
+
+    /// <summary>Whether the identity may know that a field changed: not hidden from it (the record's history leaves such
+    /// changes out; a sensitive field's change shows there, its values masked).</summary>
+    public bool ChangeVisible(string key) => key == "$status" || FieldAccess.GetValueOrDefault(key) != "hidden";
+
+    /// <summary>Keys of the event's changes the identity may know of.</summary>
+    public IReadOnlyList<string> ChangedKeys => Changes?.Select(x => x.Key).Where(ChangeVisible).ToList() ?? [];
+
+    /// <summary>The event's changes the identity may know of.</summary>
+    public JsonObject? VisibleChanges => Changes is null ? null
+        : new JsonObject(Changes.Where(x => ChangeVisible(x.Key)).Select(x => KeyValuePair.Create(x.Key, x.Value?.DeepClone())));
+
+    /// <summary>Whether the event cannot be the identity's business (it is not, when <see cref="TriggerOnHiddenField"/> or
+    /// <see cref="OnlyHiddenChanges"/> says why).</summary>
+    public string? TriggerHidden(TriggerDef t) => TriggerOnHiddenField(t) ?? OnlyHiddenChanges(t);
+
+    /// <summary>
+    /// A problem of the rule (null: none): its trigger watches a field the identity may not read — a status trigger on
+    /// such a field (its from/to values would tell them) or an update trigger whose watched fields that changed are all
+    /// hidden from it. Rules are refused such triggers when saved; this covers fields hidden or made sensitive since.
+    /// Even a skipped run would tell (it exists only when the field changed so), so such runs are not kept.
+    /// </summary>
+    public string? TriggerOnHiddenField(TriggerDef t)
+    {
+        switch (t.Type)
+        {
+            case TriggerTypes.Status when t.StatusField != "$status":
+                return Field(t.StatusField) is { } f && Invisible(f)
+                    ? $"محرک قاعده روی فیلد «{f.Label}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
+                    : null;
+            case TriggerTypes.Updated when t.Fields.Count > 0:
+            {
+                var keys = Changes?.Select(x => x.Key).Where(t.Fields.Contains).ToList() ?? [];
+                return keys.Count > 0 && !keys.Any(ChangeVisible)
+                    ? $"محرک قاعده تغییر {string.Join("، ", keys.Select(k => $"«{Field(k)?.Label ?? k}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
+                    : null;
+            }
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>An update of any field whose changes are all of fields hidden from the identity (null: not so): as it may
+    /// know the record (its history shows such an update with no change), nothing changed.</summary>
+    public string? OnlyHiddenChanges(TriggerDef t)
+    {
+        if (t.Type != TriggerTypes.Updated || t.Fields.Count > 0) return null;
+        var keys = Changes?.Select(x => x.Key).Where(k => k != "$status").ToList() ?? [];
+        return keys.Count > 0 && !keys.Any(ChangeVisible)
+            ? "رکورد فقط در فیلدهایی تغییر کرد که نویسندهٔ قاعده اجازهٔ دیدن آن‌ها را ندارد؛ کاری انجام نشد."
+            : null;
+    }
 
     // ------------------------------------------------------------------------------------------ raw values
 
-    /// <summary>A field's value as the identity may use it (null when invisible).</summary>
-    public JsonNode? Value(string key) => Field(key) is { } f && !Invisible(f) ? Data[key]?.DeepClone() : null;
+    /// <summary>A field's value as the identity may use it (null when invisible; a grid's sensitive cells masked without ViewSensitive).</summary>
+    public JsonNode? Value(string key) => Field(key) is { } f && !Invisible(f) ? Readable(f, Data[key]) : null;
 
     /// <summary>The value before the event: the history's "from" for changed fields, the starting value otherwise.</summary>
     public JsonNode? Previous(string key)
     {
         if (key == "$status") return Changes?["$status"] is JsonObject s ? s["from"]?.DeepClone() : JsonValue.Create(Record.Status);
         if (Field(key) is not { } f || Invisible(f)) return null;
-        return Changes?[key] is JsonObject ch ? ch["from"]?.DeepClone() : Original[key]?.DeepClone();
+        return Readable(f, RawPrevious(key));
+    }
+
+    private JsonNode? RawPrevious(string key) => Changes?[key] is JsonObject ch ? ch["from"] : Original[key];
+
+    /// <summary>A copy of a visible value; without ViewSensitive the sensitive cells of a grid are masked (as the record page shows them).</summary>
+    private JsonNode? Readable(FieldDef f, JsonNode? v)
+    {
+        var copy = v?.DeepClone();
+        if (CanViewSensitive || copy is not JsonArray rows || SensitiveCells(f.Key) is not { Count: > 0 } cells) return copy;
+        foreach (var row in rows.OfType<JsonObject>())
+            foreach (var c in cells)
+                if (!FormsBridge.Empty(row[c.Key])) row[c.Key] = FormsBridge.Mask(c, row[c.Key]);
+        return copy;
+    }
+
+    /// <summary>A visible value as conditions read it: without ViewSensitive a grid's sensitive cells are left out, as the SQL side reads the rows.</summary>
+    private JsonNode? Conditional(FieldDef f, JsonNode? v)
+    {
+        if (CanViewSensitive || v is not JsonArray rows || SensitiveCells(f.Key) is not { Count: > 0 } cells) return FormsBridge.ConditionValue(f, v);
+        var copy = (JsonArray)rows.DeepClone();
+        foreach (var row in copy.OfType<JsonObject>())
+            foreach (var c in cells) row.Remove(c.Key);
+        return FormsBridge.ConditionValue(f, copy);
     }
 
     private static JsonNode? Str(string? s) => s is null ? null : JsonValue.Create(s);
@@ -82,7 +172,7 @@ public sealed partial class RuleContext
         {
             var key = name["previous.".Length..];
             if (key == "$status") return Previous(key);
-            return Field(key) is { } pf && !Invisible(pf) ? FormsBridge.ConditionValue(pf, Previous(key)) : null;
+            return Field(key) is { } pf && !Invisible(pf) ? Conditional(pf, RawPrevious(key)) : null;
         }
         if (name.StartsWith("changed.", StringComparison.Ordinal)) return JsonValue.Create(ChangedKeys.Contains(name["changed.".Length..]));
         switch (name)
@@ -100,10 +190,11 @@ public sealed partial class RuleContext
             case "$orgUnit": return IdStr(Record.OrgUnitId);
             case "$updatedBy": return IdStr(Record.UpdatedBy);
         }
-        return Field(name) is { } f && !Invisible(f) ? FormsBridge.ConditionValue(f, Data[name]) : null;
+        return Field(name) is { } f && !Invisible(f) ? Conditional(f, Data[name]) : null;
     }
 
-    /// <summary>Leaves over fields the identity may not read become "false" (the SQL side does the same for an unknown field).</summary>
+    /// <summary>Leaves over fields the identity may not read, or that the form no longer has, become "false" — as a
+    /// schedule's SQL reads them (an unknown field is false there), so events and schedules decide alike.</summary>
     public JsonNode? Prepare(JsonNode? condition)
     {
         if (condition is null || Condition.IsEmpty(condition)) return null;
@@ -112,16 +203,42 @@ public sealed partial class RuleContext
 
     private static readonly JsonObject False = new() { ["not"] = new JsonObject { ["all"] = new JsonArray() } };
 
+    /// <summary>The field key a condition leaf reads (previous.x and changed.x read x; null: a system value or a reference).</summary>
+    private static string? LeafKey(string name)
+    {
+        if (name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal)) return null;
+        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
+            : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
+        return key.Length == 0 || key.StartsWith('$') ? null : key;
+    }
+
     private JsonNode? Hide(JsonNode? c)
     {
         if (c is not JsonObject o) return c?.DeepClone();
         if (o["all"] is JsonArray all) return new JsonObject { ["all"] = new JsonArray(all.Select(Hide).ToArray()) };
         if (o["any"] is JsonArray any) return new JsonObject { ["any"] = new JsonArray(any.Select(Hide).ToArray()) };
         if (o.ContainsKey("not")) return new JsonObject { ["not"] = Hide(o["not"]) };
-        var name = Js.Str(o, "field") ?? "";
-        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
-            : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
+        if (LeafKey(Js.Str(o, "field") ?? "") is not { } key) return o.DeepClone();
+        if (Current.Field(key) is null) return False.DeepClone(); // removed from the form since the rule was saved
         return Field(key) is { } f && Invisible(f) ? False.DeepClone() : o.DeepClone();
+    }
+
+    /// <summary>The rule-level warning when the condition names fields the form (its current version) no longer has —
+    /// their leaves are false — or null.</summary>
+    public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current, Func<string, string?> label)
+    {
+        var missing = new List<string>();
+        void Walk(JsonNode? c)
+        {
+            if (c is not JsonObject o) return;
+            if (o["all"] is JsonArray all) { foreach (var x in all) Walk(x); return; }
+            if (o["any"] is JsonArray any) { foreach (var x in any) Walk(x); return; }
+            if (o.ContainsKey("not")) { Walk(o["not"]); return; }
+            if (LeafKey(Js.Str(o, "field") ?? "") is { } key && current.Field(key) is null && !missing.Contains(key)) missing.Add(key);
+        }
+        Walk(condition);
+        return missing.Count == 0 ? null
+            : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{label(k) ?? k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
     }
 
     public bool Matches(JsonNode? condition) =>
@@ -212,25 +329,32 @@ public sealed partial class RuleContext
     public static readonly string[] SystemPlaceholders =
         ["$number", "$title", "$status", "$form", "$link", "$rule", "$actor", "$owner", "$createdBy", "$createdAt", "$updatedAt", "$today", "$now", "$comment", "$changed"];
 
-    /// <summary>Renders {{field}} {{previous.field}} {{$number}} … for people: sensitive values masked, fields hidden from anyone left out.</summary>
-    public string Render(string? template, int max = 4000)
+    /// <summary>Renders {{field}} {{previous.field}} {{$number}} … for people: sensitive values masked, fields hidden from
+    /// anyone left out, numbers and dates in Persian digits. <paramref name="reading"/>: a text only read (a notification,
+    /// a comment) — record numbers and masked values are isolated left-to-right there (LRI … PDI), or the bidi algorithm
+    /// lays «1405-00001» out as «00001-1405» and «••••5678» as «5678••••» after Persian words; values written into
+    /// records and business keys stay plain.</summary>
+    public string Render(string? template, int max = 4000, bool reading = false)
     {
         if (string.IsNullOrEmpty(template)) return "";
-        var s = Placeholder().Replace(template, m => Text(m.Groups[1].Value.Trim()));
+        var s = Placeholder().Replace(template, m => Text(m.Groups[1].Value.Trim(), reading));
         s = s.Trim();
         return s.Length > max ? s[..max] : s;
     }
 
-    private string Text(string p)
+    /// <summary>A Latin run isolated left-to-right inside Persian text.</summary>
+    private static string Ltr(string s, bool reading) => reading && s.Length > 0 ? "\u2066" + s + "\u2069" : s;
+
+    private string Text(string p, bool reading)
     {
         if (p.StartsWith("previous.", StringComparison.Ordinal))
         {
             var key = p["previous.".Length..];
-            return key == "$status" ? FormsBridge.StatusLabel(Js.Text(Previous(key)) ?? "") : Display(key, Changes?[key] is JsonObject ch ? ch["from"] : Original[key]);
+            return key == "$status" ? FormsBridge.StatusLabel(Js.Text(Previous(key)) ?? "") : Display(key, Changes?[key] is JsonObject ch ? ch["from"] : Original[key], reading);
         }
         return p switch
         {
-            "$number" => Record.Number ?? "",
+            "$number" => Ltr(Record.Number ?? "", reading),
             "$title" => Record.Title ?? "",
             "$status" => FormsBridge.StatusLabel(Status),
             "$form" => Form.Title,
@@ -244,8 +368,9 @@ public sealed partial class RuleContext
             "$today" => Jalali.Format(DateTime.UtcNow, persianDigits: true),
             "$now" => Jalali.Format(DateTime.UtcNow, withTime: true, persianDigits: true),
             "$comment" => CommentBody is { Length: > 500 } c ? c[..500] + "…" : CommentBody ?? "",
-            "$changed" => string.Join("، ", ChangedKeys.Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
-            _ => Display(p, Data[p]),
+            // a text people read: fields hidden from anyone are left out, as their values are
+            "$changed" => string.Join("، ", ChangedKeys.Where(k => k == "$status" || !HiddenForSome(k)).Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
+            _ => Display(p, Data[p], reading),
         };
     }
 
@@ -255,14 +380,15 @@ public sealed partial class RuleContext
     public string Show(FieldDef f, JsonNode? v)
     {
         if (FormsBridge.Empty(v) || FieldAccess.GetValueOrDefault(f.Key) == "hidden") return "";
-        if (f.Sensitive && !CanViewSensitive) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        if (!CanViewSensitive && SensitiveDef(f.Key) is { } sf) return Js.Text(FormsBridge.Mask(sf, v)) ?? "";
         return FormsBridge.Display(f, v);
     }
 
-    private string Display(string key, JsonNode? v)
+    private string Display(string key, JsonNode? v, bool reading)
     {
-        if (Field(key) is not { } f || f.Access?.HiddenFor.Count > 0 || FormsBridge.Empty(v)) return "";
-        if (f.Sensitive || Invisible(f)) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        if (Field(key) is not { } f || HiddenForSome(key) || FormsBridge.Empty(v)) return "";
+        if (SensitiveDef(key) is { } sf) return Ltr(Js.Text(FormsBridge.Mask(sf, v)) ?? "", reading);
+        if (Invisible(f)) return Ltr(Js.Text(FormsBridge.Mask(f, v)) ?? "", reading);
         return FormsBridge.Display(f, v);
     }
 

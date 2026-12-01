@@ -2,6 +2,7 @@
 // The server (Modules/Automation/Services/RuleValidator.cs) validates everything again when a rule is saved.
 import type { FieldDef } from "@/components/ConditionBuilder";
 import { faDigits } from "@/lib/persian";
+import type { RqlField } from "@/lib/rql";
 import type { ActionLog, ActionType, FieldInfo, Rule, RuleAction, RunStatus, Schedule, Trigger, TriggerType } from "./api";
 
 export const TRIGGERS: { value: TriggerType; label: string; help: string }[] = [
@@ -74,6 +75,20 @@ export const OWNER_SOURCES = [
 export const RECORD_STATUSES = [
   { value: "submitted", label: "ثبت‌شده" },
   { value: "archived", label: "بایگانی" },
+];
+
+/** The record's system columns the RQL condition text may name (server: SystemFields via RecordQuery.RqlFields) — all a
+ * rule of every form of the workspace knows; a rule of one form gets its fields from /query/rql/fields. */
+export const SYSTEM_RQL_FIELDS: RqlField[] = [
+  { key: "$number", label: "شماره", type: "text" },
+  { key: "$title", label: "عنوان", type: "text" },
+  { key: "$status", label: "وضعیت", type: "select", options: [{ value: "draft", label: "پیش‌نویس" }, ...RECORD_STATUSES] },
+  { key: "$createdAt", label: "تاریخ ثبت", type: "datetime" },
+  { key: "$updatedAt", label: "آخرین تغییر", type: "datetime" },
+  { key: "$createdBy", label: "ثبت‌کننده", type: "user" },
+  { key: "$owner", label: "مالک", type: "user" },
+  { key: "$orgUnit", label: "واحد ثبت‌کننده", type: "orgUnit" },
+  { key: "$updatedBy", label: "آخرین ویرایشگر", type: "user" },
 ];
 
 /** Triggers whose event is a row of the record's history (previous values and changed fields exist). */

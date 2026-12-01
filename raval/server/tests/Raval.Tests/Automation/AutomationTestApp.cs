@@ -300,6 +300,8 @@ public sealed class WebhookReceiver
     public sealed record Request(string Url, string Body, Dictionary<string, string> Headers);
     public List<Request> Requests { get; } = [];
     public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
+    /// <summary>When set, requests fail with it (a transport error: DNS, refused, TLS, proxy …) instead of an answer.</summary>
+    public HttpRequestException? Fail { get; set; }
     public void Clear() { lock (Requests) Requests.Clear(); }
 }
 
@@ -311,6 +313,7 @@ public sealed class WebhookHandler(WebhookReceiver receiver) : HttpMessageHandle
         var headers = request.Headers.Concat(request.Content?.Headers ?? Enumerable.Empty<KeyValuePair<string, IEnumerable<string>>>())
             .ToDictionary(h => h.Key, h => string.Join(", ", h.Value), StringComparer.OrdinalIgnoreCase);
         lock (receiver.Requests) receiver.Requests.Add(new WebhookReceiver.Request(request.RequestUri!.ToString(), body, headers));
+        if (receiver.Fail is { } fail) throw new HttpRequestException(fail.HttpRequestError, fail.Message);
         return new HttpResponseMessage(receiver.Status) { Content = new StringContent("{\"ok\":true}") };
     }
 }

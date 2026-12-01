@@ -31,15 +31,24 @@ public static class AutomationEndpoints
 
     private static void MapRules(RouteGroupBuilder g)
     {
-        // what the builder needs to know: allowed webhook hosts (rule managers of the workspace only), limits, labels
-        g.MapGet("/meta", async (Guid? workspaceId, UserContext who, Db db, AccessService access, WebhookSender webhooks, SettingsService settings,
-            Identities identities, CancellationToken ct) =>
+        // what the builder needs to know: allowed webhook hosts (rule managers only), limits, labels
+        g.MapGet("/meta", async (Guid? workspaceId, Guid? formId, UserContext who, Db db, AccessService access, FormsBridge forms, WebhookSender webhooks,
+            SettingsService settings, Identities identities, CancellationToken ct) =>
         {
             who.Require();
             var s = await settings.Get<AutomationSettings>(ct);
+            // rules are managed with ManageLists on the workspace or on the rule's form; with no form chosen yet, on some
+            // form of the workspace (a webhook such a person saves is checked against the same list)
             var manage = false;
             if (workspaceId is { } ws && await db.Scalar<Guid?>("select securable_id from core.workspaces where id = @ws", new { ws }, ct) is { } sid)
                 manage = await access.Has(who, sid, Perm.ManageLists, ct);
+            if (!manage && formId is { } fid && await forms.Form(fid, ct) is { } form && (workspaceId is null || form.WorkspaceId == workspaceId))
+                manage = await access.Has(who, form.SecurableId, Perm.ManageLists, ct);
+            if (!manage && formId is null && workspaceId is { } inWs && await access.AclIdsWith(who, Perm.ManageLists, ct) is { Count: > 0 } acls)
+                manage = await db.Scalar<bool>("""
+                    select exists (select 1 from forms.forms f join iam.securables s on s.id = f.securable_id
+                                   where f.workspace_id = @inWs and f.deleted_at is null and s.acl_id = any(@acls))
+                    """, new { inWs, acls = acls.ToArray() }, ct);
             return Results.Ok(new
             {
                 enabled = s.Enabled,
@@ -153,7 +162,7 @@ public static class AutomationEndpoints
                 throw ApiException.BadRequest("این قاعده دکمه‌ای برای این رکورد ندارد.");
             if (!rule.Enabled) throw ApiException.BadRequest("این قاعده غیرفعال است.");
             if (row.Status == "draft") throw ApiException.BadRequest("رکورد پیش‌نویس است؛ قاعده‌ها روی رکوردهای ثبت‌شده اجرا می‌شوند.");
-            if (!await forms.Can(who, form, current, row.Id, Perm.EditItems, null, ct)) throw ApiException.Forbidden("برای اجرای این دکمه اجازهٔ ویرایش رکورد لازم است.");
+            if (!await forms.CanEdit(who, form, current, row, null, ct)) throw ApiException.Forbidden("برای اجرای این دکمه اجازهٔ ویرایش رکورد لازم است.");
             var s = await settings.Get<AutomationSettings>(ct);
             if (!s.Enabled) throw ApiException.BadRequest("اتوماسیون در تنظیمات سامانه خاموش است.");
             RunQueue.Created? created = null;
@@ -192,7 +201,7 @@ public static class AutomationEndpoints
             if (row is null || form is null) throw ApiException.NotFound("رکورد پیدا نشد.");
             var current = await forms.Current(form, ct);
             if (!await forms.CanRead(who, form, current, row, null, ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
-            if (row.DeletedAt is not null || row.Status == "draft" || !await forms.Can(who, form, current, rid, Perm.EditItems, null, ct)) return Results.Ok(Array.Empty<object>());
+            if (row.DeletedAt is not null || row.Status == "draft" || !await forms.CanEdit(who, form, current, row, null, ct)) return Results.Ok(Array.Empty<object>());
             var rules = await db.Query<RuleRow>($"""
                 select {RuleRow.Columns} from auto.rules r
                 where r.deleted_at is null and r.enabled and r.trigger_type = 'manual'

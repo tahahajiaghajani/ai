@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Raval.Core.Persian;
 using Raval.Core.Security;
 using Raval.Core.Settings;
 using Raval.Modules.Bpm.Engine;
@@ -13,7 +14,7 @@ namespace Raval.Modules.Automation.Services;
 /// only) — strictly: an empty list allows no host —, no redirects, a 10-second timeout, an optional HMAC signature
 /// and header secrets stored encrypted like [Secret] settings.
 /// </summary>
-public sealed partial class WebhookSender(IHttpClientFactory http, SettingsService settings, IServiceProvider services)
+public sealed partial class WebhookSender(IHttpClientFactory http, SettingsService settings, IServiceProvider services, ILogger<WebhookSender> log)
 {
     public const string Mask = SettingsService.Mask;
 
@@ -80,18 +81,33 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
             using var resp = await http.CreateClient(AutomationModule.HttpClientName).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             var status = (int)resp.StatusCode;
             return status is >= 200 and < 300
-                ? new Delivery(true, status, $"تحویل شد (پاسخ {status}).")
-                : new Delivery(false, status, $"سرویس مقصد پاسخ {status} داد.");
+                ? new Delivery(true, status, $"تحویل شد (پاسخ {Fa(status)}).")
+                : new Delivery(false, status, $"سرویس مقصد پاسخ {Fa(status)} داد.");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return new Delivery(false, null, $"مهلت {AutomationSettings.WebhookTimeoutSeconds} ثانیه‌ای پاسخ سرویس مقصد به پایان رسید.");
+            return new Delivery(false, null, $"مهلت {Fa(AutomationSettings.WebhookTimeoutSeconds)} ثانیه‌ای پاسخ سرویس مقصد به پایان رسید.");
         }
         catch (HttpRequestException e)
         {
-            return new Delivery(false, null, "ارتباط با سرویس مقصد برقرار نشد: " + e.Message);
+            // the details (addresses, proxies, the platform's English text) go to the server log, not to people
+            log.LogWarning(e, "automation webhook {Run} to {Host} failed ({Error})", runId, req.RequestUri?.Host, e.HttpRequestError);
+            return new Delivery(false, null, TransportError(e.HttpRequestError));
         }
     }
+
+    /// <summary>A transport failure as people read it: fixed Persian texts, nothing of the exception.</summary>
+    public static string TransportError(HttpRequestError error) => error switch
+    {
+        HttpRequestError.NameResolutionError => "نام میزبان مقصد پیدا نشد.",
+        HttpRequestError.SecureConnectionError => "ارتباط امن (TLS) با سرویس مقصد برقرار نشد؛ گواهی آن را بررسی کنید.",
+        HttpRequestError.ProxyTunnelError => "ارتباط از راه پراکسی با سرویس مقصد برقرار نشد.",
+        HttpRequestError.HttpProtocolError or HttpRequestError.InvalidResponse or HttpRequestError.ResponseEnded or HttpRequestError.VersionNegotiationError
+            => "پاسخ سرویس مقصد خوانده نشد.",
+        _ => "ارتباط با سرویس مقصد برقرار نشد.",
+    };
+
+    private static string Fa(int n) => PersianText.ToPersianDigits(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
     public static string Signature(string secret, string body) =>
         Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(body))).ToLowerInvariant();

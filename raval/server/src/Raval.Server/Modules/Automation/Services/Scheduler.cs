@@ -48,7 +48,8 @@ public static class ScheduleCalc
 /// module's row security are both compiled into the SQL. Large sets are handled a batch a minute (records already
 /// queued for the occurrence are not selected again); the next occurrence is set when a batch comes back short.
 /// </summary>
-public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, FormsBridge forms, AccessService access, Identities identities, ILogger<Scheduler> log)
+public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, FormsBridge forms, AccessService access, Identities identities,
+    RuleConditions conditions, ILogger<Scheduler> log)
 {
     public async Task<int> RunDue(CancellationToken ct)
     {
@@ -96,6 +97,9 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
         var form = rule.FormId is { } fid ? await forms.Form(fid, ct, tx) : null;
         if (form?.CurrentVersion is null) return await Stop("فرم قاعده پیدا نشد یا منتشر نشده است.");
         var current = await forms.Current(form, ct);
+        // the condition JSON and the RQL text, compiled for this occurrence (today(), -7d … are of today)
+        var (effective, conditionError) = await conditions.Effective(rule, who, current, ct);
+        if (conditionError is not null) return await Stop(conditionError);
 
         // the condition as the identity sees the fields (sensitive/hidden → unknown → false), and its row security
         var args = new DynamicParameters();
@@ -106,10 +110,21 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
         {
             if (name.StartsWith('$')) return FormsBridge.IsSystemField(name) ? FormsBridge.Resolve(current, name, allowSensitive: true) : null;
             if (current.Field(name) is not { } f || (f.Sensitive && !canSensitive) || hidden.GetValueOrDefault(name) == "hidden") return null;
-            return FormsBridge.Resolve(current, name, allowSensitive: true);
+            // without ViewSensitive a grid's rows are read without their sensitive cells (as a run reads them)
+            return FormsBridge.Resolve(current, name, allowSensitive: canSensitive);
         }
-        var condition = Condition.IsEmpty(rule.Condition) ? "true"
-            : new ConditionSql(Resolve, principal, args, "asc").Compile(FormsBridge.NormalizeCondition(rule.Condition, current.Field));
+        string condition;
+        try
+        {
+            condition = Condition.IsEmpty(effective) ? "true"
+                : new ConditionSql(Resolve, principal, args, "asc").Compile(FormsBridge.NormalizeCondition(effective, current.Field));
+        }
+        catch (Exception e) when (e is InvalidOperationException or FormatException)
+        {
+            // a condition saved before rules were checked for it: say so and wait for the next occurrence (not every minute)
+            log.LogWarning(e, "automation: the condition of rule {Rule} cannot be compiled", rule.Id);
+            return await Stop(RuleRunner.BadCondition);
+        }
         var read = await forms.Predicate(who, form, current, Perm.ViewItems, args, ct);
         var key = ScheduleCalc.SlotKey(slot);
         args.Add("formId", form.Id);
@@ -131,7 +146,14 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
                     new JsonObject { ["slot"] = slot.ToString("O", CultureInfo.InvariantCulture) }, null, 1), s, counter, ct) is { Queued: true })
                 created++;
         if (records.Count < Math.Clamp(s.ScheduleBatch, 1, 5000))
-            await c.ExecuteAsync(tx.Cmd("update auto.rules set next_run_at = @next, last_error = null, last_error_at = null where id = @id", new { id, next }, ct));
+        {
+            // fields the form no longer has are false in the SQL above (as in a run): the rules list says so
+            var warning = RuleContext.MissingFieldsWarning(effective, current, _ => null);
+            await c.ExecuteAsync(tx.Cmd("""
+                update auto.rules set next_run_at = @next, last_error = @warning, last_error_at = case when @warning::text is null then null else now() end
+                where id = @id
+                """, new { id, next, warning }, ct));
+        }
         return created;
     }, ct);
 }

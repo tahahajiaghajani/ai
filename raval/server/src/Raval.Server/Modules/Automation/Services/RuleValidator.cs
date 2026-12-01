@@ -34,9 +34,10 @@ public sealed record ValidatedRule(
 
 /// <summary>
 /// Validates a rule when it is saved (and before a dry run), as its author: fields exist and values fit their types,
-/// templates name known fields, expressions parse, targets exist and the author may use them (start the process,
-/// create records in the form, read sensitive fields used in conditions), webhook hosts are on the allow-list. Every
-/// message is Persian; keys name the part of the builder ("trigger", "condition", "actions.2" …).
+/// templates name known fields, expressions parse, the RQL condition text compiles, targets exist and the author may
+/// use them (start the process, create records in the form, read sensitive fields used in conditions), webhook hosts
+/// are on the allow-list. Every message is Persian; keys name the part of the builder ("trigger", "condition",
+/// "conditionText", "actions.2" …).
 /// </summary>
 public sealed partial class RuleValidator(
     Db db,
@@ -45,7 +46,8 @@ public sealed partial class RuleValidator(
     ExpressionEngine expressions,
     SettingsService settings,
     Identities identities,
-    WebhookSender webhooks)
+    WebhookSender webhooks,
+    RuleConditions conditions)
 {
     public const int MaxActions = 20;
 
@@ -78,7 +80,11 @@ public sealed partial class RuleValidator(
         public FieldDef? Field(string key) => Schema?.Field(key);
         public bool Exists(string key) => Schema?.Field(key) is not null;
         public bool HiddenForAuthor(FieldDef f) => !System && FieldAccess.GetValueOrDefault(f.Key) == "hidden";
-        public bool SensitiveForAuthor(FieldDef f) => f.Sensitive && !CanSensitive;
+        /// <summary>Sensitive (or a grid with sensitive columns) and the author may not view sensitive values.</summary>
+        public bool SensitiveForAuthor(FieldDef f) => (f.Sensitive || SensitiveCells(f)) && !CanSensitive;
+        public static bool SensitiveCells(FieldDef f) => f.Type == "grid" && f.Components?.Any(c => c.Sensitive) == true;
+        /// <summary>"The author may not read sensitive «x»" — a field or a grid's columns.</summary>
+        public static string SensitiveLabel(FieldDef f) => SensitiveCells(f) && !f.Sensitive ? $"ستون‌های حساس جدول «{f.Label}»" : $"فیلد حساس «{f.Label}»";
     }
 
     /// <summary>Where a rule lives and who may manage it. Throws 404/403 (not validation errors): the person may not even see the place.</summary>
@@ -147,7 +153,16 @@ public sealed partial class RuleValidator(
             Author = author, E = e, Schema = schema, Form = form, Trigger = TriggerDef.Parse(trigger), System = system,
             CanSensitive = canSensitive, FieldAccess = fieldAccess, Existing = existing,
         };
+        TriggerFields(scope);
         var condition = ValidateCondition(input.Condition, scope);
+        if (conditionText is { Length: <= Rql.MaxLength })
+        {
+            // RQL: applied with the condition above (AND), compiled again at every run (relative dates stay relative)
+            var parsed = await conditions.Parse(author, conditionText, schema, canSensitive, fieldAccess, ct);
+            foreach (var err in parsed.Errors) e.Add("conditionText", err.Message);
+            if (parsed.Ok && parsed.Sort.Count > 0) e.Add("conditionText", "«مرتب بر اساس» در شرط قاعده معنا ندارد؛ آن را از متن شرط بردارید.");
+            if (parsed.Ok && parsed.Condition is { } compiled) ValidateCondition(compiled, scope, "conditionText");
+        }
         var actions = await ValidateActions(input.Actions, scope, ct);
 
         if (e.Map.Count > 0) return (null, e.ToDictionary());
@@ -205,12 +220,31 @@ public sealed partial class RuleValidator(
         return o;
     }
 
+    /// <summary>
+    /// The fields a trigger watches must be the author's to read, as in conditions: which records a status rule runs
+    /// on tells the from/to values of its field, and an update rule on a hidden field tells when it changed (the
+    /// record's history hides both). A sensitive field may be watched for changes (the history shows them, masked),
+    /// not for its values.
+    /// </summary>
+    private static void TriggerFields(Scope c)
+    {
+        var t = c.Trigger;
+        if (t.Type == TriggerTypes.Status && t.StatusField != "$status" && c.Field(t.StatusField) is { } sf)
+        {
+            if (c.SensitiveForAuthor(sf)) c.E.Add("trigger.field", $"محرک از {Scope.SensitiveLabel(sf)} استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
+            if (c.HiddenForAuthor(sf)) c.E.Add("trigger.field", $"فیلد «{sf.Label}» برای نویسندهٔ قاعده پنهان است و در محرک به کار نمی‌رود.");
+        }
+        if (t.Type == TriggerTypes.Updated)
+            foreach (var f in t.Fields.Select(c.Field).OfType<FieldDef>().Where(c.HiddenForAuthor))
+                c.E.Add("trigger.fields", $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در محرک به کار نمی‌رود.");
+    }
+
     // ================================================================================== condition
 
     private static readonly HashSet<string> SystemConditionFields =
         ["$number", "$title", "$status", "$createdAt", "$updatedAt", "$createdBy", "$owner", "$orgUnit", "$updatedBy"];
 
-    private static JsonNode? ValidateCondition(JsonNode? condition, Scope c)
+    private static JsonNode? ValidateCondition(JsonNode? condition, Scope c, string part = "condition")
     {
         if (condition is null || condition is JsonValue jv && jv.GetValueKind() == JsonValueKind.Null || Condition.IsEmpty(condition)) return null;
         var type = c.Trigger.Type;
@@ -229,19 +263,41 @@ public sealed partial class RuleValidator(
         List<string> errors;
         try { errors = Condition.Validate(condition, Known); }
         catch (Exception e) when (e is InvalidOperationException or FormatException) { errors = ["شرط درست نیست (نام فیلد و عملگر باید متن باشند)."]; }
-        foreach (var err in errors) c.E.Add("condition", err);
+        if (errors.Count == 0) errors.AddRange(RefErrors(condition).Distinct());
+        foreach (var err in errors) c.E.Add(part, err);
         if (errors.Count == 0)
             foreach (var name in Fields(condition).Distinct())
             {
                 var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..]
                     : name.StartsWith("changed.", StringComparison.Ordinal) ? name["changed.".Length..] : name;
                 if (c.Field(key) is not { } f) continue;
-                if (c.SensitiveForAuthor(f)) c.E.Add("condition", $"شرط از فیلد حساس «{f.Label}» استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
-                if (c.HiddenForAuthor(f)) c.E.Add("condition", $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در شرط به کار نمی‌رود.");
+                if (c.SensitiveForAuthor(f)) c.E.Add(part, $"شرط از {Scope.SensitiveLabel(f)} استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
+                if (c.HiddenForAuthor(f)) c.E.Add(part, $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در شرط به کار نمی‌رود.");
             }
         if (type == TriggerTypes.Schedule && Fields(condition).Any(n => n.StartsWith("user.", StringComparison.Ordinal)))
-            c.E.Add("condition", "در زمان‌بندی، شرط‌های «کاربر» به نویسندهٔ قاعده اشاره می‌کنند؛ آن‌ها را با شرط روی فیلدها جایگزین کنید.");
+            c.E.Add(part, "در زمان‌بندی، شرط‌های «کاربر» به نویسندهٔ قاعده اشاره می‌کنند؛ آن‌ها را با شرط روی فیلدها جایگزین کنید.");
         return condition.DeepClone();
+    }
+
+    /// <summary>Values a condition may take from the person or the environment instead of a fixed value (Condition.cs).</summary>
+    private static readonly HashSet<string> ConditionRefs =
+    [
+        "user.id", "user.username", "user.title", "user.employeeNo", "user.managerId", "user.orgUnitId", "user.orgUnitPath", "user.groups",
+        "user.roles", "env.now", "env.today", "env.hour", "env.weekday", "env.ip",
+    ];
+
+    /// <summary>"ref" must be text naming a known reference (anything else makes the evaluator and the SQL compiler throw).</summary>
+    private static IEnumerable<string> RefErrors(JsonNode? c)
+    {
+        if (c is not JsonObject o) yield break;
+        if (o["all"] is JsonArray all) { foreach (var x in all) foreach (var e in RefErrors(x)) yield return e; yield break; }
+        if (o["any"] is JsonArray any) { foreach (var x in any) foreach (var e in RefErrors(x)) yield return e; yield break; }
+        if (o.ContainsKey("not")) { foreach (var e in RefErrors(o["not"])) yield return e; yield break; }
+        if (!o.TryGetPropertyValue("ref", out var r) || r is null) yield break;
+        if (r is not JsonValue v || v.GetValueKind() != JsonValueKind.String) { yield return "مرجع شرط باید متن باشد (مثل user.id)."; yield break; }
+        var path = v.GetValue<string>();
+        if (!ConditionRefs.Contains(path) && !(path.StartsWith("user.attributes.", StringComparison.Ordinal) && path.Length > "user.attributes.".Length))
+            yield return $"مرجع «{path}» در شرط شناخته نیست.";
     }
 
     private static IEnumerable<string> Fields(JsonNode? c)
@@ -331,7 +387,7 @@ public sealed partial class RuleValidator(
                     if (sourceKey == "$actor" && c.Trigger.Type == TriggerTypes.Schedule) c.E.Add(key, "در زمان‌بندی کسی رویداد را نساخته است؛ «انجام‌دهنده» در دسترس نیست.");
                 }
                 else if (c.Field(sourceKey) is not { } sf) c.E.Add(key, $"فیلد «{sourceKey}» در فرم نیست.");
-                else if (c.SensitiveForAuthor(sf)) c.E.Add(key, $"نویسندهٔ قاعده اجازهٔ دیدن فیلد حساس «{sf.Label}» را ندارد.");
+                else if (c.SensitiveForAuthor(sf)) c.E.Add(key, $"نویسندهٔ قاعده اجازهٔ دیدن {Scope.SensitiveLabel(sf)} را ندارد.");
                 else if (c.HiddenForAuthor(sf)) c.E.Add(key, $"فیلد «{sf.Label}» برای نویسندهٔ قاعده پنهان است.");
                 o["source"] = source;
                 break;
@@ -598,8 +654,16 @@ public sealed partial class RuleValidator(
             if (!WebhookSender.HeaderName().IsMatch(secretName) || WebhookSender.ReservedHeaders.Contains(secretName)) c.E.Add(key, $"نام سرآیند «{secretName}» پذیرفته نیست.");
             else if (value == WebhookSender.Mask)
             {
-                stored = (c.Existing?.Actions.OfType<JsonObject>().FirstOrDefault(x => Js.Str(x, "id") == actionId)?["secretHeader"] as JsonObject) is { } old ? Js.Str(old, "value") : null;
+                // the stored secret goes only where it was typed for: the same action, scheme, host and port, and header
+                var old = c.Existing?.Actions.OfType<JsonObject>().FirstOrDefault(x => Js.Str(x, "id") == actionId);
+                var oldSecret = old?["secretHeader"] as JsonObject;
+                stored = oldSecret is null ? null : Js.Str(oldSecret, "value");
                 if (stored is null) c.E.Add(key, "مقدار محرمانهٔ سرآیند را دوباره وارد کنید.");
+                else if (!SameDestination(Js.Str(old, "url"), url) || !string.Equals(Js.Str(oldSecret, "name"), secretName, StringComparison.OrdinalIgnoreCase))
+                {
+                    stored = null;
+                    c.E.Add(key, "نشانی مقصد یا نام سرآیند محرمانه تغییر کرده است؛ مقدار محرمانهٔ سرآیند را دوباره وارد کنید.");
+                }
             }
             else if (value.Length is 0 or > 2000) c.E.Add(key, "مقدار محرمانهٔ سرآیند را وارد کنید (حداکثر ۲۰۰۰ نویسه).");
             else if (!webhooks.CanEncrypt) c.E.Add(key, "کلید رمزنگاری سامانه تنظیم نشده است؛ مقدار محرمانه ذخیره نمی‌شود.");
@@ -615,6 +679,13 @@ public sealed partial class RuleValidator(
             ["includePrevious"] = Js.Bool(a, "includePrevious"),
         };
     }
+
+    /// <summary>The same scheme, host and port (the path may change: the secret still goes to the same service).</summary>
+    private static bool SameDestination(string? before, string? after) =>
+        Uri.TryCreate(before?.Trim(), UriKind.Absolute, out var a) && Uri.TryCreate(after?.Trim(), UriKind.Absolute, out var b)
+        && string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.IdnHost, b.IdnHost, StringComparison.OrdinalIgnoreCase)
+        && a.Port == b.Port;
 
     // ---------------------------------------------------------------------------------- setOwner
 

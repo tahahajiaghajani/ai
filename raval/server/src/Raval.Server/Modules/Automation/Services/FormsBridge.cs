@@ -46,6 +46,14 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
     public Task<bool> Can(UserContext who, FormRow form, ParsedSchema current, Guid recordId, Perm perm, NpgsqlTransaction? tx, CancellationToken ct) =>
         security.Can(who, form, current, recordId, perm, tx, ct);
 
+    /// <summary>Whether the person may edit the record, as the record page decides it (permissions.edit): EditItems on it,
+    /// and for a record attached to a process case also ManageLists (such records are edited from the kartable).</summary>
+    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema current, RecordRow row, NpgsqlTransaction? tx, CancellationToken ct)
+    {
+        if (row.DeletedAt is not null || !await security.Can(who, form, current, row.Id, Perm.EditItems, tx, ct)) return false;
+        return row.ProcessInstanceId is null || who.IsSystem || (await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists);
+    }
+
     /// <summary>A record is readable: ViewItems while it exists, DeleteItems once it is in the recycle bin (as the records page).</summary>
     public Task<bool> CanRead(UserContext who, FormRow form, ParsedSchema current, RecordRow row, NpgsqlTransaction? tx, CancellationToken ct) =>
         security.Can(who, form, current, row.Id, row.DeletedAt is null ? Perm.ViewItems : Perm.DeleteItems, tx, ct);
@@ -65,9 +73,22 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
     public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, CancellationToken ct) =>
         security.FieldAccess(who, schema, ct);
 
+    /// <summary>Field access on a record of version <paramref name="schema"/>: that version's rules and the current one's
+    /// (a field hidden later is hidden on old records too), as the record page applies them.</summary>
+    public Task<Dictionary<string, string>> FieldAccess(UserContext who, ParsedSchema schema, ParsedSchema current, CancellationToken ct) =>
+        security.FieldAccess(who, schema, current, ct);
+
     /// <summary>SQL of a field or system column for conditions (null: unknown, or sensitive when not allowed).</summary>
     public static (string Sql, FieldKind Kind)? Resolve(ParsedSchema schema, string name, bool allowSensitive) =>
         RecordSecurity.Resolve(schema, name, allowSensitive);
+
+    private static readonly ParsedSchema NoFields = ParsedSchema.Parse(new JsonObject());
+
+    /// <summary>The fields RQL may name (the records list's own list): the form's current fields and the record's system
+    /// columns — only the system columns for a rule of every form (<paramref name="schema"/> null). Hidden fields and,
+    /// without ViewSensitive, sensitive ones are known but may not be filtered on.</summary>
+    public static List<RqlField> RqlFields(ParsedSchema? schema, bool canSensitive, IReadOnlySet<string> hidden) =>
+        RecordQuery.RqlFields(schema ?? NoFields, canSensitive, hidden);
 
     public static JsonNode Mask(FieldDef f, JsonNode? v) => RecordSecurity.Mask(f, v);
 
@@ -85,12 +106,14 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
 
     public static string? SystemLabel(string key) => SystemFields.ByKey.TryGetValue(key, out var d) ? d.Label : null;
 
-    /// <summary>A value as people read it: option labels, names, Jalali dates, Persian digits for numbers.</summary>
+    /// <summary>A value as people read it: option labels, names, Jalali dates and times and numbers in Persian digits
+    /// (like {{$today}} beside them).</summary>
     public static string Display(FieldDef f, JsonNode? v)
     {
         if (Empty(v)) return "";
         if (FieldTypes.Numeric.Contains(f.Type) && ConditionEvaluator.Num(v) is { } n)
             return PersianText.FormatNumber(n, n == decimal.Truncate(n) ? 0 : Math.Min(f.Decimals ?? 2, 6));
+        if (f.Type is "date" or "datetime" or "time") return PersianText.ToPersianDigits(ValueText.Display(f, v));
         return ValueText.Display(f, v);
     }
 

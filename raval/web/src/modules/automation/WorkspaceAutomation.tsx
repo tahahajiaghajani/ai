@@ -12,6 +12,9 @@ import { actionLabel } from "./model";
 import { RunLog } from "./RunLog";
 import { RunStatusTag } from "./parts";
 
+/** A badge count in Persian digits (antd writes a number's digits in Latin), «۹۹۹+» above the limit; zero is shown too. */
+export const countText = (n: number, max: number): string => (n > max ? `${faNum(max)}+` : faNum(n));
+
 /** Workspace tab «اتوماسیون»: the rules (switch on/off, last run, failures) and the run log. */
 export function WorkspaceAutomation({ ws }: { ws: Workspace }) {
   const [tab, setTab] = useState("rules");
@@ -110,7 +113,7 @@ function RuleList({ ws, rules, loading, error, onLog }: { ws: Workspace; rules: 
             width: 100,
             render: (_, r) => (
               <Space>
-                {r.stats ? <Badge count={r.stats.failures ?? 0} showZero color={(r.stats.failures ?? 0) > 0 ? "red" : "green"} overflowCount={999} /> : <span className="muted">—</span>}
+                {r.stats ? <Badge count={countText(r.stats.failures ?? 0, 999)} color={(r.stats.failures ?? 0) > 0 ? "red" : "green"} /> : <span className="muted">—</span>}
                 {r.lastError && <Tooltip title={`${r.lastError} (${formatJalali(r.lastErrorAt ?? r.updatedAt, true)})`}><WarningOutlined style={{ color: "#d97706" }} /></Tooltip>}
               </Space>
             ),
