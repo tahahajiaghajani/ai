@@ -120,8 +120,7 @@ public sealed class AuthModule : IModule
         if (u.MfaEnabled)
         {
             if (string.IsNullOrWhiteSpace(req.MfaCode)) return Results.Ok(new { status = "mfa_code_required" });
-            var secret = sp.GetRequiredService<SecretProtector>().Unprotect(u.MfaSecret!);
-            if (!Totp.Verify(secret, req.MfaCode, DateTime.UtcNow)) return await Fail("bad_mfa_code", u.Id);
+            if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ct)) return await Fail("bad_mfa_code", u.Id);
             mfaPassed = true;
         }
         var token = await sessions.Create(userId!.Value, mfaPassed, ip, http.Request.Headers.UserAgent.ToString(), ct);
@@ -132,6 +131,15 @@ public sealed class AuthModule : IModule
     }
 
     private static ApiException Locked() => new(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
+
+    /// <summary>
+    /// Checks a two-step code and takes its time step, once: a code that was already used (or an older one of the
+    /// window) is refused, whichever client sends it again (RFC 6238 §5.2). Atomic across parallel requests.
+    /// </summary>
+    private static async Task<bool> AcceptCode(Db db, SecretProtector protector, Guid userId, string storedSecret, string? code, CancellationToken ct) =>
+        Totp.MatchStep(protector.Unprotect(storedSecret), code, DateTime.UtcNow) is { } step
+        && await db.Exec("update iam.users set mfa_last_step = @step where id = @userId and (mfa_last_step is null or mfa_last_step < @step)",
+            new { userId, step }, ct) == 1;
 
     /// <summary>
     /// Counts a failed sign-in step (password or two-step code). At the threshold the account locks for the policy's
@@ -209,7 +217,7 @@ public sealed class AuthModule : IModule
         // an enrolled person's secret is never replaced (nor shown) by a session, finished or not
         if (await db.Scalar<bool>("select mfa_enabled from iam.users where id = @id", new { id = u.Id }, ct)) throw AlreadyEnrolled();
         var secret = Totp.NewSecret();
-        await db.Exec("update iam.users set mfa_secret = @s where id = @id and not mfa_enabled", new { id = u.Id, s = protector.Protect(secret) }, ct);
+        await db.Exec("update iam.users set mfa_secret = @s, mfa_last_step = null where id = @id and not mfa_enabled", new { id = u.Id, s = protector.Protect(secret) }, ct);
         var org = (await settings.Get<GeneralSettings>(ct)).OrgNameEn ?? AppInfo.NameEn;
         return Results.Ok(new { secret, uri = Totp.ProvisioningUri(secret, u.Username, $"{AppInfo.NameEn} ({org})") });
     }
@@ -223,7 +231,7 @@ public sealed class AuthModule : IModule
         if (row.Enabled) throw AlreadyEnrolled();
         if (row.Secret is null) throw ApiException.BadRequest("ابتدا کد QR را دریافت کنید.");
         if (row.LockedUntil > DateTime.UtcNow) throw Locked();
-        if (!Totp.Verify(protector.Unprotect(row.Secret), req.Code, DateTime.UtcNow))
+        if (!await AcceptCode(db, protector, u.Id, row.Secret, req.Code, ct))
         {
             await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
@@ -243,7 +251,7 @@ public sealed class AuthModule : IModule
         var row = await db.One<(string? Secret, DateTime? LockedUntil)>("select mfa_secret, locked_until from iam.users where id = @id and mfa_enabled", new { id = u.Id }, ct);
         if (row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
         if (row.LockedUntil > DateTime.UtcNow) throw Locked();
-        if (!Totp.Verify(protector.Unprotect(row.Secret), req.Code, DateTime.UtcNow))
+        if (!await AcceptCode(db, protector, u.Id, row.Secret, req.Code, ct))
         {
             var s = await settings.Get<SecuritySettings>(ct);
             if (await CountFailure(db, s, u.Id, ct)) await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip }, ct: ct);
@@ -281,12 +289,12 @@ public sealed class AuthModule : IModule
             }
         }
         if (string.IsNullOrWhiteSpace(req.Code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.", "code_required");
-        if (!Totp.Verify(protector.Unprotect(row.Secret), req.Code, DateTime.UtcNow))
+        if (!await AcceptCode(db, protector, u.Id, row.Secret, req.Code, ct))
         {
             await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
-        await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null, failed_logins = 0 where id = @id", new { id = u.Id }, ct);
+        await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null, mfa_last_step = null, failed_logins = 0 where id = @id", new { id = u.Id }, ct);
         await audit.Write(who, "auth.mfa_disabled", "user", u.Id.ToString(), ct: ct);
         return Results.Ok(new { ok = true });
     }

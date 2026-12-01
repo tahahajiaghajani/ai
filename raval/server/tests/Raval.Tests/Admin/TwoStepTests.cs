@@ -54,3 +54,37 @@ public class TwoStepTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.False(await app.Db.Scalar<bool>("select mfa_enabled from iam.users where id = @id", new { id }));
     }
 }
+
+/// <summary>A code of the authenticator app is accepted once (RFC 6238 §5.2): an observed or phished code opens no second
+/// session. Its own fixture keeps the sign-ins under the per-address rate limit.</summary>
+public class TotpReplayTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    [DbFact]
+    public async Task ACodeSignsInOnce()
+    {
+        var id = await app.User("tr_once", password: "Once-Pass-123");
+        var secret = await SignInKit.EnrolMfa(app, id);
+        async Task<int> Login(string code) =>
+            (await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "tr_once", password = "Once-Pass-123", mfaCode = code })).Status;
+        var code = Totp.Code(secret, DateTime.UtcNow);
+        Assert.Equal(200, await Login(code));
+        // the reported way: the same code again, from another client
+        Assert.Equal(401, await Login(code));
+        // nor an older code of the window once a newer one was used
+        Assert.Equal(401, await Login(Totp.Code(secret, DateTime.UtcNow.AddSeconds(-30))));
+        // the next code is a new one
+        Assert.Equal(200, await Login(Totp.Code(secret, DateTime.UtcNow.AddSeconds(30))));
+    }
+
+    [DbFact]
+    public async Task TheCodeThatFinishedEnrolmentDoesNotSignInAgain()
+    {
+        await app.User("tr_enrol", password: "Enrol-Pass-123");
+        var c = await app.Login("tr_enrol", "Enrol-Pass-123");
+        var secret = (await c.PostJson("/api/auth/mfa/setup", new { })).Str("secret");
+        var code = Totp.Code(secret, DateTime.UtcNow);
+        Assert.Equal(200, await c.Status(HttpMethod.Post, "/api/auth/mfa/enable", new { code }));
+        var again = await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "tr_enrol", password = "Enrol-Pass-123", mfaCode = code });
+        Assert.Equal(401, again.Status);
+    }
+}

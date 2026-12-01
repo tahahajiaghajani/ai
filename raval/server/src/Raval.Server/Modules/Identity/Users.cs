@@ -437,7 +437,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         await access.DemandContains(who, id, ct);
         await db.Tx(async (c, tx) =>
         {
-            await c.ExecuteAsync(tx.Cmd("update iam.users set mfa_enabled = false, mfa_secret = null, updated_at = now() where id = @id", new { id }, ct));
+            await c.ExecuteAsync(tx.Cmd("update iam.users set mfa_enabled = false, mfa_secret = null, mfa_last_step = null, updated_at = now() where id = @id", new { id }, ct));
             await audit.Log(who, "user.mfa_reset", "user", id.ToString(), tx: tx, ct: ct);
             if (who.User?.Id != id)
                 await notifier.Add(tx, Notice.Of(id, "security.mfa_reset", "ورود دومرحله‌ای حساب شما بازنشانی شد",

@@ -93,14 +93,23 @@ public static class Totp
     }
 
     /// <summary>Accepts the previous, current and next 30-second window.</summary>
-    public static bool Verify(string base32Secret, string? code, DateTime utc)
+    public static bool Verify(string base32Secret, string? code, DateTime utc) => MatchStep(base32Secret, code, utc) is not null;
+
+    /// <summary>The time step (30-second counter) of the window — previous, current or next — whose code
+    /// <paramref name="code"/> is, or null. Callers that sign people in accept each step once (RFC 6238 §5.2).</summary>
+    public static long? MatchStep(string base32Secret, string? code, DateTime utc)
     {
-        if (string.IsNullOrWhiteSpace(code)) return false;
+        if (string.IsNullOrWhiteSpace(code)) return null;
         code = Persian.PersianText.ToLatinDigits(code.Trim());
+        long? match = null;
         for (var w = -1; w <= 1; w++)
-            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(Code(base32Secret, utc.AddSeconds(30 * w))), Encoding.ASCII.GetBytes(code)))
-                return true;
-        return false;
+        {
+            var at = utc.AddSeconds(30 * w);
+            // every window is compared (constant time), the latest matching one wins
+            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(Code(base32Secret, at)), Encoding.ASCII.GetBytes(code)))
+                match = (long)(at - DateTime.UnixEpoch).TotalSeconds / 30;
+        }
+        return match;
     }
 
     public static string ProvisioningUri(string secret, string account, string issuer) =>
