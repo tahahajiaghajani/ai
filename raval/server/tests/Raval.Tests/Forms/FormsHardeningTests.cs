@@ -258,4 +258,77 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         // the visible cells still filter
         Assert.Equal(1, Total(await FormsKit.List(reader, formId, new { filter = Cond("startsWith", text[..text.IndexOf("علی", StringComparison.Ordinal)]) })));
     }
+
+    private static byte[] Xlsx(Action<ClosedXML.Excel.IXLWorksheet> fill)
+    {
+        using var wb = new ClosedXML.Excel.XLWorkbook();
+        fill(wb.Worksheets.Add("داده"));
+        using var ms = new MemoryStream();
+        wb.SaveAs(ms);
+        return ms.ToArray();
+    }
+
+    [DbFact]
+    public async Task ImportFilesAreReadWithinBounds()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "bounded-import");
+        var formId = await FormsKit.Form(admin, ws, "people-i", """{"components":[{"type":"text","key":"name","label":"نام","required":true}]}""");
+        async Task<HttpResponseMessage> Preview(string name, byte[] bytes, string type) =>
+            await admin.PostAsJsonAsync($"/api/forms/{formId}/import/preview", new { blobId = await FormsKit.Upload(admin, name, bytes, type) });
+        const string xlsxType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+        // a sparse sheet (a cell in the last row) is read by its cells, not by its range
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var sparse = await (await Preview("sparse.xlsx", Xlsx(s => { s.Cell("A1").Value = "نام"; s.Cell("A1048576").Value = "علی"; }), xlsxType)).Json();
+        Assert.Equal(1, sparse["rowCount"]!.GetValue<int>());
+        Assert.Equal("علی", sparse["sample"]![0]![0]!.GetValue<string>());
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), watch.Elapsed.ToString());
+
+        // a cell in the last column is refused up front (it would make every row 16,384 columns wide)
+        var wide = await Preview("wide.xlsx", Xlsx(s => { s.Cell("A1").Value = "نام"; s.Cell("XFD1").Value = "x"; s.Cell("XFD1048576").Value = "y"; }), xlsxType);
+        Assert.Equal(400, (int)wide.StatusCode);
+        Assert.Contains("ستون", await wide.Content.ReadAsStringAsync());
+
+        // CSV is read only up to the row limit, then refused
+        var csv = new System.Text.StringBuilder("نام\n");
+        for (var i = 0; i < 6000; i++) csv.Append("شخص ").Append(i).Append('\n');
+        var many = await Preview("many.csv", System.Text.Encoding.UTF8.GetBytes(csv.ToString()), "text/csv");
+        Assert.Equal(400, (int)many.StatusCode);
+        Assert.Contains("۵٬۰۰۰", await many.Content.ReadAsStringAsync());
+        // quoted fields keep delimiters, quotes and line breaks
+        var quoted = await (await Preview("quoted.csv", System.Text.Encoding.UTF8.GetBytes("﻿نام;شرح\r\n\"علی; رضا\";\"خط \"\"یک\"\"\nخط دو\"\r\n"), "text/csv")).Json();
+        Assert.Equal(["نام", "شرح"], quoted["headers"]!.AsArray().Select(h => h!.GetValue<string>()));
+        Assert.Equal("علی; رضا", quoted["sample"]![0]![0]!.GetValue<string>());
+        Assert.Equal("خط \"یک\"\nخط دو", quoted["sample"]![0]![1]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task ImportDryRunsTakeNoNumbers()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "dry-run");
+        var formId = await FormsKit.Form(admin, ws, "dry-i", """{"components":[{"type":"text","key":"name","label":"نام","required":true}]}""");
+        await FormsKit.Create(admin, formId, new { name = "نخست" });   // the counter row exists
+        var store = app.Services.GetRequiredService<Raval.Modules.Forms.Services.RecordStore>();
+        await using var c = await app.Database.Db.OpenAsync();
+        await using var tx = await c.BeginTransactionAsync();
+        var dry = await store.SaveCore(tx, UserContext.System(), formId, 1, null, new JsonObject { ["name"] = "آزمایشی" },
+            new RecordSaveOptions(), Raval.Modules.Forms.Services.RecordStore.SaveMode.DryRun);
+        Assert.Null(dry.Number);
+        // another submission can take the next number while the dry run is still open
+        await using var other = await app.Database.Db.OpenAsync();
+        var value = await other.ExecuteScalarAsync<long>("select value from core.counters where scope like @s for update nowait", new { s = $"form:{formId}%" });
+        Assert.Equal(1, value);
+        await tx.RollbackAsync();
+
+        var csv = await FormsKit.Upload(admin, "dry.csv", System.Text.Encoding.UTF8.GetBytes("نام\nالف\nب\n"), "text/csv");
+        var result = await admin.PostJson($"/api/forms/{formId}/import", new { blobId = csv, commit = false });
+        Assert.Equal(2, result["valid"]!.GetValue<int>());
+        var done = await admin.PostJson($"/api/forms/{formId}/import", new { blobId = csv, commit = true });
+        Assert.Equal(2, done["imported"]!.GetValue<int>());
+        var numbers = (await FormsKit.List(admin, formId, new { sort = "$number:asc" }))["items"]!.AsArray().Select(i => i!["number"]!.GetValue<string>()).ToList();
+        Assert.Equal(3, numbers.Count);
+        Assert.Equal(3, numbers.Distinct().Count());
+    }
 }
