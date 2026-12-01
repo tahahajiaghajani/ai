@@ -60,11 +60,13 @@ public class SchedulerTests
     private readonly GateExecutor _exec = new();
     private readonly FakeResources _res = new();
     private readonly ManualTime _time = new();
+    private readonly AiMetrics _metrics;
     private readonly AiScheduler _s;
 
     public SchedulerTests()
     {
-        _s = new AiScheduler(_exec, _res, new AiMetrics(_time), _time, NullLogger<AiScheduler>.Instance);
+        _metrics = new AiMetrics(_time);
+        _s = new AiScheduler(_exec, _res, _metrics, _time, NullLogger<AiScheduler>.Instance);
         _s.Policy = new SchedulerPolicy { ReservedInteractiveSlots = 1, PerUserConcurrency = 2, MaxQueue = 100, MaxQueuePerUser = 50, MaxInteractiveWaitSeconds = 0, AgingSeconds = 60 };
     }
 
@@ -92,8 +94,8 @@ public class SchedulerTests
         return w;
     }
 
-    private EmbedWork Embed(int user, int texts, AiPriority priority = AiPriority.Background, string target = "e1") =>
-        new(Enumerable.Range(0, texts).Select(i => $"متن {user}-{i}").ToList(), new AiCaller(Users[user], "docs.embed", priority), texts * 10, TimeSpan.FromMinutes(5), default)
+    private EmbedWork Embed(int user, int texts, AiPriority priority = AiPriority.Background, string target = "e1", TimeSpan? timeout = null, CancellationToken ct = default) =>
+        new(Enumerable.Range(0, texts).Select(i => $"متن {user}-{i}").ToList(), new AiCaller(Users[user], "docs.embed", priority), texts * 10, timeout ?? TimeSpan.FromMinutes(5), ct)
         {
             Candidates = [new Candidate(target, 0)],
         };
@@ -243,6 +245,55 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task PersonsBackgroundWorkDoesNotHoldUpWhatTheyWaitForOnScreen()
+    {
+        Targets(Target(capacity: 8));
+        // two document summaries of person 1 run under their name
+        var summaries = Enumerable.Range(0, 2).Select(_ => Chat(1, AiPriority.Background)).ToList();
+        foreach (var w in summaries) _s.Enqueue(w);
+        await StartedItems(2);
+        var ask = Chat(1);
+        _s.Enqueue(ask);
+        await Wait.Until(() => _exec.IsRunning(ask), what: "the person's interactive call runs beside their background work");
+        var ask2 = Chat(1);
+        _s.Enqueue(ask2);
+        await Wait.Until(() => _exec.IsRunning(ask2), what: "second interactive call");
+        // their own interactive calls do count: a third waits for one of them, and its status says so
+        var statuses = new List<AiQueueStatus>();
+        var ask3 = Chat(1, statuses: statuses);
+        _s.Enqueue(ask3);
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(ask3));
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds > 0, "a call held by the person's limit is not 'soon'");
+        // and so does everything of a higher class for their next background call
+        var summary3 = Chat(1, AiPriority.Background);
+        _s.Enqueue(summary3);
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(summary3));
+        // other people are not affected
+        var other = Chat(2);
+        _s.Enqueue(other);
+        await Wait.Until(() => _exec.IsRunning(other), what: "another person");
+        await Release(ask);
+        await Wait.Until(() => _exec.IsRunning(ask3), what: "third interactive call after the first ended");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task WaitEstimateKnowsTheReservedSlot()
+    {
+        Targets(Target(capacity: 2));
+        var running = Chat(1, AiPriority.Background);
+        _s.Enqueue(running);
+        await StartedItems(1);
+        // one slot is free, but it is kept for interactive work: a background call is not "soon"
+        var statuses = new List<AiQueueStatus>();
+        _s.Enqueue(Chat(2, AiPriority.Background, statuses: statuses));
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds > 0);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task FullQueueIsBusyWithRetryAfter()
     {
         _s.Policy = _s.Policy with { MaxQueue = 2, MaxQueuePerUser = 50 };
@@ -368,6 +419,73 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task OverloadedProviderIsAskedAgainOnlyAfterABackoff()
+    {
+        Targets(Target(capacity: 2));
+        var calls = 0;
+        _exec.Immediate = (_, _) => Interlocked.Increment(ref calls) <= 2 ? ExecResult.Retry(new AiBusyException(10, "شلوغ")) : ExecResult.Ok();
+        var statuses = new List<AiQueueStatus>();
+        var w = Chat(1, statuses: statuses);
+        _s.Enqueue(w);
+        await Wait.Until(() => calls >= 1, what: "first attempt");
+        await Task.Delay(50);
+        _s.Tick();
+        await Task.Delay(50);
+        // HTTP 429: the call waits in the queue instead of going straight back to the provider
+        Assert.Equal(1, calls);
+        Assert.Equal(1, _s.Waiting);
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds >= 1);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _s.Tick();
+        await Wait.Until(() => calls >= 2, what: "second attempt after 1 s");
+        // the backoff doubles after the second refusal
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _s.Tick();
+        await Task.Delay(50);
+        Assert.Equal(2, calls);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _s.Tick();
+        await Wait.Until(() => w.IsFinished, what: "third attempt");
+        Assert.Equal(WorkOutcome.Ok, w.Outcome);
+        Assert.Equal(3, w.Attempts);
+    }
+
+    [Fact]
+    public async Task CallIsNotHeldPastItsDeadlineForAProviderThatAsksForALongPause()
+    {
+        Targets(Target(capacity: 1));
+        // the provider's quota is spent: "try again in 10 minutes"
+        _exec.Immediate = (_, _) => ExecResult.Retry(new AiBusyException(600, "سهمیهٔ سرویس مدل تمام شد."), TimeSpan.FromMinutes(10));
+        var w = Chat(1, timeout: TimeSpan.FromMinutes(3));
+        _s.Enqueue(w);
+        await Wait.Until(() => w.IsFinished, what: "ended at once, not at its deadline");
+        Assert.Equal(WorkOutcome.Error, w.Outcome);
+        var e = await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Channel.Reader.ReadAllAsync()) { } });
+        Assert.Equal(600, e.RetryAfterSeconds);
+        Assert.Single(_exec.Started);
+    }
+
+    [Fact]
+    public async Task TimeOnAFailedProviderIsNotQueueTime()
+    {
+        Targets(Target("a"), Target("b", group: 1));
+        var w = Chat(1, target: "a", fallback: ["b"]);
+        _s.Enqueue(w);
+        await Wait.Until(() => _exec.IsRunning(w), what: "running on a");
+        // provider a stalls for two minutes, then the call succeeds on b in three seconds
+        _time.Advance(TimeSpan.FromSeconds(120));
+        _exec.Finish(w, ExecResult.Fallback(new AiUnavailableException("پاسخ نداد")));
+        await Wait.Until(() => _exec.IsRunning(w) && w.Target?.Id == "b", what: "running on b");
+        _time.Advance(TimeSpan.FromSeconds(3));
+        _exec.Finish(w);
+        await Wait.Until(() => w.IsFinished);
+        Assert.Equal(WorkOutcome.Ok, w.Outcome);
+        Assert.Equal(TimeSpan.Zero, w.QueueTime); // it never waited in a queue
+        Assert.Equal(TimeSpan.FromSeconds(3), w.RunTime);
+        Assert.Equal(0, _metrics.Snapshot().WaitP95Ms);
+    }
+
+    [Fact]
     public async Task UnavailableTargetIsSkippedAndDrained()
     {
         var aUp = true;
@@ -407,6 +525,40 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task CallLeavingAMergedBatchEndsAtOnce()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed, batch: 16));
+        var first = Embed(1, 2);
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first));
+        using var cts = new CancellationTokenSource();
+        var leaving = Embed(2, 3, ct: cts.Token);
+        var staying = Embed(3, 4);
+        var late = Embed(4, 2, timeout: TimeSpan.FromSeconds(1));
+        foreach (var w in new[] { leaving, staying, late }) _s.Enqueue(w);
+        await Release(first);
+        await Wait.Until(() => _exec.Started.Count == 2, what: "merged batch");
+        Assert.Equal(3, _exec.Started.Last().Batch.Count);
+
+        // the provider does not answer: one caller leaves, another call's deadline passes
+        cts.Cancel();
+        await Wait.Until(() => leaving.IsFinished, what: "the caller who left is let go at once");
+        Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.Result.Task);
+        Assert.Equal((0, 0), _s.FlowCounts("u:" + Users[2].ToString("N")));
+        await Wait.Until(() => late.IsFinished, what: "the deadline ends the call");
+        Assert.Equal(WorkOutcome.Timeout, late.Outcome);
+        await Assert.ThrowsAsync<AiBusyException>(() => late.Result.Task);
+        // the provider call goes on for the call still waiting for it
+        Assert.False(staying.IsFinished);
+        Assert.Empty(_exec.Cancelled);
+        _exec.Finish(staying);
+        Assert.Equal(4, (await staying.Result.Task).Length);
+        Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
+        await Wait.Until(() => _s.Running == 0, what: "slot released");
+    }
+
+    [Fact]
     public async Task WaitingTooLongTimesOut()
     {
         Targets(Target(capacity: 1));
@@ -437,6 +589,44 @@ public class SchedulerTests
         _s.Pump();
         await Wait.Until(() => _exec.IsRunning(w), what: "dispatched once ready");
         lock (statuses) Assert.Equal("running", statuses.Last().State);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task SlowLoadingModelIsWokenEvenWhenAnInteractiveCallIsRefused()
+    {
+        _s.Policy = _s.Policy with { MaxInteractiveWaitSeconds = 120 };
+        // the model's last load took 150 s and it was unloaded since: too long for a person to wait on screen
+        var state = TargetState.Unloaded;
+        var woken = 0;
+        Targets(Target("big", availability: () => new TargetAvailability(state, null, 150), wake: () => { Interlocked.Increment(ref woken); state = TargetState.Loading; }));
+        var e = Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(1, target: "big")));
+        Assert.InRange(e.RetryAfterSeconds, 121, 600);
+        Assert.Equal(1, woken); // it loads now, so the person's retry finds it ready
+        state = TargetState.Ready;
+        var retry = Chat(1, target: "big");
+        _s.Enqueue(retry);
+        await Wait.Until(() => _exec.IsRunning(retry), what: "retry served once loaded");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task InteractiveCallUsesTheNextModelWhileThePreferredOneLoadsTooLong()
+    {
+        _s.Policy = _s.Policy with { MaxInteractiveWaitSeconds = 120 };
+        var large = TargetState.Unloaded;
+        var woken = 0;
+        Targets(Target("large", availability: () => new TargetAvailability(large, null, 300), wake: () => { Interlocked.Increment(ref woken); large = TargetState.Loading; }),
+            Target("chat", group: 1));
+        var w = Chat(1, target: "large", fallback: ["chat"]);
+        _s.Enqueue(w);
+        Assert.Equal("chat", w.Target!.Id); // the normal model answers now
+        Assert.Equal(1, woken);              // the large one gets ready for later calls
+        await Wait.Until(() => _exec.IsRunning(w), what: "served by the normal model");
+        // work that may wait still waits for the preferred model
+        var report = Chat(2, AiPriority.Standard, target: "large", fallback: ["chat"]);
+        _s.Enqueue(report);
+        Assert.Equal("large", report.Target!.Id);
         _s.Dispose();
     }
 
@@ -485,6 +675,23 @@ public class SchedulerTests
         // a long prompt is slow to start by nature: not overload when it matches the uncontended speed
         Assert.False(l.OnSample(new ExecSample(TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(8), 6000, 40), 4, false, now.AddSeconds(60), p));
         Assert.Equal(4, l.Limit);
+    }
+
+    [Fact]
+    public async Task LimitCutByOverloadGrowsBackWhileTheTargetStaysBusy()
+    {
+        // an embedding provider (no latency-based limit) answered 429 three times during a re-index
+        Targets(Target("e1", capacity: 4, kind: WorkKind.Embed));
+        var t = _s.Target("e1")!;
+        var now = _time.GetUtcNow();
+        for (var i = 0; i < 3; i++) t.Limiter.OnOverload(now.AddSeconds(6 * i), _s.Policy.Aimd);
+        Assert.Equal(1, t.Limiter.Limit);
+        // the re-index goes on: work keeps waiting, so the target is never idle at a tick
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        var parts = Enumerable.Range(0, 40).Select(i => Embed(i % 10, 1)).ToList();
+        foreach (var w in parts) _s.Enqueue(w);
+        await Wait.Until(() => parts.All(w => w.IsFinished), what: "re-index done");
+        Assert.Equal(4, t.Limiter.Limit);
     }
 
     [Fact]

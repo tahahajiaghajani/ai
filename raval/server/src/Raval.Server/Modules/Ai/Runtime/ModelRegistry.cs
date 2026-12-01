@@ -138,6 +138,9 @@ public sealed partial class ModelRegistry
     public string Dir { get; }
     public string ManifestPath => Path.Combine(Dir, ManifestName);
     public event Action? Changed;
+    /// <summary>Why models.json could not be read (null when it was). While set, nothing is written to it.</summary>
+    public string? ManifestError => _manifestError;
+    private volatile string? _manifestError;
 
     [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,79}$")] private static partial Regex NameRegex();
     [GeneratedRegex(@"-(\d{5})-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase)] private static partial Regex ShardRegex();
@@ -185,6 +188,8 @@ public sealed partial class ModelRegistry
         try
         {
             LoadIfChanged();
+            // an unreadable models.json lists nothing we can trust: every file would look unlisted
+            if (_manifestError is not null) return [];
             return ScanFolder().Where(f => !_manifest.Models.Any(m => Same(m.File, f))).Select(Describe).ToList();
         }
         finally { _lock.Release(); }
@@ -259,6 +264,7 @@ public sealed partial class ModelRegistry
         var path = ManifestPath;
         var stamp = System.IO.File.Exists(path) ? System.IO.File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
         if (stamp == _manifestWrite && _manifestWrite != default) { RefreshStatus(); return; }
+        var previous = _manifestWrite;
         _manifestWrite = stamp;
         ModelsManifest manifest = new();
         if (stamp != DateTime.MinValue)
@@ -266,14 +272,17 @@ public sealed partial class ModelRegistry
             try { manifest = JsonSerializer.Deserialize<ModelsManifest>(System.IO.File.ReadAllText(path), FileJson) ?? new(); }
             catch (Exception e)
             {
-                _log?.LogError(e, "models.json could not be read; keeping the last good list");
+                // keep the last good list (empty at start-up) and never write over the file: it holds the roles, the
+                // active choices, the installer's SHA-256 values and arguments the administrator has to fix, not lose
+                _manifestError = "فایل فهرست مدل‌ها (models.json) خوانده نشد؛ تا آن را درست نکنید چیزی در آن نوشته نمی‌شود. " + e.Message;
+                _log?.LogError(e, "models.json could not be read; keeping the last good list and writing nothing until it is fixed");
                 return;
             }
         }
+        _manifestError = null;
         // only files inside the models folder (a hand-edited "../" never reaches the rest of the disk)
-        var root = Path.GetFullPath(Dir) + Path.DirectorySeparatorChar;
         manifest.Models = manifest.Models.Where(m => !string.IsNullOrWhiteSpace(m.File)
-            && Path.GetFullPath(Path.Combine(Dir, m.File.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar))).StartsWith(root, StringComparison.OrdinalIgnoreCase)).ToList();
+            && IsInside(Dir, Path.GetFullPath(Path.Combine(Dir, m.File.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar))))).ToList();
         foreach (var m in manifest.Models)
         {
             m.File = m.File.Replace('\\', '/');
@@ -288,7 +297,16 @@ public sealed partial class ModelRegistry
             foreach (var extra in g.Where(m => m.Active).Skip(1)) extra.Active = false;
         _manifest = manifest;
         RefreshStatus();
+        // written by someone else since we last read it (a hand edit, `raval models import`, a file fixed after an
+        // error): the runtime follows it as it follows our own changes
+        if (stamp != DateTime.MinValue && previous != default) RaiseChanged();
     }
+
+    private void RaiseChanged() => _ = Task.Run(() =>
+    {
+        try { Changed?.Invoke(); }
+        catch (Exception e) { _log?.LogWarning(e, "models change listener failed"); }
+    });
 
     /// <summary>Fills missing facts (size, GGUF header) and the status of each entry.</summary>
     private void RefreshStatus()
@@ -342,12 +360,14 @@ public sealed partial class ModelRegistry
 
     private void TrySave()
     {
+        if (_manifestError is not null) return;
         try { Save(); }
         catch (Exception e) { _log?.LogWarning(e, "models.json could not be written"); }
     }
 
     private void Save()
     {
+        if (_manifestError is { } unreadable) throw ApiException.Conflict(unreadable, "models_manifest_unreadable");
         Directory.CreateDirectory(Dir);
         var copy = new ModelsManifest
         {
@@ -365,20 +385,40 @@ public sealed partial class ModelRegistry
         _manifestWrite = System.IO.File.GetLastWriteTimeUtc(ManifestPath);
     }
 
-    private async Task<T> Change<T>(Func<T> change, CancellationToken ct)
+    /// <summary>Runs a change of the list and saves it — all or nothing: when the change or the save fails, the list in
+    /// memory goes back to what it was (it is not read again while models.json keeps its timestamp) and
+    /// <paramref name="undo"/> reverts what the change did on disk.</summary>
+    private async Task<T> Change<T>(Func<T> change, CancellationToken ct, Action? undo = null)
     {
         T result;
         await _lock.WaitAsync(ct);
         try
         {
             LoadIfChanged();
-            result = change();
-            Save();
+            if (_manifestError is { } unreadable) throw ApiException.Conflict(unreadable, "models_manifest_unreadable");
+            var before = new ModelsManifest { Version = _manifest.Version, Models = _manifest.Models.Select(Clone).ToList() };
+            try
+            {
+                result = change();
+                Save();
+            }
+            catch
+            {
+                _manifest = before;
+                undo?.Invoke();
+                throw;
+            }
         }
         finally { _lock.Release(); }
         Changed?.Invoke();
         return result;
     }
+
+    /// <summary>Is a full path inside the models folder — not the folder itself, nor a sibling whose name starts the same
+    /// way ("models-old")? Letter case counts except on Windows.</summary>
+    internal static bool IsInside(string dir, string fullPath) =>
+        fullPath.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)) + Path.DirectorySeparatorChar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private ModelEntry Find(string name) =>
         _manifest.Models.FirstOrDefault(m => m.Name == name) ?? throw ApiException.NotFound("مدل پیدا نشد.");
@@ -387,8 +427,9 @@ public sealed partial class ModelRegistry
     public async Task<ModelEntry> RegisterExisting(string file, ModelImport import, string source = "folder", CancellationToken ct = default)
     {
         file = file.Replace('\\', '/').TrimStart('/');
+        // a path relative to the models folder: a drive path ("C:/…/models-old/x.gguf") would replace it in Combine
         var path = Path.GetFullPath(Path.Combine(Dir, file));
-        if (!path.StartsWith(Path.GetFullPath(Dir), StringComparison.OrdinalIgnoreCase) || file.Contains(".."))
+        if (Path.IsPathRooted(file) || !IsInside(Dir, path) || file.Contains(".."))
             throw ApiException.BadRequest("فایل باید داخل پوشهٔ مدل‌ها باشد.");
         if (!System.IO.File.Exists(path)) throw ApiException.NotFound("فایل در پوشهٔ مدل‌ها پیدا نشد.");
         var info = ReadGguf(path);
@@ -406,30 +447,43 @@ public sealed partial class ModelRegistry
         Directory.CreateDirectory(Dir);
         var fileName = SafeFileName(Path.GetFileName(sourcePath));
         var target = Path.Combine(Dir, fileName);
-        string sha;
-        if (Path.GetFullPath(target) == sourcePath) sha = await Hash(sourcePath, ct);
-        else
+        if (Path.GetFullPath(target) == sourcePath)
         {
-            if (System.IO.File.Exists(target)) throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست.");
-            var tmp = Path.Combine(Dir, "." + Guid.NewGuid().ToString("N") + ".part");
+            var inPlace = await Hash(sourcePath, ct);
+            return await Change(() => Add(fileName, info, import, "cli", inPlace), ct);
+        }
+        if (System.IO.File.Exists(target)) throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست.");
+        var tmp = Path.Combine(Dir, "." + Guid.NewGuid().ToString("N") + ".part");
+        if (move && Path.GetPathRoot(sourcePath) == Path.GetPathRoot(Path.GetFullPath(Dir)))
+        {
+            // moved, not copied: into the folder under a temporary name, then in with its registration — and back to
+            // where it was when the registration is refused
+            System.IO.File.Move(sourcePath, tmp);
             try
             {
-                if (move && Path.GetPathRoot(sourcePath) == Path.GetPathRoot(Path.GetFullPath(Dir)))
-                {
-                    System.IO.File.Move(sourcePath, tmp);
-                    sha = await Hash(tmp, ct);
-                }
-                else
-                {
-                    await using (var src = System.IO.File.OpenRead(sourcePath))
-                        sha = await CopyHashing(src, tmp, ct);
-                    if (move) System.IO.File.Delete(sourcePath);
-                }
-                System.IO.File.Move(tmp, target);
+                var sha = await Hash(tmp, ct);
+                return await AddMovedIn(tmp, target, () => Add(fileName, info, import, "cli", sha), ct);
             }
-            finally { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); }
+            catch
+            {
+                try { System.IO.File.Move(tmp, sourcePath); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log?.LogWarning(e, "model {File} not moved back", sourcePath); }
+                throw;
+            }
         }
-        return await Change(() => Add(fileName, info, import, "cli", sha), ct);
+        try
+        {
+            string sha;
+            await using (var src = System.IO.File.OpenRead(sourcePath))
+                sha = await CopyHashing(src, tmp, ct);
+            var entry = await AddMovedIn(tmp, target, () => Add(fileName, info, import, "cli", sha), ct);
+            // the copy is registered: only now may the original go
+            if (move)
+                try { System.IO.File.Delete(sourcePath); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log?.LogWarning(e, "imported model {File} not deleted from its old place", sourcePath); }
+            return entry;
+        }
+        finally { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); }
     }
 
     /// <summary>Saves an uploaded model (streamed, hashed on the way) into the models folder and registers it.</summary>
@@ -450,10 +504,30 @@ public sealed partial class ModelRegistry
         {
             var sha = await CopyHashing(content, tmp, ct);
             var info = ReadGguf(tmp);
-            System.IO.File.Move(tmp, target);
-            return await Change(() => Add(fileName, info, import, "upload", sha), ct);
+            return await AddMovedIn(tmp, target, () => Add(fileName, info, import, "upload", sha), ct);
         }
         finally { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); }
+    }
+
+    /// <summary>Moves a new model file to its place in the folder and registers it, as one change under the registry's
+    /// lock: when the registration is refused (role, name, an embedding model as a chat model…) or cannot be saved, the
+    /// file goes back where it came from — no unlisted file is left to block a retry ("a file with this name exists")
+    /// or to be registered with guessed values at the next start.</summary>
+    private Task<ModelEntry> AddMovedIn(string from, string target, Func<ModelEntry> register, CancellationToken ct)
+    {
+        var moved = false;
+        return Change(() =>
+        {
+            try { System.IO.File.Move(from, target); }
+            catch (IOException) when (System.IO.File.Exists(target)) { throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست."); }
+            moved = true;
+            return register();
+        }, ct, undo: () =>
+        {
+            if (!moved) return;
+            try { System.IO.File.Move(target, from); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log?.LogWarning(e, "refused model {File} not moved back", target); }
+        });
     }
 
     private static GgufInfo ReadGguf(string path)
@@ -545,22 +619,36 @@ public sealed partial class ModelRegistry
     public Task<ModelEntry> Remove(string name, bool deleteFile, CancellationToken ct = default) => Change(() =>
     {
         var m = Find(name);
+        // the files first: one that cannot be deleted leaves the model listed, and the delete can be tried again
+        if (deleteFile) DeleteFiles(PathOf(m));
         _manifest.Models.Remove(m);
-        if (deleteFile)
-        {
-            var path = PathOf(m);
-            try
-            {
-                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
-                var shard = ShardRegex().Match(Path.GetFileName(path));
-                if (shard.Success)
-                    foreach (var other in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path)[..shard.Index] + "-*-of-" + shard.Groups[2].Value + ".gguf"))
-                        System.IO.File.Delete(other);
-            }
-            catch (IOException e) { throw ApiException.Conflict("فایل مدل در حال استفاده است؛ ابتدا موتور را متوقف کنید. (" + e.Message + ")"); }
-        }
         return m;
     }, ct);
+
+    /// <summary>Deletes a model file and the other shards of a split model.</summary>
+    private static void DeleteFiles(string path)
+    {
+        try
+        {
+            var files = new List<string>();
+            if (System.IO.File.Exists(path)) files.Add(path);
+            var shard = ShardRegex().Match(Path.GetFileName(path));
+            if (shard.Success)
+                files.AddRange(Directory.EnumerateFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path)[..shard.Index] + "-*-of-" + shard.Groups[2].Value + ".gguf")
+                    .Where(f => !string.Equals(Path.GetFullPath(f), path, StringComparison.OrdinalIgnoreCase)));
+            foreach (var file in files)
+            {
+                // copied from read-only media a model keeps the read-only attribute, which stops a delete on Windows
+                var attributes = System.IO.File.GetAttributes(file);
+                if (attributes.HasFlag(FileAttributes.ReadOnly)) System.IO.File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+                System.IO.File.Delete(file);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw ApiException.Conflict("فایل مدل پاک نشد: در حال استفاده است (مثلاً محاسبهٔ SHA-256 یا موتور) یا اجازهٔ پاک کردن آن نیست؛ کمی بعد دوباره تلاش کنید. (" + e.Message + ")");
+        }
+    }
 
     /// <summary>Registers every unlisted GGUF file in the folder (roles guessed; hashed in the background).</summary>
     public async Task<int> RegisterUnlisted(CancellationToken ct = default)

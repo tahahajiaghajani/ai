@@ -245,7 +245,11 @@ public sealed class FakeResources : IAiResources
     }
     public bool BulkMayRun { get; set; } = true;
     public int ActiveRequests { get; set; }
+    /// <summary>The governor's last sample (may be older than the last process exit).</summary>
     public long AvailableRamMb { get; set; } = 12_000;
+    /// <summary>What a reading taken now returns (default: the sample).</summary>
+    public Func<long>? FreshRam { get; set; }
+    public long ReadAvailableRamMb() => FreshRam?.Invoke() ?? AvailableRamMb;
     public Task Refresh(CancellationToken ct = default) => Task.CompletedTask;
     public event Action<Pressure, Pressure>? PressureChanged;
 }
@@ -282,30 +286,35 @@ public sealed class FakeProcessHost(FakeNetwork network) : ILlamaProcessHost
 public sealed class FakeProcess(int id, LaunchPlan plan, FakeLlm server) : IHostedProcess
 {
     private readonly TaskCompletionSource _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int? _exitCode;
+    private bool _disposed;
     public int Id { get; } = id;
     public LaunchPlan Plan { get; } = plan;
     public FakeLlm Server { get; } = server;
     public bool HasExited => _exit.Task.IsCompleted;
-    public int? ExitCode { get; private set; }
+    /// <summary>Unknown once disposed, as with a real process.</summary>
+    public int? ExitCode => _disposed ? null : _exitCode;
     public Task Exited => _exit.Task;
     public bool Killed { get; private set; }
+    /// <summary>What it printed (a loader failure prints nothing).</summary>
+    public IReadOnlyList<string> Output { get; set; } = ["error: simulated crash"];
 
     public void Kill()
     {
         Killed = true;
-        ExitCode ??= -1;
+        _exitCode ??= -1;
         _exit.TrySetResult();
     }
 
     /// <summary>Simulates a crash.</summary>
     public void Crash(int code = 3)
     {
-        ExitCode = code;
+        _exitCode = code;
         _exit.TrySetResult();
     }
 
-    public IReadOnlyList<string> Tail(int lines = 30) => ["error: simulated crash"];
-    public void Dispose() { }
+    public IReadOnlyList<string> Tail(int lines = 30) => Output;
+    public void Dispose() => _disposed = true;
 }
 
 /// <summary>
@@ -471,6 +480,56 @@ public static class GgufFiles
         if (pooling is { } p) meta[$"{arch}.pooling_type"] = p;
         Gguf.WriteHeader(f, meta, tensorCount: 3);
         if (padding > 0) f.Write(new byte[padding]);
+    }
+}
+
+/// <summary>Keeps a file from being deleted for a while, the way a model file can be on a server: held open without
+/// FILE_SHARE_DELETE on Windows (the background SHA-256 does that), a read-only folder for a normal Unix user, the
+/// immutable flag for root (who ignores folder permissions). Null when this machine offers none of these.</summary>
+public static class Undeletable
+{
+    public static IDisposable? Hold(string path) =>
+        OperatingSystem.IsWindows() ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read) : HoldOnUnix(path);
+
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private static IDisposable? HoldOnUnix(string path)
+    {
+        var dir = Path.GetDirectoryName(path)!;
+        var mode = File.GetUnixFileMode(dir);
+        File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        if (!MayWrite(dir)) return new Undo(() => File.SetUnixFileMode(dir, mode));
+        File.SetUnixFileMode(dir, mode);
+        return Run("chattr", "+i", path) ? new Undo(() => Run("chattr", "-i", path)) : null;
+    }
+
+    private static bool MayWrite(string dir)
+    {
+        var probe = Path.Combine(dir, ".probe-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            File.WriteAllText(probe, "");
+            File.Delete(probe);
+            return true;
+        }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static bool Run(string exe, params string[] args)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(exe) { RedirectStandardError = true, RedirectStandardOutput = true };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            p.WaitForExit(10_000);
+            return p.HasExited && p.ExitCode == 0;
+        }
+        catch { return false; }
+    }
+
+    private sealed class Undo(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
     }
 }
 

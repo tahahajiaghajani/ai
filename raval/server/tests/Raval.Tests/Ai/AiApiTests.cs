@@ -366,6 +366,27 @@ public class ManagedRuntimeTests(ManagedAiTestApp app) : IClassFixture<ManagedAi
     }
 
     [DbFact]
+    public async Task DeletingTheRunningModelHandsTheRoleToItsNextModel()
+    {
+        await Ready();
+        var adminName = "rt_del_" + Guid.NewGuid().ToString("N")[..8];
+        await app.CreateUser(adminName, admin: true);
+        var admin = await app.Login(adminName);
+        GgufFiles.Write(Path.Combine(app.Options.ModelsDir, "qwen3-second-q4_k_m.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 4096);
+        await admin.PostJson("/api/ai/admin/models/import", new { file = "qwen3-second-q4_k_m.gguf", role = "chat", activate = true });
+        await Wait.Until(() => Runtime.View(ModelRoles.Chat) is { State: RoleState.Ready, Model.Name: "qwen3-second-q4_k_m" }, 20_000, "the second model serves");
+
+        (await admin.DeleteAsync("/api/ai/admin/models/qwen3-second-q4_k_m?deleteFile=true")).EnsureSuccessStatusCode();
+        Assert.False(File.Exists(Path.Combine(app.Options.ModelsDir, "qwen3-second-q4_k_m.gguf")));
+        // the process was ended to free the file, but nobody stopped the role: the remaining model answers
+        Assert.NotEqual(RoleState.Stopped, Runtime.View(ModelRoles.Chat).State);
+        var r = await app.Ai.Chat(new ChatRequest { Messages = [ChatMessage.User("بعد")] }, new AiCaller(null, "test", AiPriority.Interactive));
+        Assert.Equal("پاسخ llama-chat: بعد", r.Content);
+        Assert.Equal("qwen3-tiny-instruct-q4_k_m", Runtime.View(ModelRoles.Chat).Model!.Name);
+        await Ready();
+    }
+
+    [DbFact]
     public async Task CallersSeeLoadingWhileTheModelRestarts()
     {
         await Ready();

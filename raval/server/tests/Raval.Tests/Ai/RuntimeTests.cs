@@ -115,6 +115,22 @@ public class LaunchPlannerTests
     }
 
     [Fact]
+    public void GpuProbedWhileOurModelRanCountsItOnce()
+    {
+        // a 16 GB card; "re-detect GPU" ran while the chat model held most of it
+        var p = Profile("medium", 32_768, 8, new GpuInfo("NVIDIA RTX A4000", "NVIDIA", 16_376, 15_890, "nvidia-smi"));
+        var cold = Plan(ModelRoles.Chat, Chat8B, p, [Cuda(15_890, 16_376), Cpu]);
+        Assert.True(cold.FullOffload);
+        var reprobed = Cuda(15_890 - cold.EstimatedVramMb, 16_376) with { ModelsVramMb = cold.EstimatedVramMb };
+        // the chat model restarts: the memory it just released is free again
+        var again = Plan(ModelRoles.Chat, Chat8B, p, [reprobed, Cpu]);
+        Assert.True(again.FullOffload, string.Join(" | ", again.Warnings));
+        Assert.Equal(cold.ContextPerSlot, again.ContextPerSlot);
+        // another role starting beside it: the running chat model is taken off once, not twice
+        Assert.Equal("cuda", Plan(ModelRoles.Embed, BgeM3, p, [reprobed, Cpu], vramOthers: cold.EstimatedVramMb).Backend);
+    }
+
+    [Fact]
     public void SmallGpuGetsPartOfTheLayers()
     {
         var p = Profile("large", 65_536, 16, new GpuInfo("NVIDIA T400", "NVIDIA", 8_192, 7_500, "nvidia-smi"));
@@ -331,6 +347,104 @@ public class ModelRegistryTests : IDisposable
     }
 
     [Fact]
+    public async Task RefusedUploadLeavesNoFileBehind()
+    {
+        var bert = Model("bert");
+        // an embedding model uploaded as a chat model: refused once the whole file is in
+        var e = await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(bert), "bge-m3-Q8_0.gguf",
+            new ModelImport(null, null, ModelRoles.Chat, null, null, null, null, null), bert.Length));
+        Assert.Equal(400, e.Status);
+        Assert.False(File.Exists(Path.Combine(_options.ModelsDir, "bge-m3-Q8_0.gguf")));
+        Assert.Empty(_registry.UnlistedFiles());
+        // the retry with the right role is not "a file with this name exists"
+        var entry = await _registry.SaveUpload(new MemoryStream(bert), "bge-m3-Q8_0.gguf", new ModelImport(null, null, ModelRoles.Embed, null, null, null, null, null), bert.Length);
+        Assert.Equal(ModelRoles.Embed, entry.Role);
+        // an API client's unknown role or bad name: refused, nothing left either
+        await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(Model()), "x.gguf", new ModelImport(null, null, "foo", null, null, null, null, null), null));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.SaveUpload(new MemoryStream(Model()), "y.gguf", new ModelImport("Bad Name!", null, null, null, null, null, null, null), null));
+        // registered but models.json cannot be written: the file does not stay behind unlisted either
+        Directory.CreateDirectory(_registry.ManifestPath + ".tmp");
+        await Assert.ThrowsAnyAsync<Exception>(() => _registry.SaveUpload(new MemoryStream(Model()), "z.gguf", new ModelImport(null, null, null, null, null, null, null, null), null));
+        Directory.Delete(_registry.ManifestPath + ".tmp");
+        Assert.Equal(["bge-m3-Q8_0.gguf"], Directory.GetFiles(_options.ModelsDir, "*.gguf").Select(Path.GetFileName));
+        Assert.Empty(Directory.GetFiles(_options.ModelsDir, "*.part"));
+        Assert.Single(await _registry.List());
+    }
+
+    [Fact]
+    public async Task RefusedCliImportKeepsTheSourceFile()
+    {
+        var source = Path.Combine(_dir, "downloads", "bge-m3.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        File.WriteAllBytes(source, Model("bert"));
+        var chat = new ModelImport(null, null, ModelRoles.Chat, null, null, null, null, null);
+        await Assert.ThrowsAsync<ApiException>(() => _registry.ImportFile(source, chat, move: true));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.ImportFile(source, chat, move: false));
+        Assert.True(File.Exists(source)); // `raval models import --move` refused: the file is where it was
+        Assert.False(File.Exists(Path.Combine(_options.ModelsDir, "bge-m3.gguf")));
+        var entry = await _registry.ImportFile(source, new ModelImport(null, null, ModelRoles.Embed, null, null, null, null, null), move: true);
+        Assert.Equal(ModelRoles.Embed, entry.Role);
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(Path.Combine(_options.ModelsDir, "bge-m3.gguf")));
+    }
+
+    [Fact]
+    public async Task FailedFileDeleteKeepsTheModelListed()
+    {
+        var path = Path.Combine(_options.ModelsDir, "locked", "m.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, Model());
+        await _registry.RegisterExisting("locked/m.gguf", new ModelImport("m1", null, "chat", null, null, null, null, true));
+        await Wait.Until(() => _registry.List().Result.Single().Sha256 is not null, what: "hashed");
+        using (var hold = Undeletable.Hold(path))
+        {
+            if (hold is null) return; // nothing on this machine keeps a file from being deleted
+            var e = await Assert.ThrowsAsync<ApiException>(() => _registry.Remove("m1", deleteFile: true));
+            Assert.Equal(409, e.Status);
+            Assert.True(File.Exists(path));
+            // still listed, here and for the next reader, and the delete can be tried again
+            Assert.Equal("m1", Assert.Single(await _registry.List()).Name);
+            Assert.Equal("m1", _registry.Active(ModelRoles.Chat)?.Name);
+            Assert.Equal("m1", Assert.Single(await new ModelRegistry(_options).List()).Name);
+        }
+        await _registry.Remove("m1", deleteFile: true);
+        Assert.False(File.Exists(path));
+        Assert.Empty(await _registry.List());
+    }
+
+    [Fact]
+    public async Task ChangeThatCannotBeSavedIsUndoneInMemory()
+    {
+        await _registry.SaveUpload(new MemoryStream(Model()), "a.gguf", new ModelImport("a", null, "chat", null, null, null, null, true), null);
+        await _registry.SaveUpload(new MemoryStream(Model()), "b.gguf", new ModelImport("b", null, "chat", null, null, null, null, false), null);
+        // models.json cannot be written (here its temporary file's name is taken by a folder)
+        Directory.CreateDirectory(_registry.ManifestPath + ".tmp");
+        await Assert.ThrowsAnyAsync<Exception>(() => _registry.Activate("b"));
+        Assert.Equal("a", _registry.Active(ModelRoles.Chat)?.Name); // the list in memory agrees with the file
+        Directory.Delete(_registry.ManifestPath + ".tmp");
+        await _registry.Activate("b");
+        Assert.Equal("b", _registry.Active(ModelRoles.Chat)?.Name);
+    }
+
+    [Fact]
+    public async Task ImportTakesOnlyFilesInsideTheModelsFolder()
+    {
+        var dir = _options.ModelsDir;
+        Assert.True(ModelRegistry.IsInside(dir, Path.GetFullPath(Path.Combine(dir, "sub", "x.gguf"))));
+        // a sibling folder whose name starts with the models folder's is not inside it
+        Assert.False(ModelRegistry.IsInside(dir, Path.GetFullPath(dir + "-old/x.gguf")));
+        Assert.False(ModelRegistry.IsInside(dir, Path.GetFullPath(dir)));
+
+        // POST /models/import with the sibling's full path (on Windows "C:/ProgramData/Raval/models-old/x.gguf")
+        var sibling = Path.GetFullPath(dir + "-old/x.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(sibling)!);
+        File.WriteAllBytes(sibling, Model());
+        await Assert.ThrowsAsync<ApiException>(() => _registry.RegisterExisting(sibling.Replace('\\', '/'), new ModelImport(null, null, "chat", null, null, null, null, null)));
+        await Assert.ThrowsAsync<ApiException>(() => _registry.RegisterExisting("../models-old/x.gguf", new ModelImport(null, null, "chat", null, null, null, null, null)));
+        Assert.Empty(await _registry.List());
+    }
+
+    [Fact]
     public async Task HandWrittenManifestIsAccepted()
     {
         Directory.CreateDirectory(_options.ModelsDir);
@@ -354,6 +468,38 @@ public class ModelRegistryTests : IDisposable
         Assert.Equal(["--jinja"], chat.Args!);
         Assert.Equal("missing", list.Single(m => m.File == "missing.gguf").Status);
         Assert.Null(_registry.Active(ModelRoles.Embed));
+    }
+
+    [Fact]
+    public async Task UnreadableManifestIsNeverOverwritten()
+    {
+        Directory.CreateDirectory(_options.ModelsDir);
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "qwen3-4b.gguf"), Model());
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "qwen3-1.7b.gguf"), Model());
+        // a hand edit with a Windows path: "\Q" is not a valid JSON escape
+        const string broken = """
+            { "models": [ { "name": "qwen3-4b", "file": "qwen\Qwen3-4B.gguf", "role": "chatLarge", "sha256": "ab12", "args": ["--jinja"], "active": true } ] }
+            """;
+        var path = Path.Combine(_options.ModelsDir, "models.json");
+        await File.WriteAllTextAsync(path, broken);
+
+        // the service start registers unlisted files: with an unreadable list every file would look unlisted
+        Assert.Equal(0, await _registry.RegisterUnlisted());
+        Assert.Equal(broken, await File.ReadAllTextAsync(path));
+        Assert.Contains("models.json", _registry.ManifestError);
+        Assert.Empty(_registry.UnlistedFiles());
+        Assert.Null(_registry.Active(ModelRoles.Chat));
+        var refused = await Assert.ThrowsAsync<ApiException>(() => _registry.Activate("qwen3-4b"));
+        Assert.Equal(409, refused.Status);
+        Assert.Contains("models.json", refused.Message);
+        Assert.Equal(broken, await File.ReadAllTextAsync(path));
+
+        // fixed by hand: read again
+        await File.WriteAllTextAsync(path, """{ "models": [ { "name": "qwen3-4b", "file": "qwen3-4b.gguf", "role": "chat", "active": true } ] }""");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+        Assert.Equal("qwen3-4b", _registry.Active(ModelRoles.Chat)?.Name);
+        Assert.Null(_registry.ManifestError);
+        Assert.Equal(1, await _registry.RegisterUnlisted());
     }
 
     [Fact]
@@ -383,6 +529,7 @@ public class LlamaRuntimeTests : IAsyncLifetime
     private readonly FakeResources _res = new();
     private readonly ManualTime _time = new();
     private FakeProcessHost _host = null!;
+    private HardwareProfile _profile = null!;
     private ModelRegistry _registry = null!;
     private AiSettingsCache _settings = null!;
     private LlamaRuntime _runtime = null!;
@@ -394,7 +541,7 @@ public class LlamaRuntimeTests : IAsyncLifetime
         Directory.CreateDirectory(Path.Combine(_dir, "llama", "cpu"));
         await File.WriteAllTextAsync(Path.Combine(_dir, "llama", "cpu", LlamaDevices.ExeName), "fake");
         GgufFiles.Write(Path.Combine(options.ModelsDir, "chat-a.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
-        var profile = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "small" } });
+        var profile = _profile = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "small" } });
         _registry = new ModelRegistry(options, null, profile.ModelTier);
         _settings = new AiSettingsCache(null!);
         _settings.Set(new AiSettings { PreloadChat = false, IdleUnloadMinutes = 5, UnloadIdleOnlyUnderPressure = true });
@@ -478,6 +625,27 @@ public class LlamaRuntimeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CrashWithoutOutputIsReportedWithItsExitCode()
+    {
+        await Ready();
+        var process = _host.Current(ModelRoles.Chat)!;
+        // Windows' loader stops a llama-server whose CUDA or Visual C++ DLL is missing before it prints anything
+        process.Output = [];
+        process.Crash(unchecked((int)0xC0000135));
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Backoff, what: "backoff");
+        Assert.Contains("0xC0000135", _runtime.View(ModelRoles.Chat).Message);
+
+        _time.Advance(TimeSpan.FromSeconds(2));
+        await _runtime.Supervise();
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "restarted");
+        var second = _host.Current(ModelRoles.Chat)!;
+        second.Output = [];
+        second.Crash(3);
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Backoff, what: "backoff again");
+        Assert.EndsWith("کد خروج 3", _runtime.View(ModelRoles.Chat).Message);
+    }
+
+    [Fact]
     public async Task AdministratorStopAndStart()
     {
         await Ready();
@@ -489,6 +657,108 @@ public class LlamaRuntimeTests : IAsyncLifetime
         Assert.Equal(RoleState.Stopped, _runtime.View(ModelRoles.Chat).State);
         await _runtime.Start(ModelRoles.Chat);
         await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "started again");
+    }
+
+    [Fact]
+    public async Task RestartPlansWithTheMemoryTheOldProcessFreed()
+    {
+        // a model whose 2 × 8192 context needs about 4.3 GB of KV cache: it fits 8 GB free, not 8 GB minus itself
+        GgufFiles.Write(Path.Combine(_registry.Dir, "chat-kv.gguf"), "qwen3", layers: 64, ctx: 32768, embedding: 4096, heads: 32, kvHeads: 8, padding: 1024);
+        await _registry.RegisterExisting("chat-kv.gguf", new ModelImport("chat-kv", null, "chat", null, null, null, null, true));
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).Model?.Name == "chat-kv", what: "chat-kv picked");
+        // the machine: 8 GB free less what the running llama-servers hold; the governor samples it every 2 s
+        _res.FreshRam = () => 8_000 - _host.Processes.Values.Where(p => !p.HasExited).Sum(p => p.Plan.EstimatedRamMb);
+        _res.AvailableRamMb = 8_000;
+        await Ready();
+        var cold = _host.Started.Last();
+        Assert.Equal(8192, cold.ContextPerSlot);
+        Assert.Equal(2, cold.Parallel);
+
+        // the last sample was taken while the model ran; the restart plans right after the old process exited
+        _res.AvailableRamMb = 8_000 - cold.EstimatedRamMb;
+        await _runtime.Restart(ModelRoles.Chat);
+        var again = _host.Started.Last();
+        Assert.NotSame(cold, again);
+        Assert.Equal(cold.ContextPerSlot, again.ContextPerSlot);
+        Assert.Equal(cold.Parallel, again.Parallel);
+        Assert.Equal(cold.Warnings, again.Warnings);
+    }
+
+    [Fact]
+    public async Task UnreadableManifestAtStartIsKeptAndTheRolesSayWhy()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "raval-runtime-" + Guid.NewGuid().ToString("N"));
+        var options = new RavalOptions { DataDir = dir, Ai = { LlamaDir = Path.Combine(_dir, "llama"), BasePort = 33000 + Random.Shared.Next(0, 300) * 20 } };
+        GgufFiles.Write(Path.Combine(options.ModelsDir, "chat-a.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
+        var manifest = Path.Combine(options.ModelsDir, "models.json");
+        const string broken = """
+            { "models": [ { "name": "chat-a", "file": "models\chat-a.gguf", "role": "chat", "sha256": "ab12", "active": true } ] }
+            """;
+        await File.WriteAllTextAsync(manifest, broken);
+        var registry = new ModelRegistry(options, null, _profile.ModelTier);
+        var runtime = new LlamaRuntime(options, _profile, registry, _settings, _res, _host, _net.Factory(), _time, NullLogger<LlamaRuntime>.Instance);
+        try
+        {
+            await runtime.StartAsync(CancellationToken.None);
+            await Wait.Until(() => runtime.View(ModelRoles.Chat).Message?.Contains("models.json") == true, what: "the role says why it has no model");
+            Assert.Equal(RoleState.Off, runtime.View(ModelRoles.Chat).State);
+            Assert.Equal(broken, await File.ReadAllTextAsync(manifest)); // not rewritten from guesses
+
+            // fixed by hand: the service follows the file once it reads it again (the models page lists every 10 s)
+            await File.WriteAllTextAsync(manifest, """{ "models": [ { "name": "chat-a", "file": "chat-a.gguf", "role": "chat", "active": true } ] }""");
+            File.SetLastWriteTimeUtc(manifest, DateTime.UtcNow.AddSeconds(5));
+            Assert.Single(await registry.List());
+            await Wait.Until(() => runtime.View(ModelRoles.Chat).State == RoleState.Unloaded, what: "the role follows the fixed list");
+        }
+        finally
+        {
+            await runtime.StopAsync(CancellationToken.None);
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private LlamaBuild Vulkan(long freeMb) =>
+        new("vulkan", Path.Combine(_dir, "llama", "vulkan", LlamaDevices.ExeName), [new LlamaDevice("Vulkan", 0, "AMD Radeon RX 7600", 8176, freeMb)]);
+
+    [Fact]
+    public async Task GpuRedetectWhileAModelRunsDoesNotCountItsMemoryTwice()
+    {
+        var cpu = _runtime.Builds.Single(b => b.Backend == "cpu");
+        _runtime.SetBuilds([Vulkan(1_500), cpu]);
+        await Ready();
+        var first = _host.Started.Last();
+        Assert.Equal("vulkan", first.Backend);
+        Assert.True(first.FullOffload);
+
+        // «شناسایی دوبارهٔ GPU» while the model runs: the device's free memory now leaves out what the model holds
+        _runtime.TakeProbe([Vulkan(1_500 - first.EstimatedVramMb), cpu]);
+        await _runtime.Restart(ModelRoles.Chat);
+        var again = _host.Started.Last();
+        Assert.NotSame(first, again);
+        Assert.Equal("vulkan", again.Backend);
+        Assert.True(again.FullOffload, string.Join(" | ", again.Warnings));
+    }
+
+    [Fact]
+    public async Task CancelledGpuRedetectKeepsTheDevicesItHad()
+    {
+        if (OperatingSystem.IsWindows()) return; // the stand-in llama-server below is a shell script
+        var dir = Path.Combine(_dir, "llama", "vulkan");
+        Directory.CreateDirectory(dir);
+        var exe = Path.Combine(dir, LlamaDevices.ExeName);
+        await File.WriteAllTextAsync(exe, "#!/bin/sh\nsleep \"$(cat \"$(dirname \"$0\")/delay\" 2>/dev/null || echo 0)\"\n"
+            + "echo 'Available devices:'\necho '  Vulkan0: AMD Radeon RX 7600 (8176 MiB, 7900 MiB free)'\n");
+        File.SetUnixFileMode(exe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        await _runtime.RefreshDevices();
+        Assert.Equal(7900, Assert.Single(_runtime.Builds.Single(b => b.Backend == "vulkan").Devices).FreeMb);
+
+        // the administrator closes the page while the probe runs: that request is cancelled, the GPU is still there
+        await File.WriteAllTextAsync(Path.Combine(dir, "delay"), "3");
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _runtime.RefreshDevices(cts.Token));
+        var vulkan = _runtime.Builds.Single(b => b.Backend == "vulkan");
+        Assert.Null(vulkan.ProbeError);
+        Assert.Equal(7900, Assert.Single(vulkan.Devices).FreeMb);
     }
 
     [Fact]

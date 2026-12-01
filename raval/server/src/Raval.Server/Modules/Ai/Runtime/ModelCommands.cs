@@ -30,6 +30,11 @@ public static class ModelCommands
                 case "list":
                 {
                     var list = await registry.List();
+                    if (registry.ManifestError is { } unreadable)
+                    {
+                        Console.Error.WriteLine("error: " + unreadable);
+                        return 1;
+                    }
                     foreach (var m in list)
                         Console.WriteLine($"{(m.Active ? "*" : " ")} {m.Name,-40} {m.Role,-10} {m.SizeBytes / 1048576.0,10:0} MB  {m.Tier,-8} {m.Status,-10} {m.File}");
                     foreach (var f in registry.UnlistedFiles())

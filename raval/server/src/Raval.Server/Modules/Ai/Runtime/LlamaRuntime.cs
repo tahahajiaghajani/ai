@@ -203,14 +203,25 @@ internal sealed class LlamaRuntime : BackgroundService
     }
 
     /// <summary>Probes the installed builds for devices (llama-server --list-devices).</summary>
+    /// <remarks>Cancelled (by the caller or because the service stops), it throws and the builds stay as they were: an
+    /// unanswered probe is not a GPU without devices.</remarks>
     public async Task RefreshDevices(CancellationToken ct = default)
     {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopping);
         var found = LlamaDevices.Discover(LlamaDir);
         var probed = new List<LlamaBuild>();
-        foreach (var b in found) probed.Add(await LlamaDevices.Probe(b, ct));
-        _builds = probed;
+        foreach (var b in found) probed.Add(await LlamaDevices.Probe(b, stop.Token));
+        TakeProbe(probed);
         if (probed.Count == 0) _log.LogInformation("llama.cpp runtime not installed under {Dir}", LlamaDir);
         else _log.LogInformation("llama.cpp builds: {Builds}", string.Join(", ", probed.Select(b => $"{b.Backend} ({b.Devices.Count} devices)")));
+    }
+
+    /// <summary>Uses a probe's builds. The free memory it lists leaves out what our running models hold (a re-detect
+    /// while they run): their plans' video memory is noted with the builds so the planner does not count it twice.</summary>
+    internal void TakeProbe(IReadOnlyList<LlamaBuild> probed)
+    {
+        var held = _roles.Where(r => r.State is RoleState.Ready or RoleState.Loading).Sum(r => r.Plan is { Ok: true } p ? p.EstimatedVramMb : 0);
+        _builds = probed.Select(b => b with { ModelsVramMb = b.Devices.Count > 0 ? held : 0 }).ToList();
     }
 
     /// <summary>Tests: use these builds without probing.</summary>
@@ -248,7 +259,12 @@ internal sealed class LlamaRuntime : BackgroundService
                         r.State = RoleState.Off;
                         r.Model = null;
                         r.Plan = null;
-                        r.Message = "مدلی برای این نقش فعال نیست.";
+                        r.Message = NoModel();
+                        Raise();
+                    }
+                    else if (r.Message != NoModel())
+                    {
+                        r.Message = NoModel();
                         Raise();
                     }
                     continue;
@@ -280,6 +296,9 @@ internal sealed class LlamaRuntime : BackgroundService
             if (start) await Start(r.Name, manual: false);
         }
     }
+
+    /// <summary>Why a role has no model (an unreadable models.json says so on the status page).</summary>
+    private string NoModel() => _registry.ManifestError ?? "مدلی برای این نقش فعال نیست.";
 
     /// <summary>Lazy load: a call waits for this role.</summary>
     public void EnsureStarted(string role)
@@ -332,6 +351,30 @@ internal sealed class LlamaRuntime : BackgroundService
         }
     }
 
+    /// <summary>Ends a role's process so its model file can be deleted — not an administrator's stop: the role goes on
+    /// with its next model (lazily, or at once through <see cref="EnsureStarted"/>). True when it was serving or loading.</summary>
+    public async Task<bool> Release(string role)
+    {
+        if (!ModelRoles.Valid(role)) throw ApiException.BadRequest("نقش نامعتبر است.");
+        var r = R(role);
+        bool wasRunning;
+        await r.Lock.WaitAsync();
+        try
+        {
+            wasRunning = r.State is RoleState.Ready or RoleState.Loading;
+            r.Generation++;
+            KillProcess(r);
+            if (r.State is RoleState.Ready or RoleState.Loading or RoleState.Backoff)
+            {
+                r.State = RoleState.Unloaded;
+                r.Message = null;
+            }
+        }
+        finally { r.Lock.Release(); }
+        Raise();
+        return wasRunning;
+    }
+
     public async Task Restart(string? role)
     {
         foreach (var r in Pick(role))
@@ -363,16 +406,18 @@ internal sealed class LlamaRuntime : BackgroundService
         if (model is null)
         {
             r.State = RoleState.Off;
-            r.Message = "مدلی برای این نقش فعال نیست.";
+            r.Message = NoModel();
             Raise();
             return;
         }
         var s = _settings.Current;
         var others = _roles.Where(o => o != r && o.State is RoleState.Ready or RoleState.Loading).Sum(o => o.Plan?.EstimatedVramMb ?? 0);
         var port = FindPort(ModelRoles.Index(r.Name));
+        // free memory read now: a restart or model switch kills the old process just before this, and the resource
+        // governor's last sample (every 2 s) would still count that process's weights and KV cache as used
         var plan = LaunchPlanner.Plan(new PlanInput(r.Name, model, _registry.PathOf(model), _profile, _builds,
             new RuntimeOverrides(s.Backend, s.GpuLayers, s.Slots, s.ContextPerSlot, s.Threads, s.ExtraArgs), port, Tokens.New(),
-            Math.Max(256, _resources.AvailableRamMb), others));
+            Math.Max(256, _resources.ReadAvailableRamMb()), others));
         r.Model = model;
         r.Plan = plan;
         if (!plan.Ok)
@@ -476,14 +521,23 @@ internal sealed class LlamaRuntime : BackgroundService
         {
             if (r.Generation != gen) return; // stopped or replaced on purpose
             r.LastOutput = process.Tail(20);
+            var code = process.ExitCode; // before KillProcess disposes the process (then it is unknown)
             KillProcess(r);
-            var reason = r.LastOutput.LastOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? $"کد خروج {process.ExitCode}";
+            var reason = r.LastOutput.LastOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? ExitCodeText(code);
             _log.LogWarning("AI runtime {Role} exited unexpectedly: {Reason}", r.Name, reason);
             Backoff(r, "llama-server بسته شد: " + reason);
         }
         finally { r.Lock.Release(); }
         Raise();
     }
+
+    /// <summary>"exit code 3"; Windows status codes also in hex (0xC0000135: a DLL such as CUDA's or Visual C++'s is missing).</summary>
+    internal static string ExitCodeText(int? code) => code switch
+    {
+        null => "کد خروج نامعلوم",
+        < 0 => $"کد خروج {code} (0x{code.Value:X8})",
+        _ => $"کد خروج {code}",
+    };
 
     /// <summary>Restart later: 1, 2, 4 … 300 seconds; after 8 failures in a row an administrator must act.</summary>
     private void Backoff(Role r, string reason)

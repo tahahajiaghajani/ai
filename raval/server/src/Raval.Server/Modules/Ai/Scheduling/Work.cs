@@ -55,12 +55,24 @@ internal abstract class WorkItem
     public WorkState State { get; internal set; }
     public WorkOutcome Outcome { get; internal set; }
     public string? Error { get; internal set; }
+    /// <summary>When the call entered the queue, moved later by the time it ran on providers that failed or were
+    /// overloaded: queue time (ai.usage.queue_ms, ChatResult.QueueTime) and aging count waiting only.</summary>
     public DateTimeOffset EnqueuedAt { get; internal set; }
+    /// <summary>Start of the current wait (the metrics take one wait sample per wait).</summary>
+    internal DateTimeOffset WaitingSince { get; set; }
     public DateTimeOffset? StartedAt { get; internal set; }
     public DateTimeOffset? FinishedAt { get; internal set; }
     /// <summary>Dispatch order (tests and the live view).</summary>
     public long StartSeq { get; internal set; }
     public int Attempts { get; internal set; }
+    /// <summary>A provider that answered "overloaded" (HTTP 429) is sent the call again only from this time on.</summary>
+    internal DateTimeOffset NotBefore { get; set; }
+    /// <summary>When the call's timeout ends it (MaxValue: no timeout).</summary>
+    internal DateTimeOffset DeadlineAt { get; set; } = DateTimeOffset.MaxValue;
+    /// <summary>"Overloaded" answers so far (each one doubles the pause).</summary>
+    internal int Overloads { get; set; }
+    /// <summary>Runs in a merged embedding batch with other calls (it can end before the batch does).</summary>
+    internal bool Merged { get; set; }
 
     // ---- set by the executor
     public string? Provider { get; set; }

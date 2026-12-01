@@ -11,7 +11,12 @@ public sealed record LlamaDevice(string Backend, int Index, string Name, long To
 }
 
 /// <summary>An installed llama.cpp build: &lt;llamaDir&gt;/{cuda,vulkan,cpu}/llama-server(.exe).</summary>
-public sealed record LlamaBuild(string Backend, string Executable, IReadOnlyList<LlamaDevice> Devices, string? ProbeError = null);
+public sealed record LlamaBuild(string Backend, string Executable, IReadOnlyList<LlamaDevice> Devices, string? ProbeError = null)
+{
+    /// <summary>Video memory our own running models held when the devices were probed (their plans' estimate): the
+    /// free memory a probe reports leaves it out, the planner adds it back.</summary>
+    public long ModelsVramMb { get; init; }
+}
 
 public static partial class LlamaDevices
 {
@@ -60,10 +65,16 @@ public static partial class LlamaDevices
             var stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
             var stderr = p.StandardError.ReadToEndAsync(timeout.Token);
             try { await p.WaitForExitAsync(timeout.Token); }
-            catch (OperationCanceledException) { try { p.Kill(true); } catch { } throw new TimeoutException("--list-devices did not answer in 15 s"); }
+            catch (OperationCanceledException)
+            {
+                try { p.Kill(true); } catch { }
+                ct.ThrowIfCancellationRequested(); // the caller gave up: no answer, not a device-less GPU
+                throw new TimeoutException("--list-devices did not answer in 15 s");
+            }
             var text = await stdout + "\n" + await stderr;
             return build with { Devices = Parse(text).Where(d => Matches(build.Backend, d.Backend)).ToList() };
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception e) { return build with { ProbeError = e.Message }; }
     }
 
@@ -192,11 +203,14 @@ public static class LaunchPlanner
         LlamaBuild? Build(string b) => input.Builds.FirstOrDefault(x => x.Backend == b);
         var cpu = Build("cpu");
         var nvidia = input.Profile.Hardware.Gpus.Where(g => g.Vendor == "NVIDIA").ToList();
+        // free video memory without our own models: a probe taken while they ran ("re-detect GPU") lists less, so what
+        // they held then is added back — the plans of the roles still running are subtracted below (VramUsedByOthersMb)
+        long Listed(LlamaBuild b) => b.Devices.Count == 0 ? 0 : Math.Min(b.Devices.Sum(d => d.TotalMb), b.Devices.Sum(d => d.FreeMb) + b.ModelsVramMb);
         long FreeVram(LlamaBuild b)
         {
-            if (b.Backend == "vulkan") return b.Devices.Sum(d => d.FreeMb);
+            if (b.Backend == "vulkan") return Listed(b);
             if (b.Backend != "cuda") return 0;
-            var listed = b.Devices.Sum(d => d.FreeMb);
+            var listed = Listed(b);
             var smi = nvidia.Sum(g => g.FreeMb);
             if (listed > 0 && smi > 0) return Math.Min(listed, smi); // the more careful of the two readings
             if (listed > 0) return listed;

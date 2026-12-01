@@ -59,7 +59,8 @@ internal static class AiAdminEndpoints
                 case "start": await runtime.Start(role); break;
                 case "stop": await runtime.Stop(role); break;
                 case "restart": await runtime.Restart(role); break;
-                case "devices": await runtime.RefreshDevices(ct); break;
+                // not bound to the request: a page closed during the probe must not leave the GPU without devices
+                case "devices": await runtime.RefreshDevices(); break;
                 default: throw ApiException.BadRequest("کار باید start، stop، restart یا devices باشد.");
             }
             await audit.Write(who, "ai.runtime_" + action, "ai_runtime", role ?? "all", new { action, role }, ct: ct);
@@ -76,6 +77,7 @@ internal static class AiAdminEndpoints
             return Results.Ok(new
             {
                 dir = registry.Dir,
+                manifestError = registry.ManifestError,
                 profileTier = profile.ModelTier,
                 models = models.Select(m => new
                 {
@@ -137,10 +139,14 @@ internal static class AiAdminEndpoints
         g.MapDelete("/models/{name}", async (string name, bool? deleteFile, UserContext who, ModelRegistry registry, LlamaRuntime runtime, AuditService audit, CancellationToken ct) =>
         {
             var current = (await registry.List(ct)).FirstOrDefault(m => m.Name == name) ?? throw ApiException.NotFound("مدل پیدا نشد.");
-            // a running model holds its file open: stop its role first
-            if (runtime.View(current.Role).Model?.Name == name && runtime.View(current.Role).State is RoleState.Ready or RoleState.Loading or RoleState.Backoff)
-                await runtime.Stop(current.Role);
-            var removed = await registry.Remove(name, deleteFile == true, ct);
+            // a running model holds its file open: end its process first — not as an administrator's stop, which would
+            // keep the role down; it goes on with its next model (or with this one when the delete fails)
+            var view = runtime.View(current.Role);
+            var wasRunning = view.Model?.Name == name && (view.State is RoleState.Ready or RoleState.Loading or RoleState.Backoff)
+                && await runtime.Release(current.Role);
+            ModelEntry removed;
+            try { removed = await registry.Remove(name, deleteFile == true, ct); }
+            finally { if (wasRunning) runtime.EnsureStarted(current.Role); }
             await audit.Write(who, "ai.model_removed", "ai_model", name, new { removed.File, deleteFile = deleteFile == true }, ct: ct);
             return Results.Ok(new { ok = true });
         });

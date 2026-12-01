@@ -67,7 +67,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             // the provider's own Retry-After (the scheduler waits that long before the next attempt; the caller hears it
             // when the attempts run out)
             var wait = e.RetryAfter is { } ra ? (int)Math.Clamp(Math.Ceiling(ra.TotalSeconds), 1, 600) : 10;
-            return ExecResult.Retry(new AiBusyException(wait, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+            return ExecResult.Retry(new AiBusyException(wait, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."), e.RetryAfter);
         }
         return ExecResult.Fallback(new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."));
     }
