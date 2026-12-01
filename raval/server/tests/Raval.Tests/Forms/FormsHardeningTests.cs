@@ -510,6 +510,27 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task TitlesAndGroupLabelsReadAsPersianText()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "persian-text");
+        var formId = await FormsKit.Form(admin, ws, "loans-t", """
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"currency","key":"amount","label":"مبلغ"},
+              {"type":"percent","key":"rate","label":"نرخ"},{"type":"date","key":"day","label":"روز"}],
+             "settings":{"titleTemplate":"{{name}} — {{amount}} — {{rate}} — {{day}}"}}
+            """);
+        var rid = (await FormsKit.Create(admin, formId, new { name = "تکراری آزمایشی", amount = 10000000, rate = 18.5, day = "2026-11-03" }))["id"]!.GetValue<string>();
+        var title = (await admin.GetJson($"/api/forms/{formId}/records/{rid}"))["record"]!["title"]!.GetValue<string>();
+        Assert.Equal("تکراری آزمایشی — ۱۰٬۰۰۰٬۰۰۰ ریال — ۱۸٫۵٪ — ۱۴۰۵/۰۸/۱۲", title);
+        Assert.Equal(1, Total(await FormsKit.List(admin, formId, new { q = "10000000" })));   // still found by its digits
+
+        var (year, month, _) = Raval.Core.Persian.Jalali.Parts(DateTime.UtcNow);
+        var byMonth = (await FormsKit.List(admin, formId, new { groupBy = "$createdAt" }))["groups"]![0]!["label"]!.GetValue<string>();
+        Assert.Equal(Raval.Core.Persian.Jalali.MonthNames[month - 1] + " " + Raval.Core.Persian.PersianText.ToPersianDigits(year.ToString()), byMonth);
+        Assert.Equal("۱۴۰۵/۰۸/۱۲", (await FormsKit.List(admin, formId, new { groupBy = "day" }))["groups"]![0]!["label"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task ImportDryRunsTakeNoNumbers()
     {
         var admin = await Admin();

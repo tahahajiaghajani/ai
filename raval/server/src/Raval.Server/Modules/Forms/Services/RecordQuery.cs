@@ -280,14 +280,15 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
     {
         if (key is null) return "(خالی)";
         if (b.GroupSystem == "$status") return SystemFields.StatusLabels.GetValueOrDefault(key, key);
+        // labels are Persian text: Persian digits in years and dates
         if (b.GroupSystem is "$createdAt" or "$updatedAt" && key.Length == 7 && int.TryParse(key[5..], out var m) && m is >= 1 and <= 12)
-            return Jalali.MonthNames[m - 1] + " " + key[..4];
+            return Jalali.MonthNames[m - 1] + " " + PersianText.ToPersianDigits(key[..4]);
         if (b.GroupField is { } f)
         {
             if (f.Type is "select" or "radio") return f.OptionLabel(key) ?? key;
             if (f.Type is "checkbox" or "switch") return key == "true" ? "بله" : "خیر";
             if (f.Type is "multiselect" or "checkboxes" && JsonNode.Parse(key) is JsonArray a) return string.Join("، ", a.Select(x => f.OptionLabel(J.Text(x)) ?? ""));
-            if (f.Type is "date" or "datetime") return key.Replace('-', '/');
+            if (f.Type is "date" or "datetime") return PersianText.ToPersianDigits(key.Replace('-', '/'));
         }
         return key;
     }

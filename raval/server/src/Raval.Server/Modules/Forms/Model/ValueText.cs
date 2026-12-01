@@ -48,6 +48,33 @@ public static class ValueText
         }
     }
 
+    /// <summary>
+    /// A value as people read it in a title (twin of the web's formatValue): Persian digits with «٬» thousands, «ریال» for
+    /// amounts, «٪» for percentages, Jalali dates in Persian digits. <see cref="Display"/> stays plain for search, Excel
+    /// and history.
+    /// </summary>
+    public static string Shown(FieldDef f, JsonNode? v)
+    {
+        if (v is null || FormValidator.Empty(v)) return "";
+        switch (f.Type)
+        {
+            case "number" or "rating" or "slider" when J.Num(v) is { } n: return FaNum(n, f.Decimals);
+            case "currency" when J.Num(v) is { } amount: return FaNum(amount, null) + " ریال";
+            case "percent" when J.Num(v) is { } p: return FaNum(p, f.Decimals) + "٪";
+            case "date" or "datetime": return PersianText.ToPersianDigits(Display(f, v));
+            default: return Display(f, v);
+        }
+    }
+
+    /// <summary>faNum of the web: at most <paramref name="decimals"/> (default two) decimals, at least that many when given.</summary>
+    public static string FaNum(double n, int? decimals)
+    {
+        var max = Math.Clamp(decimals ?? 2, 0, 10);
+        var min = decimals is null ? 0 : max;
+        var format = "#,##0" + (max > 0 ? "." + new string('0', min) + new string('#', max - min) : "");
+        return PersianText.ToPersianDigits(n.ToString(format, CultureInfo.InvariantCulture)).Replace(",", "٬").Replace(".", "٫");
+    }
+
     /// <summary>Text of a grid for search and history: "column: value" of each row; sensitive columns (of this grid or of
     /// its <paramref name="current"/> definition) left out.</summary>
     public static string GridText(FieldDef grid, JsonNode? v, FieldDef? current = null)
@@ -83,7 +110,7 @@ public static class ValueText
             var f = schema.Field(key);
             if (f is null || HiddenForSome(f, current)) return "";
             if (SensitiveDef(f, current) is { } sf) return FormValidator.Empty(data[key]) ? "" : J.Text(Services.RecordSecurity.Mask(sf, data[key])) ?? "";
-            return Display(f, data[key]);
+            return Shown(f, data[key]);
         }).Trim();
         s = Regex.Replace(s, @"\s{2,}", " ");
         return s.Length == 0 ? null : s.Length > 300 ? s[..300] : s;
