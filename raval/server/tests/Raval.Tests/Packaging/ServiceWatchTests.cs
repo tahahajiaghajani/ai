@@ -1,55 +1,116 @@
 using Raval.App.Install;
+using static Raval.App.Install.ServiceWatch;
 
 namespace Raval.Tests.Packaging;
 
-/// <summary>RavalDB is `pg_ctl runservice`, which reports "stopped" with exit code 0 when PostgreSQL ends, so Windows never
-/// applies its restart actions: the Raval service supervises it and starts it again (setup grants Raval's service
-/// account that right), retrying with a growing pause; only without that right does Raval end as failed so that
-/// Windows' recovery for Raval starts RavalDB with it.</summary>
+/// <summary>RavalDB (raval.exe db-service) stops with an error when PostgreSQL ends, and Windows' recovery actions start
+/// it again after 5, 15, then 60 s. The Raval service's watch is a safety net: it starts RavalDB itself only when it
+/// stays stopped longer than that, retrying with a growing pause (at most a minute); only without the start right does
+/// Raval end as failed so that Windows' recovery for Raval starts RavalDB with it.</summary>
 public class ServiceWatchTests
 {
     private static readonly DateTime T0 = new(2026, 12, 1, 20, 0, 0, DateTimeKind.Utc);
 
     [Fact]
-    public void Raval_starts_its_database_service_again_and_pauses_longer_after_each_failed_try()
+    public void Windows_recovery_gets_its_chance_before_Raval_starts_its_database_service()
     {
         var w = new ServiceWatch();
-        Assert.Equal(ServiceWatch.Verdict.Watch, w.Next(false, stopping: false, T0));
-        Assert.Equal(ServiceWatch.Verdict.Start, w.Next(true, stopping: false, T0)); // PostgreSQL ended: start at once
+        Assert.Equal(Verdict.Watch, w.Next(Look.Running, stopping: false, T0));
+        // PostgreSQL ended: RavalDB is stopped, and Windows restarts it after 5 s (15 s, 60 s on later failures)
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0));
+        Assert.Equal(T0, w.StoppedSince);
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0.AddSeconds(60)));
+        // Windows is at it: starting (a crash recovery may take long) and running reset the wait
+        Assert.Equal(Verdict.Watch, w.Next(Look.Starting, stopping: false, T0.AddSeconds(70)));
+        Assert.Null(w.StoppedSince);
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0.AddSeconds(80)));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0.AddSeconds(80) + Grace - TimeSpan.FromSeconds(1)));
+        // stopped longer than Windows' longest restart delay: Raval starts it
+        Assert.True(Grace > TimeSpan.FromSeconds(60));
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, T0.AddSeconds(80) + Grace));
+    }
 
-        // PostgreSQL's last processes still hold the port: the try fails, the next one waits 10 s, then 20, 40 ...
-        w.Started(ServiceWatch.StartOutcome.Failed, T0);
+    [Fact]
+    public void Failed_tries_pause_longer_each_time_but_never_more_than_a_minute()
+    {
+        var w = new ServiceWatch();
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0));
+        var t = T0 + Grace;
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, t));
+        w.Started(StartOutcome.Failed, t);
         Assert.Equal(1, w.FailedStarts);
-        Assert.Equal(ServiceWatch.Verdict.Watch, w.Next(true, stopping: false, T0.AddSeconds(9)));
-        Assert.Equal(ServiceWatch.Verdict.Start, w.Next(true, stopping: false, T0.AddSeconds(10)));
-        w.Started(ServiceWatch.StartOutcome.Failed, T0.AddSeconds(10));
-        Assert.Equal(T0.AddSeconds(30), w.NotBefore);
-        for (var i = 0; i < 10; i++) w.Started(ServiceWatch.StartOutcome.Failed, T0);
-        Assert.Equal(T0 + ServiceWatch.MaxPause, w.NotBefore); // never more than two minutes between tries
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, t.AddSeconds(9)));
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, t.AddSeconds(10)));
+        w.Started(StartOutcome.Failed, t.AddSeconds(10));
+        Assert.Equal(t.AddSeconds(30), w.NotBefore); // 20 s
+        w.Started(StartOutcome.Failed, t.AddSeconds(30));
+        Assert.Equal(t.AddSeconds(70), w.NotBefore); // 40 s
+        for (var i = 0; i < 10; i++) w.Started(StartOutcome.Failed, t);
+        Assert.Equal(t + MaxPause, w.NotBefore);
+        Assert.Equal(TimeSpan.FromSeconds(60), MaxPause);
 
-        // it runs again: the count starts over
-        w.Started(ServiceWatch.StartOutcome.Running, T0);
+        // it runs again: the count starts over, and the next stop waits for Windows' recovery first
+        w.Started(StartOutcome.Running, t);
         Assert.Equal(0, w.FailedStarts);
-        Assert.Equal(ServiceWatch.Verdict.Watch, w.Next(false, stopping: false, T0));
-        Assert.Equal(ServiceWatch.Verdict.Start, w.Next(true, stopping: false, T0.AddSeconds(1)));
+        Assert.Null(w.StoppedSince);
+        Assert.Equal(Verdict.Watch, w.Next(Look.Running, stopping: false, t));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, t.AddSeconds(1)));
+    }
+
+    [Fact]
+    public void A_cancelled_try_is_no_failure()
+    {
+        var w = new ServiceWatch();
+        w.Next(Look.Stopped, stopping: false, T0);
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, T0 + Grace));
+        w.Started(StartOutcome.Cancelled, T0 + Grace); // Raval stops (an upgrade, raval service stop, Windows' shutdown)
+        Assert.Equal(0, w.FailedStarts);
+        Assert.Equal(DateTime.MinValue, w.NotBefore);
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: true, T0 + Grace));
     }
 
     [Fact]
     public void Raval_ends_as_failed_only_when_it_may_not_start_its_database_service()
     {
         var w = new ServiceWatch();
-        Assert.Equal(ServiceWatch.Verdict.Start, w.Next(true, stopping: false, T0));
-        w.Started(ServiceWatch.StartOutcome.Denied, T0); // an installation whose setup did not grant the right
-        Assert.Equal(ServiceWatch.Verdict.EndAsFailed, w.Next(true, stopping: false, T0.AddSeconds(10)));
+        w.Next(Look.Stopped, stopping: false, T0);
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, T0 + Grace));
+        w.Started(StartOutcome.Denied, T0 + Grace); // OpenService with the start right was denied: setup did not grant it
+        Assert.Equal(Verdict.EndAsFailed, w.Next(Look.Stopped, stopping: false, T0 + Grace + TimeSpan.FromSeconds(10)));
+        // a failed StartService (even "access denied", e.g. Windows cannot run the program) is only a failed try
+        var v = new ServiceWatch();
+        v.Next(Look.Stopped, stopping: false, T0);
+        v.Next(Look.Stopped, stopping: false, T0 + Grace);
+        v.Started(StartOutcome.Failed, T0 + Grace);
+        Assert.NotEqual(Verdict.EndAsFailed, v.Next(Look.Stopped, stopping: false, T0 + Grace + TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
-    public void Nothing_is_done_while_Raval_stops_or_when_there_is_no_database_service()
+    public void Only_a_missing_service_ends_the_watch_and_unreadable_states_are_reported_now_and_then()
     {
         var w = new ServiceWatch();
-        Assert.Equal(ServiceWatch.Verdict.Watch, w.Next(true, stopping: true, T0)); // Windows shuts down, `raval service stop`
-        Assert.Equal(ServiceWatch.Verdict.Done, w.Next(null, stopping: false, T0)); // an installation without services
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: true, T0)); // Windows shuts down, `raval service stop`
+        Assert.Equal(Verdict.Warn, w.Next(Look.Unknown, stopping: false, T0));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Unknown, stopping: false, T0.AddMinutes(5)));
+        Assert.Equal(Verdict.Warn, w.Next(Look.Unknown, stopping: false, T0 + WarnEvery));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Running, stopping: false, T0 + WarnEvery));
+        Assert.Equal(Verdict.Warn, w.Next(Look.Unknown, stopping: false, T0 + WarnEvery + TimeSpan.FromSeconds(10))); // a new problem
+        Assert.Equal(Verdict.Done, w.Next(Look.Missing, stopping: false, T0)); // an installation without services
     }
+
+    [Theory]
+    [InlineData(1, 0, "Stopped")]
+    [InlineData(2, 0, "Starting")]
+    [InlineData(3, 0, "Stopping")]
+    [InlineData(4, 0, "Running")]
+    [InlineData(5, 0, "Starting")]
+    [InlineData(6, 0, "Stopping")]
+    [InlineData(7, 0, "Running")]
+    [InlineData(null, 1060, "Missing")] // ERROR_SERVICE_DOES_NOT_EXIST: the only "no service"
+    [InlineData(null, 5, "Unknown")] // access denied
+    [InlineData(null, 1722, "Unknown")] // RPC server unavailable
+    [InlineData(null, 1115, "Unknown")] // a shutdown in progress
+    public void Service_states_and_query_errors(int? state, int error, string look) => Assert.Equal(Enum.Parse<Look>(look), Classify(state, error));
 
     [Fact]
     public void The_start_right_is_added_to_the_services_DACL_once()
