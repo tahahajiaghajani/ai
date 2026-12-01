@@ -221,6 +221,39 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task CallActivityOutputsReadPathsAndAFailingMappingKeepsTheChildRetryable()
+    {
+        var u = await User("callout");
+        var childKey = "cout_" + Guid.NewGuid().ToString("N")[..6];
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.Script("calc", "vars.score = 7;")}}{{B.End()}}{{B.Flows("start", "calc", "end")}}"""), childKey);
+        // a dotted path to a variable the child never set reads as empty, like the inputs do
+        var paths = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey, new { outputs = new[] { new { source = "decision.approved", target = "approved" }, new { source = "score", target = "score" } } })}}
+            {{B.User("after", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r1 = await app.Start(paths, u);
+        Assert.NotNull(await app.OneTask(r1.InstanceId, "after"));
+        Assert.Equal(7, (await app.Instance(r1.InstanceId)).Variables["score"]!.GetValue<int>());
+
+        // an expression that fails: the child stays open with an incident (not completed with the parent waiting forever)
+        var failing = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey, new { outputs = new[] { new { source = "bonus + score", target = "total" } } })}}
+            {{B.User("after", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r2 = await app.Start(failing, u);
+        var child = await app.Database.Db.Scalar<Guid>("select id from bpm.instances where parent_instance_id = @id", new { id = r2.InstanceId });
+        Assert.Equal("active", (await app.Instance(child)).Status);
+        Assert.Single(await app.Incidents(child));
+        Assert.Contains("call", (await app.Instance(r2.InstanceId)).CurrentNodes);
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.SetVariables(admin, child, new JsonObject { ["bonus"] = 3 }, null, default));
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, child, null, default)));
+        Assert.Equal("completed", (await app.Instance(child)).Status);
+        Assert.NotNull(await app.OneTask(r2.InstanceId, "after"));
+        Assert.Equal(10, (await app.Instance(r2.InstanceId)).Variables["total"]!.GetValue<int>());
+    }
+
+    [DbFact]
     public async Task ParallelMultiInstanceCompletesWithTwoOfThreeApprovals()
     {
         var a = await User("mi_a");

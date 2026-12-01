@@ -320,21 +320,34 @@ public sealed partial class EngineRun
     private async Task CompleteInstance(InstanceState inst, string? reason)
     {
         if (inst.Row.Ended) return;
+        // a called instance's outputs are computed before it is marked completed: a failing mapping leaves the child
+        // open with an incident at its end (fix the variables, retry), not a completed child and a parent waiting forever
+        InstanceState? parent = null;
+        TokenRow? callToken = null;
+        JsonObject? outputs = null;
+        if (inst.Row.ParentInstanceId is { } pid && inst.Row.ParentTokenId is { } ptid)
+        {
+            parent = await Load(pid);
+            if (parent.Tokens.TryGetValue(ptid, out var pt) && pt.Live && pt.WaitKind == "call")
+            {
+                callToken = pt;
+                outputs = Outputs(inst, parent.Model.Node(pt.NodeId));
+            }
+        }
         inst.Row.Status = "completed";
         inst.Row.EndedAt = Now;
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
-        if (inst.Row.ParentInstanceId is { } pid && inst.Row.ParentTokenId is { } ptid)
+        if (parent is not null)
         {
-            var parent = await Load(pid);
-            if (parent.Tokens.TryGetValue(ptid, out var pt) && pt.Live && pt.WaitKind == "call")
+            if (callToken is not null)
             {
-                Outputs(inst, parent, pt, parent.Model.Node(pt.NodeId));
-                pt.Status = "active";
-                pt.WaitKind = null;
-                pt.Dirty = true;
-                Leave(parent, pt);
+                Merge(parent, outputs);
+                callToken.Status = "active";
+                callToken.WaitKind = null;
+                callToken.Dirty = true;
+                Leave(parent, callToken);
             }
             return;
         }
@@ -800,9 +813,7 @@ public sealed partial class EngineRun
                 var target = m?["target"].S();
                 var source = m?["source"].S();
                 if (target is null || source is null) continue;
-                result[target] = JsonVars.IsIdentifier(source) || source.Contains('.') && source.Split('.').All(JsonVars.IsIdentifier)
-                    ? JsonExt.Path(vars, source)?.DeepClone()
-                    : Eval(source, vars, $"ورودی «{target}» در «{node.DisplayName}»")?.DeepClone();
+                result[target] = Mapped(source, vars, $"ورودی «{target}» در «{node.DisplayName}»");
             }
             return result;
         }
@@ -811,10 +822,12 @@ public sealed partial class EngineRun
         return result;
     }
 
-    private void Outputs(InstanceState child, InstanceState parent, TokenRow callToken, FlowNode node)
+    /// <summary>The variables a finished called instance hands back to its parent (computed before anything changes).</summary>
+    private JsonObject Outputs(InstanceState child, FlowNode node)
     {
         var spec = node.Config["outputs"];
-        if (spec.S() == "none") return;
+        var result = new JsonObject();
+        if (spec.S() == "none") return result;
         if (spec is JsonArray list)
         {
             var vars = VarsFor(child, null);
@@ -823,12 +836,16 @@ public sealed partial class EngineRun
                 var target = m?["target"].S();
                 var source = m?["source"].S();
                 if (target is null || source is null) continue;
-                parent.Vars[target] = (JsonVars.IsIdentifier(source) ? JsonExt.Path(vars, source) : Eval(source, vars, $"خروجی «{target}»"))?.DeepClone();
+                result[target] = Mapped(source, vars, $"خروجی «{target}» در «{node.DisplayName}»");
             }
         }
-        else foreach (var (k, v) in child.Vars) if (k != "tasks") parent.Vars[k] = v?.DeepClone();
-        parent.Dirty = true;
+        else foreach (var (k, v) in child.Vars) if (k != "tasks") result[k] = v?.DeepClone();
+        return result;
     }
+
+    /// <summary>A mapping source: a variable or dotted path (missing → empty), else an expression.</summary>
+    private JsonNode? Mapped(string source, IReadOnlyDictionary<string, JsonNode?> vars, string label) =>
+        (source.Split('.').All(JsonVars.IsIdentifier) ? JsonExt.Path(vars, source) : Eval(source, vars, label))?.DeepClone();
 
     // ====================================================================================== instances
     public async Task<InstanceState> CreateInstance(ProcessRow p, Guid versionId, ProcessModel model, Guid? initiator, JsonObject vars, string? businessKey,
