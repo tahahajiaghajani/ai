@@ -209,6 +209,44 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task StoppedAndTimedOutAnswersCountAgainstTheQuota()
+    {
+        await Reset();
+        var (_, slow) = await app.Provider("llm-stop");
+        slow.ChunkDelay = TimeSpan.FromMilliseconds(60);
+        slow.Reply = _ => string.Join(' ', Enumerable.Range(1, 60).Select(i => "واژه" + i));
+        var quota = app.Services.GetRequiredService<AiQuota>();
+
+        // the person reads part of the answer and presses «توقف»
+        var stopper = Guid.CreateVersion7();
+        using (var cts = new CancellationTokenSource())
+        {
+            var texts = 0;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                await foreach (var d in app.Ai.ChatStream(Ask("طولانی"), new AiCaller(stopper, "assistant"), cts.Token))
+                    if (d.Text is not null && ++texts == 3) cts.Cancel();
+            });
+        }
+        await Wait.Until(() => quota.Used(stopper).Result > 0, what: "stopped answer charged");
+
+        // the deadline ends the answer
+        var waiter = Guid.CreateVersion7();
+        var request = Ask("طولانی");
+        await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(new ChatRequest
+        {
+            Messages = request.Messages, MaxTokens = request.MaxTokens, Timeout = TimeSpan.FromMilliseconds(500),
+        }, new AiCaller(waiter, "assistant")));
+        await Wait.Until(() => quota.Used(waiter).Result > 0, what: "timed-out answer charged");
+
+        await app.FlushUsage();
+        var rows = (await app.Database.Db.Query<(string Status, int? TokensIn, int? TokensOut)>(
+            "select status, tokens_in, tokens_out from ai.usage where user_id = any(@ids) order by status", new { ids = new[] { stopper, waiter } })).ToList();
+        Assert.Equal(["cancelled", "timeout"], rows.Select(r => r.Status));
+        Assert.All(rows, r => Assert.True(r.TokensIn > 0 && r.TokensOut >= 3, $"{r.Status}: {r.TokensIn}/{r.TokensOut}"));
+    }
+
+    [DbFact]
     public async Task DailyQuotaRefusesFurtherCalls()
     {
         await Reset();

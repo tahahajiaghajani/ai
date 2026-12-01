@@ -85,15 +85,20 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         TimeSpan? first = null;
         var think = new ThinkFilter();
         var text = new StringBuilder();
+        var generated = new StringBuilder(); // everything the model wrote, hidden reasoning included
         int tokensIn = 0, tokensOut = 0;
+        var answered = false;
+        var completed = false;
         try
         {
             await foreach (var ev in conn.Client.ChatStream(call, conn.Caps, TimeSpan.FromSeconds(Math.Max(10, s.StallTimeoutSeconds)), ct))
             {
+                answered = true;
                 switch (ev)
                 {
                     case TextEvent t:
                         first ??= time.GetElapsedTime(started);
+                        generated.Append(t.Text);
                         if (t.Reasoning) break;
                         var visible = think.Push(t.Text);
                         if (visible.Length == 0) break;
@@ -112,20 +117,34 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
                 text.Append(rest);
                 item.EmitText(rest);
             }
+            completed = true;
         }
         catch (ProviderException e) when (!ct.IsCancellationRequested)
         {
             return OnError(e, conn, [item], item.Visible && item.EmittedText);
         }
+        finally
+        {
+            // a call that ends early still used the model (quota and ai.usage): the prompt once the provider worked on
+            // it — it answered, or the caller or the deadline gave up waiting — and what it wrote until then
+            if (!completed && (answered || ct.IsCancellationRequested))
+            {
+                item.TokensIn += tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
+                item.TokensOut += tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(generated.ToString());
+            }
+        }
         conn.Breaker.Success();
         var total = time.GetElapsedTime(started);
         var content = text.ToString();
-        item.TokensIn = tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
-        item.TokensOut = tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(content);
+        var promptTokens = tokensIn > 0 ? tokensIn : TokenEstimator.Estimate(messages);
+        var answerTokens = tokensOut > 0 ? tokensOut : TokenEstimator.Estimate(generated.ToString());
+        // attempts on other providers before this one count too (they also used a model)
+        item.TokensIn += promptTokens;
+        item.TokensOut += answerTokens;
         item.FirstToken = first ?? total;
         var queue = (item.StartedAt ?? time.GetUtcNow()) - item.EnqueuedAt;
-        item.Complete(new ChatResult(content, item.TokensIn, item.TokensOut, conn.Model, conn.ProviderName, queue, total));
-        return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, item.TokensIn, item.TokensOut));
+        item.Complete(new ChatResult(content, promptTokens, answerTokens, conn.Model, conn.ProviderName, queue, total));
+        return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, promptTokens, answerTokens));
     }
 
     // ------------------------------------------------------------------------------------------------ embeddings
