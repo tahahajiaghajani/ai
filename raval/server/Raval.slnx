@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Raval.Server/Raval.Server.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Raval.Tests/Raval.Tests.csproj" />
+  </Folder>
+</Solution>

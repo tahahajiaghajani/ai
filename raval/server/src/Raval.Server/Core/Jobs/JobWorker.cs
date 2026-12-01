@@ -1,0 +1,305 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Core.Resources;
+using Raval.Core.Settings;
+
+namespace Raval.Core.Jobs;
+
+public sealed record LaneState(string Lane, int Concurrency, int Running, bool Paused, bool Throttled, long Completed, long Failed, double AvgMs);
+
+/// <summary>
+/// Runs queued jobs: per lane a loop that claims up to its free worker slots with FOR UPDATE SKIP LOCKED,
+/// fair across owners (one job per owner per round before a second one), highest priority first. Jobs with
+/// negative priority are bulk work and wait for off-peak hours or an idle machine. Leases are renewed every
+/// minute; a job whose worker died is re-queued (or marked dead after its last attempt) by the reaper.
+/// Wake-ups come through LISTEN raval_jobs; a 2-second poll is the fallback.
+/// </summary>
+public sealed class JobWorker(
+    Db db,
+    JobRegistry registry,
+    IServiceScopeFactory scopes,
+    ResourceGovernor governor,
+    SettingsService settings,
+    HardwareProfile profile,
+    ILogger<JobWorker> log) : BackgroundService
+{
+    private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
+    private readonly string _worker = $"{Environment.MachineName}:{Environment.ProcessId}";
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _wake = new();
+    private readonly ConcurrentDictionary<string, int> _running = new();
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _inflight = new();
+    private readonly ConcurrentDictionary<string, (long Done, long Failed, double TotalMs)> _stats = new();
+
+    public IReadOnlyList<LaneState> States()
+    {
+        var q = settings.Get<QueueSettings>().GetAwaiter().GetResult();
+        return Lanes.All.Select(l =>
+        {
+            var s = _stats.GetValueOrDefault(l);
+            return new LaneState(l, Concurrency(l, q), _running.GetValueOrDefault(l), q.PausedLanes.Contains(l), !governor.LaneMayRun(l),
+                s.Done, s.Failed, s.Done + s.Failed == 0 ? 0 : Math.Round(s.TotalMs / (s.Done + s.Failed)));
+        }).ToList();
+    }
+
+    private int Concurrency(string lane, QueueSettings q) =>
+        q.LaneConcurrency.TryGetValue(lane, out var n) && n > 0 ? n : profile.LaneConcurrency.GetValueOrDefault(lane, 1);
+
+    public void Wake(string lane) { if (_wake.TryGetValue(lane, out var s) && s.CurrentCount == 0) s.Release(); }
+
+    /// <summary>Cancels a running job of this process (the handler sees its token cancelled).</summary>
+    public bool Abort(Guid id) { if (_inflight.TryGetValue(id, out var cts)) { cts.Cancel(); return true; } return false; }
+
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        foreach (var reg in scopes.CreateScope().ServiceProvider.GetServices<JobHandlerRegistration>())
+        {
+            using var scope = scopes.CreateScope();
+            var h = (IJobHandler)scope.ServiceProvider.GetRequiredService(reg.Type);
+            registry.Add(h.Kind, h.Lane, reg.Type);
+        }
+        foreach (var l in Lanes.All) _wake[l] = new SemaphoreSlim(0);
+        await ReleaseOwnClaims(stop);
+        var tasks = Lanes.All.Select(l => LaneLoop(l, stop)).ToList();
+        tasks.Add(ListenLoop(stop));
+        tasks.Add(MaintenanceLoop(stop));
+        await Task.WhenAll(tasks);
+    }
+
+    /// <summary>A restarted service never leaves its previous process's jobs waiting five minutes for their lease.</summary>
+    private async Task ReleaseOwnClaims(CancellationToken ct)
+    {
+        try
+        {
+            var n = await db.Exec("""
+                update core.jobs set status = 'queued', locked_by = null, locked_until = null, run_at = now()
+                where status = 'running' and locked_by like @prefix
+                """, new { prefix = Environment.MachineName + ":%" }, ct);
+            if (n > 0) log.LogInformation("released {Count} jobs claimed by a previous process", n);
+        }
+        catch (Exception e) { log.LogWarning(e, "could not release previous claims"); }
+    }
+
+    private async Task ListenLoop(CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                await using var c = await db.OpenAsync(stop);
+                c.Notification += (_, e) => Wake(e.Payload);
+                await c.ExecuteAsync($"listen {JobQueue.Channel}");
+                while (!stop.IsCancellationRequested) await c.WaitAsync(TimeSpan.FromSeconds(30), stop);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception e)
+            {
+                log.LogDebug(e, "job listener reconnecting");
+                await Task.Delay(TimeSpan.FromSeconds(5), stop).ContinueWith(_ => { });
+            }
+        }
+    }
+
+    private async Task LaneLoop(string lane, CancellationToken stop)
+    {
+        var wake = _wake[lane];
+        while (!stop.IsCancellationRequested)
+        {
+            var claimed = 0;
+            try
+            {
+                var q = await settings.Get<QueueSettings>(stop);
+                var free = Concurrency(lane, q) - _running.GetValueOrDefault(lane);
+                if (free > 0 && !q.PausedLanes.Contains(lane) && governor.LaneMayRun(lane))
+                {
+                    // people first: while signed-in requests are in flight, background lanes take one job at a time
+                    if (lane != Lanes.Engine && governor.ActiveRequests > Environment.ProcessorCount) free = Math.Min(free, 1);
+                    var bulk = await governor.BulkMayRun();
+                    var jobs = await Claim(lane, free, bulk, stop);
+                    claimed = jobs.Count;
+                    foreach (var j in jobs) _ = Run(j, stop);
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
+            catch (Exception e) { log.LogWarning(e, "lane {Lane} claim failed", lane); }
+            if (claimed == 0) await wake.WaitAsync(TimeSpan.FromSeconds(2), stop).ContinueWith(_ => { });
+        }
+    }
+
+    private sealed class Claimed
+    {
+        public Guid Id { get; set; }
+        public string Lane { get; set; } = "";
+        public string Kind { get; set; } = "";
+        public JsonObject? Payload { get; set; }
+        public int Attempts { get; set; }
+        public int MaxAttempts { get; set; }
+        public Guid? OwnerId { get; set; }
+    }
+
+    private async Task<List<Claimed>> Claim(string lane, int n, bool bulk, CancellationToken ct)
+    {
+        await using var c = await db.OpenAsync(ct);
+        return (await c.QueryAsync<Claimed>(new CommandDefinition("""
+            with cand as (
+              select id, priority, run_at,
+                     row_number() over (partition by owner_id order by priority desc, run_at) as rn
+              from core.jobs
+              where lane = @lane and status = 'queued' and run_at <= now() and (@bulk or priority >= 0)
+              order by priority desc, run_at
+              limit 200
+            ), pick as (
+              select j.id from core.jobs j join cand on cand.id = j.id
+              order by cand.rn, cand.priority desc, cand.run_at
+              limit @n
+              for update of j skip locked
+            )
+            update core.jobs j
+               set status = 'running', locked_by = @worker, locked_until = now() + @lease, attempts = j.attempts + 1,
+                   started_at = coalesce(j.started_at, now())
+              from pick where j.id = pick.id
+            returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.owner_id
+            """, new { lane, n, bulk, worker = _worker, lease = Lease }, cancellationToken: ct))).ToList();
+    }
+
+    private async Task Run(Claimed job, CancellationToken stop)
+    {
+        _running.AddOrUpdate(job.Lane, 1, (_, v) => v + 1);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        _inflight[job.Id] = cts;
+        var sw = Stopwatch.StartNew();
+        using var heartbeat = new Timer(_ => _ = Renew(job.Id), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        JobOutcome outcome;
+        try
+        {
+            if (!registry.TryGet(job.Kind, out var h)) outcome = JobOutcome.Fail($"no handler for job kind '{job.Kind}'");
+            else
+            {
+                await using var scope = scopes.CreateAsyncScope();
+                var handler = (IJobHandler)(scope.ServiceProvider.GetService(h.Type) ?? ActivatorUtilities.CreateInstance(scope.ServiceProvider, h.Type));
+                var ctx = new JobContext
+                {
+                    Id = job.Id, Kind = job.Kind, Lane = job.Lane, Payload = job.Payload ?? new JsonObject(), Attempt = job.Attempts,
+                    MaxAttempts = job.MaxAttempts, OwnerId = job.OwnerId, Services = scope.ServiceProvider,
+                    ProgressWriter = p => db.Exec("update core.jobs set progress = @p where id = @id",
+                        new { id = job.Id, p = new Jsonb(JsonSerializer.SerializeToNode(p, Json.Options)) }),
+                };
+                outcome = await handler.Handle(ctx, cts.Token);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            outcome = JobOutcome.Continue(TimeSpan.Zero); // shutting down: give it back without counting the attempt
+            await Finish(job, outcome, sw.Elapsed, countAttempt: false);
+            Done(job, sw, ok: true);
+            return;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = JobOutcome.Fail("لغو شد.");
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "job {Kind} {Id} failed (attempt {Attempt}/{Max})", job.Kind, job.Id, job.Attempts, job.MaxAttempts);
+            outcome = JobOutcome.Retry(e.Message);
+        }
+        try { await Finish(job, outcome, sw.Elapsed, countAttempt: true); }
+        catch (Exception e) { log.LogError(e, "could not record outcome of job {Id}", job.Id); }
+        Done(job, sw, outcome.Kind is JobOutcomeKind.Done or JobOutcomeKind.Continue);
+    }
+
+    private void Done(Claimed job, Stopwatch sw, bool ok)
+    {
+        _inflight.TryRemove(job.Id, out _);
+        _running.AddOrUpdate(job.Lane, 0, (_, v) => Math.Max(0, v - 1));
+        _stats.AddOrUpdate(job.Lane, ok ? (1, 0, sw.ElapsedMilliseconds) : (0, 1, sw.ElapsedMilliseconds),
+            (_, s) => ok ? (s.Done + 1, s.Failed, s.TotalMs + sw.ElapsedMilliseconds) : (s.Done, s.Failed + 1, s.TotalMs + sw.ElapsedMilliseconds));
+        Wake(job.Lane);
+    }
+
+    private Task Renew(Guid id) =>
+        db.Exec("update core.jobs set locked_until = now() + @lease where id = @id and status = 'running' and locked_by = @w",
+            new { id, lease = Lease, w = _worker }).ContinueWith(_ => { });
+
+    public static TimeSpan Backoff(int attempt) =>
+        TimeSpan.FromSeconds(Math.Min(3600, 10 * Math.Pow(2, Math.Max(0, attempt - 1))) * (0.8 + Random.Shared.NextDouble() * 0.4));
+
+    private async Task Finish(Claimed job, JobOutcome o, TimeSpan elapsed, bool countAttempt)
+    {
+        const string guard = " and status = 'running' and locked_by = @w";
+        switch (o.Kind)
+        {
+            case JobOutcomeKind.Done:
+                await db.Exec("update core.jobs set status = 'done', finished_at = now(), result = @r, locked_by = null, locked_until = null, last_error = null where id = @id" + guard,
+                    new { id = job.Id, r = new Jsonb(o.Result), w = _worker });
+                break;
+            case JobOutcomeKind.Continue:
+                await db.Exec("""
+                    update core.jobs set status = 'queued', run_at = now() + @delay, locked_by = null, locked_until = null,
+                      attempts = case when @count then 0 else greatest(attempts - 1, 0) end, payload = coalesce(@p, payload)
+                    where id = @id
+                    """ + guard,
+                    new { id = job.Id, delay = o.Delay ?? TimeSpan.Zero, p = new Jsonb(o.Payload), w = _worker, count = countAttempt });
+                break;
+            case JobOutcomeKind.Retry when job.Attempts < job.MaxAttempts:
+                await db.Exec("update core.jobs set status = 'queued', run_at = now() + @delay, last_error = @e, locked_by = null, locked_until = null where id = @id" + guard,
+                    new { id = job.Id, delay = o.Delay ?? Backoff(job.Attempts), e = o.Error, w = _worker });
+                break;
+            default: // Fail, or Retry after the last attempt
+                await db.Exec("update core.jobs set status = @s, finished_at = now(), last_error = @e, locked_by = null, locked_until = null where id = @id" + guard,
+                    new { id = job.Id, s = o.Kind == JobOutcomeKind.Fail ? "failed" : "dead", e = o.Error, w = _worker });
+                break;
+        }
+    }
+
+    /// <summary>Reaper (expired leases) every 30 s and recurring jobs.</summary>
+    private async Task MaintenanceLoop(CancellationToken stop)
+    {
+        using var scope = scopes.CreateScope();
+        var recurring = scope.ServiceProvider.GetServices<RecurringJob>().ToList();
+        var queue = scope.ServiceProvider.GetRequiredService<JobQueue>();
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                await db.Exec("""
+                    update core.jobs set status = case when attempts >= max_attempts then 'dead' else 'queued' end,
+                      finished_at = case when attempts >= max_attempts then now() end,
+                      last_error = coalesce(last_error, 'کارگر متوقف شد (پایان مهلت).'), locked_by = null, locked_until = null, run_at = now()
+                    where status = 'running' and locked_until < now()
+                    """, ct: stop);
+                foreach (var r in recurring) await Schedule(queue, r, stop);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
+            catch (Exception e) { log.LogWarning(e, "queue maintenance failed"); }
+            await Task.Delay(TimeSpan.FromSeconds(30), stop).ContinueWith(_ => { });
+        }
+    }
+
+    private async Task Schedule(JobQueue queue, RecurringJob r, CancellationToken ct)
+    {
+        var last = await db.Scalar<DateTime?>("select max(created_at) from core.jobs where kind = @k", new { k = r.Kind }, ct);
+        DateTime? runAt = null;
+        if (r.Every is { } every)
+        {
+            if (last is null || last.Value.Add(every) <= DateTime.UtcNow) runAt = DateTime.UtcNow;
+        }
+        else if (r.DailyAt is not null)
+        {
+            using var s = scopes.CreateScope();
+            var at = await r.DailyAt(s.ServiceProvider);
+            if (at is null || !TimeOnly.TryParse(at, out var t)) return;
+            var now = Jalali.ToTehran(DateTime.UtcNow);
+            var todayRun = Jalali.FromTehran(now.Date + t.ToTimeSpan());
+            if (DateTime.UtcNow >= todayRun && (last is null || last.Value < todayRun)) runAt = DateTime.UtcNow;
+        }
+        if (runAt is not null)
+            await queue.Enqueue(r.Lane, r.Kind, new { scheduled = runAt }, new EnqueueOptions(r.Priority, DedupeKey: "recurring:" + r.Kind, MaxAttempts: 3), ct: ct);
+    }
+}

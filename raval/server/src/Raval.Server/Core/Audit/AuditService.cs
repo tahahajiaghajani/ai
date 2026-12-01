@@ -1,0 +1,126 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Dapper;
+using Npgsql;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+
+namespace Raval.Core.Audit;
+
+/// <summary>
+/// Writes audit events. Pass the business transaction so the event commits (or rolls back) with the change;
+/// <see cref="AuditSealer"/> chains committed rows into the tamper-evident hash chain afterwards.
+/// </summary>
+public sealed class AuditService(Db db)
+{
+    public async Task Write(UserContext who, string action, string? objectType = null, string? objectId = null, object? details = null,
+        Guid? workspaceId = null, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        const string sql = """
+            insert into core.audit_log (actor_id, actor_name, action, object_type, object_id, workspace_id, ip, user_agent, details)
+            values (@actor, @name, @action, @type, @oid, @ws, @ip, @ua, @details)
+            """;
+        var args = new
+        {
+            actor = who.User?.Id,
+            name = who.User?.DisplayName ?? (who.IsSystem ? "سامانه" : null),
+            action,
+            type = objectType,
+            oid = objectId,
+            ws = workspaceId,
+            ip = who.Ip,
+            ua = who.UserAgent is { Length: > 300 } u ? u[..300] : who.UserAgent,
+            details = details is null ? null : new Jsonb(JsonSerializer.Serialize(details, Json.Options)),
+        };
+        if (tx is not null) await tx.Connection!.ExecuteAsync(tx.Cmd(sql, args, ct));
+        else await db.Exec(sql, args, ct);
+    }
+
+    public static byte[] ComputeHash(long seq, DateTime at, Guid? actor, string action, string? objectType, string? objectId, string? details, byte[]? prev)
+    {
+        var s = $"{seq}|{at.ToUniversalTime():O}|{actor}|{action}|{objectType}|{objectId}|{details}|{(prev is null ? "" : Convert.ToHexString(prev))}";
+        return SHA256.HashData(Encoding.UTF8.GetBytes(s));
+    }
+
+    public sealed record VerifyResult(bool Ok, long Checked, long? BrokenAtSeq, string? Message);
+
+    /// <summary>Recomputes the chain (in batches) and reports the first row whose hash does not match.</summary>
+    public async Task<VerifyResult> Verify(CancellationToken ct = default)
+    {
+        await using var c = await db.OpenAsync(ct);
+        long last = 0, count = 0;
+        byte[]? prev = null;
+        while (true)
+        {
+            var rows = (await c.QueryAsync<AuditRow>(new CommandDefinition(
+                "select seq, at, actor_id, action, object_type, object_id, details::text as details, prev_hash, hash from core.audit_log where seq > @last order by seq limit 5000",
+                new { last }, cancellationToken: ct))).ToList();
+            if (rows.Count == 0) break;
+            foreach (var r in rows)
+            {
+                if (r.Seq != last + 1) return new(false, count, r.Seq, $"ردیف {last + 1} حذف شده است.");
+                if (!(r.PrevHash ?? []).AsSpan().SequenceEqual(prev ?? [])) return new(false, count, r.Seq, "پیوند زنجیره شکسته است.");
+                var h = ComputeHash(r.Seq, r.At, r.ActorId, r.Action, r.ObjectType, r.ObjectId, r.Details, r.PrevHash);
+                if (!h.AsSpan().SequenceEqual(r.Hash ?? [])) return new(false, count, r.Seq, "محتوای رویداد تغییر کرده است.");
+                prev = r.Hash; last = r.Seq; count++;
+            }
+        }
+        return new(true, count, null, null);
+    }
+
+    internal sealed class AuditRow
+    {
+        public long Seq { get; set; }
+        public DateTime At { get; set; }
+        public Guid? ActorId { get; set; }
+        public string Action { get; set; } = "";
+        public string? ObjectType { get; set; }
+        public string? ObjectId { get; set; }
+        public string? Details { get; set; }
+        public byte[]? PrevHash { get; set; }
+        public byte[]? Hash { get; set; }
+        public long Id { get; set; }
+    }
+}
+
+/// <summary>Chains committed audit rows every second (one process at a time: advisory lock).</summary>
+public sealed class AuditSealer(Db db, ILogger<AuditSealer> log) : BackgroundService
+{
+    private const long LockKey = 0x52_41_56_41_4C_02;
+
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try { await SealOnce(stop); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
+            catch (Exception e) { log.LogWarning(e, "audit sealing failed; retrying"); }
+            await Task.Delay(TimeSpan.FromSeconds(1), stop).ContinueWith(_ => { });
+        }
+    }
+
+    public async Task<int> SealOnce(CancellationToken ct = default)
+    {
+        await using var c = await db.OpenAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(ct);
+        if (!await c.ExecuteScalarAsync<bool>(tx.Cmd("select pg_try_advisory_xact_lock(@k)", new { k = LockKey }, ct))) return 0;
+        var tail = await c.QueryFirstOrDefaultAsync<(long Seq, byte[] Hash)?>(tx.Cmd("select seq, hash from core.audit_log where seq is not null order by seq desc limit 1", null, ct));
+        long seq = tail?.Seq ?? 0;
+        byte[]? prev = tail?.Hash;
+        var rows = (await c.QueryAsync<AuditService.AuditRow>(tx.Cmd(
+            "select id, at, actor_id, action, object_type, object_id, details::text as details from core.audit_log where seq is null order by id limit 2000 for update",
+            null, ct))).ToList();
+        foreach (var r in rows)
+        {
+            seq++;
+            var h = AuditService.ComputeHash(seq, r.At, r.ActorId, r.Action, r.ObjectType, r.ObjectId, r.Details, prev);
+            await c.ExecuteAsync(tx.Cmd("update core.audit_log set seq = @seq, prev_hash = @prev, hash = @h where id = @id",
+                new { seq, prev, h, id = r.Id }, ct));
+            prev = h;
+        }
+        await tx.CommitAsync(ct);
+        return rows.Count;
+    }
+}

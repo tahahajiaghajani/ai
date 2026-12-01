@@ -1,0 +1,258 @@
+using System.IO.Compression;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Negotiate;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Raval.Core.Access;
+using Raval.Core.Ai;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Expressions;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+using Raval.Core.Modules;
+using Raval.Core.Realtime;
+using Raval.Core.Resources;
+using Raval.Core.Security;
+using Raval.Core.Seed;
+using Raval.Core.Settings;
+using Raval.Core.Storage;
+using Serilog;
+using Serilog.Events;
+
+namespace Raval.App;
+
+/// <summary>Builds and runs the web server: Kestrel (HTTP/HTTPS), the API of every module, the live hub, the
+/// background services and the web app (SPA) from wwwroot.</summary>
+public static class ServerHost
+{
+    public static WebApplication Build(string[] args, RavalOptions options, Action<IServiceCollection>? configure = null, Action<WebApplicationBuilder>? builderHook = null)
+    {
+        Directory.CreateDirectory(options.DataDir);
+        Directory.CreateDirectory(options.LogsDir);
+        var webRoot = options.Server.WebRoot ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            Args = args,
+            ContentRootPath = AppContext.BaseDirectory,
+            WebRootPath = Directory.Exists(webRoot) ? webRoot : null,
+        });
+        builder.Host.UseWindowsService(o => o.ServiceName = AppInfo.ServiceName);
+        builder.Host.UseSerilog((_, cfg) => cfg
+            .MinimumLevel.Information()
+            .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+            .MinimumLevel.Override("Microsoft.Hosting.Lifetime", LogEventLevel.Information)
+            .Enrich.FromLogContext()
+            .WriteTo.Console()
+            .WriteTo.File(Path.Combine(options.LogsDir, "raval-.log"), rollingInterval: RollingInterval.Day, retainedFileCountLimit: 30,
+                fileSizeLimitBytes: 100 * 1024 * 1024, rollOnFileSizeLimit: true, shared: true,
+                outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {SourceContext}: {Message:lj}{NewLine}{Exception}"));
+
+        ConfigureKestrel(builder, options);
+        builderHook?.Invoke(builder);
+
+        var hardware = HardwareInfo.Detect(options.DataDir);
+        var profile = HardwareProfile.From(hardware, options);
+        var s = builder.Services;
+        // first: hosted services start in order, and everything else needs the migrated schema
+        s.AddHostedService<StartupTasks>();
+        s.AddSingleton(options);
+        s.AddSingleton(hardware);
+        s.AddSingleton(profile);
+        s.AddSingleton(sp => new Db(options, profile));
+        s.AddSingleton<SettingsService>();
+        if (!string.IsNullOrWhiteSpace(options.Security.MasterKey)) s.AddSingleton<SecretProtector>();
+        s.AddSingleton<AccessService>();
+        s.AddSingleton<Securables>();
+        s.AddSingleton<AuditService>();
+        s.AddSingleton<AuditSealer>();
+        s.AddHostedService(sp => sp.GetRequiredService<AuditSealer>());
+        s.AddSingleton<JobQueue>();
+        s.AddSingleton<JobRegistry>();
+        s.AddSingleton<JobWorker>();
+        s.AddHostedService(sp => sp.GetRequiredService<JobWorker>());
+        s.AddSingleton<ResourceGovernor>();
+        s.AddHostedService(sp => sp.GetRequiredService<ResourceGovernor>());
+        s.AddSingleton<ExpressionEngine>();
+        s.AddSingleton<BlobStore>();
+        s.AddScoped<IBlobAccess, UploaderBlobAccess>();
+        s.AddSingleton<LiveEvents>();
+        s.AddScoped<Notifier>();
+        s.AddSingleton<SessionStore>();
+        s.AddScoped<UserContext>();
+        var keys = s.AddDataProtection().SetApplicationName("raval").PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(options.DataDir, "keys")));
+        if (OperatingSystem.IsWindows()) keys.ProtectKeysWithDpapi(protectToLocalMachine: true);
+        s.AddSignalR();
+        s.AddHttpClient();
+        s.Configure<JsonOptions>(o => Json.Configure(o.SerializerOptions));
+        s.AddProblemDetails();
+        s.AddResponseCompression(o =>
+        {
+            o.EnableForHttps = true;
+            o.Providers.Add<BrotliCompressionProvider>();
+            o.Providers.Add<GzipCompressionProvider>();
+            o.MimeTypes = ResponseCompressionDefaults.MimeTypes.Concat(["application/json", "application/problem+json", "image/svg+xml"]);
+        });
+        s.Configure<BrotliCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
+        var auth = s.AddAuthentication(SessionAuthHandler.SchemeName)
+            .AddScheme<AuthenticationSchemeOptions, SessionAuthHandler>(SessionAuthHandler.SchemeName, null);
+        if (options.Security.WindowsAuth) auth.AddNegotiate();
+        s.AddAuthorization(o =>
+        {
+            o.DefaultPolicy = new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder(SessionAuthHandler.SchemeName).RequireAuthenticatedUser().Build();
+        });
+        s.AddRateLimiter(o =>
+        {
+            o.RejectionStatusCode = 429;
+            o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+                _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            // per person: generous bursts, protects the server from runaway scripts
+            o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
+                ctx.Request.Path.StartsWithSegments("/api")
+                    ? RateLimitPartition.GetTokenBucketLimiter(ctx.User.FindFirst("sub")?.Value ?? ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+                        _ => new TokenBucketRateLimiterOptions { TokenLimit = 200, TokensPerPeriod = 60, ReplenishmentPeriod = TimeSpan.FromSeconds(1), QueueLimit = 20 })
+                    : RateLimitPartition.GetNoLimiter("static"));
+        });
+        var modules = ModuleLoader.Discover();
+        foreach (var m in modules) m.ConfigureServices(s, options);
+        s.TryAddSingleton<IAiGateway, NullAiGateway>();
+        configure?.Invoke(s);
+
+        var app = builder.Build();
+        app.UseRavalErrors();
+        app.UseResponseCompression();
+        app.Use(SecurityHeaders);
+        if (options.Server.HttpsPort > 0)
+        {
+            app.UseHsts();
+            app.Use(async (ctx, next) =>
+            {
+                if (!ctx.Request.IsHttps && !ctx.Request.Path.StartsWithSegments("/api/health"))
+                {
+                    var host = ctx.Request.Host.Host;
+                    var port = options.Server.HttpsPort == 443 ? "" : ":" + options.Server.HttpsPort;
+                    ctx.Response.Redirect($"https://{host}{port}{ctx.Request.PathBase}{ctx.Request.Path}{ctx.Request.QueryString}", permanent: false);
+                    return;
+                }
+                await next();
+            });
+        }
+        if (app.Environment.WebRootPath is not null)
+        {
+            app.UseDefaultFiles();
+            app.UseStaticFiles(new StaticFileOptions
+            {
+                OnPrepareResponse = c =>
+                {
+                    // hashed assets are immutable; index.html must always be revalidated
+                    c.Context.Response.Headers.CacheControl = c.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase)
+                        ? "no-cache" : c.Context.Request.Path.StartsWithSegments("/assets") ? "public, max-age=31536000, immutable" : "public, max-age=3600";
+                },
+            });
+        }
+        app.UseRouting();
+        app.UseAuthentication();
+        app.UseMiddleware<ActiveRequestMiddleware>();
+        app.UseMiddleware<RequestGuardMiddleware>();
+        app.UseRateLimiter();
+        app.UseAuthorization();
+        app.UseMiddleware<NotifierFlushMiddleware>();
+
+        var api = app.MapGroup("/api");
+        foreach (var m in modules) m.MapEndpoints(api);
+        app.MapHub<LiveHub>("/hubs/live");
+        app.MapFallback(async ctx =>
+        {
+            if (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/hubs"))
+            {
+                ctx.Response.StatusCode = 404;
+                await ctx.Response.WriteAsJsonAsync(new { status = 404, code = "not_found", title = "نشانی پیدا نشد." });
+                return;
+            }
+            var index = app.Environment.WebRootPath is { } root ? Path.Combine(root, "index.html") : null;
+            if (index is null || !File.Exists(index))
+            {
+                ctx.Response.ContentType = "text/plain; charset=utf-8";
+                await ctx.Response.WriteAsync($"{AppInfo.NameEn} {AppInfo.Version}: web app not found (wwwroot).");
+                return;
+            }
+            ctx.Response.ContentType = "text/html; charset=utf-8";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            await ctx.Response.SendFileAsync(index);
+        });
+        return app;
+    }
+
+    private static void ConfigureKestrel(WebApplicationBuilder builder, RavalOptions options)
+    {
+        builder.WebHost.ConfigureKestrel(k =>
+        {
+            k.AddServerHeader = false;
+            k.Limits.MaxRequestBodySize = options.Server.MaxUploadBytes;
+            k.Limits.MaxConcurrentConnections = 10_000;
+            k.Limits.MaxConcurrentUpgradedConnections = 10_000;
+            k.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(30);
+            void Listen(int port, Action<ListenOptions>? cfg = null)
+            {
+                if (options.Server.ListenAnyIp) k.ListenAnyIP(port, o => cfg?.Invoke(o));
+                else k.ListenLocalhost(port, o => cfg?.Invoke(o));
+            }
+            if (options.Server.HttpPort > 0) Listen(options.Server.HttpPort);
+            if (options.Server.HttpsPort > 0)
+            {
+                var cert = LoadCertificate(options);
+                Listen(options.Server.HttpsPort, o =>
+                {
+                    o.Protocols = HttpProtocols.Http1AndHttp2;
+                    o.UseHttps(h =>
+                    {
+                        h.ServerCertificate = cert;
+                        h.SslProtocols = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13;
+                    });
+                });
+            }
+        });
+    }
+
+    private static X509Certificate2 LoadCertificate(RavalOptions options)
+    {
+        var path = options.Server.CertificatePath ?? Path.Combine(options.DataDir, "tls", "raval.pfx");
+        if (!File.Exists(path)) throw new InvalidOperationException($"HTTPS certificate not found: {path} (run `raval setup` or set server.certificatePath).");
+        var password = options.Server.CertificatePassword;
+        if (password is not null && password.StartsWith("v1:") && !string.IsNullOrEmpty(options.Security.MasterKey))
+            password = new SecretProtector(options).Unprotect(password);
+        return X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.MachineKeySet);
+    }
+
+    private static async Task SecurityHeaders(HttpContext ctx, Func<Task> next)
+    {
+        var h = ctx.Response.Headers;
+        h["X-Content-Type-Options"] = "nosniff";
+        h["X-Frame-Options"] = "DENY";
+        h["Referrer-Policy"] = "same-origin";
+        h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+        h["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; " +
+                                       "font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+        await next();
+    }
+}
+
+/// <summary>Migrations and seed data before the server takes traffic; background services start after it.</summary>
+public sealed class StartupTasks(Db db, AccessService access, ILogger<StartupTasks> log) : IHostedService
+{
+    public async Task StartAsync(CancellationToken ct)
+    {
+        await Migrator.MigrateAsync(db.Source, m => log.LogInformation("{Message}", m), ct);
+        await Seeder.Run(db, log, ct);
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+    }
+
+    public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
+}

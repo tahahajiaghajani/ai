@@ -1,0 +1,161 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Raval.App;
+
+/// <summary>
+/// Machine configuration: raval.json in the data directory (C:\ProgramData\Raval on Windows), written by
+/// `raval setup`. Runtime-editable settings live in the database (core.settings) instead.
+/// Every value can be overridden with an environment variable RAVAL_{SECTION}__{KEY} (e.g. RAVAL_DB__HOST).
+/// </summary>
+public sealed class RavalOptions
+{
+    public string DataDir { get; set; } = "";
+    public ServerOptions Server { get; set; } = new();
+    public DbOptions Db { get; set; } = new();
+    public SecurityOptions Security { get; set; } = new();
+    public AiRuntimeOptions Ai { get; set; } = new();
+    public PathsOptions Paths { get; set; } = new();
+    public ResourceOptions Resources { get; set; } = new();
+
+    [JsonIgnore] public string ConfigFile { get; set; } = "";
+
+    public string BlobsDir => Resolve(Paths.Blobs, "blobs");
+    public string BackupsDir => Resolve(Paths.Backups, "backups");
+    public string LogsDir => Resolve(Paths.Logs, "logs");
+    public string ModelsDir => Resolve(Paths.Models, "models");
+    public string TempDir => Resolve(Paths.Temp, "tmp");
+
+    private string Resolve(string? configured, string fallback) =>
+        string.IsNullOrWhiteSpace(configured) ? Path.Combine(DataDir, fallback) : configured!;
+}
+
+public sealed class ServerOptions
+{
+    public string HostName { get; set; } = "localhost";
+    /// <summary>HTTPS port; 0 disables HTTPS (development only).</summary>
+    public int HttpsPort { get; set; } = 0;
+    /// <summary>HTTP port; with HTTPS on, it only redirects. 0 disables HTTP.</summary>
+    public int HttpPort { get; set; } = 5080;
+    public string? CertificatePath { get; set; }
+    /// <summary>Encrypted with the machine key (SecretProtector) when written by setup.</summary>
+    public string? CertificatePassword { get; set; }
+    public bool ListenAnyIp { get; set; } = true;
+    public long MaxUploadBytes { get; set; } = 200L * 1024 * 1024;
+    /// <summary>Path of the web app (index.html + assets); default: wwwroot next to the executable.</summary>
+    public string? WebRoot { get; set; }
+}
+
+public sealed class DbOptions
+{
+    public string Host { get; set; } = "127.0.0.1";
+    public int Port { get; set; } = 5432;
+    public string Database { get; set; } = "raval";
+    public string Username { get; set; } = "raval_app";
+    public string? Password { get; set; }
+    /// <summary>0 = from the hardware profile.</summary>
+    public int MaxPoolSize { get; set; } = 0;
+    public string? PgBinDir { get; set; }
+    public string? PgDataDir { get; set; }
+    public string? AdminUsername { get; set; }
+    public string? AdminPassword { get; set; }
+}
+
+public sealed class SecurityOptions
+{
+    /// <summary>Base64 256-bit key protecting secrets stored in the database. Created by setup.</summary>
+    public string? MasterKey { get; set; }
+    /// <summary>One-time bootstrap token for the first-run page (deleted after the first admin is created).</summary>
+    public string? SetupToken { get; set; }
+    /// <summary>Kerberos/NTLM endpoint for Windows single sign-on (/api/auth/sso). Needs Kestrel (off in tests).</summary>
+    public bool WindowsAuth { get; set; } = true;
+}
+
+public sealed class AiRuntimeOptions
+{
+    /// <summary>auto | off. With auto the bundled llama.cpp runtime is started for the configured local models.</summary>
+    public string Runtime { get; set; } = "auto";
+    /// <summary>Folder holding llama.cpp builds: {cpu,vulkan,cuda}/llama-server(.exe).</summary>
+    public string? LlamaDir { get; set; }
+    public int BasePort { get; set; } = 18080;
+}
+
+public sealed class PathsOptions
+{
+    public string? Blobs { get; set; }
+    public string? Backups { get; set; }
+    public string? Logs { get; set; }
+    public string? Models { get; set; }
+    public string? Temp { get; set; }
+}
+
+public sealed class ResourceOptions
+{
+    /// <summary>auto | laptop | small | medium | large | xlarge</summary>
+    public string Profile { get; set; } = "auto";
+    /// <summary>Memory load (percent of physical RAM in use) at which background work is throttled.</summary>
+    public int MemoryHighPercent { get; set; } = 85;
+    /// <summary>Memory load at which only interactive work is admitted.</summary>
+    public int MemoryCriticalPercent { get; set; } = 93;
+}
+
+public static class RavalConfig
+{
+    public static readonly JsonSerializerOptions FileJson = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    public static string DefaultDataDir()
+    {
+        var env = Environment.GetEnvironmentVariable("RAVAL_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(env)) return env;
+        if (OperatingSystem.IsWindows())
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Raval");
+        return Path.Combine(Directory.GetCurrentDirectory(), "data");
+    }
+
+    public static RavalOptions Load(string? dataDir = null)
+    {
+        dataDir ??= DefaultDataDir();
+        var file = Path.Combine(dataDir, "raval.json");
+        RavalOptions o = File.Exists(file)
+            ? JsonSerializer.Deserialize<RavalOptions>(File.ReadAllText(file), FileJson) ?? new()
+            : new();
+        o.DataDir = string.IsNullOrWhiteSpace(o.DataDir) ? dataDir : o.DataDir;
+        o.ConfigFile = file;
+        ApplyEnvironment(o);
+        return o;
+    }
+
+    public static void Save(RavalOptions o)
+    {
+        Directory.CreateDirectory(o.DataDir);
+        var tmp = o.ConfigFile + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(o, FileJson));
+        File.Move(tmp, o.ConfigFile, overwrite: true);
+    }
+
+    /// <summary>RAVAL_DB__HOST=... style overrides (also used by tests and the Linux dev setup).</summary>
+    private static void ApplyEnvironment(RavalOptions o)
+    {
+        string? E(string k) => Environment.GetEnvironmentVariable("RAVAL_" + k);
+        if (E("DB__HOST") is { } h) o.Db.Host = h;
+        if (int.TryParse(E("DB__PORT"), out var p)) o.Db.Port = p;
+        if (E("DB__DATABASE") is { } d) o.Db.Database = d;
+        if (E("DB__USERNAME") is { } u) o.Db.Username = u;
+        if (E("DB__PASSWORD") is { } pw) o.Db.Password = pw;
+        if (int.TryParse(E("SERVER__HTTPPORT"), out var hp)) o.Server.HttpPort = hp;
+        if (int.TryParse(E("SERVER__HTTPSPORT"), out var sp)) o.Server.HttpsPort = sp;
+        if (E("SERVER__WEBROOT") is { } wr) o.Server.WebRoot = wr;
+        if (E("SECURITY__MASTERKEY") is { } mk) o.Security.MasterKey = mk;
+        if (E("AI__RUNTIME") is { } ar) o.Ai.Runtime = ar;
+        if (E("AI__LLAMADIR") is { } ld) o.Ai.LlamaDir = ld;
+        if (E("PATHS__MODELS") is { } md) o.Paths.Models = md;
+        if (E("RESOURCES__PROFILE") is { } rp) o.Resources.Profile = rp;
+    }
+}

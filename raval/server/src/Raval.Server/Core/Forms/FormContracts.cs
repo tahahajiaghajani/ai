@@ -1,0 +1,53 @@
+using System.Text.Json.Nodes;
+using Npgsql;
+using Raval.Core.Auth;
+
+namespace Raval.Core.Forms;
+
+/// <summary>A published (or draft) form version. Schema format: docs/spec/FORMS.md (same as web/src/components/forms/schema.ts).</summary>
+public sealed record FormDefinition(
+    Guid Id,
+    string Key,
+    string Title,
+    int Version,
+    JsonObject Schema,
+    Guid WorkspaceId,
+    Guid SecurableId,
+    string Kind);
+
+public sealed record RecordSaveOptions(
+    // field key → hidden | readonly | editable | required (process step overrides of the schema)
+    IReadOnlyDictionary<string, string>? FieldStates = null,
+    string Status = "submitted",
+    Guid? ProcessInstanceId = null,
+    // the engine already decided the person may write this record (task assignee)
+    bool SkipPermissionCheck = false,
+    // optimistic concurrency: the version the person edited
+    int? ExpectedVersion = null);
+
+public sealed record RecordSaveResult(Guid RecordId, string? Number, int Version, JsonObject Data);
+
+/// <summary>Field metadata used by reports, conditions and AI (flattened schema).</summary>
+public sealed record FormField(string Key, string Label, string Type, bool Sensitive, bool Multiple, IReadOnlyList<(string Value, string Label)> Options);
+
+/// <summary>
+/// Records of forms, as other modules see them (implemented by Modules/Forms). The process engine saves task
+/// forms through <see cref="Save"/> inside its own transaction so a task completes atomically with its data.
+/// </summary>
+public interface IFormRecords
+{
+    Task<FormDefinition?> GetForm(Guid formId, int? version = null, CancellationToken ct = default);
+    Task<FormDefinition?> GetFormByKey(string key, int? version = null, CancellationToken ct = default);
+
+    /// <summary>Validates (server rules, field states, permissions unless skipped), computes calculated fields,
+    /// numbers new records, writes history; throws ApiException.Validation with per-field Persian messages.</summary>
+    Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
+        RecordSaveOptions options, CancellationToken ct = default);
+
+    Task<JsonObject?> GetRecordData(Guid recordId, CancellationToken ct = default);
+
+    /// <summary>Validation only: field key → messages (empty = valid).</summary>
+    IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates);
+
+    IReadOnlyList<FormField> Fields(JsonObject schema);
+}

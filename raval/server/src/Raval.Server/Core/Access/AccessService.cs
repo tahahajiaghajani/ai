@@ -1,0 +1,334 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Settings;
+
+namespace Raval.Core.Access;
+
+/// <summary>Everything a person "is" for access decisions: user, groups (direct, nested, dynamic), org unit and its
+/// ancestors, business roles per unit, ABAC attributes.</summary>
+public sealed class PrincipalSet
+{
+    public Guid UserId { get; init; }
+    public string Username { get; init; } = "";
+    public bool Active { get; init; }
+    public bool IsSystemAdmin { get; init; }
+    public Guid? OrgUnitId { get; init; }
+    public Guid[] OrgUnitPath { get; init; } = [];
+    public HashSet<Guid> Groups { get; init; } = [];
+    public List<RoleHolding> Roles { get; init; } = [];
+    public JsonObject Attributes { get; init; } = new();
+
+    public sealed record RoleHolding(Guid RoleId, Guid? UnitId, Guid[] UnitPath);
+
+    public ConditionContext Context(string? ip = null, DateTime? now = null) => new()
+    {
+        UserId = UserId,
+        Username = Username,
+        OrgUnitId = OrgUnitId,
+        OrgUnitPath = OrgUnitPath,
+        Groups = [.. Groups],
+        Roles = [.. Roles.Select(r => r.RoleId).Distinct()],
+        Attributes = Attributes,
+        NowUtc = now ?? DateTime.UtcNow,
+        Ip = ip,
+    };
+}
+
+public sealed class SecurableRow
+{
+    public Guid Id { get; set; }
+    public string Type { get; set; } = "";
+    public Guid? ParentId { get; set; }
+    public Guid AclId { get; set; }
+    public bool Inherits { get; set; }
+    public Guid? WorkspaceId { get; set; }
+    public Guid? OwnerId { get; set; }
+    public string? Title { get; set; }
+    public string Sensitivity { get; set; } = "internal";
+}
+
+public sealed class AssignmentRow
+{
+    public Guid Id { get; set; }
+    public Guid SecurableId { get; set; }
+    public string PrincipalType { get; set; } = "";
+    public Guid? PrincipalId { get; set; }
+    public Guid? ScopeUnitId { get; set; }
+    public bool IncludeDescendants { get; set; }
+    public Guid PermissionLevelId { get; set; }
+    public string Effect { get; set; } = "allow";
+    public JsonNode? Condition { get; set; }
+    public JsonNode? RowFilter { get; set; }
+    public DateTime? ValidFrom { get; set; }
+    public DateTime? ValidTo { get; set; }
+    public long Permissions { get; set; }
+}
+
+/// <summary>Item-level reading rights inside a container (list, library, process).</summary>
+public sealed record RowAccess(bool Allowed, bool All, IReadOnlyList<JsonNode> Filters, PrincipalSet? Principals)
+{
+    public static readonly RowAccess None = new(false, false, [], null);
+}
+
+public sealed record EffectiveExplanation(Perm Effective, Perm Allowed, Perm Denied, bool SystemAdmin, Guid AclId,
+    IReadOnlyList<(AssignmentRow Assignment, bool Matched, string Why)> Assignments);
+
+/// <summary>
+/// Effective permissions: allow levels of every matching assignment on the securable's ACL, minus deny levels.
+/// Caches: principal sets (60 s, invalidated on membership changes), ACLs and securables (invalidated on every
+/// permission change). Single process per server, so in-memory invalidation is enough.
+/// </summary>
+public sealed class AccessService(Db db, SettingsService settings, ILogger<AccessService> log)
+{
+    private readonly ConcurrentDictionary<Guid, (PrincipalSet Set, DateTime At, long Epoch)> _principals = new();
+    private readonly ConcurrentDictionary<Guid, AssignmentRow[]> _acls = new();
+    private readonly ConcurrentDictionary<Guid, SecurableRow> _securables = new();
+    private List<(Guid Id, JsonNode Rule)>? _dynamicGroups;
+    private long _principalEpoch;
+
+    public void InvalidateAcl() => _acls.Clear();
+    public void InvalidateSecurables() { _securables.Clear(); _acls.Clear(); }
+    public void InvalidatePrincipals(Guid? userId = null)
+    {
+        if (userId is { } u) _principals.TryRemove(u, out _);
+        else { Interlocked.Increment(ref _principalEpoch); _principals.Clear(); _dynamicGroups = null; }
+    }
+
+    // ------------------------------------------------------------------ principals
+    public async Task<PrincipalSet> Principals(Guid userId, CancellationToken ct = default)
+    {
+        var epoch = Interlocked.Read(ref _principalEpoch);
+        if (_principals.TryGetValue(userId, out var hit) && hit.Epoch == epoch && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60))
+            return hit.Set;
+        var set = await LoadPrincipals(userId, ct);
+        _principals[userId] = (set, DateTime.UtcNow, epoch);
+        return set;
+    }
+
+    private async Task<PrincipalSet> LoadPrincipals(Guid userId, CancellationToken ct)
+    {
+        await using var c = await db.OpenAsync(ct);
+        var u = await c.QueryFirstOrDefaultAsync<(string Username, string Status, bool IsSystemAdmin, Guid? OrgUnitId, JsonObject? Attributes, string? Title, string? DisplayName, DateTime? DeletedAt)>(
+            new CommandDefinition("select username::text, status, is_system_admin, org_unit_id, attributes, title, display_name, deleted_at from iam.users where id = @userId", new { userId }, cancellationToken: ct));
+        if (u.Username is null) return new PrincipalSet { UserId = userId, Active = false };
+        var path = u.OrgUnitId is { } ou
+            ? await c.QueryFirstOrDefaultAsync<Guid[]>(new CommandDefinition("select path from iam.org_units where id = @ou", new { ou }, cancellationToken: ct)) ?? []
+            : [];
+        var groups = (await c.QueryAsync<Guid>(new CommandDefinition("""
+            with recursive g(id) as (
+              select gm.group_id from iam.group_members gm join iam.groups gr on gr.id = gm.group_id and gr.deleted_at is null
+              where gm.user_id = @userId and (gm.expires_at is null or gm.expires_at > now())
+              union
+              select gg.parent_id from iam.group_groups gg join g on gg.child_id = g.id)
+            select id from g
+            """, new { userId }, cancellationToken: ct))).ToHashSet();
+        var roles = (await c.QueryAsync<(Guid RoleId, Guid? UnitId, Guid[]? Path)>(new CommandDefinition("""
+            select ur.role_id, ur.org_unit_id, ou.path from iam.user_roles ur left join iam.org_units ou on ou.id = ur.org_unit_id
+            where ur.user_id = @userId and (ur.valid_to is null or ur.valid_to > now())
+            """, new { userId }, cancellationToken: ct))).Select(r => new PrincipalSet.RoleHolding(r.RoleId, r.UnitId, r.Path ?? [])).ToList();
+
+        var attrs = u.Attributes ?? new JsonObject();
+        var set = new PrincipalSet
+        {
+            UserId = userId,
+            Username = u.Username,
+            Active = u.Status == "active" && u.DeletedAt is null,
+            IsSystemAdmin = u.IsSystemAdmin,
+            OrgUnitId = u.OrgUnitId,
+            OrgUnitPath = path,
+            Groups = groups,
+            Roles = roles,
+            Attributes = attrs,
+        };
+        // dynamic groups: rules over the person's attributes (user.attributes.*, user.orgUnitId, ...)
+        _dynamicGroups ??= (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
+            "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", cancellationToken: ct))).ToList();
+        if (_dynamicGroups.Count > 0)
+        {
+            var ctx = set.Context();
+            foreach (var (id, rule) in _dynamicGroups)
+                try { if (ConditionEvaluator.Evaluate(rule, _ => null, ctx)) groups.Add(id); }
+                catch (Exception e) { log.LogWarning(e, "dynamic group {Group} rule failed", id); }
+        }
+        return set;
+    }
+
+    // ------------------------------------------------------------------ securables and ACLs
+    public async Task<SecurableRow?> Securable(Guid id, CancellationToken ct = default)
+    {
+        if (_securables.TryGetValue(id, out var s)) return s;
+        s = await db.One<SecurableRow>("select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = @id", new { id }, ct);
+        if (s is not null) _securables[id] = s;
+        return s;
+    }
+
+    public async Task<AssignmentRow[]> Acl(Guid aclId, CancellationToken ct = default)
+    {
+        if (_acls.TryGetValue(aclId, out var a)) return a;
+        a = (await db.Query<AssignmentRow>("""
+            select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
+                   ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
+            from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+            where ra.securable_id = @aclId
+            """, new { aclId }, ct)).ToArray();
+        _acls[aclId] = a;
+        return a;
+    }
+
+    public static bool PrincipalMatches(AssignmentRow a, PrincipalSet p) => a.PrincipalType switch
+    {
+        "everyone" => true,
+        "user" => a.PrincipalId == p.UserId,
+        "group" => a.PrincipalId is { } g && p.Groups.Contains(g),
+        "org_unit" => a.PrincipalId is { } u && (p.OrgUnitId == u || (a.IncludeDescendants && p.OrgUnitPath.Contains(u))),
+        "role" => a.PrincipalId is { } r && p.Roles.Any(h => h.RoleId == r &&
+            (a.ScopeUnitId is null || h.UnitId is null || h.UnitId == a.ScopeUnitId || (a.IncludeDescendants && h.UnitPath.Contains(a.ScopeUnitId.Value)))),
+        _ => false,
+    };
+
+    private static (bool Matched, string Why) Matches(AssignmentRow a, PrincipalSet p, ConditionContext ctx)
+    {
+        if (a.ValidFrom is { } f && f > ctx.NowUtc) return (false, "هنوز آغاز نشده");
+        if (a.ValidTo is { } t && t <= ctx.NowUtc) return (false, "منقضی شده");
+        if (!PrincipalMatches(a, p)) return (false, "شامل این شخص نیست");
+        if (a.Condition is not null && !ConditionEvaluator.Evaluate(a.Condition, _ => null, ctx)) return (false, "شرط برقرار نیست");
+        return (true, "اعمال می‌شود");
+    }
+
+    private async Task<bool> SeparationOfDuties(CancellationToken ct) => (await settings.Get<SecuritySettings>(ct)).SeparationOfDuties;
+
+    // ------------------------------------------------------------------ decisions
+    public async Task<EffectiveExplanation> Explain(Guid userId, Guid securableId, string? ip = null, CancellationToken ct = default)
+    {
+        var p = await Principals(userId, ct);
+        var s = await Securable(securableId, ct) ?? throw ApiException.NotFound();
+        if (!p.Active) return new(Perm.None, Perm.None, Perm.None, false, s.AclId, []);
+        var ctx = p.Context(ip);
+        Perm allow = Perm.None, deny = Perm.None;
+        var list = new List<(AssignmentRow, bool, string)>();
+        foreach (var a in await Acl(s.AclId, ct))
+        {
+            var (m, why) = Matches(a, p, ctx);
+            list.Add((a, m, why));
+            if (!m) continue;
+            if (a.Effect == "deny") deny |= (Perm)a.Permissions; else allow |= (Perm)a.Permissions;
+        }
+        var eff = allow & ~deny;
+        if (p.IsSystemAdmin)
+            eff = await SeparationOfDuties(ct) ? eff | Perms.AdminManagement : Perms.All;
+        // global bits only count on the system root
+        if (securableId != WellKnown.SystemSecurable) eff &= (Perm)Perms.ObjectMask;
+        return new(eff, allow, deny, p.IsSystemAdmin, s.AclId, list);
+    }
+
+    public async Task<Perm> EffectiveFor(Guid userId, Guid securableId, string? ip = null, CancellationToken ct = default) =>
+        (await Explain(userId, securableId, ip, ct)).Effective;
+
+    public async Task<Perm> Effective(UserContext who, Guid securableId, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return Perms.All;
+        if (who.User is null) return Perm.None;
+        return await EffectiveFor(who.User.Id, securableId, who.Ip, ct);
+    }
+
+    public async Task<bool> Has(UserContext who, Guid securableId, Perm required, CancellationToken ct = default) =>
+        (await Effective(who, securableId, ct)).Has(required);
+
+    public async Task Demand(UserContext who, Guid securableId, Perm required, CancellationToken ct = default, string? message = null)
+    {
+        who.Require();
+        if (!await Has(who, securableId, required, ct)) throw ApiException.Forbidden(message ?? "دسترسی لازم برای این کار را ندارید.");
+    }
+
+    public async Task<Perm> Global(UserContext who, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return Perms.All;
+        if (who.User is null) return Perm.None;
+        return await EffectiveFor(who.User.Id, WellKnown.SystemSecurable, who.Ip, ct) & (Perm)Perms.GlobalMask;
+    }
+
+    public async Task DemandGlobal(UserContext who, Perm required, CancellationToken ct = default)
+    {
+        who.Require();
+        if (!(await Global(who, ct)).Has(required)) throw ApiException.Forbidden();
+    }
+
+    /// <summary>Of <paramref name="ids"/>, those the person holds <paramref name="required"/> on (in memory, cached ACLs).</summary>
+    public async Task<HashSet<Guid>> Filter(UserContext who, IEnumerable<Guid> ids, Perm required, CancellationToken ct = default)
+    {
+        var result = new HashSet<Guid>();
+        foreach (var id in ids.Distinct())
+            if (await Has(who, id, required, ct)) result.Add(id);
+        return result;
+    }
+
+    /// <summary>
+    /// Which items of a container the person may read with <paramref name="required"/>: All, or only rows matching one of
+    /// the row filters of the assignments that grant it (SharePoint's "read items created by the user" generalised).
+    /// Items with unique permissions are decided separately with <see cref="AclIdsWith"/>.
+    /// </summary>
+    public async Task<RowAccess> Rows(UserContext who, Guid containerSecurableId, Perm required, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return new(true, true, [], null);
+        if (who.User is null) return RowAccess.None;
+        var p = await Principals(who.User.Id, ct);
+        if (!p.Active) return RowAccess.None;
+        var s = await Securable(containerSecurableId, ct);
+        if (s is null) return RowAccess.None;
+        if (p.IsSystemAdmin && !await SeparationOfDuties(ct)) return new(true, true, [], p);
+        var ctx = p.Context(who.Ip);
+        var acl = await Acl(s.AclId, ct);
+        Perm deny = Perm.None;
+        foreach (var a in acl)
+            if (a.Effect == "deny" && Matches(a, p, ctx).Matched) deny |= (Perm)a.Permissions;
+        if ((deny & required) != Perm.None) return new(false, false, [], p);
+        var filters = new List<JsonNode>();
+        foreach (var a in acl)
+        {
+            if (a.Effect != "allow" || !((Perm)a.Permissions).Has(required) || !Matches(a, p, ctx).Matched) continue;
+            if (a.RowFilter is null || Condition.IsEmpty(a.RowFilter)) return new(true, true, [], p);
+            filters.Add(a.RowFilter);
+        }
+        return new(filters.Count > 0, false, filters, p);
+    }
+
+    /// <summary>ACL roots (securables with unique permissions) on which the person holds <paramref name="required"/>.
+    /// Used to list items that carry their own permissions.</summary>
+    public async Task<HashSet<Guid>> AclIdsWith(UserContext who, Perm required, CancellationToken ct = default)
+    {
+        if (who.User is null) return [];
+        var p = await Principals(who.User.Id, ct);
+        if (!p.Active) return [];
+        var ctx = p.Context(who.Ip);
+        var rows = await db.Query<AssignmentRow>("""
+            select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
+                   ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
+            from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+            where (pl.permissions & @bits) <> 0
+              and (ra.principal_type = 'everyone'
+                   or (ra.principal_type = 'user' and ra.principal_id = @u)
+                   or (ra.principal_type = 'group' and ra.principal_id = any(@groups))
+                   or (ra.principal_type = 'org_unit' and ra.principal_id = any(@units))
+                   or (ra.principal_type = 'role' and ra.principal_id = any(@roles)))
+            """, new { bits = (long)required, u = p.UserId, groups = p.Groups.ToArray(), units = p.OrgUnitPath, roles = p.Roles.Select(r => r.RoleId).ToArray() }, ct);
+        var allow = new Dictionary<Guid, Perm>();
+        var deny = new Dictionary<Guid, Perm>();
+        foreach (var a in rows)
+        {
+            if (!Matches(a, p, ctx).Matched) continue;
+            var d = a.Effect == "deny" ? deny : allow;
+            d[a.SecurableId] = (d.TryGetValue(a.SecurableId, out var x) ? x : Perm.None) | (Perm)a.Permissions;
+        }
+        var admin = p.IsSystemAdmin && !await SeparationOfDuties(ct);
+        var result = new HashSet<Guid>();
+        foreach (var (id, perms) in allow)
+            if ((perms & ~(deny.TryGetValue(id, out var dd) ? dd : Perm.None)).Has(required)) result.Add(id);
+        if (admin) foreach (var id in deny.Keys) result.Add(id);
+        return result;
+    }
+}

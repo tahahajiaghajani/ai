@@ -1,0 +1,303 @@
+using Dapper;
+using Microsoft.AspNetCore.Authentication.Negotiate;
+using Raval.App;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Modules;
+using Raval.Core.Security;
+using Raval.Core.Settings;
+
+namespace Raval.Core.Auth;
+
+public sealed record LoginRequest(string Username, string Password, string? MfaCode);
+public sealed record ChangePasswordRequest(string Current, string New);
+public sealed record MfaCodeRequest(string Code);
+public sealed record FirstAdminRequest(string Token, string Username, string DisplayName, string Password, string? OrgName);
+
+public sealed class AuthModule : IModule
+{
+    public int Order => 0;
+    public string Name => "auth";
+
+    public void MapEndpoints(IEndpointRouteBuilder api)
+    {
+        var g = api.MapGroup("/auth").WithTags("auth");
+
+        g.MapPost("/login", Login).AllowAnonymous().RequireRateLimiting("login");
+        g.MapPost("/logout", async (HttpContext http, UserContext who, SessionStore sessions) =>
+        {
+            if (who.User is { } u && !u.SessionId.StartsWith("api:")) await sessions.Revoke(u.SessionId);
+            http.Response.Cookies.Delete(AppInfo.SessionCookie);
+            return Results.Ok(new { ok = true });
+        }).AllowAnonymous();
+        g.MapGet("/me", Me).RequireAuthorization();
+        g.MapPost("/change-password", ChangePassword).RequireAuthorization();
+        g.MapPost("/mfa/setup", MfaSetup).RequireAuthorization();
+        g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization();
+        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization();
+        g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization();
+        g.MapGet("/sessions", async (UserContext who, Db db) =>
+            Results.Ok(await db.Rows("""
+                select id, created_at, last_seen_at, ip, user_agent, (id = @sid) as current
+                from iam.sessions where user_id = @uid and revoked_at is null and expires_at > now() order by last_seen_at desc
+                """, new { uid = who.Id, sid = who.Require().SessionId }))).RequireAuthorization();
+        g.MapDelete("/sessions/{id}", async (string id, UserContext who, Db db, SessionStore sessions) =>
+        {
+            var owns = await db.Scalar<bool>("select exists(select 1 from iam.sessions where id = @id and user_id = @uid)", new { id, uid = who.Id });
+            if (!owns) throw ApiException.NotFound();
+            await sessions.Revoke(id);
+            return Results.Ok(new { ok = true });
+        }).RequireAuthorization();
+        if (api.ServiceProvider.GetRequiredService<RavalOptions>().Security.WindowsAuth)
+            g.MapGet("/sso", Sso).RequireAuthorization(p => p.AddAuthenticationSchemes(NegotiateDefaults.AuthenticationScheme).RequireAuthenticatedUser());
+
+        api.MapGet("/meta", Meta).AllowAnonymous();
+        api.MapGet("/health", () => Results.Ok(new { ok = true, version = AppInfo.Version })).AllowAnonymous();
+        api.MapPost("/setup/first-admin", FirstAdmin).AllowAnonymous().RequireRateLimiting("login");
+    }
+
+    private static CookieOptions CookieFor(HttpContext http) => new()
+    {
+        HttpOnly = true,
+        Secure = http.Request.IsHttps,
+        SameSite = SameSiteMode.Strict,
+        Path = "/",
+        IsEssential = true,
+    };
+
+    private static async Task<IResult> Login(LoginRequest req, HttpContext http, Db db, SessionStore sessions, SettingsService settings,
+        AuditService audit, UserContext who, IServiceProvider sp, CancellationToken ct)
+    {
+        var s = await settings.Get<SecuritySettings>(ct);
+        var ip = http.Connection.RemoteIpAddress?.ToString();
+        if (!PasswordPolicy.IpAllowed(s, ip)) throw ApiException.Forbidden("ورود از این نشانی شبکه مجاز نیست.");
+        var username = (req.Username ?? "").Trim();
+        if (username.Contains('\\')) username = username[(username.IndexOf('\\') + 1)..];
+        if (username.Length == 0 || string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("نام کاربری و گذرواژه را وارد کنید.");
+
+        var u = await db.One<LoginRow>("""
+            select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin, failed_logins
+            from iam.users where username = @username and deleted_at is null
+            """, new { username }, ct);
+
+        async Task<IResult> Fail(string reason, Guid? uid)
+        {
+            if (uid is { } id)
+            {
+                var n = await db.Scalar<int>("update iam.users set failed_logins = failed_logins + 1 where id = @id returning failed_logins", new { id }, ct);
+                if (s.LockoutThreshold > 0 && n >= s.LockoutThreshold)
+                {
+                    await db.Exec("update iam.users set locked_until = now() + make_interval(mins => @m) where id = @id", new { id, m = s.LockoutMinutes }, ct);
+                    await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: ct);
+                }
+            }
+            await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
+            await Task.Delay(Random.Shared.Next(200, 600), ct);
+            throw ApiException.Unauthorized("نام کاربری یا گذرواژه درست نیست.");
+        }
+
+        if (u is not null && u.LockedUntil > DateTime.UtcNow)
+            throw new ApiException(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
+        if (u is not null && u.Status != "active") return await Fail("disabled", u.Id);
+
+        Guid? userId = null;
+        if (u is { Source: "local" })
+        {
+            if (!s.AllowLocalLogin && !u.IsSystemAdmin) return await Fail("local_disabled", u.Id);
+            if (!PasswordHasher.Verify(req.Password, u.PasswordHash)) return await Fail("bad_password", u.Id);
+            userId = u.Id;
+        }
+        else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct))
+        {
+            userId = await dir.Authenticate(username, req.Password, ct);
+            if (userId is null) return await Fail("directory_rejected", u?.Id);
+            u = await db.One<LoginRow>("select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin, failed_logins from iam.users where id = @userId", new { userId }, ct);
+            if (u is null || u.Status != "active") return await Fail("disabled", userId);
+        }
+        else return await Fail("unknown_user", u?.Id);
+
+        // multi-factor: required when enrolled; when the policy demands it and the person is not enrolled,
+        // the session is created with mfa_passed = false and only the MFA setup endpoints answer
+        var mustHaveMfa = s.MfaRequired == "all" || (s.MfaRequired == "admins" && u!.IsSystemAdmin);
+        var mfaPassed = !u!.MfaEnabled && !mustHaveMfa;
+        if (u.MfaEnabled)
+        {
+            if (string.IsNullOrWhiteSpace(req.MfaCode)) return Results.Ok(new { status = "mfa_code_required" });
+            var secret = sp.GetRequiredService<SecretProtector>().Unprotect(u.MfaSecret!);
+            if (!Totp.Verify(secret, req.MfaCode, DateTime.UtcNow)) return await Fail("bad_mfa_code", u.Id);
+            mfaPassed = true;
+        }
+        var token = await sessions.Create(userId!.Value, mfaPassed, ip, http.Request.Headers.UserAgent.ToString(), ct);
+        http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
+        await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "") },
+            "auth.login", "user", u.Id.ToString(), new { method = u.Source }, ct: ct);
+        return Results.Ok(new { status = mfaPassed ? "ok" : "mfa_setup_required" });
+    }
+
+    private static async Task<IResult> Me(UserContext who, Db db, AccessService access, SettingsService settings, CancellationToken ct)
+    {
+        var u = who.Require();
+        var row = await db.Row("""
+            select u.id, u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.title, u.org_unit_id, ou.name as org_unit_name,
+                   u.is_system_admin, u.mfa_enabled, u.must_change_password, u.preferences, u.source, u.last_login_at
+            from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id where u.id = @id
+            """, new { id = u.Id }, ct);
+        var global = await access.Global(who, ct);
+        var general = await settings.Get<GeneralSettings>(ct);
+        return Results.Ok(new
+        {
+            user = row,
+            mfaPassed = u.MfaPassed,
+            permissions = Perms.Codes(global),
+            org = new { name = general.OrgName },
+            app = new { name = AppInfo.Name, nameEn = AppInfo.NameEn, version = AppInfo.Version },
+        });
+    }
+
+    private static async Task<IResult> ChangePassword(ChangePasswordRequest req, UserContext who, Db db, SettingsService settings,
+        SessionStore sessions, AuditService audit, CancellationToken ct)
+    {
+        var u = who.Require();
+        var row = await db.One<(string? Hash, string Source)>("select password_hash, source from iam.users where id = @id", new { id = u.Id }, ct);
+        if (row.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های دامنه در Active Directory تغییر می‌کند.");
+        if (!PasswordHasher.Verify(req.Current, row.Hash)) throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
+        var s = await settings.Get<SecuritySettings>(ct);
+        var errors = PasswordPolicy.Check(req.New, s, u.Username);
+        if (req.New == req.Current) errors.Add("گذرواژهٔ جدید باید با قبلی فرق داشته باشد.");
+        if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = [.. errors] });
+        await db.Exec("update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = false, updated_at = now() where id = @id",
+            new { id = u.Id, h = PasswordHasher.Hash(req.New) }, ct);
+        await sessions.RevokeAll(u.Id, u.SessionId, ct);
+        sessions.Forget(u.Id);
+        await audit.Write(who, "auth.password_changed", "user", u.Id.ToString(), ct: ct);
+        return Results.Ok(new { ok = true });
+    }
+
+    private static async Task<IResult> MfaSetup(UserContext who, Db db, SecretProtector protector, SettingsService settings, CancellationToken ct)
+    {
+        var u = who.Require();
+        var secret = Totp.NewSecret();
+        await db.Exec("update iam.users set mfa_secret = @s where id = @id and not mfa_enabled", new { id = u.Id, s = protector.Protect(secret) }, ct);
+        var org = (await settings.Get<GeneralSettings>(ct)).OrgNameEn ?? AppInfo.NameEn;
+        return Results.Ok(new { secret, uri = Totp.ProvisioningUri(secret, u.Username, $"{AppInfo.NameEn} ({org})") });
+    }
+
+    private static async Task<IResult> MfaEnable(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions, AuditService audit, CancellationToken ct)
+    {
+        var u = who.Require();
+        var stored = await db.Scalar<string>("select mfa_secret from iam.users where id = @id", new { id = u.Id }, ct)
+            ?? throw ApiException.BadRequest("ابتدا کد QR را دریافت کنید.");
+        if (!Totp.Verify(protector.Unprotect(stored), req.Code, DateTime.UtcNow)) throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        await db.Exec("update iam.users set mfa_enabled = true where id = @id", new { id = u.Id }, ct);
+        await sessions.MarkMfaPassed(u.SessionId, ct);
+        await audit.Write(who, "auth.mfa_enabled", "user", u.Id.ToString(), ct: ct);
+        return Results.Ok(new { ok = true });
+    }
+
+    private static async Task<IResult> MfaVerify(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions, CancellationToken ct)
+    {
+        var u = who.Require();
+        var stored = await db.Scalar<string>("select mfa_secret from iam.users where id = @id and mfa_enabled", new { id = u.Id }, ct)
+            ?? throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
+        if (!Totp.Verify(protector.Unprotect(stored), req.Code, DateTime.UtcNow)) throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        await sessions.MarkMfaPassed(u.SessionId, ct);
+        return Results.Ok(new { ok = true });
+    }
+
+    private static async Task<IResult> MfaDisable(ChangePasswordRequest req, UserContext who, Db db, SettingsService settings, AuditService audit, CancellationToken ct)
+    {
+        var u = who.Require();
+        var s = await settings.Get<SecuritySettings>(ct);
+        if (s.MfaRequired == "all" || (s.MfaRequired == "admins" && u.IsSystemAdmin)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.");
+        var hash = await db.Scalar<string>("select password_hash from iam.users where id = @id", new { id = u.Id }, ct);
+        if (hash is not null && !PasswordHasher.Verify(req.Current, hash)) throw ApiException.BadRequest("گذرواژه درست نیست.");
+        await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null where id = @id", new { id = u.Id }, ct);
+        await audit.Write(who, "auth.mfa_disabled", "user", u.Id.ToString(), ct: ct);
+        return Results.Ok(new { ok = true });
+    }
+
+    /// <summary>Windows single sign-on: the browser authenticates with Kerberos/NTLM here once, then gets a normal session.</summary>
+    private static async Task<IResult> Sso(HttpContext http, SessionStore sessions, AuditService audit, UserContext who, IServiceProvider sp, CancellationToken ct)
+    {
+        var name = http.User.Identity?.Name;
+        var dir = sp.GetService<IDirectoryAuthenticator>();
+        if (name is null || dir is null || !await dir.Enabled(ct)) throw ApiException.Unauthorized("ورود یکپارچهٔ ویندوز فعال نیست.");
+        var userId = await dir.ResolveWindowsUser(name, ct) ?? throw ApiException.Forbidden("این حساب ویندوز در سامانه تعریف نشده است.");
+        var token = await sessions.Create(userId, true, http.Connection.RemoteIpAddress?.ToString(), http.Request.Headers.UserAgent.ToString(), ct);
+        http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
+        await audit.Write(who, "auth.login", "user", userId.ToString(), new { method = "windows", name }, ct: ct);
+        return Results.Redirect("/");
+    }
+
+    private static async Task<IResult> Meta(Db db, SettingsService settings, IServiceProvider sp, CancellationToken ct)
+    {
+        var general = await settings.Get<GeneralSettings>(ct);
+        var firstRun = !await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)", ct: ct);
+        var dir = sp.GetService<IDirectoryAuthenticator>();
+        return Results.Ok(new
+        {
+            app = new { name = AppInfo.Name, nameEn = AppInfo.NameEn, tagline = AppInfo.Tagline, version = AppInfo.Version },
+            org = new { name = general.OrgName, loginMessage = general.LoginMessage, logoBlobId = general.LogoBlobId },
+            firstRun,
+            directory = dir is not null && await dir.Enabled(ct),
+        });
+    }
+
+    private static async Task<IResult> FirstAdmin(FirstAdminRequest req, Db db, RavalOptions options, SettingsService settings, AuditService audit,
+        SessionStore sessions, HttpContext http, CancellationToken ct)
+    {
+        if (await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)", ct: ct))
+            throw ApiException.Conflict("راه‌اندازی نخست قبلاً انجام شده است.", "already_done");
+        var expected = options.Security.SetupToken;
+        var local = http.Connection.RemoteIpAddress is { } ip && System.Net.IPAddress.IsLoopback(ip);
+        if (string.IsNullOrEmpty(expected) ? !local : !string.Equals(expected, req.Token, StringComparison.Ordinal))
+            throw ApiException.Forbidden("کد راه‌اندازی درست نیست (در فایل setup-url.txt پوشهٔ داده‌ها).");
+        var s = await settings.Get<SecuritySettings>(ct);
+        var errors = PasswordPolicy.Check(req.Password, s, req.Username);
+        if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName)) errors.Add("نام کاربری و نام نمایشی لازم است.");
+        if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
+        var id = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.users (id, username, display_name, password_hash, password_changed_at, is_system_admin, status)
+                values (@id, @u, @d, @h, now(), true, 'active')
+                """, new { id, u = req.Username.Trim(), d = req.DisplayName.Trim(), h = PasswordHasher.Hash(req.Password) }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, granted_by, reason)
+                values (gen_random_uuid(), @root, 'user', @id, @lvl, @id, 'first administrator')
+                """, new { root = WellKnown.SystemSecurable, id, lvl = BuiltinLevels.SystemAdmin.Id }, ct));
+        }, ct);
+        if (!string.IsNullOrWhiteSpace(req.OrgName))
+        {
+            var g = await settings.Get<GeneralSettings>(ct);
+            g.OrgName = req.OrgName.Trim();
+            await settings.Set(g, id, ct);
+        }
+        if (!string.IsNullOrEmpty(options.Security.SetupToken))
+        {
+            options.Security.SetupToken = null;
+            try { RavalConfig.Save(options); } catch { /* read-only config: token stays but first run is over */ }
+        }
+        await audit.Write(new UserContext { Ip = http.Connection.RemoteIpAddress?.ToString() }, "setup.first_admin", "user", id.ToString(), new { req.Username }, ct: ct);
+        var token = await sessions.Create(id, true, http.Connection.RemoteIpAddress?.ToString(), http.Request.Headers.UserAgent.ToString(), ct);
+        http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
+        return Results.Ok(new { ok = true });
+    }
+
+    private sealed class LoginRow
+    {
+        public Guid Id { get; set; }
+        public string Username { get; set; } = "";
+        public string? PasswordHash { get; set; }
+        public string Source { get; set; } = "local";
+        public string Status { get; set; } = "active";
+        public DateTime? LockedUntil { get; set; }
+        public bool MfaEnabled { get; set; }
+        public string? MfaSecret { get; set; }
+        public bool IsSystemAdmin { get; set; }
+        public int FailedLogins { get; set; }
+    }
+}

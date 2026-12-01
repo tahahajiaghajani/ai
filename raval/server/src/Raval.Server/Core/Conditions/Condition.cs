@@ -1,0 +1,351 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Persian;
+
+namespace Raval.Core.Conditions;
+
+/// <summary>
+/// One JSON condition language for access rules (ABAC, row filters), list views, report filters, dynamic groups
+/// and simple gateway conditions. Shape:
+/// <code>
+///   { "all": [ ... ] } | { "any": [ ... ] } | { "not": { ... } }
+///   { "field": "amount", "op": "gt", "value": 1000 }
+///   { "field": "branch", "op": "eq", "ref": "user.attributes.branch" }
+/// </code>
+/// Operators: eq ne gt gte lt lte in nin contains ncontains startsWith endsWith empty notEmpty between
+/// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays.
+/// Refs: user.id, user.username, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
+/// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
+/// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
+/// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
+/// </summary>
+public static class Condition
+{
+    public static readonly string[] Operators =
+    [
+        "eq", "ne", "gt", "gte", "lt", "lte", "in", "nin", "contains", "ncontains", "startsWith", "endsWith",
+        "empty", "notEmpty", "between", "isMe", "inMyGroups", "inMyUnit", "inMyUnitTree", "withinLastDays", "olderThanDays",
+    ];
+
+    public static bool IsEmpty(JsonNode? c) =>
+        c is null || c is JsonObject o && o.Count == 0 ||
+        c is JsonObject g && (g["all"] is JsonArray { Count: 0 } || g["any"] is JsonArray { Count: 0 }) && g.Count == 1;
+
+    /// <summary>Structural validation; returns error messages (empty = valid).</summary>
+    public static List<string> Validate(JsonNode? c, Func<string, bool>? fieldExists = null)
+    {
+        var errors = new List<string>();
+        Walk(c, errors, fieldExists, 0);
+        return errors;
+    }
+
+    private static void Walk(JsonNode? c, List<string> errors, Func<string, bool>? fieldExists, int depth)
+    {
+        if (c is null) return;
+        if (depth > 20) { errors.Add("شرط بیش از حد تودرتو است."); return; }
+        if (c is not JsonObject o) { errors.Add("شرط باید یک شیء باشد."); return; }
+        if (o["all"] is JsonArray all) { foreach (var x in all) Walk(x, errors, fieldExists, depth + 1); return; }
+        if (o["any"] is JsonArray any) { foreach (var x in any) Walk(x, errors, fieldExists, depth + 1); return; }
+        if (o.ContainsKey("not")) { Walk(o["not"], errors, fieldExists, depth + 1); return; }
+        var field = o["field"]?.GetValue<string>();
+        var op = o["op"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(field)) errors.Add("فیلد شرط مشخص نیست.");
+        else if (fieldExists is not null && !fieldExists(field)) errors.Add($"فیلد «{field}» وجود ندارد.");
+        if (string.IsNullOrEmpty(op) || !Operators.Contains(op)) errors.Add($"عملگر «{op}» شناخته نیست.");
+    }
+}
+
+/// <summary>Values available to conditions besides the row: the person and the environment.</summary>
+public sealed class ConditionContext
+{
+    public Guid UserId { get; init; }
+    public string Username { get; init; } = "";
+    public Guid? OrgUnitId { get; init; }
+    public Guid[] OrgUnitPath { get; init; } = [];
+    public Guid[] Groups { get; init; } = [];
+    public Guid[] Roles { get; init; } = [];
+    public JsonObject Attributes { get; init; } = new();
+    public DateTime NowUtc { get; init; } = DateTime.UtcNow;
+    public string? Ip { get; init; }
+
+    public JsonNode? Ref(string path)
+    {
+        if (path.StartsWith("user.attributes.", StringComparison.Ordinal))
+            return Attributes.TryGetPropertyValue(path["user.attributes.".Length..], out var v) ? v?.DeepClone() : null;
+        return path switch
+        {
+            "user.id" => JsonValue.Create(UserId.ToString()),
+            "user.username" => JsonValue.Create(Username),
+            "user.orgUnitId" => OrgUnitId is { } u ? JsonValue.Create(u.ToString()) : null,
+            "user.orgUnitPath" => new JsonArray(OrgUnitPath.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
+            "user.groups" => new JsonArray(Groups.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
+            "user.roles" => new JsonArray(Roles.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
+            "env.now" => JsonValue.Create(NowUtc.ToString("O")),
+            "env.today" => JsonValue.Create(Jalali.ToTehran(NowUtc).Date.ToString("yyyy-MM-dd")),
+            "env.hour" => JsonValue.Create(Jalali.ToTehran(NowUtc).Hour),
+            "env.weekday" => JsonValue.Create(((int)Jalali.ToTehran(NowUtc).DayOfWeek + 1) % 7),
+            "env.ip" => Ip is null ? null : JsonValue.Create(Ip),
+            _ => null,
+        };
+    }
+}
+
+public static class ConditionEvaluator
+{
+    /// <summary>Evaluates against a row whose fields are read by <paramref name="field"/> (null row: env/user-only conditions).</summary>
+    public static bool Evaluate(JsonNode? cond, Func<string, JsonNode?> field, ConditionContext ctx)
+    {
+        if (cond is null) return true;
+        if (cond is not JsonObject o) return false;
+        if (o["all"] is JsonArray all) return all.All(x => Evaluate(x, field, ctx));
+        if (o["any"] is JsonArray any) return any.Count == 0 || any.Any(x => Evaluate(x, field, ctx));
+        if (o.ContainsKey("not")) return !Evaluate(o["not"], field, ctx);
+
+        var name = o["field"]?.GetValue<string>() ?? "";
+        var op = o["op"]?.GetValue<string>() ?? "eq";
+        var left = name.StartsWith("user.") || name.StartsWith("env.") ? ctx.Ref(name) : field(name);
+        var right = o["ref"] is JsonValue r ? ctx.Ref(r.GetValue<string>()) : o["value"];
+
+        switch (op)
+        {
+            case "empty": return IsBlank(left);
+            case "notEmpty": return !IsBlank(left);
+            case "isMe": return Str(left) == ctx.UserId.ToString();
+            case "inMyGroups": return left is not null && ctx.Groups.Any(g => g.ToString() == Str(left));
+            case "inMyUnit": return ctx.OrgUnitId is { } u && Str(left) == u.ToString();
+            case "inMyUnitTree":
+                // the row's unit path (array) contains the person's unit, or the row's unit is the person's unit
+                if (left is JsonArray path) return ctx.OrgUnitId is { } pu && path.Any(x => Str(x) == pu.ToString());
+                return ctx.OrgUnitId is { } u2 && Str(left) == u2.ToString();
+            case "withinLastDays":
+                return AsDate(left) is { } d1 && Num(right) is { } n1 && d1 >= ctx.NowUtc.AddDays(-(double)n1);
+            case "olderThanDays":
+                return AsDate(left) is { } d2 && Num(right) is { } n2 && d2 < ctx.NowUtc.AddDays(-(double)n2);
+            case "in": return right is JsonArray ra && ra.Any(x => EqualsLoose(left, x));
+            case "nin": return right is not JsonArray rn || !rn.Any(x => EqualsLoose(left, x));
+            case "between":
+                return right is JsonArray { Count: 2 } b && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
+            case "contains":
+                if (left is JsonArray la) return la.Any(x => EqualsLoose(x, right));
+                return Norm(left).Contains(Norm(right), StringComparison.Ordinal);
+            case "ncontains":
+                if (left is JsonArray la2) return !la2.Any(x => EqualsLoose(x, right));
+                return !Norm(left).Contains(Norm(right), StringComparison.Ordinal);
+            case "startsWith": return Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
+            case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
+            case "eq": return EqualsLoose(left, right);
+            case "ne": return !EqualsLoose(left, right);
+            case "gt": return left is not null && right is not null && Compare(left, right) > 0;
+            case "gte": return left is not null && right is not null && Compare(left, right) >= 0;
+            case "lt": return left is not null && right is not null && Compare(left, right) < 0;
+            case "lte": return left is not null && right is not null && Compare(left, right) <= 0;
+            default: return false;
+        }
+    }
+
+    public static bool IsBlank(JsonNode? n) => n switch
+    {
+        null => true,
+        JsonArray a => a.Count == 0,
+        JsonObject o => o.Count == 0,
+        JsonValue v when v.GetValueKind() == JsonValueKind.String => string.IsNullOrWhiteSpace(v.GetValue<string>()),
+        JsonValue v when v.GetValueKind() == JsonValueKind.Null => true,
+        _ => false,
+    };
+
+    public static string Str(JsonNode? n) => n switch
+    {
+        null => "",
+        JsonValue v when v.GetValueKind() == JsonValueKind.String => v.GetValue<string>(),
+        JsonValue v when v.GetValueKind() == JsonValueKind.True => "true",
+        JsonValue v when v.GetValueKind() == JsonValueKind.False => "false",
+        JsonValue v => v.ToJsonString(),
+        _ => n.ToJsonString(),
+    };
+
+    private static string Norm(JsonNode? n) => PersianText.Normalize(Str(n));
+
+    public static decimal? Num(JsonNode? n)
+    {
+        if (n is not JsonValue v) return null;
+        switch (v.GetValueKind())
+        {
+            case JsonValueKind.Number:
+                return decimal.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : null;
+            case JsonValueKind.String:
+                var s = v.GetValue<string>();
+                return decimal.TryParse(PersianText.ToLatinDigits(s).Replace(",", "").Replace("٬", "").Replace("٫", "."), NumberStyles.Number, CultureInfo.InvariantCulture, out var p) ? p : null;
+            default:
+                return null;
+        }
+    }
+
+    public static DateTime? AsDate(JsonNode? n)
+    {
+        var s = Str(n);
+        if (string.IsNullOrEmpty(s)) return null;
+        if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d)) return d;
+        return Jalali.TryParse(s, out var j) ? j : null;
+    }
+
+    private static bool EqualsLoose(JsonNode? a, JsonNode? b)
+    {
+        if (a is null || b is null) return IsBlank(a) && IsBlank(b);
+        if (Num(a) is { } x && Num(b) is { } y && a is JsonValue && b is JsonValue && !IsBoolean(a) && !IsBoolean(b)) return x == y;
+        return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
+    }
+
+    private static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
+
+    private static int Compare(JsonNode? a, JsonNode? b)
+    {
+        if (Num(a) is { } x && Num(b) is { } y) return x.CompareTo(y);
+        if (AsDate(a) is { } d1 && AsDate(b) is { } d2) return d1.CompareTo(d2);
+        return string.CompareOrdinal(Norm(a), Norm(b));
+    }
+}
+
+/// <summary>Kinds of a field as SQL sees it (decides casts and comparisons).</summary>
+public enum FieldKind { Text, Number, Date, Bool, Uuid, TextArray, UuidArray, Json }
+
+/// <summary>Compiles a condition to a SQL boolean expression with Dapper parameters.</summary>
+public sealed class ConditionSql
+{
+    private readonly Func<string, (string Sql, FieldKind Kind)?> _resolve;
+    private readonly ConditionContext _ctx;
+    private readonly DynamicParameters _args;
+    private readonly string _prefix;
+    private int _n;
+
+    /// <param name="resolve">maps a field name to a SQL expression and its kind (null = unknown field: the condition is false)</param>
+    public ConditionSql(Func<string, (string Sql, FieldKind Kind)?> resolve, ConditionContext ctx, DynamicParameters args, string paramPrefix = "c")
+    {
+        _resolve = resolve; _ctx = ctx; _args = args; _prefix = paramPrefix;
+    }
+
+    public string Compile(JsonNode? cond)
+    {
+        if (cond is null) return "true";
+        if (cond is not JsonObject o) return "false";
+        if (o["all"] is JsonArray all) return all.Count == 0 ? "true" : "(" + string.Join(" and ", all.Select(Compile)) + ")";
+        if (o["any"] is JsonArray any) return any.Count == 0 ? "true" : "(" + string.Join(" or ", any.Select(Compile)) + ")";
+        if (o.ContainsKey("not")) return "(not coalesce(" + Compile(o["not"]) + ", false))";
+
+        var name = o["field"]?.GetValue<string>() ?? "";
+        var op = o["op"]?.GetValue<string>() ?? "eq";
+        JsonNode? right = o["ref"] is JsonValue r ? _ctx.Ref(r.GetValue<string>()) : o["value"];
+
+        if (name.StartsWith("user.") || name.StartsWith("env."))
+        {
+            // no row column involved: decide now
+            var bound = ConditionEvaluator.Evaluate(o, _ => null, _ctx);
+            return bound ? "true" : "false";
+        }
+        if (_resolve(name) is not { } f) return "false";
+        var (col, kind) = f;
+        string P(object? v) { var p = $"{_prefix}{_n++}"; _args.Add(p, v); return "@" + p; }
+        string Typed(JsonNode? v) => kind switch
+        {
+            FieldKind.Number => P(ConditionEvaluator.Num(v)) + "::numeric",
+            FieldKind.Date => P(ConditionEvaluator.AsDate(v)) + "::timestamptz",
+            FieldKind.Bool => P(ConditionEvaluator.Str(v) == "true") + "::boolean",
+            FieldKind.Uuid => P(Guid.TryParse(ConditionEvaluator.Str(v), out var g) ? g : null) + "::uuid",
+            _ => "core.fa_normalize(" + P(ConditionEvaluator.Str(v)) + ")",
+        };
+        var lhs = kind is FieldKind.Text ? $"core.fa_normalize({col})" : col;
+
+        switch (op)
+        {
+            case "empty":
+                return kind switch
+                {
+                    FieldKind.Text => $"coalesce({col}, '') = ''",
+                    FieldKind.TextArray or FieldKind.UuidArray => $"coalesce(cardinality({col}), 0) = 0",
+                    _ => $"{col} is null",
+                };
+            case "notEmpty":
+                return kind switch
+                {
+                    FieldKind.Text => $"coalesce({col}, '') <> ''",
+                    FieldKind.TextArray or FieldKind.UuidArray => $"coalesce(cardinality({col}), 0) > 0",
+                    _ => $"{col} is not null",
+                };
+            case "isMe": return $"{col}::text = {P(_ctx.UserId.ToString())}";
+            case "inMyGroups": return $"{col}::text = any({P(_ctx.Groups.Select(g => g.ToString()).ToArray())})";
+            case "inMyUnit": return _ctx.OrgUnitId is { } u ? $"{col}::text = {P(u.ToString())}" : "false";
+            case "inMyUnitTree":
+                if (_ctx.OrgUnitId is not { } tu) return "false";
+                return kind == FieldKind.UuidArray
+                    ? $"{P(tu)}::uuid = any({col})"
+                    : $"exists (select 1 from iam.org_units ou where ou.id::text = {col}::text and {P(tu)}::uuid = any(ou.path))";
+            case "withinLastDays":
+                return $"{col} >= {P(_ctx.NowUtc.AddDays(-(double)(ConditionEvaluator.Num(right) ?? 0)))}::timestamptz";
+            case "olderThanDays":
+                return $"{col} < {P(_ctx.NowUtc.AddDays(-(double)(ConditionEvaluator.Num(right) ?? 0)))}::timestamptz";
+            case "in":
+            case "nin":
+            {
+                var items = right as JsonArray ?? [];
+                string list = kind switch
+                {
+                    FieldKind.Number => P(items.Select(ConditionEvaluator.Num).Where(x => x is not null).Select(x => x!.Value).ToArray()) + "::numeric[]",
+                    FieldKind.Uuid => P(items.Select(x => Guid.TryParse(ConditionEvaluator.Str(x), out var g) ? g : Guid.Empty).ToArray()) + "::uuid[]",
+                    _ => P(items.Select(x => PersianText.Normalize(ConditionEvaluator.Str(x))).ToArray()) + "::text[]",
+                };
+                var expr = $"{lhs} = any({list})";
+                return op == "in" ? $"coalesce({expr}, false)" : $"not coalesce({expr}, false)";
+            }
+            case "between":
+            {
+                if (right is not JsonArray { Count: 2 } b) return "false";
+                return $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
+            }
+            case "contains":
+            case "ncontains":
+            {
+                string expr = kind switch
+                {
+                    FieldKind.TextArray => $"core.fa_normalize({P(ConditionEvaluator.Str(right))}) = any(select core.fa_normalize(x) from unnest({col}) x)",
+                    FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",
+                    _ => $"strpos(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0",
+                };
+                return op == "contains" ? $"coalesce({expr}, false)" : $"not coalesce({expr}, false)";
+            }
+            case "startsWith":
+                return $"coalesce(starts_with(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})), false)";
+            case "endsWith":
+                return $"coalesce(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}), false)";
+            case "eq":
+                if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
+                return $"coalesce({lhs} = {Typed(right)}, false)";
+            case "ne":
+                if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
+                return $"({lhs} is distinct from {Typed(right)})";
+            case "gt": return $"coalesce({lhs} > {Typed(right)}, false)";
+            case "gte": return $"coalesce({lhs} >= {Typed(right)}, false)";
+            case "lt": return $"coalesce({lhs} < {Typed(right)}, false)";
+            case "lte": return $"coalesce({lhs} <= {Typed(right)}, false)";
+            default: return "false";
+        }
+    }
+
+    /// <summary>SQL expression reading a jsonb field of the given kind, e.g. JsonField("r.data", "amount", Number).</summary>
+    public static string JsonField(string column, string key, FieldKind kind)
+    {
+        var k = "'" + key.Replace("'", "''") + "'";
+        return kind switch
+        {
+            FieldKind.Number => $"core.try_numeric({column}->>{k})",
+            FieldKind.Date => $"core.try_timestamptz({column}->>{k})",
+            FieldKind.Bool => $"({column}->>{k})::boolean",
+            FieldKind.Uuid => $"core.try_uuid({column}->>{k})",
+            FieldKind.TextArray => $"array(select jsonb_array_elements_text(case when jsonb_typeof({column}->{k}) = 'array' then {column}->{k} else '[]'::jsonb end))",
+            FieldKind.UuidArray => $"array(select core.try_uuid(x) from jsonb_array_elements_text(case when jsonb_typeof({column}->{k}) = 'array' then {column}->{k} else '[]'::jsonb end) x)",
+            FieldKind.Json => $"{column}->{k}",
+            _ => $"({column}->>{k})",
+        };
+    }
+}

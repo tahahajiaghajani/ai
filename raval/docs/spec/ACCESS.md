@@ -1,0 +1,38 @@
+# Access model (engineers)
+
+Combines SharePoint (securables, inheritance, permission levels, item-level permissions, security trimming) with
+Project Web App (global permissions, allow/deny with deny winning, security templates = permission levels) and
+adds ABAC conditions, item-level row filters, validity windows and separation of duties.
+
+## Objects
+- `iam.securables(id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity)`. The
+  system root `00000000-0000-0000-0000-000000000001` (type `system`) holds global permissions and is the top of
+  every chain. Workspaces are children of the root; forms, processes, libraries, reports and dashboards are
+  children of their workspace; folders/documents/records/instances get a securable **only when** they need unique
+  permissions (otherwise the item row's `securable_id` is null and it inherits from its container).
+- `acl_id` = the securable whose assignments apply (itself when `inherits = false`). `Securables.BreakInheritance`
+  (copy or not) / `RestoreInheritance` re-point the inheriting subtree in one statement.
+- `iam.role_assignments`: principal (`user | group | org_unit | role | everyone`), permission level, `effect`
+  allow/deny, `include_descendants` (org units: subtree; roles: holders in units under `scope_unit_id`),
+  `condition` (ABAC over `user.*`/`env.*`, e.g. office hours or `user.attributes.grade >= 5`), `row_filter`
+  (condition over item fields, e.g. `{"field":"branch","op":"eq","ref":"user.attributes.branch"}`),
+  `valid_from/valid_to`, `granted_by`, `reason`.
+- Permission levels: named bit sets (`Perm`), built-in ones in `BuiltinLevels` (object: full control, design,
+  edit, approve, contribute, read, submit, view only, monitor; global: system admin, security admin, auditor,
+  AI admin, operator, help desk, workspace creator, member). Custom levels via `/api/permission-levels`.
+
+## Decisions
+- Principals of a person: user id, groups (direct, nested via `group_groups`, dynamic rules), org unit + its
+  ancestors, business roles per unit (`iam.user_roles`). Cached 60 s, `InvalidatePrincipals` on membership changes.
+- Effective = OR(allow levels of matching assignments on the ACL) AND NOT OR(deny levels). Global bits count only on
+  the root. System administrators get everything unless `SecuritySettings.SeparationOfDuties` — then only
+  management bits (`Perms.AdminManagement`), never business data.
+- Items: `AccessService.Rows(who, container, Perm.ViewItems)` → `All`, or the list of row filters to OR together
+  (compile each with `ConditionSql`); plus items with their own securable: `AclIdsWith(who, perm)` → the item is
+  visible when `securables.acl_id ∈ set`. Combine: `(item.securable_id is null and (<all> or <row filters>)) or
+  exists(select 1 from iam.securables s where s.id = item.securable_id and s.acl_id = any(@acls))`. Participants
+  of a process case (initiator, assignees, candidates, CC) see it through the process module's own rule.
+- **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
+  (dataset row security), notifications and links never reveal items a person cannot read.
+- "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
+- Every grant, revoke, inheritance change and level change is audited.

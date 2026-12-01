@@ -1,0 +1,373 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.App;
+using Raval.Core.Access;
+using Raval.Core.Ai;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+using Raval.Core.Modules;
+using Raval.Core.Persian;
+using Raval.Core.Realtime;
+using Raval.Core.Resources;
+using Raval.Core.Settings;
+using Raval.Core.Storage;
+
+namespace Raval.Core;
+
+public sealed record PermissionLevelInput(string Code, string Name, string? Description, List<string> Permissions, string Scope = "object");
+public sealed record InheritanceRequest(string Action, bool Copy = true);
+
+/// <summary>Endpoints of the platform core: permissions of any securable, permission levels, directory pickers,
+/// files, notifications, settings, queue, resources and audit.</summary>
+public sealed class CoreModule : IModule
+{
+    public int Order => 1;
+    public string Name => "core";
+
+    public void MapEndpoints(IEndpointRouteBuilder api)
+    {
+        MapAccess(api);
+        MapDirectory(api);
+        MapFiles(api);
+        MapNotifications(api);
+        MapAdmin(api);
+    }
+
+    // ------------------------------------------------------------------------------------------ access
+    private static void MapAccess(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/securables", "access");
+
+        g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, CancellationToken ct) =>
+        {
+            var mine = await access.Effective(who, id, ct);
+            if (!mine.Has(Perm.BrowseStructure) && !mine.Has(Perm.ManagePermissions)) throw ApiException.Forbidden();
+            var s = await access.Securable(id, ct) ?? throw ApiException.NotFound();
+            var canManage = mine.Has(Perm.ManagePermissions);
+            return Results.Ok(new
+            {
+                securable = new { s.Id, s.Type, s.Title, s.Inherits, s.AclId, s.ParentId, s.Sensitivity },
+                inheritedFrom = s.Inherits ? await access.Securable(s.AclId, ct) is { } src ? new { src.Id, src.Type, src.Title } : null : null,
+                canManage,
+                mine = Perms.Codes(mine),
+                assignments = canManage ? await securables.List(s.AclId, ct) : [],
+            });
+        });
+
+        g.MapPost("/{id:guid}/permissions", async (Guid id, AssignmentInput input, UserContext who, Securables securables, CancellationToken ct) =>
+            Results.Ok(new { id = await securables.AddAssignment(who, id, input, ct) }));
+
+        g.MapDelete("/{id:guid}/permissions/{assignmentId:guid}", async (Guid id, Guid assignmentId, UserContext who, Securables securables, CancellationToken ct) =>
+        {
+            await securables.RemoveAssignment(who, id, assignmentId, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapPost("/{id:guid}/inheritance", async (Guid id, InheritanceRequest req, UserContext who, Securables securables, CancellationToken ct) =>
+        {
+            if (req.Action == "break") await securables.BreakInheritance(who, id, req.Copy, ct);
+            else if (req.Action == "restore") await securables.RestoreInheritance(who, id, ct);
+            else throw ApiException.BadRequest("action باید break یا restore باشد.");
+            return Results.Ok(new { ok = true });
+        });
+
+        // "Check permissions": what a person can do here and why
+        g.MapGet("/{id:guid}/effective", async (Guid id, Guid? userId, UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            var target = userId ?? who.Id;
+            if (target != who.Id && !(await access.Effective(who, id, ct)).Has(Perm.ManagePermissions))
+                await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            var e = await access.Explain(target, id, who.Ip, ct);
+            var levels = (await db.Query<(Guid Id, string Name)>("select id, name from iam.permission_levels", ct: ct)).ToDictionary(x => x.Id, x => x.Name);
+            return Results.Ok(new
+            {
+                effective = Perms.Codes(e.Effective),
+                allowed = Perms.Codes(e.Allowed),
+                denied = Perms.Codes(e.Denied),
+                systemAdmin = e.SystemAdmin,
+                assignments = e.Assignments.Select(a => new
+                {
+                    a.Assignment.Id, a.Assignment.PrincipalType, a.Assignment.PrincipalId, a.Assignment.Effect,
+                    level = levels.GetValueOrDefault(a.Assignment.PermissionLevelId), matched = a.Matched, why = a.Why,
+                }),
+            });
+        });
+
+        var pl = api.Group("/permission-levels", "access");
+        pl.MapGet("/", async (Db db, CancellationToken ct) =>
+            Results.Ok((await db.Query<LevelRow>("select id, code, name, description, permissions, is_builtin, scope, sort from iam.permission_levels order by sort, name", ct: ct))
+                .Select(l => new { l.Id, l.Code, l.Name, l.Description, l.IsBuiltin, l.Scope, permissions = Perms.Codes((Perm)l.Permissions) })));
+        pl.MapGet("/catalog", () => Results.Ok(Perms.Catalog.Select(c => new
+        {
+            c.Code, c.Name, c.Group, c.Description, scope = ((long)c.Perm & Perms.GlobalMask) != 0 ? "global" : "object",
+        })));
+        pl.MapPost("/", async (PermissionLevelInput input, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            var perms = Perms.FromCodes(input.Permissions);
+            if (input.Scope == "object") perms &= (Perm)Perms.ObjectMask;
+            var id = Guid.CreateVersion7();
+            await db.Exec("insert into iam.permission_levels (id, code, name, description, permissions, scope, sort) values (@id, @Code, @Name, @Description, @p, @Scope, 500)",
+                new { id, input.Code, input.Name, input.Description, p = (long)perms, input.Scope }, ct);
+            await audit.Write(who, "permissions.level_created", "permission_level", id.ToString(), input, ct: ct);
+            return Results.Ok(new { id });
+        });
+        pl.MapPut("/{id:guid}", async (Guid id, PermissionLevelInput input, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            var perms = Perms.FromCodes(input.Permissions);
+            var n = await db.Exec("update iam.permission_levels set name = @Name, description = @Description, permissions = @p where id = @id and not is_builtin",
+                new { id, input.Name, input.Description, p = (long)perms }, ct);
+            if (n == 0) throw ApiException.BadRequest("سطح‌های پیش‌ساخته تغییر نمی‌کنند؛ یک سطح جدید بسازید.");
+            access.InvalidateAcl();
+            await audit.Write(who, "permissions.level_changed", "permission_level", id.ToString(), input, ct: ct);
+            return Results.Ok(new { ok = true });
+        });
+        pl.MapDelete("/{id:guid}", async (Guid id, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageSecurity, ct);
+            var n = await db.Exec("delete from iam.permission_levels where id = @id and not is_builtin", new { id }, ct);
+            if (n == 0) throw ApiException.BadRequest("سطح‌های پیش‌ساخته حذف نمی‌شوند.");
+            await audit.Write(who, "permissions.level_deleted", "permission_level", id.ToString(), ct: ct);
+            return Results.Ok(new { ok = true });
+        });
+    }
+
+    private sealed class LevelRow
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string? Description { get; set; }
+        public long Permissions { get; set; }
+        public bool IsBuiltin { get; set; }
+        public string Scope { get; set; } = "";
+        public int Sort { get; set; }
+    }
+
+    // ------------------------------------------------------------------------------------------ directory pickers
+    private static void MapDirectory(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/directory", "directory");
+        g.MapGet("/search", async (string? q, string? types, int? limit, UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewDirectory, ct);
+            var want = (types ?? "user,group,org_unit,role").Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+            var term = "%" + PersianText.Normalize(q ?? "") + "%";
+            var n = Math.Clamp(limit ?? 20, 1, 100);
+            var results = new List<PrincipalRef>();
+            if (want.Contains("user"))
+                results.AddRange(await db.Query<PrincipalRef>("""
+                    select 'user' as type, u.id, u.display_name as name, concat_ws(' · ', u.username::text, u.title, ou.name) as detail
+                    from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id
+                    where u.deleted_at is null and u.status = 'active'
+                      and core.fa_normalize(u.display_name || ' ' || u.username::text || ' ' || coalesce(u.employee_no, '')) like @term
+                    order by u.display_name limit @n
+                    """, new { term, n }, ct));
+            if (want.Contains("group"))
+                results.AddRange(await db.Query<PrincipalRef>("select 'group' as type, id, name, description as detail from iam.groups where deleted_at is null and core.fa_normalize(name) like @term order by name limit @n", new { term, n }, ct));
+            if (want.Contains("org_unit"))
+                results.AddRange(await db.Query<PrincipalRef>("select 'org_unit' as type, id, name, code as detail from iam.org_units where deleted_at is null and core.fa_normalize(name || ' ' || coalesce(code, '')) like @term order by name limit @n", new { term, n }, ct));
+            if (want.Contains("role"))
+                results.AddRange(await db.Query<PrincipalRef>("select 'role' as type, id, name, code as detail from iam.roles where core.fa_normalize(name || ' ' || code) like @term order by name limit @n", new { term, n }, ct));
+            if (want.Contains("everyone") && "همه".Contains(q ?? "")) results.Insert(0, new PrincipalRef("everyone", null, "همهٔ کاربران", null));
+            return Results.Ok(results);
+        });
+
+        g.MapGet("/org-tree", async (UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewDirectory, ct);
+            return Results.Ok(await db.Rows("select id, parent_id, name, code, kind, manager_id, sort from iam.org_units where deleted_at is null order by sort, name", ct: ct));
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------ files
+    private static void MapFiles(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/files", "files");
+        g.MapPost("/", async (HttpRequest req, UserContext who, BlobStore blobs, CancellationToken ct) =>
+        {
+            if (!req.HasFormContentType) throw ApiException.BadRequest("فایل ارسال نشده است.");
+            var form = await req.ReadFormAsync(ct);
+            var list = new List<object>();
+            foreach (var f in form.Files)
+            {
+                await using var s = f.OpenReadStream();
+                var b = await blobs.Save(s, f.FileName, f.ContentType, who.Id, ct);
+                list.Add(new { b.Id, name = b.FileName, b.Size, b.ContentType, b.ScanStatus });
+            }
+            return Results.Ok(list);
+        }).DisableAntiforgery();
+
+        g.MapGet("/{id:guid}", async (Guid id, bool? download, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks, AuditService audit, CancellationToken ct) =>
+        {
+            var b = await blobs.Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
+            var ok = false;
+            foreach (var c in checks) if (await c.CanRead(who, id, ct)) { ok = true; break; }
+            if (!ok) throw ApiException.Forbidden("دسترسی به این فایل را ندارید.");
+            if (download == true) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
+            return Results.File(blobs.Open(b), b.ContentType, download == true ? b.FileName : null, enableRangeProcessing: true);
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------ notifications
+    private static void MapNotifications(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/notifications", "notifications");
+        g.MapGet("/", async (bool? unread, int? limit, UserContext who, Db db, CancellationToken ct) =>
+            Results.Ok(new
+            {
+                items = await db.Rows("""
+                    select id, kind, title, body, link, data, created_at, read_at from core.notifications
+                    where user_id = @uid and (@unread is not true or read_at is null) order by created_at desc limit @n
+                    """, new { uid = who.Id, unread, n = Math.Clamp(limit ?? 30, 1, 200) }, ct),
+                unread = await db.Scalar<long>("select count(*) from core.notifications where user_id = @uid and read_at is null", new { uid = who.Id }, ct),
+            }));
+        g.MapPost("/{id:guid}/read", async (Guid id, UserContext who, Db db, CancellationToken ct) =>
+        {
+            await db.Exec("update core.notifications set read_at = now() where id = @id and user_id = @uid and read_at is null", new { id, uid = who.Id }, ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapPost("/read-all", async (UserContext who, Db db, CancellationToken ct) =>
+        {
+            await db.Exec("update core.notifications set read_at = now() where user_id = @uid and read_at is null", new { uid = who.Id }, ct);
+            return Results.Ok(new { ok = true });
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------ administration
+    private static void MapAdmin(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/admin", "admin");
+
+        g.MapGet("/settings", async (UserContext who, AccessService access, CancellationToken ct) =>
+        {
+            var global = await access.Global(who, ct);
+            return Results.Ok(SettingsService.Sections()
+                .Select(t => (Type: t, Attr: (SettingsSectionAttribute)Attribute.GetCustomAttribute(t, typeof(SettingsSectionAttribute))!))
+                .Where(x => global.Has(x.Attr.Manage))
+                .Select(x => new { key = x.Attr.Key, permission = Perms.Codes(x.Attr.Manage).FirstOrDefault() }));
+        });
+        g.MapGet("/settings/{key}", async (string key, UserContext who, AccessService access, SettingsService settings, CancellationToken ct) =>
+        {
+            var (type, attr) = Section(key);
+            await access.DemandGlobal(who, attr.Manage, ct);
+            return Results.Ok(await settings.GetForClient(type, ct));
+        });
+        g.MapPut("/settings/{key}", async (string key, JsonNode body, UserContext who, AccessService access, SettingsService settings, AuditService audit, CancellationToken ct) =>
+        {
+            var (type, attr) = Section(key);
+            await access.DemandGlobal(who, attr.Manage, ct);
+            await settings.SetFromClient(type, body, who.Id, ct);
+            access.InvalidateAcl();
+            await audit.Write(who, "settings.changed", "settings", key, ct: ct);
+            return Results.Ok(await settings.GetForClient(type, ct));
+        });
+
+        // ---- resources and queue
+        g.MapGet("/resources", async (UserContext who, AccessService access, ResourceGovernor governor, HardwareProfile profile, JobWorker worker, IAiGateway ai, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewSystemHealth, ct);
+            return Results.Ok(new
+            {
+                snapshot = governor.Current,
+                cpuAverage = Math.Round(governor.CpuAverage, 1),
+                profile = new { profile.Tier, profile.DbPoolSize, profile.LaneConcurrency, profile.AiSlots, profile.AiContext, profile.AiThreads, profile.ModelTier },
+                hardware = profile.Hardware,
+                lanes = worker.States(),
+                ai = ai.Status(),
+            });
+        });
+        g.MapGet("/queue/stats", async (UserContext who, AccessService access, Db db, JobWorker worker, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageQueue, ct);
+            var counts = await db.Rows("""
+                select lane, status, count(*)::int as count,
+                       extract(epoch from now() - min(run_at) filter (where status = 'queued' and run_at <= now()))::int as oldest_due_seconds
+                from core.jobs where status in ('queued','running','failed','dead') or finished_at > now() - interval '1 hour'
+                group by lane, status order by lane, status
+                """, ct: ct);
+            var hour = await db.Rows("""
+                select lane, count(*) filter (where status = 'done')::int as done, count(*) filter (where status in ('failed','dead'))::int as failed,
+                       round(avg(extract(epoch from finished_at - started_at) * 1000) filter (where status = 'done'))::int as avg_ms
+                from core.jobs where finished_at > now() - interval '1 hour' group by lane
+                """, ct: ct);
+            return Results.Ok(new { counts, lastHour = hour, lanes = worker.States() });
+        });
+        g.MapGet("/queue/jobs", async (string? lane, string? status, string? kind, int? page, int? pageSize, UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageQueue, ct);
+            var p = new PageQuery(page ?? 1, pageSize ?? 50);
+            var where = "where (@lane::text is null or lane = @lane) and (@status::text is null or status = @status) and (@kind::text is null or kind = @kind)";
+            var args = new { lane, status, kind, p.SafeSize, p.Offset };
+            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
+            var total = await db.Scalar<long>($"select count(*) from core.jobs {where}", args, ct);
+            return Results.Ok(new Paged<JobRow>(items, total, p.SafePage, p.SafeSize));
+        });
+        g.MapPost("/queue/jobs/{id:guid}/retry", async (Guid id, UserContext who, AccessService access, JobQueue queue, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageQueue, ct);
+            await queue.Retry(id, ct);
+            await audit.Write(who, "queue.retry", "job", id.ToString(), ct: ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapPost("/queue/jobs/{id:guid}/cancel", async (Guid id, UserContext who, AccessService access, JobQueue queue, JobWorker worker, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageQueue, ct);
+            await queue.Cancel(id, ct);
+            worker.Abort(id);
+            await audit.Write(who, "queue.cancel", "job", id.ToString(), ct: ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapPost("/queue/lanes/{lane}/{action}", async (string lane, string action, UserContext who, AccessService access, SettingsService settings, JobWorker worker, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageQueue, ct);
+            if (!Lanes.All.Contains(lane)) throw ApiException.NotFound();
+            var q = await settings.Get<QueueSettings>(ct);
+            q.PausedLanes.Remove(lane);
+            if (action == "pause") q.PausedLanes.Add(lane);
+            else if (action != "resume") throw ApiException.BadRequest("action باید pause یا resume باشد.");
+            await settings.Set(q, who.Id, ct);
+            worker.Wake(lane);
+            await audit.Write(who, "queue." + action, "lane", lane, ct: ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        // ---- audit log
+        g.MapGet("/audit", async (string? action, Guid? actorId, string? objectType, string? objectId, DateTime? from, DateTime? to, int? page, int? pageSize,
+            UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewAuditLog, ct);
+            var p = new PageQuery(page ?? 1, pageSize ?? 50);
+            var where = """
+                where (@action::text is null or action like @action || '%') and (@actorId::uuid is null or actor_id = @actorId)
+                  and (@objectType::text is null or object_type = @objectType) and (@objectId::text is null or object_id = @objectId)
+                  and (@from::timestamptz is null or at >= @from) and (@to::timestamptz is null or at < @to)
+                """;
+            var args = new { action, actorId, objectType, objectId, from, to, p.SafeSize, p.Offset };
+            var items = (await db.Rows($"select id, seq, at, actor_id, actor_name, action, object_type, object_id, ip, details from core.audit_log {where} order by id desc limit @SafeSize offset @Offset", args, ct)).ToList();
+            var total = await db.Scalar<long>($"select count(*) from core.audit_log {where}", args, ct);
+            return Results.Ok(new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize));
+        });
+        g.MapPost("/audit/verify", async (UserContext who, AccessService access, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewAuditLog, ct);
+            var r = await audit.Verify(ct);
+            await audit.Write(who, "audit.verified", null, null, r, ct: ct);
+            return Results.Ok(r);
+        });
+    }
+
+    private static (Type, SettingsSectionAttribute) Section(string key)
+    {
+        foreach (var t in SettingsService.Sections())
+        {
+            var a = (SettingsSectionAttribute)Attribute.GetCustomAttribute(t, typeof(SettingsSectionAttribute))!;
+            if (a.Key == key) return (t, a);
+        }
+        throw ApiException.NotFound("بخش تنظیمات پیدا نشد.");
+    }
+}

@@ -1,0 +1,251 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Claims;
+using System.Text.Encodings.Web;
+using Dapper;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Options;
+using Raval.App;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Security;
+using Raval.Core.Settings;
+
+namespace Raval.Core.Auth;
+
+/// <summary>
+/// Server-side sessions: the cookie holds a random token, the database its SHA-256 (iam.sessions), so sessions
+/// can be listed and revoked. Idle and absolute timeouts come from the security settings. Validations are cached
+/// for 20 seconds; last_seen_at is written at most once a minute.
+/// </summary>
+public sealed class SessionStore(Db db, SettingsService settings)
+{
+    private readonly ConcurrentDictionary<string, (SessionUser User, DateTime CachedAt, DateTime LastSeenWrite)> _cache = new();
+
+    public async Task<string> Create(Guid userId, bool mfaPassed, string? ip, string? userAgent, CancellationToken ct = default)
+    {
+        var s = await settings.Get<SecuritySettings>(ct);
+        var token = Tokens.New();
+        var id = Tokens.Sha256(token);
+        await db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.sessions (id, user_id, expires_at, ip, user_agent, mfa_passed)
+                values (@id, @userId, now() + make_interval(hours => @hours), @ip, @ua, @mfaPassed)
+                """, new { id, userId, hours = s.SessionMaxHours, ip, ua = userAgent is { Length: > 300 } u ? u[..300] : userAgent, mfaPassed }, ct));
+            // keep at most N sessions per person: the oldest go first
+            await c.ExecuteAsync(tx.Cmd("""
+                update iam.sessions set revoked_at = now()
+                where id in (select id from iam.sessions where user_id = @userId and revoked_at is null
+                             order by last_seen_at desc offset @max)
+                """, new { userId, max = Math.Max(1, s.MaxSessionsPerUser) }, ct));
+            await c.ExecuteAsync(tx.Cmd("update iam.users set last_login_at = now(), failed_logins = 0, locked_until = null where id = @userId", new { userId }, ct));
+        }, ct);
+        return token;
+    }
+
+    public async Task<SessionUser?> Validate(string token, CancellationToken ct = default)
+    {
+        var id = Tokens.Sha256(token);
+        var now = DateTime.UtcNow;
+        if (_cache.TryGetValue(id, out var hit) && now - hit.CachedAt < TimeSpan.FromSeconds(20)) return hit.User;
+        var s = await settings.Get<SecuritySettings>(ct);
+        var row = await db.One<SessionRow>("""
+            select s.id, s.user_id, s.expires_at, s.last_seen_at, s.mfa_passed, s.revoked_at,
+                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, u.must_change_password
+            from iam.sessions s join iam.users u on u.id = s.user_id
+            where s.id = @id
+            """, new { id }, ct);
+        if (row is null || row.RevokedAt is not null || row.ExpiresAt <= now || row.Status != "active" || row.DeletedAt is not null
+            || row.LastSeenAt.AddMinutes(s.SessionIdleMinutes) <= now)
+        {
+            _cache.TryRemove(id, out _);
+            return null;
+        }
+        var user = new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, row.MfaPassed, row.MustChangePassword, id);
+        var lastWrite = hit.LastSeenWrite;
+        if (now - lastWrite > TimeSpan.FromMinutes(1))
+        {
+            await db.Exec("update iam.sessions set last_seen_at = now() where id = @id", new { id }, ct);
+            lastWrite = now;
+        }
+        _cache[id] = (user, now, lastWrite);
+        return user;
+    }
+
+    public async Task Revoke(string sessionId, CancellationToken ct = default)
+    {
+        _cache.TryRemove(sessionId, out _);
+        await db.Exec("update iam.sessions set revoked_at = now() where id = @sessionId and revoked_at is null", new { sessionId }, ct);
+    }
+
+    public async Task RevokeAll(Guid userId, string? exceptSessionId = null, CancellationToken ct = default)
+    {
+        foreach (var k in _cache.Where(x => x.Value.User.Id == userId && x.Key != exceptSessionId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
+        await db.Exec("update iam.sessions set revoked_at = now() where user_id = @userId and revoked_at is null and id is distinct from @exceptSessionId",
+            new { userId, exceptSessionId }, ct);
+    }
+
+    public async Task MarkMfaPassed(string sessionId, CancellationToken ct = default)
+    {
+        _cache.TryRemove(sessionId, out _);
+        await db.Exec("update iam.sessions set mfa_passed = true where id = @sessionId", new { sessionId }, ct);
+    }
+
+    public void Forget(Guid userId)
+    {
+        foreach (var k in _cache.Where(x => x.Value.User.Id == userId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
+    }
+
+    /// <summary>API tokens: "Authorization: Bearer rv_…" for integrations (scoped to the owner's permissions).</summary>
+    public async Task<SessionUser?> ValidateApiToken(string token, CancellationToken ct = default)
+    {
+        var hash = Tokens.Sha256(token);
+        var row = await db.One<SessionRow>("""
+            select t.id::text as id, t.user_id, coalesce(t.expires_at, 'infinity') as expires_at, now() as last_seen_at, true as mfa_passed, t.revoked_at,
+                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, false as must_change_password
+            from iam.api_tokens t join iam.users u on u.id = t.user_id
+            where t.token_hash = @hash
+            """, new { hash }, ct);
+        if (row is null || row.RevokedAt is not null || row.ExpiresAt <= DateTime.UtcNow || row.Status != "active" || row.DeletedAt is not null) return null;
+        _ = db.Exec("update iam.api_tokens set last_used_at = now() where token_hash = @hash and (last_used_at is null or last_used_at < now() - interval '5 minutes')", new { hash });
+        return new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, true, false, "api:" + row.Id);
+    }
+
+    private sealed class SessionRow
+    {
+        public string Id { get; set; } = "";
+        public Guid UserId { get; set; }
+        public DateTime ExpiresAt { get; set; }
+        public DateTime LastSeenAt { get; set; }
+        public bool MfaPassed { get; set; }
+        public DateTime? RevokedAt { get; set; }
+        public string Username { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public Guid? OrgUnitId { get; set; }
+        public bool IsSystemAdmin { get; set; }
+        public string Status { get; set; } = "";
+        public DateTime? DeletedAt { get; set; }
+        public bool MustChangePassword { get; set; }
+    }
+}
+
+public sealed class SessionAuthHandler(
+    IOptionsMonitor<AuthenticationSchemeOptions> options,
+    ILoggerFactory logger,
+    UrlEncoder encoder,
+    SessionStore sessions,
+    UserContext who) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+{
+    public const string SchemeName = "RavalSession";
+
+    protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
+    {
+        who.Ip = Context.Connection.RemoteIpAddress?.ToString();
+        who.UserAgent = Request.Headers.UserAgent.ToString();
+        SessionUser? user = null;
+        var auth = Request.Headers.Authorization.ToString();
+        if (auth.StartsWith("Bearer rv_", StringComparison.Ordinal))
+            user = await sessions.ValidateApiToken(auth[7..], Context.RequestAborted);
+        else if (Request.Cookies.TryGetValue(AppInfo.SessionCookie, out var token) && !string.IsNullOrEmpty(token))
+            user = await sessions.Validate(token, Context.RequestAborted);
+        if (user is null) return AuthenticateResult.NoResult();
+        who.User = user;
+        var identity = new ClaimsIdentity([new Claim("sub", user.Id.ToString()), new Claim(ClaimTypes.Name, user.Username), new Claim("sid", user.SessionId)], SchemeName);
+        return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName));
+    }
+
+    protected override async Task HandleChallengeAsync(AuthenticationProperties properties)
+    {
+        Response.StatusCode = 401;
+        Response.ContentType = "application/problem+json";
+        await Response.WriteAsJsonAsync(new { status = 401, code = "unauthorized", title = "ابتدا وارد شوید." }, Json.Options);
+    }
+
+    protected override async Task HandleForbiddenAsync(AuthenticationProperties properties)
+    {
+        Response.StatusCode = 403;
+        Response.ContentType = "application/problem+json";
+        await Response.WriteAsJsonAsync(new { status = 403, code = "forbidden", title = "دسترسی لازم برای این کار را ندارید." }, Json.Options);
+    }
+}
+
+/// <summary>
+/// Request guards for /api: state-changing requests authenticated by cookie must carry the X-Raval-Request
+/// header (a cross-site page cannot add it without a CORS preflight, which is never allowed), and a session
+/// that still owes multi-factor setup or a password change may only reach the auth endpoints.
+/// </summary>
+public sealed class RequestGuardMiddleware(RequestDelegate next)
+{
+    private static readonly string[] OpenPaths = ["/api/auth", "/api/meta", "/api/health", "/api/setup"];
+
+    public async Task Invoke(HttpContext ctx, UserContext who)
+    {
+        var path = ctx.Request.Path;
+        if (path.StartsWithSegments("/api"))
+        {
+            var safe = HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method) || HttpMethods.IsOptions(ctx.Request.Method);
+            var bearer = ctx.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal);
+            if (!safe && !bearer && !ctx.Request.Headers.ContainsKey(AppInfo.CsrfHeader))
+            {
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "csrf", title = "درخواست نامعتبر است؛ صفحه را دوباره بارگذاری کنید." });
+                return;
+            }
+            if (who.User is { } u && !OpenPaths.Any(p => path.StartsWithSegments(p)))
+            {
+                if (!u.MfaPassed)
+                {
+                    ctx.Response.StatusCode = 403;
+                    await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "mfa_required", title = "ابتدا ورود دومرحله‌ای را کامل کنید." });
+                    return;
+                }
+                if (u.MustChangePassword)
+                {
+                    ctx.Response.StatusCode = 403;
+                    await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "password_change_required", title = "ابتدا گذرواژه را تغییر دهید." });
+                    return;
+                }
+            }
+        }
+        await next(ctx);
+    }
+}
+
+/// <summary>Login against the bank's directory (LDAP/Active Directory). Implemented by the identity module.</summary>
+public interface IDirectoryAuthenticator
+{
+    Task<bool> Enabled(CancellationToken ct);
+    /// <summary>Binds as the person; on success the user row is created or refreshed and its id returned.</summary>
+    Task<Guid?> Authenticate(string username, string password, CancellationToken ct);
+    /// <summary>Maps a Windows (Kerberos/NTLM) identity "DOMAIN\user" to a user id, creating it from the directory if needed.</summary>
+    Task<Guid?> ResolveWindowsUser(string windowsName, CancellationToken ct);
+}
+
+public static class PasswordPolicy
+{
+    public static List<string> Check(string password, SecuritySettings s, string? username = null)
+    {
+        var errors = new List<string>();
+        if (password.Length < s.PasswordMinLength) errors.Add($"گذرواژه باید دست‌کم {s.PasswordMinLength} نویسه باشد.");
+        if (s.PasswordRequireDigit && !password.Any(char.IsDigit)) errors.Add("گذرواژه باید عدد داشته باشد.");
+        if (s.PasswordRequireUpper && !password.Any(char.IsUpper)) errors.Add("گذرواژه باید حرف بزرگ لاتین داشته باشد.");
+        if (s.PasswordRequireSymbol && password.All(char.IsLetterOrDigit)) errors.Add("گذرواژه باید نماد (مثل ! یا #) داشته باشد.");
+        if (username is not null && password.Contains(username, StringComparison.OrdinalIgnoreCase)) errors.Add("گذرواژه نباید نام کاربری را داشته باشد.");
+        return errors;
+    }
+
+    public static bool IpAllowed(SecuritySettings s, string? ip)
+    {
+        if (s.IpAllowList.Count == 0 || ip is null) return true;
+        if (!IPAddress.TryParse(ip, out var addr)) return false;
+        if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
+        if (IPAddress.IsLoopback(addr)) return true;
+        foreach (var entry in s.IpAllowList)
+        {
+            if (entry.Contains('/') && IPNetwork.TryParse(entry, out var net) && net.Contains(addr)) return true;
+            if (IPAddress.TryParse(entry, out var single) && single.Equals(addr)) return true;
+        }
+        return false;
+    }
+}

@@ -1,0 +1,174 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Resources;
+using Raval.Core.Settings;
+
+namespace Raval.Core.Jobs;
+
+/// <summary>Queue lanes. Each lane has its own workers so slow AI work never holds up the process engine.</summary>
+public static class Lanes
+{
+    public const string Engine = "engine";    // process engine continuations, timers, escalations
+    public const string Ai = "ai";            // background AI work (summaries, classification, report narratives)
+    public const string Ingest = "ingest";    // document text extraction, chunking, embeddings
+    public const string Notify = "notify";    // email, SMS
+    public const string Reports = "reports";  // exports, scheduled reports, analytics recomputation
+    public const string System = "system";    // backups, cleanup, directory sync, audit verification
+    public static readonly string[] All = [Engine, Ai, Ingest, Notify, Reports, System];
+}
+
+public sealed record EnqueueOptions(
+    int Priority = 0,
+    DateTime? RunAt = null,
+    Guid? OwnerId = null,
+    string? DedupeKey = null,
+    int MaxAttempts = 5);
+
+public enum JobOutcomeKind { Done, Retry, Fail, Continue }
+
+public sealed record JobOutcome(JobOutcomeKind Kind, JsonNode? Result = null, string? Error = null, TimeSpan? Delay = null, JsonObject? Payload = null)
+{
+    public static JobOutcome Done(JsonNode? result = null) => new(JobOutcomeKind.Done, result);
+    /// <summary>Try again later (counts as a failed attempt).</summary>
+    public static JobOutcome Retry(string error, TimeSpan? delay = null) => new(JobOutcomeKind.Retry, Error: error, Delay: delay);
+    /// <summary>Fail for good (a clear error the person must fix).</summary>
+    public static JobOutcome Fail(string error) => new(JobOutcomeKind.Fail, Error: error);
+    /// <summary>A step finished; run again after <paramref name="delay"/> with a new payload (does not count as an attempt).</summary>
+    public static JobOutcome Continue(TimeSpan delay, JsonObject? payload = null) => new(JobOutcomeKind.Continue, Delay: delay, Payload: payload);
+}
+
+public sealed class JobContext
+{
+    public required Guid Id { get; init; }
+    public required string Kind { get; init; }
+    public required string Lane { get; init; }
+    public required JsonObject Payload { get; init; }
+    public required int Attempt { get; init; }
+    public required int MaxAttempts { get; init; }
+    public Guid? OwnerId { get; init; }
+    public required IServiceProvider Services { get; init; }
+    internal Func<object, Task>? ProgressWriter { get; init; }
+
+    public Task Progress(object progress) => ProgressWriter?.Invoke(progress) ?? Task.CompletedTask;
+    public T Get<T>(string key, T fallback = default!) =>
+        Payload.TryGetPropertyValue(key, out var v) && v is not null ? v.Deserialize<T>(Json.Options) ?? fallback : fallback;
+}
+
+/// <summary>A job kind. Handlers are registered with services.AddJobHandler&lt;T&gt;() and resolved per run (scoped).</summary>
+public interface IJobHandler
+{
+    string Kind { get; }
+    string Lane { get; }
+    Task<JobOutcome> Handle(JobContext job, CancellationToken ct);
+}
+
+public sealed class JobRow
+{
+    public Guid Id { get; set; }
+    public string Lane { get; set; } = "";
+    public string Kind { get; set; } = "";
+    public string Status { get; set; } = "";
+    public int Priority { get; set; }
+    public DateTime RunAt { get; set; }
+    public int Attempts { get; set; }
+    public int MaxAttempts { get; set; }
+    public Guid? OwnerId { get; set; }
+    public string? DedupeKey { get; set; }
+    public string? LastError { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime? StartedAt { get; set; }
+    public DateTime? FinishedAt { get; set; }
+    public JsonNode? Progress { get; set; }
+    public JsonNode? Payload { get; set; }
+    public JsonNode? Result { get; set; }
+}
+
+public sealed class JobQueue(Db db)
+{
+    public const string Channel = "raval_jobs";
+
+    /// <summary>Queues a job. Inside a business transaction pass <paramref name="tx"/> so the job exists only if the change commits.
+    /// With a dedupe key, a queued or running job with the same key is reused.</summary>
+    public async Task<Guid> Enqueue(string lane, string kind, object payload, EnqueueOptions? options = null, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        options ??= new();
+        var id = Guid.CreateVersion7();
+        const string sql = """
+            insert into core.jobs (id, lane, kind, payload, priority, run_at, owner_id, dedupe_key, max_attempts)
+            values (@id, @lane, @kind, @payload, @priority, coalesce(@runAt, now()), @owner, @dedupe, @max)
+            on conflict (dedupe_key) where dedupe_key is not null and status in ('queued','running') do nothing
+            returning id
+            """;
+        var args = new
+        {
+            id, lane, kind,
+            payload = new Jsonb(payload as JsonNode ?? JsonSerializer.SerializeToNode(payload, Json.Options)),
+            priority = options.Priority, runAt = options.RunAt, owner = options.OwnerId, dedupe = options.DedupeKey, max = options.MaxAttempts,
+        };
+        Guid? inserted;
+        if (tx is not null)
+        {
+            inserted = await tx.Connection!.ExecuteScalarAsync<Guid?>(tx.Cmd(sql, args, ct));
+            await tx.Connection!.ExecuteAsync(tx.Cmd("select pg_notify(@ch, @lane)", new { ch = Channel, lane }, ct));
+        }
+        else
+        {
+            await using var c = await db.OpenAsync(ct);
+            inserted = await c.ExecuteScalarAsync<Guid?>(new CommandDefinition(sql, args, cancellationToken: ct));
+            await c.ExecuteAsync("select pg_notify(@ch, @lane)", new { ch = Channel, lane });
+        }
+        if (inserted is null && options.DedupeKey is not null)
+            return await db.Scalar<Guid>("select id from core.jobs where dedupe_key = @k and status in ('queued','running') limit 1", new { k = options.DedupeKey }, ct);
+        return inserted ?? id;
+    }
+
+    public Task<int> Cancel(Guid id, CancellationToken ct = default) =>
+        db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where id = @id and status = 'queued'", new { id }, ct);
+
+    public Task<int> Retry(Guid id, CancellationToken ct = default) =>
+        db.Exec("update core.jobs set status = 'queued', run_at = now(), attempts = 0, last_error = null, finished_at = null where id = @id and status in ('failed','dead','cancelled')", new { id }, ct);
+
+    public Task<JobRow?> Get(Guid id, CancellationToken ct = default) =>
+        db.One<JobRow>("select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, finished_at, progress, payload, result from core.jobs where id = @id", new { id }, ct);
+}
+
+/// <summary>Registry of handlers by kind.</summary>
+public sealed class JobRegistry
+{
+    private readonly ConcurrentDictionary<string, (Type Type, string Lane)> _kinds = new();
+    public void Add(string kind, string lane, Type type) => _kinds[kind] = (type, lane);
+    public bool TryGet(string kind, out (Type Type, string Lane) h) => _kinds.TryGetValue(kind, out h);
+    public IEnumerable<(string Kind, string Lane)> Kinds => _kinds.Select(k => (k.Key, k.Value.Lane));
+}
+
+public static class JobServiceExtensions
+{
+    public static IServiceCollection AddJobHandler<T>(this IServiceCollection services) where T : class, IJobHandler
+    {
+        services.AddScoped<T>();
+        services.AddSingleton(new JobHandlerRegistration(typeof(T)));
+        return services;
+    }
+
+    /// <summary>A job enqueued on a fixed interval (dedupe key = kind, so at most one is waiting).</summary>
+    public static IServiceCollection AddRecurringJob(this IServiceCollection services, string kind, string lane, TimeSpan every, int priority = 0)
+    {
+        services.AddSingleton(new RecurringJob(kind, lane, every, null, priority));
+        return services;
+    }
+
+    /// <summary>A job enqueued once a day at a Tehran time ("02:00"), or a time read from settings at run time.</summary>
+    public static IServiceCollection AddDailyJob(this IServiceCollection services, string kind, string lane, Func<IServiceProvider, Task<string?>> at, int priority = 0)
+    {
+        services.AddSingleton(new RecurringJob(kind, lane, null, at, priority));
+        return services;
+    }
+}
+
+public sealed record JobHandlerRegistration(Type Type);
+public sealed record RecurringJob(string Kind, string Lane, TimeSpan? Every, Func<IServiceProvider, Task<string?>>? DailyAt, int Priority);

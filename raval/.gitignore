@@ -1,0 +1,14 @@
+# server
+server/**/bin/
+server/**/obj/
+server/data/
+*.user
+# web
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+# packaging
+packaging/.cache/
+packaging/dist/
+packaging/out/
+*.gguf

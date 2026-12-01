@@ -1,0 +1,105 @@
+import { useMemo, useState } from "react";
+import { Outlet, useLocation, useNavigate } from "react-router";
+import { Avatar, Badge, Button, Drawer, Dropdown, Layout, List, Menu, Typography } from "antd";
+import { BellOutlined, LogoutOutlined, MenuOutlined, UserOutlined } from "@ant-design/icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { allNav, NAV_GROUPS } from "./modules";
+import { useAuth } from "./auth";
+import { api } from "./api";
+import { useLiveEvent } from "./live";
+import { formatJalali } from "@/lib/jalali";
+
+const { Sider, Header, Content } = Layout;
+
+/** Signed-in frame: side menu (four groups), header with notifications and the person's menu, page outlet. */
+export function AppShell() {
+  const { me, can, canAny, logout } = useAuth();
+  const nav = useNavigate();
+  const loc = useLocation();
+  const [collapsed, setCollapsed] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const qc = useQueryClient();
+
+  const notifications = useQuery({
+    queryKey: ["notifications"],
+    queryFn: () => api.get<{ items: any[]; unread: number }>("/notifications", { limit: 30 }),
+    refetchInterval: 120_000,
+  });
+  useLiveEvent("notifications.changed", () => qc.invalidateQueries({ queryKey: ["notifications"] }));
+
+  const items = useMemo(() => {
+    const visible = allNav().filter((n) => (!n.permission || can(n.permission)) && (!n.anyPermission || canAny(n.anyPermission)));
+    return NAV_GROUPS.map((g) => ({
+      type: "group" as const,
+      key: g.key,
+      label: g.label,
+      children: visible.filter((n) => n.group === g.key).map((n) => ({ key: n.path, icon: n.icon, label: n.label })),
+    })).filter((g) => g.children.length > 0);
+  }, [can, canAny]);
+
+  const selected = useMemo(() => {
+    const paths = allNav().map((n) => n.path).filter((p) => p === "/" ? loc.pathname === "/" : loc.pathname.startsWith(p));
+    return paths.sort((a, b) => b.length - a.length).slice(0, 1);
+  }, [loc.pathname]);
+
+  return (
+    <Layout style={{ minHeight: "100vh" }}>
+      <Sider width={232} collapsible collapsed={collapsed} onCollapse={setCollapsed} theme="light" breakpoint="lg" trigger={null} className="no-print"
+        style={{ borderInlineEnd: "1px solid #eef0f3", overflow: "auto", height: "100vh", position: "sticky", top: 0 }}>
+        <div style={{ padding: "16px 20px", fontWeight: 700, fontSize: 18, cursor: "pointer" }} onClick={() => nav("/")}>
+          {collapsed ? me.app.name.slice(0, 1) : me.app.name}
+        </div>
+        <Menu mode="inline" items={items} selectedKeys={selected} onClick={(e) => nav(e.key)} style={{ borderInlineEnd: 0 }} />
+      </Sider>
+      <Layout>
+        <Header className="no-print" style={{ background: "#fff", paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #eef0f3" }}>
+          <Button type="text" icon={<MenuOutlined />} onClick={() => setCollapsed(!collapsed)} />
+          <Typography.Text type="secondary">{me.org.name}</Typography.Text>
+          <div style={{ flex: 1 }} />
+          <Badge count={notifications.data?.unread ?? 0} size="small">
+            <Button type="text" icon={<BellOutlined />} onClick={() => setNotifOpen(true)} />
+          </Badge>
+          <Dropdown
+            menu={{
+              items: [
+                { key: "profile", icon: <UserOutlined />, label: "حساب من", onClick: () => nav("/me") },
+                { type: "divider" },
+                { key: "logout", icon: <LogoutOutlined />, label: "خروج", onClick: () => logout() },
+              ],
+            }}
+          >
+            <span style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Avatar size="small" icon={<UserOutlined />} />
+              {me.user.displayName}
+            </span>
+          </Dropdown>
+        </Header>
+        <Content>
+          <Outlet />
+        </Content>
+      </Layout>
+      <Drawer title="اعلان‌ها" open={notifOpen} onClose={() => setNotifOpen(false)} size="default" placement="left"
+        extra={<Button size="small" onClick={async () => { await api.post("/notifications/read-all"); qc.invalidateQueries({ queryKey: ["notifications"] }); }}>خواندن همه</Button>}>
+        <List
+          dataSource={notifications.data?.items ?? []}
+          locale={{ emptyText: "اعلانی نیست" }}
+          renderItem={(n: any) => (
+            <List.Item
+              style={{ cursor: n.link ? "pointer" : undefined, opacity: n.readAt ? 0.6 : 1 }}
+              onClick={async () => {
+                if (!n.readAt) await api.post(`/notifications/${n.id}/read`);
+                qc.invalidateQueries({ queryKey: ["notifications"] });
+                if (n.link) {
+                  setNotifOpen(false);
+                  nav(n.link);
+                }
+              }}
+            >
+              <List.Item.Meta title={n.title} description={<>{n.body && <div>{n.body}</div>}<span className="muted">{formatJalali(n.createdAt, true)}</span></>} />
+            </List.Item>
+          )}
+        />
+      </Drawer>
+    </Layout>
+  );
+}

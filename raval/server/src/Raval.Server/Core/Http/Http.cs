@@ -1,0 +1,113 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Npgsql;
+
+namespace Raval.Core.Http;
+
+/// <summary>display_name → displayName (dictionary keys of database rows).</summary>
+public sealed class SnakeToCamel : JsonNamingPolicy
+{
+    public static readonly SnakeToCamel Instance = new();
+    public override string ConvertName(string name)
+    {
+        if (!name.Contains('_')) return name.Length > 0 && char.IsUpper(name[0]) ? char.ToLowerInvariant(name[0]) + name[1..] : name;
+        var parts = name.Split('_', StringSplitOptions.RemoveEmptyEntries);
+        return parts[0] + string.Concat(parts.Skip(1).Select(p => char.ToUpperInvariant(p[0]) + p[1..]));
+    }
+}
+
+public static class Json
+{
+    public static readonly JsonSerializerOptions Options = Configure(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+    public static JsonSerializerOptions Configure(JsonSerializerOptions o)
+    {
+        o.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+        o.DefaultIgnoreCondition = JsonIgnoreCondition.Never;
+        o.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        o.NumberHandling = JsonNumberHandling.AllowReadingFromString;
+        o.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+        o.DictionaryKeyPolicy = SnakeToCamel.Instance;
+        return o;
+    }
+}
+
+/// <summary>
+/// An error with a stable machine code and a Persian message for the person. Thrown anywhere in a request;
+/// the error handler turns it into application/problem+json { status, code, title, errors? }.
+/// </summary>
+public class ApiException : Exception
+{
+    public int Status { get; }
+    public string Code { get; }
+    public IDictionary<string, string[]>? Errors { get; init; }
+    public object? Extra { get; init; }
+
+    public ApiException(int status, string code, string message) : base(message)
+    {
+        Status = status;
+        Code = code;
+    }
+
+    public static ApiException BadRequest(string message, string code = "bad_request") => new(400, code, message);
+    public static ApiException Validation(IDictionary<string, string[]> errors, string message = "اطلاعات واردشده درست نیست.") =>
+        new(422, "validation", message) { Errors = errors };
+    public static ApiException Unauthorized(string message = "ابتدا وارد شوید.") => new(401, "unauthorized", message);
+    public static ApiException Forbidden(string message = "دسترسی لازم برای این کار را ندارید.") => new(403, "forbidden", message);
+    public static ApiException NotFound(string message = "مورد خواسته‌شده پیدا نشد.") => new(404, "not_found", message);
+    public static ApiException Conflict(string message, string code = "conflict") => new(409, code, message);
+    public static ApiException TooMany(string message, int retryAfterSeconds) =>
+        new(429, "too_many", message) { Extra = new { retryAfter = retryAfterSeconds } };
+    public static ApiException Unavailable(string message, string code = "unavailable") => new(503, code, message);
+}
+
+public static class ErrorHandling
+{
+    /// <summary>Turns exceptions into problem+json. Expected errors (ApiException, 4xx) are not logged as failures.</summary>
+    public static void UseRavalErrors(this WebApplication app)
+    {
+        app.Use(async (ctx, next) =>
+        {
+            try { await next(); }
+            catch (Exception ex) when (!ctx.Response.HasStarted)
+            {
+                var (status, code, title, errors, extra) = Map(ex);
+                if (status >= 500 && status != 503)
+                    ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
+                        .LogError(ex, "request failed [{TraceId}] {Method} {Path}", ctx.TraceIdentifier, ctx.Request.Method, ctx.Request.Path);
+                else if (status == 503)
+                    ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
+                        .LogWarning("unavailable [{TraceId}] {Path}: {Message}", ctx.TraceIdentifier, ctx.Request.Path, ex.Message);
+                ctx.Response.Clear();
+                ctx.Response.StatusCode = status == 499 ? 400 : status;
+                ctx.Response.ContentType = "application/problem+json";
+                if (ex is ApiException { Status: 429 } a && a.Extra is not null)
+                    ctx.Response.Headers.RetryAfter = JsonSerializer.SerializeToElement(a.Extra, Json.Options).GetProperty("retryAfter").ToString();
+                await ctx.Response.WriteAsync(JsonSerializer.Serialize(new { status, code, title, errors, extra, traceId = ctx.TraceIdentifier }, Json.Options));
+            }
+        });
+    }
+
+    public static (int, string, string, IDictionary<string, string[]>?, object?) Map(Exception? ex) => ex switch
+    {
+        ApiException a => (a.Status, a.Code, a.Message, a.Errors, a.Extra),
+        BadHttpRequestException b => (b.StatusCode, "bad_request", "درخواست نادرست است.", null, null),
+        JsonException => (400, "bad_json", "قالب داده‌های ارسالی درست نیست.", null, null),
+        OperationCanceledException => (499, "cancelled", "درخواست لغو شد.", null, null),
+        PostgresException { SqlState: "23505" } => (409, "duplicate", "این مقدار تکراری است.", null, null),
+        PostgresException { SqlState: "23503" } => (409, "in_use", "این مورد به داده‌های دیگری وابسته است.", null, null),
+        PostgresException { SqlState: "40001" or "40P01" } => (409, "retry", "تداخل هم‌زمانی؛ دوباره تلاش کنید.", null, null),
+        PostgresException { SqlState: "57014" } => (503, "db_timeout", "پایگاه داده دیر پاسخ داد؛ کمی بعد دوباره تلاش کنید.", null, null),
+        NpgsqlException => (503, "db_unavailable", "پایگاه داده در دسترس نیست؛ کمی بعد دوباره تلاش کنید.", null, null),
+        _ => (500, "server_error", "خطای داخلی سرور. با پشتیبانی تماس بگیرید.", null, null),
+    };
+}
+
+public sealed record Paged<T>(IReadOnlyList<T> Items, long Total, int Page, int PageSize);
+
+public sealed record PageQuery(int Page = 1, int PageSize = 50)
+{
+    public int SafePage => Math.Max(1, Page);
+    public int SafeSize => Math.Clamp(PageSize, 1, 500);
+    public int Offset => (SafePage - 1) * SafeSize;
+}
