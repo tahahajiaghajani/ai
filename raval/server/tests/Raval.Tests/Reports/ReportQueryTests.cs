@@ -25,6 +25,11 @@ public sealed class ReportsFixture : IAsyncLifetime
 
     public Task<QueryResult> Run(Guid user, QuerySpec spec) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec);
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<HttpClient>> _clients = new();
+
+    /// <summary>A signed-in client per person, shared by the class's tests (sign-ins are rate limited).</summary>
+    public Task<HttpClient> Client(string username) => _clients.GetOrAdd(username, u => App.Login(u));
+
     public static QuerySpec Spec(string dataset, string? dim = null, string agg = "count", string? field = null, string? bucket = null) => new()
     {
         Dataset = dataset,

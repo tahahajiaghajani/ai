@@ -81,8 +81,127 @@ public class ReportScopeTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     /// <summary>Cases of a process the process module lists for the person (GET /api/instances).</summary>
     private async Task<long> Listed(string username, Guid process)
     {
-        var c = await fx.App.Login(username);
+        var c = await fx.Client(username);
         return (await c.GetJson($"/api/instances?processId={process}&pageSize=100"))["total"]!.GetValue<long>();
+    }
+
+    private static readonly JsonObject BranchSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"subject","label":"موضوع"},
+          {"type":"select","key":"branch","label":"شعبه","options":[{"value":"tehran","label":"تهران"},{"value":"isfahan","label":"اصفهان"}]},
+          {"type":"currency","key":"amount","label":"مبلغ"}
+        ]}
+        """)!.AsObject();
+
+    /// <summary>A published form of the seed workspace with its own ACL (user, level, row filter).</summary>
+    private async Task<(Guid Form, Guid Securable)> NewForm(string key, JsonObject schema, JsonObject? settings, params (Guid User, Guid Level, string? RowFilter)[] grants)
+    {
+        var id = Guid.CreateVersion7();
+        var securables = fx.App.Services.GetRequiredService<Securables>();
+        Guid sec = default;
+        await Db.Tx(async (c, tx) =>
+        {
+            sec = await securables.Create(tx, "form", S.WorkspaceSec, key, S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = id where id = @sec", new { sec }));
+            foreach (var (user, level, rowFilter) in grants)
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, row_filter)
+                    values (gen_random_uuid(), @sec, 'user', @user, @level, @rf)
+                    """, new { sec, user, level, rf = new Jsonb(rowFilter is null ? null : JsonNode.Parse(rowFilter)) }));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.forms (id, workspace_id, securable_id, key, title, kind, status, current_version, draft_schema, settings)
+                values (@id, @ws, @sec, @key, @key, 'form', 'published', 1, @schema, @settings)
+                """, new { id, ws = S.Workspace, sec, key, schema = new Jsonb(schema), settings = new Jsonb(settings ?? new JsonObject()) }));
+            await c.ExecuteAsync(tx.Cmd("insert into forms.form_versions (form_id, version, schema) values (@id, 1, @schema)", new { id, schema = new Jsonb(schema) }));
+        });
+        return (id, sec);
+    }
+
+    private async Task<Guid> Record(Guid form, Guid owner, Guid unit, JsonObject data, string number)
+    {
+        var id = Guid.CreateVersion7();
+        await Db.Exec("""
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, org_unit_id, created_by, created_at, updated_at)
+            values (@id, @form, 1, @number, @data, 'submitted', @owner, @unit, @owner, now() - interval '3 days', now() - interval '3 days')
+            """, new { id, form, number, data = new Jsonb(data), owner, unit });
+        return id;
+    }
+
+    /// <summary>Submitted records the forms module lists for the person (GET /api/forms/{id}/records).</summary>
+    private async Task<long> Records(string username, Guid form)
+    {
+        var c = await fx.Client(username);
+        return (await c.GetJson($"/api/forms/{form}/records?status=submitted&pageSize=100"))["total"]!.GetValue<long>();
+    }
+
+    private static JsonObject Data(string branch, decimal amount) => new() { ["subject"] = "درخواست", ["branch"] = branch, ["amount"] = amount };
+
+    [DbFact]
+    public async Task RecordsWithAnOpenedPermissionsPanelKeepTheFormsOwnItemsRule()
+    {
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        var (form, _) = await NewForm("rpt-own", BranchSchema, JsonNode.Parse("""{"itemLevel":{"read":"own"}}""")!.AsObject(),
+            (S.Clerk1, contribute, null), (S.Clerk2, contribute, null), (S.Manager, BuiltinLevels.Design.Id, null));
+        var mine = await Record(form, S.Clerk1, S.UnitTehran, Data("tehran", 1_000), "OWN-1");
+        await Record(form, S.Clerk1, S.UnitTehran, Data("tehran", 2_000), "OWN-2");
+        await Record(form, S.Clerk2, S.UnitIsfahan, Data("isfahan", 3_000), "OWN-3");
+        var dataset = FormDatasets.KeyOf("rpt-own");
+        Assert.Equal(1, await Count(S.Clerk2, dataset));
+        Assert.Equal(3, await Count(S.Manager, dataset));
+
+        // a supervisor opens the permissions panel of Clerk1's record: it still inherits, the own-items rule still applies
+        var manager = await fx.Client("rpt_manager");
+        var sid = (await manager.PostJson($"/api/forms/{form}/records/{mine}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        Assert.Equal(1, await Count(S.Clerk2, dataset));
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+        Assert.Equal(2, await Count(S.Clerk1, dataset));
+        Assert.Equal(3, await Count(S.Manager, dataset));
+
+        // unique permissions copied from the form: the copied grants apply to the record itself
+        var admin = await fx.Client("rpt_admin");
+        await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = true });
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+        Assert.Equal(await Records("rpt_clerk1", form), await Count(S.Clerk1, dataset));
+        Assert.Equal(await Records("rpt_manager", form), await Count(S.Manager, dataset));
+    }
+
+    [DbFact]
+    public async Task RowFiltersOnSystemColumnsAndRecordAclsAreTheFormsModulesRule()
+    {
+        var read = BuiltinLevels.ReadLevel.Id;
+        var (form, _) = await NewForm("rpt-branch", BranchSchema, null,
+            (S.TehranReader, read, """{"field":"$orgUnit","op":"inMyUnitTree"}"""),
+            (S.Outsider, read, """{"field":"branch","op":"eq","value":"isfahan"}"""),
+            // Isfahan's reader may also submit: their own records count wherever they are
+            (S.Clerk2, read, """{"field":"$orgUnit","op":"inMyUnit"}"""), (S.Clerk2, BuiltinLevels.Submit.Id, null));
+        var t1 = await Record(form, S.Clerk1, S.UnitTehran, Data("tehran", 1_000), "BR-1");
+        await Record(form, S.Clerk2, S.UnitTehran, Data("tehran", 2_000), "BR-2");
+        var i1 = await Record(form, S.Submitter, S.UnitIsfahan, Data("isfahan", 3_000), "BR-3");
+        var i2 = await Record(form, S.Submitter, S.UnitIsfahan, Data("isfahan", 4_000), "BR-4");
+        var dataset = FormDatasets.KeyOf("rpt-branch");
+
+        Assert.Equal(2, await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_tehran", form), await Count(S.TehranReader, dataset));
+        Assert.Equal(2, await Count(S.Outsider, dataset));
+        Assert.Equal(3, await Count(S.Clerk2, dataset));
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
+
+        // permissions opened on an Isfahan record: the Tehran reader's row filter still decides
+        var admin = await fx.Client("rpt_admin");
+        await admin.PostJson($"/api/forms/{form}/records/{i1}/securable", new { });
+        Assert.Equal(2, await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_tehran", form), await Count(S.TehranReader, dataset));
+
+        // unique permissions with the form's grants copied: the copied row filters apply to the record
+        foreach (var rid in new[] { t1, i2 })
+        {
+            var sid = (await admin.PostJson($"/api/forms/{form}/records/{rid}/securable", new { }))["securableId"]!.GetValue<Guid>();
+            await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = true });
+        }
+        Assert.Equal(2, await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_tehran", form), await Count(S.TehranReader, dataset));
+        Assert.Equal(await Records("rpt_outsider", form), await Count(S.Outsider, dataset));
+        Assert.Equal(await Records("rpt_clerk2", form), await Count(S.Clerk2, dataset));
     }
 
     [DbFact]
@@ -97,12 +216,12 @@ public class ReportScopeTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(2, await Count(S.Analyst, "instances", OfProcess(p))); // «طراحی» monitors
 
         // «دسترسی‌های این پرونده» gives the case an inheriting securable: nothing changes for anyone
-        var admin = await fx.App.Login("rpt_admin");
+        var admin = await fx.Client("rpt_admin");
         var sid = (await admin.PostJson($"/api/instances/{shared}/securable", new { }))["securableId"]!.GetValue<Guid>();
         Assert.Equal(0, await Count(S.TehranReader, "instances", OfProcess(p)));
         Assert.Equal(0, await Count(S.TehranReader, "activity", OfProcess(p)));
         Assert.Equal(0, await Listed("rpt_tehran", p));
-        var reader = await fx.App.Login("rpt_tehran");
+        var reader = await fx.Client("rpt_tehran");
         Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/api/instances/{shared}")).StatusCode);
         Assert.Equal(2, await Count(S.Analyst, "instances", OfProcess(p)));
 

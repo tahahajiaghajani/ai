@@ -4,6 +4,8 @@ using Raval.Core.Access;
 using Raval.Core.Conditions;
 using Raval.Core.Forms;
 using static Raval.Modules.Reports.SystemDatasets;
+using FormsSchema = Raval.Modules.Forms.Model.ParsedSchema;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 
 namespace Raval.Modules.Reports;
 
@@ -27,9 +29,9 @@ public sealed record SchemaField(string Key, string Label, string Type, bool Sen
 /// <summary>
 /// One dataset per published form: system fields of the record (number, dates, creator, unit) plus every
 /// reportable field of the schema — numbers become measures, dates time dimensions, choices dimensions with
-/// option labels, people/units dimensions with names. Row security: the form's row access (all rows or the
-/// row filters of the assignments granting "view"), the "own items" setting, item-level ACLs and — for people
-/// who may only submit — their own records.
+/// option labels, people/units dimensions with names. Row security is the forms module's (RecordSecurity): the
+/// form's row access (all rows or the row filters of the assignments granting "view"), the "own items" setting,
+/// the submitter's own records, and records with unique permissions by their own ACL and its row filters.
 /// </summary>
 public static class FormDatasets
 {
@@ -178,6 +180,8 @@ public static class FormDatasets
         var words = bare.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length >= 2 && GenericLead.Contains(words[0])) synonyms.Add(string.Join(' ', words[1..]));
         var measure = fields.FirstOrDefault(f => f.Format == "currency") ?? fields.FirstOrDefault(f => f.Measure && !f.Key.StartsWith('_'));
+        // row filters resolve against the forms module's own reading of the schema
+        var parsed = FormsSchema.Parse(form.Schema ?? new JsonObject());
         return new DatasetDef
         {
             Key = KeyOf(form.Key), Label = title, Noun = bare, Group = "form",
@@ -186,7 +190,7 @@ public static class FormDatasets
             From = "forms.records r",
             Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key,
             SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion,
-            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, schemaFields, ct),
+            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, ct),
         };
     }
 
@@ -202,25 +206,26 @@ public static class FormDatasets
         return t;
     }
 
-    /// <summary>Record fields that access row filters (on a form securable) may name: schema fields first, then record columns.</summary>
-    public static (string Sql, FieldKind Kind)? RecordRowField(string name, IReadOnlyList<SchemaField> schema)
-    {
-        var sf = schema.FirstOrDefault(x => x.Key == name);
-        if (sf is not null && ToField(sf) is { } fd) return (fd.Sql, fd.Kind);
-        switch (name)
-        {
-            case "createdBy" or "created_by": return ("r.created_by", FieldKind.Uuid);
-            case "ownerId" or "owner_id" or "owner": return ("r.owner_id", FieldKind.Uuid);
-            case "orgUnitId" or "org_unit_id" or "orgUnit": return ("r.org_unit_id", FieldKind.Uuid);
-            case "status": return ("r.status", FieldKind.Text);
-            case "number": return ("r.number", FieldKind.Text);
-            case "createdAt" or "created_at": return ("r.created_at", FieldKind.Date);
-            case "updatedAt" or "updated_at": return ("r.updated_at", FieldKind.Date);
-        }
-        return SafeKey(name) ? ($"(r.data->>{Lit(name)})", FieldKind.Text) : null;
-    }
+    /// <summary>
+    /// Fields that access row filters (on a form or record securable) may name, resolved exactly as the forms module does
+    /// (RecordSecurity.Resolve): schema fields, and the record columns as <c>$createdBy</c>, <c>$owner</c>, <c>$orgUnit</c>, <c>$status</c> …
+    /// (FormSchema.SystemFields). Row filters are the administrator's rules, so sensitive fields resolve too.
+    /// </summary>
+    public static (string Sql, FieldKind Kind)? RecordRowField(string name, FormsSchema schema) => RecordSecurity.Resolve(schema, name, allowSensitive: true);
 
-    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, IReadOnlyList<SchemaField> schema, CancellationToken ct)
+    /// <summary>Records that follow the form's permissions: no securable of their own, or one that still inherits.</summary>
+    private const string RecordInherits = "(r.securable_id is null or exists (select 1 from iam.securables rs where rs.id = r.securable_id and rs.inherits))";
+
+    /// <summary>The forms module's limit on ACLs decided one by one (RecordSecurity.UniquePart); beyond it, by the ACL only.</summary>
+    private const int MaxUniqueAcls = 300;
+
+    /// <summary>
+    /// The forms module's read rule (RecordSecurity.Predicate for "view items"), without drafts: records that inherit
+    /// follow the form's row access (all rows or the row filters of the granting assignments), narrowed to the person's
+    /// own records by the «own items» setting for people who do not design the form, plus their own records when they
+    /// may submit; records with unique permissions follow their own ACL, with that ACL's row filters.
+    /// </summary>
+    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, CancellationToken ct)
     {
         var ps = new SqlParams("sf");
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
@@ -229,43 +234,23 @@ public static class FormDatasets
         if (p is null || !p.Active) return Scope.Hidden;
         var eff = await sc.Effective(form.SecurableId, ct);
         var rows = await sc.Rows(form.SecurableId, Perm.ViewItems, ct);
-        var me = ps.Add(p.UserId);
-        var parts = new List<string>();
+        var ctx = await sc.Condition(ct);
+        var dp = new DynamicParameters();
+        var compiler = new ConditionSql(n => RecordRowField(n, schema), ctx, dp, "sff_");
+        var own = $"r.owner_id = {ps.Add(p.UserId)}";
+        var inherit = new List<string>();
         if (rows.Allowed)
         {
-            string container;
-            if (rows.All) container = "true";
-            else
-            {
-                var dp = new DynamicParameters();
-                var compiler = new ConditionSql(n => RecordRowField(n, schema), await sc.Condition(ct), dp, "sff_");
-                container = "(" + string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f))) + ")";
-                ps.Merge(dp);
-            }
+            var container = rows.All ? "true" : "(" + string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f))) + ")";
             var ownOnly = form.Settings?["itemLevel"]?["read"] is JsonValue rv && rv.TryGetValue<string>(out var read) && read == "own" && !eff.Has(Perm.ManageLists);
-            if (ownOnly) container = $"{container} and (r.created_by = {me} or r.owner_id = {me})";
-            parts.Add($"(r.securable_id is null and {container})");
+            inherit.Add(ownOnly ? $"({container} and {own})" : container);
         }
-        else if (eff.Has(Perm.AddItems))
-        {
-            // people who may only submit report on their own submissions («درخواست‌های من»)
-            parts.Add($"(r.securable_id is null and (r.created_by = {me} or r.owner_id = {me}))");
-        }
-        var acls = await sc.ViewAcls(ct);
-        if (acls.Count > 0)
-        {
-            var aclParam = ps.Add(acls.ToArray());
-            parts.Add($"(r.securable_id is not null and exists (select 1 from iam.securables s where s.id = r.securable_id and s.acl_id = any({aclParam})))");
-            if (parts.Count == 1)
-            {
-                // nothing at the form level: the dataset exists for this person only when some record is shared with them
-                var any = await sc.Db.Scalar<bool>("""
-                    select exists (select 1 from forms.records r join iam.securables s on s.id = r.securable_id
-                                   where r.form_id = @form and r.deleted_at is null and s.acl_id = any(@acls))
-                    """, new { form = form.Id, acls = acls.ToArray() }, ct);
-                if (!any) return Scope.Hidden;
-            }
-        }
+        // people who may submit always see their own records («درخواست‌های من»)
+        if (eff.Has(Perm.AddItems)) inherit.Add($"({own})");
+        var parts = new List<string>();
+        if (inherit.Count > 0) parts.Add($"({RecordInherits} and ({string.Join(" or ", inherit)}))");
+        if (await UniqueRecords(sc, form, compiler, ps, ct) is { } unique) parts.Add(unique);
+        ps.Merge(dp);
         if (parts.Count == 0) return Scope.Hidden;
         return new Scope
         {
@@ -274,6 +259,40 @@ public static class FormDatasets
             ViewSensitive = eff.Has(Perm.ViewSensitive),
             CanExport = eff.Has(Perm.ExportData),
         };
+    }
+
+    /// <summary>Records of the form with unique permissions the person reads: per ACL, all of its records or those its
+    /// row filters allow (RecordSecurity.UniquePart); null when none.</summary>
+    private static async Task<string?> UniqueRecords(ScopeContext sc, FormRow form, ConditionSql compiler, SqlParams ps, CancellationToken ct)
+    {
+        var acls = (await sc.Db.Query<Guid>("""
+            select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
+            where r.form_id = @form and r.deleted_at is null and r.status <> 'draft' and not s.inherits
+            """, new { form = form.Id }, ct)).ToList();
+        if (acls.Count == 0) return null;
+        string decided;
+        if (acls.Count > MaxUniqueAcls)
+        {
+            var readable = (await sc.ViewAcls(ct)).Intersect(acls).ToArray();
+            if (readable.Length == 0) return null;
+            decided = $"rs.acl_id = any({ps.Add(readable)})";
+        }
+        else
+        {
+            var all = new List<Guid>();
+            var filtered = new List<string>();
+            foreach (var acl in acls)
+            {
+                var rows = await sc.Rows(acl, Perm.ViewItems, ct);
+                if (!rows.Allowed) continue;
+                if (rows.All) { all.Add(acl); continue; }
+                filtered.Add($"(rs.acl_id = {ps.Add(acl)} and ({string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)))}))");
+            }
+            if (all.Count > 0) filtered.Insert(0, $"rs.acl_id = any({ps.Add(all.ToArray())})");
+            if (filtered.Count == 0) return null;
+            decided = string.Join(" or ", filtered);
+        }
+        return $"(r.securable_id is not null and exists (select 1 from iam.securables rs where rs.id = r.securable_id and not rs.inherits and ({decided})))";
     }
 
     public static Task<IEnumerable<FormRow>> Load(Raval.Core.Data.Db db, CancellationToken ct) => db.Query<FormRow>("""
