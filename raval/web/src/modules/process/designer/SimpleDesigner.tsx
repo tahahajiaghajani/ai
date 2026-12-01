@@ -2,13 +2,13 @@
 // auto-layout by the server; saved as the process's draft and refined in the full designer when needed.
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AutoComplete, Button, Card, Col, Form, Input, Row, Select, Space, Spin, Switch, message } from "antd";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EyeOutlined, PlusOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { BpmnViewerView } from "../bpmn/bpmn";
-import { processApi, useReference } from "../api";
+import { processApi, useReference, type ProcessDetail } from "../api";
 import { AssignmentEditor, DurationInput } from "./editors";
 
 interface Step {
@@ -25,6 +25,7 @@ interface Step {
 export function SimpleDesigner() {
   const { id } = useParams();
   const nav = useNavigate();
+  const qc = useQueryClient();
   const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!) });
   const ref = useReference();
   const [name, setName] = useState<string>();
@@ -62,6 +63,10 @@ export function SimpleDesigner() {
     try {
       const xml = await build();
       await api.put(`/processes/${id}/draft`, { xml });
+      // the designer opens from this cache: it must hold the chain just saved, not the draft it replaced
+      await qc.cancelQueries({ queryKey: ["process", id] });
+      qc.setQueryData<ProcessDetail>(["process", id], (o) => (o ? { ...o, draftXml: xml, draftUpdatedAt: new Date().toISOString() } : o));
+      qc.invalidateQueries({ queryKey: ["process", id] });
       message.success("نمودار در پیش‌نویس فرایند ذخیره شد.");
       nav(`/processes/${id}/design`);
     } catch (e) {

@@ -33,7 +33,8 @@ export function DesignerPage() {
   const { id } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
-  const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!) });
+  // always the server's draft on opening: a page seen moments ago (or the simple designer) may have cached an older one
+  const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!), refetchOnMount: "always" });
   const canvas = useRef<ModelerHandle>(null);
   const [xml, setXml] = useState<string>("");
   const [selected, setSelected] = useState<any>(null);
@@ -47,9 +48,10 @@ export function DesignerPage() {
   const [aiOpen, setAiOpen] = useState(search.get("ai") === "1");
   const [modeler, setModeler] = useState<any>(null);
 
+  // the canvas loads the draft once, after that fetch: importing the cached copy first would show (and publish) a stale diagram
   useEffect(() => {
-    if (proc.data?.draftXml && !xml) setXml(proc.data.draftXml);
-  }, [proc.data, xml]);
+    if (proc.data?.draftXml && !xml && !proc.isFetching) setXml(proc.data.draftXml);
+  }, [proc.data, proc.isFetching, xml]);
   useEffect(() => {
     const t = setTimeout(() => setModeler(canvas.current?.modeler() ?? null), 0);
     return () => clearTimeout(t);
@@ -69,7 +71,7 @@ export function DesignerPage() {
     });
 
   const save = async () => {
-    if (!canvas.current) return;
+    if (!canvas.current || !xml) return;
     setBusy("save");
     try {
       const x = await canvas.current.saveXml();
@@ -87,7 +89,7 @@ export function DesignerPage() {
   };
 
   const lint = async () => {
-    if (!canvas.current) return;
+    if (!canvas.current || !xml) return;
     setBusy("lint");
     try {
       const r = await api.post<{ issues: LintIssue[] }>(`/processes/${id}/lint`, { xml: await canvas.current.saveXml() });
@@ -101,7 +103,7 @@ export function DesignerPage() {
   };
 
   const publish = async () => {
-    if (!canvas.current) return;
+    if (!canvas.current || !xml) return;
     setBusy("publish");
     try {
       const x = await canvas.current.saveXml();
