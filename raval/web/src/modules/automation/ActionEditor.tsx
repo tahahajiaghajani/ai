@@ -1,6 +1,8 @@
 import { Alert, Button, Checkbox, Form, Input, Select, Space, Switch, Typography } from "antd";
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router";
+import { useAuth } from "@/app/auth";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { automationApi, type FieldInfo, type FormBrief, type Mapping, type PrincipalValue, type ProcessBrief, type RuleAction, type TriggerType } from "./api";
 import { OWNER_SOURCES, RECORD_STATUSES, SPECIAL_RECIPIENTS, principalFields, settableFields } from "./model";
@@ -161,6 +163,8 @@ function CreateRecordEditor({ action, set, ctx }: { action: RuleAction; set: (p:
 }
 
 function WebhookEditor({ action, set, ctx }: { action: RuleAction; set: (p: Partial<RuleAction>) => void; ctx: ActionContext }) {
+  // the allow-list is edited in «یکپارچه‌سازی» (in a new tab: the rule being written stays as it is)
+  const { can } = useAuth();
   const headers = Object.entries(action.headers ?? {});
   const setHeaders = (list: [string, string][]) => set({ headers: Object.fromEntries(list) });
   const allFields = action.fields === null || action.fields === undefined;
@@ -168,7 +172,8 @@ function WebhookEditor({ action, set, ctx }: { action: RuleAction; set: (p: Part
   return (
     <Space direction="vertical" style={{ width: "100%" }}>
       {ctx.allowedHosts.length === 0 ? (
-        <Alert type="warning" showIcon message="هیچ میزبانی برای فراخوانی بیرونی مجاز نشده است؛ مدیر یکپارچه‌سازی باید میزبان را در تنظیمات فرایندها بیفزاید." />
+        <Alert type="warning" showIcon message="هیچ میزبانی برای فراخوانی بیرونی مجاز نشده است؛ مدیر یکپارچه‌سازی باید میزبان را در تنظیمات فرایندها بیفزاید."
+          action={can("integrations") ? <Link to="/admin/integrations?tab=process" target="_blank">تنظیمات فرایندها</Link> : undefined} />
       ) : (
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           میزبان‌های مجاز: <span className="ltr">{ctx.allowedHosts.join("، ")}</span>

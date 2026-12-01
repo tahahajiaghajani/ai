@@ -1,7 +1,7 @@
 import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from "react";
 import { Spin } from "antd";
 import {
-  ApartmentOutlined, AuditOutlined, BellOutlined, CalendarOutlined, CloudServerOutlined, DashboardOutlined, LockOutlined,
+  ApartmentOutlined, ApiOutlined, AuditOutlined, BellOutlined, CalendarOutlined, CloudServerOutlined, DashboardOutlined, LockOutlined,
   QuestionCircleOutlined, SafetyCertificateOutlined, TeamOutlined, ThunderboltOutlined, UnorderedListOutlined, UserOutlined, UserSwitchOutlined,
 } from "@ant-design/icons";
 import type { RavalModule } from "@/app/modules";
@@ -16,6 +16,7 @@ const pages = {
   security: lazy(() => import("./pages/Security")),
   notifications: lazy(() => import("./pages/Notifications")),
   calendar: lazy(() => import("./pages/Calendar")),
+  integrations: lazy(() => import("./pages/Integrations")),
   ops: lazy(() => import("./pages/Operations")),
   queue: lazy(() => import("./pages/Queue")),
   resources: lazy(() => import("./pages/Resources")),
@@ -42,6 +43,7 @@ const P = {
   security: ["manage_security", "manage_users", "integrations"],
   notifications: ["manage_system"],
   calendar: ["manage_system"],
+  integrations: ["integrations"],
   ops: ["health", "backups", "retention", "manage_system"],
   queue: ["manage_queue"],
   resources: ["health"],
@@ -60,6 +62,7 @@ export default {
     { key: "admin-security", label: "امنیت و ورود", path: "/admin/security", group: "admin", icon: <LockOutlined />, order: 14, anyPermission: P.security },
     { key: "admin-notifications", label: "اعلان‌ها", path: "/admin/notifications", group: "admin", icon: <BellOutlined />, order: 20, anyPermission: P.notifications },
     { key: "admin-calendar", label: "تقویم کاری", path: "/admin/calendar", group: "admin", icon: <CalendarOutlined />, order: 21, anyPermission: P.calendar },
+    { key: "admin-integrations", label: "یکپارچه‌سازی", path: "/admin/integrations", group: "admin", icon: <ApiOutlined />, order: 22, anyPermission: P.integrations },
     { key: "admin-ops", label: "عملیات و پشتیبان", path: "/admin/ops", group: "admin", icon: <CloudServerOutlined />, order: 30, anyPermission: P.ops },
     { key: "admin-queue", label: "صف کارها", path: "/admin/queue", group: "admin", icon: <UnorderedListOutlined />, order: 31, anyPermission: P.queue },
     { key: "admin-resources", label: "پایش منابع", path: "/admin/resources", group: "admin", icon: <ThunderboltOutlined />, order: 32, anyPermission: P.resources },
@@ -76,6 +79,7 @@ export default {
     { path: "admin/security", element: page(pages.security, P.security) },
     { path: "admin/notifications", element: page(pages.notifications, P.notifications) },
     { path: "admin/calendar", element: page(pages.calendar, P.calendar) },
+    { path: "admin/integrations", element: page(pages.integrations, P.integrations) },
     { path: "admin/ops", element: page(pages.ops, P.ops) },
     { path: "admin/queue", element: page(pages.queue, P.queue) },
     { path: "admin/resources", element: page(pages.resources, P.resources) },
