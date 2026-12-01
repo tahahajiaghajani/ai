@@ -31,4 +31,19 @@ public class PasswordPolicyTests(AdminApp app) : IClassFixture<AdminApp>
         }
         finally { await SignInKit.Security(app, s => s.PasswordMaxAgeDays = 0); }
     }
+
+    [DbFact]
+    public async Task AWrongTwoStepCodeIsCalledOneAndStillCounts()
+    {
+        var id = await app.User("pp_code", password: "Code-Pass-1234");
+        var secret = await SignInKit.EnrolMfa(app, id);
+        var wrong = Totp.Code(secret, DateTime.UtcNow.AddMinutes(30));
+        var r = await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "pp_code", password = "Code-Pass-1234", mfaCode = wrong });
+        Assert.Equal(401, r.Status);
+        Assert.Equal("کد ورود دومرحله‌ای درست نیست.", r.Body.Str("title"));
+        Assert.Equal(1, await app.Db.Scalar<int>("select failed_logins from iam.users where id = @id", new { id }));
+        // a wrong password is still the generic answer
+        var p = await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "pp_code", password = "Wrong-Pass-1234", mfaCode = wrong });
+        Assert.Equal("نام کاربری یا گذرواژه درست نیست.", p.Body.Str("title"));
+    }
 }

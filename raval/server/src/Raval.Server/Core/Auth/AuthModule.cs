@@ -85,13 +85,15 @@ public sealed class AuthModule : IModule
             from iam.users where username = @username and deleted_at is null
             """, new { username }, ct);
 
-        async Task<IResult> Fail(string reason, Guid? uid)
+        // the generic answer hides which part was wrong; once the password was accepted (the first step said so by asking
+        // for the code) a wrong code is called one, so people do not retype a right password
+        async Task<IResult> Fail(string reason, Guid? uid, string message = "نام کاربری یا گذرواژه درست نیست.")
         {
             if (uid is { } id && await CountFailure(db, s, id, ct))
                 await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: ct);
             await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
             await Task.Delay(Random.Shared.Next(200, 600), ct);
-            throw ApiException.Unauthorized("نام کاربری یا گذرواژه درست نیست.");
+            throw ApiException.Unauthorized(message);
         }
 
         if (u is not null && u.LockedUntil > DateTime.UtcNow) throw Locked();
@@ -120,7 +122,8 @@ public sealed class AuthModule : IModule
         if (u.MfaEnabled)
         {
             if (string.IsNullOrWhiteSpace(req.MfaCode)) return Results.Ok(new { status = "mfa_code_required" });
-            if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ct)) return await Fail("bad_mfa_code", u.Id);
+            if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ct))
+                return await Fail("bad_mfa_code", u.Id, "کد ورود دومرحله‌ای درست نیست.");
             mfaPassed = true;
         }
         // the policy's password age (local accounts; Active Directory keeps its own): an older password must be changed
