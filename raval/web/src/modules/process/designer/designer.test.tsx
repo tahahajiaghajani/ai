@@ -2,9 +2,9 @@
 // (bpmn-js needs a real browser's SVG layout). Run: npx vitest run src/modules/process/designer
 import { act, forwardRef, useEffect, useImperativeHandle } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProcessDetail } from "../api";
+import type { LintIssue, ProcessDetail } from "../api";
 import { appQueryClient, button, click, fakeApi, renderRoutes, typeInto, waitFor } from "../testing";
-import { DesignerPage } from "./DesignerPage";
+import { DesignerPage, lintMarkers } from "./DesignerPage";
 import { SimpleDesigner } from "./SimpleDesigner";
 
 // what the stub canvas was given, and a name its one properties-style field (commits on blur) writes into the diagram
@@ -41,6 +41,22 @@ afterEach(() => {
   canvas.name = "";
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
+});
+
+describe("lint markers", () => {
+  it("an element with an error is marked as an error even when it also has warnings", () => {
+    const issues: LintIssue[] = [
+      { severity: "error", code: "no_condition", message: "شرط ندارد", elementId: "Gateway_Amount" },
+      { severity: "warning", code: "no_default", message: "مسیر پیش‌فرض ندارد", elementId: "Gateway_Amount" },
+      { severity: "error", code: "no_assignee", message: "انجام‌دهنده ندارد", elementId: "Activity_Review" },
+      { severity: "warning", code: "no_due", message: "مهلت ندارد", elementId: "Activity_Sign" },
+      { severity: "warning", code: "unused", message: "بدون عنصر" },
+    ];
+    expect(lintMarkers(issues)).toEqual({
+      "raval-lint-error": ["Gateway_Amount", "Activity_Review"],
+      "raval-lint-warning": ["Activity_Sign"],
+    });
+  });
 });
 
 describe("process designer and the simple designer's draft", () => {

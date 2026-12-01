@@ -32,6 +32,13 @@ export function IssueList({ issues, onSelect }: { issues: LintIssue[]; onSelect?
   );
 }
 
+/** Canvas markers of the lint result: one per element, the worst severity (an error with warnings stays red). */
+export function lintMarkers(issues: LintIssue[]): Record<"raval-lint-error" | "raval-lint-warning", string[]> {
+  const errors = new Set(issues.filter((i) => i.severity === "error" && i.elementId).map((i) => i.elementId!));
+  const warnings = new Set(issues.filter((i) => i.severity === "warning" && i.elementId && !errors.has(i.elementId)).map((i) => i.elementId!));
+  return { "raval-lint-error": [...errors], "raval-lint-warning": [...warnings] };
+}
+
 export function DesignerPage() {
   const { id } = useParams();
   const nav = useNavigate();
@@ -77,11 +84,7 @@ export function DesignerPage() {
     return { xml: await canvas.current!.saveXml(), edits: edits.current };
   };
 
-  const mark = (list: LintIssue[]) =>
-    canvas.current?.mark({
-      "raval-lint-error": list.filter((i) => i.severity === "error" && i.elementId).map((i) => i.elementId!),
-      "raval-lint-warning": list.filter((i) => i.severity === "warning" && i.elementId).map((i) => i.elementId!),
-    });
+  const mark = (list: LintIssue[]) => canvas.current?.mark(lintMarkers(list));
 
   const save = async () => {
     if (!canvas.current || !xml) return;
