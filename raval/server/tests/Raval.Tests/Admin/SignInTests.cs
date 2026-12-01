@@ -105,6 +105,37 @@ public class WindowsSignOnTests(AdminApp app) : IClassFixture<AdminApp>
     }
 }
 
+public class IpAllowListTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    [Theory]
+    [InlineData("192.168.10.1/24", "192.168.10.77", true)]   // host bits set: the /24 it names
+    [InlineData("192.168.10.0/24", "192.168.10.77", true)]
+    [InlineData("192.168.10.1/24", "192.168.11.1", false)]
+    [InlineData("10.0.0.5", "10.0.0.5", true)]
+    [InlineData("10.0.0.5", "10.0.0.6", false)]
+    [InlineData("10.20.30.40/8", "10.99.1.1", true)]
+    [InlineData("2001:db8::1/64", "2001:db8::abcd", true)]
+    [InlineData("2001:db8::1/64", "2001:db9::1", false)]
+    [InlineData("192.168.10.0/24", "::ffff:192.168.10.9", true)]
+    public void EntriesMatchTheNetworksTheyName(string entry, string ip, bool allowed) =>
+        Assert.Equal(allowed, PasswordPolicy.IpAllowed(new SecuritySettings { IpAllowList = [entry] }, ip));
+
+    [DbFact]
+    public async Task UnreadableEntriesAreRefusedWhenSaved()
+    {
+        await app.User("ip_admin", admin: true);
+        var admin = await app.Login("ip_admin");
+        var current = await admin.GetJson("/api/admin/settings/security");
+        current["ipAllowList"] = new System.Text.Json.Nodes.JsonArray("10.1.0.0/16", "branch subnet", "10.2.0.0/33");
+        var refused = await admin.Send(HttpMethod.Put, "/api/admin/settings/security", current);
+        Assert.Equal(422, refused.Status);
+        Assert.Contains("branch subnet", refused.Body!["errors"]!["ipAllowList"]![0]!.GetValue<string>());
+        Assert.Empty((await app.Get<SettingsService>().Get<SecuritySettings>()).IpAllowList);
+        current["ipAllowList"] = new System.Text.Json.Nodes.JsonArray("10.1.0.1/16", "10.9.9.9");
+        Assert.Equal(200, (await admin.Send(HttpMethod.Put, "/api/admin/settings/security", current)).Status);
+    }
+}
+
 public class LockoutTests(AdminApp app) : IClassFixture<AdminApp>
 {
     private async Task<int> Login(string username, string password) =>

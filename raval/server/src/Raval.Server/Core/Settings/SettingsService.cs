@@ -81,6 +81,7 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         var incoming = body.Deserialize(t, Json.Options) ?? throw ApiException.BadRequest("تنظیمات خالی است.");
         foreach (var p in SecretProps(t))
             if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue((object)current));
+        if (incoming is IValidatedSettings v && v.Validate() is { Count: > 0 } errors) throw ApiException.Validation(errors);
         var set = typeof(SettingsService).GetMethod(nameof(Set))!.MakeGenericMethod(t);
         await (Task)set.Invoke(this, [incoming, by, ct])!;
     }
@@ -103,6 +104,13 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     }
 }
 
+/// <summary>A settings section that checks what an administrator saves; <see cref="SettingsService.SetFromClient"/>
+/// answers 422 with these errors (field → Persian messages) and stores nothing.</summary>
+public interface IValidatedSettings
+{
+    Dictionary<string, string[]> Validate();
+}
+
 // ------------------------------------------------------------------------------------------------ core sections
 
 [SettingsSection("general", Perm.ManageSystem)]
@@ -118,8 +126,18 @@ public sealed class GeneralSettings
 }
 
 [SettingsSection("security", Perm.ManageSecurity)]
-public sealed class SecuritySettings
+public sealed class SecuritySettings : IValidatedSettings
 {
+    /// <summary>An unreadable allow-list entry would be skipped at sign-in and could shut out every remote administrator.</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        var bad = IpAllowList.Where(e => !Auth.PasswordPolicy.TryParseNetwork(e, out _))
+            .Select(e => $"«{e}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.1.2.3 یا 10.1.0.0/16).").ToArray();
+        if (bad.Length > 0) errors["ipAllowList"] = bad;
+        return errors;
+    }
+
     public int PasswordMinLength { get; set; } = 10;
     public bool PasswordRequireUpper { get; set; } = false;
     public bool PasswordRequireDigit { get; set; } = true;
