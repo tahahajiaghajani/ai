@@ -115,6 +115,22 @@ public class LaunchPlannerTests
     }
 
     [Fact]
+    public void GpuProbedWhileOurModelRanCountsItOnce()
+    {
+        // a 16 GB card; "re-detect GPU" ran while the chat model held most of it
+        var p = Profile("medium", 32_768, 8, new GpuInfo("NVIDIA RTX A4000", "NVIDIA", 16_376, 15_890, "nvidia-smi"));
+        var cold = Plan(ModelRoles.Chat, Chat8B, p, [Cuda(15_890, 16_376), Cpu]);
+        Assert.True(cold.FullOffload);
+        var reprobed = Cuda(15_890 - cold.EstimatedVramMb, 16_376) with { ModelsVramMb = cold.EstimatedVramMb };
+        // the chat model restarts: the memory it just released is free again
+        var again = Plan(ModelRoles.Chat, Chat8B, p, [reprobed, Cpu]);
+        Assert.True(again.FullOffload, string.Join(" | ", again.Warnings));
+        Assert.Equal(cold.ContextPerSlot, again.ContextPerSlot);
+        // another role starting beside it: the running chat model is taken off once, not twice
+        Assert.Equal("cuda", Plan(ModelRoles.Embed, BgeM3, p, [reprobed, Cpu], vramOthers: cold.EstimatedVramMb).Backend);
+    }
+
+    [Fact]
     public void SmallGpuGetsPartOfTheLayers()
     {
         var p = Profile("large", 65_536, 16, new GpuInfo("NVIDIA T400", "NVIDIA", 8_192, 7_500, "nvidia-smi"));
@@ -580,6 +596,50 @@ public class LlamaRuntimeTests : IAsyncLifetime
             await runtime.StopAsync(CancellationToken.None);
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    private LlamaBuild Vulkan(long freeMb) =>
+        new("vulkan", Path.Combine(_dir, "llama", "vulkan", LlamaDevices.ExeName), [new LlamaDevice("Vulkan", 0, "AMD Radeon RX 7600", 8176, freeMb)]);
+
+    [Fact]
+    public async Task GpuRedetectWhileAModelRunsDoesNotCountItsMemoryTwice()
+    {
+        var cpu = _runtime.Builds.Single(b => b.Backend == "cpu");
+        _runtime.SetBuilds([Vulkan(1_500), cpu]);
+        await Ready();
+        var first = _host.Started.Last();
+        Assert.Equal("vulkan", first.Backend);
+        Assert.True(first.FullOffload);
+
+        // «شناسایی دوبارهٔ GPU» while the model runs: the device's free memory now leaves out what the model holds
+        _runtime.TakeProbe([Vulkan(1_500 - first.EstimatedVramMb), cpu]);
+        await _runtime.Restart(ModelRoles.Chat);
+        var again = _host.Started.Last();
+        Assert.NotSame(first, again);
+        Assert.Equal("vulkan", again.Backend);
+        Assert.True(again.FullOffload, string.Join(" | ", again.Warnings));
+    }
+
+    [Fact]
+    public async Task CancelledGpuRedetectKeepsTheDevicesItHad()
+    {
+        if (OperatingSystem.IsWindows()) return; // the stand-in llama-server below is a shell script
+        var dir = Path.Combine(_dir, "llama", "vulkan");
+        Directory.CreateDirectory(dir);
+        var exe = Path.Combine(dir, LlamaDevices.ExeName);
+        await File.WriteAllTextAsync(exe, "#!/bin/sh\nsleep \"$(cat \"$(dirname \"$0\")/delay\" 2>/dev/null || echo 0)\"\n"
+            + "echo 'Available devices:'\necho '  Vulkan0: AMD Radeon RX 7600 (8176 MiB, 7900 MiB free)'\n");
+        File.SetUnixFileMode(exe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        await _runtime.RefreshDevices();
+        Assert.Equal(7900, Assert.Single(_runtime.Builds.Single(b => b.Backend == "vulkan").Devices).FreeMb);
+
+        // the administrator closes the page while the probe runs: that request is cancelled, the GPU is still there
+        await File.WriteAllTextAsync(Path.Combine(dir, "delay"), "3");
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _runtime.RefreshDevices(cts.Token));
+        var vulkan = _runtime.Builds.Single(b => b.Backend == "vulkan");
+        Assert.Null(vulkan.ProbeError);
+        Assert.Equal(7900, Assert.Single(vulkan.Devices).FreeMb);
     }
 
     [Fact]

@@ -59,7 +59,8 @@ internal static class AiAdminEndpoints
                 case "start": await runtime.Start(role); break;
                 case "stop": await runtime.Stop(role); break;
                 case "restart": await runtime.Restart(role); break;
-                case "devices": await runtime.RefreshDevices(ct); break;
+                // not bound to the request: a page closed during the probe must not leave the GPU without devices
+                case "devices": await runtime.RefreshDevices(); break;
                 default: throw ApiException.BadRequest("کار باید start، stop، restart یا devices باشد.");
             }
             await audit.Write(who, "ai.runtime_" + action, "ai_runtime", role ?? "all", new { action, role }, ct: ct);

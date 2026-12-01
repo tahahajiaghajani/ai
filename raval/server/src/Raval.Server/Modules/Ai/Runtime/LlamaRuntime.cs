@@ -203,14 +203,25 @@ internal sealed class LlamaRuntime : BackgroundService
     }
 
     /// <summary>Probes the installed builds for devices (llama-server --list-devices).</summary>
+    /// <remarks>Cancelled (by the caller or because the service stops), it throws and the builds stay as they were: an
+    /// unanswered probe is not a GPU without devices.</remarks>
     public async Task RefreshDevices(CancellationToken ct = default)
     {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopping);
         var found = LlamaDevices.Discover(LlamaDir);
         var probed = new List<LlamaBuild>();
-        foreach (var b in found) probed.Add(await LlamaDevices.Probe(b, ct));
-        _builds = probed;
+        foreach (var b in found) probed.Add(await LlamaDevices.Probe(b, stop.Token));
+        TakeProbe(probed);
         if (probed.Count == 0) _log.LogInformation("llama.cpp runtime not installed under {Dir}", LlamaDir);
         else _log.LogInformation("llama.cpp builds: {Builds}", string.Join(", ", probed.Select(b => $"{b.Backend} ({b.Devices.Count} devices)")));
+    }
+
+    /// <summary>Uses a probe's builds. The free memory it lists leaves out what our running models hold (a re-detect
+    /// while they run): their plans' video memory is noted with the builds so the planner does not count it twice.</summary>
+    internal void TakeProbe(IReadOnlyList<LlamaBuild> probed)
+    {
+        var held = _roles.Where(r => r.State is RoleState.Ready or RoleState.Loading).Sum(r => r.Plan is { Ok: true } p ? p.EstimatedVramMb : 0);
+        _builds = probed.Select(b => b with { ModelsVramMb = b.Devices.Count > 0 ? held : 0 }).ToList();
     }
 
     /// <summary>Tests: use these builds without probing.</summary>
