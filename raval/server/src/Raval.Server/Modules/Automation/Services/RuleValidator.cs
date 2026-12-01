@@ -151,6 +151,7 @@ public sealed partial class RuleValidator(
             Author = author, E = e, Schema = schema, Form = form, Trigger = TriggerDef.Parse(trigger), System = system,
             CanSensitive = canSensitive, FieldAccess = fieldAccess, Existing = existing,
         };
+        TriggerFields(scope);
         var condition = ValidateCondition(input.Condition, scope);
         var actions = await ValidateActions(input.Actions, scope, ct);
 
@@ -207,6 +208,25 @@ public sealed partial class RuleValidator(
                 break;
         }
         return o;
+    }
+
+    /// <summary>
+    /// The fields a trigger watches must be the author's to read, as in conditions: which records a status rule runs
+    /// on tells the from/to values of its field, and an update rule on a hidden field tells when it changed (the
+    /// record's history hides both). A sensitive field may be watched for changes (the history shows them, masked),
+    /// not for its values.
+    /// </summary>
+    private static void TriggerFields(Scope c)
+    {
+        var t = c.Trigger;
+        if (t.Type == TriggerTypes.Status && t.StatusField != "$status" && c.Field(t.StatusField) is { } sf)
+        {
+            if (c.SensitiveForAuthor(sf)) c.E.Add("trigger.field", $"محرک از {Scope.SensitiveLabel(sf)} استفاده می‌کند که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد.");
+            if (c.HiddenForAuthor(sf)) c.E.Add("trigger.field", $"فیلد «{sf.Label}» برای نویسندهٔ قاعده پنهان است و در محرک به کار نمی‌رود.");
+        }
+        if (t.Type == TriggerTypes.Updated)
+            foreach (var f in t.Fields.Select(c.Field).OfType<FieldDef>().Where(c.HiddenForAuthor))
+                c.E.Add("trigger.fields", $"فیلد «{f.Label}» برای نویسندهٔ قاعده پنهان است و در محرک به کار نمی‌رود.");
     }
 
     // ================================================================================== condition

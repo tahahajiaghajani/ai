@@ -195,6 +195,8 @@ public sealed class RuleRunner(
                     return;
                 }
                 ctx = await Context(tx, rule, form, current, row, who, ev, ct);
+                // the event as the identity may know it: not a change of fields hidden from it
+                if (ctx.TriggerHidden(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
                 if (!ctx.Matches(rule.Condition)) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
                 await Internal(tx, ctx, x, ct);
                 // the log committed with the changes: a restarted run knows they are done
@@ -236,13 +238,15 @@ public sealed class RuleRunner(
         string eventKey = "m:dry", description;
         bool? triggerMatched = null;
         Guid? actor = requester.User?.Id;
+        var fromHistory = false;
         if (TriggerTypes.FromHistory(def.Type))
         {
             var h = await db.One<(long Id, string Action)>("select id, action from forms.record_history where record_id = @recordId order by id desc limit 1", new { recordId }, ct);
             eventKey = h.Id > 0 ? "h:" + h.Id : "m:dry";
             var ev0 = await LoadEvent(eventKey, null, ct);
             actor = ev0.ActorId;
-            triggerMatched = h.Id > 0 && TriggerMatch.Matches(def, ev0.HistoryAction ?? "", ev0.WasDraft, row.Status, ev0.Changes);
+            fromHistory = h.Id > 0;
+            triggerMatched = h.Id > 0 ? null : false; // decided below, on the changes as the identity may know them
             description = h.Id > 0 ? "آخرین تغییر ثبت‌شدهٔ رکورد به‌جای رویداد به کار رفت." : "رکورد تاریخچه‌ای ندارد.";
         }
         else if (def.Type == TriggerTypes.Commented)
@@ -270,6 +274,12 @@ public sealed class RuleRunner(
             {
                 var locked = await forms.Record(recordId, tx, lockRow: true, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
                 var ctx = await Context(tx, rule, form, current, locked, who, ev, ct);
+                if (fromHistory)
+                {
+                    // the change as the identity may know it (changes of fields hidden from it are not theirs to see)
+                    triggerMatched = ctx.TriggerHidden(def) is null && TriggerMatch.Matches(def, ev.HistoryAction ?? "", ev.WasDraft, row.Status, ctx.VisibleChanges);
+                    result["triggerMatched"] = triggerMatched;
+                }
                 var met = ctx.Matches(rule.Condition);
                 result["conditionMet"] = met;
                 try

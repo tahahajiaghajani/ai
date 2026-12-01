@@ -4,6 +4,7 @@ using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Forms;
+using Raval.Modules.Automation.Model;
 using Raval.Tests.Bpm;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
@@ -219,5 +220,148 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         // the system administrator may view sensitive values
         var admin = await Rules.TryCreate(w.Admin, Rule(J("""{"field":"items","op":"notEmpty"}"""), new { type = "comment", body = "x" }));
         Assert.True(admin.IsSuccessStatusCode, await admin.Text());
+    }
+
+    // ------------------------------------------------------------------------------------------ triggers on fields the author may not read
+
+    /// <summary>
+    /// Conditions on fields hidden from the author are refused, and so must be a status trigger on such a field (its
+    /// from/to values); record.updated's changed keys must not name it either: {{$changed}} and the run's event list.
+    /// </summary>
+    [DbFact]
+    public async Task TriggersOnFieldsHiddenFromTheAuthorDoNotRevealThem()
+    {
+        var w = await World();
+        var schema = $$$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"ریسک","options":[{"value":"low","label":"کم"},{"value":"medium","label":"متوسط"},{"value":"high","label":"زیاد"}],
+               "access":{"hiddenFor":[{"type":"user","id":"{{{w.DesignerId}}}"}]}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "risk_" + Guid.NewGuid().ToString("N")[..8], schema);
+        // the author does not see the field, nor that it changed
+        var created = await Rules.TryCreate(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "ریسک زیاد",
+            trigger = new { type = "record.status", field = "risk", to = new[] { "high" } },
+            actions = new object[] { new { type = "comment", body = "بررسی ویژه" } },
+        });
+        var changed = await Rules.TryCreate(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "چه تغییر کرد",
+            trigger = new { type = "record.updated" },
+            actions = new object[] { new { type = "comment", body = "تغییر: {{$changed}}" } },
+        });
+        Assert.True(changed.IsSuccessStatusCode, await changed.Text());
+        var changedRule = Guid.Parse(JsonNode.Parse(await changed.Text())!["id"]!.GetValue<string>());
+        var watching = await Rules.TryCreate(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "پایش ریسک",
+            trigger = new { type = "record.updated", fields = new[] { "risk" } },
+            actions = new object[] { new { type = "comment", body = "ریسک تغییر کرد" } },
+        });
+
+        var a = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", risk = "low" });
+        var b = await AutomationWorld.Record(w.Clerk, form, new { customer = "ب", risk = "low" });
+        await AutomationWorld.Update(w.Clerk, form, a, new { risk = "high" });
+        await AutomationWorld.Update(w.Clerk, form, b, new { risk = "medium" });
+        await app.Automate();
+
+        var view = await w.Designer.GetJson($"/api/forms/{form}/records/{a}");
+        Assert.Equal("hidden", Str(view["fieldAccess"]!["risk"]));
+        Assert.Null(view["record"]!["data"]!["risk"]);
+        var history = (await w.Designer.GetJson($"/api/forms/{form}/records/{a}/history")).AsArray();
+        Assert.DoesNotContain(history, h => h!["changes"]!.AsObject().ContainsKey("risk")); // the forms module hides even the change
+
+        var leaks = new List<string>();
+        if (created.IsSuccessStatusCode)
+        {
+            var rule = Guid.Parse(JsonNode.Parse(await created.Text())!["id"]!.GetValue<string>());
+            var log = (await w.Designer.GetJson($"/api/automation/runs?ruleId={rule}"))["items"]!.AsArray();
+            leaks.Add($"status rule on the hidden field was accepted; the author's run log lists only records whose hidden «risk» became high: [{string.Join(", ", log.Select(i => Str(i!["recordId"]) == a.ToString() ? "A" : Str(i!["recordId"]) == b.ToString() ? "B" : "?"))}]");
+        }
+        if (watching.IsSuccessStatusCode) leaks.Add("an update rule watching the hidden field was accepted");
+        var bodies = (await w.Designer.GetJson($"/api/forms/{form}/records/{a}/comments")).AsArray().Select(c => Str(c!["body"])).ToList();
+        if (bodies.Any(x => x.Contains("ریسک"))) leaks.Add("{{$changed}} names the hidden field in a comment every reader sees: " + string.Join(" | ", bodies));
+        var events = (await w.Designer.GetJson($"/api/automation/runs?ruleId={changedRule}&recordId={a}"))["items"]!.AsArray()
+            .Select(i => i!["event"]?["fields"]?.ToJsonString() ?? "").ToList();
+        if (events.Any(e => e.Contains("risk"))) leaks.Add("the run log's event lists the hidden key: " + string.Join(" | ", events));
+        Assert.True(leaks.Count == 0, string.Join("\n", leaks));
+
+        Assert.Contains("trigger.field: فیلد «ریسک» برای نویسندهٔ قاعده پنهان است", await Refusal(created));
+        Assert.Contains("trigger.fields: فیلد «ریسک» برای نویسندهٔ قاعده پنهان است", await Refusal(watching));
+        // an update the author cannot see does not run the rule (the history shows it with no change at all)
+        var unseen = await app.Runs(changedRule);
+        Assert.Equal(2, unseen.Count);
+        Assert.All(unseen, r => Assert.Equal(SkipCodes.NoAccess, r.SkipCode));
+        // the administrator sees the field: their log lists it
+        var adminEvents = (await w.Admin.GetJson($"/api/automation/runs?ruleId={changedRule}&recordId={a}"))["items"]!.AsArray();
+        Assert.Contains("risk", Assert.Single(adminEvents)!["event"]!["fields"]!.ToJsonString());
+
+        // a change the author may see runs the rule; {{$changed}} names only what they may know
+        await AutomationWorld.Update(w.Clerk, form, a, new { risk = "low", note = "یادداشت" });
+        await app.Automate();
+        var ok = (await app.Runs(changedRule)).Where(r => r.Status == "ok").ToList();
+        Assert.Single(ok);
+        var comment = (await w.Manager.GetJson($"/api/forms/{form}/records/{a}/comments")).AsArray().Select(c => Str(c!["body"])).Single();
+        Assert.Equal("تغییر: یادداشت", comment);
+        // a dry run on that record by the author: the latest change is known to them (note changed)
+        var dry = await w.Designer.PostJson("/api/automation/dry-run", new { ruleId = changedRule, recordId = a });
+        Assert.True(dry["triggerMatched"]!.GetValue<bool>());
+    }
+
+    /// <summary>A field hidden from the author after the rule was saved: a status trigger on it no longer runs (the runs
+    /// say why), and a dry run on a record whose last change only touched it does not say the trigger matched.</summary>
+    [DbFact]
+    public async Task ATriggerFieldHiddenFromTheAuthorLaterStopsTheRule()
+    {
+        var w = await World();
+        const string v1 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"ریسک","options":[{"value":"low","label":"کم"},{"value":"high","label":"زیاد"}]},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var v2 = $$$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"ریسک","options":[{"value":"low","label":"کم"},{"value":"high","label":"زیاد"}],
+               "access":{"hiddenFor":[{"type":"user","id":"{{{w.DesignerId}}}"}]}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "riskl_" + Guid.NewGuid().ToString("N")[..8], v1);
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "ریسک زیاد",
+            trigger = new { type = "record.status", field = "risk", to = new[] { "high" } },
+            actions = new object[] { new { type = "comment", body = "بررسی ویژه" } },
+        });
+        var any = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "هر تغییر",
+            trigger = new { type = "record.updated" },
+            actions = new object[] { new { type = "comment", body = "تغییر کرد" } },
+        });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(v2), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "ریسک پنهان شد" });
+
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", risk = "low" });
+        await AutomationWorld.Update(w.Clerk, form, rec, new { risk = "high" });
+        await app.Automate();
+        var run = Assert.Single(await app.Runs(rule));
+        Assert.Equal(SkipCodes.NoAccess, run.SkipCode);
+        Assert.Contains("«ریسک»", run.Error);
+        Assert.Equal(SkipCodes.NoAccess, Assert.Single(await app.Runs(any)).SkipCode);
+        Assert.Equal(0, await app.Count("select count(*) from forms.record_comments where record_id = @rec", new { rec }));
+
+        // the dry run of the update rule as the author: the latest change touched only the hidden field
+        var dry = await w.Designer.PostJson("/api/automation/dry-run", new { ruleId = any, recordId = rec });
+        Assert.False(dry["triggerMatched"]!.GetValue<bool>());
+        Assert.False(dry["wouldRun"]!.GetValue<bool>());
     }
 }

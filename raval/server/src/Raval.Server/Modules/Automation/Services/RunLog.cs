@@ -73,7 +73,7 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
 
     private const string RunSelect = $"""
         select {RunRow.Columns}, rl.name as rule_name, f.title as form_title, r.number as record_number, r.title as record_title,
-               (r.deleted_at is not null) as record_deleted, u.display_name as actor_name
+               (r.deleted_at is not null) as record_deleted, r.form_version as record_form_version, u.display_name as actor_name
         from auto.runs ru
         join auto.rules rl on rl.id = ru.rule_id
         join forms.records r on r.id = ru.record_id
@@ -107,7 +107,8 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
             where {where} and {visible}
             """, args, ct);
         var items = await db.Rows($"{RunSelect} where {where} and {visible} order by ru.created_at desc, ru.id desc limit @limit offset @offset", args, ct);
-        foreach (var item in items) await Present(who, item, ct);
+        var hidden = new Dictionary<(Guid, int), HashSet<string>>();
+        foreach (var item in items) await Present(who, item, ct, hidden);
         return new JsonObject { ["items"] = new JsonArray(items.Select(x => (JsonNode?)x).ToArray()), ["total"] = total, ["page"] = page, ["pageSize"] = size };
     }
 
@@ -121,7 +122,7 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
         var visible = await Visibility(who, await FormsOf(rules, ct), args, ct);
         args.Add("runId", runId);
         var row = await db.Row($"{RunSelect} where ru.id = @runId and {visible}", args, ct) ?? throw ApiException.NotFound("اجرا پیدا نشد.");
-        await Present(who, row, ct);
+        await Present(who, row, ct, []);
         return row;
     }
 
@@ -150,15 +151,24 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
                 item["actions"] = new JsonArray((item["actions"] as JsonArray ?? []).OfType<JsonObject>()
                     .Where(a => Js.Str(a, "recordId") == recordId.ToString()).Select(a => (JsonNode?)a.DeepClone()).ToArray());
             }
-            await Present(who, item, ct);
+            await Present(who, item, ct, []);
         }
         return items;
     }
 
-    /// <summary>Trigger label, and records created elsewhere named only when the person may read them.</summary>
-    private async Task Present(UserContext who, JsonObject item, CancellationToken ct)
+    /// <summary>Trigger label, the event's changed fields the person may know of, and records created elsewhere named
+    /// only when the person may read them.</summary>
+    private async Task Present(UserContext who, JsonObject item, CancellationToken ct, Dictionary<(Guid, int), HashSet<string>> hiddenCache)
     {
         if (Js.Str(item, "trigger") is { } t) item["triggerLabel"] = TriggerTypes.Labels.GetValueOrDefault(t, t);
+        // the record's history leaves out changes of fields hidden from the person: so does the event of a run
+        if (item["event"] is JsonObject ev && ev["fields"] is JsonArray changed && changed.Count > 0 && Guid.TryParse(Js.Str(item, "formId"), out var fid))
+        {
+            var hidden = await HiddenFields(who, fid, Js.Int(item, "recordFormVersion"), hiddenCache, ct);
+            if (hidden.Count > 0)
+                ev["fields"] = new JsonArray(changed.Where(k => !hidden.Contains(Js.Text(k) ?? "")).Select(k => k?.DeepClone()).ToArray());
+        }
+        item.Remove("recordFormVersion");
         if (item["actions"] is not JsonArray actions) return;
         foreach (var a in actions.OfType<JsonObject>())
         {
@@ -176,6 +186,21 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
                 a.Remove("formId");
             }
         }
+    }
+
+    /// <summary>Fields hidden from the person on a record of this form version (its rules and the current version's).</summary>
+    private async Task<HashSet<string>> HiddenFields(UserContext who, Guid formId, int? version, Dictionary<(Guid, int), HashSet<string>> cache, CancellationToken ct)
+    {
+        if (cache.TryGetValue((formId, version ?? 0), out var hit)) return hit;
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (await forms.Form(formId, ct) is { } form && form.CurrentVersion is not null)
+        {
+            var current = await forms.Current(form, ct);
+            var schema = version is { } v ? await forms.Version(formId, v, ct) ?? current : current;
+            foreach (var (key, access) in await forms.FieldAccess(who, schema, current, ct))
+                if (access == "hidden") result.Add(key);
+        }
+        return cache[(formId, version ?? 0)] = result;
     }
 
     /// <summary>Per rule over the last 30 days, counted over readable records only: last run, failures (7 days), runs (24 hours).</summary>

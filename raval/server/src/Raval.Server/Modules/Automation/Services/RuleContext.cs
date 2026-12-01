@@ -71,7 +71,41 @@ public sealed partial class RuleContext
     /// <summary>A field the identity may not read: hidden for it, or sensitive without ViewSensitive.</summary>
     public bool Invisible(FieldDef f) => (Sensitive(f.Key) && !CanViewSensitive) || FieldAccess.GetValueOrDefault(f.Key) == "hidden";
 
-    public IReadOnlyList<string> ChangedKeys => Changes?.Select(x => x.Key).ToList() ?? [];
+    /// <summary>Whether the identity may know that a field changed: not hidden from it (the record's history leaves such
+    /// changes out; a sensitive field's change shows there, its values masked).</summary>
+    public bool ChangeVisible(string key) => key == "$status" || FieldAccess.GetValueOrDefault(key) != "hidden";
+
+    /// <summary>Keys of the event's changes the identity may know of.</summary>
+    public IReadOnlyList<string> ChangedKeys => Changes?.Select(x => x.Key).Where(ChangeVisible).ToList() ?? [];
+
+    /// <summary>The event's changes the identity may know of.</summary>
+    public JsonObject? VisibleChanges => Changes is null ? null
+        : new JsonObject(Changes.Where(x => ChangeVisible(x.Key)).Select(x => KeyValuePair.Create(x.Key, x.Value?.DeepClone())));
+
+    /// <summary>
+    /// Why the event cannot be the identity's business (null: it can): a status trigger on a field it may not read (its
+    /// from/to values would tell them), or an update whose changes that the trigger watches are all of fields hidden
+    /// from it. Rules are refused such triggers when saved; this covers fields hidden or made sensitive since.
+    /// </summary>
+    public string? TriggerHidden(TriggerDef t)
+    {
+        switch (t.Type)
+        {
+            case TriggerTypes.Status when t.StatusField != "$status":
+                return Field(t.StatusField) is { } f && Invisible(f)
+                    ? $"محرک قاعده روی فیلد «{f.Label}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ کاری انجام نشد."
+                    : null;
+            case TriggerTypes.Updated:
+            {
+                var keys = Changes?.Select(x => x.Key).Where(k => k != "$status" && (t.Fields.Count == 0 || t.Fields.Contains(k))).ToList() ?? [];
+                return keys.Count > 0 && !keys.Any(ChangeVisible)
+                    ? "رکورد فقط در فیلدهایی تغییر کرد که نویسندهٔ قاعده اجازهٔ دیدن آن‌ها را ندارد؛ کاری انجام نشد."
+                    : null;
+            }
+            default:
+                return null;
+        }
+    }
 
     // ------------------------------------------------------------------------------------------ raw values
 
@@ -284,7 +318,8 @@ public sealed partial class RuleContext
             "$today" => Jalali.Format(DateTime.UtcNow, persianDigits: true),
             "$now" => Jalali.Format(DateTime.UtcNow, withTime: true, persianDigits: true),
             "$comment" => CommentBody is { Length: > 500 } c ? c[..500] + "…" : CommentBody ?? "",
-            "$changed" => string.Join("، ", ChangedKeys.Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
+            // a text people read: fields hidden from anyone are left out, as their values are
+            "$changed" => string.Join("، ", ChangedKeys.Where(k => k == "$status" || !HiddenForSome(k)).Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
             _ => Display(p, Data[p]),
         };
     }
