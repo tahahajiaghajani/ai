@@ -136,7 +136,7 @@ function Builder({ initial }: { initial: Rule }) {
                   </Col>
                   <Col xs={24} md={12}>
                     <Form.Item label="فرم" extra={isNew ? "قاعدهٔ «همهٔ فرم‌ها» فقط فیلدهای سیستمی را می‌شناسد." : "فرم قاعده پس از ساخت تغییر نمی‌کند."}>
-                      <Select disabled={!isNew} value={rule.formId ?? ""} onChange={(v) => set({ formId: v || null, trigger: defaultTrigger(rule.trigger.type), condition: null, actions: [] })}
+                      <Select disabled={!isNew} value={rule.formId ?? ""} onChange={(v) => set({ formId: v || null, trigger: defaultTrigger(rule.trigger.type), condition: null, conditionText: null, actions: [] })}
                         options={[{ value: "", label: "همهٔ فرم‌های این فضای کاری" },
                           ...(forms.data ?? []).filter((f) => f.currentVersion).map((f) => ({ value: f.id, label: f.title }))]} />
                     </Form.Item>
