@@ -2,13 +2,14 @@
 // auto-layout by the server; saved as the process's draft and refined in the full designer when needed.
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AutoComplete, Button, Card, Col, Form, Input, Row, Select, Space, Spin, Switch, message } from "antd";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EyeOutlined, PlusOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "../bpmn/bpmn";
-import { processApi, useReference } from "../api";
+import { processApi, useReference, type ProcessDetail } from "../api";
 import { AssignmentEditor, DurationInput } from "./editors";
 
 interface Step {
@@ -22,15 +23,20 @@ interface Step {
   defaultFieldState?: string;
 }
 
+/** Approval steps show the requester's form read-only unless the designer says otherwise (the select shows this value). */
+const READONLY = "readonly";
+const newStep = (name: string, extra: Partial<Step> = {}): Step => ({ name, due: "P1D", defaultFieldState: READONLY, ...extra });
+
 export function SimpleDesigner() {
   const { id } = useParams();
   const nav = useNavigate();
+  const qc = useQueryClient();
   const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!) });
   const ref = useReference();
   const [name, setName] = useState<string>();
   const [startForm, setStartForm] = useState<string>();
   const [due, setDue] = useState<string>();
-  const [steps, setSteps] = useState<Step[]>([{ name: "تأیید مدیر مستقیم", assignment: { rule: "initiatorManager" }, due: "P1D" }]);
+  const [steps, setSteps] = useState<Step[]>([newStep("تأیید مدیر مستقیم", { assignment: { rule: "initiatorManager" } })]);
   const [preview, setPreview] = useState<string>();
   const [busy, setBusy] = useState(false);
 
@@ -47,7 +53,7 @@ export function SimpleDesigner() {
   const build = async () => {
     const r = await api.post<{ xml: string }>("/processes/simple", {
       name: name ?? p.name, key: p.key, due, startForm: startForm ? { key: startForm } : undefined,
-      steps: steps.map((s) => ({ ...s, form: startForm ? { key: startForm } : undefined })),
+      steps: steps.map((s) => ({ ...s, defaultFieldState: s.defaultFieldState ?? READONLY, form: startForm ? { key: startForm } : undefined })),
     });
     return r.xml;
   };
@@ -62,6 +68,10 @@ export function SimpleDesigner() {
     try {
       const xml = await build();
       await api.put(`/processes/${id}/draft`, { xml });
+      // the designer opens from this cache: it must hold the chain just saved, not the draft it replaced
+      await qc.cancelQueries({ queryKey: ["process", id] });
+      qc.setQueryData<ProcessDetail>(["process", id], (o) => (o ? { ...o, draftXml: xml, draftUpdatedAt: new Date().toISOString() } : o));
+      qc.invalidateQueries({ queryKey: ["process", id] });
       message.success("نمودار در پیش‌نویس فرایند ذخیره شد.");
       nav(`/processes/${id}/design`);
     } catch (e) {
@@ -95,7 +105,7 @@ export function SimpleDesigner() {
             </Form>
           </Card>
           {steps.map((s, i) => (
-            <Card key={i} size="small" style={{ marginTop: 12 }} title={`مرحلهٔ ${i + 1}`}
+            <Card key={i} size="small" style={{ marginTop: 12 }} title={`مرحلهٔ ${faNum(i + 1)}`}
               extra={
                 <Space>
                   <Button size="small" icon={<ArrowUpOutlined />} disabled={i === 0} onClick={() => move(i, -1)} />
@@ -124,7 +134,7 @@ export function SimpleDesigner() {
                 <Row gutter={8}>
                   <Col span={12}>
                     <Form.Item label="فیلدهای فرم در این مرحله">
-                      <Select value={s.defaultFieldState ?? "readonly"} onChange={(defaultFieldState) => setStep(i, { defaultFieldState })}
+                      <Select value={s.defaultFieldState ?? READONLY} onChange={(defaultFieldState) => setStep(i, { defaultFieldState })}
                         options={[{ value: "readonly", label: "فقط خواندنی" }, { value: "editable", label: "قابل ویرایش" }]} />
                     </Form.Item>
                   </Col>
@@ -133,7 +143,7 @@ export function SimpleDesigner() {
               </Form>
             </Card>
           ))}
-          <Button icon={<PlusOutlined />} block style={{ marginTop: 12 }} onClick={() => setSteps([...steps, { name: "تأیید", due: "P1D" }])}>مرحلهٔ تازه</Button>
+          <Button icon={<PlusOutlined />} block style={{ marginTop: 12 }} onClick={() => setSteps([...steps, newStep("تأیید")])}>مرحلهٔ تازه</Button>
         </Col>
         <Col xs={24} lg={12}>
           <Card size="small" title="پیش‌نمایش نمودار">

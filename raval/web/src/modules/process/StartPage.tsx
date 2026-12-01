@@ -7,7 +7,8 @@ import { PlayCircleOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
-import type { FieldStates, FormSchema } from "@/components/forms/schema";
+import { flattenFields, type FieldStates, type FormSchema } from "@/components/forms/schema";
+import { CaseNumber } from "./shared";
 
 interface StartInfo {
   id: string;
@@ -18,6 +19,27 @@ interface StartInfo {
   canStart: boolean;
   businessKey?: string | null;
   form: null | { formId?: string; formKey: string; version?: number; schema?: FormSchema | null; fieldStates?: FieldStates | null; available: boolean };
+}
+
+/**
+ * The title of a start-form draft in «پیش‌نویس‌ها»: the process name and the first thing the person chose or wrote, in the
+ * form's order — the label of a chosen option (its value is a key such as "annual") or typed text.
+ */
+export function draftTitle(processName: string, schema: FormSchema | null, data: Record<string, any>): string {
+  const text = (schema ? firstAnswer(schema, data) : Object.values(data).find((v): v is string => typeof v === "string" && !!v.trim()))?.trim();
+  return text ? `${processName} — ${text.slice(0, 60)}` : processName;
+}
+
+function firstAnswer(schema: FormSchema, data: Record<string, any>): string | undefined {
+  for (const f of flattenFields(schema.components ?? [])) {
+    const v = data[f.key];
+    if (typeof v !== "string" || !v.trim()) continue;
+    if (f.type === "select" || f.type === "radio") {
+      const label = f.options?.find((o) => o.value === v)?.label;
+      if (label) return label;
+    } else if (f.type === "text" || f.type === "textarea") return v;
+  }
+  return undefined;
 }
 
 export function StartPage() {
@@ -57,15 +79,10 @@ export function StartPage() {
   const p = info.data;
   const formMissing = !!f && !f.available;
 
-  const titleOf = () => {
-    const firstText = Object.values(data).find((v) => typeof v === "string" && v.trim().length > 0) as string | undefined;
-    return firstText ? `${p.name} — ${firstText.slice(0, 60)}` : p.name;
-  };
-
   const saveDraft = async () => {
     setBusy("draft");
     try {
-      const body = { processId: p.id, title: titleOf(), data: { ...data, ...(businessKey ? { __businessKey: businessKey } : {}) } };
+      const body = { processId: p.id, title: draftTitle(p.name, schema, data), data: { ...data, ...(businessKey ? { __businessKey: businessKey } : {}) } };
       if (draftId) await api.put(`/kartable/drafts/${draftId}`, body);
       else {
         const r = await api.post<{ id: string }>("/kartable/drafts", body);
@@ -94,7 +111,7 @@ export function StartPage() {
       });
       qc.invalidateQueries({ queryKey: ["kartable"] });
       qc.invalidateQueries({ queryKey: ["instances"] });
-      message.success(`پروندهٔ ${r.number ?? ""} آغاز شد.`);
+      message.success(r.number ? <>پروندهٔ <CaseNumber value={r.number} /> آغاز شد.</> : "پرونده آغاز شد.");
       nav(r.taskId ? `/tasks/${r.taskId}` : `/instances/${r.instanceId}`, { replace: true });
     } catch (e) {
       if (e instanceof ApiError && e.errors) setErrors(Object.fromEntries(Object.entries(e.errors).map(([k, v]) => [k, v.join(" ")])));

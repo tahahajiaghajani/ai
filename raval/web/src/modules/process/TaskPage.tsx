@@ -13,8 +13,9 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
 import { useKartableLive, type Outcome, type TaskDetail } from "./api";
-import { AttachmentList, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
 
 type Dialog = null | "forward" | "cc" | "delegate" | "return" | "info" | "reassign" | "comment" | { outcome: Outcome };
 
@@ -108,7 +109,7 @@ export function TaskPage() {
     <div className="page">
       <PageHeader
         title={<>{t.name} <TaskStatusTag status={t.status} /> {t.kind !== "user" && <Tag>{TASK_KIND[t.kind] ?? t.kind}</Tag>}</>}
-        subtitle={<a onClick={() => nav(`/instances/${d.instance.id}`)}>{d.instance.process.name} · پروندهٔ <span className="num">{d.instance.number}</span>{d.instance.title && d.instance.title !== d.instance.process.name ? ` · ${d.instance.title}` : ""}</a>}
+        subtitle={<a onClick={() => nav(`/instances/${d.instance.id}`)}>{d.instance.process.name} · پروندهٔ <CaseNumber value={d.instance.number} />{d.instance.title && d.instance.title !== d.instance.process.name ? ` · ${d.instance.title}` : ""}</a>}
         actions={
           <>
             {d.actions.claim && <Button type="primary" loading={busy} onClick={() => run(() => api.post(`/tasks/${id}/claim`), "کار برداشته شد.")}>برداشتن کار</Button>}
@@ -172,13 +173,13 @@ export function TaskPage() {
         <Col xs={24} lg={8}>
           <Card size="small" title="مشخصات">
             <Descriptions column={1} size="small" items={[
-              { key: "s", label: "پرونده", children: <><StatusTag status={d.instance.status} /> <span className="num">{d.instance.number}</span></> },
+              { key: "s", label: "پرونده", children: <><StatusTag status={d.instance.status} /> <CaseNumber value={d.instance.number} /></> },
               { key: "a", label: "انجام‌دهنده", children: t.names?.assignee ?? (t.candidates.length ? t.candidates.map((c) => <Tag key={c.type + c.id}>{c.name}</Tag>) : "—") },
               ...(t.names?.delegatedFrom ? [{ key: "df", label: "به جانشینی از", children: t.names.delegatedFrom }] : []),
               { key: "d", label: "مهلت", children: t.dueAt ? <><DateText value={t.dueAt} /> <SlaTag status={t.slaStatus} /></> : "—" },
               { key: "c", label: "رسیدن", children: <DateText value={t.createdAt} /> },
               { key: "i", label: "آغازگر", children: t.names?.initiator ?? "—" },
-              ...(t.completedAt ? [{ key: "done", label: "انجام", children: <>{t.names?.completedBy}{t.names?.onBehalfOf && ` (به جانشینی از ${t.names.onBehalfOf})`} · <DateText value={t.completedAt} /> {t.outcome && <Tag>{t.outcome}</Tag>}</> }] : []),
+              ...(t.completedAt ? [{ key: "done", label: "انجام", children: <>{t.names?.completedBy}{t.names?.onBehalfOf && ` (به جانشینی از ${t.names.onBehalfOf})`} · <DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} outcomes={t.outcomes} /></> }] : []),
             ]} />
           </Card>
           <Card size="small" style={{ marginTop: 12 }}>
@@ -195,7 +196,7 @@ export function TaskPage() {
                   ),
                 },
                 {
-                  key: "files", label: `فایل‌ها (${d.attachments.length})`, children: (
+                  key: "files", label: `فایل‌ها (${faNum(d.attachments.length)})`, children: (
                     <AttachmentList items={d.attachments} canAttach={d.actions.attach}
                       onAttach={async (blobIds) => { await api.post(`/tasks/${id}/attachments`, { blobIds }); refresh(); }} />
                   ),
@@ -264,7 +265,7 @@ function PrincipalDialog({ open, title, types, multiple, noteLabel, onCancel, on
           <span className="muted" style={{ fontSize: 12 }}>پیشنهاد (بار کاری و سرعت): </span>
           {suggest.data!.items.slice(0, 5).map((s: any) => (
             <Tag key={s.userId} style={{ cursor: "pointer" }} onClick={() => setValue([{ type: "user", id: s.userId, name: s.name }])}>
-              {s.name} · {s.openTasks} کار باز
+              {s.name} · {faNum(s.openTasks)} کار باز
             </Tag>
           ))}
         </div>

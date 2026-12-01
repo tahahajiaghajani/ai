@@ -6,7 +6,7 @@ import { api, type Paged } from "@/app/api";
 import { faNum } from "@/lib/persian";
 import { useKartableLive, type KartableCounts, type TaskListItem } from "./api";
 import { StartMenu } from "./KartablePage";
-import { DateText, SlaTag } from "./shared";
+import { CaseNumber, DateText, SlaTag } from "./shared";
 
 export function MyTasksWidget() {
   const nav = useNavigate();
@@ -40,7 +40,7 @@ export function MyTasksWidget() {
           <List.Item style={{ cursor: "pointer" }} onClick={() => nav(`/tasks/${t.id}`)}>
             <List.Item.Meta
               title={<>{!t.claimedAt && <Badge status="processing" style={{ marginInlineEnd: 6 }} />}{t.name}</>}
-              description={<>{t.processName} · <span className="num">{t.number}</span>{t.title && t.title !== t.processName ? ` · ${t.title}` : ""}</>}
+              description={<>{t.processName} · <CaseNumber value={t.number} />{t.title && t.title !== t.processName ? ` · ${t.title}` : ""}</>}
             />
             {t.dueAt ? <SlaTag status={t.slaStatus} dueAt={t.dueAt} /> : <DateText value={t.createdAt} withTime={false} />}
           </List.Item>

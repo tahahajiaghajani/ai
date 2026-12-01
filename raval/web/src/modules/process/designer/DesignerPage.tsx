@@ -6,10 +6,13 @@ import { Alert, Badge, Button, Dropdown, Input, List, Modal, Space, Spin, Tag, T
 import { CheckCircleOutlined, CloudUploadOutlined, DownloadOutlined, ExperimentOutlined, MoreOutlined, RedoOutlined, SaveOutlined, UndoOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { faNum } from "@/lib/persian";
 import { BpmnModelerView, type ModelerHandle } from "../bpmn/bpmn";
 import { processApi, type LintIssue } from "../api";
+import { useUnsavedChanges } from "../shared";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { FieldStateMatrix } from "./FieldStateMatrix";
+import { flushPendingEdits } from "./editors";
 
 export function IssueList({ issues, onSelect }: { issues: LintIssue[]; onSelect?: (id: string) => void }) {
   if (issues.length === 0) return <Alert type="success" showIcon title="ایرادی پیدا نشد." />;
@@ -29,11 +32,19 @@ export function IssueList({ issues, onSelect }: { issues: LintIssue[]; onSelect?
   );
 }
 
+/** Canvas markers of the lint result: one per element, the worst severity (an error with warnings stays red). */
+export function lintMarkers(issues: LintIssue[]): Record<"raval-lint-error" | "raval-lint-warning", string[]> {
+  const errors = new Set(issues.filter((i) => i.severity === "error" && i.elementId).map((i) => i.elementId!));
+  const warnings = new Set(issues.filter((i) => i.severity === "warning" && i.elementId && !errors.has(i.elementId)).map((i) => i.elementId!));
+  return { "raval-lint-error": [...errors], "raval-lint-warning": [...warnings] };
+}
+
 export function DesignerPage() {
   const { id } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
-  const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!) });
+  // always the server's draft on opening: a page seen moments ago (or the simple designer) may have cached an older one
+  const proc = useQuery({ queryKey: ["process", id], queryFn: () => processApi.get(id!), refetchOnMount: "always" });
   const canvas = useRef<ModelerHandle>(null);
   const [xml, setXml] = useState<string>("");
   const [selected, setSelected] = useState<any>(null);
@@ -46,37 +57,44 @@ export function DesignerPage() {
   const [search] = useSearchParams();
   const [aiOpen, setAiOpen] = useState(search.get("ai") === "1");
   const [modeler, setModeler] = useState<any>(null);
+  useUnsavedChanges(dirty);
 
+  // the canvas loads the draft once, after that fetch: importing the cached copy first would show (and publish) a stale diagram
   useEffect(() => {
-    if (proc.data?.draftXml && !xml) setXml(proc.data.draftXml);
-  }, [proc.data, xml]);
+    if (proc.data?.draftXml && !xml && !proc.isFetching) setXml(proc.data.draftXml);
+  }, [proc.data, proc.isFetching, xml]);
   useEffect(() => {
     const t = setTimeout(() => setModeler(canvas.current?.modeler() ?? null), 0);
     return () => clearTimeout(t);
   }, [xml]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save(); }
+      // e.code: the same key on the Persian layout (where e.key is «س»)
+      if ((e.ctrlKey || e.metaKey) && (e.code === "KeyS" || e.key.toLowerCase() === "s")) { e.preventDefault(); save(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const mark = (list: LintIssue[]) =>
-    canvas.current?.mark({
-      "raval-lint-error": list.filter((i) => i.severity === "error" && i.elementId).map((i) => i.elementId!),
-      "raval-lint-warning": list.filter((i) => i.severity === "warning" && i.elementId).map((i) => i.elementId!),
-    });
+  // edits made on the canvas so far: «ذخیره نشده» clears only if nothing changed while a save was on its way
+  const edits = useRef(0);
+  /** The diagram as it stands, with the text still being typed in a field committed first (Ctrl+S keeps the focus there). */
+  const snapshot = async () => {
+    flushPendingEdits();
+    return { xml: await canvas.current!.saveXml(), edits: edits.current };
+  };
+
+  const mark = (list: LintIssue[]) => canvas.current?.mark(lintMarkers(list));
 
   const save = async () => {
-    if (!canvas.current) return;
+    if (!canvas.current || !xml) return;
     setBusy("save");
     try {
-      const x = await canvas.current.saveXml();
-      const r = await api.put<{ issues: LintIssue[]; canPublish: boolean }>(`/processes/${id}/draft`, { xml: x });
+      const s = await snapshot();
+      const r = await api.put<{ issues: LintIssue[]; canPublish: boolean }>(`/processes/${id}/draft`, { xml: s.xml });
       setIssues(r.issues);
       mark(r.issues);
-      setDirty(false);
+      if (edits.current === s.edits) setDirty(false);
       message.success("پیش‌نویس ذخیره شد.");
       qc.invalidateQueries({ queryKey: ["process", id] });
     } catch (e) {
@@ -87,10 +105,10 @@ export function DesignerPage() {
   };
 
   const lint = async () => {
-    if (!canvas.current) return;
+    if (!canvas.current || !xml) return;
     setBusy("lint");
     try {
-      const r = await api.post<{ issues: LintIssue[] }>(`/processes/${id}/lint`, { xml: await canvas.current.saveXml() });
+      const r = await api.post<{ issues: LintIssue[] }>(`/processes/${id}/lint`, { xml: (await snapshot()).xml });
       setIssues(r.issues);
       mark(r.issues);
     } catch (e) {
@@ -101,17 +119,17 @@ export function DesignerPage() {
   };
 
   const publish = async () => {
-    if (!canvas.current) return;
+    if (!canvas.current || !xml) return;
     setBusy("publish");
     try {
-      const x = await canvas.current.saveXml();
-      const r = await api.post<{ version: number; warnings: LintIssue[] }>(`/processes/${id}/publish`, { xml: x, note: note || undefined });
+      const s = await snapshot();
+      const r = await api.post<{ version: number; warnings: LintIssue[] }>(`/processes/${id}/publish`, { xml: s.xml, note: note || undefined });
       setIssues(r.warnings);
       mark(r.warnings);
-      setDirty(false);
+      if (edits.current === s.edits) setDirty(false);
       setPublishOpen(false);
       setNote("");
-      message.success(`نسخهٔ ${r.version} منتشر شد.`);
+      message.success(`نسخهٔ ${faNum(r.version)} منتشر شد.`);
       qc.invalidateQueries({ queryKey: ["process", id] });
       qc.invalidateQueries({ queryKey: ["processes"] });
     } catch (e) {
@@ -127,8 +145,8 @@ export function DesignerPage() {
   };
 
   const download = async () => {
-    const x = await canvas.current!.saveXml();
-    const blob = new Blob([x], { type: "application/xml" });
+    if (!canvas.current || !xml) return;
+    const blob = new Blob([(await snapshot()).xml], { type: "application/xml" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `${proc.data?.key ?? "process"}.bpmn`;
@@ -146,7 +164,7 @@ export function DesignerPage() {
     <div className="page">
       <PageHeader
         title={<>طراحی «{p.name}» {dirty && <Tag color="orange">ذخیره نشده</Tag>}</>}
-        subtitle={<>نسخهٔ منتشرشده: {p.currentVersion ?? "—"} · <span className="ltr">{p.key}</span></>}
+        subtitle={<>نسخهٔ منتشرشده: {p.currentVersion ? faNum(p.currentVersion) : "—"} · <span className="ltr">{p.key}</span></>}
         actions={
           <>
             <Button icon={<UndoOutlined />} onClick={() => modeler?.get("commandStack").undo()} title="واگرد" />
@@ -179,7 +197,7 @@ export function DesignerPage() {
         }
       />
       <div className="raval-designer">
-        <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => setDirty(true)} onError={(m) => message.error(m)} />
+        <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => { edits.current++; setDirty(true); }} onError={(m) => message.error(m)} />
         <div className="raval-props">
           {modeler && <PropertiesPanel modeler={modeler} element={selected} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
           {issues && (

@@ -10,9 +10,10 @@ import { BulbOutlined, DeleteOutlined, EditOutlined, LockOutlined, MoreOutlined,
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "./bpmn/bpmn";
 import { useKartableLive, type InstanceDetail } from "./api";
-import { AttachmentList, CaseTimeline, DateText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt, ltrText } from "./shared";
 
 const json = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
 
@@ -93,8 +94,8 @@ export function InstancePage() {
   return (
     <div className="page">
       <PageHeader
-        title={<>پروندهٔ <span className="num">{i.number ?? "—"}</span> <StatusTag status={i.status} /> <SlaTag status={i.slaStatus} dueAt={live ? i.dueAt : null} /></>}
-        subtitle={<>{i.process.name}{i.title && i.title !== i.process.name ? ` · ${i.title}` : ""} · نسخهٔ {i.version}</>}
+        title={<>پروندهٔ <CaseNumber value={i.number} /> <StatusTag status={i.status} /> <SlaTag status={i.slaStatus} dueAt={live ? i.dueAt : null} /></>}
+        subtitle={<>{i.process.name}{i.title && i.title !== i.process.name ? ` · ${i.title}` : ""} · نسخهٔ {faNum(i.version)}</>}
         actions={
           <>
             {d.rights.view && <Button onClick={() => setDialog("comment")}>نوشتن نظر</Button>}
@@ -104,7 +105,7 @@ export function InstancePage() {
       />
       {i.status === "suspended" && <Alert type="warning" showIcon style={{ marginBottom: 12 }} title={<>این پرونده از <DateText value={i.suspendedAt} /> معلق است؛ کارها و زمان‌سنج‌ها متوقف‌اند.</>} />}
       {openIncidents.length > 0 && d.rights.monitor && (
-        <Alert type="error" showIcon style={{ marginBottom: 12 }} title={`${openIncidents.length} خطای حل‌نشده در این پرونده هست.`} description={openIncidents[0].error} />
+        <Alert type="error" showIcon style={{ marginBottom: 12 }} title={`${faNum(openIncidents.length)} خطای حل‌نشده در این پرونده هست.`} description={openIncidents[0].error} />
       )}
       {i.endReason && !live && <Alert type="info" style={{ marginBottom: 12 }} title={i.endReason} />}
       <Row gutter={16}>
@@ -120,12 +121,12 @@ export function InstancePage() {
               items={[
                 { key: "history", label: "سوابق", children: <CaseTimeline items={timeline} /> },
                 {
-                  key: "tasks", label: `کارها (${tasks.length})`, children: (
+                  key: "tasks", label: `کارها (${faNum(tasks.length)})`, children: (
                     <Table size="small" rowKey="id" dataSource={tasks} pagination={false} scroll={{ x: true }}
                       columns={[
                         { title: "کار", key: "n", render: (t: any) => <a onClick={() => nav(`/tasks/${t.id}`)}>{t.name}</a> },
                         { title: "نوع", dataIndex: "kind", render: (k: string) => TASK_KIND[k] ?? k },
-                        { title: "وضعیت", key: "s", render: (t: any) => <><TaskStatusTag status={t.status} />{t.outcome && <Tag>{t.outcome}</Tag>}</> },
+                        { title: "وضعیت", key: "s", render: (t: any) => <><TaskStatusTag status={t.status} /><OutcomeTag outcome={t.outcome} label={t.outcomeLabel} /></> },
                         { title: "انجام‌دهنده", key: "a", render: (t: any) => t.completedByName ? <>{t.completedByName}{t.onBehalfOfName && <span className="muted"> (به جانشینی از {t.onBehalfOfName})</span>}</> : t.assigneeName ?? <span className="muted">صف گروهی</span> },
                         { title: "رسیدن", dataIndex: "createdAt", render: (v: string) => <DateText value={v} /> },
                         { title: "مهلت", key: "d", render: (t: any) => t.status === "open" || t.status === "waiting" ? <><DateText value={t.dueAt} /> <SlaTag status={t.slaStatus} /></> : <DateText value={t.completedAt} /> },
@@ -139,12 +140,12 @@ export function InstancePage() {
                   ),
                 }] : []),
                 ...(d.incidents ? [{
-                  key: "incidents", label: `خطاها (${openIncidents.length})`, children: (
+                  key: "incidents", label: `خطاها (${faNum(openIncidents.length)})`, children: (
                     <Table size="small" rowKey="id" dataSource={d.incidents} pagination={false} locale={{ emptyText: "خطایی ثبت نشده است" }}
                       columns={[
                         { title: "مرحله", dataIndex: "nodeId", render: (n: string) => nodeNames[n] ?? n },
                         { title: "خطا", dataIndex: "error", render: (e: string) => <span style={{ whiteSpace: "pre-wrap" }}>{e}</span> },
-                        { title: "تلاش", dataIndex: "attempts", render: (n: number) => <span className="num">{n}</span> },
+                        { title: "تلاش", dataIndex: "attempts", render: (n: number) => faNum(n) },
                         { title: "زمان", dataIndex: "createdAt", render: (v: string) => <DateText value={v} /> },
                         {
                           title: "", key: "x", render: (x: any) => x.resolvedAt
@@ -165,7 +166,7 @@ export function InstancePage() {
                   ),
                 }] : []),
                 {
-                  key: "files", label: `فایل‌ها (${d.attachments.length})`, children: (
+                  key: "files", label: `فایل‌ها (${faNum(d.attachments.length)})`, children: (
                     <AttachmentList items={d.attachments} canAttach={d.rights.view}
                       onAttach={async (blobIds) => { await api.post(`/instances/${id}/attachments`, { blobIds }); refresh(); }} />
                   ),
@@ -178,21 +179,21 @@ export function InstancePage() {
           <Card size="small" title="مشخصات">
             <Descriptions column={1} size="small" items={[
               { key: "p", label: "فرایند", children: <a onClick={() => nav(`/processes/${i.process.id}`)}>{i.process.name}</a> },
-              { key: "v", label: "نسخه", children: <>{i.version}{i.process.currentVersion && i.process.currentVersion !== i.version && <Tag style={{ marginInlineStart: 6 }}>نسخهٔ جاری: {i.process.currentVersion}</Tag>}</> },
+              { key: "v", label: "نسخه", children: <>{faNum(i.version)}{i.process.currentVersion && i.process.currentVersion !== i.version && <Tag style={{ marginInlineStart: 6 }}>نسخهٔ جاری: {faNum(i.process.currentVersion)}</Tag>}</> },
               { key: "i", label: "آغازگر", children: i.initiatorName ?? "سامانه" },
               { key: "s", label: "آغاز", children: <DateText value={i.startedAt} /> },
               ...(i.endedAt ? [{ key: "e", label: "پایان", children: <DateText value={i.endedAt} /> }] : []),
               ...(i.dueAt ? [{ key: "d", label: "مهلت پرونده", children: <DateText value={i.dueAt} /> }] : []),
               ...(i.businessKey ? [{ key: "b", label: "شناسهٔ کسب‌وکار", children: <span className="ltr">{i.businessKey}</span> }] : []),
               ...(d.activeNodes.length ? [{ key: "c", label: "مرحلهٔ جاری", children: d.activeNodes.map((n) => <Tag key={n} color="blue">{nodeNames[n] ?? n}</Tag>) }] : []),
-              ...(d.parent ? [{ key: "parent", label: "پروندهٔ مادر", children: <a onClick={() => nav(`/instances/${d.parent!.id}`)}>{d.parent.processName} · {d.parent.number}</a> }] : []),
+              ...(d.parent ? [{ key: "parent", label: "پروندهٔ مادر", children: <a onClick={() => nav(`/instances/${d.parent!.id}`)}>{d.parent.processName} · <CaseNumber value={d.parent.number} /></a> }] : []),
             ]} />
           </Card>
           {d.children.length > 0 && (
             <Card size="small" title="پرونده‌های فرعی" style={{ marginTop: 12 }}>
               {d.children.map((c) => (
                 <div key={c.id} style={{ marginBottom: 6 }}>
-                  <a onClick={() => nav(`/instances/${c.id}`)}>{c.processName} · <span className="num">{c.number}</span></a> <StatusTag status={c.status} />
+                  <a onClick={() => nav(`/instances/${c.id}`)}>{c.processName} · <CaseNumber value={c.number} /></a> <StatusTag status={c.status} />
                 </div>
               ))}
             </Card>
@@ -222,7 +223,7 @@ export function InstancePage() {
       {dialog === "migrate" && (
         <MigrateDialog instanceId={id!} processId={i.process.id} current={i.version} versions={d.versions} nodeNames={nodeNames} onClose={() => setDialog(null)} onDone={refresh} />
       )}
-      {perm && <PermissionsPanel securableId={perm} open onClose={() => setPerm(null)} title={`دسترسی‌های پروندهٔ ${i.number ?? ""}`} />}
+      {perm && <PermissionsPanel securableId={perm} open onClose={() => setPerm(null)} title={`دسترسی‌های پروندهٔ ${ltrText(i.number)}`} />}
     </div>
   );
 }
@@ -299,7 +300,7 @@ function MigrateDialog({ instanceId, processId, current, versions, nodeNames, on
     try {
       const r = await api.post<Migration>(`/instances/${instanceId}/migrate`, { targetVersion: target, mapping, dryRun });
       setPlan(r);
-      if (!dryRun && r.applied) { message.success(`پرونده به نسخهٔ ${r.toVersion} منتقل شد.`); onDone(); onClose(); }
+      if (!dryRun && r.applied) { message.success(`پرونده به نسخهٔ ${faNum(r.toVersion)} منتقل شد.`); onDone(); onClose(); }
       else if (!dryRun) message.error(r.errors.join(" "));
     } catch (e) {
       message.error(errorMessage(e));
@@ -312,8 +313,8 @@ function MigrateDialog({ instanceId, processId, current, versions, nodeNames, on
     <Modal open title="انتقال پرونده به نسخهٔ دیگر" width={720} onCancel={onClose} cancelText="بستن" okText="انتقال" confirmLoading={busy}
       okButtonProps={{ disabled: !plan?.ok }} onOk={() => call(false)}>
       <Space wrap style={{ marginBottom: 12 }}>
-        <span>از نسخهٔ {current} به</span>
-        <Select style={{ width: 120 }} value={target} onChange={(v) => { setTarget(v); setPlan(null); }} options={others.map((v) => ({ value: v, label: `نسخهٔ ${v}` }))} />
+        <span>از نسخهٔ {faNum(current)} به</span>
+        <Select style={{ width: 120 }} value={target} onChange={(v) => { setTarget(v); setPlan(null); }} options={others.map((v) => ({ value: v, label: `نسخهٔ ${faNum(v)}` }))} />
         <Button onClick={() => call(true)} loading={busy}>بررسی (بدون تغییر)</Button>
       </Space>
       {plan && (

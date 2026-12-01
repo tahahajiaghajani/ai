@@ -7,9 +7,11 @@ import { TableOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { ConditionBuilder, type FieldDef } from "@/components/ConditionBuilder";
+import { faNum } from "@/lib/persian";
 import { elementType, formalExpression, readConfig, writeConfig, type BpmnElement } from "../bpmn/bpmn";
 import { processApi, useReference } from "../api";
 import { AssignmentEditor, ConnectorEditor, DurationInput, Field, LazyInput, ListEditor } from "./editors";
+import { FIELD_STATE_COLORS, fieldStateLabel } from "./fieldStates";
 
 const ACTIONS = [
   { value: "forward", label: "ارجاع" },
@@ -50,7 +52,8 @@ export function useFormFields(key?: string | null) {
 
 export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: any; element: BpmnElement | null; onOpenMatrix: (formKey?: string) => void }) {
   const [, force] = useReducer((x: number) => x + 1, 0);
-  const target = element ?? modeler?.get("canvas").getRootElement();
+  // an external label (of an event, a gateway or a flow) stands for the element it labels
+  const target = (element?.type === "label" ? element.labelTarget : element) ?? modeler?.get("canvas").getRootElement();
   useEffect(() => {
     if (!modeler) return;
     const h = (e: any) => { if (!target || e.element?.id === target.id) force(); };
@@ -210,6 +213,8 @@ function DueEditor({ value, onChange }: { value?: any; onChange: (v: any) => voi
 function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: any; setCfg: (p: any) => void; formOptions: { value: string; label: string }[]; onOpenMatrix: (k?: string) => void; start?: boolean }) {
   const form = cfg.form ?? {};
   const setForm = (patch: any) => setCfg({ form: { ...form, ...patch } });
+  const fields = useFormFields(form.key);
+  const fieldLabel = (key: string) => fields.data?.fields.find((f) => f.key === key)?.label ?? key;
   return (
     <>
       <Divider plain>{start ? "فرم شروع" : "فرم"}</Divider>
@@ -222,7 +227,7 @@ function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: a
             <Col span={12}>
               <Field label="نسخهٔ فرم">
                 <Select value={form.version ?? "latest"} onChange={(version) => setForm({ version: version === "latest" ? undefined : version })}
-                  options={[{ value: "latest", label: "آخرین نسخهٔ منتشرشده" }, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({ value: n, label: `نسخهٔ ${n}` }))]} />
+                  options={[{ value: "latest", label: "آخرین نسخهٔ منتشرشده" }, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({ value: n, label: `نسخهٔ ${faNum(n)}` }))]} />
               </Field>
             </Col>
             {!start && (
@@ -239,7 +244,9 @@ function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: a
               options={[{ value: "schema", label: "مطابق طراحی فرم" }, { value: "readonly", label: "فقط خواندنی" }, { value: "hidden", label: "پنهان" }, { value: "editable", label: "قابل ویرایش" }]} />
           </Field>
           <div style={{ marginBottom: 8 }}>
-            {Object.entries(cfg.fieldStates ?? {}).map(([k, s]) => <Tag key={k}>{k}: {String(s)}</Tag>)}
+            {Object.entries(cfg.fieldStates ?? {}).map(([k, s]) => (
+              <Tag key={k} color={FIELD_STATE_COLORS[String(s)]}>{fieldLabel(k)}: {fieldStateLabel(String(s))}</Tag>
+            ))}
           </div>
           <Button icon={<TableOutlined />} block onClick={() => onOpenMatrix(form.key)}>وضعیت فیلدها در این مرحله و مراحل دیگر</Button>
         </>

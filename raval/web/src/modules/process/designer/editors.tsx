@@ -4,6 +4,15 @@ import { Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, T
 import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 
+/**
+ * Commits what is still being typed: a LazyInput writes to the diagram only on blur, so anything that reads the diagram
+ * while one has focus (Ctrl+S, which does not move the focus) blurs it first. React runs the blur handler synchronously.
+ */
+export function flushPendingEdits() {
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.blur();
+}
+
 export function LazyInput({ value, onCommit, placeholder, ltr, textarea, rows = 3, disabled }: {
   value?: string | null;
   onCommit: (v: string) => void;
@@ -76,17 +85,29 @@ export function ListEditor<T extends Record<string, any>>({ value, onChange, col
   );
 }
 
-/** ISO 8601 duration with a friendly picker: number + unit (P3D, PT4H, PT30M). */
+/**
+ * The number and unit the picker shows for a duration: only when it has exactly one part (P3D, PT4H, PT30M). A combined
+ * one (P1DT4H, PT1H30M), months or an expression is edited as text, or the picker would show a part and drop the rest.
+ */
+export function durationParts(value?: string | null): { n: number | null; unit: "D" | "H" | "M" } | null {
+  if (!value) return { n: null, unit: "D" };
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(value);
+  if (!m) return null;
+  const parts = ([[m[1], "D"], [m[2], "H"], [m[3], "M"]] as const).filter(([x]) => x !== undefined);
+  if (parts.length > 1) return null;
+  return parts.length ? { n: +parts[0][0]!, unit: parts[0][1] } : { n: null, unit: "D" };
+}
+
+/** ISO 8601 duration with a friendly picker: number + unit (P3D, PT4H, PT30M); other durations as text. */
 export function DurationInput({ value, onChange: change, allowEmpty = true }: { value?: string | null; onChange?: (v: string | undefined) => void; allowEmpty?: boolean }) {
   const onChange = (v: string | undefined) => change?.(v);
-  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(value ?? "");
-  const parsed: [number | null, string] = !value ? [null, "D"] : m ? (m[1] ? [+m[1], "D"] : m[2] ? [+m[2], "H"] : m[3] ? [+m[3], "M"] : [null, "D"]) : [null, "raw"];
-  const [n, unit] = parsed;
+  const parsed = durationParts(value);
   const write = (num: number | null, u: string) => {
     if (num === null || num === undefined) return onChange(allowEmpty ? undefined : "P1D");
     onChange(u === "D" ? `P${num}D` : u === "H" ? `PT${num}H` : `PT${num}M`);
   };
-  if (unit === "raw") return <LazyInput value={value} ltr onCommit={(x) => onChange(x || undefined)} />;
+  if (!parsed) return <LazyInput value={value} ltr onCommit={(x) => onChange(x || undefined)} />;
+  const { n, unit } = parsed;
   return (
     <Row gutter={4} wrap={false}>
       <Col flex={1}>

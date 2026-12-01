@@ -3,16 +3,8 @@
 import { useMemo, useReducer, useState } from "react";
 import { Alert, AutoComplete, Empty, Modal, Select, Spin, Table, Tag } from "antd";
 import { readConfig, writeConfig } from "../bpmn/bpmn";
+import { FIELD_STATE_COLORS as COLORS, FIELD_STATES as STATES } from "./fieldStates";
 import { useFormFields } from "./PropertiesPanel";
-
-const STATES = [
-  { value: "", label: "—" },
-  { value: "hidden", label: "پنهان" },
-  { value: "readonly", label: "فقط خواندنی" },
-  { value: "editable", label: "قابل ویرایش" },
-  { value: "required", label: "الزامی" },
-];
-const COLORS: Record<string, string> = { hidden: "default", readonly: "blue", editable: "green", required: "red" };
 
 export function FieldStateMatrix({ modeler, open, onClose, initialKey }: { modeler: any; open: boolean; onClose: () => void; initialKey?: string }) {
   const [, force] = useReducer((x: number) => x + 1, 0);

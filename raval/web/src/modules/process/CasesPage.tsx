@@ -8,7 +8,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { processApi, useKartableLive } from "./api";
-import { DateText, INSTANCE_STATUS, SLA, SlaTag, StatusTag } from "./shared";
+import { CaseNumber, DateText, INSTANCE_STATUS, SLA, SlaTag, StatusTag } from "./shared";
 import { StartMenu } from "./KartablePage";
 
 export interface InstanceListItem {
@@ -30,6 +30,14 @@ export interface InstanceListItem {
   currentSteps?: string;
 }
 
+/**
+ * The status filter of the address: cases in progress until the person picks statuses; «all» once they clear it.
+ * Clearing must be written down: an absent parameter means «never chosen» and would bring the default back.
+ */
+const ALL = "all";
+export const statusFilter = (param: string | null, embedded?: boolean): string | undefined =>
+  param === ALL ? undefined : param ?? (embedded ? undefined : "active,suspended");
+
 const nextDay = (d: string | null) => {
   if (!d) return undefined;
   const x = new Date(`${d}T00:00:00Z`);
@@ -45,7 +53,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
   const scope = embedded ? "all" : params.get("scope") ?? "mine";
   const filters = {
     processId: fixedProcess ?? params.get("process") ?? undefined,
-    status: params.get("status") ?? (embedded ? undefined : "active,suspended"),
+    status: statusFilter(params.get("status"), embedded),
     sla: params.get("sla") ?? undefined,
     q: params.get("q") ?? undefined,
     from: params.get("from") ?? undefined,
@@ -87,7 +95,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
         )}
         <Col flex="260px">
           <Select mode="multiple" allowClear style={{ width: "100%" }} placeholder="وضعیت" value={filters.status?.split(",").filter(Boolean)}
-            onChange={(v: string[]) => set("status", v.join(","))} options={Object.entries(INSTANCE_STATUS).map(([value, s]) => ({ value, label: s.label }))} />
+            onChange={(v: string[]) => set("status", v.length ? v.join(",") : ALL)} options={Object.entries(INSTANCE_STATUS).map(([value, s]) => ({ value, label: s.label }))} />
         </Col>
         <Col flex="160px">
           <Select allowClear style={{ width: "100%" }} placeholder="مهلت" value={filters.sla} onChange={(v) => set("sla", v)}
@@ -108,8 +116,8 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
           showTotal: (t) => `${faNum(t)} پرونده`, onChange: (p) => set("page", String(p)),
         }}
         columns={[
-          { title: "شماره", key: "n", render: (r) => <span className="num">{r.number ?? "—"}</span> },
-          { title: "عنوان", key: "t", render: (r) => <>{r.title ?? r.processName}{r.incidents > 0 && <Badge count={r.incidents} size="small" style={{ marginInlineStart: 6 }} title="خطای حل‌نشده" />}</> },
+          { title: "شماره", key: "n", render: (r) => <CaseNumber value={r.number} /> },
+          { title: "عنوان", key: "t", render: (r) => <>{r.title ?? r.processName}{r.incidents > 0 && <Badge count={faNum(r.incidents)} size="small" style={{ marginInlineStart: 6 }} title="خطای حل‌نشده" />}</> },
           ...(fixedProcess ? [] : [{ title: "فرایند", key: "p", render: (r: InstanceListItem) => r.processName }]),
           { title: "وضعیت", key: "s", render: (r) => <StatusTag status={r.status} /> },
           { title: "مرحلهٔ جاری", key: "c", render: (r) => r.currentSteps ? <Tag color="blue">{r.currentSteps}</Tag> : r.endReason ? <span className="muted">{r.endReason}</span> : "—" },

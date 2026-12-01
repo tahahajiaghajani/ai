@@ -1,6 +1,7 @@
 // Labels, tags and small pieces shared by the pages of the process module.
-import { useState, type ReactNode } from "react";
-import { Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useBlocker, type BlockerFunction } from "react-router";
+import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
@@ -44,6 +45,37 @@ export const NODE_LABEL: Record<string, string> = {
   sendTask: "ارسال پیام", receiveTask: "دریافت پیام", businessRuleTask: "قاعدهٔ کسب‌وکار", subProcess: "زیرفرایند", callActivity: "فراخوانی فرایند",
   intermediateCatchEvent: "انتظار", intermediateThrowEvent: "ارسال رویداد", boundaryEvent: "رویداد مرزی", task: "کار",
 };
+
+/**
+ * A case number (1405-00042, LN-1405-00042) inside Persian text. Digits after Persian letters count as Arabic numbers in
+ * the bidi algorithm and the hyphen does not join them, so without isolation the parts swap places (00042-1405).
+ */
+export function CaseNumber({ value, fallback = "—" }: { value?: string | null; fallback?: ReactNode }) {
+  if (!value) return <>{fallback}</>;
+  return <bdi dir="ltr" className="num">{value}</bdi>;
+}
+
+/** The same isolation for plain-text strings (titles, toasts): LRI (U+2066) … PDI (U+2069) around the code. */
+const LRI = String.fromCharCode(0x2066);
+const PDI = String.fromCharCode(0x2069);
+export const ltrText = (value?: string | null) => (value ? LRI + value + PDI : "");
+
+/** The engine's own outcome keys (default outcomes of tasks, returns, corrections, answers), for rows without a label. */
+export const OUTCOME_LABEL: Record<string, string> = {
+  approve: "تأیید", reject: "رد", done: "انجام شد", returned: "برگشت‌خورده", resubmit: "ارسال دوباره", withdraw: "انصراف از درخواست",
+  answer: "پاسخ داده شد", cancelled: "لغو شد", error: "خطا",
+};
+
+/** What a person reads for an outcome: the server's label, else the step's own outcome, else the built-in label, else the key. */
+export function outcomeText(key?: string | null, label?: string | null, outcomes?: { key: string; label?: string }[]): string {
+  if (!key) return "";
+  return label || outcomes?.find((o) => o.key === key)?.label || OUTCOME_LABEL[key] || key;
+}
+
+export function OutcomeTag({ outcome, label, outcomes }: { outcome?: string | null; label?: string | null; outcomes?: { key: string; label?: string }[] }) {
+  if (!outcome) return null;
+  return <Tag>{outcomeText(outcome, label, outcomes)}</Tag>;
+}
 
 export function StatusTag({ status }: { status: string }) {
   const s = INSTANCE_STATUS[status] ?? { label: status, color: "default" };
@@ -97,7 +129,7 @@ export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
                   {e.onBehalfOfName && <span className="muted"> به جانشینی از {e.onBehalfOfName}</span>}
                 </div>
               )}
-              {e.outcome && e.outcome !== "cancelled" && <Tag>{e.outcome}</Tag>}
+              {e.outcome && e.outcome !== "cancelled" && <OutcomeTag outcome={e.outcome} label={e.outcomeLabel} />}
               {e.outcome === "cancelled" && <Tag>لغو شد</Tag>}
               {!e.endedAt && <Tag color="blue">در جریان</Tag>}
             </>
@@ -232,6 +264,33 @@ export function TextPrompt({ open, title, label, required, onCancel, onOk, okTex
       <Input.TextArea rows={4} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
     </Modal>
   );
+}
+
+/**
+ * Asks before unsaved changes are lost: the browser's own prompt when the tab is closed or reloaded, a confirmation
+ * when the person leaves the page inside the app. `allowLeave()` lets the page's own navigation through (after a delete).
+ */
+export function useUnsavedChanges(dirty: boolean) {
+  const { modal } = App.useApp();
+  const state = useRef({ dirty, leaving: false });
+  state.current.dirty = dirty;
+  useEffect(() => {
+    if (!dirty) return;
+    const ask = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [dirty]);
+  const blocker = useBlocker(useCallback<BlockerFunction>(({ currentLocation, nextLocation }) =>
+    state.current.dirty && !state.current.leaving && currentLocation.pathname !== nextLocation.pathname, []));
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    modal.confirm({
+      title: "تغییرهای ذخیره‌نشده", content: "تغییرهای این صفحه ذخیره نشده‌اند. بدون ذخیره خارج می‌شوید؟",
+      okText: "خروج بدون ذخیره", cancelText: "ماندن", okButtonProps: { danger: true },
+      onOk: () => blocker.proceed(), onCancel: () => blocker.reset(),
+    });
+  }, [blocker, modal]);
+  return { allowLeave: () => { state.current.leaving = true; } };
 }
 
 export const faSize = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);
