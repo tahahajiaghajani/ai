@@ -1,0 +1,282 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Expressions;
+using Raval.Core.Persian;
+using Raval.Modules.Automation.Model;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
+
+namespace Raval.Modules.Automation.Services;
+
+/// <summary>
+/// One record as a rule sees it, as its run-as identity: fields hidden for that identity and sensitive fields it may
+/// not view are absent from conditions, expressions and mappings; templates (texts people read) always show
+/// sensitive values masked and never show fields hidden from anyone. The working copy <see cref="Data"/> follows the
+/// run's own setField actions, so later actions see them; <c>previous.x</c> is the value before the event.
+/// </summary>
+public sealed partial class RuleContext
+{
+    public required RuleRow Rule { get; init; }
+    public required FormRow Form { get; init; }
+    /// <summary>The schema of the record's version.</summary>
+    public required ParsedSchema Schema { get; init; }
+    /// <summary>The form's current schema (row filters and new fields).</summary>
+    public required ParsedSchema Current { get; init; }
+    public required RecordRow Record { get; init; }
+    public required JsonObject Data { get; set; }
+    /// <summary>The record's data when the run started.</summary>
+    public required JsonObject Original { get; init; }
+    public required UserContext Who { get; init; }
+    public required bool CanViewSensitive { get; init; }
+    public required IReadOnlyDictionary<string, string> FieldAccess { get; init; }
+    public required ConditionContext Principal { get; init; }
+    /// <summary>The history event's changes {field: {from, to}} (record.created/updated/status).</summary>
+    public JsonObject? Changes { get; init; }
+    public Guid? ActorId { get; init; }
+    public string? CommentBody { get; init; }
+    public string? PublicUrl { get; init; }
+    /// <summary>Display names of the people and units the record refers to ($owner, $actor, $orgUnit …).</summary>
+    public Dictionary<Guid, string> Names { get; init; } = [];
+
+    /// <summary>Current status and owner (the run's own setField/setOwner actions change them).</summary>
+    public string Status { get; set; } = "submitted";
+    public Guid? OwnerId { get; set; }
+    public int RecordVersion { get; set; }
+
+    public string Link => $"/forms/{Form.Id}/records/{Record.Id}";
+    public string FullLink => string.IsNullOrWhiteSpace(PublicUrl) ? Link : PublicUrl.TrimEnd('/') + Link;
+
+    public FieldDef? Field(string key) => Schema.Field(key) ?? Current.Field(key);
+
+    /// <summary>A field the identity may not read: hidden for it, or sensitive without ViewSensitive.</summary>
+    public bool Invisible(FieldDef f) => (f.Sensitive && !CanViewSensitive) || FieldAccess.GetValueOrDefault(f.Key) == "hidden";
+
+    public IReadOnlyList<string> ChangedKeys => Changes?.Select(x => x.Key).ToList() ?? [];
+
+    // ------------------------------------------------------------------------------------------ raw values
+
+    /// <summary>A field's value as the identity may use it (null when invisible).</summary>
+    public JsonNode? Value(string key) => Field(key) is { } f && !Invisible(f) ? Data[key]?.DeepClone() : null;
+
+    /// <summary>The value before the event: the history's "from" for changed fields, the starting value otherwise.</summary>
+    public JsonNode? Previous(string key)
+    {
+        if (key == "$status") return Changes?["$status"] is JsonObject s ? s["from"]?.DeepClone() : JsonValue.Create(Record.Status);
+        if (Field(key) is not { } f || Invisible(f)) return null;
+        return Changes?[key] is JsonObject ch ? ch["from"]?.DeepClone() : Original[key]?.DeepClone();
+    }
+
+    private static JsonNode? Str(string? s) => s is null ? null : JsonValue.Create(s);
+    private static JsonNode? IdStr(Guid? g) => g is { } x ? JsonValue.Create(x.ToString()) : null;
+    private static string Iso(DateTime d) => DateTime.SpecifyKind(d, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture);
+
+    // ------------------------------------------------------------------------------------------ conditions
+
+    /// <summary>A name in a condition: fields (as SQL projects them), system fields, previous.x, changed.x, $changed, $actor, $comment.</summary>
+    public JsonNode? ConditionValue(string name)
+    {
+        if (name.StartsWith("previous.", StringComparison.Ordinal))
+        {
+            var key = name["previous.".Length..];
+            if (key == "$status") return Previous(key);
+            return Field(key) is { } pf && !Invisible(pf) ? FormsBridge.ConditionValue(pf, Previous(key)) : null;
+        }
+        if (name.StartsWith("changed.", StringComparison.Ordinal)) return JsonValue.Create(ChangedKeys.Contains(name["changed.".Length..]));
+        switch (name)
+        {
+            case "$changed": return new JsonArray(ChangedKeys.Select(k => (JsonNode?)JsonValue.Create(k)).ToArray());
+            case "$actor": return IdStr(ActorId);
+            case "$comment": return Str(CommentBody);
+            case "$number": return Str(Record.Number);
+            case "$title": return Str(Record.Title);
+            case "$status": return JsonValue.Create(Status);
+            case "$createdAt": return JsonValue.Create(Iso(Record.CreatedAt));
+            case "$updatedAt": return JsonValue.Create(Iso(Record.UpdatedAt));
+            case "$createdBy": return IdStr(Record.CreatedBy);
+            case "$owner": return IdStr(OwnerId);
+            case "$orgUnit": return IdStr(Record.OrgUnitId);
+            case "$updatedBy": return IdStr(Record.UpdatedBy);
+        }
+        return Field(name) is { } f && !Invisible(f) ? FormsBridge.ConditionValue(f, Data[name]) : null;
+    }
+
+    /// <summary>Leaves over fields the identity may not read become "false" (the SQL side does the same for an unknown field).</summary>
+    public JsonNode? Prepare(JsonNode? condition)
+    {
+        if (condition is null || Condition.IsEmpty(condition)) return null;
+        return FormsBridge.NormalizeCondition(Hide(condition), Field);
+    }
+
+    private static readonly JsonObject False = new() { ["not"] = new JsonObject { ["all"] = new JsonArray() } };
+
+    private JsonNode? Hide(JsonNode? c)
+    {
+        if (c is not JsonObject o) return c?.DeepClone();
+        if (o["all"] is JsonArray all) return new JsonObject { ["all"] = new JsonArray(all.Select(Hide).ToArray()) };
+        if (o["any"] is JsonArray any) return new JsonObject { ["any"] = new JsonArray(any.Select(Hide).ToArray()) };
+        if (o.ContainsKey("not")) return new JsonObject { ["not"] = Hide(o["not"]) };
+        var name = Js.Str(o, "field") ?? "";
+        var key = name.StartsWith("previous.", StringComparison.Ordinal) ? name["previous.".Length..] : name;
+        return Field(key) is { } f && Invisible(f) ? False.DeepClone() : o.DeepClone();
+    }
+
+    public bool Matches(JsonNode? condition) =>
+        Prepare(condition) is not { } prepared || ConditionEvaluator.Evaluate(prepared, ConditionValue, Principal);
+
+    // ------------------------------------------------------------------------------------------ expressions and sources
+
+    /// <summary>Variables of setField/mapping expressions: fields by key, $number $title $status $createdAt, previous, changed.</summary>
+    public Dictionary<string, JsonNode?> Variables()
+    {
+        var d = new Dictionary<string, JsonNode?>();
+        var previous = new JsonObject();
+        foreach (var f in Schema.Fields.Concat(Current.Fields).DistinctBy(f => f.Key))
+        {
+            if (!JsonVars.IsIdentifier(f.Key)) continue;
+            d[f.Key] = Value(f.Key);
+            previous[f.Key] = Previous(f.Key);
+        }
+        d["$number"] = Str(Record.Number);
+        d["$title"] = Str(Record.Title);
+        d["$status"] = JsonValue.Create(Status);
+        d["$createdAt"] = JsonValue.Create(Iso(Record.CreatedAt));
+        d["$actor"] = IdStr(ActorId);
+        d["previous"] = previous;
+        d["changed"] = new JsonArray(ChangedKeys.Select(k => (JsonNode?)JsonValue.Create(k)).ToArray());
+        return d;
+    }
+
+    public static readonly string[] SystemSources =
+        ["$number", "$title", "$status", "$createdAt", "$updatedAt", "$today", "$now", "$actor", "$owner", "$createdBy", "$updatedBy", "$orgUnit", "$link", "$form", "$id"];
+
+    /// <summary>The value a mapping or setField copies from (field keys, previous.x and the system sources).</summary>
+    public JsonNode? Source(string source)
+    {
+        if (source.StartsWith("previous.", StringComparison.Ordinal)) return Previous(source["previous.".Length..]);
+        return source switch
+        {
+            "$number" => Str(Record.Number),
+            "$title" => Str(Record.Title),
+            "$status" => JsonValue.Create(Status),
+            "$createdAt" => JsonValue.Create(Iso(Record.CreatedAt)),
+            "$updatedAt" => JsonValue.Create(Iso(Record.UpdatedAt)),
+            "$today" => JsonValue.Create(Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+            "$now" => JsonValue.Create(Iso(DateTime.UtcNow)),
+            "$actor" => PrincipalRef("user", ActorId),
+            "$owner" => PrincipalRef("user", OwnerId),
+            "$createdBy" => PrincipalRef("user", Record.CreatedBy),
+            "$updatedBy" => PrincipalRef("user", Record.UpdatedBy),
+            "$orgUnit" => PrincipalRef("org_unit", Record.OrgUnitId),
+            "$link" => JsonValue.Create(FullLink),
+            "$form" => JsonValue.Create(Form.Title),
+            "$id" => JsonValue.Create(Record.Id.ToString()),
+            _ => Value(source),
+        };
+    }
+
+    private JsonNode? PrincipalRef(string type, Guid? id) =>
+        id is { } g ? new JsonObject { ["type"] = type, ["id"] = g.ToString(), ["name"] = Names.GetValueOrDefault(g) ?? "" } : null;
+
+    /// <summary>Fits a value to the target field's type: people and lookups become text for text fields, one person a list for "users".</summary>
+    public static JsonNode? Coerce(FieldDef target, JsonNode? v)
+    {
+        if (v is null) return null;
+        if (FormsBridge.IsTextLike(target) && v is JsonObject or JsonArray) return JsonValue.Create(TextOf(v));
+        switch (target.Type)
+        {
+            case "user" when Js.Id(v) is { } u && v is not JsonObject: return new JsonObject { ["type"] = "user", ["id"] = u.ToString() };
+            case "group" when Js.Id(v) is { } g && v is not JsonObject: return new JsonObject { ["type"] = "group", ["id"] = g.ToString() };
+            case "orgUnit" when Js.Id(v) is { } o && v is not JsonObject: return new JsonObject { ["type"] = "org_unit", ["id"] = o.ToString() };
+            case "users" when v is JsonObject one: return new JsonArray(one.DeepClone());
+            case "select" or "radio" when v is JsonObject lo && lo["value"] is { } val: return val.DeepClone();
+        }
+        return v.DeepClone();
+    }
+
+    private static string TextOf(JsonNode v) => v switch
+    {
+        JsonArray a => string.Join("، ", a.Select(x => x is null ? "" : TextOf(x)).Where(s => s.Length > 0)),
+        JsonObject o => Js.Str(o, "name") ?? Js.Str(o, "label") ?? Js.Text(o["value"]) ?? "",
+        _ => Js.Text(v) ?? "",
+    };
+
+    // ------------------------------------------------------------------------------------------ templates
+
+    [GeneratedRegex(@"\{\{\s*([^{}]+?)\s*\}\}")]
+    public static partial Regex Placeholder();
+
+    public static readonly string[] SystemPlaceholders =
+        ["$number", "$title", "$status", "$form", "$link", "$rule", "$actor", "$owner", "$createdBy", "$createdAt", "$updatedAt", "$today", "$now", "$comment", "$changed"];
+
+    /// <summary>Renders {{field}} {{previous.field}} {{$number}} … for people: sensitive values masked, fields hidden from anyone left out.</summary>
+    public string Render(string? template, int max = 4000)
+    {
+        if (string.IsNullOrEmpty(template)) return "";
+        var s = Placeholder().Replace(template, m => Text(m.Groups[1].Value.Trim()));
+        s = s.Trim();
+        return s.Length > max ? s[..max] : s;
+    }
+
+    private string Text(string p)
+    {
+        if (p.StartsWith("previous.", StringComparison.Ordinal))
+        {
+            var key = p["previous.".Length..];
+            return key == "$status" ? FormsBridge.StatusLabel(Js.Text(Previous(key)) ?? "") : Display(key, Changes?[key] is JsonObject ch ? ch["from"] : Original[key]);
+        }
+        return p switch
+        {
+            "$number" => Record.Number ?? "",
+            "$title" => Record.Title ?? "",
+            "$status" => FormsBridge.StatusLabel(Status),
+            "$form" => Form.Title,
+            "$link" => FullLink,
+            "$rule" => Rule.Name,
+            "$actor" => Name(ActorId),
+            "$owner" => Name(OwnerId),
+            "$createdBy" => Name(Record.CreatedBy),
+            "$createdAt" => Jalali.Format(Record.CreatedAt, withTime: true, persianDigits: true),
+            "$updatedAt" => Jalali.Format(Record.UpdatedAt, withTime: true, persianDigits: true),
+            "$today" => Jalali.Format(DateTime.UtcNow, persianDigits: true),
+            "$now" => Jalali.Format(DateTime.UtcNow, withTime: true, persianDigits: true),
+            "$comment" => CommentBody is { Length: > 500 } c ? c[..500] + "…" : CommentBody ?? "",
+            "$changed" => string.Join("، ", ChangedKeys.Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
+            _ => Display(p, Data[p]),
+        };
+    }
+
+    private string Name(Guid? id) => id is { } g ? Names.GetValueOrDefault(g) ?? "" : "";
+
+    /// <summary>A value as the identity itself may see it (dry-run previews): masked without ViewSensitive, nothing when hidden.</summary>
+    public string Show(FieldDef f, JsonNode? v)
+    {
+        if (FormsBridge.Empty(v) || FieldAccess.GetValueOrDefault(f.Key) == "hidden") return "";
+        if (f.Sensitive && !CanViewSensitive) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        return FormsBridge.Display(f, v);
+    }
+
+    private string Display(string key, JsonNode? v)
+    {
+        if (Field(key) is not { } f || f.Access?.HiddenFor.Count > 0 || FormsBridge.Empty(v)) return "";
+        if (f.Sensitive || Invisible(f)) return Js.Text(FormsBridge.Mask(f, v)) ?? "";
+        return FormsBridge.Display(f, v);
+    }
+
+    /// <summary>Placeholders a template uses that this form does not know (rule validation).</summary>
+    public static List<string> UnknownPlaceholders(string? template, Func<string, bool> fieldExists)
+    {
+        var unknown = new List<string>();
+        if (string.IsNullOrEmpty(template)) return unknown;
+        foreach (Match m in Placeholder().Matches(template))
+        {
+            var p = m.Groups[1].Value.Trim();
+            var key = p.StartsWith("previous.", StringComparison.Ordinal) ? p["previous.".Length..] : p;
+            var known = key.StartsWith('$') ? SystemPlaceholders.Contains(key) && (p == key || key == "$status") : fieldExists(key);
+            if (!known && !unknown.Contains(p)) unknown.Add(p);
+        }
+        return unknown;
+    }
+}
