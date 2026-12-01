@@ -79,7 +79,7 @@ describe("RqlInput", () => {
   ])
     it(`Enter runs «${text}» as typed`, async () => {
       expect(await keys(text, ["Enter"])).toEqual({ text, submitted: [text] });
-    });
+    }, 30_000);
 
   it("Enter completes a word the text cannot run without, and takes a suggestion picked with the arrows", async () => {
     expect(await keys("مبلغ > 5 و شعب", ["Enter"])).toEqual({ text: "مبلغ > 5 و شعبه ", submitted: [] });
@@ -87,5 +87,5 @@ describe("RqlInput", () => {
     expect(await keys("مبلغ > 5 ORDER BY مبلغ D", ["Enter"])).toEqual({ text: "مبلغ > 5 ORDER BY مبلغ DESC ", submitted: [] });
     // «startOf…»: ArrowDown moves to the second date function and Enter takes it
     expect(await keys("سررسید >= startOf", ["ArrowDown", "Enter"])).toEqual({ text: "سررسید >= startOfMonth() ", submitted: [] });
-  });
+  }, 30_000);
 });

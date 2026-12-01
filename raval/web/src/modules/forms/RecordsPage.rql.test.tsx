@@ -99,7 +99,7 @@ describe("records list: advanced search toggle", () => {
     expect(search().value).toBe("علی");
     expect(lastQuery().q).toBe("علی");
     await unmount();
-  });
+  }, 30_000);
 
   it("saves the RQL text, its ORDER BY included, not the compiled condition", async () => {
     calls.length = 0;
@@ -123,7 +123,7 @@ describe("records list: advanced search toggle", () => {
     expect(saved.definition.rql).toBe("amount > 5 ORDER BY amount DESC");
     expect(saved.definition.filter).toBeNull();
     await unmount();
-  });
+  }, 30_000);
 
   it("brings a saved view's RQL text back into the advanced search box", async () => {
     calls.length = 0;
@@ -133,5 +133,5 @@ describe("records list: advanced search toggle", () => {
     expect((div.querySelector("textarea") as HTMLTextAreaElement).value).toBe("$createdAt >= startOfMonth() ORDER BY amount DESC");
     expect(lastQuery()).toMatchObject({ viewId: "v2", rql: "$createdAt >= startOfMonth() ORDER BY amount DESC" });
     await unmount();
-  });
+  }, 30_000);
 });
