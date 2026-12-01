@@ -552,17 +552,58 @@ public static class Rql
         public int DaysSinceSaturday => ((int)Date.DayOfWeek + 1) % 7;
     }
 
-    private static readonly PersianCalendar Persian = new();
+    // The Jalali calendar of web/src/lib/jalali.ts and SQL core.g2j (the 33-year arithmetic cycle), so that both parsers and
+    // the database read every year alike (.NET's PersianCalendar differs from it in 1502–1503 and 1535–1536).
 
-    private static Day FromJalali(int y, int m, int d)
+    private static readonly int[] GregorianMonthStarts = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+    private static Day FromJalali(int jy, int jm, int jd)
     {
-        var x = Persian.ToDateTime(y, m, d, 0, 0, 0, 0);
-        return new Day(x.Year, x.Month, x.Day);
+        jy += 1595;
+        var days = -355668 + 365 * jy + jy / 33 * 8 + (jy % 33 + 3) / 4 + jd + (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
+        var gy = 400 * (days / 146097);
+        days %= 146097;
+        if (days > 36524)
+        {
+            gy += 100 * (--days / 36524);
+            days %= 36524;
+            if (days >= 365) days++;
+        }
+        gy += 4 * (days / 1461);
+        days %= 1461;
+        if (days > 365)
+        {
+            gy += (days - 1) / 365;
+            days = (days - 1) % 365;
+        }
+        var gd = days + 1;
+        var leap = gy % 4 == 0 && gy % 100 != 0 || gy % 400 == 0;
+        var gm = 1;
+        for (; gm <= 12 && gd > GregorianMonthDays(gm, leap); gm++) gd -= GregorianMonthDays(gm, leap);
+        return new Day(gy, gm, gd);
     }
 
-    private static (int Y, int M, int D) ToJalali(Day day) => (Persian.GetYear(day.Date), Persian.GetMonth(day.Date), Persian.GetDayOfMonth(day.Date));
+    private static int GregorianMonthDays(int m, bool leap) => m == 2 ? (leap ? 29 : 28) : m is 4 or 6 or 9 or 11 ? 30 : 31;
 
-    private static int JalaliMonthDays(int y, int m) => m <= 6 ? 31 : m <= 11 ? 30 : Persian.IsLeapYear(y) ? 30 : 29;
+    private static (int Y, int M, int D) ToJalali(Day day)
+    {
+        var gy2 = day.M > 2 ? day.Y + 1 : day.Y;
+        var days = 355666 + 365 * day.Y + (gy2 + 3) / 4 - (gy2 + 99) / 100 + (gy2 + 399) / 400 + day.D + GregorianMonthStarts[day.M - 1];
+        var jy = -1595 + 33 * (days / 12053);
+        days %= 12053;
+        jy += 4 * (days / 1461);
+        days %= 1461;
+        if (days > 365)
+        {
+            jy += (days - 1) / 365;
+            days = (days - 1) % 365;
+        }
+        return days < 186 ? (jy, 1 + days / 31, 1 + days % 31) : (jy, 7 + (days - 186) / 30, 1 + (days - 186) % 30);
+    }
+
+    private static bool JalaliLeap(int y) => ToJalali(FromJalali(y, 12, 30)) == (y, 12, 30);
+
+    private static int JalaliMonthDays(int y, int m) => m <= 6 ? 31 : m <= 11 ? 30 : JalaliLeap(y) ? 30 : 29;
 
     private static (int Y, int M) AddMonths(int y, int m, int add)
     {
