@@ -63,7 +63,12 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         if (visibleTextSent)
             return ExecResult.Failed(new AiUnavailableException("ارتباط با مدل در میانهٔ پاسخ قطع شد؛ دوباره تلاش کنید."));
         if (e.Kind == ProviderErrorKind.RateLimited)
-            return ExecResult.Retry(new AiBusyException(10, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+        {
+            // the provider's own Retry-After (the scheduler waits that long before the next attempt; the caller hears it
+            // when the attempts run out)
+            var wait = e.RetryAfter is { } ra ? (int)Math.Clamp(Math.Ceiling(ra.TotalSeconds), 1, 600) : 10;
+            return ExecResult.Retry(new AiBusyException(wait, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."));
+        }
         return ExecResult.Fallback(new AiUnavailableException("سرویس مدل پاسخ نداد؛ کمی بعد دوباره تلاش کنید."));
     }
 

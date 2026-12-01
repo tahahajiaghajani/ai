@@ -45,6 +45,33 @@ public class OpenAiClientTests
         });
     }
 
+    private sealed class Limited(Action<HttpResponseMessage> headers) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var r = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("""{"error":{"message":"Model is overloaded"}}""", System.Text.Encoding.UTF8, "application/json"),
+            };
+            headers(r);
+            return Task.FromResult(r);
+        }
+    }
+
+    [Fact]
+    public async Task RateLimitingCarriesTheProvidersRetryAfter()
+    {
+        static OpenAiClient With(Action<HttpResponseMessage> headers) =>
+            new(() => new HttpClient(new Limited(headers), disposeHandler: true), "http://llm-busy/v1", null, ProviderFlavor.OpenAi);
+        var seconds = await Assert.ThrowsAsync<ProviderException>(() => With(r => r.Headers.RetryAfter = new(TimeSpan.FromSeconds(7))).Embed("e", ["x"], CancellationToken.None));
+        Assert.Equal(ProviderErrorKind.RateLimited, seconds.Kind);
+        Assert.Equal(TimeSpan.FromSeconds(7), seconds.RetryAfter);
+        var date = await Assert.ThrowsAsync<ProviderException>(() => With(r => r.Headers.RetryAfter = new(DateTimeOffset.UtcNow.AddSeconds(30))).Embed("e", ["x"], CancellationToken.None));
+        Assert.InRange(date.RetryAfter!.Value.TotalSeconds, 20, 31);
+        var none = await Assert.ThrowsAsync<ProviderException>(() => With(_ => { }).Embed("e", ["x"], CancellationToken.None));
+        Assert.Null(none.RetryAfter);
+    }
+
     [Fact]
     public async Task TheCallersCancellationStaysACancellation()
     {

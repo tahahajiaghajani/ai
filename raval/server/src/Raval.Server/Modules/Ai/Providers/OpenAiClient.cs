@@ -21,6 +21,8 @@ public sealed class ProviderException(ProviderErrorKind kind, string message, in
 {
     public ProviderErrorKind Kind { get; } = kind;
     public int? Status { get; } = status;
+    /// <summary>When the provider asked to be called again (Retry-After of a 429 or 503).</summary>
+    public TimeSpan? RetryAfter { get; init; }
     public bool IsProviderFault => Kind is not (ProviderErrorKind.BadRequest or ProviderErrorKind.ContextLength or ProviderErrorKind.RateLimited);
 }
 
@@ -128,7 +130,15 @@ internal sealed class OpenAiClient
             _ when status >= 500 => ProviderErrorKind.Server,
             _ => ProviderErrorKind.Protocol,
         };
-        return new ProviderException(kind, $"HTTP {status}: {message}", status);
+        return new ProviderException(kind, $"HTTP {status}: {message}", status) { RetryAfter = RetryAfter(resp) };
+    }
+
+    /// <summary>Retry-After as seconds or as a date (RFC 9110), when the provider sent one.</summary>
+    private static TimeSpan? RetryAfter(HttpResponseMessage resp)
+    {
+        if (resp.Headers.RetryAfter is not { } h) return null;
+        var wait = h.Delta ?? (h.Date is { } at ? at - DateTimeOffset.UtcNow : null);
+        return wait is { } w ? (w < TimeSpan.Zero ? TimeSpan.Zero : w) : null;
     }
 
     internal static bool IsContextError(string message) =>

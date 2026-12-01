@@ -193,6 +193,21 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task ARateLimitedProviderTellsTheCallerWhenToTryAgain()
+    {
+        await Reset();
+        var (_, limited) = await app.Provider("llm-limited");
+        limited.FailChat = 1000;
+        limited.FailStatus = System.Net.HttpStatusCode.TooManyRequests;
+        limited.FailRetryAfter = TimeSpan.FromSeconds(2);
+        var e = await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
+        Assert.Equal(2, e.RetryAfterSeconds); // the provider's Retry-After, not a guess
+        // rate limiting is not a fault: the circuit stays closed
+        var router = app.Services.GetRequiredService<ProviderRouter>();
+        Assert.Equal(BreakerState.Closed, router.Breaker(router.Specs.Single(t => t.ProviderName == "llm-limited").Id).State);
+    }
+
+    [DbFact]
     public async Task OnlyProviderDownMeansUnavailable()
     {
         await Reset();

@@ -39,6 +39,8 @@ public sealed class FakeLlm
     /// <summary>Fail the next N chat requests with <see cref="FailStatus"/>.</summary>
     public int FailChat;
     public HttpStatusCode FailStatus { get; set; } = HttpStatusCode.InternalServerError;
+    /// <summary>Retry-After header of the failed chat requests (rate limiting).</summary>
+    public TimeSpan? FailRetryAfter { get; set; }
     /// <summary>Answer 400 to response_format json_schema (an older server).</summary>
     public bool RejectResponseFormat { get; set; }
     /// <summary>Delay between streamed chunks.</summary>
@@ -100,7 +102,11 @@ public sealed class FakeLlm
     {
         ChatRequests.Enqueue(body);
         if (Interlocked.Decrement(ref FailChat) >= 0)
-            return Json(FailStatus, new { error = new { message = "boom", type = "server_error" } });
+        {
+            var failed = Json(FailStatus, new { error = new { message = "boom", type = "server_error" } });
+            if (FailRetryAfter is { } wait) failed.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(wait);
+            return failed;
+        }
         if (RejectResponseFormat && body.ContainsKey("response_format"))
             return Json(HttpStatusCode.BadRequest, new { error = new { message = "response_format json_schema is not supported", type = "invalid_request_error" } });
         if (ChatGate is { } gate) await gate.Task.WaitAsync(ct);
