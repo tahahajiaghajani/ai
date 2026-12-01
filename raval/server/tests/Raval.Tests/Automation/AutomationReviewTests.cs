@@ -841,4 +841,55 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         var otherForm = await w.Loan();
         Assert.Empty((await designer.GetJson($"/api/automation/meta?workspaceId={w.Workspace}&formId={otherForm}"))["allowedHosts"]!.AsArray());
     }
+
+    // ------------------------------------------------------------------------------------------ webhook failures
+
+    /// <summary>A webhook that cannot reach its host failed with the platform's English exception text (proxy address
+    /// included), and the record page gave it to every reader of the record. The error is a fixed Persian text now, and
+    /// readers who may not read the rule's run log get only the outcome.</summary>
+    [DbFact]
+    public async Task AWebhookTransportErrorIsPersianAndItsDetailsStayWithTheRulesReaders()
+    {
+        var w = await World();
+        await app.AllowHosts("hooks.bank.local");
+        var form = await w.Loan();
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "ارسال به سامانهٔ بیرونی",
+            trigger = new { type = "record.created" },
+            actions = new object[] { new { type = "webhook", url = "https://hooks.bank.local/loans" } },
+        });
+        // a person who may only submit (and read their own records), not read the run log
+        var name = "a_sub_" + Guid.NewGuid().ToString("N")[..6];
+        var id = await app.CreateUser(name, displayName: "ثبت‌کننده");
+        await app.Grant(w.WorkspaceSecurable, id, BuiltinLevels.Submit.Id);
+        var submitter = await app.Login(name);
+        app.Webhooks.Fail = new HttpRequestException(HttpRequestError.ProxyTunnelError,
+            "The proxy tunnel request to proxy 'http://127.0.0.1:35319/' failed with status code '502'.");
+        try
+        {
+            var rec = await AutomationWorld.Record(submitter, form, new { customer = "شرکت دلتا", amount = 1000 });
+            await app.Automate();
+            var run = Assert.Single(await app.Runs(rule));
+            Assert.Equal("failed", run.Status);
+            Assert.Equal("«hooks.bank.local»: ارتباط از راه پراکسی با سرویس مقصد برقرار نشد.", run.Error);
+            Assert.DoesNotContain("proxy", run.Actions.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+
+            // the rule's managers see the details on the record page
+            var forDesigner = Assert.Single((await w.Designer.GetJson($"/api/automation/records/{rec}/runs")).AsArray())!;
+            Assert.Equal(run.Error, Str(forDesigner["error"]));
+            Assert.Contains("hooks.bank.local", forDesigner["actions"]!.ToJsonString());
+            // the submitter reads their record and that the rule failed, nothing of its insides
+            var forSubmitter = Assert.Single((await submitter.GetJson($"/api/automation/records/{rec}/runs")).AsArray())!;
+            Assert.Equal("failed", Str(forSubmitter["status"]));
+            Assert.Equal(Raval.Modules.Automation.Services.RunLog.FailedForReaders, Str(forSubmitter["error"]));
+            Assert.DoesNotContain("hooks.bank.local", forSubmitter.ToJsonString());
+            Assert.Null(forSubmitter["ruleSecurableId"]);
+            Assert.Equal("failed", Str(Assert.Single(forSubmitter["actions"]!.AsArray())!["status"]));
+        }
+        finally
+        {
+            app.Webhooks.Fail = null;
+        }
+    }
 }

@@ -13,7 +13,7 @@ namespace Raval.Modules.Automation.Services;
 /// only) — strictly: an empty list allows no host —, no redirects, a 10-second timeout, an optional HMAC signature
 /// and header secrets stored encrypted like [Secret] settings.
 /// </summary>
-public sealed partial class WebhookSender(IHttpClientFactory http, SettingsService settings, IServiceProvider services)
+public sealed partial class WebhookSender(IHttpClientFactory http, SettingsService settings, IServiceProvider services, ILogger<WebhookSender> log)
 {
     public const string Mask = SettingsService.Mask;
 
@@ -89,9 +89,22 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
         }
         catch (HttpRequestException e)
         {
-            return new Delivery(false, null, "ارتباط با سرویس مقصد برقرار نشد: " + e.Message);
+            // the details (addresses, proxies, the platform's English text) go to the server log, not to people
+            log.LogWarning(e, "automation webhook {Run} to {Host} failed ({Error})", runId, req.RequestUri?.Host, e.HttpRequestError);
+            return new Delivery(false, null, TransportError(e.HttpRequestError));
         }
     }
+
+    /// <summary>A transport failure as people read it: fixed Persian texts, nothing of the exception.</summary>
+    public static string TransportError(HttpRequestError error) => error switch
+    {
+        HttpRequestError.NameResolutionError => "نام میزبان مقصد پیدا نشد.",
+        HttpRequestError.SecureConnectionError => "ارتباط امن (TLS) با سرویس مقصد برقرار نشد؛ گواهی آن را بررسی کنید.",
+        HttpRequestError.ProxyTunnelError => "ارتباط از راه پراکسی با سرویس مقصد برقرار نشد.",
+        HttpRequestError.HttpProtocolError or HttpRequestError.InvalidResponse or HttpRequestError.ResponseEnded or HttpRequestError.VersionNegotiationError
+            => "پاسخ سرویس مقصد خوانده نشد.",
+        _ => "ارتباط با سرویس مقصد برقرار نشد.",
+    };
 
     public static string Signature(string secret, string body) =>
         Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(body))).ToLowerInvariant();

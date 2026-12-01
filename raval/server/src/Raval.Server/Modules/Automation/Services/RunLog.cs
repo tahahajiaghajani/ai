@@ -127,7 +127,8 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
     }
 
     /// <summary>Runs that were about a record or touched it (created it, changed it, commented on it) — for the record page.
-    /// Whoever may read the record sees them (rule names included), as they see its history.</summary>
+    /// Whoever may read the record sees them (rule names included), as they see its history; the details of a run (its
+    /// error, what each action reported: hosts, other forms, counts of people) only people who may read the rule's run log.</summary>
     public async Task<List<JsonObject>> ForRecord(UserContext who, Guid recordId, CancellationToken ct)
     {
         who.Require();
@@ -135,12 +136,13 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
         var form = await forms.Form(row.FormId, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         if (!await forms.CanRead(who, form, await forms.Current(form, ct), row, null, ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
         var items = await db.Rows($"""
-            select ru.id, ru.rule_id, rl.name as rule_name, ru.trigger, ru.status, ru.skip_code, ru.error, ru.actions, ru.depth,
-                   ru.created_at, ru.finished_at, ru.duration_ms, u.display_name as actor_name, (ru.record_id = @recordId) as about_record
+            select ru.id, ru.rule_id, rl.name as rule_name, rl.securable_id as rule_securable_id, ru.trigger, ru.status, ru.skip_code, ru.error,
+                   ru.actions, ru.depth, ru.created_at, ru.finished_at, ru.duration_ms, u.display_name as actor_name, (ru.record_id = @recordId) as about_record
             from auto.runs ru join auto.rules rl on rl.id = ru.rule_id left join iam.users u on u.id = ru.actor_id
             where ru.record_id = @recordId or ru.id in (select run_id from auto.produced where record_id = @recordId)
             order by ru.created_at desc limit 100
             """, new { recordId }, ct);
+        var logReaders = new Dictionary<Guid, bool>();
         foreach (var item in items)
         {
             if (item["aboutRecord"]?.GetValue<bool>() != true)
@@ -151,10 +153,24 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
                 item["actions"] = new JsonArray((item["actions"] as JsonArray ?? []).OfType<JsonObject>()
                     .Where(a => Js.Str(a, "recordId") == recordId.ToString()).Select(a => (JsonNode?)a.DeepClone()).ToArray());
             }
+            if (Guid.TryParse(Js.Str(item, "ruleSecurableId"), out var sid))
+            {
+                if (!logReaders.TryGetValue(sid, out var reads)) logReaders[sid] = reads = await access.Has(who, sid, Perm.ViewItems, ct);
+                if (!reads)
+                {
+                    // the rule's details are for its run log's readers: the outcome only
+                    if (item["error"] is not null) item["error"] = Js.Str(item, "status") == "failed" ? FailedForReaders : null;
+                    foreach (var a in (item["actions"] as JsonArray ?? []).OfType<JsonObject>()) a.Remove("message");
+                }
+            }
+            item.Remove("ruleSecurableId");
             await Present(who, item, ct, []);
         }
         return items;
     }
+
+    /// <summary>What a record's reader who may not read the rule's run log learns of a failed run.</summary>
+    public const string FailedForReaders = "اجرای این قاعده با خطا روبه‌رو شد؛ جزئیات را مدیران قاعده در گزارش اجرا می‌بینند.";
 
     /// <summary>Trigger label, the event's changed fields the person may know of, and records created elsewhere named
     /// only when the person may read them.</summary>
