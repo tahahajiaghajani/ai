@@ -408,6 +408,15 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild)
         ForEach-Object { Write-Log "System $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id): $($_.Message)" }
     $serviceLog = @(Get-DbServiceLog $killedAt)
     $serviceLog | Select-Object -First 60 | ForEach-Object { Write-Log "db-service.log: $_" }
+    # the Application event log, which more people read than the cluster's folder, gets why RavalDB stopped and where
+    # PostgreSQL's last log lines are - never the lines themselves (they can quote data); db-service.log has them
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = $dbService; StartTime = $killedAt } -ErrorAction SilentlyContinue)
+    foreach ($e in $events) {
+        $text = "$($e.Message) $(@($e.Properties | ForEach-Object { $_.Value }) -join ' ')"
+        if ($text -match 'Last lines of') { Fail "an Application event of $dbService carries PostgreSQL's log lines: $text" }
+    }
+    if (-not ($serviceLog | Where-Object { $_ -match '^Last lines of ' })) { Fail "db-service.log has no lines of PostgreSQL's log since the kill" }
+    Write-Log "$($events.Count) Application event(s) of $dbService since the kill, none with PostgreSQL's log lines (db-service.log has them)"
     if ($frozen) {
         # the suspended checkpointer is gone (a process with its ID now would be younger), and RavalDB's job ended it -
         # not the cleanup by program path before the next start, which would also have found it
