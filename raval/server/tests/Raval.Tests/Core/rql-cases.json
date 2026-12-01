@@ -1,0 +1,1523 @@
+{
+  "about": "Shared cases of RQL (docs/RQL_FA.md): the C# parser (Core/Conditions/Rql.cs, tests Core/RqlTests.cs) and the TypeScript parser (web/src/lib/rql.ts, rql.test.ts) must give exactly these conditions, sorts, errors and formatted texts. 'matches' = indexes of 'records' the condition selects (ConditionEvaluator and ConditionSql agree on them).",
+  "now": "2026-12-01T08:00:00Z",
+  "context": {
+    "userId": "11111111-1111-1111-1111-111111111111",
+    "username": "ali",
+    "orgUnitId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "groups": ["99999999-9999-9999-9999-999999999999"],
+    "attributes": {"branch": "thr"}
+  },
+  "fieldSets": {
+    "loan": [
+      {"key": "amount", "label": "مبلغ", "type": "currency"},
+      {
+        "key": "status",
+        "label": "وضعیت",
+        "type": "select",
+        "options": [
+          {"value": "registered", "label": "ثبت‌شده"},
+          {"value": "reviewing", "label": "در حال بررسی"},
+          {"value": "approved", "label": "تأییدشده"},
+          {"value": "rejected", "label": "ردشده"}
+        ]
+      },
+      {
+        "key": "branch",
+        "label": "شعبه",
+        "type": "select",
+        "options": [{"value": "thr", "label": "تهران"}, {"value": "shz", "label": "شیراز"}, {"value": "isf", "label": "اصفهان"}]
+      },
+      {"key": "fullName", "label": "نام و نام خانوادگی", "type": "text"},
+      {"key": "nationalCode", "label": "کد ملی", "type": "nationalCode"},
+      {"key": "rate", "label": "نرخ", "type": "percent"},
+      {"key": "dueDate", "label": "سررسید", "type": "date"},
+      {"key": "signedAt", "label": "زمان امضا", "type": "datetime"},
+      {"key": "urgent", "label": "فوری", "type": "checkbox"},
+      {
+        "key": "tags",
+        "label": "برچسب‌ها",
+        "type": "multiselect",
+        "options": [{"value": "vip", "label": "ویژه"}, {"value": "new", "label": "مشتری جدید"}, {"value": "risk", "label": "پرخطر"}]
+      },
+      {"key": "officer", "label": "کارشناس", "type": "user"},
+      {"key": "reviewers", "label": "بررسی‌کنندگان", "type": "users"},
+      {"key": "team", "label": "گروه", "type": "group"},
+      {"key": "unit", "label": "واحد", "type": "orgUnit"},
+      {"key": "income", "label": "درآمد ماهانه", "type": "currency", "filterable": false},
+      {"key": "items", "label": "اقلام", "type": "grid"},
+      {"key": "$number", "label": "شماره", "type": "text"},
+      {"key": "$title", "label": "عنوان", "type": "text"},
+      {
+        "key": "$status",
+        "label": "وضعیت",
+        "type": "select",
+        "options": [{"value": "draft", "label": "پیش‌نویس"}, {"value": "submitted", "label": "ثبت‌شده"}, {"value": "archived", "label": "بایگانی"}]
+      },
+      {"key": "$createdAt", "label": "تاریخ ثبت", "type": "datetime"},
+      {"key": "$updatedAt", "label": "آخرین تغییر", "type": "datetime"},
+      {"key": "$createdBy", "label": "ثبت‌کننده", "type": "user"},
+      {"key": "$owner", "label": "مالک", "type": "user"},
+      {"key": "$orgUnit", "label": "واحد ثبت‌کننده", "type": "orgUnit"},
+      {"key": "$updatedBy", "label": "آخرین ویرایشگر", "type": "user"}
+    ],
+    "odd": [
+      {"key": "title", "label": "عنوان", "type": "text"},
+      {"key": "subject", "label": "عنوان", "type": "text"},
+      {"key": "in", "label": "در", "type": "text"},
+      {"key": "code", "label": "status", "type": "text"},
+      {"key": "status", "label": "حالت", "type": "select", "options": [{"value": "a", "label": "b"}, {"value": "b", "label": "الف"}]}
+    ]
+  },
+  "records": [
+    {
+      "amount": 750000000,
+      "status": "registered",
+      "branch": "thr",
+      "fullName": "علی رضایی",
+      "nationalCode": "0012345679",
+      "rate": 18.5,
+      "dueDate": "2026-11-30",
+      "signedAt": "2026-11-29T10:00:00Z",
+      "urgent": true,
+      "tags": ["vip"],
+      "officer": {"id": "11111111-1111-1111-1111-111111111111", "name": "علی"},
+      "reviewers": [{"id": "11111111-1111-1111-1111-111111111111", "name": "علی"}, {"id": "22222222-2222-2222-2222-222222222222", "name": "مریم"}],
+      "team": {"id": "99999999-9999-9999-9999-999999999999", "name": "اعتبارات"},
+      "unit": {"id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "name": "ستاد"},
+      "$number": "LN-1405-0001",
+      "$title": "وام مسکن علی",
+      "$status": "submitted",
+      "$createdAt": "2026-11-28T06:00:00Z",
+      "$updatedAt": "2026-11-30T06:00:00Z",
+      "$createdBy": "11111111-1111-1111-1111-111111111111",
+      "$owner": "11111111-1111-1111-1111-111111111111",
+      "$orgUnit": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "$updatedBy": "22222222-2222-2222-2222-222222222222"
+    },
+    {
+      "amount": 300000000,
+      "status": "reviewing",
+      "branch": "shz",
+      "fullName": "مریم احمدی",
+      "nationalCode": "0499370899",
+      "rate": 12,
+      "dueDate": "2025-10-07",
+      "signedAt": "2025-10-06T21:00:00Z",
+      "urgent": false,
+      "tags": ["new", "risk"],
+      "officer": {"id": "22222222-2222-2222-2222-222222222222", "name": "مریم"},
+      "reviewers": [{"id": "22222222-2222-2222-2222-222222222222", "name": "مریم"}],
+      "team": {"id": "88888888-8888-8888-8888-888888888888", "name": "حقوقی"},
+      "unit": {"id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "name": "شعبه"},
+      "$number": "LN-1404-0007",
+      "$title": "وام خودرو",
+      "$status": "submitted",
+      "$createdAt": "2025-10-07T08:00:00Z",
+      "$updatedAt": "2025-10-08T08:00:00Z",
+      "$createdBy": "22222222-2222-2222-2222-222222222222",
+      "$owner": "22222222-2222-2222-2222-222222222222",
+      "$orgUnit": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+      "$updatedBy": "22222222-2222-2222-2222-222222222222"
+    },
+    {
+      "amount": 900000000,
+      "status": "approved",
+      "branch": "isf",
+      "fullName": "رضا كريمي",
+      "nationalCode": "1234567891",
+      "dueDate": "2026-12-02",
+      "tags": [],
+      "$title": "پیش‌نویس",
+      "$status": "draft",
+      "$createdAt": "2026-11-30T12:00:00Z",
+      "$updatedAt": "2026-11-30T12:00:00Z",
+      "$createdBy": "11111111-1111-1111-1111-111111111111",
+      "$owner": "11111111-1111-1111-1111-111111111111",
+      "$orgUnit": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "$updatedBy": "11111111-1111-1111-1111-111111111111"
+    },
+    {
+      "amount": 50000000,
+      "status": "rejected",
+      "branch": "thr",
+      "fullName": "",
+      "nationalCode": "0081234567",
+      "rate": 21,
+      "dueDate": "2026-09-01",
+      "signedAt": "2026-08-31T20:30:00Z",
+      "urgent": true,
+      "tags": ["vip", "risk"],
+      "officer": {"id": "11111111-1111-1111-1111-111111111111", "name": "علی"},
+      "$number": "LN-1405-0002",
+      "$title": "وام قدیمی",
+      "$status": "archived",
+      "$createdAt": "2026-10-25T09:00:00Z",
+      "$updatedAt": "2026-11-21T20:30:00Z",
+      "$createdBy": "22222222-2222-2222-2222-222222222222",
+      "$owner": "11111111-1111-1111-1111-111111111111",
+      "$orgUnit": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+      "$updatedBy": "11111111-1111-1111-1111-111111111111"
+    },
+    {
+      "$status": "submitted",
+      "$createdAt": "2026-12-01T07:00:00Z",
+      "$updatedAt": "2026-12-01T07:00:00Z",
+      "$createdBy": "22222222-2222-2222-2222-222222222222",
+      "$owner": "22222222-2222-2222-2222-222222222222",
+      "$orgUnit": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "$updatedBy": "22222222-2222-2222-2222-222222222222"
+    }
+  ],
+  "cases": [
+    {
+      "name": "acceptance: Persian keywords, labels, option labels, thousands separators",
+      "text": "مبلغ > 500,000,000 و وضعیت در («ثبت‌شده», «در حال بررسی») مرتب بر اساس مبلغ نزولی",
+      "condition": {"all": [{"field": "amount", "op": "gt", "value": 500000000}, {"field": "status", "op": "in", "value": ["registered", "reviewing"]}]},
+      "sort": [{"field": "amount", "dir": "desc"}],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ > 500000000 AND وضعیت IN («ثبت‌شده», «در حال بررسی») ORDER BY مبلغ DESC",
+      "formatFa": "مبلغ > 500000000 و وضعیت در («ثبت‌شده»، «در حال بررسی») مرتب بر اساس مبلغ نزولی",
+      "matches": [0]
+    },
+    {
+      "name": "acceptance: the same query with English keywords and keys",
+      "text": "amount > 500,000,000 AND status IN (\"ثبت‌شده\", \"در حال بررسی\") ORDER BY amount DESC",
+      "condition": {"all": [{"field": "amount", "op": "gt", "value": 500000000}, {"field": "status", "op": "in", "value": ["registered", "reviewing"]}]},
+      "sort": [{"field": "amount", "dir": "desc"}],
+      "errors": [],
+      "format": "مبلغ > 500000000 AND وضعیت IN («ثبت‌شده», «در حال بررسی») ORDER BY مبلغ DESC",
+      "formatFa": "مبلغ > 500000000 و وضعیت در («ثبت‌شده»، «در حال بررسی») مرتب بر اساس مبلغ نزولی",
+      "matches": [0]
+    },
+    {
+      "name": "Persian digits",
+      "text": "مبلغ >= ۱۰۰۰۰۰۰۰۰",
+      "condition": {"field": "amount", "op": "gte", "value": 100000000},
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ >= 100000000",
+      "formatFa": "مبلغ >= 100000000",
+      "matches": [0, 1, 2]
+    },
+    {
+      "name": "Persian thousands separator and Arabic-Indic digits",
+      "text": "مبلغ < ۲٬۵۰۰٬۰۰۰٬۰۰۰ AND amount > ٥٠٠",
+      "condition": {"all": [{"field": "amount", "op": "lt", "value": 2500000000}, {"field": "amount", "op": "gt", "value": 500}]},
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ < 2500000000 AND مبلغ > 500",
+      "formatFa": "مبلغ < 2500000000 و مبلغ > 500",
+      "matches": [0, 1, 2, 3]
+    },
+    {
+      "name": "decimal with the Persian decimal separator",
+      "text": "نرخ = ۱۸٫۵",
+      "condition": {"field": "rate", "op": "eq", "value": 18.5},
+      "sort": [],
+      "errors": [],
+      "format": "نرخ = 18.5",
+      "formatFa": "نرخ = 18.5",
+      "matches": [0]
+    },
+    {
+      "name": "decimal number",
+      "text": "rate <= 18.50",
+      "condition": {"field": "rate", "op": "lte", "value": 18.5},
+      "sort": [],
+      "errors": [],
+      "format": "نرخ <= 18.5",
+      "formatFa": "نرخ <= 18.5",
+      "matches": [0, 1]
+    },
+    {
+      "name": "case-insensitive keywords, AND before OR",
+      "text": "amount > 100000000 and branch = \"thr\" Or urgent = true",
+      "condition": {
+        "any": [
+          {"all": [{"field": "amount", "op": "gt", "value": 100000000}, {"field": "branch", "op": "eq", "value": "thr"}]},
+          {"field": "urgent", "op": "eq", "value": true}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "(مبلغ > 100000000 AND شعبه = «تهران») OR فوری = true",
+      "formatFa": "(مبلغ > 100000000 و شعبه = «تهران») یا فوری = true",
+      "matches": [0, 3]
+    },
+    {
+      "name": "parentheses",
+      "text": "amount > 100000000 AND (branch = «تهران» OR branch = «شیراز»)",
+      "condition": {
+        "all": [
+          {"field": "amount", "op": "gt", "value": 100000000},
+          {"any": [{"field": "branch", "op": "eq", "value": "thr"}, {"field": "branch", "op": "eq", "value": "shz"}]}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ > 100000000 AND (شعبه = «تهران» OR شعبه = «شیراز»)",
+      "formatFa": "مبلغ > 100000000 و (شعبه = «تهران» یا شعبه = «شیراز»)",
+      "matches": [0, 1]
+    },
+    {
+      "name": "nested parentheses and NOT",
+      "text": "((amount > 800000000 OR amount < 100000000) AND NOT (urgent = true))",
+      "condition": {
+        "all": [
+          {"any": [{"field": "amount", "op": "gt", "value": 800000000}, {"field": "amount", "op": "lt", "value": 100000000}]},
+          {"not": {"field": "urgent", "op": "eq", "value": true}}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "(مبلغ > 800000000 OR مبلغ < 100000000) AND NOT فوری = true",
+      "formatFa": "(مبلغ > 800000000 یا مبلغ < 100000000) و نه فوری = true",
+      "matches": [2]
+    },
+    {
+      "name": "Persian NOT",
+      "text": "نه فوری = بله",
+      "condition": {"not": {"field": "urgent", "op": "eq", "value": true}},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "NOT فوری = true",
+      "formatFa": "نه فوری = true",
+      "matches": [1, 2, 4]
+    },
+    {
+      "name": "NOT IN with keys",
+      "text": "branch NOT IN (\"thr\", \"isf\")",
+      "condition": {"field": "branch", "op": "nin", "value": ["thr", "isf"]},
+      "sort": [],
+      "errors": [],
+      "format": "شعبه NOT IN («تهران», «اصفهان»)",
+      "formatFa": "شعبه نه در («تهران»، «اصفهان»)",
+      "matches": [1, 4]
+    },
+    {
+      "name": "Persian NOT IN and the Persian comma",
+      "text": "شعبه نه در («تهران»، «اصفهان»)",
+      "condition": {"field": "branch", "op": "nin", "value": ["thr", "isf"]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "شعبه NOT IN («تهران», «اصفهان»)",
+      "formatFa": "شعبه نه در («تهران»، «اصفهان»)",
+      "matches": [1, 4]
+    },
+    {
+      "name": "IN with a bare option label",
+      "text": "شعبه در (تهران, shz)",
+      "condition": {"field": "branch", "op": "in", "value": ["thr", "shz"]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "شعبه IN («تهران», «شیراز»)",
+      "formatFa": "شعبه در («تهران»، «شیراز»)",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "IS EMPTY",
+      "text": "rate IS EMPTY",
+      "condition": {"field": "rate", "op": "empty"},
+      "sort": [],
+      "errors": [],
+      "format": "نرخ IS EMPTY",
+      "formatFa": "نرخ خالی است",
+      "matches": [2, 4]
+    },
+    {
+      "name": "IS NOT EMPTY in Persian",
+      "text": "کارشناس خالی نیست",
+      "condition": {"field": "officer", "op": "notEmpty"},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "کارشناس IS NOT EMPTY",
+      "formatFa": "کارشناس خالی نیست",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "IS EMPTY in Persian written with ZWNJ",
+      "text": "سررسید خالی‌است",
+      "condition": {"field": "dueDate", "op": "empty"},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "سررسید IS EMPTY",
+      "formatFa": "سررسید خالی است",
+      "matches": [4]
+    },
+    {
+      "name": "= EMPTY and != empty string",
+      "text": "officer = EMPTY OR fullName != \"\"",
+      "condition": {"any": [{"field": "officer", "op": "empty"}, {"field": "fullName", "op": "notEmpty"}]},
+      "sort": [],
+      "errors": [],
+      "format": "کارشناس IS EMPTY OR «نام و نام خانوادگی» IS NOT EMPTY",
+      "formatFa": "کارشناس خالی است یا «نام و نام خانوادگی» خالی نیست",
+      "matches": [0, 1, 2, 4]
+    },
+    {
+      "name": "contains (~) with Arabic yeh in the value",
+      "text": "fullName ~ \"علي\"",
+      "condition": {"field": "fullName", "op": "contains", "value": "علي"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ «علي»",
+      "formatFa": "«نام و نام خانوادگی» ~ «علي»",
+      "matches": [0]
+    },
+    {
+      "name": "does not contain (!~)",
+      "text": "$title !~ «وام»",
+      "condition": {"field": "$title", "op": "ncontains", "value": "وام"},
+      "sort": [],
+      "errors": [],
+      "format": "عنوان !~ «وام»",
+      "formatFa": "عنوان !~ «وام»",
+      "matches": [2, 4]
+    },
+    {
+      "name": "starts with: trailing star",
+      "text": "fullName ~ \"مریم*\"",
+      "condition": {"field": "fullName", "op": "startsWith", "value": "مریم"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ «مریم*»",
+      "formatFa": "«نام و نام خانوادگی» ~ «مریم*»",
+      "matches": [1]
+    },
+    {
+      "name": "ends with: leading star",
+      "text": "fullName ~ \"*رضایی\"",
+      "condition": {"field": "fullName", "op": "endsWith", "value": "رضایی"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ «*رضایی»",
+      "formatFa": "«نام و نام خانوادگی» ~ «*رضایی»",
+      "matches": [0]
+    },
+    {
+      "name": "does not start with",
+      "text": "$number !~ \"LN-1404*\"",
+      "condition": {"not": {"field": "$number", "op": "startsWith", "value": "LN-1404"}},
+      "sort": [],
+      "errors": [],
+      "format": "NOT شماره ~ «LN-1404*»",
+      "formatFa": "نه شماره ~ «LN-1404*»",
+      "matches": [0, 2, 3, 4]
+    },
+    {
+      "name": "label written with Arabic kaf and yeh",
+      "text": "«كد ملي» = \"0012345679\"",
+      "condition": {"field": "nationalCode", "op": "eq", "value": "0012345679"},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» = «0012345679»",
+      "formatFa": "«کد ملی» = «0012345679»",
+      "matches": [0]
+    },
+    {
+      "name": "number literal on a text field keeps leading zeros",
+      "text": "nationalCode = 0012345679",
+      "condition": {"field": "nationalCode", "op": "eq", "value": "0012345679"},
+      "sort": [],
+      "errors": [],
+      "format": "«کد ملی» = «0012345679»",
+      "formatFa": "«کد ملی» = «0012345679»",
+      "matches": [0]
+    },
+    {
+      "name": "quoted multi-word label",
+      "text": "\"نام و نام خانوادگی\" ~ «احمدی»",
+      "condition": {"field": "fullName", "op": "contains", "value": "احمدی"},
+      "sort": [],
+      "errors": [],
+      "format": "«نام و نام خانوادگی» ~ «احمدی»",
+      "formatFa": "«نام و نام خانوادگی» ~ «احمدی»",
+      "matches": [1]
+    },
+    {
+      "name": "label with ZWNJ written with a space",
+      "text": "«برچسب ها» = «ویژه»",
+      "condition": {"field": "tags", "op": "contains", "value": "vip"},
+      "sort": [],
+      "errors": [],
+      "format": "برچسب‌ها ~ «ویژه»",
+      "formatFa": "برچسب‌ها ~ «ویژه»",
+      "matches": [0, 3]
+    },
+    {
+      "name": "multi-valued field: IN is any of",
+      "text": "tags IN («ویژه», «مشتری جدید»)",
+      "condition": {"any": [{"field": "tags", "op": "contains", "value": "vip"}, {"field": "tags", "op": "contains", "value": "new"}]},
+      "sort": [],
+      "errors": [],
+      "format": "برچسب‌ها ~ «ویژه» OR برچسب‌ها ~ «مشتری جدید»",
+      "formatFa": "برچسب‌ها ~ «ویژه» یا برچسب‌ها ~ «مشتری جدید»",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "multi-valued field: NOT IN is none of",
+      "text": "tags NOT IN (vip, risk)",
+      "condition": {"all": [{"field": "tags", "op": "ncontains", "value": "vip"}, {"field": "tags", "op": "ncontains", "value": "risk"}]},
+      "sort": [],
+      "errors": [],
+      "format": "برچسب‌ها !~ «ویژه» AND برچسب‌ها !~ «پرخطر»",
+      "formatFa": "برچسب‌ها !~ «ویژه» و برچسب‌ها !~ «پرخطر»",
+      "matches": [2, 4]
+    },
+    {
+      "name": "multi-valued field: != is does not contain",
+      "text": "برچسب‌ها != پرخطر",
+      "condition": {"field": "tags", "op": "ncontains", "value": "risk"},
+      "sort": [],
+      "errors": [],
+      "format": "برچسب‌ها !~ «پرخطر»",
+      "formatFa": "برچسب‌ها !~ «پرخطر»",
+      "matches": [0, 2, 4]
+    },
+    {
+      "name": "bare option value of a system field",
+      "text": "$status = draft",
+      "condition": {"field": "$status", "op": "eq", "value": "draft"},
+      "sort": [],
+      "errors": [],
+      "format": "$status = «پیش‌نویس»",
+      "formatFa": "$status = «پیش‌نویس»",
+      "matches": [2]
+    },
+    {
+      "name": "system field label (own field wins for an equal label)",
+      "text": "$status = «ثبت‌شده» AND وضعیت = «ثبت‌شده»",
+      "condition": {"all": [{"field": "$status", "op": "eq", "value": "submitted"}, {"field": "status", "op": "eq", "value": "registered"}]},
+      "sort": [],
+      "errors": [],
+      "format": "$status = «ثبت‌شده» AND وضعیت = «ثبت‌شده»",
+      "formatFa": "$status = «ثبت‌شده» و وضعیت = «ثبت‌شده»",
+      "matches": [0]
+    },
+    {
+      "name": "<> is !=",
+      "text": "branch <> \"thr\"",
+      "condition": {"field": "branch", "op": "ne", "value": "thr"},
+      "sort": [],
+      "errors": [],
+      "format": "شعبه != «تهران»",
+      "formatFa": "شعبه != «تهران»",
+      "matches": [1, 2, 4]
+    },
+    {
+      "name": "Jalali date on a date field",
+      "text": "سررسید = 1404/07/15",
+      "condition": {"field": "dueDate", "op": "eq", "value": "2025-10-07"},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1404/07/15",
+      "formatFa": "سررسید = 1404/07/15",
+      "matches": [1]
+    },
+    {
+      "name": "ISO date on a date field",
+      "text": "dueDate < 2025-10-08",
+      "condition": {"field": "dueDate", "op": "lt", "value": "2025-10-08"},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید < 1404/07/16",
+      "formatFa": "سررسید < 1404/07/16",
+      "matches": [1]
+    },
+    {
+      "name": "Jalali date with Persian digits",
+      "text": "سررسید >= ۱۴۰۵/۰۹/۰۱",
+      "condition": {"field": "dueDate", "op": "gte", "value": "2026-11-22"},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= 1405/09/01",
+      "formatFa": "سررسید >= 1405/09/01",
+      "matches": [0, 2]
+    },
+    {
+      "name": "a day on a date-time field is the whole Tehran day",
+      "text": "signedAt = 1404/07/15",
+      "condition": {
+        "all": [{"field": "signedAt", "op": "gte", "value": "2025-10-06T20:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2025-10-07T20:30:00Z"}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1404/07/15 AND «زمان امضا» < 1404/07/16",
+      "formatFa": "«زمان امضا» >= 1404/07/15 و «زمان امضا» < 1404/07/16",
+      "matches": [1]
+    },
+    {
+      "name": "after a day on a date-time field",
+      "text": "«زمان امضا» > 1405/09/08",
+      "condition": {"field": "signedAt", "op": "gte", "value": "2026-11-29T20:30:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1405/09/09",
+      "formatFa": "«زمان امضا» >= 1405/09/09",
+      "matches": []
+    },
+    {
+      "name": "until a day (inclusive) on a date-time field",
+      "text": "signedAt <= 1405/06/10",
+      "condition": {"field": "signedAt", "op": "lt", "value": "2026-09-01T20:30:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» < 1405/06/11",
+      "formatFa": "«زمان امضا» < 1405/06/11",
+      "matches": [1, 3]
+    },
+    {
+      "name": "not on a day",
+      "text": "signedAt != 1404/07/15",
+      "condition": {
+        "not": {
+          "all": [{"field": "signedAt", "op": "gte", "value": "2025-10-06T20:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2025-10-07T20:30:00Z"}]
+        }
+      },
+      "sort": [],
+      "errors": [],
+      "format": "NOT («زمان امضا» >= 1404/07/15 AND «زمان امضا» < 1404/07/16)",
+      "formatFa": "نه («زمان امضا» >= 1404/07/15 و «زمان امضا» < 1404/07/16)",
+      "matches": [0, 2, 3, 4]
+    },
+    {
+      "name": "relative days on created date: within the last 7 days",
+      "text": "$createdAt >= -7d",
+      "condition": {"field": "$createdAt", "op": "withinLastDays", "value": 7},
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» >= -7d",
+      "formatFa": "«تاریخ ثبت» >= -7d",
+      "matches": [0, 2, 4]
+    },
+    {
+      "name": "relative weeks: older than two weeks",
+      "text": "«تاریخ ثبت» < -2w",
+      "condition": {"field": "$createdAt", "op": "olderThanDays", "value": 14},
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» < -14d",
+      "formatFa": "«تاریخ ثبت» < -14d",
+      "matches": [1, 3]
+    },
+    {
+      "name": "relative months on a date-time field (Jalali months)",
+      "text": "$createdAt >= -3m",
+      "condition": {"field": "$createdAt", "op": "gte", "value": "2026-08-31T20:30:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» >= 1405/06/10",
+      "formatFa": "«تاریخ ثبت» >= 1405/06/10",
+      "matches": [0, 2, 3, 4]
+    },
+    {
+      "name": "relative days on a date field",
+      "text": "dueDate >= -7d AND dueDate <= +1d",
+      "condition": {"all": [{"field": "dueDate", "op": "gte", "value": "2026-11-24"}, {"field": "dueDate", "op": "lte", "value": "2026-12-02"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= 1405/09/03 AND سررسید <= 1405/09/11",
+      "formatFa": "سررسید >= 1405/09/03 و سررسید <= 1405/09/11",
+      "matches": [0, 2]
+    },
+    {
+      "name": "relative day equality on a date-time field",
+      "text": "$createdAt = -1d",
+      "condition": {
+        "all": [{"field": "$createdAt", "op": "gte", "value": "2026-11-29T20:30:00Z"}, {"field": "$createdAt", "op": "lt", "value": "2026-11-30T20:30:00Z"}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» >= 1405/09/09 AND «تاریخ ثبت» < 1405/09/10",
+      "formatFa": "«تاریخ ثبت» >= 1405/09/09 و «تاریخ ثبت» < 1405/09/10",
+      "matches": [2]
+    },
+    {
+      "name": "today() and today(n)",
+      "text": "dueDate = today() OR dueDate = today(1)",
+      "condition": {"any": [{"field": "dueDate", "op": "eq", "value": "2026-12-01"}, {"field": "dueDate", "op": "eq", "value": "2026-12-02"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1405/09/10 OR سررسید = 1405/09/11",
+      "formatFa": "سررسید = 1405/09/10 یا سررسید = 1405/09/11",
+      "matches": [2]
+    },
+    {
+      "name": "now() on a date field: due date passed",
+      "text": "dueDate < now()",
+      "condition": {"field": "dueDate", "op": "olderThanDays", "value": 0},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید < now()",
+      "formatFa": "سررسید < now()",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "Persian alias of now()",
+      "text": "سررسید > اکنون()",
+      "condition": {"field": "dueDate", "op": "withinLastDays", "value": 0},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= now()",
+      "formatFa": "سررسید >= now()",
+      "matches": [2]
+    },
+    {
+      "name": "startOfMonth() on created date",
+      "text": "$createdAt >= startOfMonth()",
+      "condition": {"field": "$createdAt", "op": "gte", "value": "2026-11-21T20:30:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» >= 1405/09/01",
+      "formatFa": "«تاریخ ثبت» >= 1405/09/01",
+      "matches": [0, 2, 4]
+    },
+    {
+      "name": "last month: startOfMonth(-1) until startOfMonth()",
+      "text": "$createdAt >= startOfMonth(-1) AND $createdAt < startOfMonth()",
+      "condition": {
+        "all": [{"field": "$createdAt", "op": "gte", "value": "2026-10-22T20:30:00Z"}, {"field": "$createdAt", "op": "lt", "value": "2026-11-21T20:30:00Z"}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» >= 1405/08/01 AND «تاریخ ثبت» < 1405/09/01",
+      "formatFa": "«تاریخ ثبت» >= 1405/08/01 و «تاریخ ثبت» < 1405/09/01",
+      "matches": [3]
+    },
+    {
+      "name": "startOfWeek() (Saturday) and endOfWeek()",
+      "text": "dueDate >= startOfWeek() AND dueDate <= endOfWeek()",
+      "condition": {"all": [{"field": "dueDate", "op": "gte", "value": "2026-11-28"}, {"field": "dueDate", "op": "lte", "value": "2026-12-04"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= 1405/09/07 AND سررسید <= 1405/09/13",
+      "formatFa": "سررسید >= 1405/09/07 و سررسید <= 1405/09/13",
+      "matches": [0, 2]
+    },
+    {
+      "name": "endOfMonth() and startOfYear()",
+      "text": "dueDate <= endOfMonth() AND $createdAt >= startOfYear()",
+      "condition": {"all": [{"field": "dueDate", "op": "lte", "value": "2026-12-21"}, {"field": "$createdAt", "op": "gte", "value": "2026-03-20T20:30:00Z"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید <= 1405/09/30 AND «تاریخ ثبت» >= 1405/01/01",
+      "formatFa": "سررسید <= 1405/09/30 و «تاریخ ثبت» >= 1405/01/01",
+      "matches": [0, 2, 3]
+    },
+    {
+      "name": "currentUser() on a user field",
+      "text": "$createdBy = currentUser()",
+      "condition": {"field": "$createdBy", "op": "isMe"},
+      "sort": [],
+      "errors": [],
+      "format": "ثبت‌کننده = currentUser()",
+      "formatFa": "ثبت‌کننده = currentUser()",
+      "matches": [0, 2]
+    },
+    {
+      "name": "not me",
+      "text": "officer != currentUser()",
+      "condition": {"not": {"field": "officer", "op": "isMe"}},
+      "sort": [],
+      "errors": [],
+      "format": "NOT کارشناس = currentUser()",
+      "formatFa": "نه کارشناس = currentUser()",
+      "matches": [1, 2, 4]
+    },
+    {
+      "name": "currentUser() in a multi-user field",
+      "text": "بررسی‌کنندگان ~ currentUser()",
+      "condition": {"field": "reviewers", "op": "contains", "ref": "user.id"},
+      "sort": [],
+      "errors": [],
+      "format": "بررسی‌کنندگان ~ currentUser()",
+      "formatFa": "بررسی‌کنندگان ~ currentUser()",
+      "matches": [0]
+    },
+    {
+      "name": "Persian alias of currentUser()",
+      "text": "مالک = من()",
+      "condition": {"field": "$owner", "op": "isMe"},
+      "sort": [],
+      "errors": [],
+      "format": "مالک = currentUser()",
+      "formatFa": "مالک = currentUser()",
+      "matches": [0, 2, 3]
+    },
+    {
+      "name": "myGroups()",
+      "text": "team IN myGroups()",
+      "condition": {"field": "team", "op": "inMyGroups"},
+      "sort": [],
+      "errors": [],
+      "format": "گروه IN myGroups()",
+      "formatFa": "گروه در myGroups()",
+      "matches": [0]
+    },
+    {
+      "name": "not in my groups",
+      "text": "team NOT IN myGroups()",
+      "condition": {"not": {"field": "team", "op": "inMyGroups"}},
+      "sort": [],
+      "errors": [],
+      "format": "NOT گروه IN myGroups()",
+      "formatFa": "نه گروه در myGroups()",
+      "matches": [1, 2, 3, 4]
+    },
+    {
+      "name": "myUnit()",
+      "text": "$orgUnit = myUnit()",
+      "condition": {"field": "$orgUnit", "op": "inMyUnit"},
+      "sort": [],
+      "errors": [],
+      "format": "«واحد ثبت‌کننده» = myUnit()",
+      "formatFa": "«واحد ثبت‌کننده» = myUnit()",
+      "matches": [0, 2, 4]
+    },
+    {
+      "name": "myUnitTree()",
+      "text": "unit IN myUnitTree()",
+      "condition": {"field": "unit", "op": "inMyUnitTree"},
+      "sort": [],
+      "errors": [],
+      "format": "واحد IN myUnitTree()",
+      "formatFa": "واحد در myUnitTree()",
+      "matches": [0],
+      "parity": false,
+      "why": "the in-memory evaluator does not know the org tree"
+    },
+    {
+      "name": "IN with a function and an id",
+      "text": "$createdBy IN (currentUser(), \"22222222-2222-2222-2222-222222222222\")",
+      "condition": {"any": [{"field": "$createdBy", "op": "in", "value": ["22222222-2222-2222-2222-222222222222"]}, {"field": "$createdBy", "op": "isMe"}]},
+      "sort": [],
+      "errors": [],
+      "format": "ثبت‌کننده IN («22222222-2222-2222-2222-222222222222») OR ثبت‌کننده = currentUser()",
+      "formatFa": "ثبت‌کننده در («22222222-2222-2222-2222-222222222222») یا ثبت‌کننده = currentUser()",
+      "matches": [0, 1, 2, 3, 4]
+    },
+    {
+      "name": "reference to the person's attribute",
+      "text": "branch = user.attributes.branch",
+      "condition": {"field": "branch", "op": "eq", "ref": "user.attributes.branch"},
+      "sort": [],
+      "errors": [],
+      "format": "شعبه = user.attributes.branch",
+      "formatFa": "شعبه = user.attributes.branch",
+      "matches": [0, 3]
+    },
+    {
+      "name": "a person written by name (resolved on the server)",
+      "text": "officer = \"maryam\"",
+      "condition": {"field": "officer", "op": "eq", "value": "maryam"},
+      "sort": [],
+      "errors": [],
+      "names": [{"kind": "user", "text": "maryam", "start": 10, "end": 18}],
+      "format": "کارشناس = «maryam»",
+      "formatFa": "کارشناس = «maryam»",
+      "matches": []
+    },
+    {
+      "name": "BETWEEN numbers",
+      "text": "amount BETWEEN 100,000,000 AND 800,000,000",
+      "condition": {"field": "amount", "op": "between", "value": [100000000, 800000000]},
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ BETWEEN 100000000 AND 800000000",
+      "formatFa": "مبلغ بین 100000000 و 800000000",
+      "matches": [0, 1]
+    },
+    {
+      "name": "BETWEEN in Persian",
+      "text": "مبلغ بین ۱۰۰٬۰۰۰٬۰۰۰ و ۸۰۰٬۰۰۰٬۰۰۰",
+      "condition": {"field": "amount", "op": "between", "value": [100000000, 800000000]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ BETWEEN 100000000 AND 800000000",
+      "formatFa": "مبلغ بین 100000000 و 800000000",
+      "matches": [0, 1]
+    },
+    {
+      "name": "BETWEEN days on a date-time field",
+      "text": "$createdAt BETWEEN 1405/09/01 AND 1405/09/09",
+      "condition": {
+        "all": [{"field": "$createdAt", "op": "gte", "value": "2026-11-21T20:30:00Z"}, {"field": "$createdAt", "op": "lt", "value": "2026-11-30T20:30:00Z"}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«تاریخ ثبت» >= 1405/09/01 AND «تاریخ ثبت» < 1405/09/10",
+      "formatFa": "«تاریخ ثبت» >= 1405/09/01 و «تاریخ ثبت» < 1405/09/10",
+      "matches": [0, 2]
+    },
+    {
+      "name": "BETWEEN days on a date field",
+      "text": "dueDate BETWEEN 1405/09/01 AND 1405/09/30",
+      "condition": {"field": "dueDate", "op": "between", "value": ["2026-11-22", "2026-12-21"]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید BETWEEN 1405/09/01 AND 1405/09/30",
+      "formatFa": "سررسید بین 1405/09/01 و 1405/09/30",
+      "matches": [0, 2]
+    },
+    {
+      "name": "booleans: true, Persian بله/خیر, quoted",
+      "text": "urgent = true OR فوری != خیر OR urgent = \"بله\"",
+      "condition": {
+        "any": [
+          {"field": "urgent", "op": "eq", "value": true},
+          {"field": "urgent", "op": "ne", "value": false},
+          {"field": "urgent", "op": "eq", "value": true}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "فوری = true OR فوری != false OR فوری = true",
+      "formatFa": "فوری = true یا فوری != false یا فوری = true",
+      "matches": [0, 2, 3, 4]
+    },
+    {
+      "name": "quoted Tehran wall-clock time",
+      "text": "signedAt >= \"1405/09/08 13:30\"",
+      "condition": {"field": "signedAt", "op": "gte", "value": "2026-11-29T10:00:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= «2026-11-29T10:00:00Z»",
+      "formatFa": "«زمان امضا» >= «2026-11-29T10:00:00Z»",
+      "matches": [0]
+    },
+    {
+      "name": "quoted ISO instant",
+      "text": "signedAt < \"2026-11-29T10:00:00Z\"",
+      "condition": {"field": "signedAt", "op": "lt", "value": "2026-11-29T10:00:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» < «2026-11-29T10:00:00Z»",
+      "formatFa": "«زمان امضا» < «2026-11-29T10:00:00Z»",
+      "matches": [1, 3]
+    },
+    {
+      "name": "text field equality and title search",
+      "text": "$number = \"LN-1405-0001\" OR $title ~ «خودرو»",
+      "condition": {"any": [{"field": "$number", "op": "eq", "value": "LN-1405-0001"}, {"field": "$title", "op": "contains", "value": "خودرو"}]},
+      "sort": [],
+      "errors": [],
+      "format": "شماره = «LN-1405-0001» OR عنوان ~ «خودرو»",
+      "formatFa": "شماره = «LN-1405-0001» یا عنوان ~ «خودرو»",
+      "matches": [0, 1]
+    },
+    {
+      "name": "only ORDER BY with several keys",
+      "text": "ORDER BY $createdAt DESC, amount",
+      "condition": null,
+      "sort": [{"field": "$createdAt", "dir": "desc"}, {"field": "amount", "dir": "asc"}],
+      "errors": [],
+      "format": "ORDER BY «تاریخ ثبت» DESC, مبلغ ASC",
+      "formatFa": "مرتب بر اساس «تاریخ ثبت» نزولی، مبلغ صعودی"
+    },
+    {
+      "name": "Persian ORDER BY with a quoted label and directions",
+      "text": "شعبه = «تهران» مرتب بر اساس «تاریخ ثبت» نزولی، مبلغ صعودی",
+      "condition": {"field": "branch", "op": "eq", "value": "thr"},
+      "sort": [{"field": "$createdAt", "dir": "desc"}, {"field": "amount", "dir": "asc"}],
+      "errors": [],
+      "persian": true,
+      "format": "شعبه = «تهران» ORDER BY «تاریخ ثبت» DESC, مبلغ ASC",
+      "formatFa": "شعبه = «تهران» مرتب بر اساس «تاریخ ثبت» نزولی، مبلغ صعودی",
+      "matches": [0, 3]
+    },
+    {
+      "name": "ORDER BY written with مرتب‌سازی",
+      "text": "مرتب‌سازی بر اساس مبلغ",
+      "condition": null,
+      "sort": [{"field": "amount", "dir": "asc"}],
+      "errors": [],
+      "persian": true,
+      "format": "ORDER BY مبلغ ASC",
+      "formatFa": "مرتب بر اساس مبلغ صعودی"
+    },
+    {
+      "name": "bidi marks and zero-width spaces count as spaces",
+      "text": "مبلغ‏ > ‎۵۰۰ ‌و‌ شعبه = «تهران»",
+      "condition": {"all": [{"field": "amount", "op": "gt", "value": 500}, {"field": "branch", "op": "eq", "value": "thr"}]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "مبلغ > 500 AND شعبه = «تهران»",
+      "formatFa": "مبلغ > 500 و شعبه = «تهران»",
+      "matches": [0, 3]
+    },
+    {"name": "empty text", "text": "   ", "condition": null, "sort": [], "errors": [], "format": "", "formatFa": ""},
+    {
+      "name": "error: misspelled field with a suggestion",
+      "text": "مبلع > 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "فیلد «مبلع» شناخته نیست؛ منظورتان «مبلغ» است؟", "start": 0, "end": 4}]
+    },
+    {
+      "name": "error: unknown field",
+      "text": "amount > 5 AND color = \"red\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "فیلد «color» شناخته نیست.", "start": 15, "end": 20}]
+    },
+    {
+      "name": "error: two semantic errors are both reported",
+      "text": "مبلع > 5 AND branch = «مشهد»",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "فیلد «مبلع» شناخته نیست؛ منظورتان «مبلغ» است؟", "start": 0, "end": 4},
+        {"message": "«مشهد» از گزینه‌های «شعبه» نیست.", "start": 22, "end": 28}
+      ]
+    },
+    {
+      "name": "error: value is not an option",
+      "text": "branch = «مشهد»",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«مشهد» از گزینه‌های «شعبه» نیست.", "start": 9, "end": 15}]
+    },
+    {
+      "name": "error: not a number",
+      "text": "amount > \"abc\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«مبلغ» عددی است و «abc» عدد نیست.", "start": 9, "end": 14}]
+    },
+    {
+      "name": "error: value missing at the end",
+      "text": "amount >",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از «>» مقدار لازم است.", "start": 8, "end": 8}]
+    },
+    {
+      "name": "error: operator missing",
+      "text": "amount 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از «amount» عملگر لازم است، نه «5».", "start": 7, "end": 8}]
+    },
+    {
+      "name": "error: unclosed parenthesis",
+      "text": "(amount > 5 AND branch = \"thr\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "این پرانتز بسته نشده است.", "start": 0, "end": 1}]
+    },
+    {
+      "name": "error: extra closing parenthesis",
+      "text": "amount > 5)",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پرانتز بسته اضافه است.", "start": 10, "end": 11}]
+    },
+    {
+      "name": "error: unclosed string",
+      "text": "fullName ~ \"abc",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "متن داخل گیومه بسته نشده است.", "start": 11, "end": 15}]
+    },
+    {
+      "name": "error: invalid Jalali date",
+      "text": "dueDate = 1404/13/01",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "تاریخ «1404/13/01» درست نیست؛ مثل 1404/07/15 یا 2025-10-07 بنویسید.", "start": 10, "end": 20}]
+    },
+    {
+      "name": "error: two clauses without AND/OR",
+      "text": "amount > 5 branch = \"thr\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«branch» اینجا انتظار نمی‌رفت؛ شاید «AND» یا «OR» جا افتاده است.", "start": 11, "end": 17}]
+    },
+    {
+      "name": "error: sensitive field not filterable for this person",
+      "text": "income > 100",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "جستجو روی «درآمد ماهانه» برای شما مجاز نیست.", "start": 0, "end": 6}]
+    },
+    {
+      "name": "error: grid field is not searchable",
+      "text": "items ~ \"x\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "جستجو روی «اقلام» ممکن نیست.", "start": 0, "end": 5}]
+    },
+    {
+      "name": "error: operator does not fit a choice field",
+      "text": "branch > \"thr\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عملگر «>» برای «شعبه» به کار نمی‌رود.", "start": 7, "end": 8}]
+    },
+    {
+      "name": "error: ~ does not fit a number",
+      "text": "amount ~ 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عملگر «~» برای «مبلغ» به کار نمی‌رود.", "start": 7, "end": 8}]
+    },
+    {
+      "name": "error: function does not fit the field",
+      "text": "amount = currentUser()",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "تابع «currentUser()» برای «مبلغ» به کار نمی‌رود.", "start": 9, "end": 22}]
+    },
+    {
+      "name": "error: unknown function",
+      "text": "dueDate = yesterday()",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "تابع «yesterday» شناخته نیست.", "start": 10, "end": 19}]
+    },
+    {
+      "name": "error: bare text value",
+      "text": "fullName = علی",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "مقدار «علی» را داخل گیومه بنویسید.", "start": 11, "end": 14}]
+    },
+    {
+      "name": "error: IS without EMPTY",
+      "text": "fullName IS 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از IS باید EMPTY یا NOT EMPTY بیاید.", "start": 9, "end": 11}]
+    },
+    {
+      "name": "error: empty IN list",
+      "text": "branch IN ()",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "فهرست مقادیر خالی است.", "start": 10, "end": 12}]
+    },
+    {
+      "name": "error: missing comma in a list",
+      "text": "branch IN (\"thr\" \"shz\")",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "در فهرست مقادیر «,» یا «)» لازم است، نه «\"shz\"».", "start": 17, "end": 22}]
+    },
+    {
+      "name": "error: sorting by a multi-valued field",
+      "text": "ORDER BY tags",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "مرتب‌سازی بر اساس «برچسب‌ها» ممکن نیست.", "start": 9, "end": 13}]
+    },
+    {
+      "name": "error: unknown character",
+      "text": "amount > 5 & branch = \"thr\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "نویسهٔ «&» اینجا معنا ندارد.", "start": 11, "end": 12}]
+    },
+    {
+      "name": "error: malformed number",
+      "text": "amount > 12abc",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عدد «12abc» درست نیست.", "start": 9, "end": 14}]
+    },
+    {
+      "name": "error: unknown reference",
+      "text": "branch = user.foo",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "ویژگی «user.foo» شناخته نیست.", "start": 9, "end": 17}]
+    },
+    {
+      "name": "error: BETWEEN without AND",
+      "text": "amount BETWEEN 1 5",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از مقدار اول «BETWEEN» واژهٔ AND لازم است.", "start": 17, "end": 18}]
+    },
+    {
+      "name": "error: condition missing after AND",
+      "text": "amount > 5 AND",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "عبارت ناتمام است؛ اینجا شرطی لازم است.", "start": 14, "end": 14}]
+    },
+    {
+      "name": "error: NOT without IN after a field",
+      "text": "branch NOT \"thr\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از NOT باید IN بیاید.", "start": 7, "end": 10}]
+    },
+    {
+      "name": "error: function argument",
+      "text": "dueDate = today(x)",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "ورودی تابع «today()» باید یک عدد صحیح باشد.", "start": 16, "end": 17}]
+    },
+    {
+      "name": "error: date in a number field",
+      "text": "amount = 1404/01/01",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«مبلغ» عددی است و «1404/01/01» عدد نیست.", "start": 9, "end": 19}]
+    },
+    {
+      "name": "error: not a date",
+      "text": "dueDate = \"فردا\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«سررسید» تاریخ است و «فردا» تاریخ نیست؛ مثل 1404/07/15 بنویسید.", "start": 10, "end": 16}]
+    },
+    {
+      "name": "error: not a boolean",
+      "text": "urgent = \"شاید\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«فوری» بله/خیر است؛ به جای «شاید» بنویسید true یا false.", "start": 9, "end": 15}]
+    },
+    {
+      "name": "boundary: a Tehran midnight is inside the day it starts",
+      "text": "$updatedAt >= startOfMonth()",
+      "condition": {"field": "$updatedAt", "op": "gte", "value": "2026-11-21T20:30:00Z"},
+      "sort": [],
+      "errors": [],
+      "format": "«آخرین تغییر» >= 1405/09/01",
+      "formatFa": "«آخرین تغییر» >= 1405/09/01",
+      "matches": [0, 2, 3, 4]
+    },
+    {
+      "name": "numbers with thousands separators inside an IN list",
+      "text": "amount IN (750,000,000, 50,000,000)",
+      "condition": {"field": "amount", "op": "in", "value": [750000000, 50000000]},
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ IN (750000000, 50000000)",
+      "formatFa": "مبلغ در (750000000، 50000000)",
+      "matches": [0, 3]
+    },
+    {
+      "name": "NOT IN numbers and signed numbers",
+      "text": "amount NOT IN (1, 2) AND amount > -5 AND rate < +30",
+      "condition": {
+        "all": [{"field": "amount", "op": "nin", "value": [1, 2]}, {"field": "amount", "op": "gt", "value": -5}, {"field": "rate", "op": "lt", "value": 30}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "مبلغ NOT IN (1, 2) AND مبلغ > -5 AND نرخ < 30",
+      "formatFa": "مبلغ نه در (1، 2) و مبلغ > -5 و نرخ < 30",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "IN days on a date field",
+      "text": "dueDate IN (1405/09/09, 1405/09/11)",
+      "condition": {"any": [{"field": "dueDate", "op": "eq", "value": "2026-11-30"}, {"field": "dueDate", "op": "eq", "value": "2026-12-02"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1405/09/09 OR سررسید = 1405/09/11",
+      "formatFa": "سررسید = 1405/09/09 یا سررسید = 1405/09/11",
+      "matches": [0, 2]
+    },
+    {
+      "name": "IN one day on a date-time field",
+      "text": "signedAt IN (1404/07/15)",
+      "condition": {
+        "all": [{"field": "signedAt", "op": "gte", "value": "2025-10-06T20:30:00Z"}, {"field": "signedAt", "op": "lt", "value": "2025-10-07T20:30:00Z"}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«زمان امضا» >= 1404/07/15 AND «زمان امضا» < 1404/07/16",
+      "formatFa": "«زمان امضا» >= 1404/07/15 و «زمان امضا» < 1404/07/16",
+      "matches": [1]
+    },
+    {
+      "name": "Gregorian date with slashes and a Jalali date with dashes",
+      "text": "dueDate = 2026/12/02 OR dueDate = 1405-09-08",
+      "condition": {"any": [{"field": "dueDate", "op": "eq", "value": "2026-12-02"}, {"field": "dueDate", "op": "eq", "value": "2026-11-29"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1405/09/11 OR سررسید = 1405/09/08",
+      "formatFa": "سررسید = 1405/09/11 یا سررسید = 1405/09/08",
+      "matches": [2]
+    },
+    {
+      "name": "quoted day on a date field",
+      "text": "dueDate = \"1405/09/11\"",
+      "condition": {"field": "dueDate", "op": "eq", "value": "2026-12-02"},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید = 1405/09/11",
+      "formatFa": "سررسید = 1405/09/11",
+      "matches": [2]
+    },
+    {
+      "name": "startOfYear(-1) and endOfYear()",
+      "text": "dueDate >= startOfYear(-1) AND dueDate <= endOfYear()",
+      "condition": {"all": [{"field": "dueDate", "op": "gte", "value": "2025-03-21"}, {"field": "dueDate", "op": "lte", "value": "2027-03-20"}]},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید >= 1404/01/01 AND سررسید <= 1405/12/29",
+      "formatFa": "سررسید >= 1404/01/01 و سررسید <= 1405/12/29",
+      "matches": [0, 1, 2, 3]
+    },
+    {
+      "name": "reference to today (env.today)",
+      "text": "dueDate < env.today",
+      "condition": {"field": "dueDate", "op": "lt", "ref": "env.today"},
+      "sort": [],
+      "errors": [],
+      "format": "سررسید < env.today",
+      "formatFa": "سررسید < env.today",
+      "matches": [0, 1, 3]
+    },
+    {
+      "name": "NOT before parentheses in Persian",
+      "text": "نه (شعبه = «تهران» یا شعبه = «شیراز»)",
+      "condition": {"not": {"any": [{"field": "branch", "op": "eq", "value": "thr"}, {"field": "branch", "op": "eq", "value": "shz"}]}},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "NOT (شعبه = «تهران» OR شعبه = «شیراز»)",
+      "formatFa": "نه (شعبه = «تهران» یا شعبه = «شیراز»)",
+      "matches": [2, 4]
+    },
+    {
+      "name": "mixed Persian and English keywords",
+      "text": "amount > 5 و branch = \"thr\" OR urgent = true",
+      "condition": {
+        "any": [
+          {"all": [{"field": "amount", "op": "gt", "value": 5}, {"field": "branch", "op": "eq", "value": "thr"}]},
+          {"field": "urgent", "op": "eq", "value": true}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "(مبلغ > 5 AND شعبه = «تهران») OR فوری = true",
+      "formatFa": "(مبلغ > 5 و شعبه = «تهران») یا فوری = true",
+      "matches": [0, 3]
+    },
+    {
+      "name": "multi-valued field IS EMPTY",
+      "text": "tags IS EMPTY OR urgent IS NOT EMPTY",
+      "condition": {"any": [{"field": "tags", "op": "empty"}, {"field": "urgent", "op": "notEmpty"}]},
+      "sort": [],
+      "errors": [],
+      "format": "برچسب‌ها IS EMPTY OR فوری IS NOT EMPTY",
+      "formatFa": "برچسب‌ها خالی است یا فوری خالی نیست",
+      "matches": [0, 1, 2, 3, 4]
+    },
+    {
+      "name": "NOT IN with a function and an id",
+      "text": "$createdBy NOT IN (currentUser(), \"22222222-2222-2222-2222-222222222222\")",
+      "condition": {
+        "not": {"any": [{"field": "$createdBy", "op": "in", "value": ["22222222-2222-2222-2222-222222222222"]}, {"field": "$createdBy", "op": "isMe"}]}
+      },
+      "sort": [],
+      "errors": [],
+      "format": "NOT (ثبت‌کننده IN («22222222-2222-2222-2222-222222222222») OR ثبت‌کننده = currentUser())",
+      "formatFa": "نه (ثبت‌کننده در («22222222-2222-2222-2222-222222222222») یا ثبت‌کننده = currentUser())",
+      "matches": []
+    },
+    {
+      "name": "IN with a single function in parentheses",
+      "text": "$owner IN (currentUser())",
+      "condition": {"field": "$owner", "op": "isMe"},
+      "sort": [],
+      "errors": [],
+      "format": "مالک = currentUser()",
+      "formatFa": "مالک = currentUser()",
+      "matches": [0, 2, 3]
+    },
+    {
+      "name": "upper-case id is written in lower case",
+      "text": "officer = \"22222222-2222-2222-2222-22222222222A\" OR officer = \"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA\"",
+      "condition": {
+        "any": [
+          {"field": "officer", "op": "eq", "value": "22222222-2222-2222-2222-22222222222a"},
+          {"field": "officer", "op": "eq", "value": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "کارشناس = «22222222-2222-2222-2222-22222222222a» OR کارشناس = «aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa»",
+      "formatFa": "کارشناس = «22222222-2222-2222-2222-22222222222a» یا کارشناس = «aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa»",
+      "matches": []
+    },
+    {
+      "name": "names of a person, a group and a unit code",
+      "text": "ثبت‌کننده = «مریم احمدی» AND گروه = «اعتبارات» AND واحد = 1234",
+      "condition": {
+        "all": [
+          {"field": "$createdBy", "op": "eq", "value": "مریم احمدی"},
+          {"field": "team", "op": "eq", "value": "اعتبارات"},
+          {"field": "unit", "op": "eq", "value": "1234"}
+        ]
+      },
+      "sort": [],
+      "errors": [],
+      "names": [
+        {"kind": "user", "text": "مریم احمدی", "start": 12, "end": 24},
+        {"kind": "group", "text": "اعتبارات", "start": 36, "end": 46},
+        {"kind": "unit", "text": "1234", "start": 58, "end": 62}
+      ],
+      "format": "ثبت‌کننده = «مریم احمدی» AND گروه = «اعتبارات» AND واحد = «1234»",
+      "formatFa": "ثبت‌کننده = «مریم احمدی» و گروه = «اعتبارات» و واحد = «1234»",
+      "matches": []
+    },
+    {
+      "name": "error: currentUser() takes no argument",
+      "text": "$createdBy = currentUser(1)",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "تابع «currentUser()» ورودی نمی‌گیرد.", "start": 25, "end": 26}]
+    },
+    {
+      "name": "error: a star alone is no search text",
+      "text": "fullName ~ \"*\"",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "متن جستجو خالی است.", "start": 11, "end": 14}]
+    },
+    {
+      "name": "error: unknown sort direction",
+      "text": "ORDER BY amount DOWN",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "«DOWN» اینجا انتظار نمی‌رفت؛ شاید «AND» یا «OR» جا افتاده است.", "start": 16, "end": 20}]
+    },
+    {
+      "name": "error: parentheses nested too deep",
+      "text": "((((((((((((((((((amount > 1))))))))))))))))))",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پرانتزها بیش از حد تودرتو هستند.", "start": 16, "end": 17}]
+    },
+    {
+      "name": "error: value missing inside a list",
+      "text": "branch IN (\"thr\", )",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از «,» مقدار لازم است، نه «)».", "start": 18, "end": 19}]
+    },
+    {
+      "name": "error: ORDER BY without a field",
+      "text": "amount > 1 ORDER BY",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "پس از «ORDER BY» نام فیلد لازم است.", "start": 19, "end": 19}]
+    },
+    {
+      "name": "error: keyword where a field is expected",
+      "text": "AND amount > 1",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "اینجا نام فیلد لازم است، نه «AND».", "start": 0, "end": 3}]
+    },
+    {
+      "name": "labels of several words without quotes",
+      "text": "تاریخ ثبت >= startOfMonth() و نام و نام خانوادگی ~ «احمدی»",
+      "condition": {"all": [{"field": "$createdAt", "op": "gte", "value": "2026-11-21T20:30:00Z"}, {"field": "fullName", "op": "contains", "value": "احمدی"}]},
+      "sort": [],
+      "errors": [],
+      "persian": true,
+      "format": "«تاریخ ثبت» >= 1405/09/01 AND «نام و نام خانوادگی» ~ «احمدی»",
+      "formatFa": "«تاریخ ثبت» >= 1405/09/01 و «نام و نام خانوادگی» ~ «احمدی»",
+      "matches": []
+    },
+    {
+      "name": "the longest label wins over a one-word field",
+      "text": "واحد ثبت‌کننده = myUnit() AND واحد IN myUnitTree()",
+      "condition": {"all": [{"field": "$orgUnit", "op": "inMyUnit"}, {"field": "unit", "op": "inMyUnitTree"}]},
+      "sort": [],
+      "errors": [],
+      "format": "«واحد ثبت‌کننده» = myUnit() AND واحد IN myUnitTree()",
+      "formatFa": "«واحد ثبت‌کننده» = myUnit() و واحد در myUnitTree()",
+      "matches": [0],
+      "parity": false,
+      "why": "the in-memory evaluator does not know the org tree"
+    },
+    {
+      "name": "a label of several words in ORDER BY",
+      "text": "ORDER BY تاریخ ثبت DESC, مبلغ",
+      "condition": null,
+      "sort": [{"field": "$createdAt", "dir": "desc"}, {"field": "amount", "dir": "asc"}],
+      "errors": [],
+      "format": "ORDER BY «تاریخ ثبت» DESC, مبلغ ASC",
+      "formatFa": "مرتب بر اساس «تاریخ ثبت» نزولی، مبلغ صعودی"
+    },
+    {
+      "name": "error: words that form no label",
+      "text": "تاریخ پایان > 1",
+      "condition": null,
+      "sort": [],
+      "errors": [
+        {"message": "فیلد «تاریخ» شناخته نیست.", "start": 0, "end": 5},
+        {"message": "پس از «تاریخ» عملگر لازم است، نه «پایان».", "start": 6, "end": 11}
+      ]
+    },
+    {
+      "name": "ambiguous label of two own fields",
+      "fields": "odd",
+      "text": "عنوان ~ «وام»",
+      "condition": null,
+      "sort": [],
+      "errors": [{"message": "چند فیلد با برچسب «عنوان» هست؛ کلید فیلد را بنویسید.", "start": 0, "end": 5}]
+    },
+    {
+      "name": "a keyword as a quoted label; a label equal to another key",
+      "fields": "odd",
+      "text": "«در» = \"x\" AND status = \"b\" AND «حالت» = «الف»",
+      "condition": {
+        "all": [{"field": "in", "op": "eq", "value": "x"}, {"field": "status", "op": "eq", "value": "b"}, {"field": "status", "op": "eq", "value": "b"}]
+      },
+      "sort": [],
+      "errors": [],
+      "format": "«در» = «x» AND حالت = «الف» AND حالت = «الف»",
+      "formatFa": "«در» = «x» و حالت = «الف» و حالت = «الف»"
+    },
+    {
+      "name": "format: ConditionBuilder conditions",
+      "format": "مبلغ BETWEEN 1000 AND 2000 AND «نام و نام خانوادگی» ~ «علی*» AND ثبت‌کننده = currentUser() AND «تاریخ ثبت» >= -30d AND شعبه = user.attributes.branch AND (شعبه NOT IN («تهران», «شیراز») OR NOT برچسب‌ها ~ «ویژه») ORDER BY مبلغ DESC",
+      "formatFa": "مبلغ بین 1000 و 2000 و «نام و نام خانوادگی» ~ «علی*» و ثبت‌کننده = currentUser() و «تاریخ ثبت» >= -30d و شعبه = user.attributes.branch و (شعبه نه در («تهران»، «شیراز») یا نه برچسب‌ها ~ «ویژه») مرتب بر اساس مبلغ نزولی",
+      "formatCondition": {
+        "all": [
+          {"field": "amount", "op": "between", "value": [1000, 2000]},
+          {"field": "fullName", "op": "startsWith", "value": "علی"},
+          {"field": "$createdBy", "op": "isMe"},
+          {"field": "$createdAt", "op": "withinLastDays", "value": 30},
+          {"field": "branch", "op": "eq", "ref": "user.attributes.branch"},
+          {"any": [{"field": "branch", "op": "nin", "value": ["thr", "shz"]}, {"not": {"field": "tags", "op": "contains", "value": "vip"}}]}
+        ]
+      },
+      "formatSort": [{"field": "amount", "dir": "desc"}],
+      "formatKeys": "amount BETWEEN 1000 AND 2000 AND fullName ~ «علی*» AND $createdBy = currentUser() AND $createdAt >= -30d AND branch = user.attributes.branch AND (branch NOT IN («تهران», «شیراز») OR NOT tags ~ «ویژه») ORDER BY amount DESC"
+    },
+    {
+      "name": "format: key fields, unknown ones and blank values",
+      "format": "nope = 5 OR «نام و نام خانوادگی» IS EMPTY OR «زمان امضا» > «2026-11-29T10:00:00Z»",
+      "formatFa": "nope = 5 یا «نام و نام خانوادگی» خالی است یا «زمان امضا» > «2026-11-29T10:00:00Z»",
+      "formatCondition": {
+        "any": [
+          {"field": "nope", "op": "eq", "value": 5},
+          {"field": "fullName", "op": "eq", "value": ""},
+          {"field": "signedAt", "op": "gt", "value": "2026-11-29T10:00:00Z"}
+        ]
+      },
+      "formatKeys": "nope = 5 OR fullName IS EMPTY OR signedAt > «2026-11-29T10:00:00Z»"
+    }
+  ]
+}

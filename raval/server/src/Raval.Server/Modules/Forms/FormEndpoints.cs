@@ -16,7 +16,8 @@ namespace Raval.Modules.Forms;
 
 public sealed record LintRequest(JsonNode? Schema);
 public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId);
-public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine);
+public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine,
+    string? Rql = null);
 
 /// <summary>/api/forms: forms, versions, records, history, comments, views, export/import and AI helpers.</summary>
 public static class FormEndpoints
@@ -257,15 +258,15 @@ public static class FormEndpoints
 
     // ================================================================== records
 
-    private static ListQuery ToQuery(QueryRequest r) => new(r.Filter, r.Q, r.Sort, r.Page ?? 1, r.PageSize, r.ViewId, r.Status, r.GroupBy, r.Deleted == true, r.Mine == true);
+    private static ListQuery ToQuery(QueryRequest r) => new(r.Filter, r.Q, r.Sort, r.Page ?? 1, r.PageSize, r.ViewId, r.Status, r.GroupBy, r.Deleted == true, r.Mine == true, r.Rql);
 
     private static void MapRecords(RouteGroupBuilder g)
     {
         g.MapGet("/{id:guid}/records", async (Guid id, string? filter, string? q, string? sort, int? page, int? pageSize, Guid? viewId, string? status,
-            string? groupBy, bool? deleted, bool? mine, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
+            string? groupBy, bool? deleted, bool? mine, string? rql, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            return Results.Ok(await query.List(who, form, new ListQuery(ParseFilter(filter), q, sort, page ?? 1, pageSize, viewId, status, groupBy, deleted == true, mine == true), ct));
+            return Results.Ok(await query.List(who, form, new ListQuery(ParseFilter(filter), q, sort, page ?? 1, pageSize, viewId, status, groupBy, deleted == true, mine == true, rql), ct));
         });
 
         g.MapPost("/{id:guid}/records/query", async (Guid id, QueryRequest req, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
@@ -381,11 +382,11 @@ public static class FormEndpoints
 
     private static void MapData(RouteGroupBuilder g)
     {
-        g.MapGet("/{id:guid}/export", async (Guid id, string? format, string? filter, string? q, string? sort, Guid? viewId, string? status, bool? mine,
+        g.MapGet("/{id:guid}/export", async (Guid id, string? format, string? filter, string? q, string? sort, Guid? viewId, string? status, bool? mine, string? rql,
             UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            var (bytes, name, type) = await excel.Export(who, form, new ListQuery(ParseFilter(filter), q, sort, 1, null, viewId, status, null, false, mine == true), format, ct);
+            var (bytes, name, type) = await excel.Export(who, form, new ListQuery(ParseFilter(filter), q, sort, 1, null, viewId, status, null, false, mine == true, rql), format, ct);
             return Results.File(bytes, type, name);
         });
 
