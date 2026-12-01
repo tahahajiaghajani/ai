@@ -202,14 +202,19 @@ public sealed class CoreModule : IModule
             return Results.Ok(list);
         }).DisableAntiforgery();
 
-        g.MapGet("/{id:guid}", async (Guid id, bool? download, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks, AuditService audit, CancellationToken ct) =>
+        g.MapGet("/{id:guid}", async (Guid id, bool? download, HttpContext http, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks, AuditService audit, CancellationToken ct) =>
         {
             var b = await blobs.Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             var ok = false;
             foreach (var c in checks) if (await c.CanRead(who, id, ct)) { ok = true; break; }
             if (!ok) throw ApiException.Forbidden("دسترسی به این فایل را ندارید.");
-            if (download == true) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
-            return Results.File(blobs.Open(b), b.ContentType, download == true ? b.FileName : null, enableRangeProcessing: true);
+            // uploads are other people's content: only images, PDF and text open in the browser, everything else is
+            // an attachment, and nothing served here runs scripts with this site's origin
+            var (type, inlineType) = BlobStore.Serving(b.FileName);
+            var inline = inlineType && download != true;
+            if (type != "application/pdf") http.Response.Headers.ContentSecurityPolicy = BlobStore.SandboxPolicy;
+            if (!inline) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
+            return Results.File(blobs.Open(b), type, inline ? null : b.FileName, enableRangeProcessing: true);
         });
     }
 
