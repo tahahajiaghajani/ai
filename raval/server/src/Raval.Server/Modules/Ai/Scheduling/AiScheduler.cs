@@ -93,7 +93,8 @@ internal sealed class AiScheduler : IDisposable
     private readonly object _gate = new();
     private readonly List<SchedTarget> _targets = [];
     private readonly Dictionary<string, SchedTarget> _byId = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> _runningByFlow = new(StringComparer.Ordinal);
+    /// <summary>Running calls of each flow (person or system feature), per priority class.</summary>
+    private readonly Dictionary<string, int[]> _runningByFlow = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _waitingByFlow = new(StringComparer.Ordinal);
     private readonly Dictionary<long, WorkItem> _items = new();
     private readonly IWorkExecutor _executor;
@@ -128,7 +129,7 @@ internal sealed class AiScheduler : IDisposable
     /// <summary>Calls of a person running or waiting right now.</summary>
     public (int Running, int Waiting) FlowCounts(string flow)
     {
-        lock (_gate) return (_runningByFlow.GetValueOrDefault(flow), _waitingByFlow.GetValueOrDefault(flow));
+        lock (_gate) return (_runningByFlow.TryGetValue(flow, out var r) ? r.Sum() : 0, _waitingByFlow.GetValueOrDefault(flow));
     }
 
     public SchedTarget? Target(string id)
@@ -352,11 +353,29 @@ internal sealed class AiScheduler : IDisposable
             ? pressure == Pressure.Normal && (bulk || now < _bulkLatchUntil)
             : Admission.Allows((AiPriority)cls, pressure, bulk);
 
-    private bool FlowEligible(string flow)
+    /// <summary>May the flow start one more call of class <paramref name="cls"/>? Only its running calls of that class
+    /// or a higher one count: a person's own background work (document summaries under their name) never holds up
+    /// what they wait for on screen, while their interactive calls do leave less room for their background work.</summary>
+    private bool FlowEligible(string flow, int cls)
     {
-        var running = _runningByFlow.GetValueOrDefault(flow);
+        var running = 0;
+        if (_runningByFlow.TryGetValue(flow, out var byClass))
+            for (var c = 0; c <= cls; c++) running += byClass[c];
         if (flow.StartsWith("s:", StringComparison.Ordinal)) return _policy.SystemConcurrency <= 0 || running < _policy.SystemConcurrency;
         return running < _policy.PerUserConcurrency;
+    }
+
+    private void FlowStarted(WorkItem item)
+    {
+        if (!_runningByFlow.TryGetValue(item.Flow, out var byClass)) _runningByFlow[item.Flow] = byClass = new int[4];
+        byClass[item.Class]++;
+    }
+
+    private void FlowEnded(WorkItem item)
+    {
+        if (!_runningByFlow.TryGetValue(item.Flow, out var byClass)) return;
+        byClass[item.Class] = Math.Max(0, byClass[item.Class] - 1);
+        if (byClass.All(n => n == 0)) _runningByFlow.Remove(item.Flow);
     }
 
     internal int Reserved(int limit) => limit >= 2 ? Math.Min(_policy.ReservedInteractiveSlots, limit - 1) : 0;
@@ -369,23 +388,24 @@ internal sealed class AiScheduler : IDisposable
         var nonInteractiveOk = rider || t.Running - t.RunningByClass[0] < limit - Reserved(limit);
         // a call pausing after an "overloaded" answer is not due yet
         Func<WorkItem, bool> due = filter is null ? i => i.NotBefore <= now : i => i.NotBefore <= now && filter(i);
-        ClassQueue? best = null;
+        var bestClass = -1;
         var bestKey = DateTimeOffset.MaxValue;
         for (var c = 0; c < 4; c++)
         {
             var q = t.Queues[c];
             if (q.Count == 0 || !Admits(c, pressure, bulk, now)) continue;
             if (c > 0 && !nonInteractiveOk) continue;
-            var oldest = q.OldestEligible(FlowEligible, due);
+            var cls = c;
+            var oldest = q.OldestEligible(f => FlowEligible(f, cls), due);
             if (oldest is null) continue;
             var key = oldest.Value + TimeSpan.FromSeconds((double)c * p.AgingSeconds);
             if (key < bestKey)
             {
-                best = q;
+                bestClass = c;
                 bestKey = key;
             }
         }
-        return best?.Pick(FlowEligible, p.Quantum, due);
+        return bestClass < 0 ? null : t.Queues[bestClass].Pick(f => FlowEligible(f, bestClass), p.Quantum, due);
     }
 
     private void MarkRunning(SchedTarget t, List<WorkItem> batch, DateTimeOffset now, bool bulk)
@@ -395,7 +415,7 @@ internal sealed class AiScheduler : IDisposable
         foreach (var item in batch)
         {
             TookWaiting(item);
-            _runningByFlow[item.Flow] = _runningByFlow.GetValueOrDefault(item.Flow) + 1;
+            FlowStarted(item);
             item.State = WorkState.Running;
             item.StartedAt = now;
             item.StartSeq = ++_seq;
@@ -464,7 +484,7 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             t.Running = Math.Max(0, t.Running - 1);
             t.RunningByClass[batch[0].Class] = Math.Max(0, t.RunningByClass[batch[0].Class] - 1);
-            foreach (var item in batch) Dec(_runningByFlow, item.Flow);
+            foreach (var item in batch) FlowEnded(item);
             switch (r.Status)
             {
                 case ExecStatus.Ok:
@@ -672,20 +692,25 @@ internal sealed class AiScheduler : IDisposable
         for (var c = 0; c < item.Class; c++) ahead += t.Queues[c].Count;
         ahead += t.Queues[item.Class].EstimateAhead(item);
         var position = ahead + 1;
-        var eta = Eta(t, position, item.Kind);
+        var eta = Eta(t, position, item);
         if (item.NotBefore > now) eta = Math.Max(eta, (int)Math.Ceiling((item.NotBefore - now).TotalSeconds));
         if (!Admits(item.Class, pressure, bulk, now)) return new AiQueueStatus("paused", position, eta);
         if (a.State is TargetState.Loading or TargetState.Unloaded) return new AiQueueStatus("loading", position, eta + Math.Max(1, a.EtaSeconds));
         return new AiQueueStatus("queued", position, eta);
     }
 
-    private static int Eta(SchedTarget t, int position, WorkKind kind)
+    /// <summary>Seconds until the call at <paramref name="position"/> starts: none while a slot it may take is free —
+    /// not the reserved ones for work that is not interactive, none while its person runs as many calls as allowed —
+    /// else whole waves of calls.</summary>
+    private int Eta(SchedTarget t, int position, WorkItem item)
     {
         var limit = Math.Max(1, t.Limiter.Limit);
         var free = Math.Max(0, limit - t.Running);
+        if (item.Class > 0) free = Math.Min(free, Math.Max(0, limit - Reserved(limit) - (t.Running - t.RunningByClass[0])));
+        if (!FlowEligible(item.Flow, item.Class)) free = 0;
         if (position <= free) return 0;
         var waves = Math.Ceiling((position - free) / (double)limit);
-        return (int)Math.Ceiling(waves * t.ServiceEstimate(kind));
+        return (int)Math.Ceiling(waves * t.ServiceEstimate(item.Kind));
     }
 
     /// <summary>Estimated seconds until a new call of this class would start (it joins the end of its flow).</summary>
@@ -699,7 +724,7 @@ internal sealed class AiScheduler : IDisposable
         foreach (var f in q.Flows)
             if (f.Key != item.Flow) ahead += Math.Min(f.Items.Count, k + 1);
         var a = t.Availability();
-        var eta = Eta(t, ahead + 1, item.Kind);
+        var eta = Eta(t, ahead + 1, item);
         return a.State == TargetState.Ready ? eta : eta + Math.Max(1, a.EtaSeconds);
     }
 

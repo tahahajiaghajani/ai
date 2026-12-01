@@ -243,6 +243,55 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task PersonsBackgroundWorkDoesNotHoldUpWhatTheyWaitForOnScreen()
+    {
+        Targets(Target(capacity: 8));
+        // two document summaries of person 1 run under their name
+        var summaries = Enumerable.Range(0, 2).Select(_ => Chat(1, AiPriority.Background)).ToList();
+        foreach (var w in summaries) _s.Enqueue(w);
+        await StartedItems(2);
+        var ask = Chat(1);
+        _s.Enqueue(ask);
+        await Wait.Until(() => _exec.IsRunning(ask), what: "the person's interactive call runs beside their background work");
+        var ask2 = Chat(1);
+        _s.Enqueue(ask2);
+        await Wait.Until(() => _exec.IsRunning(ask2), what: "second interactive call");
+        // their own interactive calls do count: a third waits for one of them, and its status says so
+        var statuses = new List<AiQueueStatus>();
+        var ask3 = Chat(1, statuses: statuses);
+        _s.Enqueue(ask3);
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(ask3));
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds > 0, "a call held by the person's limit is not 'soon'");
+        // and so does everything of a higher class for their next background call
+        var summary3 = Chat(1, AiPriority.Background);
+        _s.Enqueue(summary3);
+        await Task.Delay(50);
+        Assert.False(_exec.IsRunning(summary3));
+        // other people are not affected
+        var other = Chat(2);
+        _s.Enqueue(other);
+        await Wait.Until(() => _exec.IsRunning(other), what: "another person");
+        await Release(ask);
+        await Wait.Until(() => _exec.IsRunning(ask3), what: "third interactive call after the first ended");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task WaitEstimateKnowsTheReservedSlot()
+    {
+        Targets(Target(capacity: 2));
+        var running = Chat(1, AiPriority.Background);
+        _s.Enqueue(running);
+        await StartedItems(1);
+        // one slot is free, but it is kept for interactive work: a background call is not "soon"
+        var statuses = new List<AiQueueStatus>();
+        _s.Enqueue(Chat(2, AiPriority.Background, statuses: statuses));
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds > 0);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task FullQueueIsBusyWithRetryAfter()
     {
         _s.Policy = _s.Policy with { MaxQueue = 2, MaxQueuePerUser = 50 };
