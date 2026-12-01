@@ -5,14 +5,16 @@ using Raval.Core.Access;
 using Raval.Core.Conditions;
 using Raval.Modules.Bpm.Api;
 using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Documents;
 
 namespace Raval.Modules.Reports;
 
 /// <summary>
 /// Built-in datasets: process instances, tasks and the activity log (row security = the process module's rule:
 /// monitor permission on the process and its row filters, monitoring granted on a case's own ACL, or participation
-/// in the case), documents (library rows, row filters, folder/document ACLs, drafts only for editors), users
-/// (directory permission, contact fields sensitive), audit log (auditors) and AI usage (AI administrators).
+/// in the case), documents (the documents module's read scope: library rows and row filters, folder/document ACLs,
+/// drafts only for editors, approvers and their author), users (directory permission, contact fields sensitive),
+/// audit log (auditors) and AI usage (AI administrators).
 /// </summary>
 public static partial class SystemDatasets
 {
@@ -155,8 +157,9 @@ public static partial class SystemDatasets
             Key = "documents", Label = "اسناد", Noun = "سند", Group = "document",
             Description = "هر سند کتابخانه‌ها یک ردیف است.",
             Synonyms = ["سند", "مدرک", "فایل", "مستند", "بخشنامه", "پرونده الکترونیک"],
-            From = "docs.documents d join docs.libraries l on l.id = d.library_id and l.deleted_at is null " +
-                   "cross join lateral (select case when d.securable_id is not null then d.securable_id when d.folder_id is not null then rpt.folder_securable(d.folder_id) end as sec) ds",
+            // ls: the library's securable; ds: the document's scope securable (its own or its nearest folder's, kept by the documents module)
+            From = "docs.documents d join docs.libraries l on l.id = d.library_id and l.deleted_at is null join iam.securables ls on ls.id = l.securable_id " +
+                   "left join iam.securables ds on ds.id = d.scope_securable_id",
             DefaultTime = "createdAt", MeField = "createdBy", DefaultMeasureField = "sizeMb",
             ScopeOf = (sc, _, ct) => DocumentScope(sc, ct),
             Fields =
@@ -356,28 +359,21 @@ public static partial class SystemDatasets
         return list;
     }
 
-    /// <summary>Document fields that access row filters (on a library securable) may name.</summary>
-    public static (string Sql, FieldKind Kind)? DocumentRowField(string name)
-    {
-        switch (name)
-        {
-            case "createdBy" or "created_by": return ("d.created_by", FieldKind.Uuid);
-            case "status": return ("d.status", FieldKind.Text);
-            case "name": return ("d.name", FieldKind.Text);
-            case "title": return ("d.title", FieldKind.Text);
-            case "tags": return ("d.tags", FieldKind.TextArray);
-            case "contentType" or "content_type": return ("d.content_type", FieldKind.Text);
-            case "createdAt" or "created_at": return ("d.created_at", FieldKind.Date);
-            case "folderId" or "folder_id": return ("d.folder_id", FieldKind.Uuid);
-        }
-        var key = name.StartsWith("metadata.", StringComparison.Ordinal) ? name["metadata.".Length..] : name;
-        return SafeKey(key) ? ($"(d.metadata->>{Lit(key)})", FieldKind.Text) : null;
-    }
+    /// <summary>Document fields that access row filters (on a library securable) may name — the documents module's own
+    /// resolution (DocAccess.Field: built-in names and the library's metadata columns, typed).</summary>
+    public static (string Sql, FieldKind Kind)? DocumentRowField(string name, LibrarySettings library) => DocAccess.Field(name, library);
+
+    /// <summary>A document follows its library's permissions: no securable of its own or of a folder, or one with the library's ACL.</summary>
+    private const string SameAcl = "(ds.id is null or ds.acl_id = ls.acl_id)";
+    private const string OwnAcl = "(ds.id is not null and ds.acl_id <> ls.acl_id)";
 
     /// <summary>
-    /// Documents a person may see: in libraries they read (all rows or their row filters), drafts only where they
-    /// edit or approve (or their own), and documents/folders with unique permissions through their ACL.
-    /// Predicate over aliases <c>d</c> (docs.documents) and <c>ds.sec</c> (the effective item securable).
+    /// Documents a person may see — the documents module's read scope (DocAccess.Scope): documents under their library's
+    /// ACL by the library's row access (all rows or the row filters of the granting assignments), documents under unique
+    /// permissions (their own or a folder's) by that ACL; and only when the person sees a version of it — a published one,
+    /// or the current draft for those who edit or approve there and for its author.
+    /// Predicate over aliases <c>d</c> (docs.documents), <c>l</c> (its library), <c>ls</c> (the library's securable) and
+    /// <c>ds</c> (the document's scope securable: its own or its nearest folder's).
     /// </summary>
     public static async Task<Scope> DocumentScope(ScopeContext sc, CancellationToken ct)
     {
@@ -386,34 +382,36 @@ public static partial class SystemDatasets
         var p = await sc.Principals(ct);
         if (p is null || !p.Active) return Scope.Hidden;
         var ps = new SqlParams("sd");
-        var me = ps.Add(p.UserId);
         var ctx = await sc.Condition(ct);
-        var libs = await sc.Db.Query<(Guid Id, Guid SecurableId)>("select id, securable_id from docs.libraries where deleted_at is null", ct: ct);
+        var libs = await sc.Db.Query<(Guid Id, Guid SecurableId, JsonObject? Settings)>("select id, securable_id, settings from docs.libraries where deleted_at is null", ct: ct);
         var all = new List<Guid>();
-        var published = new List<Guid>();
-        var parts = new List<string>();
+        var drafts = new List<Guid>();
+        var filtered = new List<string>();
         var n = 0;
-        var publishedOrMine = $"(d.status = 'published' or d.created_by = {me})";
-        foreach (var (id, sec) in libs)
+        foreach (var (id, sec, settings) in libs)
         {
             var rows = await sc.Rows(sec, Perm.ViewItems, ct);
-            if (!rows.Allowed) continue;
-            var eff = await sc.Effective(sec, ct);
-            var drafts = eff.Has(Perm.EditItems) || eff.Has(Perm.ApproveItems);
-            if (rows.All) { (drafts ? all : published).Add(id); continue; }
-            var dp = new DynamicParameters();
-            var compiler = new ConditionSql(DocumentRowField, ctx, dp, $"sdf{n++}_");
-            var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
-            ps.Merge(dp);
-            parts.Add($"(d.library_id = {ps.Add(id)} and ({filter}){(drafts ? "" : " and " + publishedOrMine)})");
+            if (rows.Allowed)
+            {
+                if (rows.All) all.Add(id);
+                else
+                {
+                    var library = LibrarySettings.From(settings);
+                    var dp = new DynamicParameters();
+                    var compiler = new ConditionSql(name => DocumentRowField(name, library), ctx, dp, $"sdf{n++}_");
+                    var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
+                    ps.Merge(dp);
+                    filtered.Add($"(l.id = {ps.Add(id)} and ({filter}))");
+                }
+            }
+            if ((await sc.Rows(sec, Perm.EditItems, ct)).All || (await sc.Rows(sec, Perm.ApproveItems, ct)).All) drafts.Add(id);
         }
-        if (all.Count > 0) parts.Insert(0, $"d.library_id = any({ps.Add(all.ToArray())})");
-        if (published.Count > 0) parts.Add($"(d.library_id = any({ps.Add(published.ToArray())}) and {publishedOrMine})");
-        var container = parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
-        var acls = await sc.ViewAcls(ct);
-        var item = acls.Count == 0 ? "false"
-            : $"exists (select 1 from iam.securables s where s.id = ds.sec and s.acl_id = any({ps.Add(acls.ToArray())}))";
-        return new Scope { Predicate = $"{live} and ((ds.sec is null and {container}) or (ds.sec is not null and {item}))", Args = ps.Values };
+        var libraryRows = string.Join(" or ", filtered.Prepend($"l.id = any({ps.Add(all.ToArray())})"));
+        var access = $"(({SameAcl} and ({libraryRows})) or ({OwnAcl} and ds.acl_id = any({ps.Add((await sc.ViewAcls(ct)).ToArray())})))";
+        var draftAcls = (await sc.Access.AclIdsWith(sc.Who, Perm.EditItems, ct)).Union(await sc.Access.AclIdsWith(sc.Who, Perm.ApproveItems, ct)).ToArray();
+        var draft = $"(({SameAcl} and l.id = any({ps.Add(drafts.ToArray())})) or ({OwnAcl} and ds.acl_id = any({ps.Add(draftAcls)}))" +
+                    $" or exists (select 1 from docs.document_versions cv where cv.id = d.current_version_id and cv.created_by = {ps.Add(p.UserId)}))";
+        return new Scope { Predicate = $"{live} and {access} and (d.published_version_id is not null or {draft})", Args = ps.Values };
     }
 
     public static JsonObject? AsObject(JsonNode? n) => n as JsonObject;

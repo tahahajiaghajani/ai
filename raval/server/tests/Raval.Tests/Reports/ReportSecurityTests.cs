@@ -6,6 +6,7 @@ using Raval.Core.Access;
 using Raval.Core.Data;
 using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
+using DocsApi = Raval.Tests.Documents.DocsApi;
 
 namespace Raval.Tests.Reports;
 
@@ -543,5 +544,53 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(700, sla["data"]!["breached"]!.GetValue<int>());
         Assert.Equal(2700, sla["data"]!["open"]!.GetValue<int>());
         Assert.StartsWith("۷۰۰ کار از موعد گذشته", sla["body"]!.ToString());
+    }
+
+    /// <summary>Documents of a library the documents module lists for the person (GET /api/documents).</summary>
+    private async Task<long> Documents(string username, Guid library) =>
+        (await (await fx.Client(username)).GetJson($"/api/documents?libraryId={library}&recursive=true&pageSize=100"))["total"]!.GetValue<long>();
+
+    private static string OfLibrary(Guid library) => $$"""{"field":"library","op":"eq","value":"{{library}}"}""";
+
+    [DbFact]
+    public async Task DocumentsUnderAnOpenedSecurableKeepTheLibrarysRules()
+    {
+        var readerId = await fx.App.CreateUser("rpt_docreader");
+        var authorId = await fx.App.CreateUser("rpt_docauthor");
+        var ownerOnlyId = await fx.App.CreateUser("rpt_docowner");
+        var admin = await fx.Client("rpt_admin");
+        var author = await fx.Client("rpt_docauthor");
+        var ws = await DocsApi.Workspace(admin, "rptdocs");
+
+        // drafts: readers see published documents only
+        var lib = await DocsApi.Library(admin, ws, "rpt-drafts", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, libSec, readerId, DocsApi.Read);
+        await DocsApi.Grant(admin, libSec, authorId, DocsApi.Contribute);
+        await DocsApi.UploadId(admin, lib, "بخشنامهٔ منتشرشده.txt", "متن منتشرشده", query: "&publish=true");
+        var folder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "محرمانه" }))["id"]!.GetValue<Guid>();
+        var folderSec = (await admin.PostJson($"/api/libraries/{lib}/folders/{folder}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        await DocsApi.UploadId(author, lib, "پیش‌نویس تعدیل نیرو.txt", "پیش‌نویس محرمانه", folder);
+        Assert.Equal(1, await Documents("rpt_docreader", lib));
+        Assert.Equal(1, await Count(readerId, "documents", OfLibrary(lib)));
+        Assert.Equal(2, await Count(authorId, "documents", OfLibrary(lib)));
+        Assert.Equal(await Documents("rpt_docauthor", lib), await Count(authorId, "documents", OfLibrary(lib)));
+
+        // the folder's permissions broken with a copy: a never-published draft is still only its author's and editors'
+        await admin.PostJson($"/api/securables/{folderSec}/inheritance", new { action = "break", copy = true });
+        Assert.Equal(1, await Count(readerId, "documents", OfLibrary(lib)));
+        Assert.Equal(await Documents("rpt_docreader", lib), await Count(readerId, "documents", OfLibrary(lib)));
+        Assert.Equal(await Documents("rpt_docauthor", lib), await Count(authorId, "documents", OfLibrary(lib)));
+
+        // row filters: a reader of their own documents only, even once a document's permissions panel was opened
+        var lib2 = await DocsApi.Library(admin, ws, "rpt-own-docs");
+        var lib2Sec = (await admin.GetJson($"/api/libraries/{lib2}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, lib2Sec, ownerOnlyId, DocsApi.Read, rowFilter: JsonNode.Parse("""{"field":"createdBy","op":"isMe"}"""));
+        var doc = await DocsApi.UploadId(admin, lib2, "گزارش مدیریت.txt", "متن");
+        Assert.Equal(0, await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
+        await admin.PostJson($"/api/documents/{doc}/securable", new { });
+        Assert.Equal(0, await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
+        Assert.Equal(await Documents("rpt_docowner", lib2), await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
+        Assert.Equal(1, await Count(S.Admin, "documents", OfLibrary(lib2)));
     }
 }
