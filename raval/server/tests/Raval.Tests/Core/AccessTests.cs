@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
@@ -109,6 +110,50 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
         // … but never a level carrying rights they do not hold (system administrator)
         var e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(sec, WellKnown.SystemSecurable, new AssignmentInput("user", secId, BuiltinLevels.SystemAdmin.Id)));
         Assert.Equal(403, e.Status);
+    }
+
+    [DbFact]
+    public async Task SecurityAdminCannotWidenALevelBeyondTheirOwnRights()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var secId = await app.CreateUser("lvl_sec");
+        var sysId = await app.CreateUser("lvl_sys", admin: true);
+        var sysCtx = UserContext.For(new SessionUser(sysId, "lvl_sys", "sys", null, true, true, false, "t"));
+        await securables.AddAssignment(sysCtx, WellKnown.SystemSecurable, new AssignmentInput("user", secId, BuiltinLevels.SecurityAdmin.Id));
+        access.InvalidatePrincipals();
+        var sec = await app.Login("lvl_sec");
+        var sys = await app.Login("lvl_sys");
+        string[] everything = ["directory", "manage_system", "backups", "integrations", "manage_ai", "manage_queue", "retention", "create_workspaces"];
+
+        // a global level within the security administrator's rights, assigned to themselves on the root …
+        var level = (await sec.PostJson("/api/permission-levels", new { code = "lvl_dir", name = "پوشه", permissions = new[] { "directory" }, scope = "global" }))["id"]!.GetValue<string>();
+        await sec.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new { principalType = "user", principalId = secId, permissionLevelId = level });
+        // … cannot then be widened to rights they do not hold
+        var widened = await sec.PutAsJsonAsync($"/api/permission-levels/{level}", new { code = "lvl_dir", name = "پوشه", permissions = everything, scope = "global" });
+        Assert.Equal(403, (int)widened.StatusCode);
+        access.InvalidatePrincipals();
+        Assert.False((await access.EffectiveFor(secId, WellKnown.SystemSecurable)).Has(Perm.ManageSystem));
+        // nor created with them
+        Assert.Equal(403, (int)(await sec.PostAsJsonAsync("/api/permission-levels", new { code = "lvl_all", name = "همه", permissions = everything, scope = "global" })).StatusCode);
+
+        // an object level used on the root (everything inherits from it) is guarded the same way
+        var rootObject = (await sys.PostJson("/api/permission-levels", new { code = "lvl_browse", name = "دیدن", permissions = new[] { "browse" } }))["id"]!.GetValue<string>();
+        await sys.PostJson($"/api/securables/{WellKnown.SystemSecurable}/permissions", new { principalType = "everyone", permissionLevelId = rootObject });
+        Assert.Equal(403, (int)(await sec.PutAsJsonAsync($"/api/permission-levels/{rootObject}", new { code = "lvl_browse", name = "دیدن", permissions = new[] { "browse", "view", "edit" } })).StatusCode);
+
+        // an object level used elsewhere is the security administrator's to define; global codes are dropped from it
+        var plain = (await sec.PostJson("/api/permission-levels", new { code = "lvl_review", name = "بازبینی", permissions = new[] { "browse", "view" } }))["id"]!.GetValue<string>();
+        await sec.PutJson($"/api/permission-levels/{plain}", new { code = "lvl_review", name = "بازبینی", permissions = new[] { "browse", "view", "approve", "manage_system" } });
+        Assert.Equal((long)(Perm.BrowseStructure | Perm.ViewItems | Perm.ApproveItems),
+            await app.Database.Db.Scalar<long>("select permissions from iam.permission_levels where id = @plain::uuid", new { plain }));
+
+        // a system administrator may widen any custom level; the audit row records both rights sets
+        await sys.PutJson($"/api/permission-levels/{level}", new { code = "lvl_dir", name = "پوشه", permissions = new[] { "directory", "health" }, scope = "global" });
+        var details = JsonNode.Parse((await app.Database.Db.Scalar<string>("select details::text from core.audit_log where action = 'permissions.level_changed' and object_id = @level order by id desc limit 1", new { level }))!)!;
+        Assert.Equal(["directory"], details["from"]!.AsArray().Select(x => x!.GetValue<string>()));
+        Assert.Equal(["directory", "health"], details["to"]!.AsArray().Select(x => x!.GetValue<string>()).Order());
+        Assert.Equal(400, (int)(await sys.PostAsJsonAsync("/api/permission-levels", new { code = "lvl_odd", name = "عجیب", permissions = new[] { "view" }, scope = "planet" })).StatusCode);
     }
 
     [DbFact]
