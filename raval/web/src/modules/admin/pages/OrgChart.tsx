@@ -11,6 +11,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { faNum, normalize } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
+import { orgDropMove } from "../orgDrop";
 import { ErrorAlert, OrgUnitSelect, UNIT_KINDS, UNIT_KIND_COLORS, When, run, treeOf, useRefresh, useRoles } from "../shared";
 
 export default function OrgChartPage() {
@@ -81,9 +82,8 @@ function Chart() {
               onSelect={(k) => setSelected((k[0] as string) ?? null)}
               allowDrop={({ dropNode, dropPosition }) => dropPosition === 0 && !!dropNode}
               onDrop={(info) => {
-                const drag = byId.get(info.dragNode.key as string);
-                const target = byId.get(info.node.key as string);
-                if (drag && target && info.dropPosition === 0 && drag.parentId !== target.id) move(drag.id, target.id, drag.name, target.name);
+                const m = orgDropMove(info, byId);
+                if (m) move(m.drag.id, m.target.id, m.drag.name, m.target.name);
               }}
             />
           )}
