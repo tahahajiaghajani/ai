@@ -8,6 +8,7 @@ import { useAuth } from "./auth";
 import { api } from "./api";
 import { useLiveEvent } from "./live";
 import { formatJalali } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
 
 const { Sider, Header, Content } = Layout;
 
@@ -56,7 +57,7 @@ export function AppShell() {
           <Button type="text" icon={<MenuOutlined />} onClick={() => setCollapsed(!collapsed)} />
           <Typography.Text type="secondary">{me.org.name}</Typography.Text>
           <div style={{ flex: 1 }} />
-          <Badge count={notifications.data?.unread ?? 0} size="small">
+          <Badge count={notifications.data?.unread ? (notifications.data.unread > 99 ? `${faNum(99)}+` : faNum(notifications.data.unread)) : 0} size="small">
             <Button type="text" icon={<BellOutlined />} onClick={() => setNotifOpen(true)} />
           </Badge>
           <Dropdown

@@ -1,9 +1,12 @@
-// The automation panel on the record page (module extension point recordPanels): the manual buttons the person may press
-// and the runs that touched the record. Run: npx vitest run src/modules/automation
+// Pages of the automation module as people see them: the panel on the record page (module extension point recordPanels)
+// with the manual buttons and the runs that touched the record, and the workspace's rules list.
+// Run: npx vitest run src/modules/automation
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Workspace } from "@/app/modules";
 import { button, click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
-import type { RunItem } from "./api";
+import type { RuleSummary, RunItem } from "./api";
 import automation from "./index";
+import { countText, WorkspaceAutomation } from "./WorkspaceAutomation";
 
 vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
 
@@ -50,4 +53,28 @@ describe("the record page's automation panel", () => {
     expect(page.div.querySelector("#host")!.textContent).toBe("");
     await page.unmount();
   }, 30_000);
+});
+
+describe("the rules list", () => {
+  const ws: Workspace = { id: "w1", securableId: "s1", key: "loans", name: "وام", permissions: ["manage_lists"] };
+  const rule = (id: string, failures: number): RuleSummary => ({
+    id, name: `قاعدهٔ ${id}`, enabled: true, triggerType: "record.created", triggerLabel: "ثبت رکورد", actions: ["webhook"], runAs: "owner",
+    updatedAt: "2026-12-01T08:00:00Z", stats: { failures, lastStatus: failures ? "failed" : "ok", lastAt: "2026-12-01T08:00:00Z" },
+    permissions: { manage: true, viewRuns: true },
+  });
+
+  it("counts failures in Persian digits, zero included", async () => {
+    fakeApi({ "GET /automation/rules": () => [rule("a", 3), rule("b", 0), rule("c", 1200)] });
+    const page = await renderRoutes([{ path: "/", element: <WorkspaceAutomation ws={ws} /> }], "/");
+    await waitFor(() => page.div.querySelectorAll(".ant-badge").length === 3, "the failure badges");
+    const badges = [...page.div.querySelectorAll(".ant-badge")].map((b) => b.textContent);
+    expect(badges).toEqual(["۳", "۰", "۹۹۹+"]);
+    expect(page.div.textContent).not.toMatch(/[0-9]/);
+    await page.unmount();
+  }, 30_000);
+
+  it("writes a count in Persian digits with the limit", () => {
+    expect(countText(7, 999)).toBe("۷");
+    expect(countText(1000, 999)).toBe("۹۹۹+");
+  });
 });
