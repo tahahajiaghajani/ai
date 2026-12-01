@@ -31,6 +31,24 @@ describe("parity with the server's FormValidator", () => {
       mobile: "+989121234567", postal: "1193653471", email: "ali@bank.ir", phone: "021-88776655", day: "2026-12-01", at: "09:30", n: "۱۲٬۵۰۰" })).toEqual({});
   });
 
+  it("single-value fields take one value", () => {
+    const s = S(`{"components":[
+      {"type":"text","key":"name","label":"نام","validation":{"pattern":"^\\\\d{3}$","maxLength":3}},
+      {"type":"nationalCode","key":"nc","label":"کد ملی"},
+      {"type":"phone","key":"phone","label":"تلفن"},
+      {"type":"select","key":"city","label":"شهر","options":[{"value":"thr","label":"تهران"}]},
+      {"type":"checkbox","key":"vip","label":"ویژه"},
+      {"type":"number","key":"n","label":"عدد"},
+      {"type":"date","key":"day","label":"روز"}]}`);
+    expect(validateForm(s, { name: { x: 1 }, nc: ["0499370899"], phone: ["02188776655"], city: ["thr"], vip: ["x"], n: [1], day: ["2026-12-01"] })).toEqual({
+      name: "مقدار درست نیست.", nc: "کد ملی درست نیست.", phone: "شمارهٔ تلفن درست نیست.", city: "گزینهٔ انتخاب‌شده معتبر نیست.",
+      vip: "مقدار درست نیست.", n: "عدد درست نیست.", day: "تاریخ درست نیست.",
+    });
+    expect(validateForm(s, { name: true }).name).toBe("مقدار درست نیست.");
+    expect(validateForm(s, { name: "12a" }).name).toBe("قالب مقدار درست نیست.");
+    expect(validateForm(s, { name: "123", nc: "0499370899", phone: "02188776655", city: "thr", vip: true, n: 1, day: "2026-12-01" })).toEqual({});
+  });
+
   it("conditions, states and containers", () => {
     const s = S(`{"components":[
       {"type":"checkbox","key":"married","label":"متأهل"},

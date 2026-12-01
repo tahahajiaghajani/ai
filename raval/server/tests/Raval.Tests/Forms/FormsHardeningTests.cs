@@ -304,6 +304,31 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task SingleValueFieldsRefuseListsAndObjects()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "one-value");
+        var formId = await FormsKit.Form(admin, ws, "customers-o", """
+            {"components":[
+              {"type":"nationalCode","key":"nationalCode","label":"کد ملی","unique":true},
+              {"type":"user","key":"officer","label":"کارشناس"},
+              {"type":"file","key":"doc","label":"مدرک"}
+            ]}
+            """);
+        await FormsKit.Create(admin, formId, new { nationalCode = "0499370899" });
+        // a one-element list in a unique field passed as the same code, twice, and skipped the unique check
+        var listed = await FormsKit.TryCreate(admin, formId, new { nationalCode = new[] { "0499370899" } });
+        Assert.Equal(422, (int)listed.StatusCode);
+        Assert.Contains("کد ملی درست نیست", await listed.Content.ReadAsStringAsync());
+        // one person or one file is an object, not a list
+        var me = (await admin.GetJson("/api/auth/me"))["user"]!["id"]!.GetValue<string>();
+        Assert.Equal(422, (int)(await FormsKit.TryCreate(admin, formId, new { officer = new[] { new { type = "user", id = me } } })).StatusCode);
+        var blob = await FormsKit.Upload(admin, "a.pdf", System.Text.Encoding.UTF8.GetBytes("%PDF-1.4 a"), "application/pdf");
+        Assert.Equal(422, (int)(await FormsKit.TryCreate(admin, formId, new { doc = new[] { new { id = blob }, new { id = blob } } })).StatusCode);
+        Assert.Equal(200, (int)(await FormsKit.TryCreate(admin, formId, new { officer = new { type = "user", id = me }, doc = new { id = blob } })).StatusCode);
+    }
+
+    [DbFact]
     public async Task ImportDryRunsTakeNoNumbers()
     {
         var admin = await Admin();
