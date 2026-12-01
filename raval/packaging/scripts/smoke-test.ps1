@@ -407,3 +407,6 @@ try {
         Write-Log 'outbound traffic restored'
     }
 }
+# every check above throws on failure; reaching here is success. Without this the step would report the exit code of
+# the last native program the test ran on purpose (taskkill of PostgreSQL), which GitHub's PowerShell wrapper passes on.
+exit 0

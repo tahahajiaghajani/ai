@@ -358,3 +358,7 @@ finally {
     if ($AirGapped) { Exit-AirGap }
     Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
 }
+# every check above throws on failure; reaching here is success. Without this the step would report the exit code of
+# the last native program the test ran (a check that expects a failure, for example), which GitHub's PowerShell wrapper
+# passes on.
+exit 0
