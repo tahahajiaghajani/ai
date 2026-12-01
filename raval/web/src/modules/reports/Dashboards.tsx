@@ -6,7 +6,7 @@ import {
   PlusOutlined, PrinterOutlined, SaveOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
@@ -18,7 +18,7 @@ import { CHART_NAMES, PRESETS } from "./format";
 import { KpiTiles, ReportChart } from "./charts/ReportChart";
 import { fittingTypes } from "./charts/options";
 import { NarrativeBox } from "./ReportView";
-import { SchedulesDrawer } from "./ReportPage";
+import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
 import { useReportWorkspaces } from "./ReportsPage";
 
 const THEMES = [
@@ -116,12 +116,13 @@ export const runTimeRange = (effective: TimeRange | null): TimeRange => effectiv
 
 export function DashboardPage() {
   const { id } = useParams();
+  const [params] = useSearchParams();
   const qc = useQueryClient();
   const nav = useNavigate();
   const dash = useQuery({ queryKey: ["dashboard", id], queryFn: () => reportsApi.dashboard(id!) });
   const [time, setTime] = useState<TimeRange | null | undefined>(undefined);
   const [unit, setUnit] = useState<Principal | null>(null);
-  const [editing, setEditing] = useState(new URLSearchParams(location.search).get("edit") === "1");
+  const [editing, setEditing] = useState(params.get("edit") === "1");
   const [draft, setDraft] = useState<Dashboard | null>(null);
   const [adding, setAdding] = useState(false);
   const [perm, setPerm] = useState(false);
@@ -229,6 +230,7 @@ export function DashboardPage() {
         {editing && d.kind === "infographic" && (
           <Input style={{ marginBottom: 16 }} placeholder="زیرعنوان اینفوگرافیک" value={d.settings?.subtitle ?? ""} onChange={(e) => setD({ settings: { ...d.settings, subtitle: e.target.value } })} />
         )}
+        <DeliveredFile file={params.get("file")} />
       </div>
       {run.error && <Alert type="error" title={errorMessage(run.error)} />}
       {d.layout.length === 0 ? (
