@@ -250,6 +250,45 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task AllTimeOnADashboardLeavesEachReportItsOwnRange()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var own = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌های ۶۰ روز اخیر",
+            spec = new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } }, timeRange = new { preset = "last_n", last = 60, unit = "day" } },
+        }))["id"]!.ToString();
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد امسال",
+            layout = new object[] { new { type = "kpi", reportId = own, span = 8 } },
+            filters = new object[] { new { type = "time", value = new { preset = "this_year" } }, new { field = "@unit", op = "eq", label = "واحد" } },
+        }))["id"]!.ToString();
+        int In(TimeRangeSpec tr)
+        {
+            var p = Periods.Resolve(tr, DateTime.UtcNow)!;
+            return S.Records.Count(x => !x.Shared && x.CreatedAt >= p.From && x.CreatedAt < p.To);
+        }
+        static int Count(JsonNode run) => (int)N(run["widgets"]![0]!["output"]!["result"]!["totals"]!["m0"]);
+        var thisYear = In(new TimeRangeSpec { Preset = "this_year" });
+        var sixtyDays = In(new TimeRangeSpec { Preset = "last_n", Last = 60, Unit = "day" });
+        Assert.NotEqual(thisYear, sixtyDays);
+
+        // nothing chosen: the stored «امسال»
+        var stored = await analyst.PostJson($"/api/dashboards/{d}/run", new { });
+        Assert.Equal(thisYear, Count(stored));
+        Assert.Equal("this_year", stored["timeRange"]!["preset"]!.ToString());
+        // «همهٔ زمان‌ها»: no dashboard range, the report's own 60 days
+        var all = await analyst.PostJson($"/api/dashboards/{d}/run", new { timeRange = new { preset = "all" } });
+        Assert.Equal(sixtyDays, Count(all));
+        Assert.Null(all["timeRange"]);
+        Assert.Contains("۶۰ روز", all["widgets"]![0]!["output"]!["result"]!["period"]!["label"]!.ToString());
+        // another choice replaces the stored one
+        var lastMonth = await analyst.PostJson($"/api/dashboards/{d}/run", new { timeRange = new { preset = "last_month" } });
+        Assert.Equal(In(new TimeRangeSpec { Preset = "last_month" }), Count(lastMonth));
+    }
+
+    [DbFact]
     public async Task ScheduledReportsArriveAsNotificationsWithTheirFile()
     {
         var analyst = await fx.App.Login("rpt_analyst");

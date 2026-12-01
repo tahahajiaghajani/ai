@@ -324,13 +324,5 @@ public sealed class ReportsModule : IModule
         return new { s.Id, s.ReportId, s.DashboardId, s.Schedule, s.Recipients, s.Format, s.Enabled, s.LastRunAt, s.NextRunAt, s.Title, s.LastStatus, s.LastError, when };
     }
 
-    /// <summary>Dashboard filters with the viewer's run-time choices on top (same field → the viewer's value).</summary>
-    private static (TimeRangeSpec? Time, JsonArray Filters) Globals(DashboardRow dash, RunInput? input)
-    {
-        var time = input?.TimeRange ?? dash.Filters.OfType<JsonObject>().FirstOrDefault(f => f.Str("type") == "time")?["value"]?.Deserialize<TimeRangeSpec>(Json.Options);
-        var byField = new Dictionary<string, JsonObject>();
-        foreach (var f in dash.Filters.OfType<JsonObject>().Where(f => f.Str("field") is not null)) byField[f.Str("field")!] = (JsonObject)f.DeepClone();
-        foreach (var f in (input?.Filters as JsonArray ?? []).OfType<JsonObject>().Where(f => f.Str("field") is not null)) byField[f.Str("field")!] = (JsonObject)f.DeepClone();
-        return (time, new JsonArray(byField.Values.Select(v => (JsonNode)v).ToArray()));
-    }
+    private static (TimeRangeSpec? Time, JsonArray Filters) Globals(DashboardRow dash, RunInput? input) => ReportStore.DashboardFilters(dash, input);
 }

@@ -110,6 +110,10 @@ function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRu
   );
 }
 
+/** The time range a dashboard runs with: the viewer's choice, else the stored filter. «همهٔ زمان‌ها» is sent as such (a
+ * missing range means «the stored one» to the server), so the widgets keep their own reports' ranges. */
+export const runTimeRange = (effective: TimeRange | null): TimeRange => effective ?? { preset: "all" };
+
 export function DashboardPage() {
   const { id } = useParams();
   const qc = useQueryClient();
@@ -129,7 +133,7 @@ export function DashboardPage() {
   const effectiveTime = time === undefined ? storedTime : time;
   const run = useQuery({
     queryKey: ["dashboard-run", id, effectiveTime, unit?.id, dash.dataUpdatedAt],
-    queryFn: () => reportsApi.runDashboard(id!, { timeRange: effectiveTime, filters: unit ? [{ field: "@unit", op: "eq", value: unit.id }] : undefined }),
+    queryFn: () => reportsApi.runDashboard(id!, { timeRange: runTimeRange(effectiveTime), filters: unit ? [{ field: "@unit", op: "eq", value: unit.id }] : undefined }),
     enabled: !!dash.data,
   });
   const reports = useQuery({ queryKey: ["reports", d?.workspaceId ?? "all", ""], queryFn: () => reportsApi.list(d?.workspaceId), enabled: editing && !!d });
