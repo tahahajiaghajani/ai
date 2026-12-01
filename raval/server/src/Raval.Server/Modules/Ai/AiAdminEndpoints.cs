@@ -185,20 +185,24 @@ internal static class AiAdminEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        g.MapPost("/providers/{id:guid}/test", async (Guid id, ProviderStore store, ProviderRouter router, LlamaRuntime runtime, IHttpClientFactory http, CancellationToken ct) =>
+        g.MapPost("/providers/{id:guid}/test", async (Guid id, UserContext who, ProviderStore store, ProviderRouter router, LlamaRuntime runtime, IHttpClientFactory http,
+            AuditService audit, CancellationToken ct) =>
         {
             var p = await store.Get(id, ct) ?? throw ApiException.NotFound("سرویس مدل پیدا نشد.");
+            await audit.Write(who, "ai.provider_tested", "ai_provider", id.ToString(), new { p.BaseUrl }, ct: ct);
             return Results.Ok(await Test(p, router, runtime, http, ct));
         });
 
-        // test settings before saving them (the stored key is used when the key field is left masked)
-        g.MapPost("/providers/test", async (ProviderInput input, Guid? id, ProviderStore store, ProviderRouter router, LlamaRuntime runtime, IHttpClientFactory http, CancellationToken ct) =>
+        // test settings before saving them (the stored key is used when the key field is left masked, for its own server only)
+        g.MapPost("/providers/test", async (ProviderInput input, Guid? id, UserContext who, ProviderStore store, ProviderRouter router, LlamaRuntime runtime,
+            IHttpClientFactory http, AuditService audit, CancellationToken ct) =>
         {
             ProviderStore.Validate(input, null);
             var stored = id is { } existing ? await store.Get(existing, ct) : null;
-            var key = input.ApiKey is null or "" or Core.Settings.SettingsService.Mask ? stored?.ApiKey : input.ApiKey;
+            var key = ProviderStore.KeyFor(input, stored);
             var p = new ProviderConfig(id ?? Guid.Empty, input.Name, ProviderStore.OpenAi, input.BaseUrl, key, input.Models ?? new(), true, input.Priority,
                 input.MaxConcurrency, input.Options ?? new(), DateTime.UtcNow, DateTime.UtcNow);
+            await audit.Write(who, "ai.provider_tested", "ai_provider", id?.ToString(), new { input.BaseUrl, storedKey = key is not null && key == stored?.ApiKey }, ct: ct);
             return Results.Ok(await Test(p, router, runtime, http, ct));
         });
 

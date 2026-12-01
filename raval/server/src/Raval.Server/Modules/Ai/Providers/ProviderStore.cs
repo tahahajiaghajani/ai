@@ -180,6 +180,27 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
         return options;
     }
 
+    /// <summary>
+    /// The API key an input means for a connection test: a masked or empty key stands for the stored one — but only
+    /// for the stored provider's own server (scheme, host and port). The stored key is never sent to an address the
+    /// administrator just typed (the browser never sees the key, and must not be able to have it sent elsewhere).
+    /// </summary>
+    public static string? KeyFor(ProviderInput input, ProviderConfig? stored)
+    {
+        if (input.ApiKey is not (null or "" or SettingsService.Mask)) return input.ApiKey == "-" ? null : input.ApiKey;
+        if (stored?.ApiKey is not { Length: > 0 } key) return null;
+        return SameServer(stored.BaseUrl, input.BaseUrl) ? key : throw KeyNeeded();
+    }
+
+    private static bool SameServer(string? a, string? b) =>
+        Uri.TryCreate(a?.Trim(), UriKind.Absolute, out var x) && Uri.TryCreate(b?.Trim(), UriKind.Absolute, out var y)
+        && Uri.Compare(x, y, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
+
+    private static ApiException KeyNeeded() => ApiException.Validation(new Dictionary<string, string[]>
+    {
+        ["apiKey"] = ["نشانی سرویس عوض شده است؛ کلید API را دوباره وارد کنید (کلید ذخیره‌شده فقط به سرور خودش فرستاده می‌شود). برای سرویس بدون کلید «-» بنویسید."],
+    });
+
     private string? Protect(string? key)
     {
         if (string.IsNullOrWhiteSpace(key)) return null;
@@ -218,7 +239,9 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
             return;
         }
         var options = OptionsFor(input);
-        // the key: masked value or empty keeps the stored key; "-" clears it
+        // the key: masked value or empty keeps the stored key (for the same server only); "-" clears it
+        if (input.ApiKey is null or "" or SettingsService.Mask && !string.IsNullOrEmpty(current.ApiKey) && !SameServer(current.BaseUrl, input.BaseUrl))
+            throw KeyNeeded();
         var key = input.ApiKey switch
         {
             null or "" or SettingsService.Mask => (string?)null,

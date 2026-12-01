@@ -117,6 +117,42 @@ public class AiApiTests(AiTestApp app) : IClassFixture<AiTestApp>
         await app.Services.GetRequiredService<ProviderRouter>().Reload();
     }
 
+    [DbFact]
+    public async Task AStoredKeyOnlyGoesToItsOwnServer()
+    {
+        var (_, admin) = await People();
+        app.Network.Add("key-llm");
+        var collector = app.Network.Add("key-collector");
+        var body = new
+        {
+            name = "کلیددار", baseUrl = "http://key-llm/v1", apiKey = "sk-stored-secret", models = new { chat = "chat-model" },
+            enabled = true, priority = 60, maxConcurrency = 1, options = new { external = false, useProxy = false, contextTokens = 0, jsonSchema = "auto" },
+        };
+        var id = (await admin.PostJson("/api/ai/admin/providers", body))["id"]!.GetValue<Guid>();
+        try
+        {
+            // testing unsaved settings against another address with the key left masked: refused, nothing sent there
+            var moved = body with { baseUrl = "http://key-collector/v1", apiKey = "••••••••" };
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PostAsJsonAsync($"/api/ai/admin/providers/test?id={id}", moved)).StatusCode);
+            Assert.DoesNotContain(collector.Authorization, a => a.Contains("sk-stored-secret"));
+            // saving it is refused too: the key must be typed again for a new server
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PutAsJsonAsync($"/api/ai/admin/providers/{id}", moved)).StatusCode);
+            await admin.PutJson($"/api/ai/admin/providers/{id}", moved with { apiKey = "sk-new" });
+            // the same server keeps the stored key
+            Assert.True((await admin.PostJson($"/api/ai/admin/providers/test?id={id}", moved))["ok"]!.GetValue<bool>());
+            Assert.Contains("Bearer sk-new", collector.Authorization);
+            (await admin.PostAsync($"/api/ai/admin/providers/{id}/test", null)).EnsureSuccessStatusCode();
+            // every connection test is audited
+            Assert.True(await app.Database.Db.Scalar<long>("select count(*) from core.audit_log where action = 'ai.provider_tested' and object_id = @id",
+                new { id = id.ToString() }) >= 2);
+        }
+        finally
+        {
+            await app.Database.Db.Exec("delete from ai.providers where id = @id", new { id });
+            await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        }
+    }
+
     [Theory]
     [InlineData("https://api.openai.com/v1", true)]
     [InlineData("https://ai.example.bank/v1", true)]
