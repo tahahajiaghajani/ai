@@ -91,6 +91,54 @@ public class AiApiTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task PublicAddressesAreNotSavedAsInternalWithoutConfirmation()
+    {
+        var (_, admin) = await People();
+        var body = new
+        {
+            name = "ابری", baseUrl = "https://api.cloud-llm.example/v1", apiKey = "sk-cloud", models = new { chat = "gpt" },
+            enabled = true, priority = 50, maxConcurrency = 2, options = new { external = false, useProxy = true, contextTokens = 0, jsonSchema = "auto" },
+        };
+        // the form's switch left as it was: refused, with the reason on the switch
+        var refused = await admin.PostAsJsonAsync("/api/ai/admin/providers", body);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        Assert.NotNull(JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["errors"]!["options.external"]);
+        // marked external: saved
+        var id = (await admin.PostJson("/api/ai/admin/providers", body with { options = body.options with { external = true } }))["id"]!.GetValue<Guid>();
+        Assert.True((await app.Services.GetRequiredService<ProviderStore>().Get(id))!.Options.External);
+        // switched to internal on an edit: refused unless the administrator confirms it
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PutAsJsonAsync($"/api/ai/admin/providers/{id}", body)).StatusCode);
+        await admin.PutJson($"/api/ai/admin/providers/{id}", new { body.name, body.baseUrl, body.models, body.enabled, body.priority, body.maxConcurrency, body.options, confirmInternal = true });
+        Assert.False((await app.Services.GetRequiredService<ProviderStore>().Get(id))!.Options.External);
+        // without options the address decides
+        var plain = (await admin.PostJson("/api/ai/admin/providers", new { name = "بی‌گزینه", baseUrl = "https://api.cloud-llm.example/v1", models = new { chat = "gpt" } }))["id"]!.GetValue<Guid>();
+        Assert.True((await app.Services.GetRequiredService<ProviderStore>().Get(plain))!.Options.External);
+        await app.Database.Db.Exec("delete from ai.providers where id = any(@ids)", new { ids = new[] { id, plain } });
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+    }
+
+    [Theory]
+    [InlineData("https://api.openai.com/v1", true)]
+    [InlineData("https://ai.example.bank/v1", true)]
+    [InlineData("http://[2001:4860:4860::8888]:8000/v1", true)]
+    [InlineData("http://8.8.8.8/v1", true)]
+    [InlineData("http://10.0.0.5:8000/v1", false)]
+    [InlineData("http://172.20.1.1/v1", false)]
+    [InlineData("http://192.168.1.10:11434/v1", false)]
+    [InlineData("http://100.64.3.4/v1", false)]
+    [InlineData("http://127.0.0.1:8080", false)]
+    [InlineData("http://localhost:1234/v1", false)]
+    [InlineData("http://[::1]:8080/v1", false)]
+    [InlineData("http://[fd00::5]:8000/v1", false)]
+    [InlineData("http://[fe80::1]/v1", false)]
+    [InlineData("http://[::ffff:10.1.2.3]/v1", false)]
+    [InlineData("http://llm-server:8000/v1", false)]
+    [InlineData("http://llm.bank.local/v1", false)]
+    [InlineData("http://ai.corp/v1", false)]
+    [InlineData("http://ai.internal/v1", false)]
+    public void AddressesOutsideTheBankAreRecognised(string url, bool external) => Assert.Equal(external, ProviderStore.LooksExternal(url));
+
+    [DbFact]
     public async Task AssistantChatStreamsServerSentEvents()
     {
         var (user, admin) = await People();

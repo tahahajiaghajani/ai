@@ -1,11 +1,12 @@
-import { useState } from "react";
-import { Alert, Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Spin, Switch, Table, Tag, Tooltip, Typography, message } from "antd";
+import { useEffect, useRef, useState } from "react";
+import { Alert, App, Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Spin, Switch, Table, Tag, Tooltip, Typography, message } from "antd";
 import { ApiOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
 import { CAPABILITY_LABELS, msText } from "../labels";
 import type { ProviderOptions, ProviderRow, ProviderTestResult } from "../types";
+import { looksExternal } from "./network";
 
 const MASK = "••••••••";
 const DEFAULT_OPTIONS: ProviderOptions = { external: false, useProxy: false, contextTokens: 0, jsonSchema: "auto" };
@@ -78,7 +79,19 @@ export function ProvidersTab() {
                 </Space>
               ),
           },
-          { title: "بیرون از بانک", render: (_, r) => (r.provider.options?.external ? <Tag color="orange">بیرونی</Tag> : <Tag>درون‌سازمانی</Tag>) },
+          {
+            title: "بیرون از بانک",
+            render: (_, r) =>
+              r.provider.options?.external ? (
+                <Tag color="orange">بیرونی</Tag>
+              ) : !r.provider.managed && looksExternal(r.provider.baseUrl) ? (
+                <Tooltip title="نشانی بیرون از شبکهٔ بانک به نظر می‌رسد، ولی سرویس درون‌سازمانی ثبت شده است: داده‌های شخصی برای آن پوشانده نمی‌شود.">
+                  <Tag color="red">درون‌سازمانی؟</Tag>
+                </Tooltip>
+              ) : (
+                <Tag>درون‌سازمانی</Tag>
+              ),
+          },
           {
             title: "",
             render: (_, r) => (
@@ -144,23 +157,42 @@ export function ProvidersTab() {
 
 function ProviderForm({ row, onClose, onSaved, onTest }: { row: ProviderRow | "new" | null; onClose: () => void; onSaved: () => void; onTest: (body: any, id?: string) => void }) {
   const [form] = Form.useForm();
+  const { modal } = App.useApp();
   const isNew = row === "new";
   const p = row && row !== "new" ? row.provider : null;
   const managed = !!p?.managed;
   const initial = p
     ? { ...p, apiKey: p.apiKey ? MASK : "", options: { ...DEFAULT_OPTIONS, ...p.options } }
     : { enabled: true, priority: 10, maxConcurrency: 4, models: {}, options: DEFAULT_OPTIONS };
+  // the «بیرون از شبکهٔ بانک» switch follows the address until the administrator sets it by hand (in this dialog)
+  const externalSetByHand = useRef(false);
+  useEffect(() => {
+    externalSetByHand.current = false;
+  }, [row]);
+  const baseUrl = Form.useWatch("baseUrl", form);
+  const external = Form.useWatch(["options", "external"], form);
   const body = (v: any) => ({ ...v, models: v.models ?? {}, options: { ...initial.options, ...v.options } });
-  const save = async () => {
-    const v = await form.validateFields();
+  const submit = async (b: any) => {
     try {
-      if (isNew) await api.post("/ai/admin/providers", body(v));
-      else await api.put(`/ai/admin/providers/${p!.id}`, body(v));
+      if (isNew) await api.post("/ai/admin/providers", b);
+      else await api.put(`/ai/admin/providers/${p!.id}`, b);
       message.success("ذخیره شد.");
       onSaved();
     } catch (e) {
       message.error(errorMessage(e));
     }
+  };
+  const save = async () => {
+    const b = body(await form.validateFields());
+    if (managed || b.options.external || !looksExternal(b.baseUrl)) return submit(b);
+    // an internal provider gets personal identifiers unmasked and is used even when external providers are off
+    modal.confirm({
+      title: "این نشانی بیرون از شبکهٔ بانک به نظر می‌رسد",
+      content: "سرویس درون‌سازمانی بدون پوشاندن کد ملی، کارت، شبا و موبایل و حتی وقتی استفادهٔ سرویس‌های بیرونی خاموش است به کار می‌رود. فقط اگر مطمئنید این نشانی درون شبکهٔ بانک است، درون‌سازمانی ذخیره کنید.",
+      okText: "درون‌سازمانی است",
+      cancelText: "بازگشت",
+      onOk: () => submit({ ...b, confirmInternal: true }),
+    });
   };
   return (
     <Modal
@@ -177,7 +209,16 @@ function ProviderForm({ row, onClose, onSaved, onTest }: { row: ProviderRow | "n
         </Space>
       }
     >
-      <Form form={form} layout="vertical" initialValues={initial} preserve={false}>
+      <Form
+        form={form}
+        layout="vertical"
+        initialValues={initial}
+        preserve={false}
+        onValuesChange={(changed) => {
+          if (changed.options && "external" in changed.options) externalSetByHand.current = true;
+          else if ("baseUrl" in changed && !externalSetByHand.current && !managed) form.setFieldValue(["options", "external"], looksExternal(changed.baseUrl));
+        }}
+      >
         <Row gutter={12}>
           <Col span={16}><Form.Item name="name" label="نام" rules={[{ required: true }]}><Input /></Form.Item></Col>
           <Col span={8}><Form.Item name="enabled" label="روشن" valuePropName="checked"><Switch /></Form.Item></Col>
@@ -206,7 +247,12 @@ function ProviderForm({ row, onClose, onSaved, onTest }: { row: ProviderRow | "n
         </Row>
         {!managed && (
           <Row gutter={12}>
-            <Col xs={12} md={8}><Form.Item name={["options", "external"]} label="بیرون از شبکهٔ بانک" valuePropName="checked"><Switch /></Form.Item></Col>
+            <Col xs={12} md={8}>
+              <Form.Item name={["options", "external"]} label="بیرون از شبکهٔ بانک" valuePropName="checked"
+                extra={!external && looksExternal(baseUrl) ? <Typography.Text type="warning">نشانی بیرونی به نظر می‌رسد</Typography.Text> : undefined}>
+                <Switch />
+              </Form.Item>
+            </Col>
             <Col xs={12} md={8}><Form.Item name={["options", "useProxy"]} label="از راه پراکسی" valuePropName="checked"><Switch /></Form.Item></Col>
             <Col xs={24} md={8}>
               <Form.Item name={["options", "jsonSchema"]} label="خروجی ساخت‌یافته">
