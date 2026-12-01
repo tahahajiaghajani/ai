@@ -41,9 +41,12 @@ const hostsRule = {
   },
 };
 
+/** The allow-list as the server matches it, also for entries stored before (through the API) with a scheme or a path. */
+const hostsIn = (v: any) => ({ ...v, connectorAllowedHosts: normalizeHosts(v.connectorAllowedHosts ?? []) });
+
 function ProcessSettingsForm() {
   return (
-    <SettingsForm section="process" title="تنظیمات فرایندها">
+    <SettingsForm section="process" title="تنظیمات فرایندها" transformIn={hostsIn} transformOut={hostsIn}>
       <Card size="small" type="inner" title="فراخوانی سرویس‌های بیرونی" style={{ marginBottom: 16 }}>
         <Form.Item name="connectorAllowedHosts" label="میزبان‌های مجاز" normalize={(v?: string[]) => normalizeHosts(v ?? [])} rules={[hostsRule]}
           extra="نام کامل میزبان یا ‎*.دامنه. فهرست خالی: وظیفهٔ سرویس فرایندها هر میزبانی را فرا می‌خواند و وب‌هوک قاعده‌های اتوماسیون هیچ میزبانی را.">

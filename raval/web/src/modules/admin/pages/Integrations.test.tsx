@@ -67,6 +67,18 @@ describe("integrations settings", () => {
     await page.unmount();
   });
 
+  it("shows an entry stored with a scheme as the host it stands for, and saves it so", async () => {
+    const { state, calls } = sections();
+    state.process.connectorAllowedHosts = ["https://ESB.bank.local/hooks", "esb.bank.local"];
+    const page = await renderRoutes([{ path: "/admin/integrations", element: <IntegrationsPage /> }], "/admin/integrations");
+    await waitFor(() => page.div.querySelectorAll(".ant-select-selection-item").length === 1, "the stored host");
+    expect(page.div.querySelector(".ant-select-selection-item")!.textContent).toBe("esb.bank.local");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    expect(calls.find((c) => c.method === "PUT")!.body.connectorAllowedHosts).toEqual(["esb.bank.local"]);
+    await page.unmount();
+  });
+
   it("does not save an entry that can never match a host", async () => {
     const { calls } = sections();
     const page = await renderRoutes([{ path: "/admin/integrations", element: <IntegrationsPage /> }], "/admin/integrations");
