@@ -1,7 +1,7 @@
 import type { EChartsOption } from "echarts";
 import { faNum } from "@/lib/persian";
 import { fmt, fmtCompact } from "@/modules/reports/format";
-import { FONT, GRID, MUTED, SEQ, SERIES, SURFACE, TEXT, TEXT2 } from "@/modules/reports/charts/options";
+import { CONTAIN_LABELS, FONT, GRID, MUTED, SEQ, SERIES, SURFACE, TEXT, TEXT2 } from "@/modules/reports/charts/options";
 import type { Forecast, Mining, MiningEdge } from "./api";
 
 const START = "__start__";
@@ -135,7 +135,7 @@ export function forecastOption(f: Forecast): EChartsOption {
     textStyle: { fontFamily: FONT, color: TEXT2 },
     color: [SERIES[0], SERIES[1]],
     legend: { top: 0, right: 0, align: "right", itemWidth: 12, itemHeight: 8, data: ["واقعی", "پیش‌بینی", "بازهٔ ۸۰٪", "بازهٔ ۹۵٪"], textStyle: { color: TEXT2, fontFamily: FONT } },
-    grid: { left: 12, right: 12, top: 40, bottom: 8, containLabel: true },
+    grid: { left: 12, right: 12, top: 40, bottom: 8, ...CONTAIN_LABELS },
     tooltip: {
       trigger: "axis",
       confine: true,
