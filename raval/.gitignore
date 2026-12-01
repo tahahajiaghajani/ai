@@ -9,6 +9,7 @@ web/dist/
 web/*.tsbuildinfo
 # packaging
 packaging/.cache/
+packaging/.model-cache/
 packaging/dist/
 packaging/out/
 *.gguf
