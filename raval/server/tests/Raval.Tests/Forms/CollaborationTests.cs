@@ -281,6 +281,50 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task WatchersWhoMayNotReadTheHistoryHearOnlyHowTheRecordNowStands()
+    {
+        var s = await Init();
+        var rid = await Loan(s, "شرکت میانی");
+        await s.ViewOnly.PostJson(Url(s, rid, "/watch"), new { });
+        await s.Reader.PostJson(Url(s, rid, "/watch"), new { });
+        // the view-only person reads the record, not its history
+        Assert.Equal(403, await s.ViewOnly.GetAsync(Url(s, rid, "/history")).Status());
+
+        // a value and a status that stood for a moment, both overwritten before anyone was told
+        await Edit(s, s.Admin, rid, new { amount = 9_000_000 });
+        await s.Admin.PutJson(Url(s, rid), new { data = new { }, status = "archived" });
+        await s.Full.PutJson(Url(s, rid), new { data = new { amount = 2_000_000 }, status = "submitted" });
+        Assert.Equal(2_000_000, (await s.ViewOnly.GetJson(Url(s, rid)))["record"]!["data"]!["amount"]!.GetValue<decimal>());
+        await SendDue();
+
+        var note = Assert.Single(await Notes(s.ViewOnlyId, "forms.watch", rid));
+        var viewOnly = Text(note);
+        Assert.DoesNotContain("۹٬۰۰۰٬۰۰۰", viewOnly);   // the value in between
+        Assert.DoesNotContain("بایگانی", viewOnly);      // the status in between (now as it was before: not news)
+        Assert.DoesNotContain("وضعیت", viewOnly);
+        Assert.DoesNotContain("مدیر سامانه", viewOnly);  // nor who made which change
+        Assert.DoesNotContain("مدیر اعتبارات", viewOnly);
+        Assert.Contains("«مبلغ»: ۲٬۰۰۰٬۰۰۰ ریال", viewOnly);   // the record as it now stands
+        Assert.Equal("«شرکت میانی» تغییر کرد", note.Title);
+
+        // whoever may read the history hears of each change and who made it
+        var reader = Text(Assert.Single(await Notes(s.ReaderId, "forms.watch", rid)));
+        Assert.Contains("۹٬۰۰۰٬۰۰۰", reader);
+        Assert.Contains("وضعیت: «بایگانی»", reader);
+        Assert.Contains("مدیر سامانه", reader);
+
+        // a field changed and changed back is no news to them either; a comment is
+        await Edit(s, s.Admin, rid, new { branch = "B" });
+        await Edit(s, s.Full, rid, new { branch = "A" });
+        await s.Full.PostJson(Url(s, rid, "/comments"), new { body = "شعبه درست شد." });
+        await SendDue();
+        var second = (await Notes(s.ViewOnlyId, "forms.watch", rid))[1];
+        Assert.Equal("نظر تازه روی «شرکت میانی»", second.Title);
+        Assert.DoesNotContain("شعبه»", Text(second));
+        Assert.Contains("«شعبه درست شد.»", second.Body);
+    }
+
+    [DbFact]
     public async Task MaskedValuesAndCodesReadLeftToRightInNotifications()
     {
         var s = await Init();

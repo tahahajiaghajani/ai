@@ -32,7 +32,8 @@ public sealed record DigestResult(int Records, int Notifications, bool More);
 /// lands in forms.watch_events (triggers, so every writer counts: the API, the process engine, imports, automation);
 /// <see cref="SendDue"/> sends one notification per record and watcher once the record has been quiet for
 /// <see cref="Debounce"/> (at the latest <see cref="MaxWait"/> after its first unsent event), only to watchers who can
-/// still read the record, with values masked and hidden fields left out as on their record page.</item>
+/// still read the record, with values masked and hidden fields left out as on their record page; who changed what, and
+/// values overwritten since, only to those who may read the record's history.</item>
 /// <item><b>Mentions</b>: every @username of a comment must be a person who can read the record, or the comment is
 /// refused with a message naming only what was typed; the suggestions list only such people, and only to people who
 /// may comment on this record.</item>
@@ -646,8 +647,10 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             var reader = Reader(w.Id, w.Name);
             if (!await CanRead(reader, form, current, row.Id, row.DeletedAt is not null, ct)) continue;
             var perms = await security.RecordPerms(reader, form, row.SecurableId, ct);
-            var access = await security.FieldAccess(reader, schema, current, ct);
-            if (Compose(form, row, schema, current, hs, cs, perms.Has(Perm.ViewSensitive), access) is not { } n) continue;
+            // the record's history is theirs to read as on its page (RecordStore.History): ViewVersions, or owning the record
+            var reading = new Reading(perms.Has(Perm.ViewSensitive), await security.FieldAccess(reader, schema, current, ct),
+                perms.Has(Perm.ViewVersions) || row.OwnerId == w.Id);
+            if (Compose(form, row, schema, current, history, w.Id, cs, reading) is not { } n) continue;
             await notifier.Add(tx, new NotificationInput(w.Id, "forms.watch", n.Title, n.Body, n.Link, new { recordId = row.Id, formId = form.Id, events = n.Count }), ct);
             sent++;
         }
@@ -675,43 +678,58 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
 
     private sealed record Composed(string Title, string Body, string Link, int Count);
 
+    /// <summary>How one watcher reads the record: sensitive values unmasked or not, fields hidden for them, and whether
+    /// they may read its history (who changed what, and values that have since been overwritten).</summary>
+    private sealed record Reading(bool CanSensitive, IReadOnlyDictionary<string, string> Access, bool History);
+
     private const int MaxLines = 8;
     private const int MaxFieldsPerLine = 4;
 
     /// <summary>
-    /// The notification of one watcher: who changed what (values as on their record page: masked without
-    /// ViewSensitive, fields hidden for them left out — an edit of only such fields is not mentioned at all) and the new
-    /// comments. Null when nothing is left to say.
+    /// The notification of one watcher about the record's new history rows (<paramref name="history"/>, their own among
+    /// them) and comments: values as on their record page (masked without ViewSensitive, fields hidden for them left out
+    /// — an edit of only such fields is not mentioned at all). Someone who may read the record's history is told who
+    /// changed what, row by row; anyone else only how the record now stands (<see cref="Summary"/>). Null when nothing is
+    /// left to say.
     /// </summary>
-    private static Composed? Compose(FormRow form, RecordRow row, ParsedSchema schema, ParsedSchema current, List<HistoryRow> history, List<CommentRow> comments,
-        bool canSensitive, IReadOnlyDictionary<string, string> access)
+    private static Composed? Compose(FormRow form, RecordRow row, ParsedSchema schema, ParsedSchema current, List<HistoryRow> history, Guid watcher,
+        List<CommentRow> comments, Reading reading)
     {
         var lines = new List<string>();
-        int changes = 0, said = 0;
+        int changes = 0, said = 0, told = 0;
         string? only = null;
-        foreach (var h in history)
-        {
-            var actor = h.ChangedByName ?? "سامانه";
-            string? line = h.Action switch
+        if (reading.History)
+            // their own changes are not news to them
+            foreach (var h in history.Where(h => h.ChangedBy != watcher))
             {
-                "create" => $"{actor} رکورد را ثبت کرد.",
-                "delete" => $"{actor} رکورد را حذف کرد.",
-                "restore" => $"{actor} رکورد را بازگرداند.",
-                _ => Changes(h.Changes, schema, current, canSensitive, access) is { Count: > 0 } parts ? $"{actor}: {string.Join("؛ ", parts)}" : null,
-            };
-            if (line is null) continue;
-            changes++;
-            only = h.Action;
-            if (lines.Count < MaxLines) lines.Add(line);
+                var actor = h.ChangedByName ?? "سامانه";
+                string? line = h.Action switch
+                {
+                    "create" => $"{actor} رکورد را ثبت کرد.",
+                    "delete" => $"{actor} رکورد را حذف کرد.",
+                    "restore" => $"{actor} رکورد را بازگرداند.",
+                    _ => Changes(h.Changes, schema, current, reading.CanSensitive, reading.Access) is { Count: > 0 } parts ? $"{actor}: {string.Join("؛ ", parts)}" : null,
+                };
+                if (line is null) continue;
+                changes++;
+                only = h.Action;
+                if (lines.Count < MaxLines) { lines.Add(line); told++; }
+            }
+        else if (Summary(row, schema, current, history, watcher, reading) is { Lines.Count: > 0 } summary)
+        {
+            // one event: the record as it now stands
+            changes = told = 1;
+            only = summary.Action;
+            lines.AddRange(summary.Lines);
         }
         foreach (var x in comments)
         {
             said++;
-            if (lines.Count < MaxLines) lines.Add($"نظر {x.AuthorName ?? "—"}: «{Clip(x.Body, 160)}»");
+            if (lines.Count < MaxLines) { lines.Add($"نظر {x.AuthorName ?? "—"}: «{Clip(x.Body, 160)}»"); told++; }
         }
         var count = changes + said;
         if (count == 0) return null;
-        if (count > lines.Count) lines.Add($"و {Fa(count - lines.Count)} رویداد دیگر");
+        if (count > told) lines.Add($"و {Fa(count - told)} رویداد دیگر");
         var name = Name(row, form);
         var title = said == 0
             ? count > 1 ? $"{Fa(count)} تغییر در «{name}»"
@@ -722,6 +740,47 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (body.Length > 1000) body = body[..999] + "…";
         var link = $"/forms/{form.Id}/records/{row.Id}" + (changes == 0 ? $"?comment={comments[^1].Id}" : "");
         return new Composed(title, body, link, count);
+    }
+
+    /// <summary>
+    /// What a watcher who may not read the record's history is told of its new history rows: how the record now stands
+    /// against how it stood before others' first change — the fields (and the status) others changed that now hold
+    /// another value, with their current values as the person's record page shows them, and whether it went to the
+    /// recycle bin or came back — never a value that stood in between (one changed and changed back is not mentioned at
+    /// all) nor who made which change. A record someone else wrote meanwhile is just «ثبت شد». The action (create,
+    /// delete, restore or update) picks the title.
+    /// </summary>
+    private static (List<string> Lines, string Action) Summary(RecordRow row, ParsedSchema schema, ParsedSchema current, List<HistoryRow> history, Guid watcher,
+        Reading reading)
+    {
+        // their own changes are not news to them: what counts is the record before the first change someone else made
+        var news = history.Where(h => h.ChangedBy != watcher).ToList();
+        if (news.Count == 0) return ([], "update");
+        if (news.Any(h => h.Action == "create")) return (["رکورد ثبت شد."], "create");
+        var lines = new List<string>();
+        var action = "update";
+        if (news.FirstOrDefault(h => h.Action is "delete" or "restore") is { } bin && (bin.Action == "restore") != (row.DeletedAt is not null))
+        {
+            action = bin.Action;
+            lines.Add(bin.Action == "restore" ? "رکورد بازگردانده شد." : "رکورد حذف شد.");
+        }
+        var before = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+        foreach (var h in news)
+            foreach (var (key, change) in h.Changes)
+                before.TryAdd(key, change?["from"]);
+        var changed = new JsonObject();
+        foreach (var (key, was) in before)
+        {
+            var now = key == "$status" ? JsonValue.Create(row.Status) : row.Data[key];
+            if (!(FormValidator.Empty(was) && FormValidator.Empty(now)) && !JsonNode.DeepEquals(was, now))
+                changed[key] = new JsonObject { ["to"] = now?.DeepClone() };
+        }
+        if (Changes(changed, schema, current, reading.CanSensitive, reading.Access) is { Count: > 0 } parts)
+        {
+            lines.Add(string.Join("؛ ", parts));
+            action = "update";
+        }
+        return (lines, action);
     }
 
     /// <summary>«label: new value» of the fields of one history row this person may see.</summary>
