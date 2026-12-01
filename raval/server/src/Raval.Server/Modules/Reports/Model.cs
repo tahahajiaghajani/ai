@@ -5,6 +5,7 @@ using Raval.Core.Auth;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
 using Raval.Core.Settings;
+using Raval.Modules.Documents;
 
 namespace Raval.Modules.Reports;
 
@@ -142,6 +143,9 @@ public sealed class Scope
 {
     public static readonly Scope Hidden = new() { Visible = false, Predicate = "false" };
     public bool Visible { get; init; } = true;
+    /// <summary>Joins after the dataset's FROM that depend on the person (e.g. the version of a document they read);
+    /// their parameters are in <see cref="Args"/>.</summary>
+    public string? Joins { get; init; }
     public string Predicate { get; init; } = "true";
     public IReadOnlyDictionary<string, object?> Args { get; init; } = new Dictionary<string, object?>();
     /// <summary>Sensitive fields unmasked.</summary>
@@ -172,6 +176,8 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     public UserContext Who { get; } = who;
     public AccessService Access { get; } = access;
     public Db Db { get; } = db;
+    /// <summary>The documents module's read scope (documents a person sees, and which of their versions).</summary>
+    public DocAccess Documents { get; init; } = null!;
     public DateTime NowUtc { get; init; } = RoundToMinute(DateTime.UtcNow);
     /// <summary>
     /// For numbers shown to everyone who reads all of a container (daily insights, computed in the system context): only

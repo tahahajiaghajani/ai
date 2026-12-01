@@ -7,6 +7,7 @@ using Raval.Core.Data;
 using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
 using DocsApi = Raval.Tests.Documents.DocsApi;
+using TestFiles = Raval.Tests.Documents.TestFiles;
 
 namespace Raval.Tests.Reports;
 
@@ -619,5 +620,75 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(0, await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
         Assert.Equal(await Documents("rpt_docowner", lib2), await Count(ownerOnlyId, "documents", OfLibrary(lib2)));
         Assert.Equal(1, await Count(S.Admin, "documents", OfLibrary(lib2)));
+    }
+
+    [DbFact]
+    public async Task RowFiltersCopiedToADocumentsOwnPermissionsApplyInReports()
+    {
+        var ownerOnlyId = await fx.App.CreateUser("rpt_docmine");
+        var admin = await fx.Client("rpt_admin");
+        var ws = await DocsApi.Workspace(admin, "rptdocacl");
+        var lib = await DocsApi.Library(admin, ws, "rpt-acl-docs");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"]!.GetValue<Guid>();
+        // a reader of their own documents only; the document and the folder below get permissions of their own, copied
+        // from the library with that row filter
+        await DocsApi.Grant(admin, libSec, ownerOnlyId, DocsApi.Read, rowFilter: JsonNode.Parse("""{"field":"createdBy","op":"isMe"}"""));
+        var doc = await DocsApi.UploadId(admin, lib, "صورت‌جلسه.txt", "متن");
+        var docSec = (await admin.PostJson($"/api/documents/{doc}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        await admin.PostJson($"/api/securables/{docSec}/inheritance", new { action = "break", copy = true });
+        var folder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "مدیریت" }))["id"]!.GetValue<Guid>();
+        await DocsApi.UploadId(admin, lib, "بودجه.txt", "متن", folder);
+        var folderSec = (await admin.PostJson($"/api/libraries/{lib}/folders/{folder}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        await admin.PostJson($"/api/securables/{folderSec}/inheritance", new { action = "break", copy = true });
+
+        Assert.Equal(0, await Documents("rpt_docmine", lib));
+        Assert.Equal(0, await Count(ownerOnlyId, "documents", OfLibrary(lib)));
+        Assert.Equal(2, await Count(S.Admin, "documents", OfLibrary(lib)));
+    }
+
+    [DbFact]
+    public async Task DocumentReadersReportOnTheVersionTheyRead()
+    {
+        var readerId = await fx.App.CreateUser("rpt_docversions");
+        var admin = await fx.Client("rpt_admin");
+        var ws = await DocsApi.Workspace(admin, "rptdocver");
+        var lib = await DocsApi.Library(admin, ws, "rpt-versions", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, libSec, readerId, DocsApi.Read);
+        var published = TestFiles.Utf8(new string('ا', 2_000));
+        var doc = (await DocsApi.Upload(admin, lib, "دستورالعمل.txt", published, query: "&publish=true"))["documentId"]!.GetValue<Guid>();
+        // a later draft, ten times as large, checked in a moment later
+        await Task.Delay(50);
+        (await DocsApi.NewVersion(admin, doc, "دستورالعمل.txt", TestFiles.Utf8(new string('ب', 20_000)))).EnsureSuccessStatusCode();
+        Fresh();
+
+        // what the documents module shows the reader: the published version's size, status and time
+        var reader = await fx.Client("rpt_docversions");
+        var listed = (await reader.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray().Single()!;
+        Assert.Equal(published.Length, listed["size"]!.GetValue<long>());
+        Assert.Equal("published", listed["status"]!.ToString());
+        var row = Assert.Single((await fx.Run(readerId, new QuerySpec
+        {
+            Dataset = "documents", Filters = JsonNode.Parse(OfLibrary(lib)),
+            Dimensions = [new() { Field = "status" }, new() { Field = "updatedAt" }, new() { Field = "sizeMb" }],
+        })).Rows);
+        Assert.Equal("published", row["d0"]!.ToString());
+        Assert.Equal(DateTime.Parse(listed["updatedAt"]!.ToString()).ToUniversalTime(), DateTime.Parse(row["d1"]!.ToString()).ToUniversalTime());
+        Assert.Equal(published.Length / 1048576.0m, N(row["d2"]), 6);
+        // nor do totals, groups or filters read the draft's
+        Assert.Equal(published.Length / 1048576.0m, N((await fx.Run(readerId, new QuerySpec
+        {
+            Dataset = "documents", Filters = JsonNode.Parse(OfLibrary(lib)), Measures = [new() { Agg = "sum", Field = "sizeMb" }],
+        })).Rows[0]["m0"]), 6);
+        Assert.Equal(0, await Count(readerId, "documents", $$"""{"all":[{{OfLibrary(lib)}},{"field":"status","op":"eq","value":"draft"}]}"""));
+        Assert.Equal(1, await Count(readerId, "documents", $$"""{"all":[{{OfLibrary(lib)}},{"field":"sizeMb","op":"lt","value":0.01}]}"""));
+
+        // the editor reports on the draft, as the documents module shows it to them
+        var forAdmin = Assert.Single((await fx.Run(S.Admin, new QuerySpec
+        {
+            Dataset = "documents", Filters = JsonNode.Parse(OfLibrary(lib)), Dimensions = [new() { Field = "status" }, new() { Field = "sizeMb" }],
+        })).Rows);
+        Assert.Equal("draft", forAdmin["d0"]!.ToString());
+        Assert.Equal((await admin.GetJson($"/api/documents/{doc}"))["size"]!.GetValue<long>() / 1048576.0m, N(forAdmin["d1"]), 6);
     }
 }

@@ -436,6 +436,7 @@ public static class QueryCompiler
 
         var sql = new StringBuilder("select ").Append(string.Join(", ", select))
             .Append(" from ").Append(ds.From);
+        if (!string.IsNullOrEmpty(scope.Joins)) sql.Append(' ').Append(scope.Joins);
         foreach (var j in joins) sql.Append(' ').Append(j);
         sql.Append(" where ").Append(string.Join(" and ", where));
         if (!raw && dims.Count > 0) sql.Append(" group by ").Append(string.Join(", ", Enumerable.Range(1, dims.Count)));
