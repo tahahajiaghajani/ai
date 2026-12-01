@@ -212,7 +212,11 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
             p.Relevance = p.Rerank ?? Math.Max(p.Coverage, vecRel);
             p.Score = reranked ? p.Relevance : 0.6 * p.Relevance + 0.4 * (p.Fused / maxFused);
         }
-        var ordered = rows.OrderByDescending(r => r.Score).ThenByDescending(r => r.Fused).Take(limit).ToList();
+        // the same text more than once (one file uploaded to several libraries, a copy in another folder): keep the best
+        var seen = new HashSet<string>();
+        var ordered = rows.OrderByDescending(r => r.Score).ThenByDescending(r => r.Fused)
+            .Where(r => seen.Add(DocText.IndexNormalize(r.Content).Replace(" ", "")))
+            .Take(limit).ToList();
         var best = ordered.Count == 0 ? 0 : ordered.Max(r => r.Relevance);
         return new SearchResult(ordered, terms, best >= s.MinRelevance, qv is not null, reranked, best);
     }

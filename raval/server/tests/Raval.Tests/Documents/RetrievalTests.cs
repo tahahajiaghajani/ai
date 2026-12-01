@@ -110,6 +110,22 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task IdenticalPassagesAreShownOnce()
+    {
+        var (admin, ws) = await Setup("dup");
+        var lib = await Library(admin, ws, "copies");
+        var folder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "رونوشت‌ها" }))["id"].G();
+        const string text = "دستورالعمل افتتاح حساب جاری اشخاص حقوقی با ارائهٔ اساسنامه و آگهی تأسیس انجام می‌شود.";
+        await UploadId(admin, lib, "اصل.txt", text);
+        await UploadId(admin, lib, "رونوشت.txt", text, folder);
+        await WaitJobs(app);
+        await using (var c = await app.Database.Db.OpenAsync())
+            Assert.Equal(2, await c.ExecuteScalarAsync<long>("select count(*) from docs.chunks c join docs.documents d on d.id = c.document_id join docs.libraries l on l.id = d.library_id where l.workspace_id = @ws", new { ws }));
+        var r = await Search(admin, "افتتاح حساب جاری اشخاص حقوقی", $"&workspaceId={ws}");
+        Assert.Single(r["results"]!.AsArray());
+    }
+
+    [DbFact]
     public async Task DraftsAreSearchedOnlyByThoseWhoMaySeeThem()
     {
         var (admin, ws) = await Setup("draft");
