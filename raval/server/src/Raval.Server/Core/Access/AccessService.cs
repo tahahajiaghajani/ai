@@ -95,10 +95,17 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     private readonly ConcurrentDictionary<Guid, AssignmentRow[]> _acls = new();
     private readonly ConcurrentDictionary<Guid, SecurableRow> _securables = new();
     private List<(Guid Id, JsonNode Rule)>? _dynamicGroups;
-    private long _principalEpoch;
+    private long _principalEpoch, _securableEpoch, _aclEpoch;
 
-    public void InvalidateAcl() => _acls.Clear();
-    public void InvalidateSecurables() { _securables.Clear(); _acls.Clear(); }
+    // the epochs keep a read that raced an invalidation from storing what it read before the change (as Principals does)
+    public void InvalidateAcl() { Interlocked.Increment(ref _aclEpoch); _acls.Clear(); }
+    public void InvalidateSecurables()
+    {
+        Interlocked.Increment(ref _securableEpoch);
+        Interlocked.Increment(ref _aclEpoch);
+        _securables.Clear();
+        _acls.Clear();
+    }
     public void InvalidatePrincipals(Guid? userId = null)
     {
         if (userId is { } u) _principals.TryRemove(u, out _);
@@ -185,21 +192,23 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task<SecurableRow?> Securable(Guid id, CancellationToken ct = default)
     {
         if (_securables.TryGetValue(id, out var s)) return s;
+        var epoch = Interlocked.Read(ref _securableEpoch);
         s = await db.One<SecurableRow>("select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = @id", new { id }, ct);
-        if (s is not null) _securables[id] = s;
+        if (s is not null && Interlocked.Read(ref _securableEpoch) == epoch) _securables[id] = s;
         return s;
     }
 
     public async Task<AssignmentRow[]> Acl(Guid aclId, CancellationToken ct = default)
     {
         if (_acls.TryGetValue(aclId, out var a)) return a;
+        var epoch = Interlocked.Read(ref _aclEpoch);
         a = (await db.Query<AssignmentRow>("""
             select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
                    ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
             from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
             where ra.securable_id = @aclId
             """, new { aclId }, ct)).ToArray();
-        _acls[aclId] = a;
+        if (Interlocked.Read(ref _aclEpoch) == epoch) _acls[aclId] = a;
         return a;
     }
 
@@ -461,6 +470,15 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         if (who.User is null) return [];
         var p = await Principals(who.User.Id, ct);
         if (!p.Active) return [];
+        // a system administrator holds everything on every securable (Explain), so every ACL root counts — with
+        // separation of duties only the management bits do, on top of what their assignments give
+        var extra = Perm.None;
+        if (p.IsSystemAdmin)
+        {
+            if (!await SeparationOfDuties(ct) || Perms.AdminManagement.Has(required))
+                return (await db.Query<Guid>("select id from iam.securables where not inherits", ct: ct)).ToHashSet();
+            extra = Perms.AdminManagement;
+        }
         var ctx = p.Context(who.Ip);
         var rows = await db.Query<AssignmentRow>("""
             select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
@@ -481,11 +499,9 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             var d = a.Effect == "deny" ? deny : allow;
             d[a.SecurableId] = (d.TryGetValue(a.SecurableId, out var x) ? x : Perm.None) | (Perm)a.Permissions;
         }
-        var admin = p.IsSystemAdmin && !await SeparationOfDuties(ct);
         var result = new HashSet<Guid>();
         foreach (var (id, perms) in allow)
-            if ((perms & ~(deny.TryGetValue(id, out var dd) ? dd : Perm.None)).Has(required)) result.Add(id);
-        if (admin) foreach (var id in deny.Keys) result.Add(id);
+            if (((perms & ~(deny.TryGetValue(id, out var dd) ? dd : Perm.None)) | extra).Has(required)) result.Add(id);
         return result;
     }
 }

@@ -191,6 +191,28 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task SystemAdministratorsSeeEveryItemWithUniquePermissions()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var adminId = await app.CreateUser("uacl_admin", admin: true);
+        var ownerId = await app.CreateUser("uacl_owner");
+        var admin = UserContext.For(new SessionUser(adminId, "uacl_admin", "admin", null, true, true, false, "t"));
+        Guid ws = default, item = default;
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            ws = await securables.Create(tx, "workspace", null, "uacl-ws", adminId, null);
+            item = await securables.Create(tx, "record", ws, "uacl-item", ownerId, ws);
+        });
+        access.InvalidateSecurables();
+        // the item's own ACL names only its owner; the administrator is not mentioned (nor denied)
+        await securables.BreakInheritance(admin, item, copy: false);
+        await securables.AddAssignment(admin, item, new AssignmentInput("user", ownerId, BuiltinLevels.ReadLevel.Id));
+        Assert.True(await access.Has(admin, item, Perm.ViewItems));
+        Assert.Contains(item, await access.AclIdsWith(admin, Perm.ViewItems));
+    }
+
+    [DbFact]
     public async Task DynamicGroupInsideAGroupGrantsThroughTheParent()
     {
         var securables = app.Services.GetRequiredService<Securables>();
