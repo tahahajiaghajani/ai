@@ -43,14 +43,23 @@ public sealed class FakeAiGateway : IAiGateway
     public Task<double[]> Rerank(string query, IReadOnlyList<string> documents, AiCaller caller, CancellationToken ct = default) =>
         throw new AiUnavailableException();
 
+    private static uint Fnv1a(string s)
+    {
+        var h = 2166136261u;
+        foreach (var b in System.Text.Encoding.UTF8.GetBytes(s)) { h ^= b; h *= 16777619u; }
+        return h;
+    }
+
     public string? EmbeddingModel => "fake-embed";
     public int EmbeddingDimensions => 64;
 
     public static float[] Vector(string text)
     {
         var v = new float[64];
+        // a stable hash (FNV-1a over UTF-8): string.GetHashCode is randomised per process, which made similarity
+        // between unrelated texts — and so RAG relevance thresholds in tests — change from run to run
         foreach (var w in Raval.Core.Persian.PersianText.Normalize(text).Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            v[(int)((uint)w.GetHashCode(StringComparison.Ordinal) % 64)] += 1;
+            v[(int)(Fnv1a(w) % 64)] += 1;
         var norm = MathF.Sqrt(v.Sum(x => x * x));
         if (norm > 0) for (var i = 0; i < v.Length; i++) v[i] /= norm;
         return v;
