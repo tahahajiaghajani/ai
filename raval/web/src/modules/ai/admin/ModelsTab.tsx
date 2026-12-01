@@ -63,6 +63,7 @@ export function ModelsTab() {
 
   return (
     <Space orientation="vertical" size={16} style={{ width: "100%" }}>
+      {data.manifestError && <Alert type="error" showIcon title={data.manifestError} />}
       <Card
         size="small"
         title="مدل‌های محلی"

@@ -201,6 +201,8 @@ export interface ModelFile {
 }
 export interface ModelsResponse {
   dir: string;
+  /** Why models.json could not be read (nothing is written to it until it is fixed). */
+  manifestError?: string | null;
   profileTier: string;
   models: ModelEntry[];
   unlisted: ModelFile[];
