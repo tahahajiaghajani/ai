@@ -9,7 +9,7 @@ import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
 import type { DecisionDefinition } from "./api";
-import { DateText, TextPrompt } from "./shared";
+import { DateText, TextPrompt, useUnsavedChanges } from "./shared";
 
 interface DecisionSummary { id: string; workspaceId?: string; key: string; name: string; description?: string; version: number; updatedAt: string; canEdit: boolean }
 
@@ -139,6 +139,7 @@ export function DecisionEditor() {
   const [testOpen, setTestOpen] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
   const { modal } = App.useApp();
+  const unsaved = useUnsavedChanges(dirty);
   useEffect(() => {
     if (q.data) {
       setDef(q.data.definition as DecisionDefinition);
@@ -190,7 +191,7 @@ export function DecisionEditor() {
   const remove = () => modal.confirm({
     title: "این جدول حذف شود؟", okText: "حذف", cancelText: "انصراف", okButtonProps: { danger: true },
     onOk: async () => {
-      try { await api.del(`/decisions/${id}`); qc.invalidateQueries({ queryKey: ["decisions"] }); nav("/decisions"); }
+      try { await api.del(`/decisions/${id}`); qc.invalidateQueries({ queryKey: ["decisions"] }); unsaved.allowLeave(); nav("/decisions"); }
       catch (e) { message.error(errorMessage(e)); }
     },
   });

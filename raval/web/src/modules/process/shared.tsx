@@ -1,6 +1,7 @@
 // Labels, tags and small pieces shared by the pages of the process module.
-import { useState, type ReactNode } from "react";
-import { Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useBlocker, type BlockerFunction } from "react-router";
+import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
@@ -244,6 +245,33 @@ export function TextPrompt({ open, title, label, required, onCancel, onOk, okTex
       <Input.TextArea rows={4} value={text} onChange={(e) => setText(e.target.value)} autoFocus />
     </Modal>
   );
+}
+
+/**
+ * Asks before unsaved changes are lost: the browser's own prompt when the tab is closed or reloaded, a confirmation
+ * when the person leaves the page inside the app. `allowLeave()` lets the page's own navigation through (after a delete).
+ */
+export function useUnsavedChanges(dirty: boolean) {
+  const { modal } = App.useApp();
+  const state = useRef({ dirty, leaving: false });
+  state.current.dirty = dirty;
+  useEffect(() => {
+    if (!dirty) return;
+    const ask = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [dirty]);
+  const blocker = useBlocker(useCallback<BlockerFunction>(({ currentLocation, nextLocation }) =>
+    state.current.dirty && !state.current.leaving && currentLocation.pathname !== nextLocation.pathname, []));
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    modal.confirm({
+      title: "تغییرهای ذخیره‌نشده", content: "تغییرهای این صفحه ذخیره نشده‌اند. بدون ذخیره خارج می‌شوید؟",
+      okText: "خروج بدون ذخیره", cancelText: "ماندن", okButtonProps: { danger: true },
+      onOk: () => blocker.proceed(), onCancel: () => blocker.reset(),
+    });
+  }, [blocker, modal]);
+  return { allowLeave: () => { state.current.leaving = true; } };
 }
 
 export const faSize = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);

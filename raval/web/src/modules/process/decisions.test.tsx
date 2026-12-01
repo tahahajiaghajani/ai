@@ -50,4 +50,28 @@ describe("decision editor", () => {
     expect(again.value).toBe("x, y, z");
     await page.unmount();
   }, 30_000);
+
+  it("asks before leaving with unsaved changes (and the browser asks before closing the tab)", async () => {
+    const page = await openEditor();
+    const unload = () => { const e = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; };
+    expect(unload()).toBe(false);
+
+    const cell = page.div.querySelector<HTMLInputElement>(".raval-rules tbody input")!;
+    await act(async () => { typeInto(cell, "<= 600_000_000"); });
+    await waitFor(() => page.div.textContent!.includes("ذخیره نشده"), "the unsaved tag");
+    expect(unload()).toBe(true);
+
+    await act(async () => { page.router.navigate("/decisions"); });
+    await waitFor(() => document.body.textContent!.includes("تغییرهای ذخیره‌نشده"), "the confirmation");
+    expect(page.router.state.location.pathname).toBe("/decisions/d1");
+    await click([...document.querySelectorAll<HTMLElement>(".ant-modal-confirm button")].find((b) => b.textContent === "ماندن")!);
+    await waitFor(() => page.router.state.navigation.state === "idle", "the blocked navigation to end");
+    expect(page.router.state.location.pathname).toBe("/decisions/d1");
+
+    await act(async () => { page.router.navigate("/decisions"); });
+    await waitFor(() => [...document.querySelectorAll(".ant-modal-confirm button")].some((b) => b.textContent === "خروج بدون ذخیره"), "the confirmation again");
+    await click([...document.querySelectorAll<HTMLElement>(".ant-modal-confirm button")].find((b) => b.textContent === "خروج بدون ذخیره")!);
+    await waitFor(() => page.router.state.location.pathname === "/decisions", "leaving");
+    await page.unmount();
+  }, 30_000);
 });

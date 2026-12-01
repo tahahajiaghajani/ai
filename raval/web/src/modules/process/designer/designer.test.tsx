@@ -33,6 +33,7 @@ const reference = { roles: [], decisions: [], processes: [], unitKinds: [] };
 const routes = [
   { path: "/processes/:id/design", element: <DesignerPage /> },
   { path: "/processes/:id/simple", element: <SimpleDesigner /> },
+  { path: "/processes", element: <p>فرایندها</p> },
 ];
 
 afterEach(() => {
@@ -98,6 +99,24 @@ describe("process designer and the simple designer's draft", () => {
     // what was saved is what is on the canvas: no «ذخیره نشده» once the save is back
     await waitFor(() => !page.div.querySelector(".ant-btn-loading"), "the save to finish");
     expect(page.div.textContent).not.toContain("ذخیره نشده");
+    await page.unmount();
+  }, 30_000);
+
+  it("asks before leaving the designer with unsaved changes", async () => {
+    fakeApi({ "GET /processes/p1": () => process(CHAIN), "GET /processes/reference": () => reference });
+    const page = await renderRoutes(routes, "/processes/p1/design");
+    await waitFor(() => canvas.loaded.length > 0, "the canvas to get a diagram");
+    await act(async () => { page.router.navigate("/processes"); }); // nothing changed: no question
+    expect(page.router.state.location.pathname).toBe("/processes");
+
+    await act(async () => { page.router.navigate("/processes/p1/design"); });
+    await waitFor(() => !!page.div.querySelector(".bpmn-host input"), "the designer again");
+    const field = page.div.querySelector<HTMLInputElement>(".bpmn-host input")!;
+    await act(async () => { field.focus(); typeInto(field, "پایان کار"); field.blur(); });
+    await waitFor(() => page.div.textContent!.includes("ذخیره نشده"), "the unsaved tag");
+    await act(async () => { page.router.navigate("/processes"); });
+    await waitFor(() => document.body.textContent!.includes("تغییرهای ذخیره‌نشده"), "the confirmation");
+    expect(page.router.state.location.pathname).toBe("/processes/p1/design");
     await page.unmount();
   }, 30_000);
 

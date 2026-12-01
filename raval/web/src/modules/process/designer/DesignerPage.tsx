@@ -8,6 +8,7 @@ import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { BpmnModelerView, type ModelerHandle } from "../bpmn/bpmn";
 import { processApi, type LintIssue } from "../api";
+import { useUnsavedChanges } from "../shared";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { FieldStateMatrix } from "./FieldStateMatrix";
 import { flushPendingEdits } from "./editors";
@@ -48,6 +49,7 @@ export function DesignerPage() {
   const [search] = useSearchParams();
   const [aiOpen, setAiOpen] = useState(search.get("ai") === "1");
   const [modeler, setModeler] = useState<any>(null);
+  useUnsavedChanges(dirty);
 
   // the canvas loads the draft once, after that fetch: importing the cached copy first would show (and publish) a stale diagram
   useEffect(() => {
