@@ -181,6 +181,10 @@ public class FormValidatorTests
         Assert.Equal("عدد درست نیست.", errors["n"][0]);
         Assert.Equal("تاریخ درست نیست.", errors["day"][0]);
         Assert.Equal("مقدار درست نیست.", _v.Validate(s, D("""{"name":true}"""), null)["name"][0]);
+        // a mistyped Jalali date that overflowed centuries away is no date
+        Assert.Equal("تاریخ درست نیست.", _v.Validate(s, D("""{"day":"2304-07-12"}"""), null)["day"][0]);
+        Assert.Equal("تاریخ درست نیست.", _v.Validate(s, D("""{"day":"1799-12-31"}"""), null)["day"][0]);
+        Assert.False(_v.Validate(s, D("""{"day":"1925-03-21"}"""), null).ContainsKey("day"));
         Assert.Equal("قالب مقدار درست نیست.", _v.Validate(s, D("""{"name":"12a"}"""), null)["name"][0]);
         Assert.Empty(_v.Validate(s, D("""{"name":"123","nc":"0499370899","phone":"02188776655","city":"thr","vip":true,"n":1,"day":"2026-12-01"}"""), null));
     }

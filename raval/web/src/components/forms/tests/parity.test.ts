@@ -45,6 +45,10 @@ describe("parity with the server's FormValidator", () => {
       vip: "مقدار درست نیست.", n: "عدد درست نیست.", day: "تاریخ درست نیست.",
     });
     expect(validateForm(s, { name: true }).name).toBe("مقدار درست نیست.");
+    // a mistyped Jalali date that overflowed centuries away is no date
+    expect(validateForm(s, { day: "2304-07-12" }).day).toBe("تاریخ درست نیست.");
+    expect(validateForm(s, { day: "1799-12-31" }).day).toBe("تاریخ درست نیست.");
+    expect(validateForm(s, { day: "1925-03-21" }).day).toBeUndefined();
     expect(validateForm(s, { name: "12a" }).name).toBe("قالب مقدار درست نیست.");
     expect(validateForm(s, { name: "123", nc: "0499370899", phone: "02188776655", city: "thr", vip: true, n: 1, day: "2026-12-01" })).toEqual({});
   });

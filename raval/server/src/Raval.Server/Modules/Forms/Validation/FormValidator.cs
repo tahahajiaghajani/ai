@@ -194,6 +194,10 @@ public sealed class FormValidator(ExprRunner expr)
     public static bool IsIsoDate(string s) =>
         DateRe.IsMatch(s) && DateOnly.TryParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
 
+    /// <summary>Years a date may have: 1800–2299 (≈ Jalali 1179–1678). A mistyped Jalali date can overflow into a valid ISO
+    /// date centuries away («1405/09/101405/09/12» → 2304-07-12), which is no date anyone means.</summary>
+    public static bool PlausibleYear(string iso) => iso.Length >= 4 && int.TryParse(iso[..4], out var y) && y is >= 1800 and <= 2299;
+
     public static bool IsIsoDateTime(string s) =>
         DateTimeRe.IsMatch(s) && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _);
 
@@ -251,8 +255,8 @@ public sealed class FormValidator(ExprRunner expr)
             case "postalCode": if (!IranValidators.PostalCode(JsString(v))) return "کد پستی درست نیست."; break;
             case "email": if (!EmailRe.IsMatch(Str(v))) return "ایمیل درست نیست."; break;
             case "phone": if (!PhoneRe.IsMatch(Digits(v))) return "شمارهٔ تلفن درست نیست."; break;
-            case "date": if (!IsIsoDate(Str(v))) return "تاریخ درست نیست."; break;
-            case "datetime": if (!IsIsoDateTime(Str(v))) return "تاریخ و ساعت درست نیست."; break;
+            case "date": if (!IsIsoDate(Str(v)) || !PlausibleYear(Str(v))) return "تاریخ درست نیست."; break;
+            case "datetime": if (!IsIsoDateTime(Str(v)) || !PlausibleYear(Str(v))) return "تاریخ و ساعت درست نیست."; break;
             case "time": if (!TimeRe.IsMatch(Str(v))) return "ساعت درست نیست."; break;
             case "select" or "radio":
                 if (f.HasStaticOptions && !InOptions(f, v)) return ChoiceError;

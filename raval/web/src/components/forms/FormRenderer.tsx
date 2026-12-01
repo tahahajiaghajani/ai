@@ -131,6 +131,8 @@ function isIsoDate(s: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 const isIsoDateTime = (s: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !isNaN(Date.parse(s));
+/** Years a date may have: 1800–2299 (≈ Jalali 1179–1678); a mistyped Jalali date can overflow centuries away. */
+const plausibleYear = (s: string) => { const y = Number(s.slice(0, 4)); return y >= 1800 && y <= 2299; };
 const hasStaticOptions = (f: FieldComponent) => (f.options?.length ?? 0) > 0 && !f.optionsSource;
 const inOptions = (f: FieldComponent, v: unknown) => f.options!.some((o) => o.value === jsString(v));
 const CHOICE_ERROR = "گزینهٔ انتخاب‌شده معتبر نیست.";
@@ -187,8 +189,8 @@ export function checkType(f: FieldComponent, v: unknown): string | null {
     case "postalCode": if (!validPostalCode(jsString(v))) return "کد پستی درست نیست."; break;
     case "email": if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return "ایمیل درست نیست."; break;
     case "phone": if (!/^\+?\d{4,15}$/.test(enDigits(jsString(v)).replace(/ /g, "").replace(/-/g, ""))) return "شمارهٔ تلفن درست نیست."; break;
-    case "date": if (!isIsoDate(s)) return "تاریخ درست نیست."; break;
-    case "datetime": if (!isIsoDateTime(s)) return "تاریخ و ساعت درست نیست."; break;
+    case "date": if (!isIsoDate(s) || !plausibleYear(s)) return "تاریخ درست نیست."; break;
+    case "datetime": if (!isIsoDateTime(s) || !plausibleYear(s)) return "تاریخ و ساعت درست نیست."; break;
     case "time": if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(s)) return "ساعت درست نیست."; break;
     case "select": case "radio":
       if (hasStaticOptions(f) && !inOptions(f, v)) return CHOICE_ERROR;
