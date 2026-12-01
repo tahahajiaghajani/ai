@@ -264,23 +264,38 @@ public static partial class SystemDatasets
         return new Scope { Predicate = predicate, ViewSensitive = sc.IsSystem || sensitive(g) };
     }
 
-    /// <summary>Instance fields that access row filters (on a process securable) may name.</summary>
-    public static (string Sql, FieldKind Kind)? InstanceRowField(string name)
+    /// <summary>
+    /// The compiler of one monitor row filter (on a process securable), reading cases exactly as the process module does
+    /// (ProcessQueries.InstanceColumn): case columns by name, anything else a case variable (a dotted path), compared as a
+    /// number where the rule compares it with numbers.
+    /// </summary>
+    public static ConditionSql InstanceRowFilter(JsonNode filter, ConditionContext ctx, DynamicParameters args, string prefix)
     {
-        switch (name)
+        var numeric = NumericFields(filter);
+        return new ConditionSql(name => ProcessQueries.InstanceColumn("i", name, numeric), ctx, args, prefix);
+    }
+
+    /// <summary>Fields a rule compares with numbers (same as ProcessQueries.NumericFields, so variables compare as numbers).</summary>
+    private static HashSet<string> NumericFields(JsonNode? c)
+    {
+        var set = new HashSet<string>();
+        void Walk(JsonNode? n)
         {
-            case "initiatorId" or "initiator_id" or "initiator": return ("i.initiator_id", FieldKind.Uuid);
-            case "orgUnitId" or "org_unit_id" or "orgUnit": return ("i.org_unit_id", FieldKind.Uuid);
-            case "status": return ("i.status", FieldKind.Text);
-            case "slaStatus" or "sla_status": return ("i.sla_status", FieldKind.Text);
-            case "priority": return ("i.priority::numeric", FieldKind.Number);
-            case "startedAt" or "started_at": return ("i.started_at", FieldKind.Date);
-            case "businessKey" or "business_key": return ("i.business_key", FieldKind.Text);
-            case "number": return ("i.number", FieldKind.Text);
-            case "title": return ("i.title", FieldKind.Text);
+            switch (n)
+            {
+                case JsonObject o when o["all"] is JsonArray a: foreach (var x in a) Walk(x); break;
+                case JsonObject o when o["any"] is JsonArray a: foreach (var x in a) Walk(x); break;
+                case JsonObject o when o["not"] is not null: Walk(o["not"]); break;
+                case JsonObject o:
+                    var v = o["value"];
+                    if (o.Str("field") is { } f && (v is JsonValue jv && jv.GetValueKind() == System.Text.Json.JsonValueKind.Number
+                        || v is JsonArray arr && arr.Count > 0 && arr.All(x => x is JsonValue xv && xv.GetValueKind() == System.Text.Json.JsonValueKind.Number)))
+                        set.Add(f);
+                    break;
+            }
         }
-        var key = name.StartsWith("variables.", StringComparison.Ordinal) ? name["variables.".Length..] : name;
-        return SafeKey(key) ? ($"(i.variables->>{Lit(key)})", FieldKind.Text) : null;
+        Walk(c);
+        return set;
     }
 
     /// <summary>Cases that follow their process's permissions: no securable of their own, or one that still inherits.</summary>
@@ -311,8 +326,7 @@ public static partial class SystemDatasets
             if (!rows.Allowed) continue;
             if (rows.All) { monitorAll.Add(id); continue; }
             var dp = new DynamicParameters();
-            var compiler = new ConditionSql(InstanceRowField, ctx, dp, $"spf{n++}_");
-            var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
+            var filter = string.Join(" or ", rows.Filters.Select(f => InstanceRowFilter(f, ctx, dp, $"spf{n++}_").Compile(f)));
             ps.Merge(dp);
             parts.Add($"(i.process_id = {ps.Add(id)} and {InstanceInherits} and ({filter}))");
         }

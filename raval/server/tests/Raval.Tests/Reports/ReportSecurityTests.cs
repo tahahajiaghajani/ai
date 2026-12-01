@@ -290,6 +290,33 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
     }
 
     [DbFact]
+    public async Task MonitorRowFiltersReadCasesAsTheProcessModuleDoes()
+    {
+        // monitors of large loans only (a numeric case variable), and of cases closed in the last month (a case column)
+        var (p, sec, v) = await InheritingProcess("rpt-amounts");
+        var large = await fx.App.CreateUser("rpt_largeloans");
+        var recent = await fx.App.CreateUser("rpt_recentcases");
+        await Db.Exec("""
+            update iam.securables set inherits = false, acl_id = id where id = @sec;
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, row_filter) values
+              (gen_random_uuid(), @sec, 'user', @large, @monitor, '{"field":"amount","op":"gte","value":100000000}'::jsonb),
+              (gen_random_uuid(), @sec, 'user', @recent, @monitor, '{"field":"endedAt","op":"withinLastDays","value":30}'::jsonb);
+            """, new { sec, large, recent, monitor = BuiltinLevels.Monitor.Id });
+        foreach (var (amount, n) in new[] { (90_000_000L, 1), (150_000_000L, 2), (1_000_000_000L, 3) })
+        {
+            var id = await Case(p, v, S.Submitter, $"AMT-{n}");
+            await Db.Exec("update bpm.instances set variables = jsonb_build_object('amount', @amount), status = 'completed', ended_at = now() - make_interval(days => @age) where id = @id",
+                new { id, amount, age = n * 20 });
+        }
+        // 90 million is less than 100 million (as text it is not)
+        Assert.Equal(2, await Count(large, "instances", OfProcess(p)));
+        Assert.Equal(await Listed("rpt_largeloans", p), await Count(large, "instances", OfProcess(p)));
+        // closed 20 days ago: the case column, not a variable named «endedAt»
+        Assert.Equal(1, await Count(recent, "instances", OfProcess(p)));
+        Assert.Equal(await Listed("rpt_recentcases", p), await Count(recent, "instances", OfProcess(p)));
+    }
+
+    [DbFact]
     public async Task ParticipationIsTheProcessModulesRule()
     {
         var (p, _, v) = await InheritingProcess("rpt-part");
