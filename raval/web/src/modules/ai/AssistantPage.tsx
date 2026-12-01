@@ -3,10 +3,12 @@ import { Alert, Avatar, Button, Card, Empty, Input, Segmented, Space, Spin, Tool
 import { CopyOutlined, PlusOutlined, RobotOutlined, SendOutlined, StopOutlined, UserOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
+import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
 import { AiFinalMeta, AiStreamOutput } from "./AiStreamView";
 import { AiText } from "./AiText";
+import { loadConversation, saveConversation } from "./assistantStore";
 import type { AiFinalEvent, AiStatusResponse } from "./types";
 import { useAiStream } from "./useAiStream";
 
@@ -17,16 +19,6 @@ interface Turn {
   failed?: boolean;
 }
 
-const STORE = "raval.ai.assistant";
-
-function loadTurns(): Turn[] {
-  try {
-    return JSON.parse(sessionStorage.getItem(STORE) ?? "[]");
-  } catch {
-    return [];
-  }
-}
-
 export function useAiStatus() {
   return useQuery({ queryKey: ["ai-status"], queryFn: () => api.get<AiStatusResponse>("/ai/status"), refetchInterval: 30_000 });
 }
@@ -35,18 +27,14 @@ export function useAiStatus() {
 export function AssistantPage() {
   const status = useAiStatus();
   const stream = useAiStream();
-  const [turns, setTurns] = useState<Turn[]>(loadTurns);
+  const userId = useAuth().me.user.id;
+  // this person's conversation only (the tab may have been someone else's before)
+  const [turns, setTurns] = useState<Turn[]>(() => loadConversation<Turn>(userId));
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<"chat" | "chatLarge">("chat");
   const bottom = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    try {
-      sessionStorage.setItem(STORE, JSON.stringify(turns.slice(-40)));
-    } catch {
-      /* private mode */
-    }
-  }, [turns]);
+  useEffect(() => saveConversation(userId, turns), [userId, turns]);
 
   // a block body: scrollIntoView returns a Promise in current browsers, which React would take for a cleanup
   useEffect(() => {

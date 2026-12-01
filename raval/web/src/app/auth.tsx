@@ -89,6 +89,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     logout: async () => {
       await api.post("/auth/logout");
       qc.clear();
+      // the tab's per-person state (the assistant's conversation) must not wait there for the next person
+      try {
+        sessionStorage.clear();
+      } catch {
+        /* storage blocked */
+      }
       location.href = "/";
     },
     refresh: async () => {
