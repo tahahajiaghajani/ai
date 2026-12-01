@@ -807,4 +807,38 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Contains("«branch»", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
         Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
     }
+
+    // ------------------------------------------------------------------------------------------ builder metadata
+
+    /// <summary>Rules are managed with ManageLists on the workspace OR the form; /meta gave the allowed webhook hosts only
+    /// to workspace-level managers, so a form designer's builder said no host was allowed although the server accepted
+    /// their webhook.</summary>
+    [DbFact]
+    public async Task FormDesignersSeeTheAllowedWebhookHosts()
+    {
+        var w = await World();
+        await app.AllowHosts("hooks.bank.local");
+        var form = await w.Loan();
+        var name = "a_fd_" + Guid.NewGuid().ToString("N")[..6];
+        var id = await app.CreateUser(name, displayName: "طراح فرم");
+        await app.Grant(await FormsKit.SecurableOf(w.Admin, form), id, BuiltinLevels.Design.Id);
+        var designer = await app.Login(name);
+        var meta = await designer.GetJson($"/api/automation/meta?workspaceId={w.Workspace}");
+        var saved = await Rules.TryCreate(designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "وب‌هوک فرم",
+            trigger = new { type = "record.created" },
+            actions = new object[] { new { type = "webhook", url = "https://hooks.bank.local/form" } },
+        });
+        Assert.True(saved.IsSuccessStatusCode, await saved.Text());
+        Assert.True(meta["allowedHosts"]!.AsArray().Count > 0, $"meta for a form designer: {meta.ToJsonString()}");
+        // the builder of a rule of that form asks with its form
+        var ofForm = await designer.GetJson($"/api/automation/meta?workspaceId={w.Workspace}&formId={form}");
+        Assert.Equal("hooks.bank.local", Str(Assert.Single(ofForm["allowedHosts"]!.AsArray())));
+        // people who manage no rules there do not get the list
+        Assert.Empty((await w.Clerk.GetJson($"/api/automation/meta?workspaceId={w.Workspace}&formId={form}"))["allowedHosts"]!.AsArray());
+        Assert.Empty((await w.Outsider.GetJson($"/api/automation/meta?workspaceId={w.Workspace}"))["allowedHosts"]!.AsArray());
+        var otherForm = await w.Loan();
+        Assert.Empty((await designer.GetJson($"/api/automation/meta?workspaceId={w.Workspace}&formId={otherForm}"))["allowedHosts"]!.AsArray());
+    }
 }

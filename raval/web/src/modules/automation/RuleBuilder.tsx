@@ -37,7 +37,8 @@ function Builder({ initial }: { initial: Rule }) {
   const isNew = !initial.id;
   const canManage = isNew || initial.permissions?.manage !== false;
 
-  const meta = useQuery({ queryKey: ["automation-meta", rule.workspaceId], queryFn: () => automationApi.meta(rule.workspaceId) });
+  // the allowed webhook hosts are shown to people who manage rules of the workspace or of the rule's form
+  const meta = useQuery({ queryKey: ["automation-meta", rule.workspaceId, rule.formId ?? ""], queryFn: () => automationApi.meta(rule.workspaceId, rule.formId) });
   const forms = useQuery({ queryKey: ["automation-forms", rule.workspaceId], queryFn: () => automationApi.forms(rule.workspaceId) });
   const allForms = useQuery({ queryKey: ["automation-forms", "all"], queryFn: () => automationApi.forms("") });
   const processes = useQuery({ queryKey: ["automation-processes"], queryFn: automationApi.processes });

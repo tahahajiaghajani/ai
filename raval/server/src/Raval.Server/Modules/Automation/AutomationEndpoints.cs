@@ -31,15 +31,24 @@ public static class AutomationEndpoints
 
     private static void MapRules(RouteGroupBuilder g)
     {
-        // what the builder needs to know: allowed webhook hosts (rule managers of the workspace only), limits, labels
-        g.MapGet("/meta", async (Guid? workspaceId, UserContext who, Db db, AccessService access, WebhookSender webhooks, SettingsService settings,
-            Identities identities, CancellationToken ct) =>
+        // what the builder needs to know: allowed webhook hosts (rule managers only), limits, labels
+        g.MapGet("/meta", async (Guid? workspaceId, Guid? formId, UserContext who, Db db, AccessService access, FormsBridge forms, WebhookSender webhooks,
+            SettingsService settings, Identities identities, CancellationToken ct) =>
         {
             who.Require();
             var s = await settings.Get<AutomationSettings>(ct);
+            // rules are managed with ManageLists on the workspace or on the rule's form; with no form chosen yet, on some
+            // form of the workspace (a webhook such a person saves is checked against the same list)
             var manage = false;
             if (workspaceId is { } ws && await db.Scalar<Guid?>("select securable_id from core.workspaces where id = @ws", new { ws }, ct) is { } sid)
                 manage = await access.Has(who, sid, Perm.ManageLists, ct);
+            if (!manage && formId is { } fid && await forms.Form(fid, ct) is { } form && (workspaceId is null || form.WorkspaceId == workspaceId))
+                manage = await access.Has(who, form.SecurableId, Perm.ManageLists, ct);
+            if (!manage && formId is null && workspaceId is { } inWs && await access.AclIdsWith(who, Perm.ManageLists, ct) is { Count: > 0 } acls)
+                manage = await db.Scalar<bool>("""
+                    select exists (select 1 from forms.forms f join iam.securables s on s.id = f.securable_id
+                                   where f.workspace_id = @inWs and f.deleted_at is null and s.acl_id = any(@acls))
+                    """, new { inWs, acls = acls.ToArray() }, ct);
             return Results.Ok(new
             {
                 enabled = s.Enabled,

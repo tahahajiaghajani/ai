@@ -252,7 +252,7 @@ export interface RecordBrief {
 const clean = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
 
 export const automationApi = {
-  meta: (workspaceId?: string) => api.get<Meta>("/automation/meta", { workspaceId }),
+  meta: (workspaceId?: string, formId?: string | null) => api.get<Meta>("/automation/meta", { workspaceId, formId: formId || undefined }),
   rules: (workspaceId: string, formId?: string) => api.get<RuleSummary[]>("/automation/rules", { workspaceId, formId }),
   rule: (id: string) => api.get<Rule>(`/automation/rules/${id}`),
   create: (rule: Rule) => api.post<{ id: string }>("/automation/rules", clean(rule)),
