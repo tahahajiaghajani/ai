@@ -12,12 +12,15 @@ internal interface IWorkExecutor
 internal enum ExecStatus { Ok, Fallback, Retry, Failed, Cancelled }
 
 /// <summary>Ok: results delivered. Fallback: the provider failed — try the next one. Retry: the provider is overloaded —
-/// queue again on the same target. Failed: a final error for the caller. Cancelled: the batch token fired.</summary>
+/// queue again on the same target after a pause. Failed: a final error for the caller. Cancelled: the batch token fired.</summary>
 internal sealed record ExecResult(ExecStatus Status, Exception? Error = null, ExecSample? Sample = null)
 {
+    /// <summary>Retry: the pause the provider asked for (its Retry-After), when it named one.</summary>
+    public TimeSpan? RetryAfter { get; init; }
+
     public static ExecResult Ok(ExecSample? sample = null) => new(ExecStatus.Ok, null, sample);
     public static ExecResult Fallback(Exception error) => new(ExecStatus.Fallback, error);
-    public static ExecResult Retry(Exception error) => new(ExecStatus.Retry, error);
+    public static ExecResult Retry(Exception error, TimeSpan? retryAfter = null) => new(ExecStatus.Retry, error) { RetryAfter = retryAfter };
     public static ExecResult Failed(Exception error) => new(ExecStatus.Failed, error);
     public static readonly ExecResult Cancelled = new(ExecStatus.Cancelled);
 }
@@ -348,6 +351,8 @@ internal sealed class AiScheduler : IDisposable
     {
         var p = _policy;
         var nonInteractiveOk = rider || t.Running - t.RunningByClass[0] < limit - Reserved(limit);
+        // a call pausing after an "overloaded" answer is not due yet
+        Func<WorkItem, bool> due = filter is null ? i => i.NotBefore <= now : i => i.NotBefore <= now && filter(i);
         ClassQueue? best = null;
         var bestKey = DateTimeOffset.MaxValue;
         for (var c = 0; c < 4; c++)
@@ -355,7 +360,7 @@ internal sealed class AiScheduler : IDisposable
             var q = t.Queues[c];
             if (q.Count == 0 || !Admits(c, pressure, bulk, now)) continue;
             if (c > 0 && !nonInteractiveOk) continue;
-            var oldest = q.OldestEligible(FlowEligible, filter);
+            var oldest = q.OldestEligible(FlowEligible, due);
             if (oldest is null) continue;
             var key = oldest.Value + TimeSpan.FromSeconds((double)c * p.AgingSeconds);
             if (key < bestKey)
@@ -364,7 +369,7 @@ internal sealed class AiScheduler : IDisposable
                 bestKey = key;
             }
         }
-        return best?.Pick(FlowEligible, p.Quantum, filter);
+        return best?.Pick(FlowEligible, p.Quantum, due);
     }
 
     private void MarkRunning(SchedTarget t, List<WorkItem> batch, DateTimeOffset now, bool bulk)
@@ -460,7 +465,7 @@ internal sealed class AiScheduler : IDisposable
                     break;
                 case ExecStatus.Retry:
                     t.Limiter.OnOverload(now, _policy.Aimd);
-                    foreach (var item in batch) Requeue(item, t, now, finished, r.Error);
+                    foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
                     break;
                 case ExecStatus.Fallback:
                     t.Failed++;
@@ -481,8 +486,8 @@ internal sealed class AiScheduler : IDisposable
         Pump();
     }
 
-    /// <summary>Back into a queue: the same target (provider overloaded) or the next candidate (provider failed).</summary>
-    private void Requeue(WorkItem item, SchedTarget? same, DateTimeOffset now, List<WorkItem> finished, Exception? error)
+    /// <summary>Back into a queue: the same target after a pause (provider overloaded) or the next candidate (provider failed).</summary>
+    private void Requeue(WorkItem item, SchedTarget? same, DateTimeOffset now, List<WorkItem> finished, Exception? error, TimeSpan? retryAfter = null)
     {
         if (item.Token.IsCancellationRequested)
         {
@@ -509,8 +514,16 @@ internal sealed class AiScheduler : IDisposable
         item.Target = next;
         item.State = WorkState.Waiting;
         item.StartedAt = null;
+        // an overloaded provider is asked again after a pause (its Retry-After, else 1, 2, 4 … 30 s), not at once: the
+        // freed slot would otherwise send the call straight back and spend every attempt within milliseconds
+        item.NotBefore = ReferenceEquals(next, same) ? now + OverloadPause(++item.Overloads, retryAfter) : DateTimeOffset.MinValue;
         AddWaiting(next, item, front: true);
     }
+
+    internal static TimeSpan OverloadPause(int overloads, TimeSpan? retryAfter) =>
+        retryAfter is { } asked && asked > TimeSpan.Zero
+            ? TimeSpan.FromSeconds(Math.Min(60, asked.TotalSeconds))
+            : TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Max(0, overloads - 1))));
 
     private static Exception AsCallerError(Exception? error) => error switch
     {
@@ -618,6 +631,7 @@ internal sealed class AiScheduler : IDisposable
                     continue;
                 }
                 item.Target = next;
+                item.NotBefore = DateTimeOffset.MinValue; // a pause asked by the old provider does not apply to the next
                 AddWaiting(next, item, front: true);
             }
     }
@@ -643,6 +657,7 @@ internal sealed class AiScheduler : IDisposable
         ahead += t.Queues[item.Class].EstimateAhead(item);
         var position = ahead + 1;
         var eta = Eta(t, position, item.Kind);
+        if (item.NotBefore > now) eta = Math.Max(eta, (int)Math.Ceiling((item.NotBefore - now).TotalSeconds));
         if (!Admits(item.Class, pressure, bulk, now)) return new AiQueueStatus("paused", position, eta);
         if (a.State is TargetState.Loading or TargetState.Unloaded) return new AiQueueStatus("loading", position, eta + Math.Max(1, a.EtaSeconds));
         return new AiQueueStatus("queued", position, eta);

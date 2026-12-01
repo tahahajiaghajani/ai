@@ -61,6 +61,10 @@ internal abstract class WorkItem
     /// <summary>Dispatch order (tests and the live view).</summary>
     public long StartSeq { get; internal set; }
     public int Attempts { get; internal set; }
+    /// <summary>A provider that answered "overloaded" (HTTP 429) is sent the call again only from this time on.</summary>
+    internal DateTimeOffset NotBefore { get; set; }
+    /// <summary>"Overloaded" answers so far (each one doubles the pause).</summary>
+    internal int Overloads { get; set; }
 
     // ---- set by the executor
     public string? Provider { get; set; }

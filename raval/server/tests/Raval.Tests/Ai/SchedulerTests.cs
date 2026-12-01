@@ -368,6 +368,38 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task OverloadedProviderIsAskedAgainOnlyAfterABackoff()
+    {
+        Targets(Target(capacity: 2));
+        var calls = 0;
+        _exec.Immediate = (_, _) => Interlocked.Increment(ref calls) <= 2 ? ExecResult.Retry(new AiBusyException(10, "شلوغ")) : ExecResult.Ok();
+        var statuses = new List<AiQueueStatus>();
+        var w = Chat(1, statuses: statuses);
+        _s.Enqueue(w);
+        await Wait.Until(() => calls >= 1, what: "first attempt");
+        await Task.Delay(50);
+        _s.Tick();
+        await Task.Delay(50);
+        // HTTP 429: the call waits in the queue instead of going straight back to the provider
+        Assert.Equal(1, calls);
+        Assert.Equal(1, _s.Waiting);
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds >= 1);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _s.Tick();
+        await Wait.Until(() => calls >= 2, what: "second attempt after 1 s");
+        // the backoff doubles after the second refusal
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _s.Tick();
+        await Task.Delay(50);
+        Assert.Equal(2, calls);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        _s.Tick();
+        await Wait.Until(() => w.IsFinished, what: "third attempt");
+        Assert.Equal(WorkOutcome.Ok, w.Outcome);
+        Assert.Equal(3, w.Attempts);
+    }
+
+    [Fact]
     public async Task UnavailableTargetIsSkippedAndDrained()
     {
         var aUp = true;
