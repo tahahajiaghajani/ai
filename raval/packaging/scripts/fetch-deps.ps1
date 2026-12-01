@@ -8,13 +8,15 @@
 #   <Cache>\innosetup-<version>\ISCC.exe   Inno Setup, installed portable; <Cache>\Farsi.isl its Persian messages
 # -Models laptop|server|all also downloads the model pack into <Out>\models with a models.json (Raval's manifest
 # format): copy that folder next to the installer (or import the files with `raval models import`).
-#   powershell -ExecutionPolicy Bypass -File packaging\scripts\fetch-deps.ps1 [-Models server]
+# -ModelsOnly downloads just the model pack (no PostgreSQL, llama.cpp or Inno Setup).
+#   powershell -ExecutionPolicy Bypass -File packaging\scripts\fetch-deps.ps1 [-Models server [-ModelsOnly]]
 param(
     [string]$Dist = (Join-Path $PSScriptRoot '..\dist'),
     [string]$Cache = (Join-Path $PSScriptRoot '..\.cache'),
     [string]$Out = (Join-Path $PSScriptRoot '..\out'),
     [ValidateSet('', 'none', 'laptop', 'server', 'all')][string]$Models = '',
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [switch]$ModelsOnly
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 
@@ -26,6 +28,31 @@ Set-LogFile (Join-Path $Cache 'fetch-deps.log')
 $deps = Read-Json (Join-Path (Get-PackagingDir) 'deps.json')
 $licenses = Join-Path $Dist 'core\licenses'
 New-Item -ItemType Directory -Force -Path $licenses | Out-Null
+
+# The optional model pack: the GGUF files of a pack of deps.json (SHA-256 and size checked, cached) and a models.json
+# in Raval's manifest format, in <Out>\models.
+function Get-ModelPack([string]$Pack) {
+    Write-Step "model pack '$Pack'"
+    $names = @($deps.models.packs.$Pack)
+    $modelsOut = Join-Path $Out 'models'
+    New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
+    $manifest = @()
+    foreach ($m in @($deps.models.items | Where-Object { $names -contains $_.name })) {
+        $file = Get-Pinned -Url $m.url -Sha256 $m.sha256 -Size ([long]$m.sizeBytes) -Cache (Join-Path $Cache 'models') -Name $m.file
+        Copy-Item $file (Join-Path $modelsOut $m.file) -Force
+        $manifest += [ordered]@{ name = $m.name; file = $m.file; role = $m.role; sha256 = $m.sha256; sizeBytes = [long]$m.sizeBytes; contextLength = [long]$m.contextLength; license = $m.license; active = $false; source = $m.source }
+        Write-Log "model $($m.name): $($m.file) ($([math]::Round([long]$m.sizeBytes / 1GB, 2)) GB, $($m.license))"
+    }
+    Write-Utf8 (Join-Path $modelsOut 'models.json') ((@{ models = $manifest } | ConvertTo-Json -Depth 5) + "`r`n")
+    Write-Log "model pack written to $($modelsOut): put this 'models' folder next to the installer (Raval-Setup-*.exe)"
+}
+
+if ($ModelsOnly) {
+    if (-not $Models -or $Models -eq 'none') { Fail '-ModelsOnly needs -Models laptop|server|all' }
+    Get-ModelPack $Models
+    Write-Step 'model pack ready'
+    exit 0
+}
 
 # ----- PostgreSQL ------------------------------------------------------------------------------------------------------
 $pgDeps = $deps.postgresql
@@ -106,20 +133,6 @@ if (-not $SkipInstaller) {
     Write-Log "Persian messages: $farsi"
 }
 
-# ----- the optional model pack -----------------------------------------------------------------------------------------
-if ($Models -and $Models -ne 'none') {
-    Write-Step "model pack '$Models'"
-    $names = @($deps.models.packs.$Models)
-    $modelsOut = Join-Path $Out 'models'
-    New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
-    $manifest = @()
-    foreach ($m in @($deps.models.items | Where-Object { $names -contains $_.name })) {
-        $file = Get-Pinned -Url $m.url -Sha256 $m.sha256 -Size ([long]$m.sizeBytes) -Cache (Join-Path $Cache 'models') -Name $m.file
-        Copy-Item $file (Join-Path $modelsOut $m.file) -Force
-        $manifest += [ordered]@{ name = $m.name; file = $m.file; role = $m.role; sha256 = $m.sha256; sizeBytes = [long]$m.sizeBytes; contextLength = [long]$m.contextLength; license = $m.license; active = $false; source = $m.source }
-        Write-Log "model $($m.name): $($m.file) ($([math]::Round([long]$m.sizeBytes / 1GB, 2)) GB, $($m.license))"
-    }
-    Write-Utf8 (Join-Path $modelsOut 'models.json') ((@{ models = $manifest } | ConvertTo-Json -Depth 5) + "`r`n")
-    Write-Log "model pack written to $($modelsOut): put this 'models' folder next to the installer (Raval-Setup-*.exe)"
-}
+# ----- the optional model pack ------------------------------------------------------------------------------------------
+if ($Models -and $Models -ne 'none') { Get-ModelPack $Models }
 Write-Step 'dependencies ready'
