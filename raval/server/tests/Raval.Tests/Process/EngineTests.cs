@@ -426,6 +426,31 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task SpreadOutputsSetsTheOutputColumnOfASingleOutputTable()
+    {
+        var u = await User("spread");
+        var key = "spread-" + u.ToString("N")[..6];
+        await app.WithScope(async sp =>
+        {
+            await sp.GetRequiredService<Raval.Modules.Bpm.Api.ProcessDefinitions>().CreateDecision(ProcessTestApp.Ctx(await app.AdminId()),
+                new Raval.Modules.Bpm.Api.DecisionInput(Raval.Core.Seed.Seeder.DefaultWorkspaceId, key, "ماتریس اختیارات تسهیلات", null, DmnTests.AuthorityMatrix().ToJson(), null), default);
+            return true;
+        });
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}
+            {{B.Rule("authority", new { decisionKey = key, resultVariable = "approval", spreadOutputs = true })}}
+            {{B.Service("again", new { connector = new { type = "dmn", decisionKey = key, resultVariable = "approval2", spreadOutputs = true } })}}
+            {{B.User("check", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "authority", "again", "check", "end")}}
+            """));
+        var r = await app.Start(p, u, new { amount = 600_000_000, product = "خودرو" });
+        var vars = (await app.Instance(r.InstanceId)).Variables;
+        Assert.Equal("region", vars["approval"]!.GetValue<string>());
+        Assert.Equal("region", vars["approval2"]!.GetValue<string>());
+        Assert.Equal("region", vars["level"]!.GetValue<string>()); // the output column, so gateways can test level
+    }
+
+    [DbFact]
     public async Task FailingStepBecomesAnIncidentAndRetryContinues()
     {
         var u = await User("inc");

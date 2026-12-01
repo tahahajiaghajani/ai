@@ -199,8 +199,17 @@ public sealed partial class EngineRun
         var result = DecisionEngine.Evaluate(def, VarsFor(inst, t), _e.Expressions);
         var rv = resultVariable is not null && JsonVars.IsIdentifier(resultVariable) ? resultVariable : "decision";
         var vars = new JsonObject { [rv] = result.Value?.DeepClone() };
-        if (spread && result.Value is JsonObject o)
-            foreach (var (k, v) in o) if (JsonVars.IsIdentifier(k)) vars[k] = v?.DeepClone();
+        if (spread)
+        {
+            // each output column into its own variable: a one-output table's result is the bare value, so the names come from
+            // the matched rule's outputs (single-result policies) or the table's one output column (an aggregate); lists of
+            // results (collect, rule/output order) have nothing to spread
+            var named = result.Value as JsonObject
+                ?? (result.HitPolicy is "UNIQUE" or "FIRST" or "ANY" or "PRIORITY" && result.Outputs.Count > 0 ? result.Outputs[0] : null)
+                ?? (def.Outputs.Count == 1 && result.Value is not JsonArray ? new JsonObject { [def.Outputs[0].Name] = result.Value?.DeepClone() } : null);
+            if (named is not null)
+                foreach (var (k, v) in named) if (JsonVars.IsIdentifier(k)) vars[k] = v?.DeepClone();
+        }
         return vars;
     }
 
