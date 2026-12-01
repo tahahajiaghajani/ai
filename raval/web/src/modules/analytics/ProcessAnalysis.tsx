@@ -10,7 +10,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import type { QueryResult, ResultColumn, Row as DataRow } from "@/modules/reports/api";
-import { fmt, fmtWorkHours } from "@/modules/reports/format";
+import { faPagination, fmt, fmtWorkHours } from "@/modules/reports/format";
 import { buildOption, STATUS } from "@/modules/reports/charts/options";
 import { KpiTiles, ResultTable } from "@/modules/reports/charts/ReportChart";
 import { analyticsApi, type Mining, type TaskRisk } from "./api";
@@ -219,7 +219,7 @@ function RiskTab({ processId }: { processId: string }) {
         loading={q.isLoading}
         dataSource={q.data ?? []}
         locale={{ emptyText: <Empty description="کار باز ندارد" /> }}
-        pagination={{ pageSize: 20, showSizeChanger: false }}
+        pagination={faPagination(20)}
         columns={[
           { key: "step", title: "مرحله", render: (_, r) => r.step },
           { key: "level", title: "وضعیت", render: (_, r) => <RiskTag r={r} /> },

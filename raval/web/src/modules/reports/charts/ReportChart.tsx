@@ -2,7 +2,7 @@ import { forwardRef, useMemo } from "react";
 import ReactECharts from "echarts-for-react";
 import { Empty, Table, Typography } from "antd";
 import type { QueryResult, ResultColumn, Row } from "../api";
-import { cellLabel, dims as dimsOf, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
+import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
 import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, SURFACE, TEXT2, type ChartSettings } from "./options";
 
 /**
@@ -125,7 +125,7 @@ export function ResultTable({ result, pageSize = 20, size = "small" }: { result:
       rowKey={(_, i) => String(i)}
       columns={columns}
       dataSource={result.rows}
-      pagination={result.rows.length > pageSize ? { pageSize, showSizeChanger: false } : false}
+      pagination={faPagination(pageSize)}
       scroll={{ x: "max-content" }}
       summary={showTotals ? () => (
         <Table.Summary fixed>
@@ -183,7 +183,7 @@ export function PivotTable({ result }: { result: QueryResult }) {
         size="small"
         columns={columns}
         dataSource={data}
-        pagination={data.length > 25 ? { pageSize: 25, showSizeChanger: false } : false}
+        pagination={faPagination(25)}
         scroll={{ x: "max-content" }}
         summary={additive ? () => (
           <Table.Summary fixed>
