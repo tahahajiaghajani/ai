@@ -5,6 +5,7 @@ import type { Condition } from "@/lib/conditions";
 import type { FieldDef } from "@/components/ConditionBuilder";
 import type { FieldStates, FormSchema } from "@/components/forms/schema";
 import type { FormErrors } from "@/components/forms/FormRenderer";
+import type { BoardOptions, CalendarOptions, LayoutKind, TimelineOptions } from "./views/types";
 
 export interface FormSummary {
   id: string;
@@ -59,11 +60,18 @@ export interface RecordItem {
 }
 
 export interface ViewDefinition {
+  /** table (views saved before layouts existed have none), board, calendar or timeline: ./views */
+  layout?: LayoutKind;
   columns: string[];
   filter: Condition | null;
+  /** the advanced search's RQL text, run for the reader at every query */
+  rql?: string | null;
   sort: { field: string; dir: "asc" | "desc" }[];
   groupBy: string | null;
   pageSize: number;
+  board?: BoardOptions | null;
+  calendar?: CalendarOptions | null;
+  timeline?: TimelineOptions | null;
 }
 
 export interface SavedView {

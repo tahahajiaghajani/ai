@@ -294,6 +294,9 @@ public class ViewsTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(5, (await Board(w.Admin, w.Loans, new { field = "status" }, new { viewId = id }))["total"]!.GetValue<long>());
         Assert.Equal(2, (await FormsKit.List(w.Admin, w.Loans, new { viewId = id, rql = "amount >= 600" }))["total"]!.GetValue<long>());
         Assert.Equal(7, (await FormsKit.List(w.Admin, w.Loans, new { viewId = id, rql = "" }))["total"]!.GetValue<long>());
+        // the same in the address (the list's GET and the export link): an empty rql= clears the view's text
+        Assert.Equal(7, (await w.Admin.GetJson($"/api/forms/{w.Loans}/records?viewId={id}&rql="))["total"]!.GetValue<long>());
+        Assert.Equal(5, (await w.Admin.GetJson($"/api/forms/{w.Loans}/records?viewId={id}"))["total"]!.GetValue<long>());
         var first = (await FormsKit.List(w.Admin, w.Loans, new { viewId = id }))["items"]![0]!["data"]!["amount"]!.GetValue<long>();
         Assert.Equal(700, first);                                                                // its ORDER BY too
         // the RQL only narrows what the person may read
