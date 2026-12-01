@@ -58,8 +58,15 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
                     watch.Started(result.Outcome, DateTime.UtcNow);
                     if (result.Outcome == ServiceWatch.StartOutcome.Running) log.LogWarning("{DbService} runs again.", names.DbService);
                     else if (result.Outcome == ServiceWatch.StartOutcome.Failed)
+                    {
                         log.LogError("{DbService} could not be started ({Reason}); the next try is in {Seconds} s.",
                             names.DbService, result.Reason, (int)(watch.NotBefore - DateTime.UtcNow).TotalSeconds);
+                        if (watch.FailedStarts == 3)
+                            log.LogCritical("{DbService} has not started for {Tries} tries. PostgreSQL's reason is in the Application event log (source " +
+                                            "PostgreSQL). \"pre-existing shared memory block is still in use\" means old postgres.exe processes of this " +
+                                            "installation still run (account NT SERVICE\\{DbService}): end them in Task Manager or restart Windows. {AppService} keeps trying.",
+                                names.DbService, watch.FailedStarts, names.DbService, names.AppService);
+                    }
                     continue;
                 case ServiceWatch.Verdict.EndAsFailed:
                     log.LogCritical("The database service {DbService} stopped while {AppService} runs, and {AppService} may not start it (run raval setup " +

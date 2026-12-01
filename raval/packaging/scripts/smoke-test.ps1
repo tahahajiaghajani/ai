@@ -340,13 +340,21 @@ try {
     $killedAt = Get-Date
     $dbPid = [int](Get-CimInstance Win32_Service -Filter "Name='$dbService'").ProcessId
     $appPid = [int](Get-CimInstance Win32_Service -Filter "Name='$appService'").ProcessId
-    # pg_ctl (the service's process) runs the postmaster through cmd.exe: its child trees are PostgreSQL, pg_ctl stays
+    # the server process (postmaster) is pg_ctl's child, directly or through cmd.exe; pg_ctl (the service) stays
     $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$dbPid")
-    if (-not ($children | Where-Object { $_.Name -in @('cmd.exe', 'postgres.exe') })) { Fail "$dbService (pg_ctl, process $dbPid) runs no PostgreSQL: $(@($children | ForEach-Object Name) -join ', ')" }
-    foreach ($c in $children) {
-        Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($c.ProcessId)", '/T', '/F') -OkCodes @(0, 128) | Out-Null
+    $postmaster = $children | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
+    if (-not $postmaster) {
+        foreach ($c in @($children | Where-Object { $_.Name -eq 'cmd.exe' })) {
+            $postmaster = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($c.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
+            if ($postmaster) { break }
+        }
     }
-    Write-Log "PostgreSQL ended ($(@($children | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ') with their processes); $dbService was process $dbPid, $appService process $appPid"
+    if (-not $postmaster) { Fail "$dbService (pg_ctl, process $dbPid) runs no PostgreSQL: $(@($children | ForEach-Object Name) -join ', ')" }
+    # only the server process, the way it crashes: its children notice and end by themselves. Killing the whole tree
+    # children first (taskkill /T) is no crash: in the gap PostgreSQL starts a new logging process, which inherits the
+    # server's redirected output, outlives everything and keeps the shared memory, so no restart can succeed.
+    Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null
+    Write-Log "PostgreSQL's server process ended (postgres.exe $($postmaster.ProcessId)); $dbService was process $dbPid, $appService process $appPid"
     # Raval looks every 10 s and starts RavalDB at once, then after 10, 20, 40 ... s while PostgreSQL's last processes
     # still hold its port or shared memory; Raval itself keeps running
     $deadline = (Get-Date).AddMinutes(4)
