@@ -19,11 +19,16 @@ public static class GridCells
     /// <summary>Above this many row comparisons the alignment is greedy (still in order) instead of an LCS table.</summary>
     private const long MaxTable = 4_000_000;
 
-    public static (JsonNode? Rows, string? Error) Merge(FieldDef grid, JsonNode? incoming, JsonNode? stored, bool protectHidden, bool protectSensitive)
+    /// <param name="current">the grid in the current version, when <paramref name="grid"/> is that of an older record's
+    /// version: cells it made sensitive since are shown masked on the record too (<see cref="RecordSecurity.ForReader"/>)</param>
+    public static (JsonNode? Rows, string? Error) Merge(FieldDef grid, JsonNode? incoming, JsonNode? stored, bool protectHidden, bool protectSensitive,
+        FieldDef? current = null)
     {
         var cols = grid.Components ?? [];
         var hidden = protectHidden ? cols.Where(c => c.Type == "hidden").ToList() : [];
-        var sensitive = protectSensitive ? cols.Where(c => c.Sensitive && c.Type != "hidden").ToList() : [];
+        // each sensitive cell with the definition its mask follows
+        var masks = protectSensitive ? RecordSecurity.SensitiveCells(grid, current) : new Dictionary<string, FieldDef>();
+        var sensitive = cols.Where(c => masks.ContainsKey(c.Key) && c.Type != "hidden").ToList();
         if ((hidden.Count == 0 && sensitive.Count == 0) || incoming is not JsonArray rows) return (incoming, null);
         var visible = cols.Where(c => !hidden.Contains(c) && !sensitive.Contains(c) && !FieldTypes.Computed.Contains(c.Type)).ToList();
         var olds = stored is JsonArray s ? s.Select(r => r as JsonObject ?? []).ToList() : [];
@@ -32,7 +37,7 @@ public static class GridCells
         string Signature(JsonObject? row) => string.Join("\u001f", visible.Select(c => Key(c, row?[c.Key])));
         // a masked cell only pairs with the stored cell it is the mask of
         bool Fits(JsonObject? row, JsonObject old) =>
-            sensitive.All(c => !RecordSecurity.LooksMasked(row?[c.Key]) || RecordSecurity.IsMaskOf(c, row?[c.Key], old[c.Key]));
+            sensitive.All(c => !RecordSecurity.LooksMasked(row?[c.Key]) || RecordSecurity.IsMaskOf(masks[c.Key], row?[c.Key], old[c.Key]));
 
         var oldSig = olds.Select(Signature).ToList();
         var newSig = news.Select(Signature).ToList();

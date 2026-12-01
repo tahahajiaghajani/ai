@@ -48,7 +48,8 @@ public sealed record LayoutSql(string? GroupField = null, string? GroupKey = nul
 /// Lists of records: the person's visibility predicate (<see cref="RecordSecurity"/>) AND the view's filter AND the
 /// request's filter, full-text search (<c>search @@ core.fa_tsquery</c>) or number, sort, group counts and paging.
 /// Sensitive fields are neither filterable, sortable nor groupable without ViewSensitive (no probing by filter), and
-/// values come back masked.
+/// values come back masked; nor are fields hidden from the person — on the records of older versions too, where such a
+/// field reads as empty (<see cref="VersionGuard"/>).
 /// </summary>
 public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security, ViewStore views, AccessService access)
 {
@@ -74,15 +75,17 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         var ctx = principals?.Context(who.Ip) ?? new ConditionContext { UserId = who.User?.Id ?? Guid.Empty };
         // fields hidden for this person (field access) can no more be probed by filter, sort or group than sensitive ones
         var hidden = (await security.FieldAccess(who, schema, ct)).Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        // nor can those the list hides or masks only on the records of older versions: there they read as empty
+        var guard = await security.Guard(who, form, schema, canSensitive, ct);
         // whether sensitive values decide which rows match, their order or their groups (see below)
         var bySensitive = false;
-        bool Secret(string name) => canSensitive && !who.IsSystem && schema.Field(name) is { } sf && (sf.Sensitive || sf.Components?.Any(c => c.Sensitive) == true);
+        bool Secret(string name) => canSensitive && !who.IsSystem && guard.Sensitive(name);
         var compiler = new ConditionSql(f =>
         {
             if (hidden.Contains(f)) return null;
-            var resolved = RecordSecurity.Resolve(schema, f, canSensitive);
-            if (resolved is not null && Secret(f)) bySensitive = true;
-            return resolved;
+            if (RecordSecurity.Resolve(schema, f, canSensitive, guard.SecretCells(f)) is not { } resolved) return null;
+            if (Secret(f)) bySensitive = true;
+            return (guard.Wrap(f, resolved.Sql), resolved.Kind);
         }, ctx, args, "qf");
         var hintSet = 0;
         foreach (var filter in new[] { def?["filter"], q.Filter })
@@ -92,7 +95,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (errs.Count > 0) throw ApiException.BadRequest("فیلتر درست نیست: " + string.Join(" ", errs));
             var normalized = RecordSecurity.NormalizeCondition(filter, schema);
             where.Add(compiler.Compile(normalized));
-            if (hidden.Count == 0) where.AddRange(IndexHints(normalized, schema, canSensitive, args, $"ih{hintSet++}_"));
+            if (hidden.Count == 0) where.AddRange(IndexHints(normalized, schema, canSensitive, guard, args, $"ih{hintSet++}_"));
         }
         // RQL narrows the rows the person can already read (the security predicate above stays); ORDER BY replaces the sort.
         // A saved view's text runs unless the request brings its own (the advanced search box, pre-filled with it)
@@ -105,7 +108,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (parsed.Condition is { } rql)
             {
                 where.Add(compiler.Compile(rql));
-                if (hidden.Count == 0) where.AddRange(IndexHints(rql, schema, canSensitive, args, "ihr_"));
+                if (hidden.Count == 0) where.AddRange(IndexHints(rql, schema, canSensitive, guard, args, "ihr_"));
             }
             if (parsed.Sort.Count > 0) rqlSort = parsed.Sort;
         }
@@ -149,12 +152,12 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         FieldDef? groupField = null;
         string? groupSystem = null;
         if (!string.IsNullOrWhiteSpace(groupBy) && !hidden.Contains(groupBy))
-            (groupExpr, groupField, groupSystem) = GroupSql(schema, groupBy, canSensitive);
+            (groupExpr, groupField, groupSystem) = GroupSql(schema, groupBy, canSensitive, guard);
         if (groupField is not null && Secret(groupField.Key)) bySensitive = true;
         var order = new List<string>();
         if (groupExpr is not null) order.Add($"{groupExpr} nulls last");
         foreach (var (field, desc) in sorts)
-            if (!hidden.Contains(field) && SortExpr(schema, field, canSensitive) is { } expr)
+            if (!hidden.Contains(field) && SortExpr(schema, field, canSensitive, guard) is { } expr)
             {
                 order.Add($"{expr} {(desc ? "desc" : "asc")} nulls last");
                 if (Secret(field)) bySensitive = true;
@@ -287,7 +290,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
     }
 
     /// <summary>The fields RQL may name in this form for this person: the current schema and the record's system columns;
-    /// sensitive fields (without ViewSensitive) and fields hidden from the person are known but not filterable.</summary>
+    /// sensitive fields (without ViewSensitive) and fields hidden from the person are known but not filterable. A field the
+    /// person may not read only on the records of older versions stays filterable: it reads as empty there (<see cref="VersionGuard"/>).</summary>
     public async Task<List<RqlField>> RqlFields(UserContext who, FormRow form, CancellationToken ct = default)
     {
         var perms = await access.Effective(who, form.SecurableId, ct);
@@ -307,8 +311,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
     }
 
     /// <summary>Extra predicates an expression index can serve (implied by the condition, so results do not change).
-    /// Each condition gets its own parameter prefix.</summary>
-    private static IEnumerable<string> IndexHints(JsonNode? cond, ParsedSchema schema, bool canSensitive, DynamicParameters args, string prefix)
+    /// Each condition gets its own parameter prefix. None for a field the person may not read on every record.</summary>
+    private static IEnumerable<string> IndexHints(JsonNode? cond, ParsedSchema schema, bool canSensitive, VersionGuard guard, DynamicParameters args, string prefix)
     {
         IEnumerable<JsonObject> Leaves(JsonNode? c) =>
             c is JsonObject o && o["all"] is JsonArray all ? all.SelectMany(Leaves) : c is JsonObject leaf && leaf.ContainsKey("field") ? [leaf] : [];
@@ -316,7 +320,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         foreach (var leaf in Leaves(cond))
         {
             if (J.Str(leaf, "op") != "eq" || leaf.ContainsKey("ref") || leaf["value"] is not JsonValue v || J.Text(v) is not { Length: > 0 } text) continue;
-            if (schema.Field(J.Str(leaf, "field") ?? "") is not { Indexed: true } f || (f.Sensitive && !canSensitive)) continue;
+            if (schema.Field(J.Str(leaf, "field") ?? "") is not { Indexed: true } f || (f.Sensitive && !canSensitive) || guard.Closed(f.Key)) continue;
             var kind = FieldTypes.Kind(f.Type);
             var name = prefix + i++;
             if (kind == FieldKind.Number && ConditionEvaluator.Num(v) is { } n)
@@ -332,7 +336,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         }
     }
 
-    private static string? SortExpr(ParsedSchema schema, string field, bool canSensitive)
+    private static string? SortExpr(ParsedSchema schema, string field, bool canSensitive, VersionGuard guard)
     {
         if (SystemFields.ByKey.TryGetValue(field, out var s))
             return field switch
@@ -344,10 +348,10 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             };
         var f = schema.Field(field);
         if (f is null || (f.Sensitive && !canSensitive) || f.Type is "grid" or "files" or "users" or "multiselect" or "checkboxes") return null;
-        return RecordSecurity.SortSql(f);
+        return guard.Wrap(f.Key, RecordSecurity.SortSql(f));
     }
 
-    private static (string?, FieldDef?, string?) GroupSql(ParsedSchema schema, string field, bool canSensitive)
+    private static (string?, FieldDef?, string?) GroupSql(ParsedSchema schema, string field, bool canSensitive, VersionGuard guard)
     {
         switch (field)
         {
@@ -370,7 +374,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             "date" => $"core.jalali_date(core.try_timestamptz((r.data->>{k}) || 'T12:00:00Z'))",
             _ => $"(r.data->>{k})",
         };
-        return (expr, f, null);
+        return (guard.Wrap(f.Key, expr), f, null);
     }
 
     /// <summary>A page of records with total and (when grouping) group counts over the whole filtered set; board columns
@@ -595,7 +599,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
     }
 
     /// <summary>Most frequent values of a field among the records the person may read (scope "all"), or the person's own
-    /// latest values (scope "mine"). No model is involved; sensitive fields give nothing.</summary>
+    /// latest values (scope "mine"). No model is involved; sensitive fields give nothing, nor do records of versions in
+    /// which the field was sensitive or hidden from the person.</summary>
     public async Task<List<JsonObject>> Suggest(UserContext who, FormRow form, string field, string? prefix, string scope, int limit, CancellationToken ct = default)
     {
         var perms = await access.Effective(who, form.SecurableId, ct);
@@ -609,7 +614,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         args.Add("formId", form.Id);
         args.Add("limit", Math.Clamp(limit, 1, 50));
         var k = RecordSecurity.Lit(f.Key);
-        var where = new List<string> { "r.form_id = @formId", "r.deleted_at is null", $"coalesce(r.data->>{k}, '') <> ''" };
+        var guard = await security.Guard(who, form, schema, canSensitive: false, ct);
+        var where = new List<string> { "r.form_id = @formId", "r.deleted_at is null", $"coalesce({guard.Wrap(f.Key, $"r.data->>{k}")}, '') <> ''" };
         where.Add(await security.Predicate(who, form, schema, Perm.ViewItems, args, ct));
         if (scope == "mine")
         {

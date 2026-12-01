@@ -474,6 +474,78 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task MasksOfFieldsMadeSensitiveLaterComeBackUnchanged()
+    {
+        var admin = await Admin();
+        var (clerk, clerkId) = await User("later_clerk");
+        var ws = await FormsKit.Workspace(admin, "later-s");
+        string Schema(bool sensitive) => $$"""
+            {"components":[{"type":"text","key":"note","label":"یادداشت"},
+              {"type":"text","key":"account","label":"حساب","unique":true,"sensitive":{{(sensitive ? "true" : "false")}}}]}
+            """;
+        var formId = await FormsKit.Form(admin, ws, "later-accounts", Schema(sensitive: false));
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), clerkId, BuiltinLevels.ContributeLevel.Id);
+        var rid = (await FormsKit.Create(admin, formId, new { note = "نخست", account = "AB-123456" }))["id"]!.GetValue<string>();
+        await FormsKit.Create(admin, formId, new { note = "دیگری", account = "CD-777777" });
+        var rev = (await admin.GetJson($"/api/forms/{formId}"))["draftRev"]!.GetValue<int>();
+        await admin.PutJson($"/api/forms/{formId}", new { schema = JsonNode.Parse(Schema(sensitive: true)), rev });
+        await admin.PostJson($"/api/forms/{formId}/publish", new { });
+
+        // the version 1 record shows the account masked; saved back as seen, the mask means "unchanged"
+        var seen = await Data(clerk, formId, rid);
+        Assert.Equal("••••3456", seen["account"]!.GetValue<string>());
+        // nor does a check on it tell whether another record holds a value of that masked field
+        var check = await clerk.PostJson($"/api/forms/{formId}/validate", new { recordId = rid, data = new { note = "دوم", account = "CD-777777" } });
+        Assert.True(check["valid"]!.GetValue<bool>(), check.ToJsonString());
+        Assert.Equal(200, (int)(await Put(clerk, formId, rid, new { note = "دوم", account = seen["account"]!.GetValue<string>() })).StatusCode);
+        var stored = await Data(admin, formId, rid);
+        Assert.Equal("AB-123456", stored["account"]!.GetValue<string>());
+        Assert.Equal("دوم", stored["note"]!.GetValue<string>());
+        // a mask that is not this record's is never stored as the value
+        var other = await Put(clerk, formId, rid, new { note = "سوم", account = "••••9999" });
+        Assert.Equal(422, (int)other.StatusCode);
+        Assert.Equal("AB-123456", (await Data(admin, formId, rid))["account"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task GridCellsMadeSensitiveLaterAreMaskedOnOlderRecords()
+    {
+        var admin = await Admin();
+        var (clerk, clerkId) = await User("later_grid_clerk");
+        var ws = await FormsKit.Workspace(admin, "later-g");
+        string Schema(bool sensitive) => $$"""
+            {"components":[{"type":"text","key":"name","label":"نام"},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"title","label":"شرح"},
+                {"type":"number","key":"price","label":"بها","sensitive":{{(sensitive ? "true" : "false")}}}]}]}
+            """;
+        var formId = await FormsKit.Form(admin, ws, "later-orders", Schema(sensitive: false));
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), clerkId, BuiltinLevels.ContributeLevel.Id);
+        var rid = (await FormsKit.Create(admin, formId, new { name = "الف", items = new[] { new { title = "میز", price = 123456789 } } }))["id"]!.GetValue<string>();
+        // version 2 makes the price sensitive: the version 1 record is masked by it as its other fields would be
+        var rev = (await admin.GetJson($"/api/forms/{formId}"))["draftRev"]!.GetValue<int>();
+        await admin.PutJson($"/api/forms/{formId}", new { schema = JsonNode.Parse(Schema(sensitive: true)), rev });
+        await admin.PostJson($"/api/forms/{formId}/publish", new { });
+
+        var listed = (await FormsKit.List(clerk, formId))["items"]![0]!;
+        Assert.DoesNotContain("123456789", listed.ToJsonString());
+        Assert.Equal("••••6789", listed["data"]!["items"]![0]!["price"]!.GetValue<string>());
+        Assert.Equal(["items"], listed["masked"]!.AsArray().Select(m => m!.GetValue<string>()));
+        var page = await clerk.GetJson($"/api/forms/{formId}/records/{rid}");
+        Assert.DoesNotContain("123456789", page["record"]!.ToJsonString());
+        Assert.DoesNotContain("123456789", (await clerk.GetJson($"/api/forms/{formId}/records/{rid}/history")).ToJsonString());
+        var csv = System.Text.Encoding.UTF8.GetString(await (await clerk.GetAsync($"/api/forms/{formId}/export?format=csv")).Content.ReadAsByteArrayAsync());
+        Assert.DoesNotContain("123456789", csv);
+
+        // saved back as seen, the masked cell keeps its value
+        var items = page["record"]!["data"]!["items"]!.DeepClone();
+        Assert.Equal(200, (int)(await Put(clerk, formId, rid, new { name = "الف (ویرایش)", items })).StatusCode);
+        var stored = await Data(admin, formId, rid);
+        Assert.Equal(123456789, stored["items"]![0]!["price"]!.GetValue<long>());
+        Assert.Equal("الف (ویرایش)", stored["name"]!.GetValue<string>());
+    }
+
+    [DbFact]
     public async Task RestoringARecordKeepsUniqueValuesUnique()
     {
         var admin = await Admin();
