@@ -75,6 +75,8 @@ export interface FieldComponent {
   unique?: boolean;
   /** create a database index for fast filtering and reports */
   indexed?: boolean;
+  /** user/users: the people in it are responsible for the record («مسئول») and watch it */
+  responsible?: boolean;
   /** html: static content (sanitised on render) */
   content?: string;
   /** grid span out of 24 inside columns */

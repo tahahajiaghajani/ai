@@ -169,6 +169,11 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
                   <InputNumber size="small" min={1} max={24} value={f.width} placeholder="24" onChange={(w) => set({ width: w ?? undefined })} />
                 </>
               )}
+              {!inGrid && (f.type === "user" || f.type === "users") && (
+                <Checkbox style={{ marginTop: 8 }} checked={!!f.responsible} onChange={(e) => set({ responsible: e.target.checked || undefined })}>
+                  مسئول (افراد این فیلد رکورد را دنبال می‌کنند و از تغییرها و نظرها اعلان می‌گیرند)
+                </Checkbox>
+              )}
               {(f.type === "number" || f.type === "percent") && (
                 <><Label>تعداد اعشار</Label><InputNumber size="small" min={0} max={10} value={f.decimals} onChange={(d) => set({ decimals: d ?? undefined })} /></>
               )}
