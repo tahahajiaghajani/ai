@@ -158,6 +158,28 @@ describe("editor support", () => {
     expect(suggest("ORDER BY ", 9, loan).items.map((x) => x.detail)).not.toContain("tags");
   });
 
+  it("completes keywords of several words from where they start, and drops what is typed in full", () => {
+    const is = suggest("fullName IS ", 12, loan);
+    expect([is.from, is.items.map((x) => x.insert)]).toEqual([9, ["IS EMPTY", "IS NOT EMPTY"]]);
+    const isNot = suggest("fullName IS NOT ", 16, loan);
+    expect([isNot.from, isNot.items.map((x) => x.insert)]).toEqual([9, ["IS NOT EMPTY"]]);
+    expect(suggest("fullName IS EMPTY", 17, loan).items).toEqual([]);
+    const fa = suggest("مبلغ > 5 و شعبه خالی ", 21, loan);
+    expect([fa.from, fa.items.map((x) => x.insert)]).toEqual([16, ["خالی است"]]);
+    expect(suggest("fullName خالی ن", 15, loan).items.map((x) => x.insert)).toEqual(["خالی نیست"]);
+    const order = suggest("amount > 5 ORDER B", 18, loan);
+    expect([order.from, order.items.map((x) => x.insert)]).toEqual([11, ["ORDER BY"]]);
+    const faOrder = suggest("مبلغ > 5 مرتب بر ", 17, loan);
+    expect([faOrder.from, faOrder.items.map((x) => x.insert)]).toEqual([9, ["مرتب بر اساس"]]);
+    expect(suggest("ORDER ", 6, loan).items.map((x) => x.insert)).toEqual(["ORDER BY"]);
+    // a relative date keeps its sign
+    const rel = suggest("dueDate >= -7", 13, loan);
+    expect(rel.from).toBe(11);
+    expect(rel.items.map((x) => x.insert)).toEqual(["-7d"]);
+    expect(suggest("dueDate >= -7d", 14, loan).items).toEqual([]);
+    expect(suggest("amount > 5 ORDER BY amount DESC", 31, loan).items).toEqual([]);
+  });
+
   it("handles labels of several words written without quotes", () => {
     expect(scan("تاریخ ثبت >= today()", loan).tokens.map((t) => t.kind)).toEqual(["field", "field", "operator", "function"]);
     expect(scan("تاریخ ثبت ", loan).field?.key).toBe("$createdAt");

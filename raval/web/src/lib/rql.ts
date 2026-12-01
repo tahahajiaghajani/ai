@@ -1418,6 +1418,8 @@ export interface RqlState {
   fieldStart: number | null;
   /** the text uses Persian keywords */
   persian: boolean;
+  /** where a keyword of several words still being typed at the end of the text starts (IS NOT …, خالی …, ORDER …) */
+  partialStart: number | null;
   tokens: RqlToken[];
 }
 
@@ -1434,7 +1436,16 @@ export function scan(text: string, fields: RqlField[]): RqlState {
   let persian = false;
   let list = 0; // 1: after IN, 2: inside IN ( … )
   let between = 0; // 1: the first value of BETWEEN, 2: waiting for its AND
+  let partial: number | null = null; // start of the first word of an unfinished keyword of several words
   let p = 0;
+  // the words up to the end of the text begin one of the phrases without finishing it (ORDER, مرتب بر …): their token count
+  const unfinished = (alternatives: Phrases): number => {
+    const words: string[] = [];
+    let k = p;
+    for (; toks[k].kind === "ident"; k++) words.push(...toks[k].words);
+    if (k === p || toks[k].kind !== "end") return 0;
+    return alternatives.some((phrase) => phrase.length > words.length && words.every((w, i) => phrase[i] === w)) ? k - p : 0;
+  };
   const at = (alternatives: Phrases): number => {
     for (const phrase of alternatives) {
       let t = p;
@@ -1452,7 +1463,8 @@ export function scan(text: string, fields: RqlField[]): RqlState {
     }
     return 0;
   };
-  const mark = (kind: RqlTokenKind, count = 1) => {
+  const mark = (kind: RqlTokenKind, count = 1, unfinishedKeyword = false) => {
+    partial = unfinishedKeyword ? partial ?? toks[p].start : null;
     for (let i = 0; i < count; i++) tokens.push({ kind, start: toks[p + i].start, end: toks[p + i].end });
     p += count;
   };
@@ -1469,6 +1481,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
     if (expect === "field" || expect === "sort") {
       if (expect === "field" && (n = at(NOT)) > 0) { mark("keyword", n); continue; }
       if ((n = at(ORDER_BY)) > 0) { mark("keyword", n); expect = "sort"; continue; }
+      if (expect === "field" && tokens.length === 0 && (n = unfinished(ORDER_BY)) > 0) { mark("keyword", n, true); continue; }
       if (expect === "field" && t.kind === "lparen") { mark("paren"); continue; }
       if (t.kind === "ident" || t.kind === "str") {
         const name = t.kind === "str" ? t.value : t.raw;
@@ -1494,7 +1507,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
       if ((n = at(IS_NOT_EMPTY)) > 0 || (n = at(IS_EMPTY)) > 0) { mark("keyword", n); expect = "connector"; continue; }
       if ((n = at(BETWEEN)) > 0) { mark("keyword", n); expect = "value"; between = 1; continue; }
       // the first word of a longer operator being typed: IS, NOT, خالی
-      if (t.kind === "ident" && ["is", "not", "نه", "خالی"].includes(t.words[0])) { mark("keyword"); continue; }
+      if (t.kind === "ident" && ["is", "not", "نه", "خالی"].includes(t.words[0])) { mark("keyword", 1, true); continue; }
       mark("error");
     } else if (expect === "value") {
       if (list === 1 && t.kind === "lparen") { mark("paren"); list = 2; continue; }
@@ -1517,6 +1530,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
       if (between === 2 && (n = at(AND)) > 0) { mark("keyword", n); between = 0; expect = "value"; continue; }
       if ((n = at(AND)) > 0 || (n = at(OR)) > 0) { mark("keyword", n); expect = "field"; continue; }
       if ((n = at(ORDER_BY)) > 0) { mark("keyword", n); expect = "sort"; continue; }
+      if ((n = unfinished(ORDER_BY)) > 0) { mark("keyword", n, true); continue; }
       if (t.kind === "rparen") { mark("paren"); continue; }
       mark("error");
     } else {
@@ -1525,7 +1539,7 @@ export function scan(text: string, fields: RqlField[]): RqlState {
       mark("error");
     }
   }
-  return { expect, field, fieldStart, persian, tokens };
+  return { expect, field, fieldStart, persian, partialStart: partial, tokens };
 }
 
 export interface RqlSuggestion {
@@ -1571,11 +1585,25 @@ export function suggest(text: string, cursor: number, fields: RqlField[]): { fro
   const guillemet = before.lastIndexOf("«");
   if (guillemet >= 0 && before.indexOf("»", guillemet) < 0) from = guillemet;
   else if ((before.match(/"/g) ?? []).length % 2 === 1) from = before.lastIndexOf('"');
-  else while (from > 0 && (isIdentPart(text[from - 1]) || text[from - 1] === "$")) from--;
-  const state = scan(text.slice(0, from), fields);
+  else {
+    while (from > 0 && (isIdentPart(text[from - 1]) || text[from - 1] === "$")) from--;
+    // a sign before digits belongs to the number or relative date (-7d), as the lexer reads it
+    if (from > 0 && from < cursor && (text[from - 1] === "-" || text[from - 1] === "+") && digitOf(text[from]) >= 0) from--;
+  }
+  let state = scan(text.slice(0, from), fields);
+  // a keyword of several words being typed (IS NOT EM…, خالی ن…, ORDER B…): its suggestions replace the whole phrase
+  if (state.partialStart !== null) {
+    from = state.partialStart;
+    state = scan(text.slice(0, from), fields);
+  }
   const typed = keyNorm(text.slice(from, cursor).replace(/^[«"]/, ""));
-  const kw = (en: string) => (state.persian ? FA_KEYWORDS[en] ?? en : en);
   const fits = (s: string) => typed.length === 0 || keyNorm(s).includes(typed);
+  // keywords: English or Persian, as the text so far (or the word being typed) is written
+  const kwFits = (en: string) => fits(en) || (FA_KEYWORDS[en] !== undefined && fits(FA_KEYWORDS[en]));
+  const kw = (en: string) => {
+    const fa = FA_KEYWORDS[en];
+    return fa !== undefined && (state.persian || (typed.length > 0 && !fits(en) && fits(fa))) ? fa : en;
+  };
   const items: RqlSuggestion[] = [];
   // a label being typed in several words (تاریخ ث…): complete the whole label from where it started
   if ((state.expect === "operator" || state.expect === "direction") && !state.field && state.fieldStart !== null) {
@@ -1592,12 +1620,14 @@ export function suggest(text: string, cursor: number, fields: RqlField[]): { fro
         if (!filterable(f) || family(f.type) === "none" || (state.expect === "sort" && !sortable(f))) continue;
         if (fits(f.label) || fits(f.key)) items.push({ label: f.label, insert: writeName(f.label), kind: "field", detail: f.key });
       }
-      if (state.expect === "field" && typed.length > 0 && fits(kw("NOT"))) items.push({ label: kw("NOT"), insert: kw("NOT"), kind: "keyword" });
+      if (state.expect === "field" && typed.length > 0 && kwFits("NOT")) items.push({ label: kw("NOT"), insert: kw("NOT"), kind: "keyword" });
+      if (state.expect === "field" && state.tokens.length === 0 && typed.length > 0 && kwFits("ORDER BY"))
+        items.push({ label: kw("ORDER BY"), insert: kw("ORDER BY"), kind: "keyword" });
       break;
     case "operator":
       for (const op of OPS_BY_FAMILY[family(state.field?.type)] ?? OPS_BY_FAMILY.text) {
         const word = /^[A-Z]/.test(op) ? kw(op) : op;
-        if (fits(word)) items.push({ label: word, insert: word, kind: "operator" });
+        if (/^[A-Z]/.test(op) ? kwFits(op) : fits(op)) items.push({ label: word, insert: word, kind: "operator" });
       }
       break;
     case "value": {
@@ -1618,11 +1648,12 @@ export function suggest(text: string, cursor: number, fields: RqlField[]): { fro
       break;
     }
     case "connector":
-      for (const k of ["AND", "OR", "ORDER BY"]) if (fits(kw(k))) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
+      for (const k of ["AND", "OR", "ORDER BY"]) if (kwFits(k)) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
       break;
     case "direction":
-      for (const k of ["DESC", "ASC"]) if (fits(kw(k))) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
+      for (const k of ["DESC", "ASC"]) if (kwFits(k)) items.push({ label: kw(k), insert: kw(k), kind: "keyword" });
       break;
   }
-  return { from, to: cursor, typed, items, state };
+  // what is typed already in full (IS EMPTY, DESC, -7d) is no suggestion
+  return { from, to: cursor, typed, items: items.filter((s) => keyNorm(s.insert) !== typed), state };
 }
