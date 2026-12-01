@@ -1,0 +1,34 @@
+using Raval.Core.Security;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Admin;
+
+/// <summary>The security policy's password rules as people meet them at sign-in and on the change page.</summary>
+public class PasswordPolicyTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    [DbFact]
+    public async Task AnExpiredPasswordMustBeChangedAtSignIn()
+    {
+        await SignInKit.Security(app, s => s.PasswordMaxAgeDays = 30);
+        try
+        {
+            var id = await app.User("pp_old", password: "Old-Pass-1234");
+            await app.Db.Exec("update iam.users set password_changed_at = now() - interval '120 days' where id = @id", new { id });
+            var fresh = await app.User("pp_fresh", password: "Fresh-Pass-1234");
+            await app.Db.Exec("update iam.users set password_changed_at = now() - interval '5 days' where id = @fresh", new { fresh });
+
+            // the reported way: a password older than the policy allows signs straight into the app
+            var c = await app.Login("pp_old", "Old-Pass-1234");
+            Assert.True((await c.GetJson("/api/auth/me"))["user"]!["mustChangePassword"]!.GetValue<bool>());
+            Assert.Equal(403, await c.Status(HttpMethod.Get, "/api/notifications"));
+            Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'auth.password_expired' and object_id = @id)", new { id = id.ToString() }));
+            var f = await app.Login("pp_fresh", "Fresh-Pass-1234");
+            Assert.False((await f.GetJson("/api/auth/me"))["user"]!["mustChangePassword"]!.GetValue<bool>());
+
+            // a new password ends the demand
+            Assert.Equal(200, await c.Status(HttpMethod.Post, "/api/auth/change-password", new { current = "Old-Pass-1234", @new = "Brand-New-Pass-99" }));
+            Assert.Equal(200, await c.Status(HttpMethod.Get, "/api/notifications"));
+        }
+        finally { await SignInKit.Security(app, s => s.PasswordMaxAgeDays = 0); }
+    }
+}

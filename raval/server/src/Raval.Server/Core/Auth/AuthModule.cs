@@ -123,6 +123,14 @@ public sealed class AuthModule : IModule
             if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ct)) return await Fail("bad_mfa_code", u.Id);
             mfaPassed = true;
         }
+        // the policy's password age (local accounts; Active Directory keeps its own): an older password must be changed
+        // before anything else, as after an administrator's reset (coalesce: accounts that never recorded the change)
+        if (s.PasswordMaxAgeDays > 0 && u.Source == "local" && await db.Exec("""
+                update iam.users set must_change_password = true
+                where id = @id and not must_change_password and coalesce(password_changed_at, created_at) < now() - make_interval(days => @days)
+                """, new { id = u.Id, days = s.PasswordMaxAgeDays }, ct) == 1)
+            await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, mfaPassed, true, "") },
+                "auth.password_expired", "user", u.Id.ToString(), new { maxAgeDays = s.PasswordMaxAgeDays }, ct: ct);
         var token = await sessions.Create(userId!.Value, mfaPassed, ip, http.Request.Headers.UserAgent.ToString(), ct);
         http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
         await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "") },
