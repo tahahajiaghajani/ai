@@ -1,7 +1,9 @@
 ﻿# CI (windows-latest, PowerShell 7): Raval's local AI on a real installation. The laptop model pack (fetch-deps.ps1
 # -Models laptop -ModelsOnly -Out <pack>) is a 'models' folder next to the installer, the way an administrator brings it
 # on a USB drive; with -AirGapped all outbound traffic is blocked (Windows Firewall), as on a bank's network. Then:
-#   1. silent installation -> setup copies and verifies the models of the pack -> chat and embedding models active
+#   1. silent installation into a program folder outside Program Files (-InstallDir, under the drive root where every
+#      user may add files: setup must lock it) -> setup copies and verifies the models of the pack -> chat and
+#      embedding models active
 #   2. the assistant streams an answer (server-sent events) from the chat model: the Raval service starts the bundled
 #      llama.cpp (llama-server.exe) on demand, under its virtual account, with the plan LaunchPlanner made for this machine
 #   3. documents: a Persian text is indexed, its chunks embedded by the embedding model and found by vector search; a
@@ -13,6 +15,7 @@ param(
     [Parameter(Mandatory)][string]$ModelPack,
     [string]$HostName = 'raval.ci.local',
     [string]$DataDir = 'C:\RavalAiData',
+    [string]$InstallDir = 'C:\RavalAi',
     [string]$Logs = (Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }) 'raval-ai-logs'),
     [int]$WaitMinutes = 15,
     [switch]$AirGapped
@@ -23,7 +26,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) { Fail 'ai-smoke-test.ps1 needs Power
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 Set-LogFile (Join-Path $Logs 'ai-smoke-test.log')
 $edition = Read-Json (Join-Path (Get-PackagingDir) 'edition.json')
-$installDir = [string]$edition.installDir
+$installDir = $InstallDir
 $raval = Join-Path $installDir 'raval.exe'
 $appService = [string]$edition.services.app.name
 $dbService = [string]$edition.services.db.name
@@ -139,6 +142,25 @@ function Show-Diagnostics {
     if (Test-Path $overview) { Write-Log "== ai-overview.json"; Get-Content $overview -Raw | Write-Host }
 }
 
+# The program folder holds what the services run and is on the machine PATH: only Administrators, SYSTEM (and
+# TrustedInstaller) may change it, even outside Program Files.
+function Assert-ProgramFolderLocked {
+    $acl = Get-Acl -LiteralPath $installDir
+    $sid = [Security.Principal.SecurityIdentifier]
+    $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-3-0', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    # an owner may always change the permissions again: Administrators after the lock (or the installing administrator)
+    $owner = $acl.GetOwner($sid).Value
+    if ($trusted -notcontains $owner -and $owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { Fail "$installDir is owned by $owner" }
+    # write, append, delete, change permissions or owner (also as generic rights of inherited entries)
+    $open = @($acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' -and (([int]$_.FileSystemRights) -band 0x500D0156) -and ($trusted -notcontains $_.IdentityReference.Value) } |
+        ForEach-Object { "$($_.IdentityReference.Value) $($_.FileSystemRights)" })
+    if ($open.Count -gt 0) { Fail "$installDir may be changed by: $($open -join '; ')" }
+    $exe = Get-Acl -LiteralPath (Join-Path $installDir 'pgsql\bin\postgres.exe')
+    $openExe = @($exe.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' -and (([int]$_.FileSystemRights) -band 0x500D0156) -and ($trusted -notcontains $_.IdentityReference.Value) })
+    if ($openExe.Count -gt 0) { Fail "pgsql\bin\postgres.exe may be changed by: $(@($openExe | ForEach-Object { $_.IdentityReference.Value }) -join ', ')" }
+    Write-Log "program folder $installDir (owner $owner, inherits: $(-not $acl.AreAccessRulesProtected)): $(@($acl.GetAccessRules($true, $true, $sid) | ForEach-Object { "$($_.IdentityReference.Value) $($_.FileSystemRights)" }) -join '; ')"
+}
+
 function Assert-Services([bool]$Present) {
     foreach ($s in @($dbService, $appService)) {
         $svc = Get-Service -Name $s -ErrorAction SilentlyContinue
@@ -195,10 +217,11 @@ try {
     Write-Step "1. silent installation into $DataDir with the model pack beside the installer ($(@($packEntries | ForEach-Object name) -join ', '); $([math]::Round($packSize / 1GB, 2)) GB)"
     $log = Join-Path $Logs 'install.log'
     $t = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"", "/DATADIR=`"$DataDir`"", "/HOST=$HostName") -Wait -PassThru
+    $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"", "/DIR=`"$installDir`"", "/DATADIR=`"$DataDir`"", "/HOST=$HostName") -Wait -PassThru
     Write-Log "installer exit code $($p.ExitCode) after $([math]::Round($t.Elapsed.TotalSeconds)) s"
     if ($p.ExitCode -ne 0) { Show-Diagnostics; Fail "the installer exited with code $($p.ExitCode)" }
     Assert-Services $true
+    Assert-ProgramFolderLocked
 
     $models = Get-Content -LiteralPath (Join-Path $DataDir 'models\models.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($m in $packEntries) {

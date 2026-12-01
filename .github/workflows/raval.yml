@@ -131,7 +131,7 @@ jobs:
         run: ./raval/packaging/scripts/build-pgvector.ps1
       - name: Build the installer (raval.exe, web app, Inno Setup)
         run: ./raval/packaging/scripts/build-installer.ps1
-      - name: Smoke test (silent install with 443 held and no Internet, first run, upgrade, uninstall, reinstall, purge)
+      - name: Smoke test (silent install with 443 held and no Internet, first run, upgrade, PostgreSQL crash recovery, uninstall, reinstall, purge)
         run: |
           $setup = Get-ChildItem raval/packaging/out/Raval-Setup-*.exe | Select-Object -First 1
           Write-Host "installer: $($setup.Name) $([math]::Round($setup.Length / 1MB, 1)) MB"
@@ -151,7 +151,7 @@ jobs:
           key: ${{ steps.modelpack.outputs.key }}
       - name: Fetch and verify the laptop model pack
         run: ./raval/packaging/scripts/fetch-deps.ps1 -Models laptop -ModelsOnly -Cache raval/packaging/.model-cache -Out "$env:RUNNER_TEMP/modelpack"
-      - name: AI smoke test (model pack beside the installer, no Internet; llama.cpp chat, embeddings, RAG over a Persian document)
+      - name: AI smoke test (program folder outside Program Files, model pack beside the installer, no Internet; llama.cpp chat, embeddings, RAG over a Persian document)
         run: |
           $setup = Get-ChildItem raval/packaging/out/Raval-Setup-*.exe | Select-Object -First 1
           ./raval/packaging/scripts/ai-smoke-test.ps1 -Installer $setup.FullName -ModelPack "$env:RUNNER_TEMP/modelpack" -AirGapped -Logs "$env:RUNNER_TEMP/raval-logs/ai"

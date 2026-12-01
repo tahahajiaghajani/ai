@@ -78,21 +78,18 @@ $docs = Join-Path $core 'docs'
 New-Item -ItemType Directory -Force -Path $docs | Out-Null
 Copy-Item (Join-Path $root 'docs\INSTALL_FA.md') (Join-Path $docs 'INSTALL_FA.md') -Force
 
-# the web app's npm packages and their licences, from package-lock.json (production dependencies only)
+# the licences of what raval.exe and wwwroot contain, from what this build used (Node.js, as for the web app; the same
+# under Windows PowerShell 5.1 and PowerShell 7): every NuGet package compiled into raval.exe and the .NET runtime packs
+# of the self-contained publish (server-packages.txt, dotnet\), every production npm package of the web app with the
+# licence files it ships (web-packages.txt). A package without a licence text or a needed copyright line fails here:
+# packaging\licenses\notices.json and the bundled <SPDX id>.txt texts complete them.
 $licenses = Join-Path $core 'licenses'
-$webList = @()
-try {
-    # the lockfile's root package has an empty key: only hashtables can hold it (PowerShell 7)
-    $lock = Get-Content -LiteralPath (Join-Path $web 'package-lock.json') -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable
-    foreach ($p in $lock['packages'].GetEnumerator()) {
-        $e = $p.Value
-        if (-not $p.Key -or $e['dev'] -or -not $e['version']) { continue }
-        $name = $p.Key.Substring($p.Key.LastIndexOf('node_modules/') + 'node_modules/'.Length)
-        $license = if ($e['license']) { [string]$e['license'] } else { 'see the package' }
-        $webList += ('{0} {1}  {2}' -f $name, $e['version'], $license)
-    }
-} catch { Write-Warn "web package licences not listed: $($_.Exception.Message)" }
-Write-Utf8 (Join-Path $licenses 'web-packages.txt') ("Packages of Raval's web application (wwwroot) and their licences (from web\package-lock.json):`r`n`r`n" + (($webList | Sort-Object -Unique) -join "`r`n") + "`r`n")
+$noticesScript = Join-Path $PSScriptRoot 'third-party-notices.mjs'
+$assets = Join-Path $root 'server\src\Raval.Server\obj\project.assets.json'
+if (-not (Test-Path -LiteralPath $assets)) { Fail "$assets not found: the notices need the assets file of the win-x64 publish (run without -SkipServer)" }
+if (-not (Test-Path -LiteralPath (Join-Path $web 'node_modules'))) { Fail "$web\node_modules not found: the notices need the web app's installed packages (run without -SkipWeb)" }
+Invoke-Native -File 'node' -Arguments @($noticesScript, 'server', '--runtime', '--assets', $assets, '--out', $licenses, '--product', [string]$edition.product) | Out-Null
+Invoke-Native -File 'node' -Arguments @($noticesScript, 'web', '--lock', (Join-Path $web 'package-lock.json'), '--out', $licenses, '--product', [string]$edition.product) | Out-Null
 
 $notice = New-Object System.Text.StringBuilder
 [void]$notice.AppendLine("$($edition.product) ($($edition.productFa)) $version - third-party software")
@@ -104,7 +101,8 @@ $notice = New-Object System.Text.StringBuilder
 [void]$notice.AppendLine("  pgvector $($deps.pgvector.tag.TrimStart('v'))                             PostgreSQL License         licenses\pgvector")
 [void]$notice.AppendLine("  llama.cpp $($deps.llamacpp.build)                          MIT                        licenses\llama.cpp")
 [void]$notice.AppendLine('  LLVM OpenMP runtime (libomp.dll of llama.cpp)  Apache-2.0 WITH LLVM-exception')
-[void]$notice.AppendLine('  Microsoft .NET runtime (inside raval.exe)  MIT                            https://github.com/dotnet/runtime')
+[void]$notice.AppendLine('  Microsoft .NET runtime (inside raval.exe)  MIT                        licenses\dotnet')
+[void]$notice.AppendLine('  .NET packages inside raval.exe (Npgsql, Jint, Dapper, Serilog, MailKit, PdfPig ...)  licenses\server-packages.txt')
 [void]$notice.AppendLine('  Microsoft Visual C++ runtime (app-local)   Visual Studio redistributable licence terms')
 [void]$notice.AppendLine('  Web application packages (React, Ant Design, ECharts, bpmn-js ...)     licenses\web-packages.txt')
 [void]$notice.AppendLine('')
@@ -116,7 +114,8 @@ foreach ($part in @(@('PostgreSQL', 'postgresql\COPYRIGHT.txt'), @('pgvector', '
     [void]$notice.AppendLine("======== $($part[0]) ========")
     [void]$notice.AppendLine((Get-Content -LiteralPath $file -Raw -Encoding UTF8).Trim())
 }
-Write-Utf8 (Join-Path $licenses 'THIRD-PARTY-NOTICES.txt') ($notice.ToString() -replace "(?<!`r)`n", "`r`n")
+# with a byte-order mark: the installer's licence page (LicenseFile) and older Notepads read a .txt without one as ANSI
+Write-Utf8 (Join-Path $licenses 'THIRD-PARTY-NOTICES.txt') ($notice.ToString() -replace "(?<!`r)`n", "`r`n") -Bom
 
 # ----- 5. Inno Setup ---------------------------------------------------------------------------------------------------
 $iscc = Join-Path $Cache "innosetup-$($deps.innosetup.version)\ISCC.exe"

@@ -7,10 +7,21 @@ namespace Raval.App.Install;
 internal static class UninstallCommand
 {
     public const string Usage = """
-        raval uninstall [--purge [--yes]] [--data-dir DIR] [--install-dir DIR]
+        raval uninstall [--purge [--yes]] [--data-dir DIR] [--install-dir DIR] [--log FILE]
           Stops and removes the services (Raval, RavalDB), the firewall rule, the PATH entry and the Start menu shortcut.
           The data folder is kept (install again to continue with it) unless --purge, which deletes it.
+          The log goes to <data>\logs\uninstall.log, with --purge (or without that folder) to %TEMP%\raval-uninstall.log,
+          or to --log FILE.
         """;
+
+    /// <summary>The log file of this run: --log, else &lt;data&gt;\logs\uninstall.log while that folder stays, else the
+    /// temporary folder (--purge deletes the data folder).</summary>
+    internal static string LogFile(string[] args, string dataDir, bool purge, string tempDir)
+    {
+        if (Cli.Option(args, "--log") is { } given && given.Trim().Length > 0) return Path.GetFullPath(given.Trim().Trim('"'));
+        var logs = Path.Combine(dataDir, "logs");
+        return !purge && Directory.Exists(logs) ? Path.Combine(logs, "uninstall.log") : Path.Combine(tempDir, "raval-uninstall.log");
+    }
 
     public static Task<int> Run(string[] args)
     {
@@ -34,9 +45,8 @@ internal static class UninstallCommand
             Console.Write($"Delete {dataDir} with the database, attachments, backups and keys? Type YES to continue: ");
             if (Console.ReadLine()?.Trim() != "YES") { Console.WriteLine("cancelled"); return Task.FromResult(2); }
         }
-        var logDir = !purge && Directory.Exists(Path.Combine(dataDir, "logs")) ? Path.Combine(dataDir, "logs") : Path.GetTempPath();
         using var log = new InstallLog();
-        log.Open(Path.Combine(logDir, purge ? "raval-uninstall.log" : "uninstall.log"), $"raval uninstall {AppInfo.Version} {DateTime.Now:yyyy-MM-dd HH:mm:ss}{(purge ? " --purge" : "")}");
+        log.Open(LogFile(args, dataDir, purge, Path.GetTempPath()), $"raval uninstall {AppInfo.Version} {DateTime.Now:yyyy-MM-dd HH:mm:ss}{(purge ? " --purge" : "")}");
         try
         {
             var installDir = InstallPaths.Normalize(Cli.Option(args, "--install-dir") ?? WinMachine.RegistryValue(names, "InstallDir") ?? AppContext.BaseDirectory);

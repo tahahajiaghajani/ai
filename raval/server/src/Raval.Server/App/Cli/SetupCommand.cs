@@ -86,6 +86,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Info($"raval setup {AppInfo.Version} ({(o.Dev ? "development" : o.NoService ? "Windows, no services" : "Windows services")}): {o}");
         ResolvePaths();
         PrepareDataDir();
+        if (Windows) SecureProgramFolder();
         Load();
         if (Windows) StopRunning();
         ChooseNetwork();
@@ -113,6 +114,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (Windows && OperatingSystem.IsWindows())
         {
             if (!WinMachine.IsElevated()) throw new SetupException("run `raval setup` from an elevated prompt (Run as administrator)");
+            if (InstallPaths.ProgramDirProblem(_installDir, InstallPaths.SystemFolders()) is { } misplaced) throw new SetupException(misplaced);
             if (!File.Exists(ExePath)) throw new SetupException($"{ExePath} not found: --install-dir must be the program folder (raval.exe, pgsql\\, llama\\)");
             var bin = Path.Combine(_installDir, _names.PgsqlFolder, "bin");
             foreach (var exe in new[] { "postgres", "initdb", "pg_ctl", "pg_dump", "pg_restore" })
@@ -139,6 +141,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
                 WinAcl.LockFolder(_dataDir, log);
             if (o.NoService && !WinAcl.Has(_dataDir, WinMachine.CurrentUserSid(), FileSystemRights.FullControl, inherited: true))
                 WinAcl.Grant(_dataDir, log, (WinMachine.CurrentUserSid(), "(OI)(CI)F"));
+            // recorded at once, not only when setup succeeds: the uninstaller (and `uninstall --purge`) and the next
+            // installer run find the folder this installation uses even after a setup that failed later on
+            WinMachine.WriteRegistry(_names, new Dictionary<string, string> { ["InstallDir"] = _installDir, ["DataDir"] = _dataDir });
         }
         File.WriteAllText(Path.Combine(_dataDir, _names.DataMarker),
             "Raval data folder: database, attachments, backups, logs and keys. `raval uninstall --purge` deletes it.\r\n");
@@ -147,6 +152,25 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (File.Exists(errorFile)) File.Delete(errorFile);
         log.Open(Path.Combine(_dataDir, "logs", "setup.log"), $"raval setup {AppInfo.Version} - {DateTime.Now:yyyy-MM-dd HH:mm:ss} - {Environment.UserName}@{Environment.MachineName}");
         log.Info($"data folder {_dataDir}{(created ? " (new)" : "")}; program folder {_installDir}");
+    }
+
+    /// <summary>The program folder holds what the services run (raval.exe, PostgreSQL, llama.cpp) and goes on the machine
+    /// PATH, so only Administrators and SYSTEM may change it - before setup runs anything from it or registers it.
+    /// Under C:\Program Files that is inherited; a folder elsewhere (/DIR=D:\Raval) inherits the drive's permissions,
+    /// where every user may add files (a DLL there runs in the services, in this setup and, through PATH, in SYSTEM
+    /// services that look for a missing DLL).</summary>
+    private void SecureProgramFolder()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (rules, owner) = WinAcl.Describe(_installDir);
+        var problems = FolderAccess.ProgramFolderProblems(rules, owner, WinMachine.CurrentUserSid());
+        if (problems.Count == 0) return;
+        log.Info($"program folder {_installDir}: {string.Join("; ", problems)}; from now on only Administrators and SYSTEM may change it");
+        try { WinAcl.LockProgramFolder(_installDir, log); }
+        catch (SetupException e) { throw new SetupException($"the permissions of the program folder {_installDir} could not be set ({e.Message}): install into an NTFS folder, e.g. C:\\Program Files\\Raval"); }
+        var (after, afterOwner) = WinAcl.Describe(_installDir);
+        if (FolderAccess.ProgramFolderProblems(after, afterOwner, WinMachine.CurrentUserSid()) is { Count: > 0 } left)
+            throw new SetupException($"the program folder {_installDir} is still open to changes: {string.Join("; ", left)}");
     }
 
     private void Load()
@@ -235,7 +259,8 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             Profile = o.Profile,
             Ai = o.Ai,
             PgBinDir = Windows ? Path.Combine(_installDir, _names.PgsqlFolder, "bin") : null,
-            PgDataDir = Windows && string.IsNullOrWhiteSpace(_existing?.Db.PgDataDir) ? Path.Combine(_dataDir, "db") : null,
+            // raval.json stores it as an absolute path: a data folder now elsewhere takes its cluster along
+            PgDataDir = Windows ? ConfigMerge.ClusterDir(_existing?.Db.PgDataDir, _existing?.DataDir, _dataDir) : null,
             LlamaDir = Windows ? Path.Combine(_installDir, _names.LlamaFolder) : null,
             DbHost = Windows ? "127.0.0.1" : o.DbHost,
             DbName = o.Dev ? o.DbName : null,
@@ -246,6 +271,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         };
         _cfg = ConfigMerge.Apply(_existing, input, _names, NewPassword, SecretProtector.NewKey);
         if (Windows) ConfigMerge.EnsureAdmin(_cfg, _names, NewPassword);
+        if (Windows && _existing is not null) CheckExistingCluster();
         log.Secret(_cfg.Security.MasterKey);
         log.Secret(_cfg.Db.Password);
         log.Secret(ConfigMerge.Reveal(_cfg, _cfg.Db.AdminPassword));
@@ -254,6 +280,18 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         var gpus = _hw.Gpus.Count == 0 ? "no NVIDIA GPU found" : string.Join(", ", _hw.Gpus.Select(g => $"{g.Name} {g.TotalMb} MB"));
         log.Info($"hardware: {_hw.TotalRamMb} MB memory, {_hw.LogicalCores} logical / {_hw.PhysicalCores} physical cores, {gpus}; " +
                  $"profile {_profile.Tier} (database pool {_profile.DbPoolSize}, AI slots {_profile.AiSlots}, model tier {_profile.ModelTier}); local AI {_cfg.Ai.Runtime}");
+    }
+
+    /// <summary>An existing installation's database cluster (raval.json's db.pgDataDir) is never replaced by an empty
+    /// new one: when it is missing from a data folder that came from elsewhere, or from a place outside the data
+    /// folder, setup stops before raval.json is rewritten, so every run stops until the cluster is back.</summary>
+    private void CheckExistingCluster()
+    {
+        var db = _cfg.Db.PgDataDir!;
+        if (_existing!.Db.PgDataDir is { Length: > 0 } was && !was.Equals(db, StringComparison.OrdinalIgnoreCase))
+            log.Info($"{ConfigFile} was written for the data folder {_existing.DataDir}: the database cluster is now {db} (was {was})");
+        if (ConfigMerge.MissingClusterProblem(_existing.DataDir, _dataDir, db, PgServer.ClusterMajor(db) is not null) is { } problem)
+            throw new SetupException($"{ConfigFile} {problem}");
     }
 
     private void Save()
@@ -587,7 +625,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             }
             catch (SetupException e) { log.Warn($"firewall rule not written ({e.Message}): allow inbound TCP {string.Join(", ", ports)} yourself"); }
         }
-        WinMachine.WriteRegistry(_names, new Dictionary<string, string> { ["InstallDir"] = _installDir, ["DataDir"] = _dataDir, ["Version"] = AppInfo.Version });
+        // the installer's next run shows these values (host, ports, profile) and passes on only what is changed there
+        var record = ConfigMerge.InstallerValues(_cfg);
+        record["InstallDir"] = _installDir;
+        record["DataDir"] = _dataDir;
+        record["Version"] = AppInfo.Version;
+        WinMachine.WriteRegistry(_names, record);
         try
         {
             if (WinMachine.ChangeMachinePath(_installDir, add: true)) log.Info($"{_installDir} added to the machine PATH (new prompts find `raval`)");

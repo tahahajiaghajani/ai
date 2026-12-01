@@ -68,6 +68,21 @@ public class InstallPathsTests
     }
 
     [Fact]
+    public void Program_folder_rules()
+    {
+        // setup gives the program folder its own permissions: never to a drive root or a folder others share
+        var system = new[] { P("Windows"), P("ProgramData"), P("Program Files"), P("Users", "admin") };
+        Assert.Contains("drive root", InstallPaths.ProgramDirProblem(Root, system));
+        Assert.Contains("system folder", InstallPaths.ProgramDirProblem(P("ProgramData"), system));
+        Assert.Contains("system folder", InstallPaths.ProgramDirProblem(P("Program Files"), system));
+        Assert.Contains("system folder", InstallPaths.ProgramDirProblem(P("Users"), system));
+        Assert.Contains("Windows folder", InstallPaths.ProgramDirProblem(P("Windows", "Raval"), system));
+        Assert.Null(InstallPaths.ProgramDirProblem(P("Program Files", "Raval"), system));
+        Assert.Null(InstallPaths.ProgramDirProblem(P("Raval"), system));
+        Assert.Null(InstallPaths.ProgramDirProblem(P("ProgramData", "Raval"), system));
+    }
+
+    [Fact]
     public void Paths_are_normalised()
     {
         var full = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "raval-data"));
@@ -138,6 +153,38 @@ public class SetupOptionsTests
     {
         var o = SetupOptions.Parse(["--dev", "--db-user", "u", "--db-password", "secret-db-password", "--cert", "c.pfx", "--cert-password", "secret-pfx-password"]);
         Assert.DoesNotContain("secret", o.ToString());
+    }
+}
+
+public class UninstallLogTests
+{
+    [Fact]
+    public void The_log_is_where_the_installer_says()
+    {
+        var data = Path.Combine(Path.GetTempPath(), "raval-unlog-" + Guid.NewGuid().ToString("N"));
+        var temp = Path.Combine(Path.GetTempPath(), "raval-temp");
+        try
+        {
+            // the installer names the file in its failure message, so it passes it
+            var given = Path.Combine(temp, "given.log");
+            Assert.Equal(given, UninstallCommand.LogFile(["--data-dir", data, "--log", given, "--purge"], data, purge: true, temp));
+            // --purge deletes the data folder: the log goes to the temporary folder
+            Directory.CreateDirectory(Path.Combine(data, "logs"));
+            Assert.Equal(Path.Combine(temp, "raval-uninstall.log"), UninstallCommand.LogFile(["--purge"], data, purge: true, temp));
+            Assert.Equal(Path.Combine(data, "logs", "uninstall.log"), UninstallCommand.LogFile([], data, purge: false, temp));
+            Directory.Delete(Path.Combine(data, "logs"));
+            Assert.Equal(Path.Combine(temp, "raval-uninstall.log"), UninstallCommand.LogFile([], data, purge: false, temp));
+        }
+        finally { try { Directory.Delete(data, true); } catch { } }
+    }
+
+    [Fact]
+    public void The_uninstallers_failure_message_names_the_log_raval_uninstall_writes()
+    {
+        var iss = File.ReadAllText(Path.Combine(EditionTests.PackagingDir(), "windows", "raval.iss"));
+        Assert.Contains("--log \"' + LogFile + '\"", iss);
+        Assert.Contains("[IntToStr(ResultCode), LogFile]", iss);
+        Assert.DoesNotContain("Data + '\\logs\\uninstall.log']", iss);
     }
 }
 

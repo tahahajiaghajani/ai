@@ -165,7 +165,9 @@ internal static partial class WinServices
         Proc.Run(Sc, ["sidtype", name, "unrestricted"], log, new ProcOptions { Quiet = true, Check = false });
     }
 
-    /// <summary>Restart after 5 s, 15 s and 60 s; the failure count resets after a day; also when the service stops with an error.</summary>
+    /// <summary>Restart after 5 s, 15 s and 60 s; the failure count resets after a day; also when the service stops with an
+    /// error code. RavalDB's pg_ctl reports exit code 0 even when PostgreSQL ends, so its actions only cover pg_ctl itself
+    /// crashing: Raval's <see cref="DatabaseServiceWatch"/> ends Raval as failed instead, and Raval's restart starts RavalDB.</summary>
     public static void SetRecovery(string name, InstallLog log)
     {
         Proc.Run(Sc, ["failure", name, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/60000"], log, new ProcOptions { Quiet = true });

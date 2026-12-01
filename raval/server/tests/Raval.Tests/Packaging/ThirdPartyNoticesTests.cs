@@ -1,0 +1,138 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+
+namespace Raval.Tests.Packaging;
+
+/// <summary>
+/// packaging/scripts/third-party-notices.mjs (the installer build runs it with the win-x64 publish's assets file) on
+/// this build's assets file: every NuGet package compiled into raval.exe gets its licence text and the copyright line
+/// its licence asks to keep. A new package without them fails here, before the Windows build, until
+/// packaging/licenses/notices.json (or a bundled licence text) covers it.
+/// </summary>
+public class ThirdPartyNoticesTests
+{
+    private static string Packaging => EditionTests.PackagingDir();
+    private static string Script => Path.Combine(Packaging, "scripts", "third-party-notices.mjs");
+
+    [Fact]
+    public void Every_package_compiled_into_raval_exe_has_its_licence_and_copyright_in_the_notices()
+    {
+        if (Node() is not { } node) return;
+        var assets = Path.GetFullPath(Path.Combine(Packaging, "..", "server", "src", "Raval.Server", "obj", "project.assets.json"));
+        Assert.True(File.Exists(assets), $"{assets} not found (the server project is restored with the tests)");
+        var outDir = Path.Combine(Path.GetTempPath(), "raval-notices-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var (code, output) = Run(node, [Script, "server", "--assets", assets, "--out", outDir]);
+            Assert.True(code == 0, output);
+            var text = File.ReadAllText(Path.Combine(outDir, "server-packages.txt"));
+            var shipped = ShippedPackages(assets);
+            Assert.True(shipped.Count >= 20, $"only {shipped.Count} packages in {assets}");
+            foreach (var (id, version) in shipped) Assert.Contains($"{id} {version}\r\nLicence: ", text);
+            // the licences a binary redistribution must carry, with their copyright lines
+            Assert.Contains("Copyright (c) 2013, Sebastien Ros", text); // Jint, BSD-2-Clause
+            Assert.Contains("Copyright (c) Adam Simon", text); // Acornima, BSD-3-Clause
+            Assert.Contains("The Npgsql Development Team", text); // PostgreSQL licence
+            Assert.Contains("Redistribution and use in source and binary forms", text);
+            Assert.Contains("Permission is hereby granted, free of charge", text);
+            Assert.Contains("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION", text); // Apache-2.0, once
+            Assert.Contains("Contributions made to the original PDFBox and FontBox projects", text); // inside PdfPig
+            Assert.DoesNotContain("\r\nLicence: ?", text);
+        }
+        finally { try { Directory.Delete(outDir, true); } catch { } }
+    }
+
+    [Fact]
+    public void A_package_whose_licence_needs_a_copyright_line_it_does_not_state_fails_the_notices()
+    {
+        if (Node() is not { } node) return;
+        var dir = Path.Combine(Path.GetTempPath(), "raval-notices-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // a package folder with an MIT package that names no copyright holder
+            var package = Path.Combine(dir, "packages", "nameless", "1.0.0");
+            Directory.CreateDirectory(Path.Combine(package, "lib", "net10.0"));
+            File.WriteAllText(Path.Combine(package, "nameless.nuspec"),
+                "<?xml version=\"1.0\"?><package><metadata><id>Nameless</id><version>1.0.0</version><authors>someone</authors>" +
+                "<license type=\"expression\">MIT</license></metadata></package>");
+            var assets = new JsonObject
+            {
+                ["targets"] = new JsonObject { ["net10.0"] = new JsonObject { ["Nameless/1.0.0"] = new JsonObject { ["type"] = "package", ["runtime"] = new JsonObject { ["lib/net10.0/Nameless.dll"] = new JsonObject() } } } },
+                ["packageFolders"] = new JsonObject { [Path.Combine(dir, "packages") + Path.DirectorySeparatorChar] = new JsonObject() },
+            };
+            var file = Path.Combine(dir, "project.assets.json");
+            File.WriteAllText(file, assets.ToJsonString());
+            var (code, output) = Run(node, [Script, "server", "--assets", file, "--check"]);
+            Assert.Equal(1, code);
+            Assert.Contains("Nameless 1.0.0: its MIT licence asks to keep the copyright notice", output);
+            // a copyright line in the package's metadata is enough
+            File.WriteAllText(Path.Combine(package, "nameless.nuspec"), File.ReadAllText(Path.Combine(package, "nameless.nuspec"))
+                .Replace("</authors>", "</authors><copyright>Copyright (c) 2026 Someone</copyright>"));
+            (code, output) = Run(node, [Script, "server", "--assets", file, "--check"]);
+            Assert.True(code == 0, output);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void Every_web_package_has_its_licence_in_the_notices()
+    {
+        // the web app's packages are installed by npm ci (the web build's step): checked where they are
+        var web = Path.GetFullPath(Path.Combine(Packaging, "..", "web"));
+        if (Node() is not { } node || !Directory.Exists(Path.Combine(web, "node_modules"))) return;
+        var outDir = Path.Combine(Path.GetTempPath(), "raval-notices-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var (code, output) = Run(node, [Script, "web", "--lock", Path.Combine(web, "package-lock.json"), "--out", outDir]);
+            Assert.True(code == 0, output);
+            var text = File.ReadAllText(Path.Combine(outDir, "web-packages.txt"));
+            var packages = JsonNode.Parse(File.ReadAllText(Path.Combine(web, "package-lock.json")))!["packages"]!.AsObject()
+                .Where(p => p.Key.Length > 0 && p.Value!["dev"] is null && p.Value["devOptional"] is null).ToList();
+            Assert.NotEmpty(packages);
+            foreach (var (key, value) in packages)
+                Assert.Contains($"{key[(key.LastIndexOf("node_modules/", StringComparison.Ordinal) + 13)..]} {value!["version"]}\r\nLicence: ", text);
+        }
+        finally { try { Directory.Delete(outDir, true); } catch { } }
+    }
+
+    /// <summary>The packages of the assets file's runtime target whose files are published (not build-only ones).</summary>
+    private static List<(string Id, string Version)> ShippedPackages(string assets)
+    {
+        var targets = JsonNode.Parse(File.ReadAllText(assets))!["targets"]!.AsObject();
+        var target = targets.FirstOrDefault(t => t.Key.EndsWith("/win-x64", StringComparison.Ordinal)).Value ?? targets.First().Value!;
+        var list = new List<(string, string)>();
+        foreach (var (key, entry) in target.AsObject())
+        {
+            if (entry!["type"]?.GetValue<string>() != "package") continue;
+            var files = new[] { "runtime", "native", "runtimeTargets", "resource" }.SelectMany(k => entry[k]?.AsObject().Select(f => f.Key) ?? []);
+            if (!files.Any(f => !f.EndsWith("/_._", StringComparison.Ordinal))) continue;
+            var parts = key.Split('/');
+            list.Add((parts[0], parts[1]));
+        }
+        return list;
+    }
+
+    /// <summary>Node.js (a build prerequisite of the web app and of the notices); the check needs it on CI.</summary>
+    private static string? Node()
+    {
+        var name = OperatingSystem.IsWindows() ? "node.exe" : "node";
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(dir.Trim('"'), name);
+            if (File.Exists(candidate)) return candidate;
+        }
+        Assert.False(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true", "node is not on PATH: the third-party notices cannot be checked");
+        return null;
+    }
+
+    private static (int Code, string Output) Run(string file, string[] args)
+    {
+        var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi)!;
+        var stdout = p.StandardOutput.ReadToEndAsync();
+        var stderr = p.StandardError.ReadToEndAsync();
+        if (!p.WaitForExit(120_000)) { p.Kill(true); throw new TimeoutException("third-party-notices.mjs did not finish within 2 minutes"); }
+        return (p.ExitCode, stdout.Result + stderr.Result);
+    }
+}

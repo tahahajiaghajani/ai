@@ -116,8 +116,8 @@ function Expand-Zip([string]$Zip, [string]$Destination) {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Destination)
 }
 
-function Write-Utf8([string]$Path, [string]$Text) {
-    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding $false))
+function Write-Utf8([string]$Path, [string]$Text, [switch]$Bom) {
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding ([bool]$Bom)))
 }
 
 function Reset-Dir([string]$Path) {

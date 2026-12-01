@@ -5,15 +5,19 @@
 ; initialises PostgreSQL, registers the services RavalDB and Raval, writes raval.json, the certificate and the firewall
 ; rule, applies the migrations and writes <data>\setup-url.txt (the first-run address).
 ;
-; Silent installation (every parameter is optional; an upgrade keeps the previous values):
+; Silent installation (every parameter is optional; an upgrade keeps the installation's values - raval.json - and
+; changes only what a parameter, or the wizard page, gives):
 ;   Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log"
 ;     /DIR="C:\Program Files\Raval"           program folder
-;     /DATADIR="D:\RavalData"                 data folder (default C:\ProgramData\Raval)
-;     /HOST=raval.bank.local                  host name (default: this computer's DNS name)
-;     /HTTPSPORT=443 /HTTPPORT=80 /PGPORT=5432  "auto" (default): the previous ports, else the first free of
+;     /DATADIR="D:\RavalData"                 data folder (default: the installation's, else C:\ProgramData\Raval)
+;     /HOST=raval.bank.local                  host name (default: the installation's, else this computer's DNS name)
+;     /HTTPSPORT=443 /HTTPPORT=80 /PGPORT=5432  "auto" (default): the installation's ports, else the first free of
 ;                                             443, 8443, 9443 ... / 80, 8080, 8081 ... / 5432, 5433 ...; 0 turns HTTP(S) off
-;     /AIPROFILE=auto|laptop|server|off       hardware and AI profile (default auto)
-;     /CERT="C:\certs\raval.pfx" /CERTPASSWORD=...   the bank's certificate (default: a self-signed one)
+;     /AIPROFILE=auto|laptop|server|off       hardware and AI profile (default: the installation's, else auto)
+;     /CERT="C:\certs\raval.pfx"              the bank's certificate (default: a self-signed one); its password comes
+;                                             from the environment variable RAVAL_SETUP_CERT_PASSWORD of the elevated
+;                                             prompt that starts Setup - never from the command line, which Setup
+;                                             writes to its log (/CERTPASSWORD= is refused)
 ;     /COMPONENTS="core,ai,ai\cpu,ai\gpu,models"     default: everything ("models" when a models folder is beside the installer)
 ; Uninstallation: "C:\Program Files\Raval\unins000.exe" /VERYSILENT [/PURGE=1 also deletes the data folder]
 ; Exit codes: 0 done; 1-8 Inno Setup's own; 10 the files were installed but `raval setup` failed (the reason is in
@@ -156,10 +160,10 @@ en.ServerTitle=Server address and ports
 fa.ServerTitle=نشانی سرور و درگاه‌ها
 en.ServerDesc=How will people reach Raval on the network?
 fa.ServerDesc=کاربران با چه نشانی‌ای از طریق شبکه به روال دسترسی خواهند داشت؟
-en.ServerSub=Leave "auto" to keep the current port or to take the first free one (443, 8443 ...; 80, 8080 ...; 5432, 5433 ...). 0 turns HTTP or HTTPS off.
-fa.ServerSub=با «auto» درگاه فعلی حفظ می‌شود یا نخستین درگاه آزاد انتخاب می‌شود (443، 8443 ...؛ 80، 8080 ...؛ 5432، 5433 ...). مقدار 0 ارتباط HTTP یا HTTPS را خاموش می‌کند.
-en.HostPrompt=Host name, e.g. raval.bank.local (empty: this computer's name):
-fa.HostPrompt=نام میزبان، مثلاً raval.bank.local (خالی: نام همین رایانه):
+en.ServerSub=On an upgrade the current values are shown and kept unless you change them. "auto" keeps the current port or takes the first free one (443, 8443 ...; 80, 8080 ...; 5432, 5433 ...). 0 turns HTTP or HTTPS off.
+fa.ServerSub=هنگام به‌روزرسانی مقدارهای فعلی نمایش داده می‌شوند و تا وقتی تغییرشان ندهید حفظ می‌شوند. با «auto» درگاه فعلی حفظ می‌شود یا نخستین درگاه آزاد انتخاب می‌شود (443، 8443 ...؛ 80، 8080 ...؛ 5432، 5433 ...). مقدار 0 ارتباط HTTP یا HTTPS را خاموش می‌کند.
+en.HostPrompt=Host name, e.g. raval.bank.local (empty: the current name; on a first installation this computer's name):
+fa.HostPrompt=نام میزبان، مثلاً raval.bank.local (خالی: نام فعلی؛ در نصب نخست نام همین رایانه):
 en.HttpsPrompt=HTTPS port:
 fa.HttpsPrompt=درگاه HTTPS:
 en.HttpPrompt=HTTP port (only redirects to HTTPS):
@@ -208,6 +212,8 @@ en.DataDirRoot=The data folder cannot be the root of a drive: use a folder such 
 fa.DataDirRoot=پوشهٔ داده‌ها نمی‌تواند ریشهٔ یک درایو باشد؛ پوشه‌ای مانند D:\RavalData انتخاب کنید.
 en.CertNotFound=The certificate file was not found: %1
 fa.CertNotFound=فایل گواهی پیدا نشد: %1
+en.CertPasswordParam=/CERTPASSWORD is not accepted: Setup writes its whole command line to its log (%1), so the password would stay in that file. Delete that log, put the password in the environment variable RAVAL_SETUP_CERT_PASSWORD of the elevated prompt instead, and run Setup again without /CERTPASSWORD.
+fa.CertPasswordParam=پارامتر /CERTPASSWORD پذیرفته نمی‌شود: نصب‌کننده کل خط فرمان را در گزارش خود (%1) می‌نویسد و گذرواژه در آن فایل می‌ماند. آن گزارش را حذف کنید، گذرواژه را در متغیر محیطی RAVAL_SETUP_CERT_PASSWORD همان خط فرمانِ اجراشده با دسترسی مدیر بگذارید و نصب را بدون /CERTPASSWORD دوباره اجرا کنید.
 en.PurgeQuestion=Also delete all of Raval's data (database, attachments, backups and keys in %1)?%n%nChoose "No" to keep the data for a later installation.
 fa.PurgeQuestion=آیا همهٔ داده‌های روال (پایگاه داده، پیوست‌ها، نسخه‌های پشتیبان و کلیدها در %1) نیز حذف شود؟%n%nبرای نگه داشتن داده‌ها برای نصب بعدی، «خیر» را انتخاب کنید.
 en.UninstallFailed=Removing Raval's services did not finish (code %1). Details: %2
@@ -237,6 +243,10 @@ var
   SetupFailed: Boolean;
   LastError: String;
   OpenUrl: String;
+  // what the pages showed first (a parameter, else the installed values): read in InitializeWizard, because Setup
+  // rewrites its own previous data (RegisterPreviousData) during the installation, before ssPostInstall
+  ShownHost, ShownHttps, ShownHttp, ShownPg: String;
+  ShownAi: Integer;
 
 // the child process (raval.exe setup) inherits it: the certificate password never appears on a command line
 function SetEnvironmentVariable(lpName: String; lpValue: String): Integer;
@@ -259,6 +269,27 @@ begin
       Exit;
     end;
   end;
+end;
+
+// a value raval setup recorded under HKLM\{#RegistryKey} (it follows later `raval setup` runs and stays after an
+// uninstallation that kept the data), else Fallback
+function InstalledValue(const Name, Fallback: String): String;
+var
+  V: String;
+begin
+  V := '';
+  if RegQueryStringValue(HKLM, '{#RegistryKey}', Name, V) and (Trim(V) <> '') then
+    Result := Trim(V)
+  else
+    Result := Fallback;
+end;
+
+// a page value goes to raval setup when it was given on the command line, changed on the page, or when the data
+// folder has no raval.json yet (a new installation); otherwise raval.json keeps its value (also what a later
+// `raval setup` changed)
+function Chosen(const Param, Value, Shown: String; NewData: Boolean): Boolean;
+begin
+  Result := NewData or (ParamValue(Param, '') <> '') or (CompareText(Trim(Value), Trim(Shown)) <> 0);
 end;
 
 function ModelsBesideInstaller: Boolean;
@@ -342,34 +373,56 @@ begin
   end;
 end;
 
+// before anything is installed
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  // Setup writes its command line to its log (SetupLogging, /LOG): a password given there stays in that file
+  if ParamValue('CERTPASSWORD', '') <> '' then
+  begin
+    Log('refused: /CERTPASSWORD on the command line');
+    SuppressibleMsgBox(FmtMessage(CustomMessage('CertPasswordParam'), [ExpandConstant('{log}')]), mbCriticalError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
 procedure InitializeWizard;
 begin
   DataDirPage := CreateInputDirPage(wpSelectComponents, CustomMessage('DataTitle'), CustomMessage('DataDesc'), CustomMessage('DataSub'), False, '');
   DataDirPage.Add('');
-  DataDirPage.Values[0] := ParamValue('DATADIR', GetPreviousData('DataDir', ExpandConstant('{commonappdata}\{#AppName}')));
+  // raval setup's record first: it names the folder after an uninstallation that kept the data (Setup's own previous
+  // data went with its uninstall key) and after `raval setup --data-dir` moved the installation
+  DataDirPage.Values[0] := ParamValue('DATADIR', InstalledValue('DataDir', GetPreviousData('DataDir', ExpandConstant('{commonappdata}\{#AppName}'))));
 
   ServerPage := CreateInputQueryPage(DataDirPage.ID, CustomMessage('ServerTitle'), CustomMessage('ServerDesc'), CustomMessage('ServerSub'));
   ServerPage.Add(CustomMessage('HostPrompt'), False);
   ServerPage.Add(CustomMessage('HttpsPrompt'), False);
   ServerPage.Add(CustomMessage('HttpPrompt'), False);
   ServerPage.Add(CustomMessage('PgPrompt'), False);
-  ServerPage.Values[0] := ParamValue('HOST', GetPreviousData('Host', ''));
-  ServerPage.Values[1] := ParamValue('HTTPSPORT', GetPreviousData('HttpsPort', 'auto'));
-  ServerPage.Values[2] := ParamValue('HTTPPORT', GetPreviousData('HttpPort', 'auto'));
-  ServerPage.Values[3] := ParamValue('PGPORT', GetPreviousData('PgPort', 'auto'));
+  // an upgrade or reinstallation shows the installed values (raval setup's record), else this installer's previous data
+  ServerPage.Values[0] := ParamValue('HOST', InstalledValue('Host', GetPreviousData('Host', '')));
+  ServerPage.Values[1] := ParamValue('HTTPSPORT', InstalledValue('HttpsPort', GetPreviousData('HttpsPort', 'auto')));
+  ServerPage.Values[2] := ParamValue('HTTPPORT', InstalledValue('HttpPort', GetPreviousData('HttpPort', 'auto')));
+  ServerPage.Values[3] := ParamValue('PGPORT', InstalledValue('PgPort', GetPreviousData('PgPort', 'auto')));
+  ShownHost := ServerPage.Values[0];
+  ShownHttps := ServerPage.Values[1];
+  ShownHttp := ServerPage.Values[2];
+  ShownPg := ServerPage.Values[3];
 
   CertPage := CreateInputQueryPage(ServerPage.ID, CustomMessage('CertTitle'), CustomMessage('CertDesc'), CustomMessage('CertSub'));
   CertPage.Add(CustomMessage('CertFilePrompt'), False);
   CertPage.Add(CustomMessage('CertPasswordPrompt'), True);
   CertPage.Values[0] := ParamValue('CERT', '');
-  CertPage.Values[1] := ParamValue('CERTPASSWORD', '');
+  // typed here, or RAVAL_SETUP_CERT_PASSWORD in Setup's environment (raval.exe inherits it): never a parameter
+  CertPage.Values[1] := '';
 
   AiPage := CreateInputOptionPage(CertPage.ID, CustomMessage('AiTitle'), CustomMessage('AiDesc'), CustomMessage('AiSub'), True, False);
   AiPage.Add(CustomMessage('AiAuto'));
   AiPage.Add(CustomMessage('AiLaptop'));
   AiPage.Add(CustomMessage('AiServer'));
   AiPage.Add(CustomMessage('AiOff'));
-  AiPage.SelectedValueIndex := AiProfileIndex(ParamValue('AIPROFILE', GetPreviousData('AiProfile', 'auto')));
+  AiPage.SelectedValueIndex := AiProfileIndex(ParamValue('AIPROFILE', InstalledValue('AiProfile', GetPreviousData('AiProfile', 'auto'))));
+  ShownAi := AiPage.SelectedValueIndex;
 end;
 
 // also called on silent installations (the "clicks" Setup simulates): a False return stops them
@@ -492,22 +545,33 @@ begin
     LastError := Copy(S, P + 8, Length(S));
 end;
 
+// --https-port and the like: the page's value when chosen, else auto (raval.json's port, while it is free)
+function PortParam(const Option, Param, Value, Shown: String; NewData: Boolean): String;
+begin
+  if Chosen(Param, Value, Shown, NewData) then
+    Result := ' ' + Option + ' ' + PortOrAuto(Value)
+  else
+    Result := ' ' + Option + ' auto';
+end;
+
 procedure RunRavalSetup;
 var
-  Params, CertFile, PreviousAi: String;
+  Params, CertFile: String;
+  NewData: Boolean;
   ResultCode: Integer;
   Url: AnsiString;
 begin
+  // an upgrade or a reinstallation on kept data: raval.json keeps what this run does not change (Chosen)
+  NewData := not FileExists(DataDir + '\raval.json');
   Params := 'setup --silent --install-dir "' + RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '"' +
     ' --data-dir "' + DataDir + '"' +
-    ' --https-port ' + PortOrAuto(ServerPage.Values[1]) +
-    ' --http-port ' + PortOrAuto(ServerPage.Values[2]) +
-    ' --pg-port ' + PortOrAuto(ServerPage.Values[3]);
-  if Trim(ServerPage.Values[0]) <> '' then
+    PortParam('--https-port', 'HTTPSPORT', ServerPage.Values[1], ShownHttps, NewData) +
+    PortParam('--http-port', 'HTTPPORT', ServerPage.Values[2], ShownHttp, NewData) +
+    PortParam('--pg-port', 'PGPORT', ServerPage.Values[3], ShownPg, NewData);
+  if (Trim(ServerPage.Values[0]) <> '') and Chosen('HOST', ServerPage.Values[0], ShownHost, NewData) then
     Params := Params + ' --host ' + Trim(ServerPage.Values[0]);
-  // the profile is passed when chosen (first installation, a changed choice, /AIPROFILE): an upgrade keeps raval.json's
-  PreviousAi := GetPreviousData('AiProfile', '');
-  if (PreviousAi = '') or (CompareText(PreviousAi, AiProfileName(AiPage.SelectedValueIndex)) <> 0) or (ParamValue('AIPROFILE', '') <> '') then
+  // the profile likewise: a new installation, /AIPROFILE, or a choice changed on the page
+  if NewData or (ParamValue('AIPROFILE', '') <> '') or (AiPage.SelectedValueIndex <> ShownAi) then
     case AiPage.SelectedValueIndex of
       1: Params := Params + ' --profile laptop --ai auto';
       3: Params := Params + ' --ai off';
@@ -520,7 +584,9 @@ begin
   if CertFile <> '' then
   begin
     Params := Params + ' --cert "' + CertFile + '"';
-    SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', CertPage.Values[1]);
+    // typed on the page; otherwise raval.exe inherits RAVAL_SETUP_CERT_PASSWORD from Setup's own environment
+    if CertPage.Values[1] <> '' then
+      SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', CertPage.Values[1]);
   end;
 
   WizardForm.StatusLabel.Caption := CustomMessage('Configuring');
@@ -538,7 +604,8 @@ begin
     LastError := GetExceptionMessage;
     ResultCode := -1;
   end;
-  SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', '');
+  if CertPage.Values[1] <> '' then
+    SetEnvironmentVariable('RAVAL_SETUP_CERT_PASSWORD', '');
   WizardForm.ProgressGauge.Style := npbstNormal;
 
   if ResultCode <> 0 then
@@ -584,29 +651,53 @@ begin
     Result := 0;
 end;
 
+// a value this installer's RegisterPreviousData stored in its uninstall key, which is still there at usUninstall
+// (GetPreviousData belongs to Setup)
+function PreviousSetupValue(const Name: String): String;
+var
+  V: String;
+begin
+  V := '';
+  if RegQueryStringValue(HKLM, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1'), 'Inno Setup CodeFile: ' + Name, V) then
+    Result := Trim(V)
+  else
+    Result := '';
+end;
+
 // before the files are removed: services, firewall rule, PATH; the data folder only when asked (/PURGE=1 when silent)
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
-  Params, Data: String;
+  Params, Data, LogFile, TempDir: String;
   Purge: Boolean;
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
-  Data := '';
-  if not RegQueryStringValue(HKLM, '{#RegistryKey}', 'DataDir', Data) or (Data = '') then
+  // raval setup records the folder as soon as it has prepared it; a setup that failed before still had the folder
+  // the wizard chose (Setup's previous data)
+  Data := InstalledValue('DataDir', PreviousSetupValue('DataDir'));
+  if Data = '' then
     Data := ExpandConstant('{commonappdata}\{#AppName}');
   if UninstallSilent then
     Purge := ParamValue('PURGE', '0') = '1'
   else
     Purge := MsgBox(FmtMessage(CustomMessage('PurgeQuestion'), [Data]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-  Params := 'uninstall --data-dir "' + Data + '"';
+  // the log this run writes, named in the failure message: with the data while it stays, else in the temporary folder
+  // (a purge deletes the data folder)
+  TempDir := GetEnv('TEMP');
+  if TempDir = '' then
+    TempDir := ExpandConstant('{win}\Temp');
+  if Purge or not DirExists(Data + '\logs') then
+    LogFile := AddBackslash(TempDir) + 'raval-uninstall.log'
+  else
+    LogFile := Data + '\logs\uninstall.log';
+  Params := 'uninstall --data-dir "' + Data + '" --log "' + LogFile + '"';
   if Purge then
     Params := Params + ' --purge --yes';
   if not Exec(ExpandConstant('{app}\raval.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    Log('raval uninstall returned ' + IntToStr(ResultCode));
+    Log('raval uninstall returned ' + IntToStr(ResultCode) + ', log ' + LogFile);
     if not UninstallSilent then
-      MsgBox(FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode), Data + '\logs\uninstall.log']), mbError, MB_OK);
+      MsgBox(FmtMessage(CustomMessage('UninstallFailed'), [IntToStr(ResultCode), LogFile]), mbError, MB_OK);
   end;
 end;
