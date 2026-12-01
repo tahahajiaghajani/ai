@@ -1,6 +1,6 @@
 // The board (Kanban) layout: columns by a field with counts and WIP limits, swimlanes, cards moved by drag and drop
 // (HTML5) or from the keyboard (Alt+← / Alt+→, or the card's «انتقال به» menu). Server: RecordQuery.Grouped, RecordPatch.
-import { Fragment, useEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
+import { Fragment, useLayoutEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Dropdown, Empty, Spin, Tag, Tooltip } from "antd";
 import { MoreOutlined } from "@ant-design/icons";
@@ -39,7 +39,7 @@ export function BoardView({ formId, query, options, fields, onOpen }: {
   });
   // the board as shown: the server's groups, the next pages of columns and moves not yet answered
   const [groups, setGroups] = useState<GroupData[]>([]);
-  useEffect(() => { if (list.data) setGroups(list.data.groups); }, [list.data]);
+  useLayoutEffect(() => { if (list.data) setGroups(list.data.groups); }, [list.data]);
   const [drag, setDrag] = useState<{ card: LayoutRecord; from: Cell } | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);

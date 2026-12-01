@@ -1,7 +1,7 @@
 // The calendar layout: Jalali month and week grids (Saturday first, Tehran time) with records on the days they cover;
 // a record moves to another day by drag and drop, or from the keyboard (Alt + arrows: a day, or a week up and down).
 // Server: RecordQuery.Windowed (the window of the grid), RecordPatch.
-import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Popover, Segmented, Space, Spin, Typography } from "antd";
 import { LeftOutlined, RightOutlined } from "@ant-design/icons";
@@ -53,7 +53,7 @@ export function CalendarView({ formId, query, options, fields, onOpen }: {
     placeholderData: (prev) => prev,
   });
   const [items, setItems] = useState<LayoutRecord[]>([]);
-  useEffect(() => { if (list.data) setItems(list.data.items); }, [list.data]);
+  useLayoutEffect(() => { if (list.data) setItems(list.data.items); }, [list.data]);
   const byDay = useMemo(() => {
     const placed = items.map((record) => ({ record, span: spanOf(record, start, end, fieldMap) })).filter((x): x is { record: LayoutRecord; span: Span } => !!x.span);
     return placeOnDays(placed, from, to);

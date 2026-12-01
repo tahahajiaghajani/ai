@@ -1,7 +1,7 @@
 // The timeline layout: a Gantt-like strip over Jalali weeks and months (zoom week / month / season), rows grouped by a
 // field, a line at now (Tehran time); bars are dragged whole or by an end (pointer events), or moved from the keyboard
 // (Alt + ← / →: a day; with Shift, the end only). Server: RecordQuery.Windowed, RecordPatch.
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Empty, Segmented, Space, Spin, Typography } from "antd";
 import { LeftOutlined, RightOutlined } from "@ant-design/icons";
@@ -40,7 +40,7 @@ export function TimelineView({ formId, query, options, fields, onOpen }: {
     placeholderData: (prev) => prev,
   });
   const [items, setItems] = useState<LayoutRecord[]>([]);
-  useEffect(() => { if (list.data) setItems(list.data.items); }, [list.data]);
+  useLayoutEffect(() => { if (list.data) setItems(list.data.items); }, [list.data]);
 
   // rows grouped by a field (its values as the person reads them), «بدون مقدار» last
   const sections = useMemo(() => {
