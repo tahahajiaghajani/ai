@@ -236,6 +236,30 @@ public class AiApiTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task LlamaServerArgumentsAreCheckedOnSave()
+    {
+        var (_, admin) = await People();
+        var settings = (await admin.GetJson("/api/admin/settings/ai")).AsObject();
+        settings["extraArgs"] = new JsonArray("--host", "0.0.0.0", "--api-key", "k", "--path", "C:\\");
+        var refused = await admin.PutAsJsonAsync("/api/admin/settings/ai", settings);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        Assert.Contains("--host", JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["errors"]!["extraArgs"]![0]!.GetValue<string>());
+        settings["extraArgs"] = new JsonArray("--jinja", "-fa", "on");
+        await admin.PutJson("/api/admin/settings/ai", settings);
+        Assert.Equal(["--jinja", "-fa", "on"], (await admin.GetJson("/api/admin/settings/ai"))["extraArgs"]!.AsArray().Select(a => a!.GetValue<string>()));
+        settings["extraArgs"] = new JsonArray();
+        await admin.PutJson("/api/admin/settings/ai", settings);
+
+        GgufFiles.Write(Path.Combine(app.Options.ModelsDir, "args-model.gguf"), "qwen3", layers: 4, ctx: 4096, padding: 1024);
+        var import = await admin.PostAsJsonAsync("/api/ai/admin/models/import", new { file = "args-model.gguf", role = "chat", args = new[] { "-mu", "http://lan-host/x" } });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, import.StatusCode);
+        await admin.PostJson("/api/ai/admin/models/import", new { file = "args-model.gguf", role = "chat", args = new[] { "--jinja" } });
+        var edit = await admin.PutAsJsonAsync("/api/ai/admin/models/args-model", new { args = new[] { "--log-file", "C:\\raval\\wwwroot\\x.js" } });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, edit.StatusCode);
+        (await admin.DeleteAsync("/api/ai/admin/models/args-model?deleteFile=true")).EnsureSuccessStatusCode();
+    }
+
+    [DbFact]
     public async Task QueueSnapshotAndUsageReport()
     {
         var (user, admin) = await People();

@@ -1,4 +1,6 @@
+using System.Globalization;
 using Raval.Core.Access;
+using Raval.Core.Http;
 using Raval.Core.Settings;
 
 namespace Raval.Modules.Ai;
@@ -9,8 +11,11 @@ namespace Raval.Modules.Ai;
 /// Prompt overrides live in ai.prompts (<see cref="AiPrompts"/>). Zero means "from the hardware profile".
 /// </summary>
 [SettingsSection("ai", Perm.ManageAi)]
-public sealed class AiSettings
+public sealed class AiSettings : IValidatedSettings
 {
+    /// <summary>Checked when an administrator saves the section (stored values are filtered again at launch).</summary>
+    public void Validate() => LlamaServerArgs.Validate(ExtraArgs, "extraArgs");
+
     /// <summary>Master switch: off = every feature takes its non-AI path.</summary>
     public bool Enabled { get; set; } = true;
 
@@ -131,4 +136,102 @@ public sealed class AiSettings
         ("reports.narrative", "روایت و پیشنهاد گزارش‌ها"),
         ("reports.insights", "پیشنهادهای بهبود از بینش‌ها"),
     ];
+}
+
+/// <summary>
+/// Extra llama-server arguments (settings <see cref="AiSettings.ExtraArgs"/>, a model's own args) are limited to an
+/// allow-list of tuning options. The bundled runtime must stay on 127.0.0.1 behind its random API key and keep the
+/// model, alias, context and slots Raval planned; options that bind other addresses, add keys, read, write or fetch
+/// files or reach other hosts would run with the service account's rights (--host, --api-key, --path, --log-file,
+/// -mu, -hf, --rpc, --chat-template-file …) and are refused on save and dropped at launch.
+/// </summary>
+public static class LlamaServerArgs
+{
+    /// <summary>Allowed option → whether it takes a value (llama.cpp takes the next argument as the value).</summary>
+    private static readonly Dictionary<string, bool> Allowed = Build(
+        flags:
+        [
+            "--jinja", "--no-jinja", "--mlock", "--no-mmap", "-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--metrics",
+            "--slots", "--no-slots", "--no-webui", "--swa-full", "-kvu", "--kv-unified", "-nkvo", "--no-kv-offload", "-cmoe", "--cpu-moe",
+            "--context-shift", "--no-context-shift", "--no-warmup", "--check-tensors", "--no-op-offload", "-sp", "--special", "--ignore-eos",
+        ],
+        withValue:
+        [
+            // memory, devices and threads
+            "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "-b", "--batch-size", "-ub", "--ubatch-size", "-t", "--threads",
+            "-tb", "--threads-batch", "-ngl", "--gpu-layers", "--n-gpu-layers", "-sm", "--split-mode", "-ts", "--tensor-split",
+            "-mg", "--main-gpu", "-dev", "--device", "-ot", "--override-tensor", "-ncmoe", "--n-cpu-moe", "--numa", "--prio", "--poll",
+            "-C", "--cpu-mask", "-Cr", "--cpu-range", "--cpu-strict", "-dt", "--defrag-thold", "-cram", "--cache-ram", "--cache-reuse",
+            "-sps", "--slot-prompt-similarity", "--keep", "-to", "--timeout", "--threads-http",
+            // sampling defaults
+            "--temp", "--top-k", "--top-p", "--min-p", "--top-nsigma", "--typical", "--xtc-probability", "--xtc-threshold",
+            "--repeat-last-n", "--repeat-penalty", "--presence-penalty", "--frequency-penalty", "--dry-multiplier", "--dry-base",
+            "--dry-allowed-length", "--dry-penalty-last-n", "--dynatemp-range", "--dynatemp-exp", "--mirostat", "--mirostat-lr",
+            "--mirostat-ent", "-s", "--seed", "--samplers", "--sampling-seq", "-n", "--n-predict", "--predict",
+            // chat template and reasoning (templates inline or built in, never from a file)
+            "--reasoning-format", "--reasoning-budget", "--chat-template", "--chat-template-kwargs",
+            // rope and pooling
+            "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor",
+            "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast", "--pooling", "--attention",
+        ]);
+
+    /// <summary>Flash attention takes on|off|auto in current builds and nothing in older ones.</summary>
+    private static readonly HashSet<string> FlashAttention = new(["-fa", "--flash-attn"], StringComparer.Ordinal);
+    private static readonly HashSet<string> FlashAttentionValues = new(["on", "off", "auto", "true", "false", "1", "0", "enabled", "disabled"], StringComparer.OrdinalIgnoreCase);
+
+    private static Dictionary<string, bool> Build(string[] flags, string[] withValue)
+    {
+        var d = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var f in flags) d[f] = false;
+        foreach (var f in withValue) d[f] = true;
+        return d;
+    }
+
+    /// <summary>llama.cpp reads "--a_b" as "--a-b".</summary>
+    private static string Canonical(string arg) => arg.StartsWith("--", StringComparison.Ordinal) ? arg.Replace('_', '-') : arg;
+
+    /// <summary>A value may not look like an option (a negative number may): what llama.cpp would read as an option
+    /// is judged as one.</summary>
+    private static bool IsValue(string arg) =>
+        !arg.StartsWith('-') || double.TryParse(arg, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+
+    /// <summary>The arguments that may be passed and the ones that may not (a value is only ever passed right after the
+    /// allowed option it belongs to; the value of a refused option is refused with it).</summary>
+    public static (List<string> Allowed, List<string> Rejected) Split(IEnumerable<string?>? args)
+    {
+        var allowed = new List<string>();
+        var rejected = new List<string>();
+        var list = (args ?? []).Select(a => a?.Trim() ?? "").Where(a => a.Length > 0).ToList();
+        for (var i = 0; i < list.Count; i++)
+        {
+            var arg = list[i];
+            var name = Canonical(arg);
+            var next = i + 1 < list.Count ? list[i + 1] : null;
+            if (FlashAttention.Contains(name))
+            {
+                allowed.Add(arg);
+                if (next is not null && FlashAttentionValues.Contains(next)) allowed.Add(list[++i]);
+                continue;
+            }
+            if (!Allowed.TryGetValue(name, out var takesValue))
+            {
+                rejected.Add(arg);
+                continue;
+            }
+            allowed.Add(arg);
+            if (takesValue && next is not null && IsValue(next)) allowed.Add(list[++i]);
+        }
+        return (allowed, rejected);
+    }
+
+    /// <summary>Refuses arguments outside the allow-list (settings and model entries, on save).</summary>
+    public static void Validate(IEnumerable<string?>? args, string field)
+    {
+        var (_, rejected) = Split(args);
+        if (rejected.Count == 0) return;
+        throw ApiException.Validation(new Dictionary<string, string[]>
+        {
+            [field] = [$"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند."],
+        });
+    }
 }

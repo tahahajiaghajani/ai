@@ -479,6 +479,7 @@ public sealed partial class ModelRegistry
         if (_manifest.Models.Any(m => Same(m.File, file))) throw ApiException.Conflict("این فایل قبلاً ثبت شده است.");
         var role = import.Role ?? GuessRole(file, info);
         if (!ModelRoles.Valid(role)) throw ApiException.Validation(new Dictionary<string, string[]> { ["role"] = ["نقش باید chat، chatLarge، embed یا rerank باشد."] });
+        LlamaServerArgs.Validate(import.Args, "args");
         if (role is ModelRoles.Chat or ModelRoles.ChatLarge && info.IsEncoder)
             throw ApiException.BadRequest("این مدل یک مدل embedding/rerank است و برای گفتگو به کار نمی‌رود.");
         var name = string.IsNullOrWhiteSpace(import.Name) ? SuggestName(file) : import.Name.Trim().ToLowerInvariant();
@@ -533,7 +534,11 @@ public sealed partial class ModelRegistry
         if (patch.Licence is not null) m.Licence = patch.Licence.Trim().Length == 0 ? null : patch.Licence.Trim();
         if (patch.Tier is not null) m.Tier = ModelTiers.All.Contains(patch.Tier) ? patch.Tier : m.Tier;
         if (patch.Ctx is not null) m.Ctx = patch.Ctx > 0 ? patch.Ctx : null;
-        if (patch.Args is not null) m.Args = patch.Args.Count > 0 ? patch.Args : null;
+        if (patch.Args is not null)
+        {
+            LlamaServerArgs.Validate(patch.Args, "args");
+            m.Args = patch.Args.Count > 0 ? patch.Args : null;
+        }
         return Clone(m);
     }, ct);
 
