@@ -231,28 +231,12 @@ public static class FormEndpoints
             return Results.Ok(await query.Suggest(who, form, field, q, scope == "mine" ? "mine" : "all", limit ?? 8, ct));
         });
 
-        // server-side check of data without saving (same pipeline as saving, rolled back)
-        g.MapPost("/{id:guid}/validate", async (Guid id, ValidateRequest req, UserContext who, FormStore forms, RecordStore records, Db db, CancellationToken ct) =>
+        // server-side check of data without saving (same pipeline as saving, nothing written; data as the person may read it)
+        g.MapPost("/{id:guid}/validate", async (Guid id, ValidateRequest req, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            await using var c = await db.OpenAsync(ct);
-            await using var tx = await c.BeginTransactionAsync(ct);
-            try
-            {
-                var version = req.RecordId is { } rid
-                    ? await c.ExecuteScalarAsync<int>(tx.Cmd("select form_version from forms.records where id = @rid and form_id = @id", new { rid, id }, ct))
-                    : form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
-                var r = await records.Save(tx, who, id, version, req.RecordId, req.Data ?? new JsonObject(), new RecordSaveOptions(Status: req.Status ?? "submitted"), ct);
-                return Results.Ok(new { valid = true, errors = new Dictionary<string, string[]>(), data = r.Data });
-            }
-            catch (ApiException e) when (e.Errors is not null)
-            {
-                return Results.Ok(new { valid = false, errors = e.Errors, data = (JsonObject?)null });
-            }
-            finally
-            {
-                await tx.RollbackAsync(CancellationToken.None);
-            }
+            var (errors, data) = await records.Check(who, form, req.RecordId, req.Data ?? new JsonObject(), req.Status, ct);
+            return Results.Ok(new { valid = errors.Count == 0, errors, data });
         });
     }
 

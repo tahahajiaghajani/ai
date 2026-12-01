@@ -107,8 +107,18 @@ public sealed class RecordStore(
             .Select(f => new FormField(f.Key, f.Label, f.Type, f.Sensitive, f.IsMultiple, (f.Options ?? []).Select(o => (o.Value, o.Label)).ToList()))
             .ToList();
 
-    public async Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
-        RecordSaveOptions options, CancellationToken ct = default)
+    public Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
+        RecordSaveOptions options, CancellationToken ct = default) =>
+        SaveCore(tx, who, formId, version, recordId, data, options, SaveMode.Write, ct);
+
+    /// <summary>How <see cref="SaveCore"/> runs. <c>Write</c> saves. <c>DryRun</c> (import previews, rolled back by the
+    /// caller) writes the row so later rows see it in unique checks, but takes no number (the numbering counter is not
+    /// locked) and writes no files, history or audit. <c>Check</c> writes nothing and returns the data masked and
+    /// trimmed for the person, like the record page.</summary>
+    internal enum SaveMode { Write, DryRun, Check }
+
+    internal async Task<RecordSaveResult> SaveCore(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
+        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default)
     {
         var c = tx.Connection!;
         var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
@@ -180,14 +190,22 @@ public sealed class RecordStore(
         await ResolveReferences(tx, who, trusted, schema, final, existing?.Id, changedKeys, errors, ct);
         if (status != "draft")
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
-        if (errors.Count == 0 && status != "draft") await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct);
+        // a check does not answer for sensitive values the person may not read (no silent oracle on them)
+        if (errors.Count == 0 && status != "draft")
+            await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive);
         if (errors.Count > 0) throw ApiException.Validation(errors);
 
         // ---- number, title, search
         string? number = existing?.Number;
-        if (number is null && status != "draft") number = await NextNumber(tx, form, ct);
+        if (number is null && status != "draft" && mode == SaveMode.Write) number = await NextNumber(tx, form, ct);
         if (number is not null)
             foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) final[f.Key] = number;
+        if (mode == SaveMode.Check)
+        {
+            var current = (await forms.Current(form, ct)).Parsed;
+            var shown = RecordSecurity.ForReader(final, schema, current, canViewSensitive, fieldAccess, []);
+            return new RecordSaveResult(existing?.Id ?? Guid.Empty, number, existing?.Version ?? 0, shown);
+        }
         var title = ValueText.Title(schema.Settings.TitleTemplate, schema, final, number);
         var search = ValueText.Search(schema, final, number, title);
 
@@ -215,6 +233,7 @@ public sealed class RecordStore(
                 where id = @id returning version
                 """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId }, ct));
         }
+        if (mode == SaveMode.DryRun) return new RecordSaveResult(id, number, newVersion, final);
         await SyncFiles(tx, id, schema, final, ct);
 
         // ---- history and audit
@@ -302,9 +321,9 @@ public sealed class RecordStore(
     };
 
     private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
-        Dictionary<string, string[]> errors, CancellationToken ct)
+        Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false)
     {
-        foreach (var f in schema.Fields.Where(f => f.Unique))
+        foreach (var f in schema.Fields.Where(f => f.Unique && !(skipSensitive && f.Sensitive)))
         {
             var text = KeyText(f, data[f.Key]);
             if (string.IsNullOrWhiteSpace(text)) continue;
@@ -567,6 +586,36 @@ public sealed class RecordStore(
         var next = input.Status ?? row.Status;
         if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
         return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+    }
+
+    /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
+    /// and the data returned as the person may read it (masked, hidden fields removed). Errors are per field.</summary>
+    public async Task<(IDictionary<string, string[]> Errors, JsonObject? Data)> Check(UserContext who, FormRow form, Guid? recordId, JsonObject data,
+        string? status, CancellationToken ct = default)
+    {
+        who.Require();
+        int version;
+        if (recordId is { } rid)
+        {
+            var (row, _, _) = await Readable(who, form, rid, ct: ct);
+            version = row.FormVersion;
+        }
+        else version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
+        await using var c = await db.OpenAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(ct);
+        try
+        {
+            var r = await SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct);
+            return (new Dictionary<string, string[]>(), r.Data);
+        }
+        catch (ApiException e) when (e.Errors is not null)
+        {
+            return (e.Errors, null);
+        }
+        finally
+        {
+            await tx.RollbackAsync(CancellationToken.None);
+        }
     }
 
     public async Task Delete(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
