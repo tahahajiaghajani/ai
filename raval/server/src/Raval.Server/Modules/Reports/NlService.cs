@@ -206,7 +206,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
     public static JsonObject Schema(IReadOnlyList<DatasetDef> datasets)
     {
         var fields = datasets.SelectMany(d => d.Fields.Where(f => !f.Sensitive)).Select(f => f.Key).Distinct().ToList();
-        var dates = datasets.SelectMany(d => d.Fields.Where(f => f.IsTime)).Select(f => f.Key).Distinct().ToList();
+        var dates = datasets.SelectMany(d => d.Fields.Where(f => f.IsTime && !f.Sensitive)).Select(f => f.Key).Distinct().ToList();
         JsonObject Obj(JsonObject props, params string[] required) => new()
         {
             ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()),
@@ -293,7 +293,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             filters.Add(new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value });
         }
         if (filters.Count > 0) spec.Filters = new JsonObject { ["all"] = filters };
-        var tf = o.Str("timeField") is { } tfk && tfk != "none" && ds.Field(tfk) is { IsTime: true } tff ? tff.Key : null;
+        var tf = o.Str("timeField") is { } tfk && tfk != "none" && F(tfk) is { IsTime: true } tff ? tff.Key : null;
         TimeRangeSpec? tr = null;
         if (o["jalaliYear"] is JsonValue jyv && jyv.TryGetValue<int>(out var jy))
             tr = new TimeRangeSpec { JalaliYear = jy, JalaliMonth = o["jalaliMonth"] is JsonValue jmv && jmv.TryGetValue<int>(out var jm) ? jm : null };

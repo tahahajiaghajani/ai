@@ -176,6 +176,8 @@ public static class QueryCompiler
             if (d.Bucket is not null)
             {
                 if (!f.IsTime) e.Add($"تفکیک زمانی فقط برای فیلدهای تاریخ است («{f.Label}»).");
+                // a day, month or year of a masked date is (part of) its value
+                else if (Masked(f, scope)) e.Add($"«{f.Label}» محرمانه است؛ تفکیک زمانی آن ممکن نیست.");
                 else if (!Buckets.All.Contains(d.Bucket)) e.Add($"تفکیک زمانی «{d.Bucket}» شناخته نیست.");
             }
             else if (!raw && !f.Dimension && !f.IsTime) e.Add($"«{f.Label}» برای گروه‌بندی مناسب نیست؛ آن را سنجه کنید.");
@@ -210,6 +212,8 @@ public static class QueryCompiler
             var key = tr.Field ?? ds.DefaultTime;
             var f = ds.Field(key);
             if (f is null || !f.IsTime) e.Add("فیلد بازهٔ زمانی باید یک فیلد تاریخ باشد.");
+            // a range on a masked date narrows its value down (bisecting it record by record)
+            else if (Masked(f, scope)) e.Add($"«{f.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
             if (tr.Preset is not null && !Periods.Presets.Contains(tr.Preset)) e.Add($"بازهٔ زمانی «{tr.Preset}» شناخته نیست.");
             if (tr.Unit is not null && tr.Unit is not ("day" or "week" or "month" or "year")) e.Add($"واحد زمانی «{tr.Unit}» شناخته نیست.");
         }
@@ -262,12 +266,14 @@ public static class QueryCompiler
     public static string DimensionLabel(FieldDef f, DimensionSpec d) =>
         d.Label ?? (d.Bucket is null ? f.Label : $"{f.Label} ({Buckets.Name(d.Bucket)})");
 
-    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m)
+    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m, bool masked = false)
     {
         if (!string.IsNullOrWhiteSpace(m.Label)) return m.Label!;
         if (f is null) return $"تعداد {ds.Noun}";
         return m.Agg switch
         {
+            // a masked yes/no or multi-valued field is counted where it has a value, not where it says «yes»
+            "count" when masked && f.Type is FieldType.Bool or FieldType.Multi => $"تعداد مقدارهای ثبت‌شدهٔ {f.Label}",
             "count" => f.Type == FieldType.Bool ? $"تعداد «{f.Label}»" : $"تعداد {f.Label}",
             "count_distinct" => $"تعداد یکتای {f.Label}",
             "sum" => f.Type == FieldType.Bool ? $"تعداد «{f.Label}»" : $"مجموع {f.Label}",
@@ -290,12 +296,14 @@ public static class QueryCompiler
         _ => f.Format ?? "decimal",
     };
 
-    private static string MeasureSql(FieldDef? f, string agg)
+    private static string MeasureSql(FieldDef? f, string agg, bool masked)
     {
         if (f is null) return "count(*)";
         var x = f.Type == FieldType.Bool && agg is "sum" or "avg" ? $"({f.Sql})::int" : f.Sql;
         return agg switch
         {
+            // counting a masked flag where it is «yes» would be its value, record by record: count where it is filled
+            "count" when f.Type == FieldType.Bool && masked => $"count({f.Sql})",
             "count" when f.Type == FieldType.Bool => $"count(*) filter (where {f.Sql})",
             "count" when f.Type == FieldType.Multi => $"count(*) filter (where cardinality({f.Sql}) > 0)",
             "count" => $"count({x})",
@@ -336,25 +344,28 @@ public static class QueryCompiler
                 expr = $"mv{i}.v";
             }
             else expr = f.Sql;
-            if (d.Bucket is { } b) expr = Buckets.Sql(b, expr);
-            else if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            // masking wins over a time bucket: a bucket of a masked date would be its value
+            var bucket = masked ? null : d.Bucket;
+            if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             select.Add($"{expr} as d{i}");
-            var type = d.Bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
+            var type = bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
             cols.Add(new ResultColumn
             {
-                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = masked ? "text" : type, Field = f.Key, Bucket = d.Bucket,
-                Format = d.Bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = d.Bucket is null ? f.Unit : null, Masked = masked, Def = f,
+                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = masked ? "text" : type, Field = f.Key, Bucket = bucket,
+                Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = masked, Def = f,
             });
         }
         for (var j = 0; j < spec.Measures.Count; j++)
         {
             var m = spec.Measures[j];
             var f = ds.Field(m.Field);
-            select.Add($"{MeasureSql(f, m.Agg)} as m{j}");
+            var masked = f is not null && Masked(f, scope);
+            select.Add($"{MeasureSql(f, m.Agg, masked)} as m{j}");
             var format = MeasureFormat(f, m.Agg);
             cols.Add(new ResultColumn
             {
-                Key = $"m{j}", Label = MeasureLabel(ds, f, m), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
+                Key = $"m{j}", Label = MeasureLabel(ds, f, m, masked), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
                 Format = format, Unit = m.Agg is "count" or "count_distinct" || f?.Type == FieldType.Bool ? null : f?.Unit, Def = f,
             });
         }
@@ -370,6 +381,7 @@ public static class QueryCompiler
         if (period is not null)
         {
             var tf = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
+            if (Masked(tf, scope)) throw ApiException.BadRequest($"«{tf.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
             where.Add($"({tf.Sql}) >= {ps.Add(period.From)} and ({tf.Sql}) < {ps.Add(period.To)}");
         }
 

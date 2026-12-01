@@ -88,7 +88,7 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
         {
             f.Key, f.Label, type = TypeName(f.Type), elementType = f.Type == FieldType.Multi ? TypeName(f.ElementType) : null,
             dimension = f.Dimension || f.IsTime, measure = f.Measure && !masked, filterable = f.Filterable && !masked,
-            aggs = Aggregations.For(f, masked), buckets = f.IsTime ? Buckets.All : [],
+            aggs = Aggregations.For(f, masked), buckets = f.IsTime && !masked ? Buckets.All : [],
             options = f.Options?.Select(o => new { o.Value, o.Label }), f.Format, f.Unit, f.Sensitive, masked, f.HighCardinality, f.Description,
         };
     }

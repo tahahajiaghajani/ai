@@ -10,10 +10,11 @@ using Raval.Tests.Infrastructure;
 namespace Raval.Tests.Reports;
 
 /// <summary>
-/// Row security of the report datasets against the owning modules: a case, record or document is counted in a
-/// report exactly when the process, forms or documents module would show it to the same person.
+/// Security of the report datasets against the owning modules: a case, record or document is counted in a report
+/// exactly when the process, forms or documents module would show it to the same person; fields hidden from a
+/// person do not exist for them; masked (sensitive) fields reveal no value, not even through buckets or counts.
 /// </summary>
-public class ReportScopeTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
+public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
 {
     private ReportSeed S => fx.Seed;
     private Db Db => fx.App.Database.Db;
@@ -324,5 +325,77 @@ public class ReportScopeTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(await Listed("rpt_outsider", S.Process), loanCases);
         Assert.Equal(await Listed("rpt_clerk1", S.Process), await Count(S.Clerk1, "instances", OfProcess(S.Process)));
         Assert.Equal(await Listed("rpt_clerk2", S.Process), await Count(S.Clerk2, "instances", OfProcess(S.Process)));
+    }
+
+    private static readonly JsonObject CustomerSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام مشتری"},
+          {"type":"date","key":"birthDate","label":"تاریخ تولد","sensitive":true},
+          {"type":"checkbox","key":"bouncedCheque","label":"سابقهٔ چک برگشتی","sensitive":true},
+          {"type":"select","key":"segment","label":"بخش","options":[{"value":"retail","label":"خرد"},{"value":"corporate","label":"شرکتی"}]}
+        ]}
+        """)!.AsObject();
+
+    /// <summary>Customers with a sensitive birth date and a sensitive yes/no flag; Clerk1 reads them without «دیدن داده‌های حساس».</summary>
+    private async Task<string> Customers(string key)
+    {
+        var (form, _) = await NewForm(key, CustomerSchema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "الف", ["birthDate"] = "1986-07-03", ["bouncedCheque"] = true, ["segment"] = "retail" }, "C-1");
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ب", ["birthDate"] = "1990-01-21", ["bouncedCheque"] = false, ["segment"] = "retail" }, "C-2");
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ج", ["segment"] = "corporate" }, "C-3");
+        Fresh();
+        return FormDatasets.KeyOf(key);
+    }
+
+    [DbFact]
+    public async Task MaskedDatesRevealNoValueThroughBucketsOrTimeRanges()
+    {
+        var dataset = await Customers("rpt-birth");
+        var byDay = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "birthDate", Bucket = "day" }] };
+        var e = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, byDay));
+        Assert.Equal(422, e.Status);
+        Assert.Contains("محرمانه", string.Join(" ", e.Errors!.Values.SelectMany(x => x)));
+        var range = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "number" }], Measures = [new() { Agg = "count" }],
+            TimeRange = new TimeRangeSpec { Field = "birthDate", Preset = "custom", From = "1365/01/01", To = "1366/01/01" },
+        };
+        Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, range))).Status);
+
+        // listed, the date stays masked; the catalogue offers no buckets for it
+        var listed = await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "birthDate" }] });
+        Assert.All(listed.Rows.Where(r => r["d1"] is not null), r => Assert.Equal("••••••", r["d1"]!.ToString()));
+        var clerk1 = await fx.Client("rpt_clerk1");
+        var birth = (await clerk1.GetJson("/api/reports/catalog"))["datasets"]!.AsArray().Single(d => d!["key"]!.ToString() == dataset)!["fields"]!.AsArray()
+            .Single(f => f!["key"]!.ToString() == "birthDate")!;
+        Assert.True(birth["masked"]!.GetValue<bool>());
+        Assert.Empty(birth["buckets"]!.AsArray());
+
+        // the masked column never carries a bucket even when compiled directly
+        var (ds, scope) = await fx.Engine.Resolve(fx.Engine.Context(ReportSeed.Who(S.Clerk1)), dataset);
+        var q = QueryCompiler.Compile(ds, byDay, scope, new Raval.Core.Conditions.ConditionContext(), null, 100);
+        Assert.Contains("rpt.mask(", q.Sql);
+        Assert.Null(q.Columns[1].Bucket);
+
+        // people who may see sensitive data still bucket and filter by it
+        var admin = await fx.Run(S.Admin, byDay);
+        Assert.Contains(admin.Rows, r => r["d1"]?.ToString() == "1365-04-12");
+        Assert.Equal(1, N((await fx.Run(S.Admin, range)).Totals!["m0"]));
+    }
+
+    [DbFact]
+    public async Task CountingAMaskedYesNoFieldRevealsOnlyWhetherItIsFilled()
+    {
+        var dataset = await Customers("rpt-cheque");
+        var perRecord = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }], Measures = [new() { Agg = "count", Field = "bouncedCheque" }] };
+        var masked = (await fx.Run(S.Clerk1, perRecord)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["C-1"] = 1, ["C-2"] = 1, ["C-3"] = 0 }, masked);
+        var total = await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "count", Field = "bouncedCheque" }] });
+        Assert.Equal(2, N(total.Rows[0]["m0"]));
+        Assert.DoesNotContain("«سابقهٔ چک برگشتی»", total.Columns[0].Label); // not «the number of yes»
+
+        // unmasked, the count of a yes/no field is the number of «yes»
+        var plain = (await fx.Run(S.Admin, perRecord)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["C-1"] = 1, ["C-2"] = 0, ["C-3"] = 0 }, plain);
     }
 }
