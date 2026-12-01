@@ -157,11 +157,13 @@ public sealed class FormValidator(ExprRunner expr)
     public string? CheckValue(FieldDef f, JsonNode v, JsonObject scope) =>
         CheckType(f, v) ?? (f.Type == "grid" ? CheckGrid(f, (JsonArray)v, scope) : CheckRules(f, v, scope));
 
-    private static readonly Regex EmailRe = new(@"^[^\s@]+@[^\s@]+\.[^\s@]+$", RegexOptions.CultureInvariant);
-    private static readonly Regex PhoneRe = new(@"^\+?\d{4,15}$", RegexOptions.CultureInvariant);
-    private static readonly Regex TimeRe = new(@"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex DateRe = new(@"^\d{4}-\d{2}-\d{2}$", RegexOptions.CultureInvariant);
-    private static readonly Regex DateTimeRe = new(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", RegexOptions.CultureInvariant);
+    // ECMAScript: \d and \s mean what they mean in the browser (ASCII digits only)
+    private const RegexOptions Js = RegexOptions.ECMAScript | RegexOptions.CultureInvariant;
+    private static readonly Regex EmailRe = new(@"^[^\s@]+@[^\s@]+\.[^\s@]+$", Js);
+    private static readonly Regex PhoneRe = new(@"^\+?\d{4,15}$", Js);
+    private static readonly Regex TimeRe = new(@"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$", Js);
+    private static readonly Regex DateRe = new(@"^\d{4}-\d{2}-\d{2}$", Js);
+    private static readonly Regex DateTimeRe = new(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", Js);
 
     /// <summary>String(v) of JavaScript for scalars.</summary>
     private static string JsString(JsonNode? v) => v switch

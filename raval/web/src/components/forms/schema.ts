@@ -1,5 +1,6 @@
 // The form schema shared by the form designer, the renderer, process tasks, reports and the server
-// (server: Core/Forms/FormContracts.cs). Owned by the forms module; other modules only read it.
+// (server: Modules/Forms/Model/FormSchema.cs, contract Core/Forms/FormContracts.cs). Owned by the forms module;
+// other modules only read it.
 import type { Condition } from "@/lib/conditions";
 import type { Principal } from "@/components/PrincipalPicker";
 
@@ -28,6 +29,7 @@ export interface OptionsSource {
 }
 
 export interface Validation {
+  /** numbers: smallest/largest value; lists (multiselect, checkboxes, users, files, grid): fewest/most items */
   min?: number;
   max?: number;
   minLength?: number;
@@ -89,8 +91,9 @@ export interface TabsComponent { type: "tabs"; key: string; visibleIf?: string; 
 export type Component = FieldComponent | SectionComponent | ColumnsComponent | TabsComponent;
 
 export interface FormSettings {
-  numbering?: { prefix?: string; yearly?: boolean; digits?: number };
-  /** "{{fullName}} — {{amount}}" */
+  /** record numbers: prefix + Jalali year (yearly reset) + zero-padded sequence, e.g. «LN-1405-00012» */
+  numbering?: { enabled?: boolean; prefix?: string; yearly?: boolean; digits?: number };
+  /** "{{fullName}} — {{amount}}" ({{$number}} = the record number) */
   titleTemplate?: string;
   submitLabel?: string;
   allowDraft?: boolean;
@@ -113,18 +116,84 @@ export const NON_VALUE_TYPES: FieldType[] = ["html", "divider"];
 
 /** Every field (not containers) in document order, grids included as one field. */
 export function flattenFields(components: Component[]): FieldComponent[] {
-  const out: FieldComponent[] = [];
-  const walk = (list: Component[]) => {
-    for (const c of list) {
-      if (c.type === "section") walk(c.components);
-      else if (c.type === "columns") c.columns.forEach((col) => walk(col.components));
-      else if (c.type === "tabs") c.tabs.forEach((t) => walk(t.components));
-      else if (!NON_VALUE_TYPES.includes((c as FieldComponent).type)) out.push(c as FieldComponent);
+  return fieldEntries(components).map((e) => e.field);
+}
+
+/** A field with the visibility conditions of the containers around it (server: FieldEntry). */
+export interface FieldEntry { field: FieldComponent; conditions: string[] }
+
+export function fieldEntries(components: Component[]): FieldEntry[] {
+  const out: FieldEntry[] = [];
+  const walk = (list: Component[] | undefined, conditions: string[]) => {
+    for (const c of list ?? []) {
+      if (isContainer(c)) {
+        const inner = c.visibleIf && c.visibleIf.trim() ? [...conditions, c.visibleIf] : conditions;
+        if (c.type === "section") walk(c.components, inner);
+        else if (c.type === "columns") c.columns?.forEach((col) => walk(col.components, inner));
+        else c.tabs?.forEach((t) => walk(t.components, inner));
+      } else if (!NON_VALUE_TYPES.includes((c as FieldComponent).type) && (c as FieldComponent).key) out.push({ field: c as FieldComponent, conditions });
     }
   };
-  walk(components);
+  walk(components, []);
   return out;
 }
+
+export const fieldByKey = (schema: FormSchema, key: string): FieldComponent | undefined => flattenFields(schema.components).find((f) => f.key === key);
+
+// ---- families of types (server: FieldTypes)
+export const NUMERIC_TYPES: FieldType[] = ["number", "currency", "percent", "rating", "slider"];
+export const CHOICE_TYPES: FieldType[] = ["select", "radio", "multiselect", "checkboxes"];
+export const ARRAY_TYPES: FieldType[] = ["multiselect", "checkboxes", "users", "files", "grid"];
+export const PRINCIPAL_TYPES: FieldType[] = ["user", "users", "group", "orgUnit"];
+export const FILE_TYPES: FieldType[] = ["file", "files", "image", "signature"];
+export const COMPUTED_TYPES: FieldType[] = ["calc", "autonumber"];
+/** missing text-like values read as "" in expressions, the same on the server */
+export const TEXT_LIKE_TYPES: FieldType[] = [
+  "text", "textarea", "richtext", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode",
+  "date", "datetime", "time", "select", "radio", "autonumber",
+];
+/** one scalar value: can be unique, indexed, sorted and suggested */
+export const SCALAR_TYPES: FieldType[] = [
+  "text", "textarea", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode",
+  "number", "currency", "percent", "rating", "slider", "date", "datetime", "time", "select", "radio", "checkbox", "switch",
+  "calc", "hidden", "autonumber", "lookup", "user", "group", "orgUnit",
+];
+
+/** Value of a missing field in expressions (server: FormValidator.MissingValue). */
+export function missingValue(type: FieldType): unknown {
+  if (TEXT_LIKE_TYPES.includes(type)) return "";
+  if (ARRAY_TYPES.includes(type)) return [];
+  return null;
+}
+
+/** Field keys: camelCase Latin letters and digits (expression variables and JSON keys). */
+export const KEY_PATTERN = /^[a-z][A-Za-z0-9]{0,59}$/;
+
+/** Names a field key may not use (expression helpers and variables, JavaScript words) — same list as the server. */
+export const RESERVED_KEYS = new Set([
+  "sum", "avg", "min", "max", "count", "round", "abs", "toNumber", "toText", "len", "upper", "lower", "trim", "contains", "startsWith",
+  "isEmpty", "coalesce", "iif", "today", "now", "addDays", "diffDays", "jalali", "faDigits", "enDigits", "validNationalCode",
+  "validLegalId", "validSheba", "validCard", "validMobile", "validPostalCode", "value", "row", "data", "undefined", "null", "true",
+  "false", "this", "new", "var", "let", "const", "function", "return", "if", "else", "for", "while", "do", "switch", "case", "break",
+  "continue", "default", "delete", "typeof", "instanceof", "in", "of", "void", "with", "yield", "await", "async", "class", "extends",
+  "super", "import", "export", "try", "catch", "finally", "throw", "debugger", "enum", "static", "implements", "interface", "package",
+  "private", "protected", "public", "arguments", "eval", "constructor", "prototype",
+]);
+
+/** Columns every record has besides its data (filters, views, row filters of permissions). */
+export const SYSTEM_FIELDS: { key: string; label: string; type: string }[] = [
+  { key: "$number", label: "شماره", type: "text" },
+  { key: "$title", label: "عنوان", type: "text" },
+  { key: "$status", label: "وضعیت", type: "select" },
+  { key: "$createdAt", label: "تاریخ ثبت", type: "datetime" },
+  { key: "$updatedAt", label: "آخرین تغییر", type: "datetime" },
+  { key: "$createdBy", label: "ثبت‌کننده", type: "user" },
+  { key: "$owner", label: "مالک", type: "user" },
+  { key: "$orgUnit", label: "واحد ثبت‌کننده", type: "orgUnit" },
+  { key: "$updatedBy", label: "آخرین ویرایشگر", type: "user" },
+];
+
+export const STATUS_LABELS: Record<string, string> = { draft: "پیش‌نویس", submitted: "ثبت‌شده", archived: "بایگانی" };
 
 export const FIELD_TYPE_LABELS: Record<FieldType, string> = {
   text: "متن کوتاه", textarea: "متن بلند", richtext: "متن قالب‌دار", number: "عدد", currency: "مبلغ (ریال)", percent: "درصد",
@@ -135,3 +204,5 @@ export const FIELD_TYPE_LABELS: Record<FieldType, string> = {
   signature: "امضا", lookup: "ارجاع به فرم دیگر", grid: "جدول تکرارشونده", calc: "محاسباتی", html: "متن ثابت", divider: "جداکننده",
   hidden: "پنهان", autonumber: "شمارهٔ خودکار",
 };
+
+export const CONTAINER_LABELS: Record<ContainerType, string> = { section: "بخش", columns: "ستون‌بندی", tabs: "زبانه‌ها" };
