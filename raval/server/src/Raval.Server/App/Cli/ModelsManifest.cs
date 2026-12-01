@@ -54,10 +54,30 @@ internal sealed class ModelsManifest
         {
             var m = JsonSerializer.Deserialize<ModelsManifest>(json, Json) ?? new ModelsManifest();
             m.Models ??= [];
-            foreach (var e in m.Models) e.Role = NormalizeRole(e.Role, strict: false);
+            foreach (var e in m.Models)
+            {
+                e.Role = NormalizeRole(e.Role, strict: false);
+                FromRegistryNames(e);
+            }
             return m;
         }
         catch (JsonException e) { throw new SetupException($"{FileName} is not valid JSON: {e.Message}"); }
+    }
+
+    /// <summary>
+    /// The AI runtime's registry (Modules/Ai/Runtime/ModelRegistry) writes the same file with its own spellings —
+    /// "size", "trainCtx" (from the GGUF header), "licence" — and drops "sizeBytes"/"contextLength"/"license" when it
+    /// saves. Those keys stay in <see cref="ModelEntry.Extra"/> (written back unchanged); they fill what is missing here.
+    /// </summary>
+    private static void FromRegistryNames(ModelEntry e)
+    {
+        if (e.Extra is null) return;
+        if (e.SizeBytes <= 0 && e.Extra.TryGetValue("size", out var size) && size.ValueKind == JsonValueKind.Number && size.TryGetInt64(out var bytes))
+            e.SizeBytes = bytes;
+        if (e.ContextLength is null && e.Extra.TryGetValue("trainCtx", out var ctx) && ctx.ValueKind == JsonValueKind.Number && ctx.TryGetInt64(out var n) && n > 0)
+            e.ContextLength = n;
+        if (string.IsNullOrWhiteSpace(e.License) && e.Extra.TryGetValue("licence", out var licence) && licence.ValueKind == JsonValueKind.String)
+            e.License = licence.GetString();
     }
 
     public static ModelsManifest Load(string modelsDir)

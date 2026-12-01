@@ -58,6 +58,9 @@ public sealed class ModelEntry
     public int? Ctx { get; set; }
     public string? Sha256 { get; set; }
     public long? Size { get; set; }
+    /// <summary>The spelling of <see cref="Size"/> that `raval setup`, `raval models import` and the model pack
+    /// (packaging/scripts/fetch-deps.ps1) write (App/Cli/ModelsManifest).</summary>
+    [JsonPropertyName("sizeBytes")] public long? SizeBytesAlias { get => null; set { if (value is > 0) Size ??= value; } }
     public string? Licence { get; set; }
     /// <summary>Accepted spelling variant of <see cref="Licence"/> in hand-written manifests.</summary>
     [JsonPropertyName("license")] public string? LicenseAlias { get => null; set { if (!string.IsNullOrWhiteSpace(value)) Licence ??= value; } }

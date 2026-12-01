@@ -35,6 +35,24 @@ public class ModelsTests
     }
 
     [Fact]
+    public void The_runtime_registry_spellings_are_read_and_kept()
+    {
+        // the AI runtime's registry (Modules/Ai/Runtime/ModelRegistry) saves the same file: "size", "trainCtx", "licence"
+        var m = ModelsManifest.Parse("""
+            { "models": [ { "name": "qwen3-1.7b", "file": "Qwen3-1.7B-Q4_K_M.gguf", "role": "chat", "size": 1107409472, "trainCtx": 40960,
+                            "licence": "Apache-2.0", "tier": "lite", "status": "ok", "active": true } ] }
+            """);
+        var e = Assert.Single(m.Models);
+        Assert.Equal(1107409472, e.SizeBytes);
+        Assert.Equal(40960, e.ContextLength);
+        Assert.Equal("Apache-2.0", e.License);
+        var json = m.ToJson();
+        Assert.Contains("\"trainCtx\": 40960", json);
+        Assert.Contains("\"tier\": \"lite\"", json);
+        Assert.Equal(1107409472, Assert.Single(ModelsManifest.Parse(json).Models).SizeBytes);
+    }
+
+    [Fact]
     public void Upsert_updates_by_file_and_keeps_activation()
     {
         var m = ModelsManifest.Parse(Documented);

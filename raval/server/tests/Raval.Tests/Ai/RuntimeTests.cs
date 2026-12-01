@@ -341,6 +341,24 @@ public class ModelRegistryTests : IDisposable
         Assert.Equal("missing", list.Single(m => m.File == "missing.gguf").Status);
         Assert.Null(_registry.Active(ModelRoles.Embed));
     }
+
+    [Fact]
+    public async Task ManifestOfSetupIsAccepted()
+    {
+        // `raval setup` (models beside the installer), `raval models import` and the model pack write App/Cli/ModelsManifest's
+        // spelling: sizeBytes, contextLength, license
+        Directory.CreateDirectory(_options.ModelsDir);
+        File.WriteAllBytes(Path.Combine(_options.ModelsDir, "chat.gguf"), Model());
+        await File.WriteAllTextAsync(Path.Combine(_options.ModelsDir, "models.json"), """
+            { "models": [ { "name": "qwen3-1.7b", "file": "chat.gguf", "role": "chat", "sizeBytes": 1107409472, "contextLength": 40960,
+                            "license": "Apache-2.0", "active": true } ] }
+            """);
+        var chat = Assert.Single(await _registry.List());
+        Assert.Equal(1107409472, chat.SizeBytes);
+        Assert.Equal("Apache-2.0", chat.Licence);
+        Assert.True(chat.Active);
+        Assert.Equal("chat.gguf", _registry.Active(ModelRoles.Chat)?.File);
+    }
 }
 
 /// <summary>The supervisor with fake processes: lazy load, ready on /health, idle unload, crash restart, admin stop.</summary>
