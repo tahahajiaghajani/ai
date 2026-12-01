@@ -134,4 +134,34 @@ public partial class EditionTests
         var bytes = File.ReadAllBytes(Path.Combine(PackagingDir(), "windows", "raval.iss"));
         Assert.Equal(new byte[] { 0xEF, 0xBB, 0xBF }, bytes[..3]);
     }
+
+    private static string Iss() => File.ReadAllText(Path.Combine(PackagingDir(), "windows", "raval.iss"));
+
+    /// <summary>A procedure or function of the installer's [Code], from its header to the next one.</summary>
+    private static string CodeBlock(string iss, string header)
+    {
+        var start = iss.IndexOf(header, StringComparison.Ordinal);
+        Assert.True(start >= 0, header + " not found in raval.iss");
+        var next = Regex.Match(iss[(start + header.Length)..], "^(procedure|function) ", RegexOptions.Multiline);
+        return next.Success ? iss.Substring(start, header.Length + next.Index) : iss[start..];
+    }
+
+    [Fact]
+    public void Installer_compares_the_choices_with_what_its_pages_first_showed()
+    {
+        var iss = Iss();
+        // Setup rewrites its own previous data (RegisterPreviousData) during the installation, before ssPostInstall:
+        // read there, it holds this run's choice, so a profile chosen on the page never reached raval setup
+        var post = CodeBlock(iss, "procedure RunRavalSetup;");
+        Assert.DoesNotContain("GetPreviousData(", post);
+        Assert.Contains("AiPage.SelectedValueIndex <> ShownAi", post);
+        var init = CodeBlock(iss, "procedure InitializeWizard;");
+        Assert.Contains("ShownAi := AiPage.SelectedValueIndex", init);
+        // an upgrade passes host and ports only when given or changed: raval.json keeps what a later raval setup changed
+        Assert.Contains("Chosen('HOST'", post);
+        foreach (var port in new[] { "HTTPSPORT", "HTTPPORT", "PGPORT" }) Assert.Contains($"'{port}'", post);
+        // and shows the installation's values, which every raval setup records (ConfigMerge.InstallerValues)
+        foreach (var value in ConfigMerge.InstallerValues(new RavalOptions()).Keys)
+            Assert.Contains($"InstalledValue('{value}'", init);
+    }
 }

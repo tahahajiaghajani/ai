@@ -94,6 +94,23 @@ internal static class ConfigMerge
         return o;
     }
 
+    /// <summary>What the installer's wizard shows on the next upgrade or reinstallation (HKLM\SOFTWARE\Raval, written by
+    /// every `raval setup`): host, ports and the hardware and AI profile as the wizard names it (auto, laptop, server,
+    /// off). The installer passes a value back to setup only when it is changed there, so raval.json stays the truth.</summary>
+    public static Dictionary<string, string> InstallerValues(RavalOptions o)
+    {
+        static string N(int v) => v.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var profile = o.Ai.Runtime == "off" ? "off" : o.Resources.Profile switch { "auto" => "auto", "laptop" => "laptop", _ => "server" };
+        return new Dictionary<string, string>
+        {
+            ["Host"] = o.Server.HostName,
+            ["HttpsPort"] = N(o.Server.HttpsPort),
+            ["HttpPort"] = N(o.Server.HttpPort),
+            ["PgPort"] = N(o.Db.Port),
+            ["AiProfile"] = profile,
+        };
+    }
+
     /// <summary>The superuser of the bundled PostgreSQL: generated once (stored protected with the master key) and kept.</summary>
     public static void EnsureAdmin(RavalOptions o, InstallNames names, Func<string> newPassword)
     {

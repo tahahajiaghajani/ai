@@ -5,7 +5,8 @@
 ; initialises PostgreSQL, registers the services RavalDB and Raval, writes raval.json, the certificate and the firewall
 ; rule, applies the migrations and writes <data>\setup-url.txt (the first-run address).
 ;
-; Silent installation (every parameter is optional; an upgrade keeps the previous values):
+; Silent installation (every parameter is optional; an upgrade keeps the installation's values - raval.json - and
+; changes only what a parameter, or the wizard page, gives):
 ;   Raval-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="C:\raval-install.log"
 ;     /DIR="C:\Program Files\Raval"           program folder
 ;     /DATADIR="D:\RavalData"                 data folder (default C:\ProgramData\Raval)
@@ -156,10 +157,10 @@ en.ServerTitle=Server address and ports
 fa.ServerTitle=نشانی سرور و درگاه‌ها
 en.ServerDesc=How will people reach Raval on the network?
 fa.ServerDesc=کاربران با چه نشانی‌ای از طریق شبکه به روال دسترسی خواهند داشت؟
-en.ServerSub=Leave "auto" to keep the current port or to take the first free one (443, 8443 ...; 80, 8080 ...; 5432, 5433 ...). 0 turns HTTP or HTTPS off.
-fa.ServerSub=با «auto» درگاه فعلی حفظ می‌شود یا نخستین درگاه آزاد انتخاب می‌شود (443، 8443 ...؛ 80، 8080 ...؛ 5432، 5433 ...). مقدار 0 ارتباط HTTP یا HTTPS را خاموش می‌کند.
-en.HostPrompt=Host name, e.g. raval.bank.local (empty: this computer's name):
-fa.HostPrompt=نام میزبان، مثلاً raval.bank.local (خالی: نام همین رایانه):
+en.ServerSub=On an upgrade the current values are shown and kept unless you change them. "auto" keeps the current port or takes the first free one (443, 8443 ...; 80, 8080 ...; 5432, 5433 ...). 0 turns HTTP or HTTPS off.
+fa.ServerSub=هنگام به‌روزرسانی مقدارهای فعلی نمایش داده می‌شوند و تا وقتی تغییرشان ندهید حفظ می‌شوند. با «auto» درگاه فعلی حفظ می‌شود یا نخستین درگاه آزاد انتخاب می‌شود (443، 8443 ...؛ 80، 8080 ...؛ 5432، 5433 ...). مقدار 0 ارتباط HTTP یا HTTPS را خاموش می‌کند.
+en.HostPrompt=Host name, e.g. raval.bank.local (empty: the current name; on a first installation this computer's name):
+fa.HostPrompt=نام میزبان، مثلاً raval.bank.local (خالی: نام فعلی؛ در نصب نخست نام همین رایانه):
 en.HttpsPrompt=HTTPS port:
 fa.HttpsPrompt=درگاه HTTPS:
 en.HttpPrompt=HTTP port (only redirects to HTTPS):
@@ -237,6 +238,10 @@ var
   SetupFailed: Boolean;
   LastError: String;
   OpenUrl: String;
+  // what the pages showed first (a parameter, else the installed values): read in InitializeWizard, because Setup
+  // rewrites its own previous data (RegisterPreviousData) during the installation, before ssPostInstall
+  ShownHost, ShownHttps, ShownHttp, ShownPg: String;
+  ShownAi: Integer;
 
 // the child process (raval.exe setup) inherits it: the certificate password never appears on a command line
 function SetEnvironmentVariable(lpName: String; lpValue: String): Integer;
@@ -259,6 +264,27 @@ begin
       Exit;
     end;
   end;
+end;
+
+// a value raval setup recorded under HKLM\{#RegistryKey} (it follows later `raval setup` runs and stays after an
+// uninstallation that kept the data), else Fallback
+function InstalledValue(const Name, Fallback: String): String;
+var
+  V: String;
+begin
+  V := '';
+  if RegQueryStringValue(HKLM, '{#RegistryKey}', Name, V) and (Trim(V) <> '') then
+    Result := Trim(V)
+  else
+    Result := Fallback;
+end;
+
+// a page value goes to raval setup when it was given on the command line, changed on the page, or when the data
+// folder has no raval.json yet (a new installation); otherwise raval.json keeps its value (also what a later
+// `raval setup` changed)
+function Chosen(const Param, Value, Shown: String; NewData: Boolean): Boolean;
+begin
+  Result := NewData or (ParamValue(Param, '') <> '') or (CompareText(Trim(Value), Trim(Shown)) <> 0);
 end;
 
 function ModelsBesideInstaller: Boolean;
@@ -353,10 +379,15 @@ begin
   ServerPage.Add(CustomMessage('HttpsPrompt'), False);
   ServerPage.Add(CustomMessage('HttpPrompt'), False);
   ServerPage.Add(CustomMessage('PgPrompt'), False);
-  ServerPage.Values[0] := ParamValue('HOST', GetPreviousData('Host', ''));
-  ServerPage.Values[1] := ParamValue('HTTPSPORT', GetPreviousData('HttpsPort', 'auto'));
-  ServerPage.Values[2] := ParamValue('HTTPPORT', GetPreviousData('HttpPort', 'auto'));
-  ServerPage.Values[3] := ParamValue('PGPORT', GetPreviousData('PgPort', 'auto'));
+  // an upgrade or reinstallation shows the installed values (raval setup's record), else this installer's previous data
+  ServerPage.Values[0] := ParamValue('HOST', InstalledValue('Host', GetPreviousData('Host', '')));
+  ServerPage.Values[1] := ParamValue('HTTPSPORT', InstalledValue('HttpsPort', GetPreviousData('HttpsPort', 'auto')));
+  ServerPage.Values[2] := ParamValue('HTTPPORT', InstalledValue('HttpPort', GetPreviousData('HttpPort', 'auto')));
+  ServerPage.Values[3] := ParamValue('PGPORT', InstalledValue('PgPort', GetPreviousData('PgPort', 'auto')));
+  ShownHost := ServerPage.Values[0];
+  ShownHttps := ServerPage.Values[1];
+  ShownHttp := ServerPage.Values[2];
+  ShownPg := ServerPage.Values[3];
 
   CertPage := CreateInputQueryPage(ServerPage.ID, CustomMessage('CertTitle'), CustomMessage('CertDesc'), CustomMessage('CertSub'));
   CertPage.Add(CustomMessage('CertFilePrompt'), False);
@@ -369,7 +400,8 @@ begin
   AiPage.Add(CustomMessage('AiLaptop'));
   AiPage.Add(CustomMessage('AiServer'));
   AiPage.Add(CustomMessage('AiOff'));
-  AiPage.SelectedValueIndex := AiProfileIndex(ParamValue('AIPROFILE', GetPreviousData('AiProfile', 'auto')));
+  AiPage.SelectedValueIndex := AiProfileIndex(ParamValue('AIPROFILE', InstalledValue('AiProfile', GetPreviousData('AiProfile', 'auto'))));
+  ShownAi := AiPage.SelectedValueIndex;
 end;
 
 // also called on silent installations (the "clicks" Setup simulates): a False return stops them
@@ -492,22 +524,33 @@ begin
     LastError := Copy(S, P + 8, Length(S));
 end;
 
+// --https-port and the like: the page's value when chosen, else auto (raval.json's port, while it is free)
+function PortParam(const Option, Param, Value, Shown: String; NewData: Boolean): String;
+begin
+  if Chosen(Param, Value, Shown, NewData) then
+    Result := ' ' + Option + ' ' + PortOrAuto(Value)
+  else
+    Result := ' ' + Option + ' auto';
+end;
+
 procedure RunRavalSetup;
 var
-  Params, CertFile, PreviousAi: String;
+  Params, CertFile: String;
+  NewData: Boolean;
   ResultCode: Integer;
   Url: AnsiString;
 begin
+  // an upgrade or a reinstallation on kept data: raval.json keeps what this run does not change (Chosen)
+  NewData := not FileExists(DataDir + '\raval.json');
   Params := 'setup --silent --install-dir "' + RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '"' +
     ' --data-dir "' + DataDir + '"' +
-    ' --https-port ' + PortOrAuto(ServerPage.Values[1]) +
-    ' --http-port ' + PortOrAuto(ServerPage.Values[2]) +
-    ' --pg-port ' + PortOrAuto(ServerPage.Values[3]);
-  if Trim(ServerPage.Values[0]) <> '' then
+    PortParam('--https-port', 'HTTPSPORT', ServerPage.Values[1], ShownHttps, NewData) +
+    PortParam('--http-port', 'HTTPPORT', ServerPage.Values[2], ShownHttp, NewData) +
+    PortParam('--pg-port', 'PGPORT', ServerPage.Values[3], ShownPg, NewData);
+  if (Trim(ServerPage.Values[0]) <> '') and Chosen('HOST', ServerPage.Values[0], ShownHost, NewData) then
     Params := Params + ' --host ' + Trim(ServerPage.Values[0]);
-  // the profile is passed when chosen (first installation, a changed choice, /AIPROFILE): an upgrade keeps raval.json's
-  PreviousAi := GetPreviousData('AiProfile', '');
-  if (PreviousAi = '') or (CompareText(PreviousAi, AiProfileName(AiPage.SelectedValueIndex)) <> 0) or (ParamValue('AIPROFILE', '') <> '') then
+  // the profile likewise: a new installation, /AIPROFILE, or a choice changed on the page
+  if NewData or (ParamValue('AIPROFILE', '') <> '') or (AiPage.SelectedValueIndex <> ShownAi) then
     case AiPage.SelectedValueIndex of
       1: Params := Params + ' --profile laptop --ai auto';
       3: Params := Params + ' --ai off';

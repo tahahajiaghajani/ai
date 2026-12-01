@@ -4,8 +4,9 @@
 # reachable). Then:
 #   1. silent install -> services RavalDB and Raval running as their virtual accounts -> /api/health over HTTP and HTTPS
 #      (the certificate names the host) -> HTTP redirects to HTTPS -> /api/meta firstRun -> the first administrator with
-#      the token of setup-url.txt -> sign-in -> a workspace -> raval status / backup / models list
-#   2. the same installer again: an upgrade in place keeps ports, secrets and data
+#      the token of setup-url.txt -> sign-in -> a workspace -> raval status / backup / models list -> the administrator
+#      moves HTTP to another port with `raval setup`
+#   2. the same installer again: an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data
 #   3. uninstall: services and firewall rule removed, the data folder kept
 #   4. install again on the kept data (the administrator signs in as before), then uninstall with /PURGE=1
 # Installer, setup, server and PostgreSQL logs are copied to -Logs (uploaded by the workflow).
@@ -138,6 +139,22 @@ function Get-SetupBase {
 
 function Get-Config { return (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json) }
 
+# a value raval setup records under HKLM\SOFTWARE\Raval for the installer's next run, or $null
+function Get-Recorded([string]$Name) {
+    $key = Get-ItemProperty -Path "HKLM:\$($edition.registryKey)" -ErrorAction SilentlyContinue
+    if (-not $key) { return $null }
+    $p = $key.PSObject.Properties[$Name]
+    if ($p) { return [string]$p.Value }
+    return $null
+}
+
+# the first port from $From on that nothing listens on
+function Get-FreePort([int]$From) {
+    $p = $From
+    while (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { $p++ }
+    return $p
+}
+
 function Assert-Health([int]$Https, [int]$Http) {
     $handler = [System.Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
@@ -207,14 +224,20 @@ try {
 
     # ----- 1. first installation -------------------------------------------------------------------------------------
     Write-Step "1. silent installation into $DataDir"
-    Invoke-Installer @("/DATADIR=`"$DataDir`"", "/HOST=$HostName")
+    # HTTPS on auto (443 is held), HTTP on a given port: the upgrade below must not put it back once it is changed
+    $httpFirst = Get-FreePort 8085
+    Invoke-Installer @("/DATADIR=`"$DataDir`"", "/HOST=$HostName", "/HTTPPORT=$httpFirst")
     Assert-Services 'running'
     $cfg = Get-Config
     $https = [int]$cfg.server.httpsPort
     $http = [int]$cfg.server.httpPort
     Write-Log "the installer chose HTTPS $https, HTTP $http, PostgreSQL $($cfg.db.port)"
     if ($https -eq 443) { Fail 'port 443 is held by another program, yet HTTPS was given 443' }
+    if ($http -ne $httpFirst) { Fail "HTTP is on $http, not on the given $httpFirst" }
     if ($cfg.server.hostName -ne $HostName) { Fail "raval.json names host $($cfg.server.hostName), expected $HostName" }
+    # what the installer's next run shows (and passes on only when changed there)
+    $recorded = '{0} {1} {2} {3}' -f (Get-Recorded 'Host'), (Get-Recorded 'HttpsPort'), (Get-Recorded 'HttpPort'), (Get-Recorded 'AiProfile')
+    if ($recorded -ne "$HostName $https $http auto") { Fail "HKLM\$($edition.registryKey) records '$recorded', expected '$HostName $https $http auto'" }
     $url = Get-SetupBase
     if ($url.Port -ne $https) { Fail "setup-url.txt ($($url.GetLeftPart([UriPartial]::Authority))) does not carry HTTPS port $https" }
     $token = $url.Query.TrimStart('?').Split('&') | Where-Object { $_ -like 'token=*' } | ForEach-Object { [Uri]::UnescapeDataString($_.Substring(6)) } | Select-Object -First 1
@@ -253,13 +276,23 @@ try {
     Invoke-Raval @('models', 'list') | Out-Null
     Save-Logs 'install'
 
+    Write-Step 'the administrator moves HTTP to another port with raval setup'
+    $httpMoved = Get-FreePort ($http + 1)
+    Invoke-Raval @('setup', '--http-port', "$httpMoved") | Out-Null
+    Assert-Services 'running'
+    $http = [int](Get-Config).server.httpPort
+    if ($http -ne $httpMoved) { Fail "raval setup --http-port $httpMoved left HTTP on $http" }
+    if ((Get-Recorded 'HttpPort') -ne "$httpMoved") { Fail "raval setup did not record HTTP port $httpMoved for the installer's next run" }
+
     # ----- 2. upgrade in place ---------------------------------------------------------------------------------------
-    Write-Step '2. the same installer again (upgrade in place: no parameters, the previous ones are kept)'
+    Write-Step '2. the same installer again (upgrade in place: no parameters, the installation keeps its values)'
     $before = Get-Config
     Invoke-Installer @()
     Assert-Services 'running'
     $after = Get-Config
+    if ([int]$after.server.httpPort -eq $httpFirst) { Fail "the upgrade put back HTTP port $httpFirst of the first installation over $httpMoved of raval setup" }
     if ([int]$after.server.httpsPort -ne $https -or [int]$after.server.httpPort -ne $http -or $after.db.port -ne $before.db.port) { Fail 'the upgrade changed the ports' }
+    if ($after.server.hostName -ne $HostName -or $after.ai.runtime -ne $before.ai.runtime -or $after.resources.profile -ne $before.resources.profile) { Fail 'the upgrade changed the host or the profile' }
     if ($after.security.masterKey -ne $before.security.masterKey -or $after.db.password -ne $before.db.password) { Fail 'the upgrade changed the secrets' }
     if (Test-Path (Join-Path $DataDir 'setup-url.txt')) { Fail 'setup-url.txt is back although an administrator exists' }
     $script:base = "https://$($HostName):$https"

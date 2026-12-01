@@ -587,7 +587,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             }
             catch (SetupException e) { log.Warn($"firewall rule not written ({e.Message}): allow inbound TCP {string.Join(", ", ports)} yourself"); }
         }
-        WinMachine.WriteRegistry(_names, new Dictionary<string, string> { ["InstallDir"] = _installDir, ["DataDir"] = _dataDir, ["Version"] = AppInfo.Version });
+        // the installer's next run shows these values (host, ports, profile) and passes on only what is changed there
+        var record = ConfigMerge.InstallerValues(_cfg);
+        record["InstallDir"] = _installDir;
+        record["DataDir"] = _dataDir;
+        record["Version"] = AppInfo.Version;
+        WinMachine.WriteRegistry(_names, record);
         try
         {
             if (WinMachine.ChangeMachinePath(_installDir, add: true)) log.Info($"{_installDir} added to the machine PATH (new prompts find `raval`)");

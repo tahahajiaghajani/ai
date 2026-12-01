@@ -136,6 +136,24 @@ public class ConfigMergeTests
     }
 
     [Fact]
+    public void The_installer_is_told_the_installation_values()
+    {
+        // HKLM\SOFTWARE\Raval: the installer's wizard shows these on an upgrade (and passes only what is changed there)
+        var dir = Path.Combine(Path.GetTempPath(), "raval-cfg-" + Guid.NewGuid().ToString("N"));
+        var o = ConfigMerge.Apply(null, Inputs(dir, https: 8443, http: 0, pg: 5433), Names, NewPassword, SecretProtector.NewKey);
+        var v = ConfigMerge.InstallerValues(o);
+        Assert.Equal("raval.bank.local", v["Host"]);
+        Assert.Equal(("8443", "0", "5433"), (v["HttpsPort"], v["HttpPort"], v["PgPort"]));
+        Assert.Equal("auto", v["AiProfile"]);
+        // the installer's four choices: auto, laptop, server (a sized tier) and off (whatever the tier)
+        string Profile(string profile, string ai) => ConfigMerge.InstallerValues(ConfigMerge.Apply(o, Inputs(dir) with { Profile = profile, Ai = ai }, Names, NewPassword, SecretProtector.NewKey))["AiProfile"];
+        Assert.Equal("laptop", Profile("laptop", "auto"));
+        Assert.Equal("server", Profile("large", "auto"));
+        Assert.Equal("off", Profile("laptop", "off"));
+        Assert.Equal("auto", Profile("auto", "auto"));
+    }
+
+    [Fact]
     public void Dev_values_win_and_existing_paths_are_kept()
     {
         var dir = Path.Combine(Path.GetTempPath(), "raval-cfg-" + Guid.NewGuid().ToString("N"));
