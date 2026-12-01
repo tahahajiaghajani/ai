@@ -157,14 +157,15 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await Save(who, convId, answer.ToString(), "cancelled", [], sources, model, tokensIn, tokensOut, question);
+            await SafeSave(who, convId, answer.ToString(), "cancelled", [], sources, model, tokensIn, tokensOut, question);
             return;
         }
-        catch (Exception e) when (e is ApiException or HttpRequestException or IOException or InvalidOperationException)
+        catch (Exception e)
         {
-            var title = e is ApiException api ? api.Message : "پاسخ تولید نشد؛ کمی بعد دوباره تلاش کنید.";
+            // the stream has started: problems (a model timeout included) are reported as an event, never as a broken response
+            var title = e is ApiException api ? api.Message : e is OperationCanceledException ? "پاسخ مدل بیش از حد طول کشید؛ دوباره تلاش کنید." : "پاسخ تولید نشد؛ کمی بعد دوباره تلاش کنید.";
             if (e is not ApiException) log.LogWarning(e, "document answer failed");
-            var mid = await Save(who, convId, answer.ToString(), "error", [], sources, model, tokensIn, tokensOut, question);
+            var mid = await SafeSave(who, convId, answer.ToString(), "error", [], sources, model, tokensIn, tokensOut, question);
             await TrySend(Send, new { type = "error", title, conversationId = convId, messageId = mid });
             return;
         }
@@ -180,12 +181,29 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         else if (mode == "search") citations = sources.Select(Citation).ToList();
         else citations = [];
 
-        var messageId = await Save(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question);
+        var messageId = await SafeSave(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question);
+        if (messageId is null)
+        {
+            await TrySend(Send, new { type = "error", title = "پاسخ ذخیره نشد؛ کمی بعد دوباره تلاش کنید.", conversationId = convId });
+            return;
+        }
         await TrySend(Send, new
         {
             type = "final", mode, conversationId = convId, messageId, answer = text, citations,
             sources = sources.Select(Citation).ToList(), model,
         });
+    }
+
+    /// <summary>Saving after the stream started must not throw (the response can no longer carry an error status).</summary>
+    private async Task<Guid?> SafeSave(UserContext who, Guid convId, string text, string mode, List<JsonObject> citations, List<Source> sources,
+        string? model, int? tokensIn, int? tokensOut, string question)
+    {
+        try { return await Save(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question); }
+        catch (Exception e)
+        {
+            log.LogError(e, "could not store the answer of conversation {Conversation}", convId);
+            return null;
+        }
     }
 
     private static async Task TrySend(Func<object, Task> send, object e)

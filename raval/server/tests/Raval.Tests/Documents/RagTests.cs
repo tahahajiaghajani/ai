@@ -210,6 +210,25 @@ public class RagTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ModelFailuresArriveAsErrorEvents()
+    {
+        var (admin, ws, lib, libSec) = await Setup("fail");
+        await UploadId(admin, lib, "وام.txt", Loan);
+        await WaitJobs(app);
+        app.Ai.Responder = _ => throw new AiBusyException(30);
+        try
+        {
+            var events = await Sse(admin, "/api/rag/ask", new { question = "سقف تسهیلات ازدواج چقدر است؟", workspaceId = ws });
+            var error = events.Single(e => e["type"].S() == "error");
+            Assert.Contains("صف هوش مصنوعی", error["title"].S());
+            Assert.DoesNotContain(events, e => e["type"].S() == "final");
+            await using var c = await app.Database.Db.OpenAsync();
+            Assert.Equal("error", await c.ExecuteScalarAsync<string>("select mode from docs.messages where id = @id", new { id = error["messageId"].G() }));
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task ValidationAndOwnership()
     {
         var (admin, ws, lib, libSec) = await Setup("val");
