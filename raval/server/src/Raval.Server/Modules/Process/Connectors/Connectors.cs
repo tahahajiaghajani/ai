@@ -55,12 +55,18 @@ public static partial class Templates
     };
 }
 
-/// <summary>Result of a connector call: variables, a BPMN error (caught by error boundaries), or a technical failure (retried, then an incident).</summary>
+/// <summary>Result of a connector call: variables, a BPMN error (caught by error boundaries), a technical failure (retried,
+/// then an incident), or "not now" (<see cref="Later"/>: the service is busy — the call is made again after the pause,
+/// without using up an attempt).</summary>
 public sealed record ConnectorOutcome(JsonObject? Variables, string? ErrorCode = null, string? ErrorMessage = null, bool Technical = false, TimeSpan? RetryAfter = null)
 {
+    /// <summary>Set by <see cref="Later"/>: run the call again after this pause; the case keeps waiting at the task.</summary>
+    public TimeSpan? Defer { get; init; }
+
     public static ConnectorOutcome Ok(JsonObject vars) => new(vars);
     public static ConnectorOutcome Fail(string message, string? code = null, TimeSpan? retryAfter = null) => new(null, code, message, Technical: true, RetryAfter: retryAfter);
     public static ConnectorOutcome Error(string code, string? message) => new(null, code, message);
+    public static ConnectorOutcome Later(TimeSpan pause, string message) => new(null, null, message, Technical: true, RetryAfter: pause) { Defer = pause };
     public bool Success => ErrorCode is null && !Technical;
 }
 
@@ -355,6 +361,9 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         var s = await settings.Get<ProcessSettings>(ct);
         var rv = c["resultVariable"].S() ?? "aiResult";
         if (!s.AiTasks) return Unavailable(c, rv, "کارهای هوش مصنوعی در تنظیمات فرایندها خاموش است.");
+        // background work is not admitted under memory pressure: the case waits without holding a worker meanwhile
+        if (ai.Status().Pressure is "high" or "critical")
+            return ConnectorOutcome.Later(TimeSpan.FromSeconds(60), "حافظهٔ سرور زیر فشار است؛ کار هوش مصنوعی پس از کاهش فشار انجام می‌شود.");
         // sensitive fields never reach a model
         var safe = call.Vars.Where(kv => !call.Sensitive.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
         foreach (var key in call.Sensitive) safe[key] = "[محرمانه]";
@@ -369,7 +378,8 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
             else value = (await ai.Chat(new ChatRequest { Messages = messages, MaxTokens = c["maxTokens"].I() ?? 1024 }, caller, ct)).Content.Trim();
         }
         catch (AiUnavailableException e) { return Unavailable(c, rv, e.Message); }
-        catch (AiBusyException e) { return ConnectorOutcome.Fail(e.Message, retryAfter: TimeSpan.FromSeconds(Math.Max(30, e.RetryAfterSeconds))); }
+        // busy (queue full, waited too long): not a failure of the task — it is asked again after Retry-After
+        catch (AiBusyException e) { return ConnectorOutcome.Later(TimeSpan.FromSeconds(Math.Max(30, e.RetryAfterSeconds)), e.Message); }
         var result = new JsonObject { [rv] = value?.DeepClone(), [rv + "Status"] = "ok" };
         if (c["autonomy"].S() == "act")
         {

@@ -41,6 +41,20 @@ public sealed class ServiceTaskJob(ProcessEngine engine) : IJobHandler
         engine.RunService(job.Payload["instanceId"].G() ?? Guid.Empty, job.Payload["tokenId"].G() ?? Guid.Empty, job.Attempt, job.MaxAttempts, ct);
 }
 
+/// <summary>
+/// AI tasks (service tasks with the "ai" connector) in the AI lane: the call waits for the model in the AI queue, behind
+/// people at the assistant and not at all under memory pressure, and must never hold one of the engine lane's few
+/// workers meanwhile (timers, SLA, continuations and automations would stop). The AI lane yields to memory pressure.
+/// </summary>
+public sealed class AiServiceTaskJob(ProcessEngine engine) : IJobHandler
+{
+    public const string KindName = "bpm.service.ai";
+    public string Kind => KindName;
+    public string Lane => Lanes.Ai;
+    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) =>
+        engine.RunService(job.Payload["instanceId"].G() ?? Guid.Empty, job.Payload["tokenId"].G() ?? Guid.Empty, job.Attempt, job.MaxAttempts, ct);
+}
+
 /// <summary>Messages thrown by processes (intermediate/end message events, send tasks).</summary>
 public sealed class MessageJob(ProcessEngine engine) : IJobHandler
 {

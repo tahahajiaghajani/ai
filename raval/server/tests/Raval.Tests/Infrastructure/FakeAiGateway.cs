@@ -15,9 +15,11 @@ public sealed class FakeAiGateway : IAiGateway
     public Func<ChatRequest, string>? Responder { get; set; }
     public List<ChatRequest> Requests { get; } = [];
     public bool Available { get; set; } = true;
+    /// <summary>Memory pressure the status reports (normal | high | critical).</summary>
+    public string Pressure { get; set; } = "normal";
 
     public bool IsAvailable(AiCapability capability) => Available && capability != AiCapability.Rerank;
-    public AiStatus Status() => new(Available, [], 0, 0, "normal");
+    public AiStatus Status() => new(Available, [], 0, 0, Pressure);
 
     public Task<ChatResult> Chat(ChatRequest request, AiCaller caller, CancellationToken ct = default)
     {

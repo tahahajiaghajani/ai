@@ -77,8 +77,9 @@ public sealed partial class ProcessEngine(
     public IFormRecords? Forms => services.GetService<IFormRecords>();
 
     // ====================================================================================== infrastructure
-    internal async Task<Guid> Enqueue(NpgsqlTransaction tx, string kind, object payload, DateTime runAt, string? dedupe, CancellationToken ct, int maxAttempts = 5) =>
-        await queue.Enqueue(Lanes.Engine, kind, payload, new EnqueueOptions(Priority: 10, RunAt: runAt, DedupeKey: dedupe, MaxAttempts: maxAttempts), tx, ct);
+    internal async Task<Guid> Enqueue(NpgsqlTransaction tx, string kind, object payload, DateTime runAt, string? dedupe, CancellationToken ct, int maxAttempts = 5,
+        string lane = Lanes.Engine) =>
+        await queue.Enqueue(lane, kind, payload, new EnqueueOptions(Priority: 10, RunAt: runAt, DedupeKey: dedupe, MaxAttempts: maxAttempts), tx, ct);
 
     internal static Task CancelJobs(NpgsqlTransaction tx, string dedupePattern, CancellationToken ct) =>
         tx.Connection!.ExecuteAsync(tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where status = 'queued' and dedupe_key like @p",
@@ -575,6 +576,9 @@ public sealed partial class ProcessEngine(
         ConnectorOutcome? outcome = null;
         if (ExternalConnectors.IsExternal(s.Config["type"].S()))
             outcome = await connectors.Execute(new ConnectorCall(s.Config, s.Vars, instanceId, s.NodeId, s.NodeName, s.Initiator, s.Sensitive), ct);
+        // the service is busy (the AI queue, memory pressure): the case keeps waiting at the task and the job comes back
+        // after the pause, without using up an attempt
+        if (outcome?.Defer is { } pause) return JobOutcome.Continue(pause);
         var final = await InRun(UserContext.System(), instanceId, async run =>
         {
             var inst = await run.Load(instanceId);
