@@ -201,6 +201,54 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     [DbFact]
+    public async Task AuditChainCoversWhoWhereAndFromWhichBrowser()
+    {
+        await app.User("ac_admin", admin: true);
+        var admin = await app.Login("ac_admin");
+        var actorId = await app.User("ac_actor");
+        var ctx = new Raval.Core.Auth.UserContext
+        {
+            Ip = "10.20.30.40", UserAgent = "Mozilla/5.0 (Windows NT 10.0) test",
+            User = new Raval.Core.Auth.SessionUser(actorId, "ac_actor", "کاربر آزمون", null, false, true, false, "s"),
+        };
+        await app.Get<AuditService>().Write(ctx, "permissions.granted", "workspace", "ac-1", new { level = "read" }, Guid.NewGuid());
+        await app.Get<AuditSealer>().SealOnce();
+        async Task<bool> ChainOk() => (await admin.PostJson("/api/admin/audit/chain", new { }))["ok"]!.GetValue<bool>() && (await app.Get<AuditService>().Verify()).Ok;
+        Assert.True(await ChainOk());
+
+        var id = await app.Db.Scalar<long>("select id from core.audit_log where object_id = 'ac-1'");
+        var original = await app.Db.One<(string Ip, string UserAgent, string ActorName, Guid WorkspaceId)>(
+            "select ip, user_agent, actor_name, workspace_id from core.audit_log where id = @id", new { id });
+        foreach (var tamper in new[] { "ip = '10.0.0.5'", "user_agent = null", "actor_name = 'سامانه'", "workspace_id = gen_random_uuid()" })
+        {
+            await app.Db.Exec($"update core.audit_log set {tamper} where id = @id", new { id });
+            Assert.False(await ChainOk(), tamper);
+            await app.Db.Exec("update core.audit_log set ip = @Ip, user_agent = @UserAgent, actor_name = @ActorName, workspace_id = @WorkspaceId where id = @id",
+                new { id, original.Ip, original.UserAgent, original.ActorName, original.WorkspaceId });
+        }
+        Assert.True(await ChainOk());
+    }
+
+    [Fact]
+    public void RowsSealedBeforeVersionTwoKeepTheirHash()
+    {
+        var at = new DateTime(2026, 5, 1, 8, 30, 0, DateTimeKind.Utc);
+        var actor = Guid.NewGuid();
+        var prev = new byte[] { 1, 2, 3 };
+        var legacy = new AuditService.AuditRow { At = at, ActorId = actor, Action = "a.b", ObjectType = "x", ObjectId = "1", Details = "{\"k\": 1}", Ip = "1.2.3.4", HashVersion = null };
+        var expected = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"7|{at:O}|{actor}|a.b|x|1|{{\"k\": 1}}|{Convert.ToHexString(prev)}"));
+        Assert.Equal(expected, AuditService.ComputeHash(legacy, 7, prev));
+        // version two hashes every column, so the address is no longer free to change
+        var v2 = new AuditService.AuditRow { At = at, ActorId = actor, Action = "a.b", ObjectType = "x", ObjectId = "1", Details = "{\"k\": 1}", Ip = "1.2.3.4", HashVersion = 2 };
+        var moved = new AuditService.AuditRow { At = at, ActorId = actor, Action = "a.b", ObjectType = "x", ObjectId = "1", Details = "{\"k\": 1}", Ip = "1.2.3.5", HashVersion = 2 };
+        Assert.NotEqual(AuditService.ComputeHash(v2, 7, prev), AuditService.ComputeHash(moved, 7, prev));
+        // and fields cannot trade text across the separator
+        var a = new AuditService.AuditRow { At = at, Action = "x", ActorName = "a|b", ObjectType = "c", HashVersion = 2 };
+        var b = new AuditService.AuditRow { At = at, Action = "x", ActorName = "a", ObjectType = "b|c", HashVersion = 2 };
+        Assert.NotEqual(AuditService.ComputeHash(a, 1, null), AuditService.ComputeHash(b, 1, null));
+    }
+
+    [DbFact]
     public async Task AuditChainTamperingAlertsAuditors()
     {
         await app.User("au_admin", admin: true);
