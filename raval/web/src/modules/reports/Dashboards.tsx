@@ -1,0 +1,272 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type ReactECharts from "echarts-for-react";
+import { Alert, Button, Card, Col, Empty, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from "antd";
+import {
+  ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, LockOutlined,
+  PlusOutlined, PrinterOutlined, SaveOutlined,
+} from "@ant-design/icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useParams } from "react-router";
+import { errorMessage } from "@/app/api";
+import { PageHeader } from "@/components/PageHeader";
+import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
+import { formatJalali } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
+import { reportsApi, saveDataUrl, type Dashboard, type TimeRange, type Widget, type WidgetRun } from "./api";
+import { CHART_NAMES, PRESETS } from "./format";
+import { KpiTiles, ReportChart } from "./charts/ReportChart";
+import { fittingTypes } from "./charts/options";
+import { NarrativeBox } from "./ReportView";
+import { SchedulesDrawer } from "./ReportPage";
+import { useReportWorkspaces } from "./ReportsPage";
+
+const THEMES = [
+  { value: "blue", label: "آبی" },
+  { value: "green", label: "سبز" },
+  { value: "violet", label: "بنفش" },
+  { value: "orange", label: "نارنجی" },
+  { value: "gray", label: "خاکستری (چاپ)" },
+];
+const SPANS = [{ value: 6, label: "یک‌چهارم" }, { value: 8, label: "یک‌سوم" }, { value: 12, label: "نیمه" }, { value: 16, label: "دوسوم" }, { value: 24, label: "تمام عرض" }];
+const WIDGET_TYPES = [{ value: "report", label: "نمودار" }, { value: "kpi", label: "کارت عدد" }, { value: "narrative", label: "نمودار با شرح" }, { value: "text", label: "متن" }];
+
+export function NewDashboard({ open, onClose, workspaceId }: { open: boolean; onClose: () => void; workspaceId?: string }) {
+  const workspaces = useReportWorkspaces();
+  const nav = useNavigate();
+  const save = async (v: any) => {
+    try {
+      const r = await reportsApi.createDashboard({ ...v, layout: [], filters: [{ type: "time", value: { preset: "this_year" } }, { field: "@unit", op: "eq", label: "واحد" }] });
+      onClose();
+      nav(`/dashboards/${r.id}?edit=1`);
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+  };
+  return (
+    <Modal title="داشبورد تازه" open={open} onCancel={onClose} footer={null} destroyOnHidden>
+      {workspaces.length === 0 ? <Alert type="info" showIcon title="در هیچ فضای کاری دسترسی «ساخت گزارش» ندارید." /> : (
+        <Form layout="vertical" onFinish={save} initialValues={{ kind: "dashboard", workspaceId: workspaceId ?? workspaces[0]?.id }}>
+          <Form.Item name="title" label="عنوان" rules={[{ required: true, max: 200 }]}><Input /></Form.Item>
+          <Form.Item name="workspaceId" label="فضای کاری" rules={[{ required: true }]}><Select options={workspaces.map((w) => ({ value: w.id, label: w.name }))} /></Form.Item>
+          <Form.Item name="kind" label="نوع"><Segmented options={[{ value: "dashboard", label: "داشبورد" }, { value: "infographic", label: "اینفوگرافیک" }]} /></Form.Item>
+          <Button type="primary" htmlType="submit" block>ساخت</Button>
+        </Form>
+      )}
+    </Modal>
+  );
+}
+
+export function DashboardList({ workspaceId, compact }: { workspaceId?: string; compact?: boolean }) {
+  const list = useQuery({ queryKey: ["dashboards", workspaceId ?? "all"], queryFn: () => reportsApi.dashboards(workspaceId) });
+  const nav = useNavigate();
+  const [open, setOpen] = useState(false);
+  const canCreate = useReportWorkspaces().length > 0;
+  const body = list.isLoading ? <Spin /> : (list.data ?? []).length === 0 ? <Empty description="داشبوردی نیست" /> : (
+    <Row gutter={[16, 16]}>
+      {list.data!.map((d) => (
+        <Col key={d.id} xs={24} sm={12} lg={8}>
+          <Card hoverable onClick={() => nav(`/dashboards/${d.id}`)}>
+            <Card.Meta title={d.title} description={<Space size={4} wrap>
+              <Tag color={d.kind === "infographic" ? "purple" : "blue"}>{d.kind === "infographic" ? "اینفوگرافیک" : "داشبورد"}</Tag>
+              <span className="muted">{faNum(d.widgets)} بخش · {formatJalali(d.updatedAt)}</span>
+            </Space>} />
+          </Card>
+        </Col>
+      ))}
+    </Row>
+  );
+  if (compact) return <>{canCreate && <Button size="small" icon={<PlusOutlined />} onClick={() => setOpen(true)} style={{ marginBottom: 12 }}>داشبورد تازه</Button>}{body}<NewDashboard open={open} onClose={() => setOpen(false)} workspaceId={workspaceId} /></>;
+  return (
+    <div className="page">
+      <PageHeader title="داشبوردها" actions={canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={() => setOpen(true)}>داشبورد تازه</Button>} />
+      {body}
+      <NewDashboard open={open} onClose={() => setOpen(false)} workspaceId={workspaceId} />
+    </div>
+  );
+}
+
+function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRun; infographic: boolean; height: number }) {
+  const ref = useRef<ReactECharts>(null);
+  if (w.type === "text") return <Card className="rpt-widget" size="small" title={w.title || undefined}><div className="rpt-widget-text">{w.text}</div></Card>;
+  if (!run) return <Card className="rpt-widget" size="small" title={w.title}><Spin /></Card>;
+  if (!run.ok || !run.output) return <Card className="rpt-widget" size="small" title={w.title}><Alert type="warning" showIcon title={run.error ?? "این بخش در دسترس نیست."} /></Card>;
+  const out = run.output;
+  const title = w.title || run.report?.title;
+  if (w.type === "kpi") return <div className="rpt-widget"><KpiTiles result={out.result} /></div>;
+  const fitting = fittingTypes(out.result);
+  const wanted = w.chart ?? run.report?.visual?.type ?? out.spec.chart ?? out.chart.type;
+  const type = fitting.includes(wanted) ? wanted : out.chart.type;
+  return (
+    <Card className="rpt-widget" size="small" title={title}
+      extra={type !== "table" && type !== "pivot" && type !== "kpi" && (
+        <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />}
+          onClick={() => { const inst = ref.current?.getEchartsInstance(); if (inst) saveDataUrl(inst.getDataURL({ type: "png", pixelRatio: 2, backgroundColor: "#fff" }), `${title}.png`); }} />
+      )}>
+      {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
+      <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked }} />
+      {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
+    </Card>
+  );
+}
+
+export function DashboardPage() {
+  const { id } = useParams();
+  const qc = useQueryClient();
+  const nav = useNavigate();
+  const dash = useQuery({ queryKey: ["dashboard", id], queryFn: () => reportsApi.dashboard(id!) });
+  const [time, setTime] = useState<TimeRange | null | undefined>(undefined);
+  const [unit, setUnit] = useState<Principal | null>(null);
+  const [editing, setEditing] = useState(new URLSearchParams(location.search).get("edit") === "1");
+  const [draft, setDraft] = useState<Dashboard | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [perm, setPerm] = useState(false);
+  const [schedules, setSchedules] = useState(false);
+
+  useEffect(() => { if (dash.data && editing && !draft) setDraft(structuredClone(dash.data)); }, [dash.data, editing]);
+  const d = draft ?? dash.data;
+  const storedTime = useMemo(() => (dash.data?.filters.find((f) => f.type === "time")?.value ?? null) as TimeRange | null, [dash.data]);
+  const effectiveTime = time === undefined ? storedTime : time;
+  const run = useQuery({
+    queryKey: ["dashboard-run", id, effectiveTime, unit?.id, dash.dataUpdatedAt],
+    queryFn: () => reportsApi.runDashboard(id!, { timeRange: effectiveTime, filters: unit ? [{ field: "@unit", op: "eq", value: unit.id }] : undefined }),
+    enabled: !!dash.data,
+  });
+  const reports = useQuery({ queryKey: ["reports", d?.workspaceId ?? "all", ""], queryFn: () => reportsApi.list(d?.workspaceId), enabled: editing && !!d });
+
+  if (dash.isLoading) return <div className="page"><Spin /></div>;
+  if (!d) return <div className="page"><Alert type="error" title={errorMessage(dash.error)} /></div>;
+  const manage = d.permissions.includes("manage_reports");
+  const infographic = d.kind === "infographic";
+  const runs = new Map((run.data?.widgets ?? []).map((w) => [w.id, w]));
+  const theme = d.settings?.theme ?? "blue";
+  const setD = (patch: Partial<Dashboard>) => setDraft({ ...d, ...patch });
+  const move = (i: number, by: number) => {
+    const list = [...d.layout];
+    const [w] = list.splice(i, 1);
+    list.splice(Math.max(0, Math.min(list.length, i + by)), 0, w);
+    setD({ layout: list });
+  };
+  const save = async () => {
+    try {
+      await reportsApi.updateDashboard(d.id, { title: d.title, description: d.description, kind: d.kind, layout: d.layout, filters: d.filters, settings: d.settings });
+      message.success("داشبورد ذخیره شد.");
+      setDraft(null);
+      setEditing(false);
+      qc.invalidateQueries({ queryKey: ["dashboard", id] });
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+  };
+  const presetValue = effectiveTime?.preset ?? (effectiveTime ? "custom" : "all");
+
+  const widgets = d.layout.map((w, i) => (
+    <Col key={w.id} xs={24} lg={w.span}>
+      {editing && (
+        <Space className="no-print" style={{ marginBottom: 4 }} wrap>
+          <Tag>{WIDGET_TYPES.find((t) => t.value === w.type)?.label}</Tag>
+          <Select size="small" value={w.span} options={SPANS} onChange={(v) => setD({ layout: d.layout.map((x) => (x.id === w.id ? { ...x, span: v } : x)) })} />
+          {w.type !== "text" && w.type !== "kpi" && (
+            <Select size="small" style={{ width: 130 }} allowClear placeholder="نمودار گزارش" value={w.chart ?? undefined}
+              options={Object.entries(CHART_NAMES).map(([value, label]) => ({ value, label }))}
+              onChange={(v) => setD({ layout: d.layout.map((x) => (x.id === w.id ? { ...x, chart: v ?? null } : x)) })} />
+          )}
+          <Button size="small" icon={<ArrowUpOutlined />} disabled={i === 0} onClick={() => move(i, -1)} />
+          <Button size="small" icon={<ArrowDownOutlined />} disabled={i === d.layout.length - 1} onClick={() => move(i, 1)} />
+          <Button size="small" danger icon={<DeleteOutlined />} onClick={() => setD({ layout: d.layout.filter((x) => x.id !== w.id) })} />
+        </Space>
+      )}
+      <WidgetView w={w} run={runs.get(w.id)} infographic={infographic} height={w.height ?? (w.span >= 16 ? 340 : 280)} />
+    </Col>
+  ));
+
+  return (
+    <div className="page">
+      <div className="no-print">
+        <PageHeader
+          title={editing ? <Input value={d.title} onChange={(e) => setD({ title: e.target.value })} style={{ maxWidth: 420 }} /> : d.title}
+          subtitle={!infographic ? d.description : undefined}
+          actions={
+            <Space wrap>
+              {editing && <Button type="primary" icon={<SaveOutlined />} onClick={save}>ذخیره</Button>}
+              {editing && <Button icon={<PlusOutlined />} onClick={() => setAdding(true)}>افزودن بخش</Button>}
+              {manage && !editing && <Button icon={<EditOutlined />} onClick={() => { setDraft(structuredClone(dash.data!)); setEditing(true); }}>ویرایش</Button>}
+              {editing && <Button onClick={() => { setDraft(null); setEditing(false); }}>انصراف</Button>}
+              <Button icon={<PrinterOutlined />} onClick={() => window.print()}>چاپ / PDF</Button>
+              <Button icon={<FileExcelOutlined />} onClick={() => { window.location.href = `/api/dashboards/${d.id}/export`; }}>اکسل</Button>
+              {manage && !editing && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)} />}
+              {d.permissions.includes("manage_permissions") && !editing && <Button icon={<LockOutlined />} onClick={() => setPerm(true)} />}
+              {manage && !editing && (
+                <Popconfirm title="این داشبورد حذف شود؟" onConfirm={async () => { await reportsApi.removeDashboard(d.id); nav("/dashboards"); }}>
+                  <Button danger icon={<DeleteOutlined />} />
+                </Popconfirm>
+              )}
+            </Space>
+          }
+        />
+        <Space wrap style={{ marginBottom: 16 }}>
+          <span>بازهٔ زمانی:</span>
+          <Select style={{ minWidth: 160 }} value={presetValue}
+            options={[{ value: "all", label: "همهٔ زمان‌ها" }, ...PRESETS.filter((p) => p.value !== "last_n" && p.value !== "custom")]}
+            onChange={(v) => {
+              const next = v === "all" ? null : { preset: v };
+              setTime(next);
+              if (editing) setD({ filters: [...d.filters.filter((f) => f.type !== "time"), ...(next ? [{ type: "time" as const, value: next }] : [])] });
+            }} />
+          <span>واحد:</span>
+          <div style={{ minWidth: 220 }}><PrincipalPicker types={["org_unit"]} value={unit} onChange={setUnit} placeholder="همهٔ واحدها" /></div>
+          {editing && (
+            <>
+              <Segmented value={d.kind} options={[{ value: "dashboard", label: "داشبورد" }, { value: "infographic", label: "اینفوگرافیک" }]} onChange={(v) => setD({ kind: v as any })} />
+              {d.kind === "infographic" && <Select style={{ width: 150 }} value={theme} options={THEMES} onChange={(v) => setD({ settings: { ...d.settings, theme: v } })} />}
+            </>
+          )}
+        </Space>
+        {editing && d.kind === "infographic" && (
+          <Input style={{ marginBottom: 16 }} placeholder="زیرعنوان اینفوگرافیک" value={d.settings?.subtitle ?? ""} onChange={(e) => setD({ settings: { ...d.settings, subtitle: e.target.value } })} />
+        )}
+      </div>
+      {run.error && <Alert type="error" title={errorMessage(run.error)} />}
+      {d.layout.length === 0 ? (
+        <Empty description={manage ? "با «ویرایش» و «افزودن بخش» گزارش‌های ذخیره‌شده را به این داشبورد بیاورید." : "این داشبورد هنوز بخشی ندارد."} />
+      ) : infographic ? (
+        <div className={`rpt-infographic theme-${theme}`}>
+          <div className="rpt-infographic-head">
+            <h2>{d.title}</h2>
+            <div className="sub">{d.settings?.subtitle || d.description || (effectiveTime ? PRESETS.find((p) => p.value === effectiveTime.preset)?.label : "همهٔ زمان‌ها")}</div>
+          </div>
+          <div className="rpt-body"><Row gutter={[20, 20]}>{widgets}</Row></div>
+          <Typography.Paragraph type="secondary" style={{ fontSize: 12, padding: "12px 20px 0" }}>تهیه‌شده در {formatJalali(new Date(), true)} · اعداد از داده‌های سامانه</Typography.Paragraph>
+        </div>
+      ) : (
+        <Spin spinning={run.isFetching}><Row gutter={[16, 16]}>{widgets}</Row></Spin>
+      )}
+      <AddWidget open={adding} onClose={() => setAdding(false)} reports={(reports.data ?? []).map((r) => ({ value: r.id, label: r.title }))}
+        onAdd={(w) => { setD({ layout: [...d.layout, w] }); setAdding(false); }} />
+      <PermissionsPanel securableId={d.securableId} open={perm} onClose={() => setPerm(false)} title={`دسترسی‌های «${d.title}»`} />
+      <SchedulesDrawer open={schedules} onClose={() => setSchedules(false)} dashboardId={d.id} />
+    </div>
+  );
+}
+
+function AddWidget({ open, onClose, reports, onAdd }: { open: boolean; onClose: () => void; reports: { value: string; label: string }[]; onAdd: (w: Widget) => void }) {
+  const [form] = Form.useForm();
+  const type = Form.useWatch("type", form);
+  return (
+    <Modal title="افزودن بخش" open={open} onCancel={onClose} footer={null} destroyOnHidden>
+      <Form form={form} layout="vertical" initialValues={{ type: "report", span: 12 }}
+        onFinish={(v) => onAdd({ id: Math.random().toString(36).slice(2, 10), type: v.type, reportId: v.reportId, span: v.span, title: v.title || null, text: v.text || null })}>
+        <Form.Item name="type" label="نوع"><Segmented options={WIDGET_TYPES} /></Form.Item>
+        {type !== "text" && (
+          <Form.Item name="reportId" label="گزارش" rules={[{ required: true }]} extra={reports.length === 0 ? "ابتدا در «گزارش‌ساز هوشمند» گزارشی بسازید و در همین فضای کاری ذخیره کنید." : undefined}>
+            <Select showSearch optionFilterProp="label" options={reports} />
+          </Form.Item>
+        )}
+        {type === "text" && <Form.Item name="text" label="متن" rules={[{ required: true }]}><Input.TextArea rows={4} /></Form.Item>}
+        <Form.Item name="title" label="عنوان (اختیاری)"><Input /></Form.Item>
+        <Form.Item name="span" label="پهنا"><Select options={SPANS} /></Form.Item>
+        <Button type="primary" htmlType="submit" block>افزودن</Button>
+      </Form>
+    </Modal>
+  );
+}

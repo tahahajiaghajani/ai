@@ -1,0 +1,45 @@
+/* Reports, dashboards and infographics (module reports). Text uses text inks, never series colours. */
+.rpt-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.rpt-kpi { background: #fff; border: 1px solid #eef0f3; border-top: 3px solid #257de0; border-radius: 8px; padding: 12px 14px; min-width: 0; }
+.rpt-kpi-label { color: rgba(0, 0, 0, 0.55); font-size: 13px; }
+.rpt-kpi-value { font-size: 26px; font-weight: 600; color: #1f2937; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rpt-kpi-delta { font-size: 12px; color: #374151; }
+
+.rpt-narrative { background: #f8fafc; border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 14px; line-height: 2; }
+.rpt-narrative ul { margin: 0; padding-inline-start: 18px; }
+.rpt-understood { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.rpt-ask textarea { font-size: 15px; }
+.rpt-chart-card .ant-card-body { padding: 12px 16px; }
+.rpt-example { cursor: pointer; }
+
+/* dashboards */
+.rpt-widget .ant-card-head { min-height: 44px; }
+.rpt-widget-text { white-space: pre-wrap; line-height: 2; }
+
+/* infographic: a printed page — accent band, big tiles, charts with their sentences */
+.rpt-infographic { --rpt-accent: #257de0; --rpt-soft: #eef5fd; background: #fff; border-radius: 12px; padding: 0 0 20px; border: 1px solid #eef0f3; }
+.rpt-infographic.theme-green { --rpt-accent: #008a17; --rpt-soft: #ecf7ee; }
+.rpt-infographic.theme-violet { --rpt-accent: #6a4ce2; --rpt-soft: #f1eefc; }
+.rpt-infographic.theme-orange { --rpt-accent: #e76624; --rpt-soft: #fdf1ea; }
+.rpt-infographic.theme-gray { --rpt-accent: #475569; --rpt-soft: #f1f5f9; }
+.rpt-infographic-head { background: var(--rpt-accent); color: #fff; padding: 22px 24px; border-radius: 12px 12px 0 0; margin-bottom: 16px; }
+.rpt-infographic-head h2 { color: #fff; margin: 0; font-size: 24px; }
+.rpt-infographic-head .sub { opacity: 0.9; margin-top: 4px; }
+.rpt-infographic .rpt-kpi { border-top-color: var(--rpt-accent); background: var(--rpt-soft); border-color: transparent; }
+.rpt-infographic .rpt-kpi-value { font-size: 32px; }
+.rpt-infographic .rpt-body { padding: 0 20px; }
+.rpt-infographic .rpt-widget { border-color: transparent; background: transparent; }
+.rpt-infographic .rpt-widget .ant-card-head { border-bottom: 2px solid var(--rpt-soft); }
+.rpt-infographic .rpt-narrative { background: var(--rpt-soft); border-color: transparent; }
+
+/* process analysis */
+.rpt-variant-step { display: inline-flex; align-items: center; gap: 4px; }
+.rpt-risk-breached { color: #dc3c3d; }
+
+@media print {
+  .rpt-infographic { border: 0; }
+  .rpt-widget { break-inside: avoid; page-break-inside: avoid; }
+  .ant-card { break-inside: avoid; }
+  .ant-tabs-nav, .ant-pagination { display: none !important; }
+  body { background: #fff !important; }
+}

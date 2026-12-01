@@ -1,0 +1,328 @@
+// Types and calls of the reports API (server: Modules/Reports). Specs are data, never SQL.
+import { api, ApiError } from "@/app/api";
+
+export interface FieldInfo {
+  key: string;
+  label: string;
+  type: string; // text | number | date | bool | select | multi | user | unit | group | process | library | workspace
+  elementType?: string | null;
+  dimension: boolean;
+  measure: boolean;
+  filterable: boolean;
+  aggs: string[];
+  buckets: string[];
+  options?: { value: string; label: string }[] | null;
+  format?: string | null;
+  unit?: string | null;
+  sensitive: boolean;
+  masked: boolean;
+  highCardinality: boolean;
+  description?: string | null;
+}
+
+export interface DatasetInfo {
+  key: string;
+  label: string;
+  noun: string;
+  group: string;
+  description?: string | null;
+  defaultTime?: string | null;
+  meField?: string | null;
+  unitField?: string | null;
+  defaultMeasureField?: string | null;
+  workspaceId?: string | null;
+  canExport: boolean;
+  fields: FieldInfo[];
+}
+
+export interface Catalog {
+  datasets: DatasetInfo[];
+  examples: string[];
+  aggregations: { key: string; label: string }[];
+  buckets: { key: string; label: string }[];
+  charts: { key: string; label: string }[];
+}
+
+export interface TimeRange {
+  field?: string | null;
+  preset?: string | null;
+  last?: number | null;
+  unit?: string | null;
+  from?: string | null;
+  to?: string | null;
+  jalaliYear?: number | null;
+  jalaliMonth?: number | null;
+  jalaliQuarter?: number | null;
+}
+
+export interface QuerySpec {
+  dataset: string;
+  dimensions: { field: string; bucket?: string | null; label?: string | null }[];
+  measures: { field?: string | null; agg: string; label?: string | null }[];
+  filters?: any;
+  timeRange?: TimeRange | null;
+  sort?: { by: string; dir: "asc" | "desc" }[];
+  limit?: number | null;
+  compare?: string | null;
+  others?: boolean;
+  chart?: string | null;
+}
+
+export interface ResultColumn {
+  key: string;
+  label: string;
+  role: "dimension" | "measure";
+  type: string;
+  field?: string | null;
+  bucket?: string | null;
+  agg?: string | null;
+  format?: string | null;
+  unit?: string | null;
+  masked: boolean;
+}
+
+export type Row = Record<string, any>;
+
+export interface Period {
+  from: string;
+  to: string;
+  label: string;
+}
+
+export interface QueryResult {
+  dataset: string;
+  datasetLabel: string;
+  noun: string;
+  columns: ResultColumn[];
+  rows: Row[];
+  totals?: Row | null;
+  period?: Period | null;
+  comparePeriod?: Period | null;
+  truncated: boolean;
+  cached: boolean;
+  elapsedMs: number;
+  warnings: string[];
+}
+
+export interface ChartChoice {
+  type: string;
+  reason: string;
+  alternatives: string[];
+  stacked: boolean;
+}
+
+export interface NarrativeResult {
+  facts: { kind: string; text: string }[];
+  text: string;
+  polished: boolean;
+  note?: string | null;
+}
+
+export interface ReportOutput {
+  spec: QuerySpec;
+  understood: string;
+  result: QueryResult;
+  chart: ChartChoice;
+  narrative: NarrativeResult;
+  extra?: any;
+}
+
+export interface NlAnswer {
+  ok: boolean;
+  question: string;
+  source: "ai" | "rules";
+  confidence: number;
+  spec?: QuerySpec | null;
+  understood?: string | null;
+  unknown: string[];
+  notes: string[];
+  result?: QueryResult | null;
+  chart?: ChartChoice | null;
+  narrative?: NarrativeResult | null;
+  error?: string | null;
+  suggestions?: string[] | null;
+}
+
+/** How a saved report is drawn (chart type and options). */
+export interface Visual {
+  type?: string;
+  stacked?: boolean;
+  measure?: string;
+  showTable?: boolean;
+}
+
+export interface SavedReportItem {
+  id: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  securableId: string;
+  title: string;
+  description?: string;
+  dataset?: string;
+  chart?: string;
+  source: string;
+  updatedAt: string;
+  createdByName?: string;
+  permissions: string[];
+}
+
+export interface SavedReport {
+  id: string;
+  workspaceId?: string;
+  securableId: string;
+  title: string;
+  description?: string;
+  spec: QuerySpec;
+  visual: Visual;
+  source: string;
+  prompt?: string;
+  createdAt: string;
+  updatedAt: string;
+  datasetLabel?: string;
+  understood?: string;
+  permissions: string[];
+}
+
+export interface Widget {
+  id: string;
+  type: "report" | "kpi" | "text" | "narrative";
+  reportId?: string;
+  span: number;
+  title?: string | null;
+  height?: number | null;
+  text?: string | null;
+  chart?: string | null;
+}
+
+export interface DashboardFilter {
+  type?: "time";
+  field?: string;
+  op?: string;
+  value?: any;
+  label?: string;
+}
+
+export interface Dashboard {
+  id: string;
+  workspaceId?: string;
+  securableId: string;
+  title: string;
+  description?: string;
+  kind: "dashboard" | "infographic";
+  layout: Widget[];
+  filters: DashboardFilter[];
+  settings: { theme?: string; subtitle?: string };
+  updatedAt: string;
+  reports: { id: string; title: string; visual: Visual; dataset: string }[];
+  permissions: string[];
+}
+
+export interface DashboardItem {
+  id: string;
+  workspaceId?: string;
+  securableId: string;
+  title: string;
+  description?: string;
+  kind: string;
+  widgets: number;
+  updatedAt: string;
+  permissions: string[];
+}
+
+export interface WidgetRun {
+  id: string;
+  ok: boolean;
+  error?: string;
+  report?: { id: string; title: string; visual: Visual };
+  output?: ReportOutput;
+}
+
+export interface Schedule {
+  id: string;
+  reportId?: string;
+  dashboardId?: string;
+  schedule: { every: "day" | "week" | "month"; at: string; weekday?: number; jalaliDay?: number };
+  recipients: { type: string; id: string; name?: string }[];
+  enabled: boolean;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  title?: string;
+  lastStatus?: string;
+  lastError?: string;
+  when: string;
+}
+
+export const reportsApi = {
+  catalog: () => api.get<Catalog>("/reports/catalog"),
+  query: (spec: QuerySpec) => api.post<ReportOutput>("/reports/query", { spec }),
+  nl: (question: string, dataset?: string | null, ai = true) => api.post<NlAnswer>("/reports/nl", { question, dataset, ai }),
+  narrative: (spec: QuerySpec, title?: string) => api.post<NarrativeResult>("/reports/narrative", { spec, title }),
+  questions: () => api.get<{ question: string; dataset?: string; createdAt: string }[]>("/reports/questions"),
+  values: (dataset: string, field: string, q?: string) => api.get<{ value: string; label: string; count?: number }[]>("/reports/values", { dataset, field, q }),
+  list: (workspaceId?: string, q?: string) => api.get<SavedReportItem[]>("/reports", { workspaceId, q }),
+  get: (id: string) => api.get<SavedReport>(`/reports/${id}`),
+  create: (body: { workspaceId: string; title: string; description?: string; spec: QuerySpec; visual?: Visual; source?: string; prompt?: string }) =>
+    api.post<{ id: string }>("/reports", body),
+  update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: Visual }) => api.put(`/reports/${id}`, body),
+  remove: (id: string) => api.del(`/reports/${id}`),
+  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
+  schedules: (id: string) => api.get<Schedule[]>(`/reports/${id}/schedules`),
+  addSchedule: (id: string, body: any) => api.post<{ id: string }>(`/reports/${id}/schedules`, body),
+  dashboardSchedules: (id: string) => api.get<Schedule[]>(`/dashboards/${id}/schedules`),
+  addDashboardSchedule: (id: string, body: any) => api.post<{ id: string }>(`/dashboards/${id}/schedules`, body),
+  updateSchedule: (sid: string, body: any) => api.put(`/reports/schedules/${sid}`, body),
+  removeSchedule: (sid: string) => api.del(`/reports/schedules/${sid}`),
+  runSchedule: (sid: string) => api.post(`/reports/schedules/${sid}/run`),
+  dashboards: (workspaceId?: string) => api.get<DashboardItem[]>("/dashboards", { workspaceId }),
+  dashboard: (id: string) => api.get<Dashboard>(`/dashboards/${id}`),
+  createDashboard: (body: any) => api.post<{ id: string }>("/dashboards", body),
+  updateDashboard: (id: string, body: any) => api.put(`/dashboards/${id}`, body),
+  removeDashboard: (id: string) => api.del(`/dashboards/${id}`),
+  runDashboard: (id: string, input?: { timeRange?: TimeRange | null; filters?: any }) =>
+    api.post<{ id: string; widgets: WidgetRun[] }>(`/dashboards/${id}/run`, input ?? {}),
+};
+
+/** Downloads a file from a POST endpoint (Excel of an ad-hoc report). */
+export async function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
+  const res = await fetch(`/api${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Raval-Request": "1" },
+    body: JSON.stringify(body),
+    credentials: "same-origin",
+  });
+  if (!res.ok) {
+    let data: any;
+    try {
+      data = await res.json();
+    } catch {
+      data = undefined;
+    }
+    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? `خطای ${res.status}`);
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get("Content-Disposition") ?? "";
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  const plain = /filename="?([^";]+)"?/i.exec(disposition);
+  const name = star ? decodeURIComponent(star[1]) : plain ? plain[1] : fallbackName;
+  saveBlob(blob, name);
+}
+
+export function saveBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+export function saveDataUrl(dataUrl: string, name: string) {
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
