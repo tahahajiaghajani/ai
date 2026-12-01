@@ -383,9 +383,14 @@ public static class BpmnWriter
             }
             var cfg = new JsonObject { ["approval"] = true, ["assignment"] = s.Assignment?.DeepClone() };
             if (!string.IsNullOrWhiteSpace(s.Due)) cfg["due"] = new JsonObject { ["duration"] = s.Due, ["businessTime"] = true };
-            if (s.Form is { } form) cfg["form"] = form.DeepClone();
+            if (s.Form is { } form)
+            {
+                cfg["form"] = form.DeepClone();
+                // an approver reviews the request, not rewrites it: read-only unless the step says otherwise (the designer's default too)
+                cfg["defaultFieldState"] = string.IsNullOrWhiteSpace(s.DefaultFieldState) ? "readonly" : s.DefaultFieldState;
+            }
+            else if (!string.IsNullOrWhiteSpace(s.DefaultFieldState)) cfg["defaultFieldState"] = s.DefaultFieldState;
             if (s.FieldStates is { } fs) cfg["fieldStates"] = fs.DeepClone();
-            if (s.DefaultFieldState is { } dfs) cfg["defaultFieldState"] = dfs;
             if (s.Exclusive) cfg["exclusive"] = true;
             m.Nodes.Add(new SimpleNode { Id = taskId, Type = "userTask", Name = s.Name.Trim(), Config = cfg });
             var gw = $"Gateway_Outcome{i + 1}";

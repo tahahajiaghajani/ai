@@ -171,6 +171,26 @@ public class ModelTests
     }
 
     [Fact]
+    public void ApprovalStepsOfTheSimpleDesignerAreReadOnlyUnlessSaidOtherwise()
+    {
+        // the simple designer shows «فقط خواندنی» as a step's default and does not always send it
+        var form = System.Text.Json.Nodes.JsonNode.Parse("""{"key":"leave_request"}""")!.AsObject();
+        var manager = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject();
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            StartForm = (System.Text.Json.Nodes.JsonObject)form.DeepClone(),
+            Steps =
+            [
+                new ApprovalStep { Name = "تأیید مدیر مستقیم", Assignment = manager, Due = "P1D", Form = (System.Text.Json.Nodes.JsonObject)form.DeepClone() },
+                new ApprovalStep { Name = "تکمیل کارگزینی", Assignment = (System.Text.Json.Nodes.JsonObject)manager.DeepClone(), Form = (System.Text.Json.Nodes.JsonObject)form.DeepClone(), DefaultFieldState = "editable" },
+            ],
+        });
+        Assert.Equal("readonly", model.Nodes.Single(n => n.Id == "Activity_Step1").Config!["defaultFieldState"]!.GetValue<string>());
+        Assert.Equal("editable", model.Nodes.Single(n => n.Id == "Activity_Step2").Config!["defaultFieldState"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void NormalizeRepairsAiOutput()
     {
         var m = BpmnWriter.Normalize(new SimpleModel
