@@ -326,11 +326,13 @@ public class ModelRegistryTests : IDisposable
               // written by the installer
               "models": [
                 { "name": "Qwen3-Chat", "file": "chat.gguf", "role": "chat", "license": "Apache-2.0", "ctx": 8192, "args": ["--jinja"], "active": true, },
-                { "name": "gone", "file": "missing.gguf", "role": "embed" }
+                { "name": "gone", "file": "missing.gguf", "role": "embed" },
+                { "name": "escape", "file": "../../etc/passwd", "role": "chat" }
               ]
             }
             """);
         var list = await _registry.List();
+        Assert.DoesNotContain(list, m => m.Name == "escape");
         var chat = list.Single(m => m.File == "chat.gguf");
         Assert.Equal("qwen3-chat", chat.Name);
         Assert.Equal("Apache-2.0", chat.Licence);

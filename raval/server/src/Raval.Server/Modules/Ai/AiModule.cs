@@ -78,8 +78,7 @@ public sealed class AiModule : IModule
         services.AddHostedService(sp => sp.GetRequiredService<AiUsageRecorder>());
         services.AddSingleton<AiQuota>();
         services.AddSingleton<AiPrompts>();
-        services.AddSingleton<AiGateway>();
-        services.AddSingleton<IAiGateway>(sp => sp.GetRequiredService<AiGateway>());
+        services.AddSingleton<IAiGateway, AiGateway>();
         services.AddHostedService<AiBackground>();
     }
 

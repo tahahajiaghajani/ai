@@ -267,7 +267,10 @@ public sealed partial class ModelRegistry
                 return;
             }
         }
-        manifest.Models = manifest.Models.Where(m => !string.IsNullOrWhiteSpace(m.File)).ToList();
+        // only files inside the models folder (a hand-edited "../" never reaches the rest of the disk)
+        var root = Path.GetFullPath(Dir) + Path.DirectorySeparatorChar;
+        manifest.Models = manifest.Models.Where(m => !string.IsNullOrWhiteSpace(m.File)
+            && Path.GetFullPath(Path.Combine(Dir, m.File.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar))).StartsWith(root, StringComparison.OrdinalIgnoreCase)).ToList();
         foreach (var m in manifest.Models)
         {
             m.File = m.File.Replace('\\', '/');

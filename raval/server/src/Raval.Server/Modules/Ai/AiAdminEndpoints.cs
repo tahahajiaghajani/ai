@@ -239,7 +239,8 @@ internal static class AiAdminEndpoints
         g.MapGet("/usage", async (int? days, Db db, CancellationToken ct) =>
         {
             var n = Math.Clamp(days ?? 30, 1, 366);
-            var from = DateTime.UtcNow.Date.AddDays(-(n - 1));
+            // whole Jalali days: from Tehran midnight n-1 days ago (rows are grouped by Tehran date)
+            var from = Core.Persian.Jalali.FromTehran(Core.Persian.Jalali.ToTehran(DateTime.UtcNow).Date.AddDays(-(n - 1)));
             var args = new { from };
             var perDay = await db.Rows("""
                 select core.jalali_date(at) as day, count(*)::int as calls,
