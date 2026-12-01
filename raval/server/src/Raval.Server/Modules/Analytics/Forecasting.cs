@@ -177,13 +177,17 @@ public static class Ets
 public sealed record AnomalyPoint(string Metric, DateTime Day, double Value, double Baseline, double Z, string Direction, string Severity);
 
 /// <summary>
-/// Robust anomaly detection on daily metrics: each day against the same weekday of the previous eight weeks (or the
-/// previous 28 days when there is too little history), robust z = 0.6745·(x − median)/MAD; |z| ≥ 3.5 is unusual,
-/// ≥ 6 critical.
+/// Robust anomaly detection on daily counts (cases, tasks, records): each day against the same weekday of the previous
+/// eight weeks (or the previous 28 days when there is too little history), robust z = 0.6745·(x − median)/MAD; |z| ≥ 3.5
+/// is unusual, ≥ 6 critical. A count must also be improbable for a Poisson count at the baseline's rate (p &lt; 0.001,
+/// critical p &lt; 10⁻⁶): on a quiet process a day with one to three cases is chance, whatever the robust z of a few zeros says.
 /// </summary>
 public static class AnomalyDetector
 {
     public const double Threshold = 3.5;
+    private const double Unusual = 1e-3, Rare = 1e-6;
+    /// <summary>The least daily rate a baseline is read as (eight quiet weeks do not prove that a day never has a case).</summary>
+    private const double MinRate = 0.5;
 
     public static List<AnomalyPoint> Scan(string metric, IReadOnlyList<(DateTime Day, double Value)> series, int lastDays)
     {
@@ -197,8 +201,11 @@ public static class AnomalyDetector
             if (baseline.Count < 7 && sameWeekday.Count < 4) continue;
             var z = Stats.RobustZ(value, baseline);
             if (Math.Abs(z) < Threshold) continue;
+            var rate = Math.Max(MinRate, Math.Max(baseline.Average(), Stats.Median(baseline)));
+            var p = Stats.PoissonTail((int)Math.Round(value), rate, upper: z > 0);
+            if (p >= Unusual) continue;
             result.Add(new AnomalyPoint(metric, day, value, Math.Round(Stats.Median(baseline), 2), Math.Round(Math.Clamp(z, -99, 99), 2),
-                z > 0 ? "up" : "down", Math.Abs(z) >= 6 ? "critical" : "warning"));
+                z > 0 ? "up" : "down", Math.Abs(z) >= 6 && p < Rare ? "critical" : "warning"));
         }
         return result;
     }
