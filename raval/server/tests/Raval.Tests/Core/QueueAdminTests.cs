@@ -52,8 +52,9 @@ public class QueueAdminTests(TestApp app) : IClassFixture<TestApp>
         (await admin.PostAsync("/api/admin/queue/lanes/ingest/resume", null)).EnsureSuccessStatusCode();
         Assert.Empty(Paused(await admin.GetJson("/api/admin/settings/queue")));
         Assert.False(await LanePaused(admin, "ingest"));
+        // the newest entries of this administrator (ResumeAll may have resumed lanes before)
         var audit = (await admin.GetJson($"/api/admin/audit?action=queue.&actorId={adminId}"))["items"]!.AsArray()
-            .Select(a => (a!["action"]!.GetValue<string>(), a["objectId"]!.GetValue<string>())).ToList();
+            .Select(a => (a!["action"]!.GetValue<string>(), a["objectId"]!.GetValue<string>())).Take(2).ToList();
         Assert.Equal([("queue.resume", "ingest"), ("queue.pause", "ingest")], audit);
     }
 

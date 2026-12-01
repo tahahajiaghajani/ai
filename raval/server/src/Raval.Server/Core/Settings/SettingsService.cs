@@ -35,6 +35,10 @@ public sealed class SettingsService(Db db, IServiceProvider services)
 {
     public const string Mask = "••••••••";
     private readonly ConcurrentDictionary<Type, object> _cache = new();
+    // every save counts up: a read that a save overtook (it read the row before the save and would cache it after) is
+    // returned but not cached, so the cache never holds a section older than the last save
+    private readonly Lock _sync = new();
+    private long _saves;
     // read-change-write of one section (Update, SetFromClient) one at a time: two that cross never lose either change
     private readonly ConcurrentDictionary<Type, SemaphoreSlim> _gates = new();
     private SecretProtector? Protector => services.GetService<SecretProtector>();
@@ -49,10 +53,12 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     public async Task<T> Get<T>(CancellationToken ct = default) where T : class, new()
     {
         if (_cache.TryGetValue(typeof(T), out var hit)) return (T)hit;
+        var saves = Interlocked.Read(ref _saves);
         var json = await db.Scalar<string>("select value::text from core.settings where key = @k", new { k = KeyOf(typeof(T)) }, ct);
         var value = json is null ? new T() : JsonSerializer.Deserialize<T>(json, Json.Options) ?? new T();
         DecryptSecrets(value);
-        _cache[typeof(T)] = value;
+        lock (_sync)
+            if (_saves == saves) _cache[typeof(T)] = value;
         return value;
     }
 
@@ -64,7 +70,11 @@ public sealed class SettingsService(Db db, IServiceProvider services)
             insert into core.settings(key, value, updated_at, updated_by) values (@k, @v, now(), @by)
             on conflict (key) do update set value = excluded.value, updated_at = now(), updated_by = excluded.updated_by
             """, new { k = KeyOf(typeof(T)), v = new Jsonb(JsonSerializer.Serialize(copy, Json.Options)), by }, ct);
-        _cache.TryRemove(typeof(T), out _);
+        lock (_sync)
+        {
+            _saves++;
+            _cache.TryRemove(typeof(T), out _);
+        }
     }
 
     /// <summary>Changes a copy of the stored section and saves it (never the instance <see cref="Get{T}"/> shares).</summary>
@@ -81,7 +91,14 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         finally { gate.Release(); }
     }
 
-    public void Invalidate() => _cache.Clear();
+    public void Invalidate()
+    {
+        lock (_sync)
+        {
+            _saves++;
+            _cache.Clear();
+        }
+    }
 
     /// <summary>Section as the browser sees it: secrets masked.</summary>
     public async Task<JsonNode> GetForClient(Type t, CancellationToken ct = default)
