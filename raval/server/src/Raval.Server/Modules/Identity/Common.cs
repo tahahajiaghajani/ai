@@ -76,11 +76,51 @@ public static class AdminGuard
             throw ApiException.Forbidden("این تغییر دسترسی‌هایی سامانه‌ای را می‌دهد یا می‌گیرد که خودتان ندارید؛ آن را مدیر سامانه انجام دهد.");
     }
 
-    /// <summary>Joining or leaving this group, business role or org unit (see <see cref="DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>).</summary>
-    public static async Task DemandGrantable(this AccessService access, UserContext who, string principalType, Guid principalId, CancellationToken ct)
+    /// <summary>
+    /// Joining or leaving this group, business role or org unit: for other people what it carries on the system root
+    /// (see <see cref="DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>); when the actor is among
+    /// the people concerned (<paramref name="self"/>) also what it carries on every other securable
+    /// (<see cref="DemandGrantable(AccessService, UserContext, IReadOnlyCollection{AccessService.Carried}, bool, CancellationToken)"/>).
+    /// </summary>
+    public static async Task DemandGrantable(this AccessService access, UserContext who, string principalType, Guid principalId, CancellationToken ct, bool self = false)
     {
         if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
-        await access.DemandGrantable(who, await access.GlobalCarriedBy(principalType, principalId, ct), ct);
+        await access.DemandGrantable(who, await access.CarriedBy(principalType, principalId, everywhere: self, ct), self, ct);
+    }
+
+    /// <summary>
+    /// What a change carries (<see cref="AccessService.CarriedBy"/> and its siblings): its global part within the actor's
+    /// own global rights, for everyone; and, when the actor is among the people it concerns (<paramref name="self"/>),
+    /// everything it brings or takes on any securable within what the actor already holds there. An administrator who
+    /// is not a system administrator manages other people's memberships, roles, units and profiles, but gives
+    /// themselves no business rights (a security administrator's level holds none) and escapes no deny that names them.
+    /// </summary>
+    public static async Task DemandGrantable(this AccessService access, UserContext who, IReadOnlyCollection<AccessService.Carried> carried, bool self, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        await access.DemandGrantable(who, AccessService.GlobalPart(carried), ct);
+        if (!self) return;
+        foreach (var c in carried)
+        {
+            var bits = c.SecurableId == WellKnown.SystemSecurable ? c.Bits : c.Bits & (Perm)Perms.ObjectMask;
+            if (bits == Perm.None || (bits & ~await access.Effective(who, c.SecurableId, ct)) == Perm.None) continue;
+            var title = (await access.Securable(c.SecurableId, ct))?.Title ?? "یک مورد";
+            throw ApiException.Forbidden($"این تغییر به خودتان روی «{title}» دسترسی‌هایی می‌دهد یا از شما می‌گیرد که ندارید؛ آن را مدیر دیگری انجام دهد.");
+        }
+    }
+
+    /// <summary>Whether the acting person is (today) in the group — directly, nested or by a dynamic rule — or holds the business role.</summary>
+    public static async Task<bool> ActorIn(this AccessService access, UserContext who, string principalType, Guid principalId, CancellationToken ct)
+    {
+        if (who.User is not { } me) return false;
+        var p = await access.Principals(me.Id, ct);
+        return principalType switch
+        {
+            "group" => p.Groups.Contains(principalId),
+            "role" => p.Roles.Any(r => r.RoleId == principalId),
+            "org_unit" => p.OrgUnitPath.Contains(principalId),
+            _ => false,
+        };
     }
 }
 

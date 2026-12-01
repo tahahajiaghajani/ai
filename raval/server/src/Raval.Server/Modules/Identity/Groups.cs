@@ -48,6 +48,20 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         throw ApiException.Forbidden();
     }
 
+    /// <summary>Whether a dynamic group's new rule takes the acting person in or out.</summary>
+    private async Task<bool> RuleFlipsForActor(UserContext who, JsonNode? before, JsonNode? after, CancellationToken ct)
+    {
+        if (who.User is not { } me) return false;
+        var ctx = (await access.Principals(me.Id, ct)).Context(who.Ip);
+        static bool Eval(JsonNode? rule, ConditionContext c)
+        {
+            if (rule is null) return false;
+            try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
+            catch { return false; } // a broken rule matches nobody (as the access engine reads it)
+        }
+        return Eval(before, ctx) != Eval(after, ctx);
+    }
+
     public static List<string> ValidateRule(JsonNode? rule)
     {
         if (rule is null || Condition.IsEmpty(rule)) return ["قاعدهٔ عضویت گروه پویا خالی است."];
@@ -208,8 +222,10 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (errors.Count > 0) throw ApiException.Validation(errors);
         var name = PersianText.Clean(input.Name);
         await CheckName(name, id, ct);
-        // a new rule changes who is in the group, and so who holds what the group carries
-        if (g.Kind == "dynamic" && !JsonNode.DeepEquals(g.Rule, input.Rule)) await access.DemandGrantable(who, "group", id, ct);
+        // a new rule changes who is in the group, and so who holds what the group carries (the actor too, when the
+        // rule answers differently for them)
+        if (g.Kind == "dynamic" && !JsonNode.DeepEquals(g.Rule, input.Rule))
+            await access.DemandGrantable(who, "group", id, ct, self: await RuleFlipsForActor(who, g.Rule, input.Rule, ct));
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.groups set name = @name, description = @d, rule = @rule, updated_at = now() where id = @id",
@@ -246,7 +262,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     public async Task Delete(UserContext who, Guid id, CancellationToken ct)
     {
         var g = await Load(id, ct);
-        await access.DemandGrantable(who, "group", id, ct);
+        await access.DemandGrantable(who, "group", id, ct, self: await access.ActorIn(who, "group", id, ct));
         await db.Tx(async (c, tx) =>
         {
             var grants = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where principal_type = 'group' and principal_id = @id", new { id }, ct));
@@ -269,7 +285,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (expires is { } e && e <= DateTime.UtcNow) throw ApiException.BadRequest("تاریخ پایان عضویت گذشته است.");
         var ids = userIds.Distinct().ToArray();
         if (ids.Length == 0) throw ApiException.BadRequest("کاربری انتخاب نشده است.");
-        await access.DemandGrantable(who, "group", id, ct);
+        await access.DemandGrantable(who, "group", id, ct, self: who.User is { } me && ids.Contains(me.Id));
         await db.Tx(async (c, tx) =>
         {
             var found = (await c.QueryAsync<Guid>(tx.Cmd("select id from iam.users where id = any(@ids) and deleted_at is null", new { ids }, ct))).ToHashSet();
@@ -292,7 +308,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         var g = await Load(id, ct);
         if (g.Kind != "local") throw ApiException.Conflict("اعضای این گروه فقط‌خواندنی است.", "read_only");
         var expires = Dates.Utc(expiresAt, endOfDay: true);
-        await access.DemandGrantable(who, "group", id, ct);
+        await access.DemandGrantable(who, "group", id, ct, self: userId == who.User?.Id);
         await db.Tx(async (c, tx) =>
         {
             // renewing or extending a membership is holding the group again: the same separation-of-duties check as adding
@@ -308,7 +324,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     {
         var g = await Load(id, ct);
         if (g.Kind != "local") throw ApiException.Conflict("اعضای این گروه فقط‌خواندنی است.", "read_only");
-        await access.DemandGrantable(who, "group", id, ct);
+        await access.DemandGrantable(who, "group", id, ct, self: userId == who.User?.Id);
         await db.Tx(async (c, tx) =>
         {
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where group_id = @id and user_id = @userId", new { id, userId }, ct));
@@ -326,7 +342,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (parent.Kind != "local") throw ApiException.Conflict("فقط گروه محلی گروه زیرمجموعه می‌پذیرد.", "read_only");
         if (child.Kind == "dynamic") throw ApiException.BadRequest("گروه پویا عضو گروه دیگر نمی‌شود؛ قاعدهٔ آن را در گروه پویای والد بنویسید.");
         // every member of the child becomes a member of the parent and of the groups above it
-        await access.DemandGrantable(who, "group", parentId, ct);
+        await access.DemandGrantable(who, "group", parentId, ct, self: await access.ActorIn(who, "group", childId, ct));
         await db.Tx(async (c, tx) =>
         {
             // cycle: the parent must not already be inside the child's subtree
@@ -347,7 +363,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     {
         var parent = await Load(parentId, ct);
         if (parent.Kind == "ldap") throw ApiException.Conflict("ساختار گروه‌های Active Directory از دامنه همگام می‌شود.", "read_only");
-        await access.DemandGrantable(who, "group", parentId, ct);
+        await access.DemandGrantable(who, "group", parentId, ct, self: await access.ActorIn(who, "group", childId, ct));
         await db.Tx(async (c, tx) =>
         {
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = @parentId and child_id = @childId", new { parentId, childId }, ct));

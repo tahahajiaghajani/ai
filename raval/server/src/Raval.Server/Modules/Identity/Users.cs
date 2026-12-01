@@ -137,6 +137,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     {
         var p = new PageQuery(page, pageSize);
         var term = string.IsNullOrWhiteSpace(q) ? null : "%" + PersianText.Normalize(q.Trim()) + "%";
+        // empty filters (?status=&source=) are no filters
+        status = IdentityText.Trim(status);
+        source = IdentityText.Trim(source);
         const string where = """
             where u.deleted_at is null
               and (@term::text is null or core.fa_normalize(u.display_name || ' ' || u.username::text || ' ' || coalesce(u.employee_no, '') || ' ' ||
@@ -198,7 +201,10 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
             where (d.from_user = @id or d.to_user = @id) and d.revoked_at is null and d.valid_to > now()
             order by d.valid_from
             """, new { id }, ct)).Cast<JsonNode>()]);
-        u["activeSessions"] = await db.Scalar<long>("select count(*) from iam.sessions where user_id = @id and revoked_at is null and expires_at > now()", new { id }, ct);
+        u["activeSessions"] = await db.Scalar<long>("""
+            select count(*) from iam.sessions
+            where user_id = @id and revoked_at is null and expires_at > now() and last_seen_at > now() - make_interval(mins => @idle)
+            """, new { id, idle = (await settings.Get<SecuritySettings>(ct)).SessionIdleMinutes }, ct);
         u["apiTokens"] = await db.Scalar<long>("select count(*) from iam.api_tokens where user_id = @id and revoked_at is null and (expires_at is null or expires_at > now())", new { id }, ct);
         u["globalPermissions"] = new JsonArray([.. Perms.Codes(await access.EffectiveFor(id, WellKnown.SystemSecurable, null, ct) & (Perm)Perms.GlobalMask).Select(c => (JsonNode)c)]);
         return u;
@@ -279,14 +285,16 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         public JsonObject? Attributes { get; set; }
     }
 
-    /// <summary>The global rights the profile change brings along (or removes) must be the actor's own (<see cref="AdminGuard.DemandGrantable(AccessService, UserContext, Perm, CancellationToken)"/>).
+    /// <summary>The global rights the profile change brings along (or removes) must be the actor's own; on their own
+    /// profile every right on every securable (<see cref="AdminGuard.DemandGrantable(AccessService, UserContext, IReadOnlyCollection{AccessService.Carried}, bool, CancellationToken)"/>).
     /// A new person (<paramref name="id"/> null) starts from an empty profile.</summary>
     internal async Task DemandProfileGrantable(UserContext who, Guid? id, UserProfile p, Guid? managerId, Guid? orgUnitId, JsonObject attrs, CancellationToken ct)
     {
         if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
         var before = id is { } uid ? await access.Principals(uid, ct) : new PrincipalSet();
         var after = await access.WithProfile(before, p.Username, p.Title, p.EmployeeNo, managerId, orgUnitId, attrs, ct);
-        await access.DemandGrantable(who, await access.GlobalChangedByProfile(before, after, ct), ct);
+        var self = id is { } target && target == who.User?.Id;
+        await access.DemandGrantable(who, await access.ChangedByProfile(before, after, everywhere: self, ct), self, ct);
     }
 
     private Task<CurrentRow?> Current(Guid id, CancellationToken ct) => db.One<CurrentRow>("""
@@ -392,6 +400,8 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     public async Task Unlock(UserContext who, Guid id, CancellationToken ct)
     {
         _ = await Current(id, ct) ?? throw ApiException.NotFound("کاربر پیدا نشد.");
+        // clearing a lock between password guesses is as much a takeover aid as a reset
+        await access.DemandContains(who, id, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.users set failed_logins = 0, locked_until = null where id = @id", new { id }, ct));
@@ -435,7 +445,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         await access.DemandContains(who, id, ct);
         await db.Tx(async (c, tx) =>
         {
-            await c.ExecuteAsync(tx.Cmd("update iam.users set mfa_enabled = false, mfa_secret = null, updated_at = now() where id = @id", new { id }, ct));
+            await c.ExecuteAsync(tx.Cmd("update iam.users set mfa_enabled = false, mfa_secret = null, mfa_last_step = null, updated_at = now() where id = @id", new { id }, ct));
             await audit.Log(who, "user.mfa_reset", "user", id.ToString(), tx: tx, ct: ct);
             if (who.User?.Id != id)
                 await notifier.Add(tx, Notice.Of(id, "security.mfa_reset", "ورود دومرحله‌ای حساب شما بازنشانی شد",
@@ -472,6 +482,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
     public async Task RevokeSessions(UserContext who, Guid id, CancellationToken ct)
     {
         _ = await Current(id, ct) ?? throw ApiException.NotFound("کاربر پیدا نشد.");
+        await access.DemandContains(who, id, ct);
         await sessions.RevokeAll(id, who.User?.Id == id ? who.User.SessionId : null, ct);
         await audit.Log(who, "user.sessions_revoked", "user", id.ToString(), ct: ct);
     }

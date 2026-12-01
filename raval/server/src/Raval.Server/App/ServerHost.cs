@@ -110,6 +110,15 @@ public static class ServerHost
         s.AddRateLimiter(o =>
         {
             o.RejectionStatusCode = 429;
+            // answered like every other error: Persian problem+json, and when to try again
+            o.OnRejected = async (rejected, ct) =>
+            {
+                var r = rejected.HttpContext.Response;
+                if (rejected.Lease.TryGetMetadata(System.Threading.RateLimiting.MetadataName.RetryAfter, out var after))
+                    r.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(after.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                await r.WriteAsJsonAsync(new { status = 429, code = "too_many", title = "درخواست‌ها بیش از حد است؛ کمی بعد دوباره تلاش کنید." },
+                    options: null, contentType: "application/problem+json", ct);
+            };
             o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
                 _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
             // per person: generous bursts, protects the server from runaway scripts

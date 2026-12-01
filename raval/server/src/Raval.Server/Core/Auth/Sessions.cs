@@ -173,11 +173,16 @@ public sealed class SessionAuthHandler(
 /// <summary>
 /// Request guards for /api: state-changing requests authenticated by cookie must carry the X-Raval-Request
 /// header (a cross-site page cannot add it without a CORS preflight, which is never allowed), and a session
-/// that still owes multi-factor setup or a password change may only reach the auth endpoints.
+/// that still owes the two-step code (or its enrolment) or a password change reaches only that step, its own
+/// state and sign-out: not the other auth endpoints (switching two-step sign-in off, sessions, the password).
 /// </summary>
 public sealed class RequestGuardMiddleware(RequestDelegate next)
 {
-    private static readonly string[] OpenPaths = ["/api/auth", "/api/meta", "/api/health", "/api/setup"];
+    private static readonly string[] Always = ["/api/auth/me", "/api/auth/logout", "/api/auth/login", "/api/auth/sso", "/api/meta", "/api/health", "/api/setup"];
+    private static readonly string[] MfaStep = ["/api/auth/mfa/verify", "/api/auth/mfa/setup", "/api/auth/mfa/enable"];
+    private static readonly string[] PasswordStep = ["/api/auth/change-password"];
+
+    private static bool Under(PathString path, string[] prefixes) => prefixes.Any(p => path.StartsWithSegments(p));
 
     public async Task Invoke(HttpContext ctx, UserContext who)
     {
@@ -185,22 +190,27 @@ public sealed class RequestGuardMiddleware(RequestDelegate next)
         if (path.StartsWithSegments("/api"))
         {
             var safe = HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method) || HttpMethods.IsOptions(ctx.Request.Method);
-            var bearer = ctx.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal);
+            // exempt: a request its API token authenticated (no cookie involved), or one carrying a token that
+            // authenticated nobody (it is refused as not signed in). A cookie session needs the header whatever
+            // Authorization says: the handler falls back to the cookie for a value that is not an API token.
+            var bearer = who.User is { } signedIn
+                ? signedIn.SessionId.StartsWith("api:", StringComparison.Ordinal)
+                : ctx.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal);
             if (!safe && !bearer && !ctx.Request.Headers.ContainsKey(AppInfo.CsrfHeader))
             {
                 ctx.Response.StatusCode = 403;
                 await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "csrf", title = "درخواست نامعتبر است؛ صفحه را دوباره بارگذاری کنید." });
                 return;
             }
-            if (who.User is { } u && !OpenPaths.Any(p => path.StartsWithSegments(p)))
+            if (who.User is { } u && !Under(path, Always))
             {
-                if (!u.MfaPassed)
+                if (!u.MfaPassed && !Under(path, MfaStep))
                 {
                     ctx.Response.StatusCode = 403;
                     await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "mfa_required", title = "ابتدا ورود دومرحله‌ای را کامل کنید." });
                     return;
                 }
-                if (u.MustChangePassword)
+                if (u.MfaPassed && u.MustChangePassword && !Under(path, PasswordStep))
                 {
                     ctx.Response.StatusCode = 403;
                     await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "password_change_required", title = "ابتدا گذرواژه را تغییر دهید." });
@@ -227,10 +237,11 @@ public interface IDirectoryAuthenticator
 
 public static class PasswordPolicy
 {
-    public static List<string> Check(string password, SecuritySettings s, string? username = null)
+    public static List<string> Check(string? password, SecuritySettings s, string? username = null)
     {
+        password ??= ""; // a missing field is a too-short password, not a server error
         var errors = new List<string>();
-        if (password.Length < s.PasswordMinLength) errors.Add($"گذرواژه باید دست‌کم {s.PasswordMinLength} نویسه باشد.");
+        if (password.Length < s.PasswordMinLength) errors.Add($"گذرواژه باید دست‌کم {Persian.PersianText.ToPersianDigits(s.PasswordMinLength.ToString())} نویسه باشد.");
         if (s.PasswordRequireDigit && !password.Any(char.IsDigit)) errors.Add("گذرواژه باید عدد داشته باشد.");
         if (s.PasswordRequireUpper && !password.Any(char.IsUpper)) errors.Add("گذرواژه باید حرف بزرگ لاتین داشته باشد.");
         if (s.PasswordRequireSymbol && password.All(char.IsLetterOrDigit)) errors.Add("گذرواژه باید نماد (مثل ! یا #) داشته باشد.");

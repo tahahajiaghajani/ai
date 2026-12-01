@@ -326,8 +326,48 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
 
     // ------------------------------------------------------------------ rights that memberships and profiles carry
     // Joining a group, a business role or an org unit, or a profile change that moves someone into a dynamic group or
-    // satisfies a condition, gives rights as surely as a grant does. These measure what such a change brings along so
-    // administrators cannot hand out (or take away) global rights they could not grant on the root directly.
+    // satisfies a condition, gives rights as surely as a grant does, and leaving one escapes its denies. These measure
+    // what such a change brings along or takes away, per securable, so administrators cannot hand out (or take away)
+    // global rights they could not grant on the root directly, nor change their own rights anywhere beyond what they hold.
+
+    /// <summary>What a change brings or takes on one securable (the ACL its assignments are on): allow and deny bits.</summary>
+    public sealed record Carried(Guid SecurableId, Perm Allow, Perm Deny)
+    {
+        public Perm Bits => Allow | Deny;
+    }
+
+    /// <summary>The global part of <paramref name="carried"/>: what it brings or takes on the system root.</summary>
+    public static Perm GlobalPart(IEnumerable<Carried> carried) =>
+        carried.Where(c => c.SecurableId == WellKnown.SystemSecurable).Aggregate(Perm.None, (x, c) => x | c.Bits) & (Perm)Perms.GlobalMask;
+
+    private static List<Carried> PerSecurable(IEnumerable<AssignmentRow> rows) =>
+        [.. rows.GroupBy(a => a.SecurableId).Select(g => new Carried(g.Key,
+            g.Where(a => a.Effect != "deny").Aggregate(Perm.None, (x, a) => x | (Perm)a.Permissions),
+            g.Where(a => a.Effect == "deny").Aggregate(Perm.None, (x, a) => x | (Perm)a.Permissions)))];
+
+    /// <summary>
+    /// Unexpired assignments, allow and deny (conditions and start dates count as satisfied), that <paramref name="keep"/>
+    /// selects: on the system root from the cached ACL, or <paramref name="everywhere"/> from the database, where
+    /// <paramref name="coarseSql"/> (over <c>ra</c>, a superset of <paramref name="keep"/>) narrows the read.
+    /// </summary>
+    private async Task<List<AssignmentRow>> LiveAssignments(bool everywhere, string coarseSql, object args, Func<AssignmentRow, bool> keep, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        IEnumerable<AssignmentRow> rows;
+        if (everywhere)
+            rows = await db.Query<AssignmentRow>($"""
+                select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
+                       ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
+                from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+                where (ra.valid_to is null or ra.valid_to > now()) and ({coarseSql})
+                """, args, ct);
+        else
+        {
+            var root = await Securable(WellKnown.SystemSecurable, ct) ?? throw ApiException.NotFound();
+            rows = await Acl(root.AclId, ct);
+        }
+        return [.. rows.Where(a => (a.ValidTo is not { } to || to > now) && keep(a))];
+    }
 
     /// <summary>Unexpired allow assignments on the system root (conditions and start dates count as satisfied).</summary>
     private async Task<List<AssignmentRow>> RootAllows(CancellationToken ct)
@@ -353,47 +393,48 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             """, new { ids }, ct)).ToHashSet();
 
     /// <summary>
-    /// Global rights a group, business role or org unit brings to whoever joins it: allow assignments on the system
-    /// root to it, to the groups it is nested in, and for a unit to its parent units granted "with sub-units".
-    /// Conditions, start dates and role scopes are not narrowed down (the measure errs on the large side).
+    /// What a group, business role or org unit brings to whoever joins it and takes from whoever leaves it: its allow
+    /// and deny assignments, a group's also those of the groups it is nested in, a unit's also those of its parent units
+    /// granted "with sub-units"; on the system root only, or <paramref name="everywhere"/>. Conditions, start dates and
+    /// role scopes are not narrowed down (the measure errs on the large side).
     /// </summary>
-    public async Task<Perm> GlobalCarriedBy(string principalType, Guid principalId, CancellationToken ct = default)
+    public async Task<List<Carried>> CarriedBy(string principalType, Guid principalId, bool everywhere, CancellationToken ct = default)
     {
-        var grants = await RootAllows(ct);
-        if (!grants.Any(a => a.PrincipalType == principalType)) return Perm.None;
-        var carried = Perm.None;
         switch (principalType)
         {
             case "group":
-                var groups = await GroupsAndParents([principalId], ct);
-                foreach (var a in grants)
-                    if (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) carried |= (Perm)a.Permissions;
-                break;
+                var groups = (await GroupsAndParents([principalId], ct)).ToArray();
+                return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'group' and ra.principal_id = any(@groups)", new { groups },
+                    a => a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g), ct));
             case "role":
-                foreach (var a in grants)
-                    if (a.PrincipalType == "role" && a.PrincipalId == principalId) carried |= (Perm)a.Permissions;
-                break;
+                return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'role' and ra.principal_id = @principalId", new { principalId },
+                    a => a.PrincipalType == "role" && a.PrincipalId == principalId, ct));
             case "org_unit":
                 var path = await db.Scalar<Guid[]>("select path from iam.org_units where id = @principalId", new { principalId }, ct) ?? [principalId];
-                foreach (var a in grants)
-                    if (a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == principalId || (a.IncludeDescendants && path.Contains(u))))
-                        carried |= (Perm)a.Permissions;
-                break;
+                return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and (ra.principal_id = @principalId or ra.principal_id = any(@path))",
+                    new { principalId, path },
+                    a => a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == principalId || (a.IncludeDescendants && path.Contains(u))), ct));
             default:
                 throw new ArgumentOutOfRangeException(nameof(principalType), principalType, null);
         }
-        return carried & (Perm)Perms.GlobalMask;
     }
 
-    /// <summary>Global rights granted "with sub-units" to any of <paramref name="unitIds"/>: what a subtree moved under (or away from) them gains (or loses).</summary>
-    public async Task<Perm> GlobalCarriedToSubUnits(IEnumerable<Guid> unitIds, CancellationToken ct = default)
+    /// <summary>Global rights a group, business role or org unit brings or takes (<see cref="CarriedBy"/> on the system root).</summary>
+    public async Task<Perm> GlobalCarriedBy(string principalType, Guid principalId, CancellationToken ct = default) =>
+        GlobalPart(await CarriedBy(principalType, principalId, everywhere: false, ct));
+
+    /// <summary>Grants "with sub-units" to any of <paramref name="unitIds"/>: what a subtree moved under (or away from) them gains (or loses).</summary>
+    public async Task<List<Carried>> CarriedToSubUnits(IEnumerable<Guid> unitIds, bool everywhere, CancellationToken ct = default)
     {
-        var units = unitIds.ToHashSet();
-        var carried = Perm.None;
-        foreach (var a in await RootAllows(ct))
-            if (a.PrincipalType == "org_unit" && a.IncludeDescendants && a.PrincipalId is { } u && units.Contains(u)) carried |= (Perm)a.Permissions;
-        return carried & (Perm)Perms.GlobalMask;
+        var units = unitIds.Distinct().ToArray();
+        if (units.Length == 0) return [];
+        return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and ra.include_descendants and ra.principal_id = any(@units)", new { units },
+            a => a.PrincipalType == "org_unit" && a.IncludeDescendants && a.PrincipalId is { } u && units.Contains(u), ct));
     }
+
+    /// <summary>Global rights granted "with sub-units" to any of <paramref name="unitIds"/> (<see cref="CarriedToSubUnits"/> on the system root).</summary>
+    public async Task<Perm> GlobalCarriedToSubUnits(IEnumerable<Guid> unitIds, CancellationToken ct = default) =>
+        GlobalPart(await CarriedToSubUnits(unitIds, everywhere: false, ct));
 
     /// <summary>The person with another profile (unit, title, attributes, …) and the same memberships and roles.</summary>
     public async Task<PrincipalSet> WithProfile(PrincipalSet p, string username, string? title, string? employeeNo, Guid? managerId, Guid? orgUnitId,
@@ -410,35 +451,30 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     }
 
     /// <summary>
-    /// Global rights that start or stop applying when a person's profile changes from <paramref name="before"/> to
-    /// <paramref name="after"/> (see <see cref="WithProfile"/>): through dynamic groups whose rule answers differently
-    /// (with the groups they are nested in), and root grants whose unit match or condition answers differently.
+    /// What starts or stops applying when a person's profile changes from <paramref name="before"/> to
+    /// <paramref name="after"/> (see <see cref="WithProfile"/>): the assignments of dynamic groups whose rule answers
+    /// differently (with the groups they are nested in), and assignments whose unit match or condition answers
+    /// differently, allow and deny; on the system root only, or <paramref name="everywhere"/>.
     /// </summary>
-    public async Task<Perm> GlobalChangedByProfile(PrincipalSet before, PrincipalSet after, CancellationToken ct = default)
+    public async Task<List<Carried>> ChangedByProfile(PrincipalSet before, PrincipalSet after, bool everywhere, CancellationToken ct = default)
     {
-        var grants = await RootAllows(ct);
-        if (grants.Count == 0) return Perm.None;
         ConditionContext cb = before.Context(), ca = after.Context();
         static bool Eval(JsonNode rule, ConditionContext c)
         {
             try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
             catch { return false; } // a broken rule matches nobody (as in LoadPrincipals)
         }
-        var changed = Perm.None;
         var flipped = (await DynamicGroups(ct)).Where(d => Eval(d.Rule, cb) != Eval(d.Rule, ca)).Select(d => d.Id).ToArray();
-        if (flipped.Length > 0)
-        {
-            var groups = await GroupsAndParents(flipped, ct);
-            foreach (var a in grants)
-                if (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) changed |= (Perm)a.Permissions;
-        }
-        foreach (var a in grants)
-        {
-            bool Applies(PrincipalSet p, ConditionContext c) => PrincipalMatches(a, p) && (a.Condition is null || Eval(a.Condition, c));
-            if (Applies(before, cb) != Applies(after, ca)) changed |= (Perm)a.Permissions;
-        }
-        return changed & (Perm)Perms.GlobalMask;
+        Guid[] groups = flipped.Length > 0 ? [.. await GroupsAndParents(flipped, ct)] : [];
+        bool Applies(AssignmentRow a, PrincipalSet p, ConditionContext c) => PrincipalMatches(a, p) && (a.Condition is null || Eval(a.Condition, c));
+        return PerSecurable(await LiveAssignments(everywhere,
+            "ra.principal_type = 'org_unit' or ra.condition is not null or (ra.principal_type = 'group' and ra.principal_id = any(@groups))", new { groups },
+            a => (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) || Applies(a, before, cb) != Applies(a, after, ca), ct));
     }
+
+    /// <summary>Global rights that start or stop applying with a profile change (<see cref="ChangedByProfile"/> on the system root).</summary>
+    public async Task<Perm> GlobalChangedByProfile(PrincipalSet before, PrincipalSet after, CancellationToken ct = default) =>
+        GlobalPart(await ChangedByProfile(before, after, everywhere: false, ct));
 
     /// <summary>Of <paramref name="ids"/>, those the person holds <paramref name="required"/> on (in memory, cached ACLs).</summary>
     public async Task<HashSet<Guid>> Filter(UserContext who, IEnumerable<Guid> ids, Perm required, CancellationToken ct = default)

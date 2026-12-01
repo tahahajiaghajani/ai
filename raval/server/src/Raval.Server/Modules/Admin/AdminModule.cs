@@ -84,7 +84,11 @@ public sealed class AdminModule : IModule
                 activeDelegations = await db.Scalar<long>("select count(*) from iam.delegations where revoked_at is null and valid_from <= now() and valid_to > now()", ct: ct),
                 apiTokens = await db.Scalar<long>("select count(*) from iam.api_tokens where revoked_at is null and (expires_at is null or expires_at > now())", ct: ct),
                 uniqueAcls = await db.Scalar<long>("select count(*) from iam.securables where not inherits and type <> 'system'", ct: ct),
-                everyoneGrants = await db.Scalar<long>("select count(*) from iam.role_assignments where principal_type = 'everyone' and securable_id <> @root", new { root = WellKnown.SystemSecurable }, ct),
+                // what the oversharing report lists: grants to everyone that expose data («ثبت و شروع» does not)
+                everyoneGrants = await db.Scalar<long>("""
+                    select count(*) from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+                    where ra.principal_type = 'everyone' and ra.effect = 'allow' and ra.securable_id <> @root and (pl.permissions & @exposure) <> 0
+                    """, new { root = WellKnown.SystemSecurable, exposure = (long)Identity.AccessReportService.Exposure }, ct),
                 failedJobs = await db.Scalar<long>("select count(*) from core.jobs where status in ('failed', 'dead') and finished_at > now() - interval '1 day'", ct: ct),
                 lastBackup = await db.Row("select started_at, finished_at, status from core.backups where status in ('ok', 'failed') order by started_at desc limit 1", ct: ct),
                 lastAuditCheck = await db.Row("select at, ok, message from core.audit_verifications order by at desc limit 1", ct: ct),

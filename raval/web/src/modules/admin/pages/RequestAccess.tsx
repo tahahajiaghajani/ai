@@ -6,6 +6,7 @@ import { api } from "@/app/api";
 import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
+import { faNum } from "@/lib/persian";
 import { ErrorAlert, SECURABLE_TYPES, run } from "../shared";
 
 /**
@@ -46,7 +47,7 @@ export default function RequestAccessPage() {
               <Tag>{SECURABLE_TYPES[t.securable.type] ?? t.securable.type}</Tag>
               {t.securable.title ?? <span className="muted">موردی که به آن دسترسی ندارید</span>}
             </Typography.Paragraph>
-            {(t.mine as string[]).length > 0 && <Typography.Paragraph type="secondary">اکنون بخشی از دسترسی‌ها را دارید ({(t.mine as string[]).length} مجوز).</Typography.Paragraph>}
+            {(t.mine as string[]).length > 0 && <Typography.Paragraph type="secondary">اکنون بخشی از دسترسی‌ها را دارید ({faNum((t.mine as string[]).length)} مجوز).</Typography.Paragraph>}
             {(t.pending as any[]).length > 0 && (
               <Alert type="info" showIcon style={{ marginBottom: 12 }} title={`درخواست «${t.pending[0].levelName}» شما در انتظار تصمیم است.`} />
             )}

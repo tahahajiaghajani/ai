@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Alert, Button, Card, Form, Input, Result, Spin, Typography, message } from "antd";
 import QRCode from "qrcode";
 import { api, ApiError, errorMessage } from "./api";
@@ -21,6 +21,8 @@ export interface Me {
     preferences?: Record<string, any>;
   };
   mfaPassed: boolean;
+  /** the security policy demands two-step sign-in of this person (it cannot be switched off) */
+  mfaRequired?: boolean;
   permissions: string[];
   org: { name: string };
   app: { name: string; nameEn: string; version: string };
@@ -86,22 +88,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     me: me.data,
     can: (p) => perms.has(p),
     canAny: (ps) => ps.some((p) => perms.has(p)),
-    logout: async () => {
-      await api.post("/auth/logout");
-      qc.clear();
-      // the tab's per-person state (the assistant's conversation) must not wait there for the next person
-      try {
-        sessionStorage.clear();
-      } catch {
-        /* storage blocked */
-      }
-      location.href = "/";
-    },
+    logout: () => signOut(qc),
     refresh: async () => {
       await qc.invalidateQueries({ queryKey: ["me"] });
     },
   };
   return <Ctx.Provider value={state}>{children}</Ctx.Provider>;
+}
+
+/** Signs out and starts over at the login page: from the app, and from the steps a session must pass first. */
+export async function signOut(qc?: QueryClient): Promise<void> {
+  try {
+    await api.post("/auth/logout");
+  } catch {
+    /* the session may have ended already: the login page is where this goes either way */
+  }
+  qc?.clear();
+  // the tab's per-person state (the assistant's conversation) must not wait there for the next person
+  try {
+    sessionStorage.clear();
+  } catch {
+    /* storage blocked */
+  }
+  location.href = "/";
+}
+
+/** «خروج» on the pages a session must pass before the app (no phone at hand, the wrong account on a shared PC). */
+function SignOutLink() {
+  const qc = useQueryClient();
+  return (
+    <Button type="link" block style={{ marginTop: 8 }} onClick={() => signOut(qc)}>
+      خروج
+    </Button>
+  );
 }
 
 export function FullSpin() {
@@ -227,20 +246,13 @@ function FirstRunPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
   );
 }
 
-function MfaPage({ me, onDone }: { me: Me; onDone: () => void }) {
-  const [setup, setSetup] = useState<{ secret: string; uri: string; qr: string }>();
+/** A six-digit code, sent to <paramref name="path"/> ({code}). */
+function CodeForm({ path, onDone, submitText = "تأیید" }: { path: string; onDone: () => void; submitText?: string }) {
   const [loading, setLoading] = useState(false);
-  const start = async () => {
-    const r = await api.post<{ secret: string; uri: string }>("/auth/mfa/setup");
-    setSetup({ ...r, qr: await QRCode.toDataURL(r.uri, { margin: 1, width: 220 }) });
-  };
-  useEffect(() => {
-    if (!me.user.mfaEnabled) start().catch((e) => message.error(errorMessage(e)));
-  }, [me.user.mfaEnabled]);
   const submit = async (v: { code: string }) => {
     setLoading(true);
     try {
-      await api.post(me.user.mfaEnabled ? "/auth/mfa/verify" : "/auth/mfa/enable", v);
+      await api.post(path, v);
       onDone();
     } catch (e) {
       message.error(errorMessage(e));
@@ -249,31 +261,66 @@ function MfaPage({ me, onDone }: { me: Me; onDone: () => void }) {
     }
   };
   return (
-    <CenterCard title="ورود دومرحله‌ای" width={420}>
-      {!me.user.mfaEnabled && setup && (
-        <>
-          <Typography.Paragraph>سیاست امنیتی سازمان ورود دومرحله‌ای را الزامی کرده است. این کد را با برنامهٔ احراز هویت (مثل Google Authenticator) اسکن کنید.</Typography.Paragraph>
-          <div style={{ textAlign: "center" }}>
-            <img src={setup.qr} alt="QR" />
-            <div className="ltr muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
-              {setup.secret}
-            </div>
+    <Form layout="vertical" onFinish={submit} style={{ marginTop: 12 }}>
+      <Form.Item name="code" label="کد شش‌رقمی" rules={[{ required: true, message: "کد را وارد کنید" }]}>
+        <Input className="ltr" inputMode="numeric" maxLength={6} autoFocus />
+      </Form.Item>
+      <Button type="primary" htmlType="submit" block loading={loading}>
+        {submitText}
+      </Button>
+    </Form>
+  );
+}
+
+/** Enrolment in two-step sign-in: a new secret as a QR code (and text), then a code of the app proves it. */
+export function MfaEnrolment({ onDone, intro }: { onDone: () => void; intro?: ReactNode }) {
+  const [setup, setSetup] = useState<{ secret: string; uri: string; qr: string }>();
+  useEffect(() => {
+    api.post<{ secret: string; uri: string }>("/auth/mfa/setup")
+      .then(async (r) => setSetup({ ...r, qr: await QRCode.toDataURL(r.uri, { margin: 1, width: 220 }) }))
+      .catch((e) => message.error(errorMessage(e)));
+  }, []);
+  return (
+    <>
+      {intro}
+      {setup ? (
+        <div style={{ textAlign: "center" }}>
+          <img src={setup.qr} alt="QR" />
+          <div className="ltr muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
+            {setup.secret}
           </div>
-        </>
+        </div>
+      ) : (
+        <div style={{ textAlign: "center" }}>
+          <Spin />
+        </div>
       )}
-      <Form layout="vertical" onFinish={submit} style={{ marginTop: 12 }}>
-        <Form.Item name="code" label="کد شش‌رقمی" rules={[{ required: true }]}>
-          <Input className="ltr" inputMode="numeric" maxLength={6} autoFocus />
-        </Form.Item>
-        <Button type="primary" htmlType="submit" block loading={loading}>
-          تأیید
-        </Button>
-      </Form>
+      <CodeForm path="/auth/mfa/enable" onDone={onDone} />
+    </>
+  );
+}
+
+function MfaPage({ me, onDone }: { me: Me; onDone: () => void }) {
+  return (
+    <CenterCard title="ورود دومرحله‌ای" width={420}>
+      {me.user.mfaEnabled ? (
+        <>
+          <Typography.Paragraph>کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.</Typography.Paragraph>
+          <CodeForm path="/auth/mfa/verify" onDone={onDone} />
+        </>
+      ) : (
+        <MfaEnrolment
+          onDone={onDone}
+          intro={<Typography.Paragraph>سیاست امنیتی سازمان ورود دومرحله‌ای را الزامی کرده است. این کد را با برنامهٔ احراز هویت (مثل Google Authenticator) اسکن کنید.</Typography.Paragraph>}
+        />
+      )}
+      <SignOutLink />
     </CenterCard>
   );
 }
 
 export function ChangePasswordPage({ forced, onDone }: { forced?: boolean; onDone: () => void }) {
+  const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const submit = async (v: { current: string; new: string; repeat: string }) => {
     if (v.new !== v.repeat) return message.error("تکرار گذرواژه یکسان نیست.");
@@ -281,6 +328,8 @@ export function ChangePasswordPage({ forced, onDone }: { forced?: boolean; onDon
     try {
       await api.post("/auth/change-password", { current: v.current, new: v.new });
       message.success("گذرواژه تغییر کرد.");
+      // the typed passwords do not stay on the page
+      form.resetFields();
       onDone();
     } catch (e) {
       message.error(errorMessage(e));
@@ -288,8 +337,8 @@ export function ChangePasswordPage({ forced, onDone }: { forced?: boolean; onDon
       setLoading(false);
     }
   };
-  const form = (
-    <Form layout="vertical" onFinish={submit}>
+  const body = (
+    <Form form={form} layout="vertical" onFinish={submit}>
       <Form.Item name="current" label="گذرواژهٔ فعلی" rules={[{ required: true }]}>
         <Input.Password className="ltr" />
       </Form.Item>
@@ -304,5 +353,11 @@ export function ChangePasswordPage({ forced, onDone }: { forced?: boolean; onDon
       </Button>
     </Form>
   );
-  return forced ? <CenterCard title="تغییر گذرواژه الزامی است">{form}</CenterCard> : form;
+  return forced ? (
+    <CenterCard title="تغییر گذرواژه الزامی است">
+      <Typography.Paragraph type="secondary">گذرواژهٔ شما بازنشانی شده یا عمرش تمام شده است؛ برای ادامه گذرواژهٔ تازه‌ای بگذارید.</Typography.Paragraph>
+      {body}
+      <SignOutLink />
+    </CenterCard>
+  ) : body;
 }

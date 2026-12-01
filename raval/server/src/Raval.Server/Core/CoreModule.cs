@@ -128,6 +128,14 @@ public sealed class CoreModule : IModule
             var onRoot = cur.Scope == "global" || await db.Scalar<bool>(
                 "select exists(select 1 from iam.role_assignments where permission_level_id = @id and securable_id = @root)", new { id, root = WellKnown.SystemSecurable }, ct);
             if (onRoot) await GuardLevelRights(who, access, perms | (Perm)cur.Permissions, ct);
+            // … and on every other securable it is assigned on, the rule of granting or revoking there: only whoever manages
+            // that securable's permissions changes what the level gives on it (a security administrator holds no business rights)
+            if (perms != (Perm)cur.Permissions && !(who.IsSystem || who.User?.IsSystemAdmin == true))
+                foreach (var sid in await db.Query<Guid>("select distinct securable_id from iam.role_assignments where permission_level_id = @id and securable_id <> @root",
+                             new { id, root = WellKnown.SystemSecurable }, ct))
+                    if (!Securables.CanManageAcl(await access.Effective(who, sid, ct), sid))
+                        throw ApiException.Forbidden($"این سطح روی «{(await access.Securable(sid, ct))?.Title ?? "موردی"}» به کار رفته است و مدیریت دسترسی‌های آن با شما نیست؛ " +
+                                                     "تغییرش با مدیر دسترسی‌های همان مورد یا مدیر سامانه است.");
             await db.Exec("update iam.permission_levels set name = @Name, description = @Description, permissions = @p where id = @id and not is_builtin",
                 new { id, input.Name, input.Description, p = (long)perms }, ct);
             access.InvalidateAcl();
@@ -293,10 +301,13 @@ public sealed class CoreModule : IModule
             await access.DemandGlobal(who, attr.Manage, ct);
             return Results.Ok(await settings.GetForClient(type, ct));
         });
-        g.MapPut("/settings/{key}", async (string key, JsonNode body, UserContext who, AccessService access, SettingsService settings, AuditService audit, CancellationToken ct) =>
+        g.MapPut("/settings/{key}", async (string key, JsonNode body, UserContext who, AccessService access, SettingsService settings, AuditService audit,
+            IEnumerable<Security.ISettingsSaveGuard> guards, CancellationToken ct) =>
         {
             var (type, attr) = Section(key);
             await access.DemandGlobal(who, attr.Manage, ct);
+            // sections whose values hand out rights check them against what the administrator holds
+            foreach (var guard in guards) await guard.Check(who, type, body, ct);
             await settings.SetFromClient(type, body, who.Id, ct);
             access.InvalidateAcl();
             await audit.Write(who, "settings.changed", "settings", key, ct: ct);

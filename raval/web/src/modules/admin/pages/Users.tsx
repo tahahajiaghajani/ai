@@ -14,6 +14,8 @@ import { validMobile, validNationalCode } from "@/lib/validators";
 import { faNum } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
 import { AttributesEditor } from "../components/AttributesEditor";
+import { canActOn } from "../containment";
+import { usersExportUrl } from "../usersExport";
 import { ErrorAlert, GROUP_KINDS, GROUP_KIND_COLORS, Ltr, OrgUnitSelect, UserStatusTags, When, run, showSecret, useRefresh } from "../shared";
 
 const STATUS_FILTERS = [
@@ -47,7 +49,7 @@ export default function UsersPage() {
     else p.delete("user");
     setParams(p, { replace: true });
   };
-  const exportUrl = (format: string) => `/api/admin/users/export?${new URLSearchParams({ format, q, status: status === "active" || status === "disabled" ? status : "", ...(unit ? { orgUnitId: unit, subtree: String(subtree) } : {}) })}`;
+  const exportUrl = (format: "xlsx" | "csv") => usersExportUrl(format, { q, status, unit, subtree });
 
   return (
     <div className="page">
@@ -323,7 +325,9 @@ function SecurityTab({ u, onDeleted }: { u: any; onDeleted: () => void }) {
   const [pwOpen, setPwOpen] = useState(false);
   const after = () => refresh("admin-user", "admin-users");
   const self = me.user.id === u.id;
-  const reset = canAny(["reset_passwords", "manage_users"]);
+  // an account with more global rights than the viewer's is theirs to see, not to act on (the server refuses it)
+  const actOn = self || canActOn({ isSystemAdmin: me.user.isSystemAdmin, permissions: me.permissions }, u);
+  const reset = actOn && canAny(["reset_passwords", "manage_users"]);
   const local = u.source === "local" && !u.isService;
   return (
     <Space orientation="vertical" style={{ width: "100%" }} size="middle">
@@ -344,18 +348,18 @@ function SecurityTab({ u, onDeleted }: { u: any; onDeleted: () => void }) {
         )}
         {reset && local && <Button onClick={() => setPwOpen(true)}>تعیین گذرواژه</Button>}
         {reset && u.locked && <Button onClick={() => run(() => api.post(`/admin/users/${u.id}/unlock`), "قفل حساب باز شد.", after)}>باز کردن قفل</Button>}
-        {canAny(["reset_passwords", "manage_security"]) && u.mfaEnabled && (
+        {actOn && canAny(["reset_passwords", "manage_security"]) && u.mfaEnabled && (
           <Popconfirm title="ورود دومرحله‌ای بازنشانی شود؟ کاربر در ورود بعدی دوباره آن را راه‌اندازی می‌کند." onConfirm={() => run(() => api.post(`/admin/users/${u.id}/reset-mfa`), "بازنشانی شد.", after)}>
             <Button>بازنشانی ورود دومرحله‌ای</Button>
           </Popconfirm>
         )}
-        {canAny(["manage_users", "manage_security"]) && u.activeSessions > 0 && (
+        {actOn && canAny(["manage_users", "manage_security"]) && u.activeSessions > 0 && (
           <Popconfirm title="همهٔ نشست‌های این کاربر بسته شود؟" onConfirm={() => run(() => api.post(`/admin/users/${u.id}/revoke-sessions`), "نشست‌ها بسته شد.", after)}>
             <Button>بستن نشست‌ها</Button>
           </Popconfirm>
         )}
       </Space>
-      {can("manage_users") && !self && (
+      {can("manage_users") && !self && actOn && (
         <Space wrap>
           {u.status === "active" ? (
             <>

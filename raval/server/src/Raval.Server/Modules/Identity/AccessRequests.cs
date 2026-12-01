@@ -37,6 +37,29 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
         await db.One<RequestRow>("select id, securable_id, requester_id, permission_level_id, reason, status, valid_to from iam.access_requests where id = @id", new { id }, ct)
         ?? throw ApiException.NotFound("درخواست پیدا نشد.");
 
+    /// <summary>
+    /// Whether the person can grant a level on the securable, as the permissions panel decides it: they manage its
+    /// permissions (on the system root «manage security» does) and, on the root, the level is within their own rights
+    /// (system administrators any). The request lists, the approver notifications and the decisions all ask this.
+    /// </summary>
+    private async Task<bool> CanDecide(UserContext who, Guid securableId, long levelPermissions, CancellationToken ct)
+    {
+        var mine = await access.Effective(who, securableId, ct);
+        if (!Securables.CanManageAcl(mine, securableId)) return false;
+        return securableId != WellKnown.SystemSecurable || who.User?.IsSystemAdmin == true || ((Perm)levelPermissions & ~mine) == Perm.None;
+    }
+
+    private Task<long> LevelPermissions(Guid levelId, CancellationToken ct) =>
+        db.Scalar<long>("select permissions from iam.permission_levels where id = @levelId", new { levelId }, ct);
+
+    private async Task<UserContext?> ContextOf(Guid userId, CancellationToken ct)
+    {
+        var u = await db.One<(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin)>("""
+            select id, username::text, display_name, org_unit_id, is_system_admin from iam.users where id = @userId and deleted_at is null and status = 'active'
+            """, new { userId }, ct);
+        return u.Id == Guid.Empty ? null : UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, ""));
+    }
+
     /// <summary>What the request page shows for a securable: its title (only when the person may see it), their current rights, requestable levels.</summary>
     public async Task<object> Target(UserContext who, Guid securableId, CancellationToken ct)
     {
@@ -79,8 +102,16 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
                 """, new { sid = s.Id, u = me.Id, l = level.Id }, ct))
             throw ApiException.Conflict("درخواست مشابهی در انتظار تصمیم است.", "duplicate");
 
-        var approvers = (await directory.UsersWith(s.Id, Perm.ManagePermissions, 50, ct)).Where(u => u != me.Id).ToList();
-        if (approvers.Count == 0) approvers = (await directory.GlobalHolders(Perm.ManageSecurity, 20, ct)).Where(u => u != me.Id).ToList();
+        // the people who can decide it: the securable's permission managers (on the system root the security
+        // administrators whose own rights cover the level); else the system administrators
+        var approvers = new List<Guid>();
+        foreach (var u in s.Id == WellKnown.SystemSecurable
+                     ? (await directory.UsersWith(s.Id, Perm.ManageSecurity, 50, ct)).Union(await directory.UsersWith(s.Id, Perm.ManagePermissions, 50, ct))
+                     : await directory.UsersWith(s.Id, Perm.ManagePermissions, 50, ct))
+            if (u != me.Id && await ContextOf(u, ct) is { } ctx && await CanDecide(ctx, s.Id, level.Permissions, ct)) approvers.Add(u);
+        if (approvers.Count == 0)
+            approvers = (await db.Query<Guid>("select id from iam.users where is_system_admin and deleted_at is null and status = 'active' and id <> @me order by created_at limit 20",
+                new { me = me.Id }, ct)).ToList();
 
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
@@ -132,9 +163,11 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
     public async Task<List<JsonObject>> Approvals(UserContext who, CancellationToken ct)
     {
         var rows = await db.Rows(Select + " where r.status = 'pending' and r.requester_id <> @u order by r.created_at limit 500", new { u = who.Id }, ct);
+        var levels = (await db.Query<(Guid Id, long Permissions)>("select id, permissions from iam.permission_levels", ct: ct)).ToDictionary(x => x.Id, x => x.Permissions);
         var result = new List<JsonObject>();
         foreach (var r in rows)
-            if (await access.Has(who, Guid.Parse(r["securableId"]!.GetValue<string>()), Perm.ManagePermissions, ct)) result.Add(r);
+            if (await CanDecide(who, Guid.Parse(r["securableId"]!.GetValue<string>()), levels.GetValueOrDefault(Guid.Parse(r["permissionLevelId"]!.GetValue<string>())), ct))
+                result.Add(r);
         return result;
     }
 
@@ -147,10 +180,11 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
         var r = await Load(id, ct);
         if (r.Status != "pending") throw ApiException.Conflict("دربارهٔ این درخواست قبلاً تصمیم گرفته شده است.", "decided");
         if (r.RequesterId == me.Id) throw ApiException.Forbidden("درخواست خودتان را نمی‌توانید تأیید کنید.");
-        await access.Demand(who, r.SecurableId, Perm.ManagePermissions, ct, "برای تصمیم دربارهٔ این درخواست باید مدیر دسترسی‌های این مورد باشید.");
+        var level = input.PermissionLevelId ?? r.PermissionLevelId;
+        if (!await CanDecide(who, r.SecurableId, await LevelPermissions(level, ct), ct))
+            throw ApiException.Forbidden("برای تصمیم دربارهٔ این درخواست باید مدیر دسترسی‌های این مورد باشید (و این سطح در حد دسترسی خودتان باشد).");
         var s = await access.Securable(r.SecurableId, ct) ?? throw ApiException.NotFound();
         var target = input.GrantOn == "acl" ? s.AclId : s.Id;
-        var level = input.PermissionLevelId ?? r.PermissionLevelId;
         var validTo = input.ValidTo is not null ? Dates.Utc(input.ValidTo, endOfDay: true) : r.ValidTo;
         var assignment = await securables.AddAssignment(who, target, new AssignmentInput("user", r.RequesterId, level, ValidTo: validTo,
             Reason: $"درخواست دسترسی: {r.Reason}"), ct);
@@ -181,7 +215,8 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
         var me = who.Require();
         var r = await Load(id, ct);
         if (r.Status != "pending") throw ApiException.Conflict("دربارهٔ این درخواست قبلاً تصمیم گرفته شده است.", "decided");
-        await access.Demand(who, r.SecurableId, Perm.ManagePermissions, ct, "برای تصمیم دربارهٔ این درخواست باید مدیر دسترسی‌های این مورد باشید.");
+        if (!await CanDecide(who, r.SecurableId, await LevelPermissions(r.PermissionLevelId, ct), ct))
+            throw ApiException.Forbidden("برای تصمیم دربارهٔ این درخواست باید مدیر دسترسی‌های این مورد باشید (و این سطح در حد دسترسی خودتان باشد).");
         var s = await access.Securable(r.SecurableId, ct) ?? throw ApiException.NotFound();
         await db.Tx(async (c, tx) =>
         {
