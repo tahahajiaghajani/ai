@@ -132,7 +132,12 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         }
         catch (Exception e)
         {
-            try { if (p is { HasExited: false }) p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            try
+            {
+                // killed and waited for, so the scanner lets go of the temp file before it is deleted
+                if (p is { HasExited: false }) { p.Kill(entireProcessTree: true); p.WaitForExit(TimeSpan.FromSeconds(10)); }
+            }
+            catch { /* already gone */ }
             if (ct.IsCancellationRequested) throw;
             log.LogWarning(e, "antivirus scan failed or timed out; upload refused");
             throw ApiException.Unavailable("بررسی ضدویروس انجام نشد و فایل پذیرفته نشد؛ کمی بعد دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.", "scan_failed");
