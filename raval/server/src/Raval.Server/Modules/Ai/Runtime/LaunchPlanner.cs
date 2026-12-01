@@ -1,0 +1,302 @@
+using System.Diagnostics;
+using System.Text.RegularExpressions;
+using Raval.Core.Resources;
+
+namespace Raval.Modules.Ai.Runtime;
+
+/// <summary>A GPU (or other accelerator) as llama-server --list-devices reports it.</summary>
+public sealed record LlamaDevice(string Backend, int Index, string Name, long TotalMb, long FreeMb)
+{
+    public string Id => Backend + Index;
+}
+
+/// <summary>An installed llama.cpp build: &lt;llamaDir&gt;/{cuda,vulkan,cpu}/llama-server(.exe).</summary>
+public sealed record LlamaBuild(string Backend, string Executable, IReadOnlyList<LlamaDevice> Devices, string? ProbeError = null);
+
+public static partial class LlamaDevices
+{
+    public static readonly string[] Backends = ["cuda", "vulkan", "cpu"];
+    public static string ExeName => OperatingSystem.IsWindows() ? "llama-server.exe" : "llama-server";
+
+    /// <summary>Builds present under <paramref name="llamaDir"/> (devices not probed yet).</summary>
+    public static IReadOnlyList<LlamaBuild> Discover(string llamaDir) =>
+        Backends.Select(b => new LlamaBuild(b, Path.Combine(llamaDir, b, ExeName), []))
+            .Where(b => File.Exists(b.Executable)).ToList();
+
+    [GeneratedRegex(@"^\s*([A-Za-z_]+?)(\d+)\s*:\s*(.+?)\s*\(\s*(\d+)\s*MiB\s*,\s*(\d+)\s*MiB\s+free\s*\)\s*$", RegexOptions.Multiline)]
+    private static partial Regex DeviceLine();
+
+    /// <summary>Parses "Available devices:" lines, e.g. "  CUDA0: NVIDIA RTX A4000 (16376 MiB, 15890 MiB free)".
+    /// Software renderers (llvmpipe, SwiftShader, Microsoft Basic Render Driver) are ignored.</summary>
+    public static IReadOnlyList<LlamaDevice> Parse(string output)
+    {
+        var list = new List<LlamaDevice>();
+        foreach (Match m in DeviceLine().Matches(output ?? ""))
+        {
+            var name = m.Groups[3].Value.Trim();
+            if (name.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) || name.Contains("lavapipe", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("SwiftShader", StringComparison.OrdinalIgnoreCase) || name.Contains("Basic Render", StringComparison.OrdinalIgnoreCase))
+                continue;
+            list.Add(new LlamaDevice(m.Groups[1].Value, int.Parse(m.Groups[2].Value), name, long.Parse(m.Groups[4].Value), long.Parse(m.Groups[5].Value)));
+        }
+        return list;
+    }
+
+    /// <summary>Runs "llama-server --list-devices" (15 s limit).</summary>
+    public static async Task<LlamaBuild> Probe(LlamaBuild build, CancellationToken ct = default)
+    {
+        if (build.Backend == "cpu") return build;
+        try
+        {
+            var psi = new ProcessStartInfo(build.Executable)
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+                WorkingDirectory = Path.GetDirectoryName(build.Executable)!,
+            };
+            psi.ArgumentList.Add("--list-devices");
+            using var p = Process.Start(psi) ?? throw new InvalidOperationException("process did not start");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            var stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderr = p.StandardError.ReadToEndAsync(timeout.Token);
+            try { await p.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException) { try { p.Kill(true); } catch { } throw new TimeoutException("--list-devices did not answer in 15 s"); }
+            var text = await stdout + "\n" + await stderr;
+            return build with { Devices = Parse(text).Where(d => Matches(build.Backend, d.Backend)).ToList() };
+        }
+        catch (Exception e) { return build with { ProbeError = e.Message }; }
+    }
+
+    private static bool Matches(string build, string device) => build switch
+    {
+        "cuda" => device.StartsWith("CUDA", StringComparison.OrdinalIgnoreCase),
+        "vulkan" => device.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+        _ => true,
+    };
+}
+
+/// <summary>Runtime options from <c>AiSettings</c> that change how a model is launched.</summary>
+public sealed record RuntimeOverrides(
+    string Backend = "auto",
+    int GpuLayers = -1,
+    int Slots = 0,
+    int ContextPerSlot = 0,
+    int Threads = 0,
+    IReadOnlyList<string>? ExtraArgs = null);
+
+public sealed record PlanInput(
+    string Role,
+    ModelEntry Model,
+    string ModelPath,
+    HardwareProfile Profile,
+    IReadOnlyList<LlamaBuild> Builds,
+    RuntimeOverrides Overrides,
+    int Port,
+    string ApiKey,
+    /// <summary>RAM free for this model now (MB).</summary>
+    long AvailableRamMb,
+    /// <summary>Video memory other roles' plans already take (MB).</summary>
+    long VramUsedByOthersMb = 0);
+
+public sealed record LaunchPlan(
+    string Role,
+    string Backend,
+    string Executable,
+    IReadOnlyList<string> Args,
+    int GpuLayers,
+    bool FullOffload,
+    int Threads,
+    int Parallel,
+    int ContextPerSlot,
+    int ContextTotal,
+    int Port,
+    long EstimatedRamMb,
+    long EstimatedVramMb,
+    IReadOnlyList<string> Warnings,
+    string? Error = null)
+{
+    public bool Ok => Error is null;
+
+    /// <summary>The command line for logs and the admin page (API key masked).</summary>
+    public string Display()
+    {
+        var parts = new List<string> { Path.GetFileName(Executable) };
+        for (var i = 0; i < Args.Count; i++)
+        {
+            var a = Args[i];
+            parts.Add(i > 0 && Args[i - 1] == "--api-key" ? "••••" : a.Contains(' ') ? $"\"{a}\"" : a);
+        }
+        return string.Join(' ', parts);
+    }
+}
+
+/// <summary>
+/// Hardware-aware launch of llama-server (a pure function, tested for several machines):
+/// <list type="bullet">
+/// <item>backend: CUDA when the cuda build sees an NVIDIA GPU with room, else Vulkan (AMD/Intel/NVIDIA without CUDA),
+/// else CPU — or the backend forced in the settings;</item>
+/// <item>-ngl from free video memory (minus what the other roles' plans take and a reserve) against the model's
+/// layer size plus its KV cache: all layers when they fit, a part otherwise, CPU when none fit;</item>
+/// <item>--parallel = slots (chat: HardwareProfile.AiSlots; large chat: half; embeddings/reranker: a few),
+/// context = AiContext × slots capped by the model's trained context and by memory, --threads from AiThreads
+/// (fewer when the model runs fully on the GPU), --cont-batching, mmap (default), bind 127.0.0.1 with an API key;</item>
+/// <item>embeddings get --embedding and rerankers --reranking, with a batch that holds a whole input.</item>
+/// </list>
+/// </summary>
+public static class LaunchPlanner
+{
+    private const long ReserveVramMb = 600;
+    private const long ComputeOverheadMb = 450;
+
+    public static LaunchPlan Plan(PlanInput input)
+    {
+        var warnings = new List<string>();
+        var o = input.Overrides;
+        var m = input.Model;
+        var role = input.Role;
+        var embedLike = role is ModelRoles.Embed or ModelRoles.Rerank;
+        LaunchPlan Fail(string error) => new(role, "", "", [], 0, false, 0, 0, 0, 0, input.Port, 0, 0, warnings, error);
+
+        if (input.Builds.Count == 0) return Fail("موتور llama.cpp نصب نشده است (پوشهٔ llama با زیرپوشه‌های cpu، vulkan یا cuda).");
+
+        // ---- slots and context
+        var profileSlots = Math.Max(1, o.Slots > 0 ? o.Slots : input.Profile.AiSlots);
+        var parallel = role switch
+        {
+            ModelRoles.Chat => profileSlots,
+            ModelRoles.ChatLarge => Math.Max(1, profileSlots / 2),
+            _ => Math.Clamp(input.Profile.AiSlots / 2, 1, 4),
+        };
+        var trainCtx = m.TrainCtx is > 0 ? m.TrainCtx.Value : embedLike ? 512 : 4096;
+        // embeddings/reranking: one input must fit one micro-batch; 2048 tokens holds a document chunk and keeps the
+        // attention buffer small (it grows with the square of the batch)
+        var wanted = embedLike ? Math.Min(trainCtx, 2048)
+            : o.ContextPerSlot > 0 ? o.ContextPerSlot : input.Profile.AiContext;
+        if (m.Ctx is > 0) wanted = Math.Min(wanted, m.Ctx.Value);
+        var ctx = Math.Max(embedLike ? 128 : 1024, Math.Min(wanted, trainCtx));
+        if (!embedLike && wanted > trainCtx) warnings.Add($"طول متن هر slot به طول آموزش مدل ({trainCtx}) محدود شد.");
+
+        // ---- sizes
+        var weightsMb = Math.Max(1, m.SizeBytes / (1024 * 1024));
+        var kvBytesPerToken = m.KvBytesPerToken is > 0 ? m.KvBytesPerToken.Value : (long)(weightsMb * 1024 * 1024 * 2.5e-5);
+        double KvMb(int perSlot, int slots) => kvBytesPerToken * (double)perSlot * slots / (1024 * 1024);
+        var layers = Math.Max(1, m.Layers ?? 32);
+
+        // ---- memory: shrink context, then slots, until weights + KV fit the free RAM (CPU) — re-checked for the GPU below
+        var ramBudget = Math.Max(512, (long)(input.AvailableRamMb * 0.85));
+        if (weightsMb + ComputeOverheadMb > input.Profile.Hardware.TotalRamMb && input.Profile.Hardware.TotalRamMb > 0)
+            return Fail($"مدل ({weightsMb / 1024.0:0.#} گیگابایت) برای حافظهٔ این دستگاه بزرگ است؛ مدل کوچک‌تری انتخاب کنید.");
+
+        // ---- backend
+        var forced = o.Backend is "cpu" or "vulkan" or "cuda" ? o.Backend : null;
+        LlamaBuild? Build(string b) => input.Builds.FirstOrDefault(x => x.Backend == b);
+        var cpu = Build("cpu");
+        var nvidia = input.Profile.Hardware.Gpus.Where(g => g.Vendor == "NVIDIA").ToList();
+        long FreeVram(LlamaBuild b)
+        {
+            if (b.Backend == "vulkan") return b.Devices.Sum(d => d.FreeMb);
+            if (b.Backend != "cuda") return 0;
+            var listed = b.Devices.Sum(d => d.FreeMb);
+            var smi = nvidia.Sum(g => g.FreeMb);
+            if (listed > 0 && smi > 0) return Math.Min(listed, smi); // the more careful of the two readings
+            if (listed > 0) return listed;
+            return b.ProbeError is not null ? smi : 0;              // probe failed: trust nvidia-smi
+        }
+        LlamaBuild? gpu = null;
+        if (forced is not null)
+        {
+            var f = Build(forced);
+            if (f is null) warnings.Add($"نسخهٔ {forced} موتور نصب نیست؛ انتخاب خودکار.");
+            else if (forced == "cpu") gpu = null;
+            else gpu = f;
+            if (f is null) forced = null;
+        }
+        if (forced is null)
+            foreach (var b in new[] { "cuda", "vulkan" })
+                if (Build(b) is { } candidate && FreeVram(candidate) - input.VramUsedByOthersMb >= 1024)
+                {
+                    gpu = candidate;
+                    break;
+                }
+
+        // ---- GPU layers
+        var ngl = 0;
+        var full = false;
+        long vramMb = 0;
+        if (gpu is not null)
+        {
+            var budget = FreeVram(gpu) - input.VramUsedByOthersMb - ReserveVramMb;
+            var perLayer = weightsMb / (double)(layers + 1);
+            var kvPerLayer = KvMb(ctx, parallel) / layers;
+            if (o.GpuLayers >= 0) ngl = Math.Min(o.GpuLayers, layers + 1);
+            else if (weightsMb + KvMb(ctx, parallel) + ComputeOverheadMb <= budget) ngl = layers + 1;
+            else ngl = (int)Math.Clamp(Math.Floor((budget - ComputeOverheadMb) / (perLayer + kvPerLayer)), 0, layers);
+            full = ngl > layers;
+            if (ngl == 0 && forced is null)
+            {
+                warnings.Add("حافظهٔ گرافیکی آزاد کافی نیست؛ مدل روی پردازنده اجرا می‌شود.");
+                gpu = null;
+            }
+            else
+            {
+                vramMb = (long)Math.Ceiling(full ? weightsMb + KvMb(ctx, parallel) + ComputeOverheadMb
+                    : ngl * (perLayer + kvPerLayer) + ComputeOverheadMb);
+                if (!full) warnings.Add($"فقط {ngl} از {layers} لایه روی GPU جا شد؛ سرعت کمتر از اجرای کامل روی GPU است.");
+            }
+        }
+        if (gpu is null && cpu is null)
+        {
+            if (input.Builds.Count == 0) return Fail("موتور llama.cpp نصب نیست.");
+            // only GPU builds installed: run with no layers offloaded
+            gpu = input.Builds[0];
+            ngl = 0;
+            warnings.Add("نسخهٔ CPU موتور نصب نیست؛ نسخهٔ GPU بدون بارگذاری لایه روی GPU اجرا می‌شود.");
+        }
+
+        // ---- RAM for what stays on the CPU (weights are memory-mapped; KV for CPU layers)
+        double CpuFraction() => gpu is null || ngl == 0 ? 1.0 : full ? 0.0 : Math.Max(0, 1 - ngl / (double)(layers + 1));
+        long RamNeed(int perSlot, int slots) => (long)Math.Ceiling(weightsMb * CpuFraction() + KvMb(perSlot, slots) * CpuFraction() + ComputeOverheadMb * 0.5);
+        var minCtx = embedLike ? Math.Min(ctx, 512) : Math.Min(ctx, 2048);
+        while (RamNeed(ctx, parallel) > ramBudget && ctx > minCtx)
+            ctx = Math.Max(minCtx, ctx / 2 / 256 * 256);
+        while (RamNeed(ctx, parallel) > ramBudget && parallel > 1) parallel--;
+        var ramMb = RamNeed(ctx, parallel);
+        if (ramMb > ramBudget)
+            warnings.Add($"حافظهٔ آزاد کم است ({input.AvailableRamMb} مگابایت آزاد، نیاز حدود {ramMb}). سامانه ممکن است کند شود.");
+        else if (ctx < wanted && !embedLike)
+            warnings.Add($"برای حافظهٔ آزاد، طول متن هر slot به {ctx} و تعداد slot به {parallel} کاهش یافت.");
+
+        // ---- threads
+        var threads = Math.Max(1, o.Threads > 0 ? o.Threads : input.Profile.AiThreads);
+        if (embedLike) threads = Math.Max(1, Math.Min(threads, Math.Max(2, threads / 2)));
+        if (full) threads = Math.Min(threads, 4);
+
+        // ---- arguments
+        var build = gpu ?? cpu!;
+        var args = new List<string>
+        {
+            "-m", input.ModelPath,
+            "--host", "127.0.0.1",
+            "--port", input.Port.ToString(),
+            "--api-key", input.ApiKey,
+            "--alias", m.Name,
+            "-c", (ctx * parallel).ToString(),
+            "-np", parallel.ToString(),
+            "-t", threads.ToString(),
+            "-ngl", (full ? 999 : ngl).ToString(),
+            "--cont-batching",
+            "--metrics",
+        };
+        if (role == ModelRoles.Embed) args.AddRange(["--embedding", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
+        if (role == ModelRoles.Rerank) args.AddRange(["--reranking", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
+        if (m.Args is { Count: > 0 } extra) args.AddRange(extra);
+        if (o.ExtraArgs is { Count: > 0 } global) args.AddRange(global);
+
+        return new LaunchPlan(role, build.Backend, build.Executable, args, gpu is null ? 0 : ngl, full, threads, parallel, ctx, ctx * parallel,
+            input.Port, ramMb, vramMb, warnings);
+    }
+
+    /// <summary>Seconds a load usually takes (from the model size; refined by the measured load time).</summary>
+    public static int EstimateLoadSeconds(ModelEntry? m, TimeSpan? measured) =>
+        measured is { } t ? (int)Math.Ceiling(t.TotalSeconds) : m is null ? 10 : 3 + (int)Math.Ceiling(m.SizeBytes / (400.0 * 1024 * 1024));
+}
