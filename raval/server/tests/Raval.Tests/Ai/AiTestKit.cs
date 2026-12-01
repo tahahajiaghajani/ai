@@ -286,30 +286,35 @@ public sealed class FakeProcessHost(FakeNetwork network) : ILlamaProcessHost
 public sealed class FakeProcess(int id, LaunchPlan plan, FakeLlm server) : IHostedProcess
 {
     private readonly TaskCompletionSource _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int? _exitCode;
+    private bool _disposed;
     public int Id { get; } = id;
     public LaunchPlan Plan { get; } = plan;
     public FakeLlm Server { get; } = server;
     public bool HasExited => _exit.Task.IsCompleted;
-    public int? ExitCode { get; private set; }
+    /// <summary>Unknown once disposed, as with a real process.</summary>
+    public int? ExitCode => _disposed ? null : _exitCode;
     public Task Exited => _exit.Task;
     public bool Killed { get; private set; }
+    /// <summary>What it printed (a loader failure prints nothing).</summary>
+    public IReadOnlyList<string> Output { get; set; } = ["error: simulated crash"];
 
     public void Kill()
     {
         Killed = true;
-        ExitCode ??= -1;
+        _exitCode ??= -1;
         _exit.TrySetResult();
     }
 
     /// <summary>Simulates a crash.</summary>
     public void Crash(int code = 3)
     {
-        ExitCode = code;
+        _exitCode = code;
         _exit.TrySetResult();
     }
 
-    public IReadOnlyList<string> Tail(int lines = 30) => ["error: simulated crash"];
-    public void Dispose() { }
+    public IReadOnlyList<string> Tail(int lines = 30) => Output;
+    public void Dispose() => _disposed = true;
 }
 
 /// <summary>

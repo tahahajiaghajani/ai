@@ -625,6 +625,27 @@ public class LlamaRuntimeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CrashWithoutOutputIsReportedWithItsExitCode()
+    {
+        await Ready();
+        var process = _host.Current(ModelRoles.Chat)!;
+        // Windows' loader stops a llama-server whose CUDA or Visual C++ DLL is missing before it prints anything
+        process.Output = [];
+        process.Crash(unchecked((int)0xC0000135));
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Backoff, what: "backoff");
+        Assert.Contains("0xC0000135", _runtime.View(ModelRoles.Chat).Message);
+
+        _time.Advance(TimeSpan.FromSeconds(2));
+        await _runtime.Supervise();
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "restarted");
+        var second = _host.Current(ModelRoles.Chat)!;
+        second.Output = [];
+        second.Crash(3);
+        await Wait.Until(() => _runtime.View(ModelRoles.Chat).State == RoleState.Backoff, what: "backoff again");
+        Assert.EndsWith("کد خروج 3", _runtime.View(ModelRoles.Chat).Message);
+    }
+
+    [Fact]
     public async Task AdministratorStopAndStart()
     {
         await Ready();

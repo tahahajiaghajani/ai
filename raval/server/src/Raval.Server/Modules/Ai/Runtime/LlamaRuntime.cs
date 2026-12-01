@@ -521,14 +521,23 @@ internal sealed class LlamaRuntime : BackgroundService
         {
             if (r.Generation != gen) return; // stopped or replaced on purpose
             r.LastOutput = process.Tail(20);
+            var code = process.ExitCode; // before KillProcess disposes the process (then it is unknown)
             KillProcess(r);
-            var reason = r.LastOutput.LastOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? $"کد خروج {process.ExitCode}";
+            var reason = r.LastOutput.LastOrDefault(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? ExitCodeText(code);
             _log.LogWarning("AI runtime {Role} exited unexpectedly: {Reason}", r.Name, reason);
             Backoff(r, "llama-server بسته شد: " + reason);
         }
         finally { r.Lock.Release(); }
         Raise();
     }
+
+    /// <summary>"exit code 3"; Windows status codes also in hex (0xC0000135: a DLL such as CUDA's or Visual C++'s is missing).</summary>
+    internal static string ExitCodeText(int? code) => code switch
+    {
+        null => "کد خروج نامعلوم",
+        < 0 => $"کد خروج {code} (0x{code.Value:X8})",
+        _ => $"کد خروج {code}",
+    };
 
     /// <summary>Restart later: 1, 2, 4 … 300 seconds; after 8 failures in a row an administrator must act.</summary>
     private void Backoff(Role r, string reason)
