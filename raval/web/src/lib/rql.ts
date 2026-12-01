@@ -994,15 +994,15 @@ class Parser {
     const max = nk.length <= 4 ? 1 : 2;
     let best: RqlField | null = null;
     let bestDistance = Number.MAX_SAFE_INTEGER;
-    this.fields.forEach((f, i) => {
-      if (!filterable(f)) return;
+    for (let i = 0; i < this.fields.length; i++) {
+      if (!filterable(this.fields[i])) continue;
       for (const candidate of [labels[i], keys[i]]) {
         if (Math.abs(candidate.length - nk.length) > max) continue; // further than max whatever the letters
         const d = distance(nk, candidate);
-        if (d < bestDistance) { bestDistance = d; best = f; }
+        if (d < bestDistance) { bestDistance = d; best = this.fields[i]; }
       }
-    });
-    return best !== null && bestDistance <= max ? (best as RqlField).label : null;
+    }
+    return best && bestDistance <= max ? best.label : null;
   }
 
   private usable(f: RqlField, at: Tok): boolean {
