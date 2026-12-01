@@ -176,9 +176,10 @@ public static class FormDatasets
         var synonyms = new List<string> { form.Title, form.Key };
         var bare = StripFormWord(form.Title);
         if (bare != form.Title) synonyms.Add(bare);
-        // «درخواست وام» is also asked about as «وام»
+        // «درخواست وام» is also asked about as «وام», and as «درخواست‌ها» (its noun, which process cases have only as a synonym)
         var words = bare.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length >= 2 && GenericLead.Contains(words[0])) synonyms.Add(string.Join(' ', words[1..]));
+        if (NlParser.Tokens(bare) is { Length: >= 2 } stems && RecordNouns.Contains(stems[0])) synonyms.Add(stems[0]);
         var measure = fields.FirstOrDefault(f => f.Format == "currency") ?? fields.FirstOrDefault(f => f.Measure && !f.Key.StartsWith('_'));
         // row filters resolve against the forms module's own reading of the schema
         var parsed = FormsSchema.Parse(form.Schema ?? new JsonObject());
@@ -195,6 +196,9 @@ public static class FormDatasets
     }
 
     private static readonly HashSet<string> GenericLead = ["درخواست", "فرم", "ثبت", "فهرست", "لیست", "پرونده", "گزارش", "اطلاعات", "سامانه", "پرسشنامه"];
+
+    /// <summary>Leading words that name the form's records themselves (not «پرونده», the noun of process cases).</summary>
+    private static readonly HashSet<string> RecordNouns = ["درخواست", "پرسشنامه"];
 
     private static string PersianTitle(FormRow f) => f.Status == "archived" ? f.Title + " (بایگانی)" : f.Title;
 

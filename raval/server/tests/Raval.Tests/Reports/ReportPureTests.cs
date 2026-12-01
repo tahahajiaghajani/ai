@@ -244,6 +244,74 @@ public class ReportPureTests
     }
 
     [Fact]
+    public void RequestsAreTheFormNamedForThemNotProcessCases()
+    {
+        // «درخواست» is only a synonym of process cases, while «درخواست وام» is named for it: the form answers, the cases stay a candidate
+        const string q = "تعداد درخواست‌ها به تفکیک ماه";
+        var ranked = NlParser.RankDatasets(q, Catalog);
+        Assert.Equal(ReportSeed.Dataset, ranked[0].Dataset.Key);
+        Assert.Equal(["instances"], NlParser.Alternatives(ranked).Select(m => m.Dataset.Key));
+        var p = Parse(q);
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal(("createdAt", "jalali_month"), (p.Spec.Dimensions.Single().Field, p.Spec.Dimensions.Single().Bucket));
+
+        // what only cases have still picks them, without a doubt
+        foreach (var cases in new[] { "تعداد درخواست‌های در جریان", "میانگین مدت رسیدگی درخواست‌ها", "تعداد پرونده‌ها به تفکیک وضعیت" })
+        {
+            var r = NlParser.RankDatasets(cases, Catalog);
+            Assert.Equal("instances", r[0].Dataset.Key);
+            Assert.Empty(NlParser.Alternatives(r));
+        }
+        Assert.Empty(NlParser.Alternatives(NlParser.RankDatasets("تعداد درخواست‌های وام شعبه تهران در ماه گذشته", Catalog)));
+        // without such a form «درخواست» still means cases
+        Assert.Equal("instances", NlParser.ChooseDataset(q, [.. SystemDatasets.All.Select(d => (d, Full))])!.Value.Dataset.Key);
+    }
+
+    private static readonly DatasetDef LoanWithIncome = FormDatasets.Build(new FormRow
+    {
+        Id = Guid.NewGuid(), Key = "loan2", Title = "درخواست وام", Status = "published", WorkspaceId = Guid.NewGuid(), SecurableId = Guid.NewGuid(),
+        CurrentVersion = 1, Settings = new JsonObject(), Schema = JsonNode.Parse("""
+            {"components":[
+              {"type":"currency","key":"amount","label":"مبلغ"},
+              {"type":"currency","key":"income","label":"درآمد ماهانه","sensitive":true},
+              {"type":"select","key":"loanType","label":"نوع وام","options":[{"value":"home","label":"مسکن"},{"value":"car","label":"خودرو"}]}
+            ]}
+            """)!.AsObject(),
+    }, null);
+
+    [Fact]
+    public void AConfidentialFieldIsNamedAsSuchNeverReplacedByAnother()
+    {
+        var masked = new Scope { ViewSensitive = false };
+        foreach (var q in new[] { "مجموع درآمد ماهانه به تفکیک نوع وام", "میانگین درآمد ماهانه درخواست وام" })
+        {
+            var p = NlParser.Parse(q, LoanWithIncome, masked, null, Now);
+            Assert.Null(p.Spec);
+            Assert.Contains("«درآمد ماهانه» محرمانه است", p.Refusal);
+        }
+        // mentioned besides what is asked, it is left out with a note (and «ماهانه» of its name is no monthly grouping)
+        var counted = NlParser.Parse("تعداد وام‌ها به تفکیک نوع وام و درآمد ماهانه", LoanWithIncome, masked, null, Now);
+        Assert.Equal(["loanType"], counted.Spec!.Dimensions.Select(d => d.Field));
+        Assert.Contains(counted.Notes, n => n.Contains("«درآمد ماهانه» محرمانه است"));
+
+        // whoever may see it gets it
+        var full = NlParser.Parse("مجموع درآمد ماهانه به تفکیک نوع وام", LoanWithIncome, Full, null, Now);
+        Assert.Equal(("sum", "income"), (full.Spec!.Measures.Single().Agg, full.Spec.Measures.Single().Field));
+        Assert.Equal(["loanType"], full.Spec.Dimensions.Select(d => d.Field));
+        Assert.Null(full.Refusal);
+
+        // a measure the parser does not know is not replaced silently, and unknown words keep the person's spelling
+        var unknown = NlParser.Parse("مجموع سودآوری درخواست‌های وام", LoanWithIncome, Full, null, Now);
+        Assert.Equal(("sum", "amount"), (unknown.Spec!.Measures.Single().Agg, unknown.Spec.Measures.Single().Field));
+        Assert.Equal(["«سودآوری» شناخته نشد؛ مجموع «مبلغ» آمده است."], unknown.Notes);
+        Assert.Equal(["سودآوری"], unknown.Unknown);
+        var counted2 = NlParser.Parse("مجموع سودآوری به تفکیک نوع وام", LoanWithIncome, Full, null, Now);
+        Assert.Equal(["«سودآوری» شناخته نشد؛ تعداد درخواست وام آمده است."], counted2.Notes);
+        // a named measure after an unknown word needs no note
+        Assert.Empty(NlParser.Parse("مجموع خالص مبلغ به تفکیک نوع وام", LoanWithIncome, Full, null, Now).Notes);
+    }
+
+    [Fact]
     public void NumberWordsAndDescriptions()
     {
         var p = Parse("وام‌های بالای دو میلیون و پانصد هزار ریال");

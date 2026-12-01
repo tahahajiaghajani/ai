@@ -11,11 +11,21 @@ public sealed class NlParse
 {
     public QuerySpec? Spec { get; set; }
     public double Confidence { get; set; }
+    /// <summary>Words not understood, as the person wrote them.</summary>
     public List<string> Unknown { get; } = [];
+    /// <summary>What the answer left out or assumed (a confidential field mentioned, a measure word not understood).</summary>
+    public List<string> Notes { get; } = [];
     /// <summary>Display labels of filter values the parser matched (field + value → label).</summary>
     public Dictionary<string, string> ValueLabels { get; } = new(StringComparer.Ordinal);
     public string? Error { get; set; }
+    /// <summary>The question asks for a value of a field the person may not see: no report answers it (not even one about
+    /// another field, and the question goes to no model).</summary>
+    public string? Refusal { get; set; }
 }
+
+/// <summary>A dataset a question may be about: its score, the weight of its name in the question and the number of
+/// question words its fields and options explain.</summary>
+public sealed record DatasetMatch(DatasetDef Dataset, Scope Scope, double Score, double Name, int Evidence);
 
 /// <summary>
 /// Rule-based Persian question → <see cref="QuerySpec"/> without any model: dataset and field names (labels,
@@ -73,7 +83,8 @@ public static partial class NlParser
     }
 
     // ------------------------------------------------------------------------------------------ vocabulary
-    internal enum K { Dataset, Field, Option, Agg, People, Distinct, Share, DimMarker, Which, Bucket, Trend, Time, TopDesc, TopAsc, SortDesc, SortAsc, Chart, Compare, Me, MyUnit, Negation, Comparator, Number, Currency }
+    /// <summary>Restricted: the name of a sensitive field the person may not see (recognised only to say so).</summary>
+    internal enum K { Dataset, Field, Option, Agg, People, Distinct, Share, DimMarker, Which, Bucket, Trend, Time, TopDesc, TopAsc, SortDesc, SortAsc, Chart, Compare, Me, MyUnit, Negation, Comparator, Number, Currency, Restricted }
 
     internal sealed record Phrase(string[] Stems, K Kind, object? Payload, int Priority = 0);
     internal sealed record Hit(int Start, int Len, K Kind, object? Payload, int Priority)
@@ -83,6 +94,9 @@ public static partial class NlParser
 
     internal sealed record AggWord(string Agg, string? CompareOp);
     internal sealed record OptionHit(FieldDef Field, string Value, string Label);
+    /// <summary>A dataset's name in a question; weak when it is a generic word that is not the dataset's own noun
+    /// («درخواست» of process cases, whose noun is «پرونده», while a form «درخواست وام» is named for it).</summary>
+    internal sealed record DatasetName(DatasetDef Dataset, bool Weak);
 
     private static IEnumerable<Phrase> P(K kind, object? payload, int prio, params string[] phrases) =>
         phrases.Select(p => new Phrase(Tokens(p), kind, payload, prio)).Where(p => p.Stems.Length > 0);
@@ -325,13 +339,24 @@ public static partial class NlParser
         return result.OrderBy(h => h.Start).ToList();
     }
 
+    /// <summary>Words that name records in general («درخواست»): as a dataset's name they are weak unless they are its own noun.</summary>
+    private static readonly HashSet<string> GenericNouns = ["درخواست", "پرسشنامه", "فرم", "فهرست", "لیست", "گزارش", "اطلاعات", "سامانه", "ثبت"];
+
     private static IEnumerable<Phrase> DatasetVocab(DatasetDef ds, bool viewSensitive)
     {
+        var noun = Tokens(ds.Noun).FirstOrDefault();
         foreach (var s in ds.Synonyms.Append(ds.Label).Append(ds.Noun).Distinct())
-            foreach (var ph in P(K.Dataset, ds, 0, s)) yield return ph;
+            foreach (var ph in P(K.Dataset, null, 0, s))
+                yield return ph with { Payload = new DatasetName(ds, ph.Stems.Length == 1 && GenericNouns.Contains(ph.Stems[0]) && ph.Stems[0] != noun) };
         foreach (var f in ds.Fields)
         {
-            if (f.Sensitive && !viewSensitive) continue;
+            if (f.Sensitive && !viewSensitive)
+            {
+                // known by name only, so that the answer can say it is confidential (its words are not read as anything else)
+                foreach (var s in f.Synonyms.Append(f.Label).Append(f.Key).Distinct())
+                    foreach (var ph in P(K.Restricted, f, 1, s)) yield return ph;
+                continue;
+            }
             foreach (var s in f.Synonyms.Append(f.Label).Append(f.Key).Distinct())
                 foreach (var ph in P(K.Field, f, 1, s)) yield return ph;
             if (f.Options is not null)
@@ -352,24 +377,40 @@ public static partial class NlParser
     public static (DatasetDef Dataset, Scope Scope, double Score)? ChooseDataset(string question, IReadOnlyList<(DatasetDef Dataset, Scope Scope)> datasets, string? hint = null)
     {
         if (hint is not null && datasets.FirstOrDefault(d => d.Dataset.Key == hint) is { Dataset: not null } h) return (h.Dataset, h.Scope, 1);
+        return RankDatasets(question, datasets) is [var best, ..] ? (best.Dataset, best.Scope, best.Score) : null;
+    }
+
+    /// <summary>
+    /// The datasets a question may be about, best first: a dataset's name weighs three per word (two for a weak name), each
+    /// word its fields and options explain one (a confidential field's name too). Ties keep the catalogue's order, and a
+    /// tie of names goes to the longer name.
+    /// </summary>
+    public static List<DatasetMatch> RankDatasets(string question, IReadOnlyList<(DatasetDef Dataset, Scope Scope)> datasets)
+    {
         var toks = Lex(question, out _);
-        (DatasetDef, Scope, double)? best = null;
-        var bestName = 0;
+        var matches = new List<(DatasetMatch Match, int Order)>();
         foreach (var (ds, scope) in datasets)
         {
-            var taken = new bool[toks.Count];
-            Select(Find(toks, Generic.Where(p => p.Kind is K.Time or K.Bucket or K.Compare or K.Chart)), taken);
-            var hits = Select(Find(toks, DatasetVocab(ds, scope.ViewSensitive)), taken);
-            var name = hits.Where(x => x.Kind == K.Dataset).Select(x => x.Len).DefaultIfEmpty(0).Max();
-            var score = 3.0 * name + hits.Where(x => x.Kind is K.Field or K.Option).Sum(x => x.Len);
+            // time, grouping, comparison and chart words are no field names («به تفکیک ماه»), unless a longer name holds them
+            // («در جریان» of process cases, not the chart word «جریان»): longest first, as the parser reads the question
+            var hits = Select(Find(toks, Generic.Where(p => p.Kind is K.Time or K.Bucket or K.Compare or K.Chart).Concat(DatasetVocab(ds, scope.ViewSensitive))),
+                new bool[toks.Count]);
+            var name = hits.Where(x => x.Kind == K.Dataset).Select(x => x.Len * (((DatasetName)x.Payload!).Weak ? 2.0 : 3.0)).DefaultIfEmpty(0).Max();
+            var evidence = hits.Where(x => x.Kind is K.Field or K.Option or K.Restricted).Sum(x => x.Len);
+            var score = name + evidence;
             if (score <= 0) continue;
-            if (best is null || score > best.Value.Item3 || (Math.Abs(score - best.Value.Item3) < 1e-9 && name > bestName))
-            {
-                best = (ds, scope, score);
-                bestName = name;
-            }
+            matches.Add((new DatasetMatch(ds, scope, score, name, evidence), matches.Count));
         }
-        return best;
+        return matches.OrderByDescending(m => m.Match.Score).ThenByDescending(m => m.Match.Name).ThenBy(m => m.Order).Select(m => m.Match).ToList();
+    }
+
+    /// <summary>Other datasets the question fits about as well as the chosen one: named in it too, close in score and with
+    /// at least as many of its words explained («تعداد درخواست‌ها» with a form «درخواست وام» and process cases).</summary>
+    public static List<DatasetMatch> Alternatives(IReadOnlyList<DatasetMatch> ranked)
+    {
+        if (ranked.Count < 2) return [];
+        var best = ranked[0];
+        return ranked.Skip(1).Where(m => m.Name > 0 && m.Score >= best.Score - 1 && m.Evidence >= best.Evidence).ToList();
     }
 
     // ------------------------------------------------------------------------------------------ parsing
@@ -448,9 +489,24 @@ public static partial class NlParser
         hits.AddRange(Select(Find(toks, vocab), taken));
         hits = hits.OrderBy(h => h.Start).ThenByDescending(h => h.Len).ToList();
 
-        Interpret(result, toks, hits, taken, ds, scope);
+        Interpret(result, toks, hits, taken, ds, scope, stem => Spelling(question, stem));
+        for (var i = 0; i < result.Unknown.Count; i++) result.Unknown[i] = Spelling(question, result.Unknown[i]);
         return result;
     }
+
+    /// <summary>A word of the question as the person wrote it («درآمد», «درخواست‌ها»), found by its matching form; the
+    /// matching form itself when no single word gives it.</summary>
+    public static string Spelling(string question, string stem)
+    {
+        foreach (var word in Words().Split(question))
+        {
+            var w = word.Trim('.', '،', '؛', '؟', '!', '?', ',', ';', ':', '«', '»', '"', '(', ')');
+            if (w.Length > 0 && Tokens(w).Contains(stem, StringComparer.Ordinal)) return w;
+        }
+        return stem;
+    }
+
+    [GeneratedRegex(@"\s+")] private static partial Regex Words();
 
     private static string JalaliIso(DateTime utc)
     {
@@ -477,9 +533,17 @@ public static partial class NlParser
         public string? Compare;
     }
 
-    private static void Interpret(NlParse result, List<Tok> toks, List<Hit> hits, bool[] taken, DatasetDef ds, Scope scope)
+    private static void Interpret(NlParse result, List<Tok> toks, List<Hit> hits, bool[] taken, DatasetDef ds, Scope scope, Func<string, string> spelling)
     {
         var b = new Builder();
+        var restricted = new List<FieldDef>();
+        FieldDef? restrictedMeasure = null;
+        bool Covered(int k) => taken[k] || hits.Any(x => x.Start <= k && k < x.End);
+        // «مجموع سودآوری»: the word after a measure word, when nothing explains it
+        string? Unexplained(int k) => k < toks.Count && !Covered(k) && toks[k].Number is null && toks[k].Date < 0 && toks[k].Stem != "⟨n⟩"
+            && !Stop.Contains(toks[k].Stem) ? toks[k].Stem : null;
+        string? unknownMeasure = null;
+        var measureNamed = false;
         string? pendingAgg = null;
         var pendingAggEnd = -10;
         var pendingDimEnd = -10;
@@ -572,6 +636,7 @@ public static partial class NlParser
                     pendingAgg = a.Agg;
                     pendingAggEnd = h.End;
                     if (a.Agg == "count") AddMeasure("count", null);
+                    else unknownMeasure ??= Unexplained(h.End);
                     break;
                 }
                 case K.People:
@@ -682,6 +747,7 @@ public static partial class NlParser
                         pendingAgg = null;
                         if (f.IsNumeric || (f.IsTime && agg is "max" or "min") || (f.Type == FieldType.Bool && agg is "avg" or "sum"))
                         {
+                            measureNamed = true;
                             if (agg is "max" or "min" && f.IsNumeric && (b.Ranking || b.Dimensions.Count > 0 || pendingDimEnd >= 0))
                             {
                                 // «کدام شعبه بیشترین مبلغ را داشته» → rank groups by the total
@@ -715,6 +781,14 @@ public static partial class NlParser
                     b.Candidates.Add(f);
                     break;
                 }
+                case K.Restricted:
+                {
+                    var f = (FieldDef)h.Payload!;
+                    if (!restricted.Contains(f)) restricted.Add(f);
+                    // «مجموع درآمد ماهانه»: the value asked for is confidential; no other measure answers instead
+                    if (pendingAgg is not null and not "count" && h.Start - pendingAggEnd <= 3) { restrictedMeasure ??= f; pendingAgg = null; }
+                    break;
+                }
                 case K.Option:
                 {
                     var o = (OptionHit)h.Payload!;
@@ -731,6 +805,14 @@ public static partial class NlParser
         }
 
         // ------------------------------------------------------------------ assemble
+        if (restrictedMeasure is { } secret)
+        {
+            result.Refusal = result.Error = $"«{secret.Label}» محرمانه است و اجازهٔ دیدن آن را ندارید؛ گزارشی برای این پرسش ساخته نشد.";
+            return;
+        }
+        if (restricted.Count > 0)
+            result.Notes.Add($"{string.Join(" و ", restricted.Select(f => $"«{f.Label}»"))} {(restricted.Count == 1 ? "محرمانه است" : "محرمانه‌اند")} و در این گزارش به کار نرفت.");
+
         if (b.Me && ds.Field(ds.MeField) is { } meField && !b.Filters.Any(x => x.Str("op") == "isMe"))
             b.Filters.Add(new JsonObject { ["field"] = meField.Key, ["op"] = "isMe" });
         if (b.MyUnit && ds.Field(ds.UnitField) is { } unitField)
@@ -758,6 +840,13 @@ public static partial class NlParser
             if (numeric is not null && pendingAgg is not "count") AddMeasure(pendingAgg is { } pa && pa != "count" && Aggregations.For(numeric, false).Contains(pa) ? pa : DefaultAgg(numeric), numeric);
             else if (pendingAgg is "sum" or "avg" && ds.Field(ds.DefaultMeasureField) is { } dm) AddMeasure(pendingAgg, dm);
             else AddMeasure("count", null);
+        }
+        if (unknownMeasure is not null && !measureNamed && b.Measures.Count > 0)
+        {
+            // what was asked for is not known: say what stands in for it instead of answering about another field silently
+            var m = b.Measures[0];
+            var shown = m.Field is null ? $"تعداد {ds.Noun}" : $"{Aggregations.Name(m.Agg)} «{ds.Field(m.Field)?.Label ?? m.Field}»";
+            result.Notes.Add($"«{spelling(unknownMeasure)}» شناخته نشد؛ {shown} آمده است.");
         }
         foreach (var c in b.Candidates.Where(c => c.IsNumeric).ToList()) b.Candidates.Remove(c);
 

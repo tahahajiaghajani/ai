@@ -111,6 +111,40 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task QuestionsNameTheirOtherDatasetAndAConfidentialMeasureIsRefused()
+    {
+        var c = await fx.Client("rpt_analyst");
+        fx.App.Ai.Available = false;
+        try
+        {
+            // «درخواست‌ها» is the form «درخواست وام»; process cases fit too, so the answer says so and is less sure
+            var a = await c.PostJson("/api/reports/nl", new { question = "تعداد درخواست‌ها به تفکیک ماه" });
+            Assert.True(a["ok"]!.GetValue<bool>());
+            Assert.Equal(ReportSeed.Dataset, a["spec"]!["dataset"]!.ToString());
+            Assert.Equal(S.Records.Count(x => !x.Shared), (int)N(a["result"]!["totals"]!["m0"]));
+            Assert.True(a["confidence"]!.GetValue<double>() <= NlService.MaxConfidenceWhenAmbiguous);
+            Assert.Contains(a["notes"]!.AsArray(), n => n!.ToString().Contains("«پرونده‌های فرایند»"));
+            var chosen = await c.PostJson("/api/reports/nl", new { question = "تعداد درخواست‌ها به تفکیک ماه", dataset = "instances" });
+            Assert.Equal("instances", chosen["spec"]!["dataset"]!.ToString());
+            Assert.DoesNotContain(chosen["notes"]!.AsArray(), n => n!.ToString().Contains("جور است"));
+        }
+        finally { fx.App.Ai.Available = true; }
+
+        // the analyst may not see national codes: asking for one is refused, with no other measure and no model call
+        var calls = 0;
+        fx.App.Ai.Responder = _ => { calls++; return "{}"; };
+        try
+        {
+            var refused = await c.PostJson("/api/reports/nl", new { question = "بیشترین کد ملی متقاضیان وام" });
+            Assert.False(refused["ok"]!.GetValue<bool>());
+            Assert.Contains("«کد ملی» محرمانه است", refused["error"]!.ToString());
+            Assert.Null(refused["spec"]);
+            Assert.Equal(0, calls);
+        }
+        finally { fx.App.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task SavedReportsAreSecurablesUnderTheWorkspace()
     {
         var analyst = await fx.App.Login("rpt_analyst");
