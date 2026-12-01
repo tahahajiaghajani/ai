@@ -46,7 +46,70 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         public string? PrincipalType { get; set; }
         public Guid? PrincipalId { get; set; }
         public string? Decision { get; set; }
+        public Guid? DecidedBy { get; set; }
         public JsonNode? Snapshot { get; set; }
+    }
+
+    private const string ItemColumns = "id, assignment_id, principal_type, principal_id, decision, decided_by, snapshot";
+
+    /// <summary>Whether the line's principal includes the person: their own grant, or one to a group, unit or business
+    /// role they are in («everyone» is left to <see cref="RemovalRefused"/>).</summary>
+    private async Task<bool> Covers(UserContext who, ItemRow line, CancellationToken ct)
+    {
+        if (who.User is not { } me || line.PrincipalId is not { } pid) return false;
+        if (line.PrincipalType == "user") return pid == me.Id;
+        if (line.PrincipalType is not ("group" or "org_unit" or "role")) return false;
+        var a = new AssignmentRow
+        {
+            PrincipalType = line.PrincipalType,
+            PrincipalId = pid,
+            ScopeUnitId = Guid.TryParse(line.Snapshot?["scopeUnitId"]?.GetValue<string>(), out var scope) ? scope : null,
+            IncludeDescendants = line.Snapshot?["includeDescendants"]?.GetValue<bool>() == true,
+        };
+        return AccessService.PrincipalMatches(a, await access.Principals(me.Id, ct));
+    }
+
+    /// <summary>
+    /// Why <paramref name="who"/> may not remove what the line names (null when they may), by the rules of removing it
+    /// directly: on the system root only someone who manages it and holds every right of the level (deny or allow, as
+    /// <see cref="Securables.RemoveAssignment"/>); elsewhere lifting a deny gives rights, so only the securable's
+    /// permission managers; a group member leaves only within what the group carries (as on the group page). Taking an
+    /// allow away from a workspace, list or process is what reviewers certify and stays theirs.
+    /// </summary>
+    private async Task<string?> RemovalRefused(UserContext who, ReviewRow r, ItemRow line, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User?.IsSystemAdmin == true) return null;
+        if (r.Kind == "group")
+        {
+            if (r.GroupId is not { } gid || line.PrincipalId is not { } uid) return null;
+            try { await access.DemandGrantable(who, "group", gid, ct, self: uid == who.User?.Id); }
+            catch (ApiException e) { return e.Message; }
+            return null;
+        }
+        if (line.AssignmentId is not { } aid) return null;
+        var a = await db.One<(Guid SecurableId, string Effect, long Permissions)>("""
+            select ra.securable_id, ra.effect, pl.permissions
+            from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id where ra.id = @aid
+            """, new { aid }, ct);
+        if (a.SecurableId == Guid.Empty) return null; // removed meanwhile
+        var mine = await access.Effective(who, a.SecurableId, ct);
+        if (a.SecurableId == WellKnown.SystemSecurable)
+        {
+            if (!Securables.CanManageAcl(mine, a.SecurableId)) return "دسترسی‌های ریشهٔ سامانه را فقط مدیر امنیت یا مدیر سامانه برمی‌دارد.";
+            if (((Perm)a.Permissions & ~mine) != Perm.None) return "سطحی با دسترسی‌هایی بیش از دسترسی خودتان را نمی‌توانید بدهید یا بگیرید.";
+        }
+        else if (a.Effect == "deny" && !Securables.CanManageAcl(mine, a.SecurableId))
+            return "برداشتن «منع» دسترسی می‌دهد؛ آن را مدیر دسترسی‌های همین مورد انجام دهد.";
+        return null;
+    }
+
+    /// <summary>The person behind a user id, as the access checks see them (null when gone or disabled).</summary>
+    private async Task<UserContext?> ContextOf(Guid userId, CancellationToken ct)
+    {
+        var u = await db.One<(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin)>("""
+            select id, username::text, display_name, org_unit_id, is_system_admin from iam.users where id = @userId and deleted_at is null and status = 'active'
+            """, new { userId }, ct);
+        return u.Id == Guid.Empty ? null : UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, ""));
     }
 
     private async Task<ReviewRow> Load(Guid id, CancellationToken ct) =>
@@ -179,10 +242,11 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         var r = await Load(id, ct);
         await DemandDecider(who, r, ct);
         if (decision is not ("keep" or "remove" or null)) throw ApiException.BadRequest("تصمیم باید «نگه‌داشتن» یا «حذف» باشد.");
-        var item = await db.One<ItemRow>("select id, assignment_id, principal_type, principal_id, decision, snapshot from iam.access_review_items where id = @itemId and review_id = @id",
+        var item = await db.One<ItemRow>($"select {ItemColumns} from iam.access_review_items where id = @itemId and review_id = @id",
             new { id, itemId }, ct) ?? throw ApiException.NotFound();
-        if (item.PrincipalType == "user" && item.PrincipalId == who.Id && decision is not null)
-            throw ApiException.Forbidden("دربارهٔ دسترسی خودتان نمی‌توانید تصمیم بگیرید؛ مدیر امنیت این مورد را بررسی کند.");
+        if (decision is not null && await Covers(who, item, ct))
+            throw ApiException.Forbidden("دربارهٔ دسترسی خودتان (یا گروه، واحد و سمتی که در آن هستید) نمی‌توانید تصمیم بگیرید؛ مدیر امنیت دیگری این مورد را بررسی کند.");
+        if (decision == "remove" && await RemovalRefused(who, r, item, ct) is { } why) throw ApiException.Forbidden(why);
         await db.Exec("update iam.access_review_items set decision = @decision, note = @note, decided_at = case when @decision is null then null else now() end, decided_by = @by where id = @itemId",
             new { itemId, decision, note = IdentityText.Trim(note), by = who.Id }, ct);
     }
@@ -192,10 +256,14 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         var r = await Load(id, ct);
         await DemandDecider(who, r, ct);
         if (decision is not ("keep" or "remove")) throw ApiException.BadRequest("تصمیم باید «نگه‌داشتن» یا «حذف» باشد.");
+        // lines covering the decider, and removals they could not make directly, stay undecided
+        var ids = new List<Guid>();
+        foreach (var line in await db.Query<ItemRow>($"select {ItemColumns} from iam.access_review_items where review_id = @id and decision is null", new { id }, ct))
+            if (!await Covers(who, line, ct) && (decision != "remove" || await RemovalRefused(who, r, line, ct) is null)) ids.Add(line.Id);
         return await db.Exec("""
             update iam.access_review_items set decision = @decision, decided_at = now(), decided_by = @by
-            where review_id = @id and decision is null and not (principal_type = 'user' and principal_id = @by)
-            """, new { id, decision, by = who.Id }, ct);
+            where review_id = @id and decision is null and id = any(@ids)
+            """, new { id, decision, by = who.Id, ids = ids.ToArray() }, ct);
     }
 
     /// <summary>Applies the decisions (undecided lines take the default decision) and closes the review.</summary>
@@ -208,6 +276,28 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         var fallback = r.DefaultDecision ?? (auto ? "keep" : null);
         if (undecided > 0 && fallback is null)
             throw ApiException.Conflict($"{PersianText.ToPersianDigits(undecided.ToString())} مورد هنوز تصمیم ندارد.", "undecided");
+
+        // a removal is made only when someone who answers for it could make it directly: the person completing the
+        // review, or whoever decided the line (for the default decision of a review that applies itself, its creator,
+        // who chose the default); a review is never a way around the rules of the permissions panel and group pages
+        var contexts = new Dictionary<Guid, UserContext?>();
+        async Task<bool> MayRemove(ItemRow line)
+        {
+            if (!auto && await RemovalRefused(who, r, line, ct) is null) return true;
+            var answers = line.Decision is null ? (auto ? r.CreatedBy : null) : line.DecidedBy;
+            if (answers is not { } uid) return false;
+            if (!contexts.TryGetValue(uid, out var ctx)) contexts[uid] = ctx = await ContextOf(uid, ct);
+            return ctx is not null && await RemovalRefused(ctx, r, line, ct) is null;
+        }
+        var refused = new HashSet<Guid>();
+        foreach (var line in await db.Query<ItemRow>($"""
+                     select {ItemColumns} from iam.access_review_items where review_id = @id and (decision = 'remove' or (decision is null and @fallback = 'remove'))
+                     """, new { id, fallback }, ct))
+            if (!await MayRemove(line)) refused.Add(line.Id);
+        if (refused.Count > 0 && !auto)
+            throw ApiException.Forbidden($"{PersianText.ToPersianDigits(refused.Count.ToString())} مورد را نه شما و نه تصمیم‌گیرنده‌اش نمی‌توانید مستقیم حذف کنید؛ " +
+                                         "آن‌ها را «نگه‌داشتن» کنید یا مدیری با همان دسترسی بازبینی را کامل کند.");
+
         var removed = 0;
         var affectedUsers = new HashSet<Guid>();
         await db.Tx(async (c, tx) =>
@@ -215,8 +305,11 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
             if (undecided > 0)
                 await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set decision = @fallback, decided_at = now(), note = coalesce(note, 'تصمیم پیش‌فرض') where review_id = @id and decision is null",
                     new { id, fallback }, ct));
-            var lines = (await c.QueryAsync<ItemRow>(tx.Cmd("select id, assignment_id, principal_type, principal_id, decision, snapshot from iam.access_review_items where review_id = @id and decision = 'remove'",
-                new { id }, ct))).ToList();
+            if (refused.Count > 0)
+                await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set note = 'اعمال نشد: تصمیم‌گیرنده دسترسی حذف مستقیم آن را نداشت' where id = any(@refused)",
+                    new { refused = refused.ToArray() }, ct));
+            var lines = (await c.QueryAsync<ItemRow>(tx.Cmd($"select {ItemColumns} from iam.access_review_items where review_id = @id and decision = 'remove'",
+                new { id }, ct))).Where(l => !refused.Contains(l.Id)).ToList();
             foreach (var line in lines)
             {
                 if (r.Kind == "securable" && line.AssignmentId is { } aid)
@@ -239,7 +332,7 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
                 await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set applied_at = now() where id = @lid", new { lid = line.Id }, ct));
             }
             await c.ExecuteAsync(tx.Cmd("update iam.access_reviews set status = 'completed', completed_at = now(), applied_at = now() where id = @id", new { id }, ct));
-            await audit.Log(who, "access_review.completed", "access_review", id.ToString(), new { r.Name, removed, defaulted = undecided, auto }, tx: tx, ct: ct);
+            await audit.Log(who, "access_review.completed", "access_review", id.ToString(), new { r.Name, removed, defaulted = undecided, auto, notApplied = refused.Count }, tx: tx, ct: ct);
             if (r.CreatedBy is { } creator && creator != who.User?.Id)
                 await notifier.Add(tx, Notice.Of(creator, "access.review", "بازبینی دسترسی کامل شد",
                     $"«{r.Name}» بسته شد؛ {PersianText.ToPersianDigits(removed.ToString())} دسترسی حذف شد.", "/admin/access?tab=reviews"), ct);
