@@ -99,6 +99,24 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ALibrarySharedOnItsOwnNamesNoWorkspaceThePersonCannotOpen()
+    {
+        var (admin, ws) = await Setup("shr");
+        var lib = await Library(admin, ws, "rules");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (userId, user) = await Person("shr_user");
+        await Grant(admin, libSec, userId, Read);
+
+        Assert.Equal(404, (int)(await user.GetAsync($"/api/workspaces/{ws}")).StatusCode);
+        Assert.Null((await user.GetJson($"/api/libraries/{lib}"))["workspace"]);
+        // the list of every library the person may open (the «اسناد» page) has it, without the workspace
+        var mine = (await user.GetJson("/api/libraries")).AsArray().Single(x => x!["id"].G() == lib)!;
+        Assert.Null(mine["workspace"]);
+        Assert.Equal(ws, (await admin.GetJson($"/api/libraries/{lib}"))["workspace"]!["id"].G());
+        Assert.Equal(ws, (await admin.GetJson("/api/libraries")).AsArray().Single(x => x!["id"].G() == lib)!["workspace"]!["id"].G());
+    }
+
+    [DbFact]
     public async Task StoredAnswersDropWhatThePersonCanNoLongerRead()
     {
         var (admin, ws) = await Setup("conv");

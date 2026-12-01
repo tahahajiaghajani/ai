@@ -39,6 +39,9 @@ internal static class LibraryEndpoints
                     select d.library_id, count(*) from docs.documents d {scope.Joins} where d.library_id = any(@ids) and {scope.Where} group by d.library_id
                     """, scope.Args(new { ids = visible.Select(l => l.Id).ToArray() }), ct)).ToDictionary(x => x.LibraryId, x => x.N);
                 foreach (var x in list) x["documents"] = counts.GetValueOrDefault(x["id"]!.GetValue<Guid>());
+                var workspaces = await Workspaces(who, access, db, visible.Select(l => l.WorkspaceId), ct);
+                foreach (var (x, l) in list.Zip(visible))
+                    if (workspaces.TryGetValue(l.WorkspaceId, out var w)) x["workspace"] = w.DeepClone();
             }
             return Results.Ok(list);
         });
@@ -52,7 +55,7 @@ internal static class LibraryEndpoints
             var p = await access.Effective(who, l.SecurableId, ct);
             if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) throw ApiException.NotFound("کتابخانه پیدا نشد.");
             var json = LibraryJson(l, p);
-            json["workspace"] = await db.Row("select id, name, key from core.workspaces where id = @id", new { id = l.WorkspaceId }, ct);
+            json["workspace"] = (await Workspaces(who, access, db, [l.WorkspaceId], ct)).GetValueOrDefault(l.WorkspaceId);
             json["uniquePermissions"] = await access.Securable(l.SecurableId, ct) is { Inherits: false };
             json["stats"] = await documents.Stats(who, l, ct);
             return Results.Ok(json);
@@ -108,6 +111,20 @@ internal static class LibraryEndpoints
             await libraries.Purge(who, id, req, ct);
             return Results.Ok(new { ok = true });
         });
+    }
+
+    /// <summary>Of the given workspaces, those the person may browse ({id, name, key}): a library shared with someone on
+    /// its own names no workspace they cannot open.</summary>
+    private static async Task<Dictionary<Guid, JsonObject>> Workspaces(UserContext who, AccessService access, Db db, IEnumerable<Guid> ids, CancellationToken ct)
+    {
+        var result = new Dictionary<Guid, JsonObject>();
+        foreach (var w in await db.Rows("select id, name, key, securable_id from core.workspaces where id = any(@ids)", new { ids = ids.Distinct().ToArray() }, ct))
+        {
+            if (!await access.Has(who, w["securableId"]!.GetValue<Guid>(), Perm.BrowseStructure, ct)) continue;
+            w.Remove("securableId");
+            result[w["id"]!.GetValue<Guid>()] = w;
+        }
+        return result;
     }
 
     private static JsonObject LibraryJson(LibraryRow l, Perm p) => new()
