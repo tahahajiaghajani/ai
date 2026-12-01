@@ -4,7 +4,7 @@ import { LockOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
-import { normalize } from "@/lib/persian";
+import { faNum, normalize } from "@/lib/persian";
 import { ErrorAlert, PRINCIPAL_TYPES, SECURABLE_TYPES, When } from "../shared";
 
 /**
@@ -77,8 +77,8 @@ export function AccessReport({ type, id }: { type: "user" | "group" | "org_unit"
               width: 140,
               render: (_, r: any) =>
                 r.inheritedCount > 0 ? (
-                  <Tooltip title={Object.entries(r.inheritedByType).map(([t, n]) => `${SECURABLE_TYPES[t] ?? t}: ${n}`).join("، ")}>
-                    <Tag>{r.inheritedCount} مورد</Tag>
+                  <Tooltip title={Object.entries(r.inheritedByType).map(([t, n]) => `${SECURABLE_TYPES[t] ?? t}: ${faNum(n as number)}`).join("، ")}>
+                    <Tag>{faNum(r.inheritedCount)} مورد</Tag>
                   </Tooltip>
                 ) : (
                   <span className="muted">—</span>
@@ -90,7 +90,7 @@ export function AccessReport({ type, id }: { type: "user" | "group" | "org_unit"
                   render: (_: unknown, r: any) =>
                     r.effective?.length ? (
                       <Tooltip title={(r.effective as string[]).map(name).join("، ")}>
-                        <Tag color="green">{r.effective.length} مجوز</Tag>
+                        <Tag color="green">{faNum(r.effective.length)} مجوز</Tag>
                       </Tooltip>
                     ) : (
                       <Tag>بدون دسترسی</Tag>

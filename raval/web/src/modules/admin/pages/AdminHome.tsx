@@ -5,6 +5,7 @@ import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { formatJalali } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
 import { ErrorAlert, HEALTH } from "../shared";
 
 interface Tile {
@@ -59,7 +60,7 @@ export default function AdminHome() {
         {tiles.map((t) => (
           <Col key={t.title} xs={12} md={8} lg={6}>
             <Card size="small" hoverable onClick={() => nav(t.path)}>
-              <Statistic title={t.title} value={t.value ?? 0} suffix={t.suffix} styles={{ content: { color: t.warn ? "#cf1322" : undefined } }} />
+              <Statistic title={t.title} value={t.value ?? 0} formatter={(v) => faNum(Number(v))} suffix={t.suffix} styles={{ content: { color: t.warn ? "#cf1322" : undefined } }} />
             </Card>
           </Col>
         ))}
@@ -69,13 +70,13 @@ export default function AdminHome() {
           <Col xs={24} lg={12}>
             <Card size="small" title="حساب‌ها">
               <Typography.Paragraph style={{ marginBottom: 4 }}>
-                <Tag color="green">فعال {d.users.active}</Tag>
-                <Tag color="red">غیرفعال {d.users.disabled}</Tag>
-                <Tag color="purple">دامنه {d.users.directory}</Tag>
-                <Tag color="cyan">سرویس {d.users.service}</Tag>
-                <Tag color="magenta">مدیر سامانه {d.users.admins}</Tag>
-                <Tag>دومرحله‌ای {d.users.mfa}</Tag>
-                <Tag>فعال در ماه اخیر {d.users.activeLastMonth}</Tag>
+                <Tag color="green">فعال {faNum(d.users.active)}</Tag>
+                <Tag color="red">غیرفعال {faNum(d.users.disabled)}</Tag>
+                <Tag color="purple">دامنه {faNum(d.users.directory)}</Tag>
+                <Tag color="cyan">سرویس {faNum(d.users.service)}</Tag>
+                <Tag color="magenta">مدیر سامانه {faNum(d.users.admins)}</Tag>
+                <Tag>دومرحله‌ای {faNum(d.users.mfa)}</Tag>
+                <Tag>فعال در ماه اخیر {faNum(d.users.activeLastMonth)}</Tag>
               </Typography.Paragraph>
             </Card>
           </Col>

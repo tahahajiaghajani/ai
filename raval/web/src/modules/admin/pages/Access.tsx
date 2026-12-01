@@ -292,7 +292,7 @@ function Oversharing() {
               ["باز برای همه", d.summary.everyone], ["گروه/واحد بزرگ", d.summary.largeGroups], ["دسترسی مستقیم کاربر", d.summary.directGrants],
               ["فضای کاری بیش از سقف", d.summary.workspacesOverLimit], ["دسترسی بی‌صاحب", d.summary.orphaned], ["منقضی و باقی‌مانده", d.summary.expired],
             ].map(([t, v]) => (
-              <Col key={t as string} xs={12} md={8} lg={4}><Card size="small"><Statistic title={t as string} value={v as number} styles={{ content: { color: (v as number) > 0 ? "#cf1322" : undefined } }} /></Card></Col>
+              <Col key={t as string} xs={12} md={8} lg={4}><Card size="small"><Statistic title={t as string} value={v as number} formatter={(n) => faNum(Number(n))} styles={{ content: { color: (v as number) > 0 ? "#cf1322" : undefined } }} /></Card></Col>
             ))}
           </Row>
           <Collapse defaultActiveKey={["everyone", "large"]} items={[
