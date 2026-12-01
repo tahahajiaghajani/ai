@@ -205,7 +205,8 @@ public sealed class RuleRunner(
                 ctx = await Context(tx, rule, form, current, row, who, ev, ct);
                 // the event as the identity may know it: not a change of fields hidden from it
                 if (ctx.TriggerHidden(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
-                if (!ctx.Matches(condition)) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
+                if (Matches(ctx, condition) is not { } matched) { skipped = new Outcome("failed", null, BadCondition, []); return; }
+                if (!matched) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
                 await Internal(tx, ctx, x, ct);
                 // the log committed with the changes: a restarted run knows they are done
                 await c.ExecuteAsync(tx.Cmd("update auto.runs set actions = @log where id = @id", new { id = run.Id, log = new Jsonb(x.Ordered()) }, ct));
@@ -216,6 +217,7 @@ public sealed class RuleRunner(
             x.RolledBack(f.Index, f.Message);
             return new Outcome("failed", null, f.Message, x.Ordered());
         }
+        if (skipped is { Error: BadCondition }) await conditions.Flag(rule.Id, BadCondition, ct);
         if (skipped is not null) return skipped;
         try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "automation: live push failed"); }
         await External(ctx!, x, ct);
@@ -290,9 +292,9 @@ public sealed class RuleRunner(
                     triggerMatched = ctx.TriggerHidden(def) is null && TriggerMatch.Matches(def, ev.HistoryAction ?? "", ev.WasDraft, row.Status, ctx.VisibleChanges);
                     result["triggerMatched"] = triggerMatched;
                 }
-                var met = conditionError is null && ctx.Matches(condition);
-                result["conditionMet"] = met;
-                failure = conditionError;
+                var matched = conditionError is null ? Matches(ctx, condition) : false;
+                result["conditionMet"] = matched == true;
+                failure = conditionError ?? (matched is null ? BadCondition : null);
                 try
                 {
                     await Internal(tx, ctx, x, ct);
@@ -318,6 +320,20 @@ public sealed class RuleRunner(
     }
 
     // ================================================================================== shared
+
+    /// <summary>A condition the evaluator cannot read (saved before rules were checked for it): the run fails in Persian.</summary>
+    public const string BadCondition = "شرط قاعده درست نیست (مقدار یا مرجعی در آن خوانده نمی‌شود)؛ قاعده کاری انجام نداد. شرط قاعده را اصلاح کنید.";
+
+    /// <summary>Whether the condition holds (null: it cannot be evaluated).</summary>
+    private bool? Matches(RuleContext ctx, JsonNode? condition)
+    {
+        try { return ctx.Matches(condition); }
+        catch (Exception e) when (e is InvalidOperationException or FormatException)
+        {
+            log.LogWarning(e, "automation: the condition of rule {Rule} cannot be evaluated", ctx.Rule.Id);
+            return null;
+        }
+    }
 
     private async Task<EventData> LoadEvent(string eventKey, Guid? actor, CancellationToken ct)
     {

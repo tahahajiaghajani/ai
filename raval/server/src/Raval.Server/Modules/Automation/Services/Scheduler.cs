@@ -113,8 +113,18 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
             // without ViewSensitive a grid's rows are read without their sensitive cells (as a run reads them)
             return FormsBridge.Resolve(current, name, allowSensitive: canSensitive);
         }
-        var condition = Condition.IsEmpty(effective) ? "true"
-            : new ConditionSql(Resolve, principal, args, "asc").Compile(FormsBridge.NormalizeCondition(effective, current.Field));
+        string condition;
+        try
+        {
+            condition = Condition.IsEmpty(effective) ? "true"
+                : new ConditionSql(Resolve, principal, args, "asc").Compile(FormsBridge.NormalizeCondition(effective, current.Field));
+        }
+        catch (Exception e) when (e is InvalidOperationException or FormatException)
+        {
+            // a condition saved before rules were checked for it: say so and wait for the next occurrence (not every minute)
+            log.LogWarning(e, "automation: the condition of rule {Rule} cannot be compiled", rule.Id);
+            return await Stop(RuleRunner.BadCondition);
+        }
         var read = await forms.Predicate(who, form, current, Perm.ViewItems, args, ct);
         var key = ScheduleCalc.SlotKey(slot);
         args.Add("formId", form.Id);

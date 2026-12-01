@@ -263,6 +263,7 @@ public sealed partial class RuleValidator(
         List<string> errors;
         try { errors = Condition.Validate(condition, Known); }
         catch (Exception e) when (e is InvalidOperationException or FormatException) { errors = ["شرط درست نیست (نام فیلد و عملگر باید متن باشند)."]; }
+        if (errors.Count == 0) errors.AddRange(RefErrors(condition).Distinct());
         foreach (var err in errors) c.E.Add(part, err);
         if (errors.Count == 0)
             foreach (var name in Fields(condition).Distinct())
@@ -276,6 +277,27 @@ public sealed partial class RuleValidator(
         if (type == TriggerTypes.Schedule && Fields(condition).Any(n => n.StartsWith("user.", StringComparison.Ordinal)))
             c.E.Add(part, "در زمان‌بندی، شرط‌های «کاربر» به نویسندهٔ قاعده اشاره می‌کنند؛ آن‌ها را با شرط روی فیلدها جایگزین کنید.");
         return condition.DeepClone();
+    }
+
+    /// <summary>Values a condition may take from the person or the environment instead of a fixed value (Condition.cs).</summary>
+    private static readonly HashSet<string> ConditionRefs =
+    [
+        "user.id", "user.username", "user.title", "user.employeeNo", "user.managerId", "user.orgUnitId", "user.orgUnitPath", "user.groups",
+        "user.roles", "env.now", "env.today", "env.hour", "env.weekday", "env.ip",
+    ];
+
+    /// <summary>"ref" must be text naming a known reference (anything else makes the evaluator and the SQL compiler throw).</summary>
+    private static IEnumerable<string> RefErrors(JsonNode? c)
+    {
+        if (c is not JsonObject o) yield break;
+        if (o["all"] is JsonArray all) { foreach (var x in all) foreach (var e in RefErrors(x)) yield return e; yield break; }
+        if (o["any"] is JsonArray any) { foreach (var x in any) foreach (var e in RefErrors(x)) yield return e; yield break; }
+        if (o.ContainsKey("not")) { foreach (var e in RefErrors(o["not"])) yield return e; yield break; }
+        if (!o.TryGetPropertyValue("ref", out var r) || r is null) yield break;
+        if (r is not JsonValue v || v.GetValueKind() != JsonValueKind.String) { yield return "مرجع شرط باید متن باشد (مثل user.id)."; yield break; }
+        var path = v.GetValue<string>();
+        if (!ConditionRefs.Contains(path) && !(path.StartsWith("user.attributes.", StringComparison.Ordinal) && path.Length > "user.attributes.".Length))
+            yield return $"مرجع «{path}» در شرط شناخته نیست.";
     }
 
     private static IEnumerable<string> Fields(JsonNode? c)

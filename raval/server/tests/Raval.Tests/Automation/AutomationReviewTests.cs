@@ -667,4 +667,77 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         await app.RunJobs();
         Assert.Equal("با دکمه", Str((await app.Record(rec))["note"]));
     }
+
+    // ------------------------------------------------------------------------------------------ bad input
+
+    /// <summary>A condition whose "ref" is not text passed validation (Condition.Validate checks field and op only); the
+    /// dry run then answered 500 and every real run failed with an internal error instead of a Persian message.</summary>
+    [DbFact]
+    public async Task AConditionWithANonTextRefIsRefusedWhenSaved()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        var rule = new
+        {
+            workspaceId = w.Workspace, formId = form, name = "مرجع عددی",
+            trigger = new { type = "record.created" },
+            condition = J("""{"field":"amount","op":"eq","ref":5}"""),
+            actions = new object[] { new { type = "comment", body = "x" } },
+        };
+        var created = await Rules.TryCreate(w.Designer, rule);
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "مرجع", amount = 5 });
+        var dry = await w.Designer.PostAsJsonAsync("/api/automation/dry-run", new { rule, recordId = rec });
+        var dryBody = await dry.Text();
+        string? runError = null;
+        if (created.IsSuccessStatusCode)
+        {
+            await app.Automate();
+            var id = Guid.Parse(JsonNode.Parse(await created.Text())!["id"]!.GetValue<string>());
+            var run = Assert.Single(await app.Runs(id));
+            runError = $"{run.Status}: {run.Error}";
+        }
+        Assert.True((int)created.StatusCode == 422 && (int)dry.StatusCode == 200,
+            $"save answered {(int)created.StatusCode}; dry run answered {(int)dry.StatusCode} {dryBody}; the run: {runError}");
+        Assert.Contains("condition: مرجع شرط باید متن باشد", await Refusal(created));
+        Assert.False(JsonNode.Parse(dryBody)!["valid"]!.GetValue<bool>());
+        Assert.Contains("condition: مرجع «user.nothing» در شرط شناخته نیست.", await Refusal(await Rules.TryCreate(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "مرجع ناشناخته", trigger = new { type = "record.created" },
+            condition = J("""{"field":"amount","op":"eq","ref":"user.nothing"}"""),
+            actions = new object[] { new { type = "comment", body = "x" } },
+        })));
+    }
+
+    /// <summary>A rule stored with such a condition before it was refused: its runs fail in Persian (not with an internal
+    /// error), the rule is flagged, and its schedule moves to the next occurrence instead of failing every minute.</summary>
+    [DbFact]
+    public async Task AStoredConditionThatCannotBeEvaluatedFailsInPersian()
+    {
+        var w = await World();
+        var form = await w.Loan();
+        var onEvent = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "قدیمی", trigger = new { type = "record.created" },
+            actions = new object[] { new { type = "comment", body = "x" } },
+        });
+        var onSchedule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "قدیمی زمان‌بندی", trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+            actions = new object[] { new { type = "comment", body = "x" } },
+        });
+        await app.Database.Db.Exec("""update auto.rules set condition = '{"field":"amount","op":"eq","ref":5}'::jsonb where id = any(@ids)""", new { ids = new[] { onEvent, onSchedule } });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "مرجع", amount = 5 });
+        await app.Automate();
+        var run = Assert.Single(await app.Runs(onEvent));
+        Assert.Equal("failed", run.Status);
+        Assert.Equal(Raval.Modules.Automation.Services.RuleRunner.BadCondition, run.Error);
+        Assert.Equal(Raval.Modules.Automation.Services.RuleRunner.BadCondition, Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]));
+        Assert.Equal(0, await app.Count("select count(*) from forms.record_comments where record_id = @rec", new { rec }));
+
+        await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @onSchedule", new { onSchedule });
+        Assert.Equal(0, await app.Schedule());
+        var after = await app.Database.Db.One<(DateTime Next, string? Error)>("select next_run_at, last_error from auto.rules where id = @onSchedule", new { onSchedule });
+        Assert.True(after.Next > DateTime.UtcNow);
+        Assert.Equal(Raval.Modules.Automation.Services.RuleRunner.BadCondition, after.Error);
+    }
 }
