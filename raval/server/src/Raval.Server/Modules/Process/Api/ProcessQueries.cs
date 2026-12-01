@@ -74,8 +74,20 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         return "(" + string.Join(" or ", parts) + ")";
     }
 
-    private const string TaskSelect = """
+    /// <summary>
+    /// SQL: the label of an outcome key — from the step's own outcomes (<paramref name="task"/>.config), else the engine's
+    /// built-in ones (returned, cancelled, answer …) — so pages show «تأیید» rather than "approve".
+    /// </summary>
+    public static string OutcomeLabelSql(string task, string outcome) => $"""
+        coalesce((select o->>'label' from jsonb_array_elements(case when jsonb_typeof({task}.config->'outcomes') = 'array' then {task}.config->'outcomes' else '[]'::jsonb end) o
+                  where o->>'key' = {outcome} limit 1),
+                 case {outcome} when 'returned' then 'برگشت‌خورده' when 'cancelled' then 'لغو شد' when 'answer' then 'پاسخ داده شد'
+                   when 'resubmit' then 'ارسال دوباره' when 'withdraw' then 'انصراف از درخواست' when 'error' then 'خطا' end)
+        """;
+
+    private static readonly string TaskSelect = $$"""
         select t.id, t.name, t.kind, t.status, t.priority, t.due_at, t.sla_status, t.created_at, t.claimed_at, t.completed_at, t.outcome,
+               {{OutcomeLabelSql("t", "t.outcome")}} as outcome_label,
                t.assignee_id, t.delegated_from, t.on_behalf_of, t.instance_id, t.process_id, t.node_id, t.escalation_level,
                jsonb_exists(coalesce(t.return_info, '{}'::jsonb), 'reason') as returned, t.draft_by is not null as has_draft, (t.assignee_id is null) as claimable,
                i.number, i.title, i.status as instance_status, i.initiator_id, p.name as process_name, p.key as process_key,
@@ -399,9 +411,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     // ====================================================================================== timeline
     public async Task<List<JsonObject>> Timeline(Guid instanceId, CancellationToken ct)
     {
-        var activities = await db.Rows("""
+        var activities = await db.Rows($"""
             select 'activity' as type, a.id::text as key, a.node_id, a.node_type, a.node_name, a.started_at as at, a.ended_at, a.outcome, a.task_id,
-                   u.display_name as actor_name, ob.display_name as on_behalf_of_name
+                   {OutcomeLabelSql("t", "a.outcome")} as outcome_label, u.display_name as actor_name, ob.display_name as on_behalf_of_name
             from bpm.activity_log a
             left join iam.users u on u.id = a.actor_id
             left join bpm.tasks t on t.id = a.task_id
@@ -426,10 +438,11 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             """, new { instanceId }, ct);
         // the initiator's corrections after «برگشت به آغازگر» are tasks, not nodes of the model: listed as steps of their own,
         // at the time they were sent again (an open one right after the return that created it)
-        var reworks = await db.Rows("""
+        var reworks = await db.Rows($"""
             select 'activity' as type, t.id::text as key, t.node_id, 'userTask' as node_type, t.name as node_name,
                    case when t.status = 'open' then t.created_at + interval '1 millisecond' else coalesce(t.completed_at, t.created_at) end as at,
                    t.completed_at as ended_at, case when t.status = 'cancelled' then 'cancelled' else t.outcome end as outcome, t.id as task_id,
+                   {OutcomeLabelSql("t", "case when t.status = 'cancelled' then 'cancelled' else t.outcome end")} as outcome_label,
                    u.display_name as actor_name, ob.display_name as on_behalf_of_name
             from bpm.tasks t
             left join iam.users u on u.id = coalesce(t.completed_by, t.assignee_id)
@@ -539,6 +552,10 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 task.Id, task.Name, task.Description, task.Kind, task.Status, task.Priority, task.DueAt, task.WarnAt, task.SlaStatus, task.CreatedAt, task.ClaimedAt,
                 task.CompletedAt, task.Outcome, task.Comment, task.NodeId, task.AssigneeId, task.DelegatedFrom, task.EscalationLevel, task.ReturnInfo, task.PausedAt,
                 task.Approval, outcomes = task.Outcomes, note = task.Config?["note"].S(), names = names.FirstOrDefault(), candidates,
+                outcomeLabel = task.Outcome is { } key ? task.Outcomes.FirstOrDefault(o => o?["key"].S() == key)?["label"].S() ?? key switch
+                {
+                    "resubmit" => "ارسال دوباره", "withdraw" => "انصراف از درخواست", "answer" => "پاسخ داده شد", _ => null,
+                } : null,
                 nodeType = node?.Type, actingFor = acting?.OnBehalfOf is { } b && b != me ? b : (Guid?)null,
             },
             instance = new
@@ -585,8 +602,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             select x.id, x.node_id, x.error, x.kind, x.created_at, x.resolved_at, x.attempts, u.display_name as resolved_by_name
             from bpm.incidents x left join iam.users u on u.id = x.resolved_by where x.instance_id = @id order by x.created_at desc
             """, new { id }, ct);
-        var tasks = await db.Rows("""
-            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome,
+        var tasks = await db.Rows($"""
+            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome, {OutcomeLabelSql("t", "t.outcome")} as outcome_label,
                    au.display_name as assignee_name, cu.display_name as completed_by_name, ob.display_name as on_behalf_of_name
             from bpm.tasks t left join iam.users au on au.id = t.assignee_id left join iam.users cu on cu.id = t.completed_by left join iam.users ob on ob.id = t.on_behalf_of
             where t.instance_id = @id order by t.created_at

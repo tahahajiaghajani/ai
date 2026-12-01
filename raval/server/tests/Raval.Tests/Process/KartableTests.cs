@@ -130,6 +130,16 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var i2 = timeline.FindIndex(x => x["type"]!.GetValue<string>() == "activity" && x["taskId"]?.GetValue<Guid>() == resumed.Id);
         Assert.True(i1 < i2, "the resubmission comes before the step it sent the case back to");
         Assert.Equal("withdraw", Assert.Single(timeline, x => x["taskId"]?.GetValue<Guid>() == rework2.Id)["outcome"]!.GetValue<string>());
+
+        // the labels of outcomes come with their keys (the step's own outcomes, and the engine's: returned, cancelled …)
+        Assert.Equal("ارسال دوباره", resubmitted["outcomeLabel"]!.GetValue<string>());
+        Assert.Contains(timeline, x => x["outcome"]?.GetValue<string>() == "done" && x["outcomeLabel"]?.GetValue<string>() == "انجام شد");
+        Assert.Contains(timeline, x => x["outcome"]?.GetValue<string>() == "returned" && x["outcomeLabel"]?.GetValue<string>() == "برگشت‌خورده");
+        var detail = J(await Q(q => q.InstanceDetail(Ctx(init), r.InstanceId, default)));
+        Assert.Contains(detail["tasks"]!.AsArray(), x => x!["outcome"]?.GetValue<string>() == "resubmit" && x["outcomeLabel"]?.GetValue<string>() == "ارسال دوباره");
+        var done = (Paged<JsonObject>)await Q(q => q.Kartable(Ctx(a), new KartableQuery("done", null, null, null, null, null), default));
+        Assert.Contains(done.Items, x => x["outcome"]?.GetValue<string>() == "done" && x["outcomeLabel"]?.GetValue<string>() == "انجام شد");
+        Assert.Equal("انجام شد", J(await Q(q => q.TaskDetail(Ctx(a), back.Id, default)))["task"]!["outcomeLabel"]!.GetValue<string>());
     }
 
     [DbFact]
