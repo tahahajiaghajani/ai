@@ -33,6 +33,8 @@ export function AssistantPage() {
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<"chat" | "chatLarge">("chat");
   const bottom = useRef<HTMLDivElement>(null);
+  // «گفتگوی تازه» starts a new conversation: an answer of the old one that ends later must not bring it back
+  const conversation = useRef(0);
 
   useEffect(() => saveConversation(userId, turns), [userId, turns]);
 
@@ -53,11 +55,13 @@ export function AssistantPage() {
     setTurns(next);
     setInput("");
     const messages = next.filter((t) => !t.failed && t.content).map((t) => ({ role: t.role, content: t.content }));
+    const asked = conversation.current;
     const result = await stream.start("/ai/chat", { messages, capability: hasLarge ? mode : "chat" });
+    void status.refetch();
+    if (asked !== conversation.current) return;
     if (result.status === "done") setTurns([...next, { role: "assistant", content: result.text, final: result.final }]);
     else if (result.status === "cancelled" && result.text) setTurns([...next, { role: "assistant", content: result.text + " …" }]);
     else if (result.status === "error") setTurns([...next.slice(0, -1), { ...next[next.length - 1], failed: true }]);
-    void status.refetch();
   };
 
   const retry = () => {
@@ -68,6 +72,7 @@ export function AssistantPage() {
   };
 
   const clear = () => {
+    conversation.current++;
     stream.reset();
     setTurns([]);
   };
