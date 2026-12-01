@@ -183,7 +183,7 @@ public class AutomationSecurityTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Contains("۱ نفر به رکورد دسترسی نداشتند", Str(run.Actions[0]!["message"])); // the outsider did not get it
         Assert.Empty(await app.Notifications(w.OutsiderId, form));
         var toManager = Assert.Single(await app.Notifications(w.ManagerId, form));
-        Assert.Equal("مشتری — ⁦••••0899⁩", toManager.Title); // sensitive values are masked in texts (isolated left-to-right)
+        Assert.Equal("مشتری — \u2066••••0899\u2069", toManager.Title); // sensitive values are masked in texts (isolated left-to-right)
         Assert.Equal($"/forms/{form}/records/{rec}", toManager.Body);
         Assert.Single(await app.Notifications(w.ClerkId, form)); // the reviewer field
     }

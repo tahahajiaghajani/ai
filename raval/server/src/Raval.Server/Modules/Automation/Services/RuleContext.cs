@@ -82,29 +82,45 @@ public sealed partial class RuleContext
     public JsonObject? VisibleChanges => Changes is null ? null
         : new JsonObject(Changes.Where(x => ChangeVisible(x.Key)).Select(x => KeyValuePair.Create(x.Key, x.Value?.DeepClone())));
 
+    /// <summary>Whether the event cannot be the identity's business (it is not, when <see cref="TriggerOnHiddenField"/> or
+    /// <see cref="OnlyHiddenChanges"/> says why).</summary>
+    public string? TriggerHidden(TriggerDef t) => TriggerOnHiddenField(t) ?? OnlyHiddenChanges(t);
+
     /// <summary>
-    /// Why the event cannot be the identity's business (null: it can): a status trigger on a field it may not read (its
-    /// from/to values would tell them), or an update whose changes that the trigger watches are all of fields hidden
-    /// from it. Rules are refused such triggers when saved; this covers fields hidden or made sensitive since.
+    /// A problem of the rule (null: none): its trigger watches a field the identity may not read — a status trigger on
+    /// such a field (its from/to values would tell them) or an update trigger whose watched fields that changed are all
+    /// hidden from it. Rules are refused such triggers when saved; this covers fields hidden or made sensitive since.
+    /// Even a skipped run would tell (it exists only when the field changed so), so such runs are not kept.
     /// </summary>
-    public string? TriggerHidden(TriggerDef t)
+    public string? TriggerOnHiddenField(TriggerDef t)
     {
         switch (t.Type)
         {
             case TriggerTypes.Status when t.StatusField != "$status":
                 return Field(t.StatusField) is { } f && Invisible(f)
-                    ? $"محرک قاعده روی فیلد «{f.Label}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ کاری انجام نشد."
+                    ? $"محرک قاعده روی فیلد «{f.Label}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
-            case TriggerTypes.Updated:
+            case TriggerTypes.Updated when t.Fields.Count > 0:
             {
-                var keys = Changes?.Select(x => x.Key).Where(k => k != "$status" && (t.Fields.Count == 0 || t.Fields.Contains(k))).ToList() ?? [];
+                var keys = Changes?.Select(x => x.Key).Where(t.Fields.Contains).ToList() ?? [];
                 return keys.Count > 0 && !keys.Any(ChangeVisible)
-                    ? "رکورد فقط در فیلدهایی تغییر کرد که نویسندهٔ قاعده اجازهٔ دیدن آن‌ها را ندارد؛ کاری انجام نشد."
+                    ? $"محرک قاعده تغییر {string.Join("، ", keys.Select(k => $"«{Field(k)?.Label ?? k}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
             }
             default:
                 return null;
         }
+    }
+
+    /// <summary>An update of any field whose changes are all of fields hidden from the identity (null: not so): as it may
+    /// know the record (its history shows such an update with no change), nothing changed.</summary>
+    public string? OnlyHiddenChanges(TriggerDef t)
+    {
+        if (t.Type != TriggerTypes.Updated || t.Fields.Count > 0) return null;
+        var keys = Changes?.Select(x => x.Key).Where(k => k != "$status").ToList() ?? [];
+        return keys.Count > 0 && !keys.Any(ChangeVisible)
+            ? "رکورد فقط در فیلدهایی تغییر کرد که نویسندهٔ قاعده اجازهٔ دیدن آن‌ها را ندارد؛ کاری انجام نشد."
+            : null;
     }
 
     // ------------------------------------------------------------------------------------------ raw values
@@ -327,7 +343,7 @@ public sealed partial class RuleContext
     }
 
     /// <summary>A Latin run isolated left-to-right inside Persian text.</summary>
-    private static string Ltr(string s, bool reading) => reading && s.Length > 0 ? "⁦" + s + "⁩" : s;
+    private static string Ltr(string s, bool reading) => reading && s.Length > 0 ? "\u2066" + s + "\u2069" : s;
 
     private string Text(string p, bool reading)
     {

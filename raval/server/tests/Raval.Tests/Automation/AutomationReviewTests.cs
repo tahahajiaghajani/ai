@@ -312,8 +312,9 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.True(dry["triggerMatched"]!.GetValue<bool>());
     }
 
-    /// <summary>A field hidden from the author after the rule was saved: a status trigger on it no longer runs (the runs
-    /// say why), and a dry run on a record whose last change only touched it does not say the trigger matched.</summary>
+    /// <summary>A field hidden from the author after the rule was saved: a status trigger on it no longer runs and keeps no
+    /// run either (one would exist only for the records whose hidden value moved so); the rule says why. An update rule on
+    /// any field skips updates of hidden fields only, and its dry run does not say the trigger matched.</summary>
     [DbFact]
     public async Task ATriggerFieldHiddenFromTheAuthorLaterStopsTheRule()
     {
@@ -353,9 +354,8 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", risk = "low" });
         await AutomationWorld.Update(w.Clerk, form, rec, new { risk = "high" });
         await app.Automate();
-        var run = Assert.Single(await app.Runs(rule));
-        Assert.Equal(SkipCodes.NoAccess, run.SkipCode);
-        Assert.Contains("«ریسک»", run.Error);
+        Assert.Empty(await app.Runs(rule));
+        Assert.Contains("«ریسک»", Str((await w.Designer.GetJson($"/api/automation/rules/{rule}"))["lastError"]));
         Assert.Equal(SkipCodes.NoAccess, Assert.Single(await app.Runs(any)).SkipCode);
         Assert.Equal(0, await app.Count("select count(*) from forms.record_comments where record_id = @rec", new { rec }));
 
@@ -924,10 +924,10 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         var amount = Raval.Core.Persian.PersianText.FormatNumber(750_000_000m);
 
         Assert.Equal($"مبلغ {amount} — تاریخ {date} — کد ••••0899", Str((await app.Record(rec))["note"]));
-        Assert.Equal($"رکورد ⁦{number}⁩: تاریخ {date}، کد ⁦••••0899⁩",
+        Assert.Equal($"رکورد \u2066{number}\u2069: تاریخ {date}، کد \u2066••••0899\u2069",
             await app.Database.Db.Scalar<string>("select body from forms.record_comments where record_id = @rec", new { rec }));
         var n = Assert.Single(await app.Notifications(w.ManagerId, form));
         Assert.Equal($"سررسید {date}", n.Title);
-        Assert.Equal("کد: ⁦••••0899⁩", n.Body);
+        Assert.Equal("کد: \u2066••••0899\u2069", n.Body);
     }
 }

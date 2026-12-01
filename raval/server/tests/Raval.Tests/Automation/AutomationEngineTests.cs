@@ -395,7 +395,7 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
         // one save for both fields: one history row by the rule
         Assert.Equal(1, await app.Count("select count(*) from forms.record_history where record_id = @rec and action = 'update'", new { rec }));
         // sensitive values are masked in templates (isolated left-to-right in texts people read)
-        Assert.Equal("کد ملی ⁦••••0899⁩", await app.Database.Db.Scalar<string>("select body from forms.record_comments where record_id = @rec", new { rec }));
+        Assert.Equal("کد ملی \u2066••••0899\u2069", await app.Database.Db.Scalar<string>("select body from forms.record_comments where record_id = @rec", new { rec }));
     }
 
     [DbFact]

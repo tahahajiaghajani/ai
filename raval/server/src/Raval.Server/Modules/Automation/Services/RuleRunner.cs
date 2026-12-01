@@ -136,6 +136,12 @@ public sealed class RuleRunner(
         try
         {
             var outcome = await Execute(run, ct);
+            if (outcome.Status == Discarded)
+            {
+                // a run whose mere existence would tell a hidden value (see RuleContext.TriggerOnHiddenField): not kept
+                await db.Exec("delete from auto.runs where id = @runId", new { runId }, ct);
+                return JobOutcome.Done(new JsonObject { ["status"] = "discarded" });
+            }
             await Finish(run.Id, outcome, sw.ElapsedMilliseconds, ct);
             return JobOutcome.Done(new JsonObject { ["status"] = outcome.Status });
         }
@@ -208,7 +214,8 @@ public sealed class RuleRunner(
                 var c0 = ctx;
                 missing = RuleContext.MissingFieldsWarning(condition, current, k => c0.Field(k)?.Label);
                 // the event as the identity may know it: not a change of fields hidden from it
-                if (ctx.TriggerHidden(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
+                if (ctx.TriggerOnHiddenField(rule.Def) is { } problem) { skipped = new Outcome(Discarded, null, problem, []); return; }
+                if (ctx.OnlyHiddenChanges(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
                 if (Matches(ctx, condition) is not { } matched) { skipped = new Outcome("failed", null, BadCondition, []); return; }
                 if (!matched) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
                 await Internal(tx, ctx, x, ct);
@@ -221,7 +228,7 @@ public sealed class RuleRunner(
             x.RolledBack(f.Index, f.Message);
             return new Outcome("failed", null, f.Message, x.Ordered());
         }
-        if (skipped is { Error: BadCondition }) await conditions.Flag(rule.Id, BadCondition, ct);
+        if (skipped is { Error: BadCondition } or { Status: Discarded }) await conditions.Flag(rule.Id, skipped.Error!, ct);
         else if (missing is not null) await conditions.Flag(rule.Id, missing, ct);
         if (skipped is not null) return skipped;
         try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "automation: live push failed"); }
@@ -325,6 +332,9 @@ public sealed class RuleRunner(
     }
 
     // ================================================================================== shared
+
+    /// <summary>An outcome whose run is deleted instead of logged (the rule is flagged with the reason).</summary>
+    private const string Discarded = "discarded";
 
     /// <summary>A condition the evaluator cannot read (saved before rules were checked for it): the run fails in Persian.</summary>
     public const string BadCondition = "شرط قاعده درست نیست (مقدار یا مرجعی در آن خوانده نمی‌شود)؛ قاعده کاری انجام نداد. شرط قاعده را اصلاح کنید.";
