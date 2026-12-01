@@ -133,7 +133,9 @@ public sealed class RecordStore(
             version = existing.FormVersion;
         }
         var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
-        var trusted = who.IsSystem || options.SkipPermissionCheck;
+        // only the system's own data (service tasks, scripts) writes hidden fields and attaches files others uploaded;
+        // SkipPermissionCheck says the engine authorised a person to write this record, the data is still theirs
+        var trusted = who.IsSystem;
 
         var status = options.Status is "draft" or "submitted" or "archived" ? options.Status : "submitted";
         if (existing is not null && existing.Status != "draft" && status == "draft")
@@ -166,20 +168,39 @@ public sealed class RecordStore(
         {
             if (!data.TryGetPropertyValue(f.Key, out var incoming) || FieldTypes.Computed.Contains(f.Type)) continue;
             if (f.Type == "hidden" && !trusted) continue;
-            if (!canViewSensitive && existing is not null)
+            if (!canViewSensitive && f.Sensitive)
             {
-                if (f.Sensitive && RecordSecurity.IsMaskOf(f, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
-                if (f.Type == "grid") incoming = KeepMaskedCells(f, incoming, baseData[f.Key]);
+                if (existing is not null && RecordSecurity.IsMaskOf(f, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
+                // a mask that is not this record's (stale page, another record) is never stored as the value
+                if (RecordSecurity.LooksMasked(incoming)) { errors.TryAdd(f.Key, [$"«{f.Label}» را دوباره وارد کنید."]); continue; }
             }
-            candidate[f.Key] = ValueNormalizer.Normalize(f, incoming);
+            var value = ValueNormalizer.Normalize(f, incoming);
+            if (f.Type == "grid")
+            {
+                // hidden cells and masked sensitive cells keep the stored values of their own rows
+                var (rows, gridError) = GridCells.Merge(f, value, baseData[f.Key], protectHidden: !trusted, protectSensitive: !canViewSensitive);
+                if (gridError is not null) { errors.TryAdd(f.Key, [gridError]); continue; }
+                value = rows;
+            }
+            candidate[f.Key] = value;
         }
-        candidate = validator.ApplyCalcs(schema, candidate);
-        var scope = FormValidator.Scope(schema, candidate);
-        foreach (var e in schema.Entries)
+        // Modes (visible, read-only) are decided on data in which the fields the person may not change hold their stored
+        // values: a changed field that is not editable is restored and the modes decided again, until nothing changes, so
+        // the person's value of a locked field never unlocks or shows another field.
+        for (var pass = 0; pass <= schema.Entries.Count; pass++)
         {
-            var f = e.Field;
-            if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
-            if (!validator.Mode(e, scope, states).Editable) Restore(candidate, baseData, f.Key);
+            var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, candidate));
+            var restored = false;
+            foreach (var e in schema.Entries)
+            {
+                var f = e.Field;
+                if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
+                if (JsonNode.DeepEquals(candidate[f.Key], baseData[f.Key])) continue;
+                if (validator.Mode(e, scope, states).Editable) continue;
+                Restore(candidate, baseData, f.Key);
+                restored = true;
+            }
+            if (!restored) break;
         }
         var final = validator.ApplyCalcs(schema, candidate);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
@@ -266,20 +287,6 @@ public sealed class RecordStore(
     {
         if (source.TryGetPropertyValue(key, out var v)) target[key] = v?.DeepClone();
         else target.Remove(key);
-    }
-
-    /// <summary>Grid rows sent back with masked sensitive cells keep the stored cells (same row position).</summary>
-    private static JsonNode? KeepMaskedCells(FieldDef grid, JsonNode? incoming, JsonNode? stored)
-    {
-        if (incoming is not JsonArray rows || stored is not JsonArray old) return incoming;
-        var copy = (JsonArray)rows.DeepClone();
-        for (var i = 0; i < copy.Count && i < old.Count; i++)
-        {
-            if (copy[i] is not JsonObject row || old[i] is not JsonObject before) continue;
-            foreach (var c in (grid.Components ?? []).Where(c => c.Sensitive))
-                if (RecordSecurity.IsMaskOf(c, row[c.Key], before[c.Key])) row[c.Key] = before[c.Key]?.DeepClone();
-        }
-        return copy;
     }
 
     private static JsonObject Diff(JsonObject? before, JsonObject after)

@@ -1,7 +1,11 @@
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Forms;
@@ -82,5 +86,144 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         var (submitter, submitterId) = await User("val_submitter");
         await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), submitterId, BuiltinLevels.Submit.Id);
         Assert.Equal(404, await submitter.PostAsJsonAsync($"/api/forms/{formId}/validate", new { recordId = rid, data = new { } }).Status());
+    }
+
+    private static async Task<JsonNode> Data(HttpClient c, Guid formId, string rid) =>
+        (await c.GetJson($"/api/forms/{formId}/records/{rid}"))["record"]!["data"]!;
+
+    private static async Task<HttpResponseMessage> Put(HttpClient c, Guid formId, string rid, object data) =>
+        await c.PutAsJsonAsync($"/api/forms/{formId}/records/{rid}", new { data });
+
+    [DbFact]
+    public async Task LockedFieldsDecideWithTheirStoredValues()
+    {
+        var admin = await Admin();
+        var (applicant, applicantId) = await User("lock_applicant");
+        var ws = await FormsKit.Workspace(admin, "locks");
+        var formId = await FormsKit.Form(admin, ws, "approvals-l", $$$"""
+            {"components":[
+              {"type":"select","key":"decision","label":"تصمیم","options":[{"value":"approved","label":"تأیید"},{"value":"pending","label":"در انتظار"}],
+               "access":{"readOnlyFor":[{"type":"user","id":"{{{applicantId}}}","name":"a"}]}},
+              {"type":"currency","key":"amount","label":"مبلغ","readOnlyIf":"decision == 'approved'","validation":{"max":1000000000}},
+              {"type":"text","key":"reopenReason","label":"دلیل بازگشایی","visibleIf":"decision == 'pending'"}
+            ]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), applicantId, BuiltinLevels.ContributeLevel.Id);
+        var rid = (await FormsKit.Create(admin, formId, new { decision = "pending", amount = 1000 }))["id"]!.GetValue<string>();
+        await Put(admin, formId, rid, new { decision = "approved" });
+
+        // the applicant's own (ignored) value of the read-only decision does not unlock the amount or show the reason
+        Assert.Equal(200, (int)(await Put(applicant, formId, rid, new { decision = "pending", amount = 5000000000000L, reopenReason = "x" })).StatusCode);
+        var data = await Data(admin, formId, rid);
+        Assert.Equal("approved", data["decision"]!.GetValue<string>());
+        Assert.Equal(1000, data["amount"]!.GetValue<long>());
+        Assert.Null(data["reopenReason"]);
+
+        // once the designer reopens the record, the applicant may change the amount (still validated)
+        await Put(admin, formId, rid, new { decision = "pending" });
+        var tooMuch = await Put(applicant, formId, rid, new { amount = 5000000000000L });
+        Assert.Equal(422, (int)tooMuch.StatusCode);
+        Assert.Equal(200, (int)(await Put(applicant, formId, rid, new { amount = 2000, reopenReason = "اصلاح مبلغ" })).StatusCode);
+        data = await Data(admin, formId, rid);
+        Assert.Equal(2000, data["amount"]!.GetValue<long>());
+        Assert.Equal("اصلاح مبلغ", data["reopenReason"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task HiddenFieldsAreWrittenOnlyByTheSystem()
+    {
+        var admin = await Admin();
+        var (editor, editorId) = await User("hid_editor");
+        var ws = await FormsKit.Workspace(admin, "hidden-fields");
+        var formId = await FormsKit.Form(admin, ws, "loan-h", """
+            {"components":[
+              {"type":"currency","key":"amount","label":"مبلغ","required":true},
+              {"type":"hidden","key":"riskTier","label":"ریسک","default":"high"},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"title","label":"شرح"},{"type":"number","key":"qty","label":"تعداد"},{"type":"hidden","key":"approvedPrice","label":"قیمت تأییدشده"}]}
+            ]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), editorId, BuiltinLevels.ContributeLevel.Id);
+        var records = app.Services.GetRequiredService<IFormRecords>();
+        var db = app.Services.GetRequiredService<Db>();
+        var who = UserContext.For(new SessionUser(editorId, "hid_editor", "hid_editor", null, false, true, false, "t"));
+
+        // the process engine saves a person's data with SkipPermissionCheck: that is still the person's data
+        var started = await db.Tx((c, tx) => records.Save(tx, who, formId, 1, null, JsonNode.Parse("""{"amount":5000000,"riskTier":"low"}""")!.AsObject(),
+            new RecordSaveOptions(ProcessInstanceId: Guid.CreateVersion7(), SkipPermissionCheck: true)));
+        Assert.Equal("high", started.Data["riskTier"]!.GetValue<string>());
+        // a service task (the system) may set it
+        var bySystem = await db.Tx((c, tx) => records.Save(tx, UserContext.System(), formId, 1, started.RecordId,
+            JsonNode.Parse("""{"riskTier":"low"}""")!.AsObject(), new RecordSaveOptions(SkipPermissionCheck: true)));
+        Assert.Equal("low", bySystem.Data["riskTier"]!.GetValue<string>());
+
+        // through the API a person neither sets hidden fields nor hidden grid cells; stored hidden cells survive their edits
+        var rid = (await FormsKit.Create(admin, formId, new { amount = 1000, riskTier = "none" }))["id"]!.GetValue<string>();
+        await db.Tx((c, tx) => records.Save(tx, UserContext.System(), formId, 1, Guid.Parse(rid),
+            JsonNode.Parse("""{"riskTier":"low","items":[{"title":"میز","qty":2,"approvedPrice":900}]}""")!.AsObject(), new RecordSaveOptions()));
+        await Put(admin, formId, rid, new { riskTier = "none", items = new object[] { new { title = "میز", qty = 3, approvedPrice = 1 }, new { title = "صندلی", qty = 1, approvedPrice = 5 } } });
+        var data = await Data(admin, formId, rid);
+        Assert.Equal("low", data["riskTier"]!.GetValue<string>());
+        Assert.Equal(900, data["items"]![0]!["approvedPrice"]!.GetValue<long>());       // edited in place: keeps its cell
+        Assert.Null(data["items"]![1]!["approvedPrice"]);                                // a new row gets none
+        await Put(editor, formId, rid, new { items = new object[] { new { title = "صندلی", qty = 1, approvedPrice = 7 } } });
+        data = await Data(admin, formId, rid);
+        Assert.Single(data["items"]!.AsArray());
+        Assert.Null(data["items"]![0]!["approvedPrice"]);                                // the deleted first row's cell did not move
+    }
+
+    [DbFact]
+    public async Task MaskedGridCellsStayWithTheirRows()
+    {
+        var admin = await Admin();
+        var (clerk, clerkId) = await User("grid_clerk");
+        var ws = await FormsKit.Workspace(admin, "payees");
+        var formId = await FormsKit.Form(admin, ws, "payments-g", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع"},
+              {"type":"grid","key":"payees","label":"ذی‌نفعان","components":[
+                {"type":"text","key":"name","label":"نام"},
+                {"type":"sheba","key":"sheba","label":"شبا","sensitive":true,"mask":"all"},
+                {"type":"text","key":"ref","label":"شناسه","sensitive":true,"mask":"last4"}]}
+            ]}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), clerkId, BuiltinLevels.ContributeLevel.Id);
+        const string ali = "IR530170000000111111111111", reza = "IR670120000000222222222222", sara = "IR820540102680020817909002";
+        var rid = (await FormsKit.Create(admin, formId, new
+        {
+            subject = "پرداخت",
+            payees = new object[] { new { name = "علی", sheba = ali, @ref = "A-1111" }, new { name = "رضا", sheba = reza, @ref = "R-2222" }, new { name = "سارا", sheba = sara, @ref = "S-3333" } },
+        }))["id"]!.GetValue<string>();
+
+        // the clerk sees masks; deleting the first row must not hand Ali's number to Reza
+        var seen = (await Data(clerk, formId, rid))["payees"]!.AsArray();
+        Assert.Equal("••••••", seen[1]!["sheba"]!.GetValue<string>());
+        Assert.Equal("••••2222", seen[1]!["ref"]!.GetValue<string>());
+        Assert.Equal(200, (int)(await Put(clerk, formId, rid, new { payees = new[] { seen[1], seen[2] } })).StatusCode);
+        var rows = (await Data(admin, formId, rid))["payees"]!.AsArray();
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(("رضا", reza, "R-2222"), (rows[0]!["name"]!.GetValue<string>(), rows[0]!["sheba"]!.GetValue<string>(), rows[0]!["ref"]!.GetValue<string>()));
+        Assert.Equal(("سارا", sara, "S-3333"), (rows[1]!["name"]!.GetValue<string>(), rows[1]!["sheba"]!.GetValue<string>(), rows[1]!["ref"]!.GetValue<string>()));
+
+        // editing a row in place keeps its masked cells; a new value typed over a mask is taken
+        seen = (await Data(clerk, formId, rid))["payees"]!.AsArray();
+        seen[0]!["name"] = "رضا رضایی";
+        seen[1]!["ref"] = "S-4444";
+        Assert.Equal(200, (int)(await Put(clerk, formId, rid, new { payees = seen })).StatusCode);
+        rows = (await Data(admin, formId, rid))["payees"]!.AsArray();
+        Assert.Equal(("رضا رضایی", reza), (rows[0]!["name"]!.GetValue<string>(), rows[0]!["sheba"]!.GetValue<string>()));
+        Assert.Equal(("S-4444", sara), (rows[1]!["ref"]!.GetValue<string>(), rows[1]!["sheba"]!.GetValue<string>()));
+
+        // a mask that cannot be matched to its row (a new row, or a row both moved and edited) is refused, never stored
+        seen = (await Data(clerk, formId, rid))["payees"]!.AsArray();
+        var copied = seen[0]!.DeepClone();
+        copied["name"] = "کپی";
+        var bad = await Put(clerk, formId, rid, new { payees = new[] { seen[0], seen[1], copied } });
+        Assert.Equal(422, (int)bad.StatusCode);
+        Assert.Contains("دوباره وارد کنید", await bad.Content.ReadAsStringAsync());
+        var stale = await Put(clerk, formId, rid, new { subject = "x", payees = new[] { new { name = "تازه", sheba = "••••••", @ref = "••••9999" } } });
+        Assert.Equal(422, (int)stale.StatusCode);
+        rows = (await Data(admin, formId, rid))["payees"]!.AsArray();
+        Assert.DoesNotContain("••", rows.ToJsonString());
     }
 }

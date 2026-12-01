@@ -256,6 +256,9 @@ public sealed class RecordSecurity(Db db, AccessService access)
     public static bool IsMaskOf(FieldDef f, JsonNode? sent, JsonNode? stored) =>
         sent is JsonValue && !FormValidator.Empty(stored) && J.Text(sent) == J.Text(Mask(f, stored));
 
+    /// <summary>A value in the shape <see cref="Mask"/> gives (no real value starts with the mask's dots).</summary>
+    public static bool LooksMasked(JsonNode? v) => v is JsonValue && J.Text(v) is { } s && s.StartsWith("••••", StringComparison.Ordinal);
+
     /// <summary>
     /// Data as this reader may see it: fields hidden for the person removed, sensitive fields (of the record's version or
     /// of the current one) masked without ViewSensitive. Returns the masked keys.

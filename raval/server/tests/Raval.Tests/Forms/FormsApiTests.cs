@@ -505,22 +505,27 @@ public class FormsApiTests(TestApp app) : IClassFixture<TestApp>
         var userId = await db.Scalar<Guid>("select id from iam.users where username = 'forms_admin'");
         var who = UserContext.For(new SessionUser(userId, "forms_admin", "forms_admin", null, true, true, false, "t"));
         var instance = Guid.CreateVersion7();
-        // step 1 (initiator): amount editable, opinion hidden; the engine may set hidden fields
+        // step 1 (initiator): amount editable, opinion hidden; hidden fields come from the system (service tasks), not from
+        // the data a person submits through the engine
         var r1 = await db.Tx((c, tx) => records.Save(tx, who, formId, def.Version, null, JsonNode.Parse("""{"amount":5000000,"opinion":"x","caseRef":"C-1"}""")!.AsObject(),
             new RecordSaveOptions(new Dictionary<string, string> { ["opinion"] = "hidden" }, ProcessInstanceId: instance, SkipPermissionCheck: true)));
         Assert.Null(r1.Data["opinion"]);
-        Assert.Equal("C-1", r1.Data["caseRef"]!.GetValue<string>());
+        Assert.Null(r1.Data["caseRef"]);
+        var system = await db.Tx((c, tx) => records.Save(tx, UserContext.System(), formId, def.Version, r1.RecordId, JsonNode.Parse("""{"caseRef":"C-1"}""")!.AsObject(),
+            new RecordSaveOptions(SkipPermissionCheck: true, ExpectedVersion: 1)));
+        Assert.Equal("C-1", system.Data["caseRef"]!.GetValue<string>());
         // step 2 (expert): amount read-only, decision required
         var states = new Dictionary<string, string> { ["amount"] = "readonly", ["decision"] = "required" };
         var ex = await Assert.ThrowsAsync<ApiException>(() => db.Tx((c, tx) => records.Save(tx, who, formId, def.Version, r1.RecordId,
-            JsonNode.Parse("""{"amount":1,"opinion":"مناسب"}""")!.AsObject(), new RecordSaveOptions(states, SkipPermissionCheck: true, ExpectedVersion: 1))));
+            JsonNode.Parse("""{"amount":1,"opinion":"مناسب"}""")!.AsObject(), new RecordSaveOptions(states, SkipPermissionCheck: true, ExpectedVersion: 2))));
         Assert.Equal("«تصمیم» لازم است.", ex.Errors!["decision"][0]);
         var r2 = await db.Tx((c, tx) => records.Save(tx, who, formId, def.Version, r1.RecordId,
-            JsonNode.Parse("""{"amount":1,"opinion":"مناسب","decision":"yes"}""")!.AsObject(), new RecordSaveOptions(states, SkipPermissionCheck: true, ExpectedVersion: 1)));
+            JsonNode.Parse("""{"amount":1,"opinion":"مناسب","decision":"yes"}""")!.AsObject(), new RecordSaveOptions(states, SkipPermissionCheck: true, ExpectedVersion: 2)));
         Assert.Equal(5000000, r2.Data["amount"]!.GetValue<long>());       // read-only: the step could not change it
-        Assert.Equal(2, r2.Version);
+        Assert.Equal("C-1", r2.Data["caseRef"]!.GetValue<string>());
+        Assert.Equal(3, r2.Version);
         var stale = await Assert.ThrowsAsync<ApiException>(() => db.Tx((c, tx) => records.Save(tx, who, formId, def.Version, r1.RecordId,
-            new JsonObject { ["decision"] = "no" }, new RecordSaveOptions(states, SkipPermissionCheck: true, ExpectedVersion: 1))));
+            new JsonObject { ["decision"] = "no" }, new RecordSaveOptions(states, SkipPermissionCheck: true, ExpectedVersion: 2))));
         Assert.Equal(409, stale.Status);
         Assert.Equal("مناسب", (await records.GetRecordData(r1.RecordId))!["opinion"]!.GetValue<string>());
         var v = records.Validate(def.Schema, JsonNode.Parse("""{"amount":"abc"}""")!.AsObject(), null);
