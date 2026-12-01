@@ -149,7 +149,8 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   (unique permissions possible), versions major/minor with comments, check-out/check-in, content approval
   (draft → pending → published, `ApproveItems`), metadata columns per library (typed, using the form field types),
   tags, recycle bin (soft delete + restore), upload (single/multi/zip), preview (PDF in browser, text, images),
-  download (audited; `ExportData`), `IBlobAccess` for document versions.
+  download (audited; `ExportData`). Document files are served only by the documents endpoints (`/preview`,
+  `/download`, which apply the document's own access and audit), never through `/api/files`.
 - **Ingestion (lane `ingest`, job per document version):** text extraction — PDF (PdfPig; Persian RTL word order
   fixed per line), DOCX/XLSX/PPTX (OpenXml), TXT/MD/CSV/HTML, images (OCR is a later step, mark `skipped`);
   Persian normalisation for indexing only (display keeps the original); structure-aware chunking (headings,
