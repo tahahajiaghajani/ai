@@ -179,7 +179,9 @@ internal sealed class ProviderRouter
         OpenAiClient client;
         try { client = new OpenAiClient(p.Options.UseProxy ? _proxied : _local, p.BaseUrl, p.ApiKey, ProviderFlavor.OpenAi); }
         catch (ProviderException) { return null; }
-        return new TargetConnection(targetId, p.Id, p.Name, false, spec.Role, model, client, p.Options.External, p.Options.ContextTokens, Caps(p.Id), Breaker(targetId));
+        var caps = Caps(p.Id);
+        caps.Mode = p.Options.JsonSchema is "on" or "off" ? p.Options.JsonSchema : "auto";
+        return new TargetConnection(targetId, p.Id, p.Name, false, spec.Role, model, client, p.Options.External, p.Options.ContextTokens, caps, Breaker(targetId));
     }
 
     /// <summary>A client for a provider outside the scheduler (connection test).</summary>

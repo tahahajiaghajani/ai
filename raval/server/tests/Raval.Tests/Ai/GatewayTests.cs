@@ -86,6 +86,19 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         await app.Ai.ChatJson([ChatMessage.User("یکی دیگر")], schema, new AiCaller(Person, "forms.generate"));
         Assert.Equal(3, old.ChatRequests.Count);
         Assert.Null(old.ChatRequests.Last()["response_format"]);
+
+        // a provider set to "instructions only" never receives response_format
+        await Reset();
+        var plain = app.Network.Add("llm-plain");
+        plain.Reply = _ => """{"title":"فرم ساده"}""";
+        await app.Services.GetRequiredService<ProviderStore>().Create(new ProviderInput("llm-plain", "http://llm-plain/v1", null, new ProviderModels(Chat: "chat-model"),
+            Options: new ProviderOptions(JsonSchema: "off")), null);
+        await app.Services.GetRequiredService<ProviderRouter>().Reload();
+        json = await app.Ai.ChatJson([ChatMessage.User("یک فرم بساز")], schema, new AiCaller(Person, "forms.generate"));
+        Assert.Equal("فرم ساده", json["title"]!.GetValue<string>());
+        var only = Assert.Single(plain.ChatRequests);
+        Assert.Null(only["response_format"]);
+        Assert.Null(only["json_schema"]);
     }
 
     [DbFact]

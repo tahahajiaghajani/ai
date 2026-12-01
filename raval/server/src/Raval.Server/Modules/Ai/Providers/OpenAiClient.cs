@@ -38,11 +38,19 @@ public sealed record HealthResult(HealthState State, string? Message = null);
 /// <summary>What a provider turned out to support (learned at run time, shared by its targets).</summary>
 internal sealed class ProviderCaps
 {
-    /// <summary>null = not known yet; false = response_format json_schema was refused, use instructions.</summary>
-    public volatile object? JsonSchema;
+    private volatile bool _refused;
+
+    /// <summary>The provider's setting: auto (response_format, instructions after a refusal) | on (always
+    /// response_format) | off (always instructions).</summary>
+    public volatile string Mode = "auto";
     /// <summary>Rerank path that answered (llama.cpp: /v1/rerank or /rerank; others /v1/rerank or /rerank).</summary>
     public volatile string? RerankPath;
-    public bool JsonSchemaRefused => JsonSchema is false;
+
+    /// <summary>Send the schema as instructions instead of response_format.</summary>
+    public bool UseInstructions => Mode == "off" || (Mode != "on" && _refused);
+    /// <summary>May a refused response_format be retried with instructions?</summary>
+    public bool MayFallBack => Mode == "auto";
+    public void Refused() => _refused = true;
 }
 
 /// <summary>
@@ -215,15 +223,15 @@ internal sealed class OpenAiClient
 
     private async Task<HttpResponseMessage> OpenChat(ChatCall call, ProviderCaps caps, CancellationToken ct)
     {
-        var instructions = call.JsonSchema is not null && Flavor == ProviderFlavor.OpenAi && caps.JsonSchemaRefused;
+        var instructions = call.JsonSchema is not null && Flavor == ProviderFlavor.OpenAi && caps.UseInstructions;
         var resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, instructions)), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (resp.IsSuccessStatusCode) return resp;
         var err = await Error(resp, ct).ConfigureAwait(false);
         resp.Dispose();
-        if (call.JsonSchema is not null && !instructions && Flavor == ProviderFlavor.OpenAi && err.Kind == ProviderErrorKind.BadRequest)
+        if (call.JsonSchema is not null && !instructions && Flavor == ProviderFlavor.OpenAi && err.Kind == ProviderErrorKind.BadRequest && caps.MayFallBack)
         {
             // the server does not know response_format json_schema (older vLLM/TGI/Ollama builds): ask with instructions
-            caps.JsonSchema = false;
+            caps.Refused();
             resp = await Send(Request(HttpMethod.Post, "v1/chat/completions", ChatBody(call, true)), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode) return resp;
             err = await Error(resp, ct).ConfigureAwait(false);
