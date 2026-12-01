@@ -351,6 +351,30 @@ internal sealed class LlamaRuntime : BackgroundService
         }
     }
 
+    /// <summary>Ends a role's process so its model file can be deleted — not an administrator's stop: the role goes on
+    /// with its next model (lazily, or at once through <see cref="EnsureStarted"/>). True when it was serving or loading.</summary>
+    public async Task<bool> Release(string role)
+    {
+        if (!ModelRoles.Valid(role)) throw ApiException.BadRequest("نقش نامعتبر است.");
+        var r = R(role);
+        bool wasRunning;
+        await r.Lock.WaitAsync();
+        try
+        {
+            wasRunning = r.State is RoleState.Ready or RoleState.Loading;
+            r.Generation++;
+            KillProcess(r);
+            if (r.State is RoleState.Ready or RoleState.Loading or RoleState.Backoff)
+            {
+                r.State = RoleState.Unloaded;
+                r.Message = null;
+            }
+        }
+        finally { r.Lock.Release(); }
+        Raise();
+        return wasRunning;
+    }
+
     public async Task Restart(string? role)
     {
         foreach (var r in Pick(role))
