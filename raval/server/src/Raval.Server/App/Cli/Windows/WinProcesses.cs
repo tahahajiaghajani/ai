@@ -62,8 +62,9 @@ internal static class WinProcesses
     }
 
     /// <summary>"postgres.exe 1396 (parent 1764 gone, started 20:49:01, threads Wait/Suspended): "…" --forkchild=…" for
-    /// the logs: enough to tell a never-resumed child from a running one.</summary>
-    public static string Describe(int pid)
+    /// the logs: enough to tell a never-resumed child from a running one. The command line only when
+    /// <paramref name="withCommandLine"/> (another program's may carry a password).</summary>
+    public static string Describe(int pid, bool withCommandLine = true)
     {
         try
         {
@@ -76,7 +77,7 @@ internal static class WinProcesses
             if (Win32.GetProcessTimes(h, out var created, out _, out _, out _))
                 details.Add("started " + DateTime.FromFileTime(created).ToString("HH:mm:ss", CultureInfo.InvariantCulture));
             if (ThreadStates(pid) is { Length: > 0 } threads) details.Add("threads " + threads);
-            var cmd = CommandLine(h);
+            var cmd = withCommandLine ? CommandLine(h) : null;
             return $"{name} ({string.Join(", ", details)})" + (cmd is null ? "" : ": " + cmd);
         }
         catch (Exception e) { return $"process {pid} ({e.Message})"; }

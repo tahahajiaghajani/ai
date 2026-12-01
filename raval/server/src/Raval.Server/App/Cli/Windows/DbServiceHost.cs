@@ -331,7 +331,7 @@ internal sealed class DbServiceHost : ServiceBase
 
     /// <summary>The processes of the job, described for the log (the console host Windows gives PostgreSQL is left out).</summary>
     private static List<string> Report(List<int> pids) =>
-        [.. pids.Select(WinProcesses.Describe).Where(d => !d.StartsWith("conhost.exe ", StringComparison.OrdinalIgnoreCase))];
+        [.. pids.Select(pid => WinProcesses.Describe(pid)).Where(d => !d.StartsWith("conhost.exe ", StringComparison.OrdinalIgnoreCase))];
 
     /// <summary>Ends postgres.exe processes of this installation that are still there (never another installation's:
     /// the program path must be this installation's pgsql\bin\postgres.exe).</summary>

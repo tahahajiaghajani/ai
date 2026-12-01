@@ -99,6 +99,7 @@ internal static class ProcessTools
 
     private static string Describe(List<(int Pid, string Path)> list) =>
         OperatingSystem.IsWindows()
-            ? string.Join("; ", list.Select(p => WinProcesses.Describe(p.Pid)))
+            // command lines of PostgreSQL only: another raval.exe's may carry a password (raval setup --db-password)
+            ? string.Join("; ", list.Select(p => WinProcesses.Describe(p.Pid, withCommandLine: Path.GetFileName(p.Path).Equals("postgres.exe", StringComparison.OrdinalIgnoreCase))))
             : string.Join(", ", list.Select(p => $"{Path.GetFileName(p.Path)} ({p.Pid})"));
 }
