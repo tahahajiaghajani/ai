@@ -300,15 +300,18 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             """, new { securableId, parentId }, ct));
     }
 
-    /// <summary>The folder's own securable (created inheriting from its scope on first use), for unique permissions.</summary>
+    /// <summary>The folder's own securable (created inheriting from its scope on first use), for unique permissions:
+    /// for people who may manage or share the folder; a folder the person cannot see is not found.</summary>
     public async Task<Guid> EnsureFolderSecurable(UserContext who, Guid libraryId, Guid id, CancellationToken ct = default)
     {
         var lib = await Library(libraryId, ct);
         var folder = await Folder(id, libraryId, ct);
+        var scope = await db.Scalar<Guid?>("select docs.folder_scope(@id)", new { id }, ct);
+        if (!await (await FolderReader(who, lib, ct))(scope)) throw ApiException.NotFound("پوشه پیدا نشد.");
+        var mine = await access.Effective(who, scope ?? lib.SecurableId, ct);
+        if (!mine.Has(Perm.ManagePermissions) && !mine.Has(Perm.ShareItems)) throw ApiException.Forbidden("برای تعیین دسترسی این پوشه دسترسی «مدیریت دسترسی» لازم است.");
         if (folder.SecurableId is { } existing) return existing;
         var parentSec = await docAccess.FolderSecurable(folder.ParentId, lib, ct);
-        var mine = await access.Effective(who, parentSec, ct);
-        if (!mine.Has(Perm.ManagePermissions) && !mine.Has(Perm.ShareItems)) throw ApiException.Forbidden("برای تعیین دسترسی این پوشه دسترسی «مدیریت دسترسی» لازم است.");
         var sid = await db.Tx(async (c, tx) =>
         {
             var current = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select securable_id from docs.folders where id = @id for update", new { id }, ct));

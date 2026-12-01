@@ -82,6 +82,23 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task FolderSecurablesOnlyForThoseWhoMayShareTheFolder()
+    {
+        var (admin, ws) = await Setup("fsec");
+        var lib = await Library(admin, ws, "files");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("fsec_reader");
+        await Grant(admin, libSec, readerId, Read);
+        var secret = await ClosedFolder(admin, lib, "محرمانه");
+        var open = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "عمومی" }))["id"].G();
+        var openSec = (await admin.PostJson($"/api/libraries/{lib}/folders/{open}/securable", new { }))["securableId"].G();
+
+        Assert.Equal(404, (int)(await reader.PostAsJsonAsync($"/api/libraries/{lib}/folders/{secret}/securable", new { })).StatusCode);
+        Assert.Equal(403, (int)(await reader.PostAsJsonAsync($"/api/libraries/{lib}/folders/{open}/securable", new { })).StatusCode);
+        Assert.Equal(openSec, (await admin.PostJson($"/api/libraries/{lib}/folders/{open}/securable", new { }))["securableId"].G());
+    }
+
+    [DbFact]
     public async Task StoredAnswersDropWhatThePersonCanNoLongerRead()
     {
         var (admin, ws) = await Setup("conv");
