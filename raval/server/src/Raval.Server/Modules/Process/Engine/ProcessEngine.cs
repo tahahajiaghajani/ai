@@ -356,6 +356,31 @@ public sealed partial class ProcessEngine(
         return result;
     }
 
+    /// <summary>
+    /// The task page shows a person the form data through <see cref="IFormRecords.ForReader"/> (masked without
+    /// ViewSensitive); what comes back unchanged from that view is the real value, never the mask — also for a new record
+    /// prefilled from the case variables, where the forms module has no stored value to recognise a mask against.
+    /// </summary>
+    private static async Task<JsonObject> Unmasked(IFormRecords forms, UserContext who, FormDefinition def, Guid? recordId, InstanceState inst,
+        IReadOnlyList<FormField> fields, JsonObject data, CancellationToken ct)
+    {
+        if (who.IsSystem || data.Count == 0) return data;
+        var source = recordId is { } rid ? await forms.GetRecordData(rid, ct) : null;
+        if (source is null)
+        {
+            source = [];
+            foreach (var (k, v) in inst.Vars)
+                if (fields.Any(f => f.Key == k)) source[k] = v?.DeepClone();
+        }
+        var shown = await forms.ForReader(who, def.Id, def.Version, recordId, source, ct);
+        var result = (JsonObject)data.DeepClone();
+        foreach (var (k, v) in data)
+            if (source.TryGetPropertyValue(k, out var real) && shown.TryGetPropertyValue(k, out var masked)
+                && !JsonNode.DeepEquals(masked, real) && JsonNode.DeepEquals(v, masked))
+                result[k] = real?.DeepClone();
+        return result;
+    }
+
     /// <summary>Field states for an API response (a JsonObject keeps field keys exactly as written).</summary>
     public static JsonObject? StatesJson(IReadOnlyDictionary<string, string>? states) =>
         states is null ? null : new JsonObject(states.Select(kv => new KeyValuePair<string, JsonNode?>(kv.Key, kv.Value)));
@@ -388,6 +413,7 @@ public sealed partial class ProcessEngine(
             var fields = forms.Fields(def.Schema);
             var states = EffectiveStates(task.FieldStates, defaultState, fields);
             var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
+            data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
                 new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
             if (mode == "case" && inst.Row.RecordId is null)

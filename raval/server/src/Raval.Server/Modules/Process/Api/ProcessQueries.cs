@@ -457,7 +457,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 states = ProcessEngine.EffectiveStates(task.FieldStates, task.Config?["defaultFieldState"].S(), fields);
             }
             else states = ProcessEngine.EffectiveStates(task.FieldStates, null, null);
-            if (task.DraftBy == me && task.Data is { } draft) data = draft;
+            var ownDraft = task.DraftBy == me && task.Data is not null;
+            if (ownDraft) data = task.Data!;
             else if (recordId is { } rid && Forms is { } f2 && await f2.GetRecordData(rid, ct) is { } rec) data = rec;
             else if (task.Status is "completed" && task.Data is { } done) data = done;
             else
@@ -466,6 +467,13 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 foreach (var (k, v) in inst.Variables)
                     if (k is not ("tasks" or "outcome") && (fields is null || fields.Any(x => x.Key == k))) data[k] = v?.DeepClone();
             }
+            // every viewer of the case reaches this page (CC, candidates, monitors): the data is read the way the record page
+            // reads it (sensitive values masked without ViewSensitive, fields hidden for the person removed), and fields
+            // this step hides are not sent at all — hiding them is not left to the browser
+            if (!ownDraft && Forms is { } f3 && task.FormId is { } formId) data = await f3.ForReader(who, formId, task.FormVersion, recordId, data, ct);
+            if (states is not null)
+                foreach (var (k, st) in states)
+                    if (st == "hidden") data.Remove(k);
             form = new
             {
                 formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, mode, schema, fieldStates = ProcessEngine.StatesJson(states), data, recordId,

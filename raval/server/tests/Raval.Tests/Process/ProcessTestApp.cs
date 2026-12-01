@@ -387,6 +387,21 @@ public sealed class FakeFormRecords : IFormRecords
         lock (_records) return Task.FromResult(_records.TryGetValue(recordId, out var r) ? (JsonObject?)r.DeepClone() : null);
     }
 
+    /// <summary>Who sees sensitive fields unmasked (the real module asks for ViewSensitive).</summary>
+    public Func<UserContext, bool> ViewsSensitive { get; set; } = who => who.IsSystem;
+
+    public Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default)
+    {
+        var o = (JsonObject)data.DeepClone();
+        if (ViewsSensitive(who)) return Task.FromResult(o);
+        FormDefinition def;
+        lock (_forms) def = _forms.Values.First(f => f.Id == formId);
+        foreach (var f in Fields(def.Schema).Where(f => f.Sensitive))
+            if (o[f.Key] is { } v && Raval.Modules.Bpm.Connectors.Templates.Text(v) is { Length: > 0 } s)
+                o[f.Key] = s.Length <= 4 ? "••••" : "••••" + s[^4..];
+        return Task.FromResult(o);
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var errors = new Dictionary<string, string[]>();

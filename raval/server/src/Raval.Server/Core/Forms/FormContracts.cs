@@ -46,6 +46,11 @@ public interface IFormRecords
 
     Task<JsonObject?> GetRecordData(Guid recordId, CancellationToken ct = default);
 
+    /// <summary>Form data as this person may read it in another module's page (a task form), exactly as on the record
+    /// page: fields hidden for them removed, sensitive values masked without ViewSensitive (on the record when it has
+    /// unique permissions, else on the form).</summary>
+    Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default);
+
     /// <summary>Validation only: field key → messages (empty = valid).</summary>
     IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates);
 

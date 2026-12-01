@@ -123,6 +123,44 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     private static Raval.Core.Auth.UserContext Ctx(Guid id) => ProcessTestApp.Ctx(id);
 
     [DbFact]
+    public async Task TaskFormDataIsMaskedAndTrimmedForTheReader()
+    {
+        var branch = await app.CreateUser(Uniq("rd_branch"));
+        var init = await app.CreateUser(Uniq("rd_init"));
+        var colleague = await app.CreateUser(Uniq("rd_cc"));
+        var auditor = await app.CreateUser(Uniq("rd_aud"));
+        var formKey = Uniq("rdform");
+        app.Forms.AddForm(formKey, ("amount", "مبلغ", "number", false, false), ("nationalCode", "کد ملی", "text", false, true), ("riskScore", "امتیاز ریسک", "text", false, false));
+        app.Forms.ViewsSensitive = who => who.IsSystem || who.User?.Id == auditor;
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start("start", new { form = new { key = formKey } })}}
+                {{B.User("branch", B.UserTask(branch, new { form = new { key = formKey }, fieldStates = new { riskScore = "hidden" } }))}}
+                {{B.End()}}{{B.Flows("start", "branch", "end")}}
+                """));
+            var r = await app.Start(p, init, new { amount = 100, nationalCode = "0012345679", riskScore = "high" });
+            var t = await app.OneTask(r.InstanceId, "branch");
+            await app.Engine(e => e.Cc(Ctx(branch), t.Id, new CcInput([colleague, auditor], null), default));
+            foreach (var reader in new[] { branch, colleague })
+            {
+                var data = J(await Q(q => q.TaskDetail(Ctx(reader), t.Id, default)))["form"]!["data"]!;
+                Assert.Equal("••••5679", data["nationalCode"]!.GetValue<string>()); // as on the record page without ViewSensitive
+                Assert.Null(data["riskScore"]); // hidden in this step: not sent at all
+                Assert.Equal(100, data["amount"]!.GetValue<long>());
+            }
+            Assert.Equal("0012345679", J(await Q(q => q.TaskDetail(Ctx(auditor), t.Id, default)))["form"]!["data"]!["nationalCode"]!.GetValue<string>());
+            // the holder sends the page back as shown: the masked value does not overwrite the real one
+            await app.Complete(branch, t.Id, data: new { amount = 150, nationalCode = "••••5679" });
+            var record = app.Forms.Saves.Last().Data;
+            Assert.Equal("0012345679", record["nationalCode"]!.GetValue<string>());
+            Assert.Equal(150, record["amount"]!.GetValue<long>());
+            Assert.Equal("high", record["riskScore"]!.GetValue<string>());
+        }
+        finally { app.Forms.ViewsSensitive = who => who.IsSystem; }
+    }
+
+    [DbFact]
     public async Task WithdrawingInsideACalledProcessEndsTheWholeCase()
     {
         var approver = await app.CreateUser(Uniq("wd_appr"));
