@@ -309,7 +309,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             foreach (var n in names)
             {
                 var p = found.FirstOrDefault(f => string.Equals(f.Username, n, StringComparison.OrdinalIgnoreCase));
-                if (p.Id == Guid.Empty || (p.Id != me && !await CanRead(Reader(p.Id, p.Name), form, current, row.Id, false, ct))) refused.Add("@" + n);
+                // isolated left-to-right (LRI … PDI): in Persian text «@ali» would otherwise read «ali@»
+                if (p.Id == Guid.Empty || (p.Id != me && !await CanRead(Reader(p.Id, p.Name), form, current, row.Id, false, ct))) refused.Add("⁦@" + n + "⁩");
                 else named.Add(p);
             }
             if (refused.Count == 1)
