@@ -159,4 +159,19 @@ describe("watch button", () => {
     expect(calls.some((c) => c.method === "POST" && c.path === `${R}/watch`)).toBe(true);
     await page.unmount();
   }, 30_000);
+
+  it("says when more people watch than the list holds, and why each one does", async () => {
+    fakeApi({
+      [`GET ${R}/watchers`]: () => ({
+        watching: true, reasons: ["manual"], canWatch: true, count: 1, more: true,
+        watchers: [{ userId: "u1", name: "علی", reasons: ["former"], me: false }],
+      }),
+    });
+    const page = await renderRoutes([{ path: "/r", element: <WatchButton formId="f1" recordId="r1" /> }], "/r");
+    await waitFor(() => page.div.textContent!.includes("دنبال می‌کنید"), "the button");
+    await click(button(page.div, "۱+"));
+    await waitFor(() => document.body.textContent!.includes("پیش‌تر مسئول"), "the list");
+    expect(document.body.textContent).toContain("و دنبال‌کنندگان دیگر");
+    await page.unmount();
+  }, 30_000);
 });

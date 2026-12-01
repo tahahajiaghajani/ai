@@ -28,7 +28,10 @@ export interface Watchers {
   /** why, as far as they may know */
   reasons: WatchReason[];
   canWatch: boolean;
+  /** watchers listed: the first ones by name of those who can read the record */
   count: number;
+  /** there may be more watchers than the list holds */
+  more?: boolean;
   watchers: WatcherInfo[];
 }
 

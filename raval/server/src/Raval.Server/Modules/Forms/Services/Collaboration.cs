@@ -53,8 +53,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     public const int MaxMentions = 20;
     private const int MaxSuggestions = 8;
     private const int SuggestionScan = 40;
-    /// <summary>Watchers one record notifies (by name), and watchers its page lists (each one's access is checked).</summary>
-    private const int MaxNotified = 500, MaxListed = 100;
+    /// <summary>Watchers a record's page lists — the first by name of those who can read it — and the checks of who can
+    /// read it the list makes at most (watchers who cannot are passed over, not counted). Notifications have no limit.</summary>
+    private const int MaxListed = 100, MaxChecked = 500;
 
     // ================================================================== readers
 
@@ -64,10 +65,89 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         UserContext.For(new SessionUser(userId, "", name, null, false, true, false, "collab"));
 
     /// <summary>Whether the person can open the record's page: the form's structure and the record (ViewItems; DeleteItems
-    /// once it is in the recycle bin) — the same predicate as every list.</summary>
-    private async Task<bool> CanRead(UserContext who, FormRow form, ParsedSchema current, Guid recordId, bool deleted, CancellationToken ct) =>
+    /// once it is in the recycle bin) — the same predicate as every list (inside <paramref name="tx"/>, on the record as
+    /// that transaction left it).</summary>
+    private async Task<bool> CanRead(UserContext who, FormRow form, ParsedSchema current, Guid recordId, bool deleted, CancellationToken ct,
+        NpgsqlTransaction? tx = null) =>
         (await forms.Perms(who, form, ct)).Has(Perm.BrowseStructure)
-        && await security.Can(who, form, current, recordId, deleted ? Perm.DeleteItems : Perm.ViewItems, ct: ct);
+        && await security.Can(who, form, current, recordId, deleted ? Perm.DeleteItems : Perm.ViewItems, tx, ct);
+
+    /// <summary>
+    /// Who might read a record, in SQL over iam.users <c>u</c>: the principals an allow assignment of its ACL names with
+    /// the permission (users; members of groups and of the groups nested in them; people of units, with their sub-units
+    /// when the assignment says so; holders of business roles), its owner and system administrators. A superset of its
+    /// readers — the assignments' conditions, validity, row filters and denies are left to the check of each person — so
+    /// that check runs only for people who might pass it, and nobody who cannot is counted against a limit.
+    /// </summary>
+    private sealed record ReaderScope(Guid[] Users, Guid[] Groups, Guid[] Units, Guid[] Subtrees, Guid[] Roles)
+    {
+        public const string Sql = """
+            (u.is_system_admin or u.id = any(@scopeUsers) or u.org_unit_id = any(@scopeUnits)
+             or exists (select 1 from iam.org_units ou where ou.id = u.org_unit_id and ou.path && @scopeSubtrees)
+             or exists (select 1 from iam.group_members gm where gm.user_id = u.id and gm.group_id = any(@scopeGroups))
+             or exists (select 1 from iam.user_roles ur where ur.user_id = u.id and ur.role_id = any(@scopeRoles)))
+            """;
+
+        public void AddTo(DynamicParameters args)
+        {
+            args.Add("scopeUsers", Users);
+            args.Add("scopeGroups", Groups);
+            args.Add("scopeUnits", Units);
+            args.Add("scopeSubtrees", Subtrees);
+            args.Add("scopeRoles", Roles);
+        }
+    }
+
+    /// <summary>The <see cref="ReaderScope"/> of a record for <paramref name="perm"/> (ViewItems, DeleteItems in the recycle
+    /// bin); null when its ACL cannot be narrowed that way (an assignment to everyone, or to a dynamic group, whose members
+    /// are computed).</summary>
+    private async Task<ReaderScope?> ScopeOf(NpgsqlTransaction? tx, FormRow form, RecordRow row, Perm perm, CancellationToken ct)
+    {
+        // the ACL that decides (RecordSecurity.Predicate): the record's own with unique permissions, otherwise the form's
+        var own = row.SecurableId is { } sid ? await access.Securable(sid, ct) : null;
+        var acl = own is { Inherits: false } ? own.AclId : (await access.Securable(form.SecurableId, ct))?.AclId;
+        if (acl is null) return null;
+        List<Guid> users = [], groups = [], units = [], subtrees = [], roles = [];
+        if (row.OwnerId is { } owner) users.Add(owner);
+        foreach (var a in await access.Acl(acl.Value, ct))
+        {
+            if (a.Effect != "allow" || !((Perm)a.Permissions).Has(perm)) continue;
+            if (a.PrincipalType == "everyone") return null;
+            if (a.PrincipalId is not { } id) continue;
+            switch (a.PrincipalType)
+            {
+                case "user": users.Add(id); break;
+                case "group": groups.Add(id); break;
+                case "org_unit": (a.IncludeDescendants ? subtrees : units).Add(id); break;
+                case "role": roles.Add(id); break;
+            }
+        }
+        if (groups.Count > 0)
+        {
+            const string nested = """
+                with recursive g(id) as (select unnest(@groups::uuid[]) union select gg.child_id from iam.group_groups gg join g on gg.parent_id = g.id)
+                select g.id, coalesce(x.kind = 'dynamic', false) as dynamic from g left join iam.groups x on x.id = g.id
+                """;
+            var args = new { groups = groups.ToArray() };
+            var all = (tx is not null
+                ? await tx.Connection!.QueryAsync<(Guid Id, bool Dynamic)>(tx.Cmd(nested, args, ct))
+                : await db.Query<(Guid Id, bool Dynamic)>(nested, args, ct)).ToList();
+            if (all.Any(g => g.Dynamic)) return null;
+            groups = all.Select(g => g.Id).ToList();
+        }
+        return new ReaderScope([.. users], [.. groups], [.. units], [.. subtrees], [.. roles]);
+    }
+
+    /// <summary>Of <paramref name="people"/>, those who might read the record (<see cref="ReaderScope"/>); null: anyone might.</summary>
+    private async Task<HashSet<Guid>?> PossibleReaders(NpgsqlTransaction? tx, FormRow form, RecordRow row, IReadOnlyCollection<Guid> people, CancellationToken ct)
+    {
+        if (await ScopeOf(tx, form, row, row.DeletedAt is null ? Perm.ViewItems : Perm.DeleteItems, ct) is not { } scope) return null;
+        if (people.Count == 0) return [];
+        var args = new DynamicParameters(new { ids = people.ToArray() });
+        scope.AddTo(args);
+        var sql = $"select u.id from iam.users u where u.id = any(@ids) and {ReaderScope.Sql}";
+        return (tx is not null ? await tx.Connection!.QueryAsync<Guid>(tx.Cmd(sql, args, ct)) : await db.Query<Guid>(sql, args, ct)).ToHashSet();
+    }
 
     private static ApiException Invalid(string key, string message) =>
         ApiException.Validation(new Dictionary<string, string[]> { [key] = [message] });
@@ -120,9 +200,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// <summary>
     /// Who watches the record and why: explicit choices, the creator, the owner and the people now in «مسئول» fields
     /// (people once put into one and since taken out watch on as former assignees), minus whoever unwatched; active
-    /// people only (at most <paramref name="max"/>, by name).
+    /// people only, all of them, by name — whether they may still read the record is for the caller to check.
     /// </summary>
-    private async Task<List<Watcher>> EffectiveWatchers(NpgsqlTransaction? tx, RecordRow row, ParsedSchema schema, ParsedSchema current, int max, CancellationToken ct)
+    private async Task<List<Watcher>> EffectiveWatchers(NpgsqlTransaction? tx, RecordRow row, ParsedSchema schema, ParsedSchema current, CancellationToken ct)
     {
         const string sql = "select user_id, watching, reason, field_key from forms.record_watchers where record_id = @id";
         var explicitRows = (tx is not null
@@ -149,9 +229,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (reasons.Count == 0) return [];
         const string people = """
             select id, display_name from iam.users where id = any(@ids) and status = 'active' and deleted_at is null
-            order by display_name, id limit @max
+            order by display_name, id
             """;
-        var args = new { ids = reasons.Keys.ToArray(), max };
+        var args = new { ids = reasons.Keys.ToArray() };
         var active = tx is not null
             ? await tx.Connection!.QueryAsync<(Guid Id, string Name)>(tx.Cmd(people, args, ct))
             : await db.Query<(Guid Id, string Name)>(people, args, ct);
@@ -197,7 +277,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// masked for them is not shown (nor a watcher whose only reason that is), so the list never reveals such a value,
     /// nor having been in one to those who may not read the history; people who only chose to watch are named to those
     /// who may browse colleagues (ViewDirectory), everyone else in the list is on the page anyway (writer, owner,
-    /// commenters, people in visible fields).
+    /// commenters, people in visible fields). The list holds the first <see cref="MaxListed"/> such watchers by name
+    /// (<c>more</c>: there may be others); whether the person watches is told whatever the list holds.
     /// </summary>
     public async Task<JsonObject> Watchers(UserContext who, FormRow form, Guid recordId, CancellationToken ct)
     {
@@ -205,36 +286,53 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var (row, schema, _) = await records.Readable(who, form, recordId, includeDeleted: true, ct);
         var current = (await forms.Current(form, ct)).Parsed;
         var knowledge = await KnowledgeOf(who, form, row, schema, current, ct);
-        var deleted = row.DeletedAt is not null;
-        var list = new JsonArray();
-        var mine = new JsonArray();
-        var watching = false;
-        foreach (var w in await EffectiveWatchers(null, row, schema, current, MaxListed, ct))
+        var watchers = await EffectiveWatchers(null, row, schema, current, ct);
+        // their own state, whatever the list holds
+        List<string>? mine = watchers.FirstOrDefault(w => w.Id == me) is { } self ? knowledge.Shown(self) : null;
+        var (listed, more) = await Known(null, knowledge, form, current, row, watchers, MaxListed, MaxChecked, ct);
+        var list = new JsonArray(listed.Select(x => (JsonNode?)new JsonObject
         {
-            var shown = knowledge.Shown(w);
-            if (w.Id == me)
-            {
-                watching = true;
-                foreach (var r in shown) mine.Add(r);
-            }
-            if (shown.Count == 0) continue;
-            if (w.Id != me && !await CanRead(Reader(w.Id, w.Name), form, current, row.Id, deleted, ct)) continue;
-            list.Add(new JsonObject
-            {
-                ["userId"] = w.Id,
-                ["name"] = w.Name,
-                ["reasons"] = new JsonArray(shown.Select(r => (JsonNode?)r).ToArray()),
-                ["me"] = w.Id == me,
-            });
-        }
+            ["userId"] = x.Watcher.Id,
+            ["name"] = x.Watcher.Name,
+            ["reasons"] = new JsonArray(x.Reasons.Select(r => (JsonNode?)r).ToArray()),
+            ["me"] = x.Watcher.Id == me,
+        }).ToArray());
         return new JsonObject
         {
-            ["watching"] = watching,
-            ["reasons"] = mine,
-            ["canWatch"] = !deleted,
+            ["watching"] = mine is not null,
+            ["reasons"] = new JsonArray((mine ?? []).Select(r => (JsonNode?)r).ToArray()),
+            ["canWatch"] = row.DeletedAt is null,
             ["count"] = list.Count,
+            ["more"] = more,
             ["watchers"] = list,
         };
+    }
+
+    /// <summary>
+    /// The watchers a person may be told of, in name order: those who can read the record (the person themselves always
+    /// can), each with the reasons the person may know — none known, not told. Stops after <paramref name="max"/> of them
+    /// or <paramref name="checks"/> checks of who can read it (then More: there may be others); people the record's ACL
+    /// cannot give the permission at all (<see cref="PossibleReaders"/>) are passed over unchecked.
+    /// </summary>
+    private async Task<(List<(Watcher Watcher, List<string> Reasons)> List, bool More)> Known(NpgsqlTransaction? tx, Knowledge knowledge, FormRow form,
+        ParsedSchema current, RecordRow row, List<Watcher> watchers, int max, int checks, CancellationToken ct)
+    {
+        var list = new List<(Watcher, List<string>)>();
+        var possible = await PossibleReaders(tx, form, row, watchers.Select(w => w.Id).ToList(), ct);
+        foreach (var w in watchers)
+        {
+            var reasons = knowledge.Shown(w);
+            if (reasons.Count == 0) continue;
+            if (w.Id != knowledge.Me)
+            {
+                if (possible is not null && !possible.Contains(w.Id)) continue;
+                if (checks-- <= 0) return (list, true);
+                if (!await CanRead(Reader(w.Id, w.Name), form, current, row.Id, row.DeletedAt is not null, ct, tx)) continue;
+            }
+            if (list.Count >= max) return (list, true);
+            list.Add((w, reasons));
+        }
+        return (list, false);
     }
 
     /// <summary>Watch (<paramref name="on"/>) or unwatch a record the person can read. Unwatching also stops automatic watching.</summary>
@@ -660,8 +758,10 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (history.Count == 0 && comments.Count == 0) return 0;
 
         await KeepAssignees(tx, row, schema, current, history, ct);
-        var watchers = await EffectiveWatchers(tx, row, schema, current, MaxNotified, ct);
+        // every watcher who can read the record is told, however many cannot (they are passed over, never counted)
+        var watchers = await EffectiveWatchers(tx, row, schema, current, ct);
         if (watchers.Count == 0) return 0;
+        var possible = await PossibleReaders(tx, form, row, watchers.Select(w => w.Id).ToList(), ct);
         var mentioned = comments.Count == 0 ? [] : (await c.QueryAsync<(Guid CommentId, Guid UserId)>(tx.Cmd(
             "select comment_id, user_id from forms.comment_mentions where comment_id = any(@ids)", new { ids = comments.Select(x => x.Id).ToArray() }, ct))).ToHashSet();
         var sent = 0;
@@ -671,6 +771,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             var hs = history.Where(h => h.ChangedBy != w.Id).ToList();
             var cs = comments.Where(x => x.AuthorId != w.Id && !mentioned.Contains((x.Id, w.Id))).ToList();
             if (hs.Count == 0 && cs.Count == 0) continue;
+            if (possible is not null && !possible.Contains(w.Id)) continue;
             var reader = Reader(w.Id, w.Name);
             if (!await CanRead(reader, form, current, row.Id, row.DeletedAt is not null, ct)) continue;
             var perms = await security.RecordPerms(reader, form, row.SecurableId, ct);

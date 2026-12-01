@@ -44,21 +44,22 @@ export function WatchButton({ formId, recordId }: { formId: string; recordId: st
           {w.watching ? "دنبال می‌کنید" : "دنبال کردن"}
         </Button>
       </Tooltip>
-      <Popover trigger="click" placement="bottomLeft" title="دنبال‌کنندگان" content={<WatcherList watchers={w.watchers} />}>
+      <Popover trigger="click" placement="bottomLeft" title="دنبال‌کنندگان" content={<WatcherList watchers={w.watchers} more={!!w.more} />}>
         <Tooltip title="دنبال‌کنندگان">
-          <Button aria-label="دنبال‌کنندگان">{faNum(w.count)}</Button>
+          <Button aria-label="دنبال‌کنندگان">{faNum(w.count)}{w.more ? "+" : ""}</Button>
         </Tooltip>
       </Popover>
     </Space.Compact>
   );
 }
 
-function WatcherList({ watchers }: { watchers: WatcherInfo[] }) {
+function WatcherList({ watchers, more }: { watchers: WatcherInfo[]; more: boolean }) {
   if (watchers.length === 0) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="کسی این رکورد را دنبال نمی‌کند" />;
   return (
     <List
       size="small"
       style={{ maxHeight: 320, overflow: "auto", minWidth: 260 }}
+      footer={more ? <Typography.Text type="secondary">و دنبال‌کنندگان دیگر</Typography.Text> : undefined}
       dataSource={watchers}
       renderItem={(x) => (
         <List.Item>
