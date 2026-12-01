@@ -26,6 +26,9 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
     private static readonly ConcurrentDictionary<string, (DateTime At, List<OptionDef> Items)> Directory = new();
     private static readonly TimeSpan DirectoryTtl = TimeSpan.FromMinutes(5);
 
+    /// <summary>The rule-based answer's confidence when another dataset fits the question about as well.</summary>
+    public const double MaxConfidenceWhenAmbiguous = 0.6;
+
     public async Task<NlAnswer> Ask(ScopeContext sc, string? question, string? datasetHint, bool useAi, CancellationToken ct)
     {
         var q = PersianText.Clean(question);
@@ -35,12 +38,23 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         if (visible.Count == 0)
             return Fail(q, "هیچ منبع داده‌ای برای گزارش در دسترس شما نیست.", null);
         var notes = new List<string>();
-        var choice = NlParser.ChooseDataset(q, visible, datasetHint);
+        // the dataset the person chose, else the best fit, and the datasets the question fits about as well
+        var chosen = datasetHint is not null && visible.Any(v => v.Dataset.Key == datasetHint);
+        List<DatasetMatch> ranked = chosen ? [] : NlParser.RankDatasets(q, visible);
+        (DatasetDef Dataset, Scope Scope, double Score)? choice = chosen ? NlParser.ChooseDataset(q, visible, datasetHint)
+            : ranked.Count > 0 ? (ranked[0].Dataset, ranked[0].Scope, ranked[0].Score) : null;
+        var alternatives = NlParser.Alternatives(ranked);
         NlParse? rules = null;
         if (choice is { } c)
         {
             var values = await KnownValues(sc, c.Dataset, c.Scope, ct);
             rules = NlParser.Parse(q, c.Dataset, c.Scope, values, sc.NowUtc);
+            if (rules.Refusal is { } refusal)
+            {
+                // a confidential field asked for: no other report, and the question goes to no model
+                await Remember(sc, q, c.Dataset.Key, null, "failed", ct);
+                return Fail(q, refusal, null);
+            }
         }
 
         QuerySpec? spec = null;
@@ -52,7 +66,8 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         {
             try
             {
-                spec = await AskModel(sc, q, visible, choice?.Dataset, rules?.Spec, ct);
+                List<DatasetDef> guesses = choice is { } g ? [g.Dataset, .. alternatives.Select(a => a.Dataset)] : [];
+                spec = await AskModel(sc, q, visible, guesses, rules?.Spec, ct);
                 if (spec is not null) source = "ai";
                 else notes.Add("پاسخ مدل معتبر نبود؛ تحلیل‌گر قاعده‌محور به کار رفت.");
             }
@@ -86,6 +101,17 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         var facts = Narrative.Facts(result, spec);
         await Remember(sc, q, spec.Dataset, spec, source, ct);
         var confidence = source == "ai" ? Math.Max(0.75, rules?.Confidence ?? 0) : rules?.Confidence ?? 0;
+        if (source == "rules")
+        {
+            if (rules is not null) notes.AddRange(rules.Notes);
+            var others = alternatives.Where(a => a.Dataset.Key != spec.Dataset).Select(a => $"«{a.Dataset.Label}»").ToList();
+            if (others.Count > 0)
+            {
+                // «تعداد درخواست‌ها»: a form «درخواست وام» and process cases both fit; say which one answered and how to ask the other
+                notes.Add($"پرسش با {string.Join(" و ", others)} هم جور است و «{ds.Label}» به کار رفت؛ برای دیگری، منبع داده را انتخاب کنید.");
+                confidence = Math.Min(confidence, MaxConfidenceWhenAmbiguous);
+            }
+        }
         return new NlAnswer(true, q, source, confidence, spec, Describe(ds, spec, rules?.ValueLabels), source == "rules" ? rules?.Unknown ?? [] : [], notes,
             result, chart, new NarrativeResult(facts, Narrative.Text(facts), false, null), null, null);
     }
@@ -146,10 +172,11 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
     public static void ForgetDirectory() => Directory.Clear();
 
     // ------------------------------------------------------------------------------------------ model
-    private async Task<QuerySpec?> AskModel(ScopeContext sc, string q, IReadOnlyList<(DatasetDef Dataset, Scope Scope)> visible, DatasetDef? guess,
+    /// <param name="guesses">the rule-based choice and the datasets that fit as well (the model chooses among them); all visible ones when empty</param>
+    private async Task<QuerySpec?> AskModel(ScopeContext sc, string q, IReadOnlyList<(DatasetDef Dataset, Scope Scope)> visible, IReadOnlyList<DatasetDef> guesses,
         QuerySpec? rules, CancellationToken ct)
     {
-        var candidates = guess is not null ? [guess] : visible.Select(v => v.Dataset).Take(25).ToList();
+        var candidates = guesses.Count > 0 ? guesses.ToList() : visible.Select(v => v.Dataset).Take(25).ToList();
         var schema = Schema(candidates);
         var (jy, jm, jd) = Jalali.Parts(sc.NowUtc);
         var prompt = new StringBuilder();
@@ -370,6 +397,8 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             };
             parts.Add(text);
         }
+        // the RQL text as written (it is parsed for each person who runs the report)
+        if (spec.Rql?.Trim() is { Length: > 0 } rql) parts.Add("جستجو: " + (rql.Length > 200 ? rql[..200] + "…" : rql));
         if (spec.Limit is { } n && spec.Dimensions.Count > 0)
             parts.Add($"{Periods.Fa(n)} مورد {(spec.Sort.FirstOrDefault()?.Dir == "asc" ? "آخر" : "اول")}");
         if (spec.Compare is not null) parts.Add(spec.Compare == "previous_year" ? "در مقایسه با سال قبل" : "در مقایسه با دورهٔ قبل");

@@ -66,6 +66,8 @@ export interface QuerySpec {
   compare?: string | null;
   others?: boolean;
   chart?: string | null;
+  /** RQL text kept with the report: parsed on every run for whoever runs it and AND-ed to the filters */
+  rql?: string | null;
 }
 
 export interface ResultColumn {

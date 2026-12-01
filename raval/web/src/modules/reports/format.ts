@@ -1,4 +1,5 @@
 // Persian formatting of report values by field format (same rules as the server's Fmt).
+import { cloneElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { faDigits, faNum } from "@/lib/persian";
 import { formatJalali } from "@/lib/jalali";
 import type { ResultColumn, Row } from "./api";
@@ -76,6 +77,18 @@ export const num = (v: unknown): number | null => {
   const n = typeof v === "number" ? v : Number(v);
   return isFinite(n) ? n : null;
 };
+
+/** A table's pages for Persian readers: page numbers in Persian digits (AntD's own read «1 2 3») and no pager for a
+ * single page. */
+export function faPagination(pageSize: number) {
+  return {
+    pageSize,
+    showSizeChanger: false,
+    hideOnSinglePage: true,
+    itemRender: (page: number, type: string, element: ReactNode) =>
+      type === "page" && isValidElement(element) ? cloneElement(element as ReactElement<{ children?: ReactNode }>, undefined, faNum(page)) : element,
+  };
+}
 
 export const CHART_NAMES: Record<string, string> = {
   kpi: "کارت عدد", gauge: "عقربه‌ای", table: "جدول", pivot: "جدول محوری", bar: "ستونی", hbar: "میله‌ای افقی", stacked: "ستونی انباشته",

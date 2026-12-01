@@ -86,10 +86,21 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
 
     public Task<(DatasetDef Dataset, Scope Scope)> Resolve(ScopeContext sc, string? key, CancellationToken ct = default) => catalog.Resolve(sc, key, ct);
 
+    /// <summary>The spec as it runs for this person: its RQL text (if any) parsed with their fields and names and AND-ed to
+    /// the filters (400 with the parser's Persian messages when it is wrong for them).</summary>
+    public static async Task<QuerySpec> WithRql(ScopeContext sc, QuerySpec spec, DatasetDef ds, Scope scope, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(spec.Rql)) return spec;
+        var applied = await RqlFilter.Apply(spec, ds, scope, spec.Rql, sc, ct);
+        applied.Rql = null;
+        return applied;
+    }
+
     public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default)
     {
         var s = await settings.Get<ReportSettings>(ct);
         var (ds, scope) = await catalog.Resolve(sc, spec.Dataset, ct);
+        spec = await WithRql(sc, spec, ds, scope, ct);
         QueryCompiler.Validate(ds, spec, scope, s.MaxRows);
         var ctx = await sc.Condition(ct);
         var period = Periods.Resolve(spec.TimeRange, sc.NowUtc);

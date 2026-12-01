@@ -38,19 +38,58 @@ public static class Stats
         return Median(xs.Select(x => Math.Abs(x - m)).ToList());
     }
 
-    /// <summary>Robust z-score of <paramref name="x"/> against <paramref name="baseline"/> (0.6745·(x − median)/MAD; mean absolute
-    /// deviation when MAD is zero; ±99 when the baseline is constant and x differs clearly).</summary>
+    /// <summary>Robust z-score of <paramref name="x"/> against <paramref name="baseline"/> (0.6745·(x − median)/MAD). When the MAD is
+    /// zero the baseline's spread says little (seven quiet days and one with a case), so x must also differ clearly — by at
+    /// least 3 and half the median — and is then scaled by the mean absolute deviation, or ±99 when the baseline is constant.</summary>
     public static double RobustZ(double x, IReadOnlyList<double> baseline)
     {
         if (baseline.Count == 0) return 0;
         var med = Median(baseline);
         var mad = Mad(baseline);
         if (mad > 1e-12) return 0.6745 * (x - med) / mad;
-        var meanAbs = baseline.Average(v => Math.Abs(v - med));
-        if (meanAbs > 1e-12) return (x - med) / (1.2533 * meanAbs);
         var diff = x - med;
         if (Math.Abs(diff) < Math.Max(3, 0.5 * Math.Abs(med))) return 0;
+        var meanAbs = baseline.Average(v => Math.Abs(v - med));
+        if (meanAbs > 1e-12) return diff / (1.2533 * meanAbs);
         return diff > 0 ? 99 : -99;
+    }
+
+    /// <summary>Tail probability of a Poisson count with mean <paramref name="lambda"/>: P(X ≥ k) when <paramref name="upper"/>,
+    /// else P(X ≤ k).</summary>
+    public static double PoissonTail(int k, double lambda, bool upper)
+    {
+        if (upper && k <= 0) return 1;
+        if (!upper && k < 0) return 0;
+        if (lambda <= 0) return upper ? 0 : 1;
+        // P(X = k) in logs (large means and counts stay finite), then the terms on the tail's side until they no longer count
+        var log = -lambda + k * Math.Log(lambda) - LogFactorial(k);
+        if (log < -700) return upper == k > lambda ? 0 : 1; // k is so far out that the tail beyond it is nothing, or everything
+        var term = Math.Exp(log);
+        var sum = term;
+        if (upper)
+            for (var i = k + 1; i < k + 1_000_000; i++)
+            {
+                term *= lambda / i;
+                sum += term;
+                if (i > lambda && term <= sum * 1e-17) break;
+            }
+        else
+            for (var i = k; i > 0; i--)
+            {
+                term *= i / lambda;
+                sum += term;
+                if (i < lambda && term <= sum * 1e-17) break;
+            }
+        return Math.Min(1, sum);
+    }
+
+    private static double LogFactorial(int n)
+    {
+        if (n < 2) return 0;
+        if (n > 256) return n * Math.Log(n) - n + 0.5 * Math.Log(2 * Math.PI * n) + 1.0 / (12.0 * n) - 1.0 / (360.0 * n * n * n); // Stirling
+        var s = 0.0;
+        for (var i = 2; i <= n; i++) s += Math.Log(i);
+        return s;
     }
 
     /// <summary>Least-squares line over x = 0..n-1: slope, intercept and R².</summary>

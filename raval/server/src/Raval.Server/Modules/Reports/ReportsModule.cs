@@ -117,13 +117,14 @@ public sealed class ReportsModule : IModule
         {
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
-            var (ds, _) = await engine.Resolve(sc, spec.Dataset, ct);
+            var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
             var result = await engine.Run(sc, spec, ct);
             var facts = Narrative.Facts(result, spec);
             var s = await settings.Get<ReportSettings>(ct);
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, req.Polish == false ? null : "بازنویسی با هوش مصنوعی در دسترس نیست."));
-            if (UsesSensitive(ds, spec))
+            // the RQL text's conditions count too (on a sensitive field, nothing of the report goes to the model)
+            if (UsesSensitive(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct)))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, "گزارش فیلد محرمانه دارد؛ متن با هوش مصنوعی بازنویسی نشد."));
             return Results.Ok(await Narrative.Polish(ai, new AiCaller(who.User?.Id, "reports.narrative", AiPriority.Standard), req.Title ?? NlService.Describe(ds, spec), facts, ct));
         });
@@ -324,13 +325,5 @@ public sealed class ReportsModule : IModule
         return new { s.Id, s.ReportId, s.DashboardId, s.Schedule, s.Recipients, s.Format, s.Enabled, s.LastRunAt, s.NextRunAt, s.Title, s.LastStatus, s.LastError, when };
     }
 
-    /// <summary>Dashboard filters with the viewer's run-time choices on top (same field → the viewer's value).</summary>
-    private static (TimeRangeSpec? Time, JsonArray Filters) Globals(DashboardRow dash, RunInput? input)
-    {
-        var time = input?.TimeRange ?? dash.Filters.OfType<JsonObject>().FirstOrDefault(f => f.Str("type") == "time")?["value"]?.Deserialize<TimeRangeSpec>(Json.Options);
-        var byField = new Dictionary<string, JsonObject>();
-        foreach (var f in dash.Filters.OfType<JsonObject>().Where(f => f.Str("field") is not null)) byField[f.Str("field")!] = (JsonObject)f.DeepClone();
-        foreach (var f in (input?.Filters as JsonArray ?? []).OfType<JsonObject>().Where(f => f.Str("field") is not null)) byField[f.Str("field")!] = (JsonObject)f.DeepClone();
-        return (time, new JsonArray(byField.Values.Select(v => (JsonNode)v).ToArray()));
-    }
+    private static (TimeRangeSpec? Time, JsonArray Filters) Globals(DashboardRow dash, RunInput? input) => ReportStore.DashboardFilters(dash, input);
 }

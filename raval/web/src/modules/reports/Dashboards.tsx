@@ -6,7 +6,7 @@ import {
   PlusOutlined, PrinterOutlined, SaveOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
@@ -17,8 +17,9 @@ import { reportsApi, saveDataUrl, type Dashboard, type TimeRange, type Widget, t
 import { CHART_NAMES, PRESETS } from "./format";
 import { KpiTiles, ReportChart } from "./charts/ReportChart";
 import { fittingTypes } from "./charts/options";
+import { chartPng } from "./charts/png";
 import { NarrativeBox } from "./ReportView";
-import { SchedulesDrawer } from "./ReportPage";
+import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
 import { useReportWorkspaces } from "./ReportsPage";
 
 const THEMES = [
@@ -101,7 +102,7 @@ function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRu
     <Card className="rpt-widget" size="small" title={title}
       extra={type !== "table" && type !== "pivot" && type !== "kpi" && (
         <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />}
-          onClick={() => { const inst = ref.current?.getEchartsInstance(); if (inst) saveDataUrl(inst.getDataURL({ type: "png", pixelRatio: 2, backgroundColor: "#fff" }), `${title}.png`); }} />
+          onClick={() => { const inst = ref.current?.getEchartsInstance(); if (inst) saveDataUrl(chartPng(inst), `${title}.png`); }} />
       )}>
       {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
       <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked }} />
@@ -110,14 +111,19 @@ function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRu
   );
 }
 
+/** The time range a dashboard runs with: the viewer's choice, else the stored filter. «همهٔ زمان‌ها» is sent as such (a
+ * missing range means «the stored one» to the server), so the widgets keep their own reports' ranges. */
+export const runTimeRange = (effective: TimeRange | null): TimeRange => effective ?? { preset: "all" };
+
 export function DashboardPage() {
   const { id } = useParams();
+  const [params] = useSearchParams();
   const qc = useQueryClient();
   const nav = useNavigate();
   const dash = useQuery({ queryKey: ["dashboard", id], queryFn: () => reportsApi.dashboard(id!) });
   const [time, setTime] = useState<TimeRange | null | undefined>(undefined);
   const [unit, setUnit] = useState<Principal | null>(null);
-  const [editing, setEditing] = useState(new URLSearchParams(location.search).get("edit") === "1");
+  const [editing, setEditing] = useState(params.get("edit") === "1");
   const [draft, setDraft] = useState<Dashboard | null>(null);
   const [adding, setAdding] = useState(false);
   const [perm, setPerm] = useState(false);
@@ -129,7 +135,7 @@ export function DashboardPage() {
   const effectiveTime = time === undefined ? storedTime : time;
   const run = useQuery({
     queryKey: ["dashboard-run", id, effectiveTime, unit?.id, dash.dataUpdatedAt],
-    queryFn: () => reportsApi.runDashboard(id!, { timeRange: effectiveTime, filters: unit ? [{ field: "@unit", op: "eq", value: unit.id }] : undefined }),
+    queryFn: () => reportsApi.runDashboard(id!, { timeRange: runTimeRange(effectiveTime), filters: unit ? [{ field: "@unit", op: "eq", value: unit.id }] : undefined }),
     enabled: !!dash.data,
   });
   const reports = useQuery({ queryKey: ["reports", d?.workspaceId ?? "all", ""], queryFn: () => reportsApi.list(d?.workspaceId), enabled: editing && !!d });
@@ -225,6 +231,7 @@ export function DashboardPage() {
         {editing && d.kind === "infographic" && (
           <Input style={{ marginBottom: 16 }} placeholder="زیرعنوان اینفوگرافیک" value={d.settings?.subtitle ?? ""} onChange={(e) => setD({ settings: { ...d.settings, subtitle: e.target.value } })} />
         )}
+        <DeliveredFile file={params.get("file")} />
       </div>
       {run.error && <Alert type="error" title={errorMessage(run.error)} />}
       {d.layout.length === 0 ? (
@@ -250,23 +257,30 @@ export function DashboardPage() {
 }
 
 function AddWidget({ open, onClose, reports, onAdd }: { open: boolean; onClose: () => void; reports: { value: string; label: string }[]; onAdd: (w: Widget) => void }) {
+  return (
+    <Modal title="افزودن بخش" open={open} onCancel={onClose} footer={null} destroyOnHidden>
+      {/* the form lives as long as the dialog is open: the previous widget's title and report never carry over */}
+      <AddWidgetForm reports={reports} onAdd={onAdd} />
+    </Modal>
+  );
+}
+
+function AddWidgetForm({ reports, onAdd }: { reports: { value: string; label: string }[]; onAdd: (w: Widget) => void }) {
   const [form] = Form.useForm();
   const type = Form.useWatch("type", form);
   return (
-    <Modal title="افزودن بخش" open={open} onCancel={onClose} footer={null} destroyOnHidden>
-      <Form form={form} layout="vertical" initialValues={{ type: "report", span: 12 }}
-        onFinish={(v) => onAdd({ id: Math.random().toString(36).slice(2, 10), type: v.type, reportId: v.reportId, span: v.span, title: v.title || null, text: v.text || null })}>
-        <Form.Item name="type" label="نوع"><Segmented options={WIDGET_TYPES} /></Form.Item>
-        {type !== "text" && (
-          <Form.Item name="reportId" label="گزارش" rules={[{ required: true }]} extra={reports.length === 0 ? "ابتدا در «گزارش‌ساز هوشمند» گزارشی بسازید و در همین فضای کاری ذخیره کنید." : undefined}>
-            <Select showSearch optionFilterProp="label" options={reports} />
-          </Form.Item>
-        )}
-        {type === "text" && <Form.Item name="text" label="متن" rules={[{ required: true }]}><Input.TextArea rows={4} /></Form.Item>}
-        <Form.Item name="title" label="عنوان (اختیاری)"><Input /></Form.Item>
-        <Form.Item name="span" label="پهنا"><Select options={SPANS} /></Form.Item>
-        <Button type="primary" htmlType="submit" block>افزودن</Button>
-      </Form>
-    </Modal>
+    <Form form={form} layout="vertical" initialValues={{ type: "report", span: 12 }}
+      onFinish={(v) => onAdd({ id: Math.random().toString(36).slice(2, 10), type: v.type, reportId: v.reportId, span: v.span, title: v.title || null, text: v.text || null })}>
+      <Form.Item name="type" label="نوع"><Segmented options={WIDGET_TYPES} /></Form.Item>
+      {type !== "text" && (
+        <Form.Item name="reportId" label="گزارش" rules={[{ required: true }]} extra={reports.length === 0 ? "ابتدا در «گزارش‌ساز هوشمند» گزارشی بسازید و در همین فضای کاری ذخیره کنید." : undefined}>
+          <Select showSearch optionFilterProp="label" options={reports} />
+        </Form.Item>
+      )}
+      {type === "text" && <Form.Item name="text" label="متن" rules={[{ required: true }]}><Input.TextArea rows={4} /></Form.Item>}
+      <Form.Item name="title" label="عنوان (اختیاری)"><Input /></Form.Item>
+      <Form.Item name="span" label="پهنا"><Select options={SPANS} /></Form.Item>
+      <Button type="primary" htmlType="submit" block>افزودن</Button>
+    </Form>
   );
 }

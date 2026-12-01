@@ -70,7 +70,8 @@ public sealed class ScheduleRow
 public sealed record ReportInput(Guid? WorkspaceId, string? Title, string? Description, JsonNode? Spec, JsonNode? Visual, string? Source, string? Prompt);
 public sealed record DashboardInput(Guid? WorkspaceId, string? Title, string? Description, string? Kind, JsonNode? Layout, JsonNode? Filters, JsonNode? Settings);
 public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title);
-/// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions.</summary>
+/// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions. On a dashboard, a missing time
+/// range means the stored one and preset <c>all</c> means none (each widget's own report's range).</summary>
 public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative);
 
 /// <summary>
@@ -176,13 +177,15 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         return title;
     }
 
-    /// <summary>The spec must compile for its author (dataset visible, fields valid).</summary>
+    /// <summary>The spec must compile for its author (dataset visible, fields valid, its RQL text right); the RQL text is
+    /// kept as written and parsed again on every run.</summary>
     private async Task<QuerySpec> CheckSpec(UserContext who, JsonNode? specNode, CancellationToken ct)
     {
         var spec = QuerySpec.From(specNode) ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["spec"] = ["تعریف گزارش لازم است."] });
+        if (spec.Rql is { } rql) spec.Rql = string.IsNullOrWhiteSpace(rql) ? null : rql.Trim();
         var sc = engine.Context(who);
         var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-        QueryCompiler.Validate(ds, spec, scope, int.MaxValue);
+        QueryCompiler.Validate(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct), scope, int.MaxValue);
         return spec;
     }
 
@@ -372,6 +375,22 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     }
 
     // ------------------------------------------------------------------------------------------ run with global filters
+    /// <summary>
+    /// A dashboard's filters with the viewer's run-time choices on top (same field → the viewer's value). The viewer's time
+    /// range replaces the stored one; «همهٔ زمان‌ها» (preset <c>all</c>, or a range with nothing in it) is no dashboard range
+    /// at all, so every widget keeps its own report's range. Without a run-time range the stored one applies.
+    /// </summary>
+    public static (TimeRangeSpec? Time, JsonArray Filters) DashboardFilters(DashboardRow dash, RunInput? input)
+    {
+        var time = input?.TimeRange ?? dash.Filters.OfType<JsonObject>().FirstOrDefault(f => f.Str("type") == "time")?["value"]?.Deserialize<TimeRangeSpec>(Json.Options);
+        if (time is not null && (time.Preset == "all" || (time.Preset is null && time.Last is null && time.From is null && time.To is null && time.JalaliYear is null)))
+            time = null;
+        var byField = new Dictionary<string, JsonObject>();
+        foreach (var f in dash.Filters.OfType<JsonObject>().Where(f => f.Str("field") is not null)) byField[f.Str("field")!] = (JsonObject)f.DeepClone();
+        foreach (var f in (input?.Filters as JsonArray ?? []).OfType<JsonObject>().Where(f => f.Str("field") is not null)) byField[f.Str("field")!] = (JsonObject)f.DeepClone();
+        return (time, new JsonArray(byField.Values.Select(v => (JsonNode)v).ToArray()));
+    }
+
     /// <summary>A spec with dashboard/run-time filters applied: the time range replaces the report's, conditions are ANDed
     /// on fields the dataset has (@unit, @person and @process name the dataset's unit/person/process field).</summary>
     public static QuerySpec Apply(QuerySpec spec, DatasetDef ds, TimeRangeSpec? time, JsonNode? filters, List<string> warnings)
@@ -562,11 +581,12 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             {
                 if (!MayExport(await access.Effective(who, report.SecurableId, ct))) return null;
                 var sc = engine.Context(who);
-                var (_, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
+                var (ds, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
                 if (!scope.CanExport) return null;
                 var result = await engine.Run(sc, report.Query, ct);
                 var facts = Narrative.Facts(result, report.Query);
-                return ([new ExportSheet(report.Title, result, result.Period?.Label, Narrative.Text(facts))], report.Title);
+                // described like the interactive export: what is measured, the period and the filters
+                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts))], report.Title);
             };
         }
         else if (s.DashboardId is { } did)
@@ -576,6 +596,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             title ??= dash.Title;
             link = $"/dashboards/{did}";
             workspaceId = dash.WorkspaceId;
+            var (time, filters) = ReportStore.DashboardFilters(dash, null);
             build = async who =>
             {
                 if (!MayExport(await access.Effective(who, dash.SecurableId, ct))) return null;
@@ -589,11 +610,10 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                     {
                         var (ds, scope) = await engine.Resolve(sc, rep.Query.Dataset, ct);
                         if (!scope.CanExport) continue;
-                        var warnings = new List<string>();
-                        var time = dash.Filters.OfType<JsonObject>().FirstOrDefault(f => f.Str("type") == "time")?["value"]?.Deserialize<TimeRangeSpec>(Json.Options);
-                        var spec = ReportStore.Apply(rep.Query, ds, time, dash.Filters, warnings);
+                        // the dashboard's own filters, as its interactive export applies and describes them
+                        var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
                         var result = await engine.Run(sc, spec, ct);
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, result.Period?.Label, Narrative.Text(Narrative.Facts(result, spec))));
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec))));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }

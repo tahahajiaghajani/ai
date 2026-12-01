@@ -24,6 +24,10 @@ export const SURFACE = "#ffffff";
 export const MUTED = "#b8c0cc";
 const OTHER = "سایر";
 const MAX_SLOTS = 8;
+/** Axis labels kept inside the chart by their measured boxes (ECharts 6 outer bounds). The older containLabel estimates
+ * from sample labels and let the last rotated label of a right-to-left axis run off a narrow card («آذر ۱۴۰۵» read
+ * «آذر ۴۰۵»). */
+export const CONTAIN_LABELS = { outerBoundsMode: "same", outerBoundsContain: "axisLabel" } as const;
 
 export interface ChartSettings {
   stacked?: boolean;
@@ -211,7 +215,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   return {
     ...base(),
     legend: legend(series.length > 1),
-    grid: { left: 12, right: 12, top: series.length > 1 ? 40 : 24, bottom: 8, containLabel: true },
+    grid: { left: 12, right: 12, top: series.length > 1 ? 40 : 24, bottom: 8, ...CONTAIN_LABELS },
     tooltip: {
       ...(base().tooltip as object),
       trigger: "axis",
@@ -330,7 +334,7 @@ function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 12, right: 12, top: 12, bottom: 56, containLabel: true },
+    grid: { left: 12, right: 12, top: 12, bottom: 56, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${xs[p.value[0]]} · ${ys[p.value[1]]}: ${fmt(p.value[2], m.format, m.unit)}` },
     xAxis: categoryAxis(xs, { inverse: true, splitArea: { show: false } }),
     yAxis: categoryAxis(ys, { position: "right", splitArea: { show: false } }),
@@ -433,7 +437,7 @@ function scatter(result: QueryResult): EChartsOption | null {
   const data = result.rows.filter((r) => !r.isOther).map((r) => ({ name: ds[0] ? cellLabel(r, ds[0].key) : "", value: [num(r[mx.key]), num(r[my.key])] }));
   return {
     ...base(),
-    grid: { left: 16, right: 16, top: 24, bottom: 36, containLabel: true },
+    grid: { left: 16, right: 16, top: 24, bottom: 36, ...CONTAIN_LABELS },
     tooltip: {
       ...(base().tooltip as object),
       trigger: "item",
@@ -524,7 +528,7 @@ function calendar(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 8, right: 8, top: 8, bottom: 52, containLabel: true },
+    grid: { left: 8, right: 8, top: 8, bottom: 52, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${faDigits(String(p.data[3]).replace(/-/g, "/"))}: ${fmt(p.data[2], m.format, m.unit)}` },
     xAxis: {
       type: "category",

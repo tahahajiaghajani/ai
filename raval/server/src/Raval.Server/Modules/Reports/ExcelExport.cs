@@ -36,7 +36,7 @@ public static class ExcelExport
         if (clean.Length == 0) clean = "گزارش";
         if (clean.Length > 28) clean = clean[..28].Trim();
         var name = clean;
-        for (var i = 2; !used.Add(name); i++) name = $"{clean[..Math.Min(clean.Length, 25)]} {i}";
+        for (var i = 2; !used.Add(name); i++) name = $"{clean[..Math.Min(clean.Length, 25)]} {PersianText.ToPersianDigits(i.ToString(System.Globalization.CultureInfo.InvariantCulture))}";
         return name;
     }
 

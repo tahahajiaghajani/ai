@@ -244,6 +244,74 @@ public class ReportPureTests
     }
 
     [Fact]
+    public void RequestsAreTheFormNamedForThemNotProcessCases()
+    {
+        // «درخواست» is only a synonym of process cases, while «درخواست وام» is named for it: the form answers, the cases stay a candidate
+        const string q = "تعداد درخواست‌ها به تفکیک ماه";
+        var ranked = NlParser.RankDatasets(q, Catalog);
+        Assert.Equal(ReportSeed.Dataset, ranked[0].Dataset.Key);
+        Assert.Equal(["instances"], NlParser.Alternatives(ranked).Select(m => m.Dataset.Key));
+        var p = Parse(q);
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal(("createdAt", "jalali_month"), (p.Spec.Dimensions.Single().Field, p.Spec.Dimensions.Single().Bucket));
+
+        // what only cases have still picks them, without a doubt
+        foreach (var cases in new[] { "تعداد درخواست‌های در جریان", "میانگین مدت رسیدگی درخواست‌ها", "تعداد پرونده‌ها به تفکیک وضعیت" })
+        {
+            var r = NlParser.RankDatasets(cases, Catalog);
+            Assert.Equal("instances", r[0].Dataset.Key);
+            Assert.Empty(NlParser.Alternatives(r));
+        }
+        Assert.Empty(NlParser.Alternatives(NlParser.RankDatasets("تعداد درخواست‌های وام شعبه تهران در ماه گذشته", Catalog)));
+        // without such a form «درخواست» still means cases
+        Assert.Equal("instances", NlParser.ChooseDataset(q, [.. SystemDatasets.All.Select(d => (d, Full))])!.Value.Dataset.Key);
+    }
+
+    private static readonly DatasetDef LoanWithIncome = FormDatasets.Build(new FormRow
+    {
+        Id = Guid.NewGuid(), Key = "loan2", Title = "درخواست وام", Status = "published", WorkspaceId = Guid.NewGuid(), SecurableId = Guid.NewGuid(),
+        CurrentVersion = 1, Settings = new JsonObject(), Schema = JsonNode.Parse("""
+            {"components":[
+              {"type":"currency","key":"amount","label":"مبلغ"},
+              {"type":"currency","key":"income","label":"درآمد ماهانه","sensitive":true},
+              {"type":"select","key":"loanType","label":"نوع وام","options":[{"value":"home","label":"مسکن"},{"value":"car","label":"خودرو"}]}
+            ]}
+            """)!.AsObject(),
+    }, null);
+
+    [Fact]
+    public void AConfidentialFieldIsNamedAsSuchNeverReplacedByAnother()
+    {
+        var masked = new Scope { ViewSensitive = false };
+        foreach (var q in new[] { "مجموع درآمد ماهانه به تفکیک نوع وام", "میانگین درآمد ماهانه درخواست وام" })
+        {
+            var p = NlParser.Parse(q, LoanWithIncome, masked, null, Now);
+            Assert.Null(p.Spec);
+            Assert.Contains("«درآمد ماهانه» محرمانه است", p.Refusal);
+        }
+        // mentioned besides what is asked, it is left out with a note (and «ماهانه» of its name is no monthly grouping)
+        var counted = NlParser.Parse("تعداد وام‌ها به تفکیک نوع وام و درآمد ماهانه", LoanWithIncome, masked, null, Now);
+        Assert.Equal(["loanType"], counted.Spec!.Dimensions.Select(d => d.Field));
+        Assert.Contains(counted.Notes, n => n.Contains("«درآمد ماهانه» محرمانه است"));
+
+        // whoever may see it gets it
+        var full = NlParser.Parse("مجموع درآمد ماهانه به تفکیک نوع وام", LoanWithIncome, Full, null, Now);
+        Assert.Equal(("sum", "income"), (full.Spec!.Measures.Single().Agg, full.Spec.Measures.Single().Field));
+        Assert.Equal(["loanType"], full.Spec.Dimensions.Select(d => d.Field));
+        Assert.Null(full.Refusal);
+
+        // a measure the parser does not know is not replaced silently, and unknown words keep the person's spelling
+        var unknown = NlParser.Parse("مجموع سودآوری درخواست‌های وام", LoanWithIncome, Full, null, Now);
+        Assert.Equal(("sum", "amount"), (unknown.Spec!.Measures.Single().Agg, unknown.Spec.Measures.Single().Field));
+        Assert.Equal(["«سودآوری» شناخته نشد؛ مجموع «مبلغ» آمده است."], unknown.Notes);
+        Assert.Equal(["سودآوری"], unknown.Unknown);
+        var counted2 = NlParser.Parse("مجموع سودآوری به تفکیک نوع وام", LoanWithIncome, Full, null, Now);
+        Assert.Equal(["«سودآوری» شناخته نشد؛ تعداد درخواست وام آمده است."], counted2.Notes);
+        // a named measure after an unknown word needs no note
+        Assert.Empty(NlParser.Parse("مجموع خالص مبلغ به تفکیک نوع وام", LoanWithIncome, Full, null, Now).Notes);
+    }
+
+    [Fact]
     public void NumberWordsAndDescriptions()
     {
         var p = Parse("وام‌های بالای دو میلیون و پانصد هزار ریال");
@@ -258,7 +326,8 @@ public class ReportPureTests
     }
 
     // ------------------------------------------------------------------------------------------ charts & narratives
-    private static QueryResult Result(string? bucket, (string Key, string Label, double Value)[] rows, string agg = "count", string? format = "integer", double? total = null)
+    private static QueryResult Result(string? bucket, (string Key, string Label, double Value)[] rows, string agg = "count", string? format = "integer", double? total = null,
+        bool truncated = false)
     {
         var cols = new List<ResultColumn>();
         if (bucket != "none") cols.Add(new ResultColumn { Key = "d0", Label = "گروه", Role = "dimension", Bucket = bucket });
@@ -267,7 +336,7 @@ public class ReportPureTests
         {
             Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", Columns = cols,
             Rows = rows.Select(x => new JsonObject { ["d0"] = x.Key, ["d0Label"] = x.Label, ["m0"] = x.Value }).ToList(),
-            AsOf = Now,
+            AsOf = Now, Truncated = truncated,
         };
         r.Totals = new JsonObject { ["m0"] = total ?? rows.Sum(x => x.Value) };
         return r;
@@ -290,6 +359,38 @@ public class ReportPureTests
         Assert.Contains("line", ChartAdvisor.Recommend(spec, months).Alternatives);
         // a requested chart that cannot show the data is ignored
         Assert.NotEqual("heatmap", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "heatmap" }, cats).Type);
+    }
+
+    [Fact]
+    public void TheTopGroupsOfARankingAreNotDrawnAsSharesOfTheWhole()
+    {
+        // «۲ شعبهٔ برتر از نظر مجموع مبلغ» of three branches: the two rows are not the whole, so a donut's percentages would be wrong
+        var spec = new QuerySpec
+        {
+            Dataset = "x", Measures = [new() { Agg = "sum", Field = "amount" }], Dimensions = [new() { Field = "branch" }],
+            Sort = [new SortSpec { By = "m0", Dir = "desc" }], Limit = 2,
+        };
+        var top = Result(null, [("vanak", "شعبه ونک", 24_900_000_000), ("central", "شعبه مرکزی", 19_200_000_000)], "sum", "currency", 60_864_000_000, truncated: true);
+        var choice = ChartAdvisor.Recommend(spec, top);
+        Assert.Contains(choice.Type, new[] { "bar", "hbar" });
+        Assert.DoesNotContain("سهم", choice.Reason);
+        // asked for by name it is still drawn, and with a «سایر» row the slices are shares of the whole again
+        Assert.Equal("donut", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "donut", Limit = 2 }, top).Type);
+        top.Rows.Add(new JsonObject { ["d0"] = null, ["d0Label"] = "سایر", ["m0"] = 16_764_000_000, ["isOther"] = true });
+        Assert.Equal("donut", ChartAdvisor.Recommend(spec, top).Type);
+        // every group shown: shares as before
+        Assert.Equal("donut", ChartAdvisor.Recommend(spec, Result(null, [("a", "الف", 10), ("b", "ب", 5)])).Type);
+    }
+
+    [Fact]
+    public void RepeatedSheetTitlesGetPersianNumbers()
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(["میانگین مبلغ", "میانگین مبلغ ۲", "میانگین مبلغ ۳"],
+            new[] { "میانگین مبلغ", "میانگین مبلغ", "میانگین مبلغ" }.Select(t => ExcelExport.SheetName(t, used)));
+        var sheet = new ExportSheet("روند ماهانه", Result(null, [("a", "الف", 10)]), null, null);
+        using var wb = new ClosedXML.Excel.XLWorkbook(new MemoryStream(ExcelExport.Workbook([sheet, sheet])));
+        Assert.Equal(["روند ماهانه", "روند ماهانه ۲"], wb.Worksheets.Select(w => w.Name));
     }
 
     [Fact]

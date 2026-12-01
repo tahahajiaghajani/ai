@@ -156,19 +156,30 @@ public static class FormDatasets
             if (ToField(sf) is { } fd && fields.All(x => x.Key != fd.Key)) fields.Add(fd);
         var taken = fields.Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
         string Sys(string key) => taken.Contains(key) ? "_" + key : key;
+        // the record's columns, named in RQL as the records list names them ($createdAt …, FormSchema.SystemFields)
+        var rqlNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        string Column(string name)
+        {
+            var key = Sys(name);
+            rqlNames[key] = "$" + name;
+            return key;
+        }
 
-        var createdAt = Sys("createdAt");
-        var createdBy = Sys("createdBy");
-        var orgUnit = Sys("orgUnit");
+        var createdAt = Column("createdAt");
+        var createdBy = Column("createdBy");
+        var orgUnit = Column("orgUnit");
         fields.AddRange(
         [
             Date(createdAt, "تاریخ ثبت", "r.created_at", ["تاریخ ایجاد", "زمان ثبت", "ثبت"]),
-            Date(Sys("updatedAt"), "آخرین تغییر", "r.updated_at", ["تاریخ تغییر"]),
+            Date(Column("updatedAt"), "آخرین تغییر", "r.updated_at", ["تاریخ تغییر"]),
             Ref(FieldType.User, createdBy, "ثبت‌کننده", "r.created_by", ["ایجاد کننده", "ثبت کننده", "درخواست دهنده"]),
-            Ref(FieldType.User, Sys("owner"), "مالک", "r.owner_id", ["صاحب"]),
+            Ref(FieldType.User, Column("owner"), "مالک", "r.owner_id", ["صاحب"]),
             Ref(FieldType.Unit, orgUnit, "واحد ثبت", "r.org_unit_id", ["واحد", "واحد سازمانی"]),
-            Select(Sys("status"), "وضعیت رکورد", "r.status", RecordStatus),
-            Text(Sys("number"), "شماره", "r.number", ["شماره رکورد", "شماره درخواست"], hc: true),
+            Select(Column("status"), "وضعیت رکورد", "r.status", RecordStatus),
+            Text(Column("number"), "شماره", "r.number", ["شماره رکورد", "شماره درخواست"], hc: true),
+            // the title masks sensitive values and leaves out fields hidden from anyone (ValueText.Title)
+            Text(Column("title"), "عنوان", "r.title", hc: true),
+            Ref(FieldType.User, Column("updatedBy"), "آخرین ویرایشگر", "r.updated_by"),
             Bool(Sys("inProcess"), "مرتبط با فرایند", "(r.process_instance_id is not null)"),
         ]);
 
@@ -176,9 +187,10 @@ public static class FormDatasets
         var synonyms = new List<string> { form.Title, form.Key };
         var bare = StripFormWord(form.Title);
         if (bare != form.Title) synonyms.Add(bare);
-        // «درخواست وام» is also asked about as «وام»
+        // «درخواست وام» is also asked about as «وام», and as «درخواست‌ها» (its noun, which process cases have only as a synonym)
         var words = bare.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length >= 2 && GenericLead.Contains(words[0])) synonyms.Add(string.Join(' ', words[1..]));
+        if (NlParser.Tokens(bare) is { Length: >= 2 } stems && RecordNouns.Contains(stems[0])) synonyms.Add(stems[0]);
         var measure = fields.FirstOrDefault(f => f.Format == "currency") ?? fields.FirstOrDefault(f => f.Measure && !f.Key.StartsWith('_'));
         // row filters resolve against the forms module's own reading of the schema
         var parsed = FormsSchema.Parse(form.Schema ?? new JsonObject());
@@ -189,12 +201,15 @@ public static class FormDatasets
             Synonyms = [.. synonyms.Distinct()],
             From = "forms.records r",
             Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key,
-            SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion,
+            SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion, RqlNames = rqlNames,
             ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, ct),
         };
     }
 
     private static readonly HashSet<string> GenericLead = ["درخواست", "فرم", "ثبت", "فهرست", "لیست", "پرونده", "گزارش", "اطلاعات", "سامانه", "پرسشنامه"];
+
+    /// <summary>Leading words that name the form's records themselves (not «پرونده», the noun of process cases).</summary>
+    private static readonly HashSet<string> RecordNouns = ["درخواست", "پرسشنامه"];
 
     private static string PersianTitle(FormRow f) => f.Status == "archived" ? f.Title + " (بایگانی)" : f.Title;
 

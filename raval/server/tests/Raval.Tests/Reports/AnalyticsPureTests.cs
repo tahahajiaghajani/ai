@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Analytics;
+using Raval.Modules.Reports;
 
 namespace Raval.Tests.Reports;
 
@@ -121,6 +122,28 @@ public class AnalyticsPureTests
         var a = Assert.Single(found);
         Assert.Equal(("up", series[66].Item1), (a.Direction, a.Day));
         Assert.Equal("critical", a.Severity);
+    }
+
+    [Fact]
+    public void AFewCasesOnAQuietProcessAreNoAnomaly()
+    {
+        // one case against eight earlier same weekdays of which one had a case: the spread is no reason to call it unusual
+        Assert.Equal(0, Stats.RobustZ(1, [0, 0, 0, 0, 0, 0, 0, 1]));
+        Assert.Equal(0, Stats.RobustZ(2, [0, 0, 0, 0, 0, 0, 1, 1]));
+
+        // a low-volume process: about 35 cases over three months, at most three on a day
+        var start = Jalali.ToUtc(1405, 6, 1);
+        var series = Enumerable.Range(0, 93).Select(i => (Day: start.AddDays(i), Value: 0.0)).ToList();
+        void Set(int day, double v) => series[day] = (series[day].Day, v);
+        foreach (var day in new[] { 3, 9, 15, 20, 26, 33, 38, 41, 47, 52, 58, 61, 66, 70, 74, 77, 80, 83, 85, 86, 88, 89, 90, 91, 92 }) Set(day, 1);
+        Set(10, 3); Set(17, 2); Set(64, 1); Set(78, 2); Set(92, 3); Set(85, 2);
+        var quiet = AnomalyDetector.Scan("cases", series, 30);
+        Assert.True(quiet.Count == 0, string.Join("; ", quiet.Select(x => $"{Jalali.Format(x.Day)} {x.Value} vs {x.Baseline}: {x.Z} {x.Severity}")));
+
+        // a real burst on such a process is still reported
+        Set(90, 12);
+        var burst = Assert.Single(AnomalyDetector.Scan("cases", series, 30));
+        Assert.Equal((series[90].Day, "up"), (burst.Day, burst.Direction));
     }
 
     private static readonly Guid U1 = Guid.NewGuid(), U2 = Guid.NewGuid(), Unit1 = Guid.NewGuid(), Unit2 = Guid.NewGuid();

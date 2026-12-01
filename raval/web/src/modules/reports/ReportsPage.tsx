@@ -10,7 +10,7 @@ import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { reportsApi, type NlAnswer, type QuerySpec, type ReportOutput, type Visual } from "./api";
 import { Builder, datasetOptions } from "./Builder";
-import { CHART_NAMES } from "./format";
+import { CHART_NAMES, faPagination } from "./format";
 import { ReportView } from "./ReportView";
 
 export function useCatalog() {
@@ -194,7 +194,7 @@ export function SavedReports({ workspaceId, compact }: { workspaceId?: string; c
         loading={list.isLoading}
         dataSource={list.data ?? []}
         locale={{ emptyText: <Empty description="گزارشی ذخیره نشده است" /> }}
-        pagination={(list.data?.length ?? 0) > 20 ? { pageSize: 20 } : false}
+        pagination={faPagination(20)}
         columns={[
           { key: "title", title: "عنوان", render: (_, r) => <Link to={`/reports/${r.id}`}>{r.title}</Link> },
           ...(compact ? [] : [{ key: "ws", title: "فضای کاری", dataIndex: "workspaceName" }]),

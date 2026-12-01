@@ -17,6 +17,15 @@ import { ReportView } from "./ReportView";
 const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
 const STATUS: Record<string, { label: string; color: string }> = { ok: { label: "ارسال شد", color: "green" }, failed: { label: "ناموفق", color: "red" }, skipped: { label: "رد شد", color: "default" } };
 
+/** The Excel file a scheduled delivery sent the person (the notification links to the report or dashboard with ?file=). */
+export function DeliveredFile({ file }: { file: string | null }) {
+  if (!file) return null;
+  return (
+    <Alert className="no-print" type="success" showIcon style={{ marginBottom: 12 }} title="فایل اکسل ارسال‌شده برای شما آماده است."
+      action={<a href={api.fileUrl(file, true)}><Button size="small" type="primary">دریافت</Button></a>} />
+  );
+}
+
 /** Deliveries of a report or dashboard: every recipient gets an Excel file computed under their own access. */
 export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open: boolean; onClose: () => void; reportId?: string; dashboardId?: string }) {
   const qc = useQueryClient();
@@ -189,10 +198,7 @@ export function ReportPage() {
           </span>
         }
       />
-      {file && (
-        <Alert className="no-print" type="success" showIcon style={{ marginBottom: 12 }} title="فایل اکسل ارسال‌شده برای شما آماده است."
-          action={<a href={api.fileUrl(file, true)}><Button size="small" type="primary">دریافت</Button></a>} />
-      )}
+      <DeliveredFile file={file} />
       {r.description && <Typography.Paragraph type="secondary">{r.description}</Typography.Paragraph>}
       {editing && catalog.data && (
         <div style={{ marginBottom: 16 }}>
