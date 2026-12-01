@@ -1041,9 +1041,10 @@ public sealed partial class EngineRun
         _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, t.NodeId, ex.Message);
     }
 
-    /// <summary>Raises an incident on a token from outside the agenda (service task out of retries).</summary>
-    public Task RaiseIncident(InstanceState inst, TokenRow t, string message, string kind) =>
-        Incident(inst, t, new EngineFault(message, kind), "service");
+    /// <summary>Raises an incident on a token from outside the agenda: a service task out of retries (phase service: a retry
+    /// calls the service again), or a called instance cancelled by an operator (phase enter: a retry enters the call activity again).</summary>
+    public Task RaiseIncident(InstanceState inst, TokenRow t, string message, string kind, string phase = "service") =>
+        Incident(inst, t, new EngineFault(message, kind), phase);
 
     // ====================================================================================== variables & expressions
     public Dictionary<string, JsonNode?> VarsFor(InstanceState inst, TokenRow? t, params (string Key, JsonNode? Value)[] extra)

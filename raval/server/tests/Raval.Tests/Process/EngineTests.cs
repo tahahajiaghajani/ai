@@ -254,6 +254,28 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task RetryingACancelledCallStartsTheCalledProcessAgain()
+    {
+        var u = await User("recall");
+        var childKey = "rc_" + Guid.NewGuid().ToString("N")[..6];
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("approve", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "approve", "end")}}"""), childKey);
+        var parent = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Call("call", childKey)}}{{B.User("after", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "after", "end")}}
+            """));
+        var r = await app.Start(parent, u);
+        var first = await app.OneTask(r.InstanceId, "approve");
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.Cancel(admin, first.InstanceId, "اشتباهی", default));
+        Assert.Single(await app.Incidents(r.InstanceId)); // the caller learns about it
+        Assert.Equal(1, await app.Engine(e => e.RetryIncidents(admin, r.InstanceId, null, default)));
+        Assert.Equal(0, await app.QueuedEngineJobs("bpm.service")); // not treated as a service task
+        var again = await app.OneTask(r.InstanceId, "approve");
+        Assert.NotEqual(first.InstanceId, again.InstanceId);
+        await app.Complete(u, again.Id);
+        Assert.NotNull(await app.OneTask(r.InstanceId, "after"));
+    }
+
+    [DbFact]
     public async Task ParallelMultiInstanceCompletesWithTwoOfThreeApprovals()
     {
         var a = await User("mi_a");

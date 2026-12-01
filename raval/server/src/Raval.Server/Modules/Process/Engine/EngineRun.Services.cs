@@ -286,7 +286,8 @@ public sealed partial class EngineRun
         t.D.Remove("phase");
         t.D.Remove("prevWait");
         var node = inst.Model.Node(t.NodeId);
-        if (kind == "service" || phase == "service")
+        // only a service call is queued again; anything else (a call activity whose called case was cancelled …) runs its step again
+        if (phase == "service" && node.Type is NodeTypes.ServiceTask or NodeTypes.SendTask)
         {
             await Wait(inst, t, "service");
             await EnqueueService(inst, t, node);
