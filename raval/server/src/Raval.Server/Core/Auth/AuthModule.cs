@@ -36,7 +36,7 @@ public sealed class AuthModule : IModule
             return Results.Ok(new { ok = true });
         }).AllowAnonymous();
         g.MapGet("/me", Me).RequireAuthorization();
-        g.MapPost("/change-password", ChangePassword).RequireAuthorization();
+        g.MapPost("/change-password", ChangePassword).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/setup", MfaSetup).RequireAuthorization();
         g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("login");
@@ -181,12 +181,17 @@ public sealed class AuthModule : IModule
         if (row.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های دامنه در Active Directory تغییر می‌کند.");
         if (string.IsNullOrEmpty(req.Current)) throw ApiException.Validation(new Dictionary<string, string[]> { ["current"] = ["گذرواژهٔ فعلی را وارد کنید."] });
         if (string.IsNullOrEmpty(req.New)) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = ["گذرواژهٔ جدید را وارد کنید."] });
-        if (!PasswordHasher.Verify(req.Current, row.Hash)) throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
+        // a wrong current password counts like a failed sign-in: whoever holds a stolen session cannot find the password
+        if (!PasswordHasher.Verify(req.Current, row.Hash))
+        {
+            await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+            throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
+        }
         var s = await settings.Get<SecuritySettings>(ct);
         var errors = PasswordPolicy.Check(req.New, s, u.Username);
         if (req.New == req.Current) errors.Add("گذرواژهٔ جدید باید با قبلی فرق داشته باشد.");
         if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = [.. errors] });
-        await db.Exec("update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = false, updated_at = now() where id = @id",
+        await db.Exec("update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = false, failed_logins = 0, updated_at = now() where id = @id",
             new { id = u.Id, h = PasswordHasher.Hash(req.New) }, ct);
         await sessions.RevokeAll(u.Id, u.SessionId, ct);
         sessions.Forget(u.Id);
