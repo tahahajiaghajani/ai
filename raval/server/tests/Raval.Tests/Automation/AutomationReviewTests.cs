@@ -148,6 +148,74 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.DoesNotContain("\"account\"", hook);
     }
 
+    /// <summary>
+    /// Field access a later version adds — fields hidden from the rule's identity, one read-only for it — holds on the
+    /// records of older versions too, as the record page applies it (RecordSecurity.FieldAccess(who, schema, current)):
+    /// templates leave the hidden fields out, expressions and notify recipients do not read them, webhooks do not send
+    /// them, and setField does not change the read-only field.
+    /// </summary>
+    [DbFact]
+    public async Task FieldAccessALaterVersionAddsHoldsForRulesOnOlderRecords()
+    {
+        var w = await World();
+        await app.AllowHosts("hooks.bank.local");
+        string Schema(string hide, string readOnly) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"ریسک","options":[{"value":"low","label":"کم"},{"value":"high","label":"زیاد"}]{{hide}}},
+              {"type":"user","key":"reviewer","label":"کارشناس"{{hide}}},
+              {"type":"text","key":"officer","label":"مسئول"{{readOnly}}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "fa_" + Guid.NewGuid().ToString("N")[..8], Schema("", ""));
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", risk = "high", reviewer = new { type = "user", id = w.ManagerId }, officer = "نخست" });
+        // saved while version 1 restricted nothing
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "دسترسی نسخهٔ تازه",
+            trigger = new { type = "record.updated", fields = new[] { "customer" } },
+            actions = new object[]
+            {
+                new { type = "comment", body = "ریسک: {{risk}}؛ کارشناس: {{reviewer}}" },
+                new { type = "setField", field = "note", mode = "expression", expression = "'ریسک ' + risk + ' ' + reviewer" },
+                new { type = "setField", field = "officer", mode = "value", value = "قاعده" },
+                new { type = "notify", fields = new[] { "reviewer" }, title = "بررسی {{$number}}" },
+                new { type = "webhook", url = "https://hooks.bank.local/records" },
+            },
+        });
+        var designer = $$"""[{"type":"user","id":"{{w.DesignerId}}","name":"designer"}]""";
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new
+        {
+            schema = JsonNode.Parse(Schema($$""","access":{"hiddenFor":{{designer}}}""", $$""","access":{"readOnlyFor":{{designer}}}""")),
+            rev = detail["draftRev"]!.GetValue<int>(),
+        });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "دسترسی تازه" });
+        // the record (version 1) as its page shows it to the designer
+        var page = await w.Designer.GetJson($"/api/forms/{form}/records/{rec}");
+        Assert.Equal("hidden", Str(page["fieldAccess"]!["risk"]));
+        Assert.Equal("readonly", Str(page["fieldAccess"]!["officer"]));
+        Assert.Null(page["record"]!["data"]!["risk"]);
+
+        app.Webhooks.Clear();
+        await AutomationWorld.Update(w.Clerk, form, rec, new { customer = "الف ۲" });
+        await app.Automate();
+        var run = Assert.Single(await app.Runs(rule));
+        var data = await app.Record(rec);
+        var comment = Str(Assert.Single((await w.Admin.GetJson($"/api/forms/{form}/records/{rec}/comments")).AsArray())!["body"]);
+        var hook = Assert.Single(app.Webhooks.Requests).Body;
+        var leaks = new List<string>();
+        if (comment.Contains("زیاد") || comment.Contains("مدیر شعبه")) leaks.Add("comment: " + comment);
+        if (Str(data["note"]).Contains("high") || Str(data["note"]).Contains(w.ManagerId.ToString())) leaks.Add("note written by an expression: " + Str(data["note"]));
+        if (Str(data["officer"]) != "نخست") leaks.Add("the read-only officer was changed to " + Str(data["officer"]));
+        if ((await app.Notifications(w.ManagerId, form)).Count > 0) leaks.Add("the reviewer (a hidden field) was notified");
+        if (hook.Contains("\"risk\"") || hook.Contains("\"reviewer\"")) leaks.Add("webhook body: " + hook);
+        Assert.True(leaks.Count == 0, string.Join("\n", leaks));
+        Assert.Equal("failed", run.Status);
+        Assert.Contains("«مسئول» برای نویسندهٔ قاعده در این رکورد قابل ویرایش نبود", run.Error);
+    }
+
     /// <summary>Sensitive columns of a grid: the forms module masks their cells for people without ViewSensitive
     /// (RecordSecurity.ForReader); expressions (and conditions) of an author without ViewSensitive must not read the
     /// cells unmasked and copy them into a visible field.</summary>
