@@ -3,7 +3,8 @@
 // Page numbers: AntD's pager writes them itself («1 2 3»; there is no app-wide itemRender, and React 19 has no
 // defaultProps for function components), so the pager — and the page-size select inside it (digits.css) — use the
 // Farsi-digits build of the bundled Vazirmatn, which draws 0–9 as ۰–۹. Everything else keeps the regular font, so Latin
-// values (hosts, versions, codes) keep their digits.
+// values (hosts, versions, codes) keep their digits. The numbers a tooltip or a screen reader reads (each page item's
+// title and aria-label) are text, not glyphs: pager.ts gives them Persian digits.
 //
 // Uploads: an Upload with an `action` sends its file with uploadRequest (api.ts), so a refused file explains itself in
 // the upload list with the Persian text of the page's message, not rc-upload's «cannot post /api/… 422'».
