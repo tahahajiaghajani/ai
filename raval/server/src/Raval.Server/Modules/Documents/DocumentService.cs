@@ -699,8 +699,13 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
             args.Add("q", DocText.IndexNormalize(q.Q));
+            // the summary in d.search is of one version (summary_version_id): its words count only for people who read that
+            // version, as the document page shows it only to them — a draft's summary never finds the version published
+            // after it (until the summary is made again)
             where.Add("""
-                (d.search @@ core.fa_tsquery(@q) or docs.index_text(d.name) like '%' || @q || '%'
+                ((case when d.summary is null or d.summary_version_id = vis.vid then d.search
+                       else ts_delete(d.search, tsvector_to_array(core.fa_tsv(docs.index_text(d.summary)))) end) @@ core.fa_tsquery(@q)
+                 or docs.index_text(d.name) like '%' || @q || '%'
                  or exists (select 1 from docs.chunks c where c.version_id = vis.vid and c.tsv @@ core.fa_tsquery(@q)))
                 """);
         }

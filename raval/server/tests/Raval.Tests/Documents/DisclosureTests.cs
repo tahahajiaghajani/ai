@@ -158,6 +158,45 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(404, (int)(await drafts.GetAsync($"/api/documents/{doc}/download")).StatusCode);
     }
 
+    /// <summary>The list's search reads a document's summary only when it is of the version the person reads (as the
+    /// document page shows it): words of the summary of a draft never published do not find the version published after it.</summary>
+    [DbFact]
+    public async Task SearchDoesNotReadTheSummaryOfADraftTheReaderNeverSaw()
+    {
+        var (admin, ws) = await Setup("vsum");
+        var lib = await Library(admin, ws, "vsum-plans", new { versioning = "major_minor", autoSummary = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("vsum_reader");
+        await Grant(admin, libSec, readerId, Read);
+        // a first draft, summarised
+        app.Ai.Responder = req => req.JsonSchema is not null ? "{}"
+            : req.Messages[0].Content.Contains("خلاصه‌نویس") ? "این پیش‌نویس طرح محرمانهٔ زعفران را شرح می‌دهد." : "پاسخ";
+        Guid doc;
+        try
+        {
+            doc = (await Upload(admin, lib, "طرح.txt", TestFiles.Utf8("پیش‌نویس نخست طرح")))["documentId"].G();
+            await WaitJobs(app);
+        }
+        finally { app.Ai.Responder = null; }
+        // a second draft while no chat model answers, then published: the summary is still the first draft's
+        app.Ai.Available = false;
+        try
+        {
+            (await NewVersion(admin, doc, "طرح.txt", TestFiles.Utf8("متن نهایی طرح"))).EnsureSuccessStatusCode();
+            await WaitJobs(app);
+        }
+        finally { app.Ai.Available = true; }
+        await admin.PostJson($"/api/documents/{doc}/submit", new { versionId = await CurrentVersion(admin, doc) });
+        await using (var c = await app.Database.Db.OpenAsync())
+            Assert.Contains("زعفران", await c.ExecuteScalarAsync<string>("select summary from docs.documents where id = @doc", new { doc }));
+
+        async Task<List<Guid>> Found(string q) =>
+            (await reader.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString(q)}"))["items"]!.AsArray().Select(x => x!["id"].G()).ToList();
+        Assert.Equal([doc], await Found("نهایی"));
+        Assert.Equal([doc], await Found("طرح"));
+        Assert.Empty(await Found("زعفران"));
+    }
+
     /// <summary>The recycle bin lists a deleted document with the size of the version the person read, not its draft's.</summary>
     [DbFact]
     public async Task TheRecycleBinShowsTheSizeOfTheVersionThePersonRead()
