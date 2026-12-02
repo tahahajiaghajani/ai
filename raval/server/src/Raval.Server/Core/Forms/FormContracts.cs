@@ -48,7 +48,9 @@ public interface IFormRecords
 
     /// <summary>Form data as this person may read it in another module's page (a task form), exactly as on the record
     /// page: fields hidden for them removed, sensitive values masked without ViewSensitive (on the record when it has
-    /// unique permissions, else on the form).</summary>
+    /// unique permissions, else on the form). With <paramref name="recordId"/> the data is read by the version that record
+    /// was saved under (and the current one), whatever <paramref name="version"/> the caller's step is bound to; without,
+    /// by <paramref name="version"/> and the current one.</summary>
     Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default);
 
     /// <summary>Validation only: field key → messages (empty = valid).</summary>
