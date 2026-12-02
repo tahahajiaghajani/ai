@@ -264,13 +264,14 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
     }
 
     /// <summary>The Tehran day of a date field (a date-only value is its own day), datetime field or system timestamp — none
-    /// on the records of the versions that do not show the field to the person (<paramref name="guard"/>).</summary>
+    /// on the records of the versions that do not show the field to the person (<paramref name="guard"/>). Tehran time is
+    /// core.tehran_time, the clock the calendar (web views/dates.ts), formatJalali and core.jalali_date read.</summary>
     private static string? DaySql(ParsedSchema schema, string field, VersionGuard guard)
     {
         switch (field)
         {
-            case "$createdAt": return "(r.created_at at time zone 'Asia/Tehran')::date";
-            case "$updatedAt": return "(r.updated_at at time zone 'Asia/Tehran')::date";
+            case "$createdAt": return "core.tehran_time(r.created_at)::date";
+            case "$updatedAt": return "core.tehran_time(r.updated_at)::date";
         }
         var f = schema.Field(field);
         if (f is null) return null;
@@ -278,7 +279,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         var day = f.Type switch
         {
             "date" => $"(core.try_timestamptz(left(r.data->>{k}, 10) || 'T00:00:00Z') at time zone 'UTC')::date",
-            "datetime" => $"(core.try_timestamptz(r.data->>{k}) at time zone 'Asia/Tehran')::date",
+            "datetime" => $"core.tehran_time(core.try_timestamptz(r.data->>{k}))::date",
             _ => null,
         };
         return day is null ? null : guard.Wrap(f.Key, day);

@@ -134,8 +134,8 @@ fullName ~ "علی*" AND nationalCode IS NOT EMPTY ORDER BY $createdAt DESC
   می‌تواند «اکنون» خودش (`now`) و مجموعهٔ رکورد خودش (`records` از `recordSets`) را داشته باشد؛ متنِ ساخته‌شده از هر شرط
   (`format`) باید دوباره همان شرط خوانده شود.
 - حدها در هر دو تحلیل‌گر یکی است: عدد تا ۱۵ رقم معنادار، تاریخ میان ۱۷۰۰ تا ۲۹۹۹ میلادی (تاریخ شمسی نوشته‌شده ۱۲۰۰ تا ۱۶۰۰)،
-  تقویم شمسی همان الگوریتم `web/src/lib/jalali.ts` و `core.g2j`، ساعت تهران همان `Asia/Tehran` سرور، و پس از ۲۰ خطا خواندن
-  متن متوقف می‌شود.
+  تقویم شمسی همان الگوریتم `web/src/lib/jalali.ts` و `core.g2j`، ساعت تهران همان `Asia/Tehran` سرور به دقیقهٔ کامل (همان
+  `core.tehran_time` در SQL؛ پیش از ۱۳۱۴ `+03:26`)، و پس از ۲۰ خطا خواندن متن متوقف می‌شود.
 - `Rql.Parse(text, fields, options)` → `{ condition, sort, errors: [{ message, start, end }] }`؛
   `Rql.Format(condition, sort, fields)` → متن (شرط‌های ConditionBuilder هم به متن درمی‌آیند).
 - API ماژول `Modules/Query`: `GET /api/query/rql/fields?formId=|datasetKey=`،

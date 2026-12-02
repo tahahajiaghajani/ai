@@ -198,6 +198,60 @@ public class ViewsReviewTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(1, (await FormsKit.List(admin, form, new { window = new { field = "meeting", from = "1400/01/02", to = "1400/01/02" } }))["total"]!.GetValue<long>());
     }
 
+    // ------------------------------------------------------------------------------------------ one Tehran clock
+
+    /// <summary>Before 1314 Tehran's clock is its local mean time, +03:25:44, which the calendar (web views/dates.ts),
+    /// formatJalali and the server's .NET clock read as +03:26 (whole minutes). A calendar's window, the list's Jalali day
+    /// groups and core.jalali_date read it the same way (core.tehran_time), so an instant within those 16 seconds of midnight
+    /// falls on one day everywhere; since 1314 the clock is Asia/Tehran's own, summer time before 1401 included.</summary>
+    [DbFact]
+    public async Task AnInstantBefore1314FallsOnTheDayTheCalendarShowsIt()
+    {
+        var db = app.Database.Db;
+        foreach (var (at, local) in new[]
+        {
+            ("1930-06-15T20:34:10Z", "1930-06-16 00:00:10"), ("1930-06-15T20:33:59Z", "1930-06-15 23:59:59"),
+            ("2021-06-16T19:29:59Z", "2021-06-16 23:59:59"), ("2021-06-16T19:30:00Z", "2021-06-17 00:00:00"),
+            ("2021-09-21T20:29:00Z", "2021-09-21 23:59:00"), ("2025-12-01T20:30:00Z", "2025-12-02 00:00:00"),
+        })
+        {
+            var clock = await db.Scalar<string>("select to_char(core.tehran_time(cast(@at as timestamptz)), 'YYYY-MM-DD HH24:MI:SS')", new { at });
+            Assert.True(clock == local, $"{at}: core.tehran_time = {clock}, the calendar's clock = {local}");
+        }
+        Assert.Equal("1309-03-26", await db.Scalar<string>("select core.jalali_date(cast('1930-06-15T20:34:10Z' as timestamptz))"));
+        Assert.Equal("1309-03-25", await db.Scalar<string>("select core.jalali_date(cast('1930-06-15T20:33:59Z' as timestamptz))"));
+
+        await app.CreateUser("rc_admin", admin: true);
+        var admin = await app.Login("rc_admin");
+        var ws = await FormsKit.Workspace(admin, "rv-clock");
+        var form = await FormsKit.Form(admin, ws, "rv-clock", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"datetime","key":"meeting","label":"جلسه"}
+            ]}
+            """);
+        var after = await NewRecord(admin, form, new { customer = "پس از نیمه‌شب", meeting = "1930-06-15T20:34:10.000Z" });
+        var before = await NewRecord(admin, form, new { customer = "پیش از نیمه‌شب", meeting = "1930-06-15T20:33:59.000Z" });
+        await using (var c = await db.OpenAsync())
+        {
+            await c.ExecuteAsync("update forms.records set created_at = '1930-06-15T20:34:10Z' where id = @after", new { after });
+            await c.ExecuteAsync("update forms.records set updated_at = '1930-06-15T20:33:59Z' where id = @before", new { before });
+        }
+        async Task<List<string>> Day(string field, string day) =>
+            (await FormsKit.List(admin, form, new { window = new { field, from = day, to = day } }))["items"]!.AsArray()
+                .Select(i => i!["data"]!["customer"]!.GetValue<string>()).ToList();
+        Assert.Equal(["پس از نیمه‌شب"], await Day("meeting", "1930-06-16"));
+        Assert.Equal(["پیش از نیمه‌شب"], await Day("meeting", "1930-06-15"));
+        Assert.Equal(["پس از نیمه‌شب"], await Day("meeting", "1309/03/26"));
+        Assert.Equal(["پس از نیمه‌شب"], await Day("$createdAt", "1930-06-16"));
+        Assert.Empty(await Day("$createdAt", "1930-06-15"));
+        Assert.Equal(["پیش از نیمه‌شب"], await Day("$updatedAt", "1930-06-15"));
+        // the list's day groups name the same days
+        var groups = (await FormsKit.List(admin, form, new { groupBy = "meeting" }))["groups"]!.AsArray()
+            .Select(g => $"{g!["label"]!.GetValue<string>()}={g["count"]!.GetValue<long>()}").ToList();
+        Assert.Equal(["۱۳۰۹/۰۳/۲۵=1", "۱۳۰۹/۰۳/۲۶=1"], groups);
+    }
+
     // ------------------------------------------------------------------------------------------ the open step's required fields
 
     [DbFact]

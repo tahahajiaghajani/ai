@@ -125,6 +125,21 @@ describe("Tehran time of the years with daylight saving (before 1401), as the se
     }
   });
 
+  it("puts an instant on the day the server's window gives it (RecordQuery.DaySql reads core.tehran_time, the same clock)", () => {
+    // the instants of the server's ViewsReviewTests.AnInstantBefore1314FallsOnTheDayTheCalendarShowsIt: before 1314 the
+    // offset is +03:25:44, read as +03:26 here and there, so 20:34:00Z is midnight; since, Asia/Tehran's own
+    const server: Record<string, string> = {
+      "1930-06-15T20:34:10Z": "1930-06-16", // 00:00:10 (PostgreSQL's own clock says 23:59:54 the day before)
+      "1930-06-15T20:33:59Z": "1930-06-15", // 23:59:59
+      "2021-06-16T19:29:59Z": "2021-06-16",
+      "2021-06-16T19:30:00Z": "2021-06-17",
+      "2021-09-21T20:29:00Z": "2021-09-21",
+      "2025-12-01T20:30:00Z": "2025-12-02",
+    };
+    for (const [at, day] of Object.entries(server)) expect(dayOf("datetime", at), at).toBe(day);
+    expect(jalaliOf("1930-06-16")).toEqual({ jy: 1309, jm: 3, jd: 26 }); // core.jalali_date: 1309-03-26
+  });
+
   it("moves an instant by Tehran days, keeping its wall-clock time across a change of the clocks", () => {
     // 10:00 on ۱ فروردین ۱۴۰۰ (+03:30) → 10:00 on ۳ فروردین (+04:30)
     expect(shiftValue("datetime", "2021-03-21T06:30:00.000Z", 2)).toBe("2021-03-23T05:30:00.000Z");

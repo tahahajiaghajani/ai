@@ -1,5 +1,6 @@
 // Days of calendars and timelines: ISO days (yyyy-mm-dd, Gregorian) of Tehran time, Jalali months, Saturday-first weeks.
-// Server twin: RecordQuery.DaySql (a date-only value is its own day, an instant falls on its Tehran day).
+// Server twin: RecordQuery.DaySql (a date-only value is its own day, an instant falls on its Tehran day: core.tehran_time,
+// the same whole-minute clock as here).
 import { fromTehran, MONTHS, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 
@@ -13,7 +14,8 @@ interface Wall { y: number; m: number; d: number; h: number; min: number; s: num
 
 /**
  * Tehran's wall clock at an instant — the one clock of the web app (lib/jalali: tehranOffset, as formatJalali and RQL read
- * it, and as the server's Asia/Tehran): +03:30, and +04:30 in the summers of daylight saving before 1401.
+ * it, and as the server's .NET clock and SQL core.tehran_time): +03:30, and +04:30 in the summers of daylight saving before
+ * 1401; whole minutes (+03:26 for the local mean time before 1314).
  */
 function tehranWall(t: number): Wall {
   const l = new Date(t + tehranOffset(t) * 60_000);
