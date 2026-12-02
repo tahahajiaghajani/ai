@@ -179,7 +179,7 @@ public class SensitiveToModelTests(TestApp app) : IClassFixture<TestApp>
         finally { app.Ai.Responder = null; }
     }
 
-    /// <summary>Waits until the case reaches the user task (the engine runs the service task in its own job).</summary>
+    /// <summary>Waits until the case reaches the user task (the service task runs in a job of its own, whichever lane).</summary>
     private async Task WaitForTask(Guid instanceId, string nodeId)
     {
         var until = DateTime.UtcNow + TimeSpan.FromSeconds(30);
@@ -188,10 +188,10 @@ public class SensitiveToModelTests(TestApp app) : IClassFixture<TestApp>
             await using var c = await app.Database.Db.OpenAsync();
             if (await c.ExecuteScalarAsync<bool>("select exists(select 1 from bpm.tasks where instance_id = @instanceId and node_id = @nodeId)", new { instanceId, nodeId })) return;
             var failed = await c.ExecuteScalarAsync<string?>("""
-                select last_error from core.jobs where kind = 'bpm.service' and status in ('failed', 'dead') and payload->>'instanceId' = @id limit 1
+                select last_error from core.jobs where kind like 'bpm.service%' and status in ('failed', 'dead') and payload->>'instanceId' = @id limit 1
                 """, new { id = instanceId.ToString() });
             if (failed is not null) throw new InvalidOperationException("the AI task failed: " + failed);
-            app.Services.GetRequiredService<JobWorker>().Wake(Lanes.Engine);
+            foreach (var lane in Lanes.All) app.Services.GetRequiredService<JobWorker>().Wake(lane);
             await Task.Delay(100);
         }
         throw new TimeoutException($"the case did not reach «{nodeId}»");
