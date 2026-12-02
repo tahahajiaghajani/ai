@@ -411,11 +411,12 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild)
     $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
     if ($Tree) {
         # taskkill /T ends the children first, then the server process. Children that end by themselves or are being
-        # created or ended in that moment are refused ("There is no running instance of the task", "The operation
-        # attempted is not supported") and taskkill exits with 255; what this case needs is the server process ended -
-        # the checks below prove that nothing of the old tree is left and that Windows' recovery brought RavalDB back
+        # created or ended in that moment are refused, and taskkill exits with 128 when every refusal is "There is no
+        # running instance of the task", with 255 when another one is ("The operation attempted is not supported").
+        # What this case needs is the server process ended - the checks below prove that nothing of the old tree is
+        # left and that Windows' recovery brought RavalDB back
         $pmId = [int]$postmaster.ProcessId
-        $out = @(Invoke-Native -File $taskkill -Arguments @('/PID', "$pmId", '/T', '/F') -OkCodes @(0, 255))
+        $out = @(Invoke-Native -File $taskkill -Arguments @('/PID', "$pmId", '/T', '/F') -OkCodes @(0, 128, 255))
         if (-not @($out | Where-Object { $_ -match "^\s*SUCCESS: The process with PID $pmId\b" }).Count) {
             Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5)
             Fail "taskkill /T did not end PostgreSQL's server process $($pmId): $($out -join ' | ')"
