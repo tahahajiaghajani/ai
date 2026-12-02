@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
+import { HARDWARE_TIERS } from "@/modules/admin/shared";
 import { BACKEND_LABELS, CAPABILITY_LABELS, PRESSURE_LABELS, TIER_LABELS, secondsText, sizeText, stateColor, stateLabel } from "../labels";
 import type { AiOverview, RuntimeRole } from "../types";
 
@@ -71,7 +72,7 @@ export function StatusTab() {
               size="small"
               column={1}
               items={[
-                { key: "tier", label: "نمایه", children: <>{o.profile.tier} · مدل پیشنهادی: {TIER_LABELS[o.profile.modelTier] ?? o.profile.modelTier}</> },
+                { key: "tier", label: "نمایه", children: <>{HARDWARE_TIERS[o.profile.tier] ?? o.profile.tier} · مدل پیشنهادی: {TIER_LABELS[o.profile.modelTier] ?? o.profile.modelTier}</> },
                 { key: "cpu", label: "پردازنده", children: <>{faNum(hw.physicalCores)} هستهٔ فیزیکی ({faNum(hw.logicalCores)} منطقی){hw.avx512 ? " · AVX-512" : hw.avx2 ? " · AVX2" : ""}</> },
                 { key: "ram", label: "حافظه", children: <>{sizeText(hw.totalRamMb)} · آزاد {sizeText(o.availableRamMb)}</> },
                 {
