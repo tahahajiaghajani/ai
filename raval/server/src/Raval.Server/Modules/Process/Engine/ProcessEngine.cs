@@ -146,7 +146,8 @@ public sealed partial class ProcessEngine(
         if (run.Affected.Count == 0) return;
         try
         {
-            await live.ToUsers(run.Affected, "kartable.changed", new { instances = run.Instances.Select(i => i.Row.Id) });
+            // coalesced per person (a busy group queue would otherwise push to every member on every task event)
+            await live.KartableChanged(run.Affected, run.Instances.Select(i => i.Row.Id).ToList(), run.ChangedTasks.ToList());
         }
         catch (Exception e) { log.LogDebug(e, "live push failed"); }
     }

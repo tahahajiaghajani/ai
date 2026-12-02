@@ -429,24 +429,30 @@ public sealed class FakeFormRecords : IFormRecords
 public sealed class RecordingHubLifetimeManager(Microsoft.Extensions.Logging.ILogger<Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>> log)
     : Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>(log)
 {
-    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Group, string Type)> _sent = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Group, string Type, JsonNode? Data)> _sent = new();
 
     /// <summary>How many events of a type a person (group "u:{id}") got so far.</summary>
     public int Count(Guid user, string type) => _sent.Count(x => x.Group == "u:" + user && x.Type == type);
 
+    /// <summary>The data of the events of a type a person got so far.</summary>
+    public List<JsonNode?> Data(Guid user, string type) => _sent.Where(x => x.Group == "u:" + user && x.Type == type).Select(x => x.Data).ToList();
+
     public override Task SendGroupsAsync(IReadOnlyList<string> groupNames, string methodName, object?[] args, CancellationToken cancellationToken = default)
     {
-        foreach (var g in groupNames) _sent.Enqueue((g, TypeOf(args)));
+        foreach (var g in groupNames) _sent.Enqueue((g, TypeOf(args), DataOf(args)));
         return base.SendGroupsAsync(groupNames, methodName, args, cancellationToken);
     }
 
     public override Task SendGroupAsync(string groupName, string methodName, object?[] args, CancellationToken cancellationToken = default)
     {
-        _sent.Enqueue((groupName, TypeOf(args)));
+        _sent.Enqueue((groupName, TypeOf(args), DataOf(args)));
         return base.SendGroupAsync(groupName, methodName, args, cancellationToken);
     }
 
     private static string TypeOf(object?[] args) => args.FirstOrDefault() is { } a ? a.GetType().GetProperty("type")?.GetValue(a) as string ?? "" : "";
+
+    private static JsonNode? DataOf(object?[] args) =>
+        args.FirstOrDefault() is { } a && a.GetType().GetProperty("data")?.GetValue(a) is { } d ? JsonSerializer.SerializeToNode(d, Raval.Core.Http.Json.Options) : null;
 }
 
 /// <summary>Canned HTTP responses for connector tests.</summary>

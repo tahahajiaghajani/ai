@@ -3,6 +3,7 @@ using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Http;
 using Raval.Core.Persian;
+using Raval.Core.Realtime;
 using Raval.Modules.Bpm.Api;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Engine;
@@ -50,6 +51,35 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task ABusyGroupQueueReachesEachMemberAsAFewPushesNamingWhatChanged()
+    {
+        // a branch's approvers share a group queue; new cases arrive in it one after another
+        var members = new List<Guid>();
+        for (var i = 0; i < 5; i++) members.Add(await app.CreateUser(Uniq("lv_member")));
+        var group = await app.CreateGroup(Uniq("lv_branch"), [.. members]);
+        var starter = await app.CreateUser(Uniq("lv_starter"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("review", new { assignment = B.ToGroup(group) })}}{{B.End()}}{{B.Flows("start", "review", "end")}}"""));
+        var before = members.Select(m => app.Live.Count(m, "kartable.changed")).ToList();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var cases = new List<Guid>();
+        for (var i = 0; i < 10; i++) cases.Add((await app.Start(p, starter)).InstanceId);
+        var burst = watch.Elapsed;
+        // every member hears of it at once, then at most once per window while it lasts — not once per case
+        await Task.Delay(TimeSpan.FromSeconds(LiveEvents.KartableWindow.TotalSeconds * 2));
+        var most = 2 + (int)Math.Ceiling(burst / LiveEvents.KartableWindow);
+        for (var k = 0; k < members.Count; k++)
+        {
+            var pushes = app.Live.Count(members[k], "kartable.changed") - before[k];
+            Assert.True(pushes >= 1 && pushes <= Math.Min(most, 9), $"member {k}: {pushes} pushes for 10 new cases in {burst.TotalMilliseconds:0} ms");
+            // together the pushes name every new case and task, so open pages refresh only what changed
+            var data = app.Live.Data(members[k], "kartable.changed").TakeLast(pushes).ToList();
+            var instances = data.SelectMany(d => d?["instances"]?.AsArray() ?? []).Select(x => x!.GetValue<Guid>()).ToHashSet();
+            Assert.Superset(instances, cases.ToHashSet());
+            Assert.True(data.Sum(d => d?["tasks"]?.AsArray().Count ?? 0) >= 10);
+        }
+    }
+
+    [DbFact]
     public async Task CommentsAndFilesRefreshTheOpenPagesOfTheCase()
     {
         var holder = await app.CreateUser(Uniq("lv_holder"));
@@ -61,8 +91,11 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.Engine(e => e.Cc(Ctx(holder), t.Id, new CcInput([watcher], null), default));
         var before = (holder: app.Live.Count(holder, "kartable.changed"), watcher: app.Live.Count(watcher, "kartable.changed"));
         await app.Engine(e => e.Comment(Ctx(init), r.InstanceId, null, "فیش حقوقی را هم پیوست کردم.", default));
-        Assert.True(app.Live.Count(holder, "kartable.changed") > before.holder); // the assignee's open task page refreshes
-        Assert.True(app.Live.Count(watcher, "kartable.changed") > before.watcher); // so does the case page of everyone in the case
+        // pushes to one person are coalesced: the comment's comes at once or at the end of the window
+        await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(holder, "kartable.changed") > before.holder, 5000,
+            "the assignee's open task page refreshes");
+        await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(watcher, "kartable.changed") > before.watcher, 5000,
+            "so does the case page of everyone in the case");
     }
 
     [DbFact]

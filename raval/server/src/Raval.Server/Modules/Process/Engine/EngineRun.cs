@@ -48,6 +48,8 @@ public sealed partial class EngineRun
     /// <summary>People whose kartable changed (live push after commit).</summary>
     public HashSet<Guid> Affected { get; } = [];
     public List<Guid> CreatedTasks { get; } = [];
+    /// <summary>Tasks created or acted on (the live push names them, so open task pages refresh only for their own task).</summary>
+    public HashSet<Guid> ChangedTasks { get; } = [];
     public IReadOnlyCollection<InstanceState> Instances => _instances.Values;
 
     internal EngineRun(ProcessEngine engine, NpgsqlTransaction tx, UserContext who, DateTime now, CancellationToken ct)
