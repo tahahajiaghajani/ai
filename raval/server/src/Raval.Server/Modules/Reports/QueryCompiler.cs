@@ -155,6 +155,23 @@ public static class QueryCompiler
 
     public static bool Masked(FieldDef f, Scope s) => f.Sensitive && !s.ViewSensitive;
 
+    /// <summary>
+    /// Whether values of a field sensitive on some rows (<see cref="Scope.Secret"/>) decide a spec's result — which rows
+    /// match (a filter, the time range), their groups (a dimension of an aggregated report, a time bucket) or a figure (an
+    /// aggregate other than counting where it is filled) — as the records list's rule reads it ("when sensitive values decide
+    /// a filter, sort or group, only records whose sensitive values the person may read take part"). Listed values only show:
+    /// they are masked row by row instead.
+    /// </summary>
+    public static bool BySensitive(DatasetDef ds, QuerySpec spec, Scope scope, FieldDef? timeField)
+    {
+        bool Secret(string? key) => ds.Field(key) is { } f && scope.Secret(f);
+        var raw = spec.Measures.Count == 0;
+        return spec.Dimensions.Any(d => Secret(d.Field) && (!raw || d.Bucket is not null))
+            || spec.Measures.Any(m => ds.Field(m.Field) is { } f && scope.Secret(f) && !(m.Agg == "count" && f.Type != FieldType.Bool))
+            || FilterFields(spec.Filters).Any(Secret)
+            || timeField is not null && scope.Secret(timeField);
+    }
+
     /// <summary>Checks a spec against the dataset; throws 422 with Persian messages.</summary>
     public static void Validate(DatasetDef ds, QuerySpec spec, Scope scope, int maxRows)
     {
@@ -385,7 +402,8 @@ public static class QueryCompiler
         {
             var d = dims[i];
             var f = ds.Field(d.Field)!;
-            var masked = Masked(f, scope);
+            // a column masked for the person, or (listed with «دیدن داده‌های حساس») masked on the rows they may not read it on
+            var masked = Masked(f, scope) || raw && d.Bucket is null && scope.ViewSensitive && scope.SensitiveRows is not null && scope.Secret(f);
             string expr;
             if (f.Type == FieldType.Multi)
             {
@@ -395,7 +413,14 @@ public static class QueryCompiler
             else expr = f.Sql;
             // masking wins over a time bucket: a bucket of a masked date would be its value
             var bucket = masked ? null : d.Bucket;
-            if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            if (masked)
+            {
+                var mask = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+                // the rows whose values the person reads (a record's own permissions) show them, as text like the mask
+                expr = scope.SensitiveRows is { } readable
+                    ? $"(case when {readable} then {(f.Type == FieldType.Date ? Buckets.Sql("day", expr) : $"({expr})::text")} else {mask} end)"
+                    : mask;
+            }
             else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             select.Add($"{expr} as d{i}");
             var type = bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
@@ -427,12 +452,16 @@ public static class QueryCompiler
             where.Add(compiler.Compile(spec.Filters));
             ps.Merge(dp);
         }
+        FieldDef? timeField = null;
         if (period is not null)
         {
-            var tf = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
+            var tf = timeField = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
             if (Masked(tf, scope)) throw ApiException.BadRequest($"«{tf.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
             where.Add($"({tf.Sql}) >= {ps.Add(period.From)} and ({tf.Sql}) < {ps.Add(period.To)}");
         }
+        // rows whose sensitive values the person may not read take no part where sensitive values decide the result
+        if (scope.ViewSensitive && scope.SensitiveRows is { } readableRows && BySensitive(ds, spec, scope, timeField))
+            where.Add($"({readableRows})");
 
         var sql = new StringBuilder("select ").Append(string.Join(", ", select))
             .Append(" from ").Append(ds.From);

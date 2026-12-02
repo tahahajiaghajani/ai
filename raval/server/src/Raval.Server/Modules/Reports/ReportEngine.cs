@@ -241,7 +241,11 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         }).ToList();
 
     // ------------------------------------------------------------------------------------------ labels
-    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names, «بله/خیر».</summary>
+    /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>
+    private static bool IsMask(string s) => s.StartsWith("••••", StringComparison.Ordinal);
+
+    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names, «بله/خیر». A masked
+    /// column keeps the mask; the values it shows on rows the person reads them on (as text) are labelled as anywhere else.</summary>
     public async Task Label(List<ResultColumn> cols, List<JsonObject> rows, CancellationToken ct)
     {
         foreach (var c in cols.Where(c => c.Role == "dimension"))
@@ -249,8 +253,8 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             var f = c.Def;
             var type = f is null ? FieldType.Text : f.Type == FieldType.Multi ? f.ElementType : f.Type;
             Dictionary<string, string>? names = null;
-            if (!c.Masked && c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
-                names = await Names(type, rows.Select(r => r[c.Key] is JsonValue v ? ConditionStr(v) : null).Where(x => x is not null)!, ct);
+            if (c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
+                names = await Names(type, rows.Select(r => r[c.Key] is JsonValue v ? ConditionStr(v) : null).Where(x => x is not null && !(c.Masked && IsMask(x)))!, ct);
             foreach (var r in rows)
             {
                 var v = r[c.Key];
@@ -260,7 +264,9 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 else
                 {
                     var s = ConditionStr(v);
-                    label = c.Masked ? s
+                    label = c.Masked && (IsMask(s) || s.Length == 0) ? s
+                        // a date shown in a masked column is its Jalali day (QueryCompiler)
+                        : c.Masked && type == FieldType.Date ? Buckets.KeyLabel("day", s)
                         : type == FieldType.Bool ? (s == "true" ? "بله" : s == "false" ? "خیر" : s)
                         : names is not null ? names.GetValueOrDefault(s.ToLowerInvariant()) ?? s
                         : f?.OptionLabel(s) ?? OptionLabelLoose(f, s) ?? (type == FieldType.Number ? Raval.Core.Persian.PersianText.ToPersianDigits(s) : s);

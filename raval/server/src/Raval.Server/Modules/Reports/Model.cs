@@ -169,8 +169,16 @@ public sealed class Scope
     /// <summary>How this person reads a field, when not as defined (form datasets: empty on the records of the older versions
     /// that hide it from them or mask it, RecordSecurity.Guard), see <see cref="DatasetDef.For"/>.</summary>
     public Func<FieldDef, FieldDef>? Read { get; init; }
+    /// <summary>
+    /// The rows whose sensitive values the person reads, when that is decided row by row (form datasets: a record with
+    /// permissions of its own follows its own ACL for «دیدن داده‌های حساس», as the records list masks it): SQL over the
+    /// dataset's rows, or null when <see cref="ViewSensitive"/> holds for every row. With <see cref="ViewSensitive"/> only
+    /// these rows take part where sensitive values decide a report (filters, groups, time ranges, aggregates) and the others
+    /// are listed masked; without it, masked columns show these rows' values.
+    /// </summary>
+    public string? SensitiveRows { get; init; }
     /// <summary>Fields sensitive in some version of the form (the current one or an older one): their values are sensitive on
-    /// the records of those versions.</summary>
+    /// the records of those versions (<see cref="SensitiveRows"/>, and no model reads them).</summary>
     public IReadOnlySet<string> SensitiveKeys { get; init; } = NoFields;
 
     /// <summary>Whether the field's values are sensitive on some rows (its own flag, or an older form version's).</summary>
@@ -191,6 +199,7 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     private readonly Dictionary<(Guid, Perm), RowAccess> _rows = [];
     private HashSet<Guid>? _aclsView;
     private HashSet<Guid>? _aclsMonitor;
+    private HashSet<Guid>? _aclsSensitive;
     private PrincipalSet? _principals;
     private Perm? _global;
 
@@ -272,6 +281,9 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
 
     /// <summary>ACL roots (items with unique permissions) the person may read.</summary>
     public async Task<HashSet<Guid>> ViewAcls(CancellationToken ct = default) => _aclsView ??= await Access.AclIdsWith(Who, Perm.ViewItems, ct);
+
+    /// <summary>ACL roots (items with unique permissions) on which the person sees sensitive values unmasked.</summary>
+    public async Task<HashSet<Guid>> SensitiveAcls(CancellationToken ct = default) => _aclsSensitive ??= await Access.AclIdsWith(Who, Perm.ViewSensitive, ct);
 
     /// <summary>ACL roots on which the person may monitor process cases (cases with unique permissions, as the process module decides).</summary>
     public async Task<HashSet<Guid>> MonitorAcls(CancellationToken ct = default) => _aclsMonitor ??= await Access.AclIdsWith(Who, Perm.MonitorInstances, ct);

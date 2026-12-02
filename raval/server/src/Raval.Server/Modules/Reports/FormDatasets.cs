@@ -34,8 +34,8 @@ public sealed record SchemaField(string Key, string Label, string Type, bool Sen
 /// option labels, people/units dimensions with names. Row security is the forms module's (RecordSecurity): the
 /// form's row access (all rows or the row filters of the assignments granting "view"), the "own items" setting,
 /// the submitter's own records, and records with unique permissions by their own ACL and its row filters. Fields
-/// read as the records list shows them: the current version's field access and sensitivity, and the older versions'
-/// on their own records (RecordSecurity.Guard).
+/// read as the records list shows them: the current version's field access and sensitivity, the older versions'
+/// on their own records (RecordSecurity.Guard), and a record's own ACL for its sensitive values.
 /// </summary>
 public static class FormDatasets
 {
@@ -244,8 +244,8 @@ public static class FormDatasets
     /// own records by the «own items» setting for people who do not design the form, plus their own records when they
     /// may submit; records with unique permissions follow their own ACL, with that ACL's row filters. Fields the form
     /// hides from the person (field access «hiddenFor», RecordSecurity.FieldAccess) do not exist for them in reports;
-    /// what an older version hides from them or masks reads as empty on its records (<see cref="Versions"/>), as in the
-    /// records list.
+    /// what an older version hides from them or masks reads as empty on its records (<see cref="Versions"/>), and a record's
+    /// own permissions decide whether its sensitive values are read (<see cref="SensitiveRows"/>) — as the records list.
     /// </summary>
     private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, CancellationToken ct)
     {
@@ -287,6 +287,7 @@ public static class FormDatasets
         if (parts.Count == 0) return Scope.Hidden;
         var canSensitive = eff.Has(Perm.ViewSensitive);
         var (reading, secret) = await Versions(sc, form, schema, canSensitive, ct);
+        var sensitiveRows = await SensitiveRows(sc, acls, canSensitive, ps, ct);
         return new Scope
         {
             Predicate = $"{basePredicate} and ({string.Join(" or ", parts)})",
@@ -295,6 +296,7 @@ public static class FormDatasets
             CanExport = eff.Has(Perm.ExportData),
             HiddenFields = hidden,
             Read = reading,
+            SensitiveRows = sensitiveRows,
             SensitiveKeys = secret,
         };
     }
@@ -304,7 +306,7 @@ public static class FormDatasets
     /// (RecordSecurity.Guard, as the records list filters, sorts and groups): a field hidden from them in a record's version,
     /// or sensitive there while they read without «دیدن داده‌های حساس», reads as empty on that record — in filters, measures,
     /// groups, time ranges and listed rows alike. A column masked for them anyway (sensitive in the current version) stays
-    /// masked there rather than empty. Also the fields sensitive in some version.
+    /// masked there rather than empty. Also the fields sensitive in some version (for <see cref="SensitiveRows"/>).
     /// </summary>
     private static async Task<(Func<FieldDef, FieldDef>? Read, IReadOnlySet<string> Secret)> Versions(ScopeContext sc, FormRow form, FormsSchema schema,
         bool canSensitive, CancellationToken ct)
@@ -329,6 +331,23 @@ public static class FormDatasets
             : f.ArrayIsJsonb ? $"(select g.v from {f.ArraySql} g where {guard.Wrap(f.Key, "true")})"
             : guard.Wrap(f.Key, f.ArraySql);
         return f.ReadAs(guard.Wrap(f.Key, f.Sql), array);
+    }
+
+    /// <summary>
+    /// The records whose sensitive values the person reads, when the records' own permissions decide it (RecordSecurity: a
+    /// record with permissions of its own is masked by its own ACL, and the records list filters, sorts and groups on sensitive
+    /// values only over the records it shows them on): with «دیدن داده‌های حساس» on the form, every record but those whose own
+    /// ACL withholds it; without, only those whose own ACL grants it. Null when that is every record or none.
+    /// </summary>
+    private static async Task<string?> SensitiveRows(ScopeContext sc, List<Guid> acls, bool canSensitive, SqlParams ps, CancellationToken ct)
+    {
+        if (acls.Count == 0) return null;
+        var granted = (await sc.SensitiveAcls(ct)).Intersect(acls).ToArray();
+        if (canSensitive)
+            return granted.Length == acls.Count ? null
+                : $"(r.securable_id is null or exists (select 1 from iam.securables rs where rs.id = r.securable_id and (rs.inherits or rs.acl_id = any({ps.Add(granted)}))))";
+        return granted.Length == 0 ? null
+            : $"(r.securable_id is not null and exists (select 1 from iam.securables rs where rs.id = r.securable_id and not rs.inherits and rs.acl_id = any({ps.Add(granted)})))";
     }
 
     /// <summary>The ACLs of the form's records with permissions of their own (submitted, not deleted).</summary>
