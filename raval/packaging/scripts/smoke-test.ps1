@@ -352,7 +352,13 @@ function Assert-DbServiceCommand {
     }
     $log = Join-Path $DataDir 'db\log\db-service.log'
     if (-not (Test-Path -LiteralPath $log)) { Fail "$dbService wrote no $log" }
-    Write-Log "$dbService runs $($svc.PathName) (process $($svc.ProcessId), PostgreSQL's server process $($postmaster[0].ProcessId))"
+    # whatever shows the events (Event Viewer, a monitoring agent, this script) keeps the message file loaded: one in the
+    # program folder could not be replaced by an upgrade or removed by an uninstallation
+    $source = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$dbService" -ErrorAction SilentlyContinue
+    $messageFile = if ($source) { [Environment]::ExpandEnvironmentVariables("$($source.EventMessageFile)") } else { '' }
+    if (-not $messageFile -or -not (Test-Path -LiteralPath $messageFile)) { Fail "the event source $dbService has no message file ('$messageFile')" }
+    if ($messageFile.StartsWith($installDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { Fail "the event source $dbService takes its messages from the program folder ($messageFile)" }
+    Write-Log "$dbService runs $($svc.PathName) (process $($svc.ProcessId), PostgreSQL's server process $($postmaster[0].ProcessId)); its events take their text from $messageFile"
 }
 
 # how often Raval's watch had to start RavalDB itself: its safety net for when Windows' service recovery does not

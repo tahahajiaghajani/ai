@@ -459,12 +459,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             log.Info($"{_names.DbService} ran pg_ctl ({was}): from now on it runs raval.exe {DbServicePlan.Verb}, which keeps every PostgreSQL process in a job " +
                      "object and stops with an error when PostgreSQL ends, so that Windows' service recovery starts it again");
         WinServices.CreateOrUpdate(_names.DbService, binPath, account, delayedStart: false, dependsOn: null, _names.DbServiceDisplayName, _names.DbServiceDescription, log);
-        WinEventLog.Register(_names.DbService, PgEventDll(), log);
+        WinEventLog.Register(_names.DbService, WinEventLog.MessageFile(
+            Path.Combine(_installDir, _names.PgsqlFolder, "lib", "pgevent.dll"), Path.Combine(_installDir, _names.PgsqlFolder, "bin", "pgevent.dll")), log);
     }
-
-    /// <summary>PostgreSQL's event message file (its event 0 is "%1"), which shows RavalDB's events as written.</summary>
-    private string? PgEventDll() =>
-        new[] { Path.Combine(_installDir, _names.PgsqlFolder, "lib", "pgevent.dll"), Path.Combine(_installDir, _names.PgsqlFolder, "bin", "pgevent.dll") }.FirstOrDefault(File.Exists);
 
     /// <summary>The database service runs raval.exe and PostgreSQL from the program folder: when neither its own SID nor a
     /// group every service is in may read and run them (an administrator narrowed the folder's permissions), it gets

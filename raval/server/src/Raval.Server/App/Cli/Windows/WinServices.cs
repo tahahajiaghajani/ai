@@ -423,18 +423,29 @@ internal static class WinServices
     }
 }
 
-/// <summary>An event source of the Application log: RavalDB's events show their text through PostgreSQL's message file
-/// (pgevent.dll: event 0 is "%1"), so they need no message DLL of their own.</summary>
+/// <summary>An event source of the Application log. RavalDB writes its text as event 0, so any message file whose event 0
+/// is "%1" shows it: Windows' own (<see cref="SystemMessageFile"/>, the .NET Framework's, which every event ID maps to
+/// "%1"), or else PostgreSQL's pgevent.dll. Not a file of the program folder when that can be avoided: whatever shows the
+/// events (Event Viewer, a monitoring agent, Get-WinEvent) keeps the message file loaded, and an upgrade or an
+/// uninstallation could then not replace or remove it.</summary>
 [SupportedOSPlatform("windows")]
 internal static class WinEventLog
 {
     private const string Key = @"SYSTEM\CurrentControlSet\Services\EventLog\Application";
 
+    /// <summary>The .NET Framework 4's generic message file, part of every supported Windows (written unexpanded).</summary>
+    public const string SystemMessageFile = @"%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll";
+
+    /// <summary>The message file to register: <see cref="SystemMessageFile"/> when it is there, else the first of
+    /// <paramref name="fallbacks"/> that exists (null: none).</summary>
+    public static string? MessageFile(params string[] fallbacks) =>
+        File.Exists(Environment.ExpandEnvironmentVariables(SystemMessageFile)) ? SystemMessageFile : fallbacks.FirstOrDefault(File.Exists);
+
     public static void Register(string source, string? messageFile, InstallLog log)
     {
-        if (messageFile is null || !File.Exists(messageFile))
+        if (messageFile is null || !File.Exists(Environment.ExpandEnvironmentVariables(messageFile)))
         {
-            log.Info($"no PostgreSQL message file (pgevent.dll): events of {source} show with Windows' \"description cannot be found\" note");
+            log.Info($"no event message file (EventLogMessages.dll or pgevent.dll): events of {source} show with Windows' \"description cannot be found\" note");
             return;
         }
         try

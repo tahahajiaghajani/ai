@@ -126,7 +126,10 @@ Type: filesandordirs; Name: "{app}\llama\vulkan"; Check: not WizardIsComponentSe
 
 [Files]
 ; raval.exe (self-contained .NET), wwwroot, pgsql (PostgreSQL 17 + pgvector), licenses, edition.json, VERSION
-Source: "{#DistDir}\core\*"; DestDir: "{app}"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#DistDir}\core\*"; DestDir: "{app}"; Excludes: "\pgsql\lib\pgevent.dll"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+; PostgreSQL's event message file: whatever shows events that use it (Event Viewer, a monitoring agent, Get-WinEvent)
+; keeps it loaded, so a locked copy is replaced (or removed) when Windows restarts instead of failing the installation
+Source: "{#DistDir}\core\pgsql\lib\pgevent.dll"; DestDir: "{app}\pgsql\lib"; Components: core; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
 Source: "{#DistDir}\llama\cpu\*"; DestDir: "{app}\llama\cpu"; Components: ai\cpu; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#DistDir}\llama\vulkan\*"; DestDir: "{app}\llama\vulkan"; Components: ai\gpu; Flags: ignoreversion recursesubdirs createallsubdirs
 
