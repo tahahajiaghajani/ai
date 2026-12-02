@@ -154,3 +154,170 @@ public class DirectorySettingsGuardTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
     }
 }
+
+/// <summary>
+/// An administrator whose own account comes from the directory is among the people its mappings concern: like a
+/// membership, unit or profile change of their own, a mapping they add or remove (group, department, default unit) may
+/// bring or take nothing on any securable beyond what they already hold there — business rights included — and who the
+/// directory is (which decides their own account's groups, unit and profile) is not theirs to change. For local
+/// administrators only global rights count, as before.
+/// </summary>
+public class DirectoryMappingSelfTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    private async Task<JsonObject> Form(HttpClient c) => (await c.GetJson("/api/admin/settings/directory")).AsObject();
+
+    private static JsonObject Mapping(string directoryGroup, string groupId) => new() { ["directoryGroup"] = directoryGroup, ["groupId"] = groupId };
+
+    [DbFact]
+    public async Task ADirectoryAdministratorMapsNothingThatGivesThemselvesBusinessRights()
+    {
+        await app.User("ds_sys", admin: true);
+        var sys = await app.Login("ds_sys");
+        var dirSecId = await app.User("ds_dir_sec", levels: [BuiltinLevels.SecurityAdmin]);
+        var dirSec = await app.Login("ds_dir_sec");
+        // their account is a directory account of the credit department (signed in already; directory accounts keep no
+        // local password, and the department is the one their last sign-in recorded)
+        await app.Db.Exec("""update iam.users set source = 'ldap', password_hash = null, external_id = @ext, attributes = '{"department":"اعتبارات"}' where id = @dirSecId""",
+            new { dirSecId, ext = Guid.NewGuid().ToString() });
+        await app.User("ds_local_sec", levels: [BuiltinLevels.SecurityAdmin]);
+        var localSec = await app.Login("ds_local_sec");
+
+        var ws = Guid.Parse((await sys.PostJson("/api/workspaces", new { key = "ds-loans", name = "اعتبارات (دایرکتوری)" })).Str("id"));
+        var wsSecurable = await app.Db.Scalar<Guid>("select securable_id from core.workspaces where id = @ws", new { ws });
+        async Task Grant(string type, string id, Guid level, string effect = "allow") =>
+            await sys.PostJson($"/api/securables/{wsSecurable}/permissions", new { principalType = type, principalId = id, permissionLevelId = level, effect });
+        var managers = (await sys.PostJson("/api/admin/groups", new { name = "مدیران اعتبارات (دایرکتوری)" })).Str("id");
+        await Grant("group", managers, BuiltinLevels.FullControl.Id);
+        var staff = (await sys.PostJson("/api/admin/groups", new { name = "کارکنان (دایرکتوری)" })).Str("id");
+        var credit = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "ادارهٔ اعتبارات (دایرکتوری)" })).Str("id");
+        await Grant("org_unit", credit, BuiltinLevels.Design.Id);
+        var plain = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "ادارهٔ عمومی (دایرکتوری)" })).Str("id");
+
+        var form = await Form(sys);
+        form["enabled"] = true;
+        form["host"] = "dc1.bank.local";
+        form["bindDn"] = app.Ldap.ServiceDn;
+        form["bindPassword"] = app.Ldap.ServicePassword;
+        form["baseDn"] = "DC=bank,DC=local";
+        form["mapDepartments"] = true;
+        form["groupMappings"] = new JsonArray();
+        form["unitMappings"] = new JsonArray();
+        form["defaultUnitId"] = null;
+        Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+
+        // the reported way: a directory group mapped onto a group with full control of a workspace, which the sync
+        // then hands to the administrator's own account
+        form = await Form(dirSec);
+        form["groupMappings"] = new JsonArray { Mapping("Loan Officers", managers) };
+        var refused = await dirSec.Send(HttpMethod.Put, "/api/admin/settings/directory", form);
+        Assert.Equal(403, refused.Status);
+        Assert.Contains("اعتبارات (دایرکتوری)", refused.Body.Str("title"));
+        Assert.Empty((await app.Get<SettingsService>().Get<DirectorySettings>()).GroupMappings);
+        // a group that carries nothing they lack is theirs to map
+        form["groupMappings"] = new JsonArray { Mapping("Loan Officers", staff) };
+        Assert.Equal(200, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+
+        // their department places them in a unit: not one with rights they lack, by a mapping or as the default unit
+        form = await Form(dirSec);
+        form["unitMappings"] = new JsonArray { new JsonObject { ["department"] = "اعتبارات", ["orgUnitId"] = credit } };
+        Assert.Equal(403, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        // other departments are other people's (only global rights count for them)
+        form["unitMappings"] = new JsonArray { new JsonObject { ["department"] = "خزانه", ["orgUnitId"] = credit } };
+        Assert.Equal(200, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form = await Form(dirSec);
+        form["defaultUnitId"] = credit; // their department maps to nothing: the default unit is theirs
+        Assert.Equal(403, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form["defaultUnitId"] = plain;
+        Assert.Equal(200, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        // without its mapping a department lands in the unit with its name
+        var named = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "اعتبارات" })).Str("id");
+        await Grant("org_unit", named, BuiltinLevels.Design.Id);
+        form = await Form(sys);
+        form["unitMappings"]!.AsArray().Add(new JsonObject { ["department"] = "اعتبارات", ["orgUnitId"] = plain });
+        Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form = await Form(dirSec);
+        form["unitMappings"] = new JsonArray { new JsonObject { ["department"] = "خزانه", ["orgUnitId"] = credit } };
+        Assert.Equal(403, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+
+        // nor do they remove a mapping that keeps a deny on them
+        await Grant("user", dirSecId.ToString(), BuiltinLevels.ReadLevel.Id);
+        var noExportGroup = (await sys.PostJson("/api/admin/groups", new { name = "بدون خروجی (دایرکتوری)" })).Str("id");
+        var noExport = (await sys.PostJson("/api/permission-levels", new { code = "ds_no_export", name = "منع خروجی (دایرکتوری)", permissions = new[] { "export" } })).Str("id");
+        await Grant("group", noExportGroup, Guid.Parse(noExport), effect: "deny");
+        form = await Form(sys);
+        form["groupMappings"] = new JsonArray { Mapping("Loan Officers", staff), Mapping("Domain Users", noExportGroup) };
+        Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        // the sync made them a member, as it makes everyone in «Domain Users»
+        await app.Db.Exec("insert into iam.group_members (group_id, user_id, source) values (@g::uuid, @dirSecId, 'ldap')", new { g = noExportGroup, dirSecId });
+        app.Get<AccessService>().InvalidatePrincipals();
+        form = await Form(dirSec);
+        form["groupMappings"] = new JsonArray { Mapping("Loan Officers", staff) };
+        Assert.Equal(403, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        Assert.Equal(2, (await app.Get<SettingsService>().Get<DirectorySettings>()).GroupMappings.Count);
+
+        // who the directory is decides their own account's groups, unit and profile: not theirs to change
+        form = await Form(dirSec);
+        form["host"] = "dc2.bank.local";
+        Assert.Equal(403, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form = await Form(dirSec);
+        form["attributes"]!["department"] = "physicalDeliveryOfficeName";
+        Assert.Equal(403, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        // the rest of the section stays theirs
+        form = await Form(dirSec);
+        form["syncIntervalMinutes"] = 90;
+        Assert.Equal(200, await dirSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+
+        // a local security administrator manages other people's memberships: only global rights count for them
+        form = await Form(localSec);
+        form["groupMappings"]!.AsArray().Add(Mapping("Loan Managers", managers));
+        form["unitMappings"] = new JsonArray { new JsonObject { ["department"] = "اعتبارات", ["orgUnitId"] = credit } };
+        Assert.Equal(200, await localSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form = await Form(localSec);
+        form["host"] = "dc2.bank.local";
+        Assert.Equal(200, await localSec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        Assert.Equal("dc2.bank.local", (await app.Get<SettingsService>().Get<DirectorySettings>()).Host);
+    }
+
+    [DbFact]
+    public async Task UnitNamesThatTheDirectoryMatchesCountAsTheirOwnUnit()
+    {
+        await app.User("dn_sys", admin: true);
+        var sys = await app.Login("dn_sys");
+        var orgAdminId = await app.User("dn_org", levels: [BuiltinLevels.SecurityAdmin]);
+        var orgAdmin = await app.Login("dn_org");
+        // a directory account of the security department (as the last sign-in recorded it)
+        await app.Db.Exec("""update iam.users set source = 'ldap', password_hash = null, external_id = @ext, attributes = '{"department":"حراست"}' where id = @orgAdminId""",
+            new { orgAdminId, ext = Guid.NewGuid().ToString() });
+        var form = await Form(sys);
+        form["enabled"] = true;
+        form["host"] = "dc1.bank.local";
+        form["mapDepartments"] = true; // a department lands in the unit with the same name or code
+        form["unitMappings"] = new JsonArray();
+        form["defaultUnitId"] = null;
+        Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+
+        var ws = Guid.Parse((await sys.PostJson("/api/workspaces", new { key = "dn-treasury", name = "خزانه (دایرکتوری)" })).Str("id"));
+        var wsSecurable = await app.Db.Scalar<Guid>("select securable_id from core.workspaces where id = @ws", new { ws });
+        var vault = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "خزانه‌داری (دایرکتوری)", kind = "department" })).Str("id");
+        await sys.PostJson($"/api/securables/{wsSecurable}/permissions", new { principalType = "org_unit", principalId = vault, permissionLevelId = BuiltinLevels.FullControl.Id, includeDescendants = true });
+
+        // renaming a unit with full control after their own department puts them in it at the next sign-in
+        Assert.Equal(403, await orgAdmin.Status(HttpMethod.Put, $"/api/admin/org/units/{vault}", new { name = "حراست", kind = "department" }));
+        Assert.Equal(200, await orgAdmin.Status(HttpMethod.Put, $"/api/admin/org/units/{vault}", new { name = "خزانه‌داری مرکزی (دایرکتوری)", kind = "department" }));
+        // so does a new unit of that name under it (it holds what its parent grants "with sub-units")
+        Assert.Equal(403, await orgAdmin.Status(HttpMethod.Post, "/api/admin/org/units", new { parentId = vault, name = "حراست", kind = "team" }));
+        Assert.Equal(200, await orgAdmin.Status(HttpMethod.Post, "/api/admin/org/units", new { parentId = vault, name = "صندوق", kind = "team" }));
+        Assert.Equal(200, await orgAdmin.Status(HttpMethod.Post, "/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "حراست", kind = "department" }));
+
+        // while departments are not matched by name they would be once someone switches it on
+        form = await Form(sys);
+        form["mapDepartments"] = false;
+        Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        Assert.Equal(403, await orgAdmin.Status(HttpMethod.Put, $"/api/admin/org/units/{vault}", new { name = "حراست", kind = "department" }));
+        // a department with a mapping goes where the mapping says: names decide nothing for it
+        form = await Form(sys);
+        form["unitMappings"] = new JsonArray { new JsonObject { ["department"] = "حراست", ["orgUnitId"] = Seeder.RootOrgUnit } };
+        Assert.Equal(200, await sys.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        Assert.Equal(200, await orgAdmin.Status(HttpMethod.Put, $"/api/admin/org/units/{vault}", new { name = "حراست", kind = "department" }));
+    }
+}

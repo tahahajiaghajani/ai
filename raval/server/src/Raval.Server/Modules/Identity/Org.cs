@@ -8,6 +8,8 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
+using Raval.Core.Settings;
+using Raval.Modules.Identity.Directory;
 
 namespace Raval.Modules.Identity;
 
@@ -23,9 +25,43 @@ public sealed record HolderUpdateInput(DateTime? ValidTo, string? Note);
 /// path is kept by the database (trigger) so moves re-point the whole subtree; every structural change clears the
 /// access engine's principal cache because org-unit and role grants follow it.
 /// </summary>
-public sealed class OrgService(Db db, AccessService access, AuditService audit, SodService sod)
+public sealed class OrgService(Db db, AccessService access, AuditService audit, SodService sod, SettingsService settings)
 {
     public static readonly string[] Kinds = ["organization", "region", "branch", "department", "team"];
+
+    /// <summary>
+    /// With departments matched to units by name (<see cref="DirectorySettings.MapDepartments"/>, no explicit mapping),
+    /// a unit's name or code decides who the directory places in it: a directory account whose department matches
+    /// lands there at the next sign-in or sync. When the acting administrator's own account comes from the directory and
+    /// a new or renamed unit starts or stops matching their department, the change moves them (or will, once departments
+    /// are matched: switching that on is not theirs to do), so like any change of their own unit
+    /// (<see cref="AdminGuard.DemandGrantable(AccessService, UserContext, IReadOnlyCollection{AccessService.Carried}, bool, CancellationToken)"/>)
+    /// it may bring or take nothing beyond what they already hold: the unit's rights, and the default unit's when they
+    /// would fall there.
+    /// </summary>
+    private async Task DemandDepartmentMatchGrantable(UserContext who, Guid? unitId, Guid[] parentPath, (string Name, string? Code)? before,
+        (string Name, string? Code) after, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User is not { IsSystemAdmin: false } me) return;
+        var department = await db.Scalar<string?>("select attributes->>'department' from iam.users where id = @id and source = 'ldap' and deleted_at is null",
+            new { id = me.Id }, ct);
+        if (string.IsNullOrWhiteSpace(department)) return;
+        var s = await settings.Get<DirectorySettings>(ct);
+        var key = PersianText.Normalize(department);
+        if (DirectoryService.MappingOf(s, department) is not null) return;
+        bool Matches((string Name, string? Code)? u) => u is { } x && (PersianText.Normalize(x.Name) == key || x.Code == department);
+        var was = Matches(before);
+        if (was == Matches(after)) return;
+        var carried = unitId is { } id
+            ? await access.CarriedBy("org_unit", id, everywhere: true, ct)
+            : await access.CarriedToSubUnits(parentPath, everywhere: true, ct); // a new unit holds what its parents grant "with sub-units"
+        if (was && s.DefaultUnitId is { } fallback) carried.AddRange(await access.CarriedBy("org_unit", fallback, everywhere: true, ct));
+        try { await access.DemandGrantable(who, carried, self: true, ct); }
+        catch (ApiException e) when (e.Status == 403)
+        {
+            throw ApiException.Forbidden($"دایرکتوری کاربران اداره «{department}» را در واحد هم‌نام می‌گذارد و حساب شما هم از دایرکتوری می‌آید؛ " + e.Message);
+        }
+    }
 
     private sealed class UnitRow
     {
@@ -82,6 +118,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (input.ParentId is null) errors["parentId"] = ["واحد والد را انتخاب کنید."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         var parent = await Unit(input.ParentId!.Value, ct);
+        await DemandDepartmentMatchGrantable(who, null, parent.Path, null, (name, code), ct);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
@@ -100,6 +137,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         var cur = await Unit(id, ct);
         var errors = Validate(input, out var name, out var code, out var kind);
         if (errors.Count > 0) throw ApiException.Validation(errors);
+        await DemandDepartmentMatchGrantable(who, id, cur.Path, (cur.Name, cur.Code), (name, code), ct);
         await db.Tx(async (c, tx) =>
         {
             await CheckUnitRefs(c, tx, id, code, input.ManagerId, ct);

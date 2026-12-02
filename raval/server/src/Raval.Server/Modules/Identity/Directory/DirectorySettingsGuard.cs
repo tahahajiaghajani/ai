@@ -17,7 +17,11 @@ namespace Raval.Modules.Identity.Directory;
 /// Like adding a member on the group page, an administrator who is not a system administrator may neither add nor
 /// remove a mapping whose group or unit carries global rights they do not hold, nor change who the directory is
 /// (server, account, search bases, filters, attribute names, domain) while it vouches for accounts, groups or units
-/// with such rights. Mapping targets must exist (groups: local ones, as the sync requires).
+/// with such rights. An administrator whose own account comes from the directory is among the people every mapping
+/// concerns (the directory, not Raval, says which groups and department they have): like their own membership, unit
+/// or profile change, a mapping they add or remove brings or takes nothing on any securable beyond what they already
+/// hold there, and who the directory is — which decides their own account — is not theirs to change. Mapping targets
+/// must exist (groups: local ones, as the sync requires).
 /// </summary>
 public sealed class DirectorySettingsGuard(SettingsService settings, AccessService access, PrincipalDirectory directory, Db db) : ISettingsSaveGuard
 {
@@ -30,16 +34,55 @@ public sealed class DirectorySettingsGuard(SettingsService settings, AccessServi
         await ValidateTargets(incoming, ct);
         if (who.IsSystem || who.User?.IsSystemAdmin == true) return;
         var current = await settings.Get<DirectorySettings>(ct);
+        var identityChanged = IdentityChanged(current, incoming);
+        // an administrator whose own account comes from the directory: their department as their last sign-in recorded it
+        var account = await db.One<(bool Ldap, string? Department, Guid? OrgUnitId)>(
+            "select source = 'ldap', attributes->>'department', org_unit_id from iam.users where id = @id and deleted_at is null", new { id = who.Require().Id }, ct);
+        if (account.Ldap && identityChanged)
+            throw ApiException.Forbidden("حساب شما از همین دایرکتوری می‌آید؛ سرور، حساب سرویس، مسیرها، فیلترها و نام ویژگی‌های آن گروه‌ها، واحد و مشخصات " +
+                                         "خودتان را هم تعیین می‌کند و تغییرشان با مدیر سامانه یا مدیری با حساب محلی است.");
+        Task<Guid?> Place(DirectorySettings s, string? department, bool? mapDepartments = null) =>
+            DirectoryService.Placement(s, department, d => db.Scalar<Guid?>(DirectoryService.UnitNamedSql, new { department = d }, ct), mapDepartments);
 
-        var carried = Perm.None;
-        foreach (var g in Changed(Groups(current), Groups(incoming))) carried |= await access.GlobalCarriedBy("group", g, ct);
-        foreach (var u in Changed(Units(current), Units(incoming))) carried |= await access.GlobalCarriedBy("org_unit", u, ct);
+        // for everyone: the global rights of the groups and units of added and removed mappings and of the default unit,
+        // and of the units the departments named in a mapping are placed in before and after (a department whose mapping
+        // goes falls back on the unit with its name, or on the default unit)
+        var groups = Changed(Groups(current), Groups(incoming));
+        var units = Changed(Units(current), Units(incoming));
         if (current.DefaultUnitId != incoming.DefaultUnitId)
-            foreach (var u in new[] { current.DefaultUnitId, incoming.DefaultUnitId })
-                if (u is { } unit) carried |= await access.GlobalCarriedBy("org_unit", unit, ct);
-        await access.DemandGrantable(who, carried, ct);
+            units.UnionWith(new[] { current.DefaultUnitId, incoming.DefaultUnitId }.Where(u => u is not null).Select(u => u!.Value));
+        var departments = current.UnitMappings.Concat(incoming.UnitMappings).Where(m => !string.IsNullOrWhiteSpace(m.Department))
+            .GroupBy(m => PersianText.Normalize(m.Department)).Select(g => g.First().Department.Trim());
+        foreach (var d in departments)
+        {
+            var (before, after) = (await Place(current, d), await Place(incoming, d));
+            if (before != after) units.UnionWith(new[] { before, after }.Where(u => u is not null).Select(u => u!.Value));
+        }
+        var global = Perm.None;
+        foreach (var g in groups) global |= await access.GlobalCarriedBy("group", g, ct);
+        foreach (var u in units) global |= await access.GlobalCarriedBy("org_unit", u, ct);
+        await access.DemandGrantable(who, global, ct);
 
-        if (!IdentityChanged(current, incoming)) return;
+        if (account.Ldap)
+        {
+            // for themselves, on every securable: which directory groups they are in is the directory's to say, so every
+            // group mapping added or removed may be theirs; their department places them in a unit (where it would, even
+            // while departments are not mapped: switching that on is not theirs to do)
+            var carried = new List<AccessService.Carried>();
+            foreach (var g in groups) carried.AddRange(await access.CarriedBy("group", g, everywhere: true, ct));
+            var mineBefore = await Place(current, account.Department, mapDepartments: true) ?? account.OrgUnitId;
+            var mineAfter = await Place(incoming, account.Department, mapDepartments: true) ?? account.OrgUnitId;
+            if (mineBefore != mineAfter)
+                foreach (var u in new[] { mineBefore, mineAfter })
+                    if (u is { } unit) carried.AddRange(await access.CarriedBy("org_unit", unit, everywhere: true, ct));
+            try { await access.DemandGrantable(who, carried, self: true, ct); }
+            catch (ApiException e) when (e.Status == 403)
+            {
+                throw ApiException.Forbidden("حساب شما از همین دایرکتوری می‌آید و نگاشت‌های آن شما را هم در بر می‌گیرد؛ " + e.Message);
+            }
+        }
+
+        if (!identityChanged) return;
         var mine = await access.Global(who, ct);
         if ((await Vouched(current, incoming, mine, ct) & ~mine) != Perm.None)
             throw ApiException.Forbidden("این دایرکتوری حساب‌ها، گروه‌ها یا واحدهایی با دسترسی‌های سامانه‌ای بیشتر از شما را پوشش می‌دهد؛ " +

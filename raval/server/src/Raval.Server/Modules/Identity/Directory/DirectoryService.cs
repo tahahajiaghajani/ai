@@ -241,21 +241,34 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
     public enum UpsertKind { Created, Updated, Unchanged, Skipped }
     public sealed record UpsertResult(Guid? Id, UpsertKind Kind, string? Problem = null);
 
-    private async Task<Guid?> UnitFor(NpgsqlConnection c, NpgsqlTransaction tx, string? department, DirectorySettings s, CancellationToken ct)
+    /// <summary>The unit with the department's name or code (the shallowest one), for departments without a mapping.</summary>
+    internal const string UnitNamedSql = """
+        select id from iam.org_units where deleted_at is null and (core.fa_normalize(name) = core.fa_normalize(@department) or code = @department)
+        order by cardinality(path) limit 1
+        """;
+
+    /// <summary>The explicit mapping of a department (compared as Persian text), if any.</summary>
+    internal static DirectoryUnitMapping? MappingOf(DirectorySettings s, string department) =>
+        s.UnitMappings.FirstOrDefault(m => PersianText.Normalize(m.Department) == PersianText.Normalize(department));
+
+    /// <summary>
+    /// The unit a directory account with <paramref name="department"/> is placed in: its mapping, else the unit with that
+    /// name or code, else the default unit; null when departments are not mapped (the account keeps its unit), unless
+    /// <paramref name="mapDepartments"/> asks where they would be. <paramref name="unitNamed"/> runs <see cref="UnitNamedSql"/>.
+    /// </summary>
+    internal static async Task<Guid?> Placement(DirectorySettings s, string? department, Func<string, Task<Guid?>> unitNamed, bool? mapDepartments = null)
     {
-        if (!s.MapDepartments) return null;
+        if (!(mapDepartments ?? s.MapDepartments)) return null;
         if (department is not null)
         {
-            var mapped = s.UnitMappings.FirstOrDefault(m => PersianText.Normalize(m.Department) == PersianText.Normalize(department));
-            if (mapped is not null) return mapped.OrgUnitId;
-            var byName = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
-                select id from iam.org_units where deleted_at is null and (core.fa_normalize(name) = core.fa_normalize(@department) or code = @department)
-                order by cardinality(path) limit 1
-                """, new { department }, ct));
-            if (byName is not null) return byName;
+            if (MappingOf(s, department) is { } mapped) return mapped.OrgUnitId;
+            if (await unitNamed(department) is { } byName) return byName;
         }
         return s.DefaultUnitId;
     }
+
+    private Task<Guid?> UnitFor(NpgsqlConnection c, NpgsqlTransaction tx, string? department, DirectorySettings s, CancellationToken ct) =>
+        Placement(s, department, d => c.ExecuteScalarAsync<Guid?>(tx.Cmd(UnitNamedSql, new { department = d }, ct)));
 
     /// <summary>Creates or refreshes the account of a directory entry (a local account with the same name is left alone).</summary>
     public async Task<UpsertResult> Upsert(LdapEntry entry, DirectorySettings s, CancellationToken ct)
