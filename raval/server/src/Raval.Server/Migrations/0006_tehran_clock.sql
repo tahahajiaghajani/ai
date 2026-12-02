@@ -10,9 +10,9 @@ language sql immutable parallel safe as $$
        + make_interval(mins => round(extract(epoch from (ts at time zone 'Asia/Tehran') - (ts at time zone 'UTC')) / 60)::int)
 $$;
 
--- Jalali parts of a timestamp in Tehran time (the one clock above)
+-- Jalali parts of a timestamp in Tehran time (the one clock above; "offset 0" reads it once, not once per part)
 create or replace function core.jalali_parts(ts timestamptz, out jy int, out jm int, out jd int)
 language sql stable parallel safe as $$
   select (core.g2j(extract(year from l)::int, extract(month from l)::int, extract(day from l)::int)).*
-  from (select core.tehran_time(ts) as l) x
+  from (select core.tehran_time(ts) as l offset 0) x
 $$;
