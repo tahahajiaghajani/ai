@@ -2,6 +2,7 @@
 // Errors are thrown as ApiError with the server's Persian message (problem+json "title"), or networkError when the
 // request gets no answer.
 
+import type { UploadProps } from "antd";
 import { faNum } from "@/lib/persian";
 
 /** The message of an error answer without a Persian title (a proxy's page, an empty body): Persian, Persian digits. */
@@ -28,7 +29,8 @@ export class ApiError extends Error {
 /**
  * The error of a failed answer, from its parsed body: the server's problem+json (Persian title, code, field errors), or
  * for any other body (a proxy's page, nothing) statusMessage. Every request path builds its errors here — api.*,
- * streamSse and the hand-made ones (a model upload over XMLHttpRequest, a report's Excel download).
+ * streamSse, an AntD Upload's (uploadRequest) and the hand-made ones (a model upload over XMLHttpRequest, a report's
+ * Excel download).
  */
 export function apiError(status: number, data?: unknown): ApiError {
   const p = data && typeof data === "object" ? (data as Record<string, any>) : {};
@@ -115,6 +117,46 @@ export interface UploadedFile {
   size: number;
   contentType: string;
   scanStatus?: string;
+}
+
+type UploadRequestOption = Parameters<NonNullable<UploadProps["customRequest"]>>[0];
+
+/**
+ * The request of an AntD Upload with an `action` (theme.ts gives it to every Upload of the app): the multipart request
+ * rc-upload sends — the field `name`, `data`, `headers`, progress — plus the CSRF header, failing with apiError or
+ * networkError. rc-upload's own request fails with «cannot post /api/… 422'» (and keeps a proxy's HTML page as the
+ * answer), which the upload list shows as the failed file's tooltip; now the list shows the Persian text of the page's
+ * message. The answer of a success is passed on as rc-upload passes it (JSON, else the text).
+ */
+export function uploadRequest({ action, method, filename, file, data, headers, withCredentials, onProgress, onSuccess, onError }: UploadRequestOption) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(data ?? {})) {
+    if (Array.isArray(value)) value.forEach((v) => form.append(`${key}[]`, v));
+    else form.append(key, value as string | Blob);
+  }
+  if (file instanceof Blob) form.append(filename ?? "file", file, (file as File).name);
+  else form.append(filename ?? "file", file);
+  const xhr = new XMLHttpRequest();
+  xhr.upload.onprogress = (e) => {
+    if (e.total > 0) onProgress?.({ percent: (e.loaded / e.total) * 100 });
+  };
+  xhr.onload = () => {
+    let body: unknown = xhr.responseText;
+    try {
+      body = body ? JSON.parse(body as string) : undefined;
+    } catch {
+      /* not JSON: a success keeps the text, a failure is named by its status */
+    }
+    if (xhr.status >= 200 && xhr.status < 300) onSuccess?.(body, xhr);
+    else onError?.(apiError(xhr.status, body), body && typeof body === "object" ? body : undefined);
+  };
+  xhr.onerror = () => onError?.(networkError());
+  xhr.open(method ?? "POST", action, true);
+  if (withCredentials) xhr.withCredentials = true;
+  xhr.setRequestHeader("X-Raval-Request", "1");
+  for (const [name, value] of Object.entries(headers ?? {})) if (value != null) xhr.setRequestHeader(name, value);
+  xhr.send(form);
+  return { abort: () => xhr.abort() };
 }
 
 export interface Paged<T> {
