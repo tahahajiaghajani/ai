@@ -84,9 +84,11 @@ describe("commentAction", () => {
     const conflict = vi.fn(() => reply(409, { status: 409, code: "version_changed", title: "نسخهٔ تازه‌ای ثبت شده است." }));
     vi.stubGlobal("fetch", conflict);
     const refreshed = vi.fn();
+    // the second dialog renders in its own root, later than a fixed pause on a slow machine: wait for its own button
+    // (the first dialog's may still be in the document while it closes)
+    const before = new Set(document.querySelectorAll(".ant-modal-confirm .ant-btn-primary"));
     commentAction("تأیید و انتشار سند", "/documents/d1/approve", refreshed, { versionId: "v2" });
-    await tick();
-    document.querySelectorAll<HTMLButtonElement>(".ant-modal-confirm .ant-btn-primary").forEach((b) => b.click());
+    (await until(() => [...document.querySelectorAll<HTMLButtonElement>(".ant-modal-confirm .ant-btn-primary")].find((b) => !before.has(b)))).click();
     await until(() => refreshed.mock.calls.length > 0);
     expect(rejections).toEqual([]);
   });
