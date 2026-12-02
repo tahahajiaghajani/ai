@@ -172,9 +172,10 @@ public sealed class Scope
     /// <summary>
     /// The rows whose sensitive values the person reads, when that is decided row by row (form datasets: a record with
     /// permissions of its own follows its own ACL for «دیدن داده‌های حساس», as the records list masks it): SQL over the
-    /// dataset's rows, or null when <see cref="ViewSensitive"/> holds for every row. With <see cref="ViewSensitive"/> only
-    /// these rows take part where sensitive values decide a report (filters, groups, time ranges, aggregates) and the others
-    /// are listed masked; without it, masked columns show these rows' values.
+    /// dataset's rows, or null when <see cref="ViewSensitive"/> holds for every row the person reads. With
+    /// <see cref="ViewSensitive"/> only these rows take part where sensitive values decide a report (filters, groups, sorts,
+    /// time ranges, aggregates) and the others are listed masked; without it, masked columns show these rows' values. Values
+    /// shown keep their type (QueryCompiler selects the masks apart).
     /// </summary>
     public string? SensitiveRows { get; init; }
     /// <summary>Fields sensitive in some version of the form (the current one or an older one): their values are sensitive on

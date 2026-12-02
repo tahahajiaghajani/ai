@@ -427,10 +427,12 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         {
             Dataset = dataset, Measures = [new() { Agg = "count" }], Filters = JsonNode.Parse("""{"field":"nationalCode","op":"eq","value":"0076543210"}"""),
         }))).Status);
-        var amounts = (await fx.Run(S.Clerk2, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "balance" }] }))
-            .Rows.ToDictionary(r => r["d0"]!.ToString(), r => r["d1Label"]!.ToString());
+        var balances = await fx.Run(S.Clerk2, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "balance" }] });
+        var amounts = balances.Rows.ToDictionary(r => r["d0"]!.ToString(), r => r["d1Label"]!.ToString());
         Assert.Equal("۵۰۰۰۰۰۰۰", amounts["AC-3"]);
         Assert.Equal("••••••", amounts["AC-1"]);
+        // the value they read is a number, as anywhere else
+        Assert.Equal(("number", 50_000_000m), (balances.Columns[1].Type, N(balances.Rows.Single(r => r["d0"]!.ToString() == "AC-3")["d1"])));
     }
 
     private static JsonObject CodeSchema(string mask) => JsonNode.Parse($$"""
@@ -497,6 +499,62 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
             Dataset = FormDatasets.KeyOf("rpt-guarantor"), Dimensions = [new() { Field = "number" }, new() { Field = "guarantor" }, new() { Field = "branchRef" }],
         })).Rows.Single();
         Assert.Equal(("••••••", "••••••"), (row["d1Label"]!.ToString(), row["d2Label"]!.ToString()));
+    }
+
+    private static readonly JsonObject BalanceSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"currency","key":"balance","label":"مانده","sensitive":true},
+          {"type":"datetime","key":"openedAt","label":"زمان افتتاح","sensitive":true}
+        ]}
+        """)!.AsObject();
+
+    private static JsonObject Opened(string name, decimal balance, string openedAt) => new() { ["name"] = name, ["balance"] = balance, ["openedAt"] = openedAt };
+
+    [DbFact]
+    public async Task ARecordWithheldFromAnOfficerLeavesTheRestOfTheirListingAsItWas()
+    {
+        // an officer with «دیدن داده‌های حساس» on the form lists accounts, and the two largest balances
+        var officer = await fx.App.CreateUser("rpt_officer_list");
+        var (form, _) = await NewForm("rpt-balances", BalanceSchema, null, (officer, BuiltinLevels.FullControl.Id, null), (S.Manager, BuiltinLevels.FullControl.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, Opened("الف", 100_000_000, "2025-03-01T10:30:00Z"), "B-1");
+        await Record(form, S.Manager, S.UnitTehran, Opened("ج", 50_000_000, "2025-04-01T08:00:00Z"), "B-3");
+        Fresh();
+        var dataset = FormDatasets.KeyOf("rpt-balances");
+        var top = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "balance" }], Sort = [new() { By = "balance", Dir = "desc" }], Limit = 2,
+        };
+        var listing = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "balance" }, new() { Field = "openedAt" }] };
+        static string Json(object o) => System.Text.Json.JsonSerializer.Serialize(o);
+        var before = await fx.Run(officer, listing);
+        Assert.Equal(["B-1", "B-3"], (await fx.Run(officer, top)).Rows.Select(r => r["d0"]!.ToString()));
+
+        // a record they cannot see (its own permissions name only the manager) changes nothing of it
+        var hidden = await Record(form, S.Manager, S.UnitTehran, Opened("د", 700_000_000, "2025-05-01T09:00:00Z"), "B-4");
+        await OwnPermissions(form, hidden, (S.Manager, BuiltinLevels.FullControl.Id));
+        Assert.Equal(["B-1", "B-3"], (await fx.Run(officer, top)).Rows.Select(r => r["d0"]!.ToString()));
+        var unchanged = await fx.Run(officer, listing);
+        Assert.Equal(Json(before.Rows), Json(unchanged.Rows));
+        Assert.Equal(before.Columns.Select(c => (c.Type, c.Masked)), unchanged.Columns.Select(c => (c.Type, c.Masked)));
+
+        // one they read without the right (its own permissions let them only read it) is listed masked, and takes no part in a
+        // listing ordered by the balance, as in the records list; the other rows keep their values, types, times and order
+        var vip = await Record(form, S.Manager, S.UnitTehran, Opened("ب", 900_000_000, "2025-02-01T07:00:00Z"), "B-2");
+        await OwnPermissions(form, vip, (officer, BuiltinLevels.ReadLevel.Id));
+        var client = await fx.Client("rpt_officer_list");
+        var listed = await client.PostJson($"/api/forms/{form}/records/query", new { status = "submitted", sort = "balance:desc", pageSize = 2 });
+        Assert.Equal(["B-1", "B-3"], listed["items"]!.AsArray().Select(i => i!["number"]!.ToString()));
+        Assert.Equal(["B-1", "B-3"], (await fx.Run(officer, top)).Rows.Select(r => r["d0"]!.ToString()));
+        var after = await fx.Run(officer, listing);
+        var rows = after.Rows.ToDictionary(r => r["d0"]!.ToString());
+        Assert.Equal(["B-1", "B-2", "B-3"], rows.Keys.Order());
+        Assert.Equal(("••••••", "••••••"), (rows["B-2"]["d1Label"]!.ToString(), rows["B-2"]["d2Label"]!.ToString()));
+        Assert.Equal(Json(before.Rows), Json(after.Rows.Where(r => r["d0"]!.ToString() != "B-2")));
+        Assert.Equal(100_000_000m, N(rows["B-1"]["d1"]));
+        Assert.Equal(before.Columns.Select(c => (c.Type, c.Format)), after.Columns.Select(c => (c.Type, c.Format)));
+        Assert.DoesNotContain("900000000", Json(after.Rows));
+        Assert.DoesNotContain("2025-02-01", Json(after.Rows));
     }
 
     [DbFact]

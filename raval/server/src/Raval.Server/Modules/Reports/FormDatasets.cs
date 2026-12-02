@@ -290,13 +290,13 @@ public static class FormDatasets
         if (eff.Has(Perm.AddItems)) inherit.Add($"({own})");
         var parts = new List<string>();
         if (inherit.Count > 0) parts.Add($"({RecordInherits} and ({string.Join(" or ", inherit)}))");
-        var acls = await UniqueAcls(sc, form, ct);
-        if (await UniqueRecords(sc, acls, compiler, ps, ct) is { } unique) parts.Add(unique);
+        var (unique, readAcls) = await UniqueRecords(sc, await UniqueAcls(sc, form, ct), compiler, ps, ct);
+        if (unique is not null) parts.Add(unique);
         ps.Merge(dp);
         if (parts.Count == 0) return Scope.Hidden;
         var canSensitive = eff.Has(Perm.ViewSensitive);
         var (reading, secret) = await Versions(sc, form, schema, canSensitive, ct);
-        var sensitiveRows = await SensitiveRows(sc, acls, canSensitive, ps, ct);
+        var sensitiveRows = await SensitiveRows(sc, readAcls, canSensitive, ps, ct);
         return new Scope
         {
             Predicate = $"{basePredicate} and ({string.Join(" or ", parts)})",
@@ -392,7 +392,9 @@ public static class FormDatasets
     /// The records whose sensitive values the person reads, when the records' own permissions decide it (RecordSecurity: a
     /// record with permissions of its own is masked by its own ACL, and the records list filters, sorts and groups on sensitive
     /// values only over the records it shows them on): with «دیدن داده‌های حساس» on the form, every record but those whose own
-    /// ACL withholds it; without, only those whose own ACL grants it. Null when that is every record or none.
+    /// ACL withholds it; without, only those whose own ACL grants it. Null when that is every record or none of those the
+    /// person reads (<paramref name="acls"/>: the ACLs of the records with permissions of their own that they read; the
+    /// records they cannot see are no part of their reports).
     /// </summary>
     private static async Task<string?> SensitiveRows(ScopeContext sc, List<Guid> acls, bool canSensitive, SqlParams ps, CancellationToken ct)
     {
@@ -413,16 +415,17 @@ public static class FormDatasets
             """, new { form = form.Id }, ct)).ToList();
 
     /// <summary>Records of the form with unique permissions the person reads: per ACL, all of its records or those its
-    /// row filters allow (RecordSecurity.UniquePart); null when none.</summary>
-    private static async Task<string?> UniqueRecords(ScopeContext sc, List<Guid> acls, ConditionSql compiler, SqlParams ps, CancellationToken ct)
+    /// row filters allow (RecordSecurity.UniquePart) — null when none — and the ACLs they read records of.</summary>
+    private static async Task<(string? Sql, List<Guid> Acls)> UniqueRecords(ScopeContext sc, List<Guid> acls, ConditionSql compiler, SqlParams ps, CancellationToken ct)
     {
-        if (acls.Count == 0) return null;
+        var readable = new List<Guid>();
+        if (acls.Count == 0) return (null, readable);
         string decided;
         if (acls.Count > MaxUniqueAcls)
         {
-            var readable = (await sc.ViewAcls(ct)).Intersect(acls).ToArray();
-            if (readable.Length == 0) return null;
-            decided = $"rs.acl_id = any({ps.Add(readable)})";
+            readable.AddRange((await sc.ViewAcls(ct)).Intersect(acls));
+            if (readable.Count == 0) return (null, readable);
+            decided = $"rs.acl_id = any({ps.Add(readable.ToArray())})";
         }
         else
         {
@@ -432,14 +435,15 @@ public static class FormDatasets
             {
                 var rows = await sc.Rows(acl, Perm.ViewItems, ct);
                 if (!rows.Allowed) continue;
+                readable.Add(acl);
                 if (rows.All) { all.Add(acl); continue; }
                 filtered.Add($"(rs.acl_id = {ps.Add(acl)} and ({string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)))}))");
             }
             if (all.Count > 0) filtered.Insert(0, $"rs.acl_id = any({ps.Add(all.ToArray())})");
-            if (filtered.Count == 0) return null;
+            if (filtered.Count == 0) return (null, readable);
             decided = string.Join(" or ", filtered);
         }
-        return $"(r.securable_id is not null and exists (select 1 from iam.securables rs where rs.id = r.securable_id and not rs.inherits and ({decided})))";
+        return ($"(r.securable_id is not null and exists (select 1 from iam.securables rs where rs.id = r.securable_id and not rs.inherits and ({decided})))", readable);
     }
 
     public static Task<IEnumerable<FormRow>> Load(Raval.Core.Data.Db db, CancellationToken ct) => db.Query<FormRow>("""
