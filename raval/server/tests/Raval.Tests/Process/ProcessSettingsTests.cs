@@ -107,6 +107,72 @@ public class ProcessSettingsTests(ProcessTestApp app) : IClassFixture<ProcessTes
     }
 
     [Fact]
+    public void OneEntryLetsServiceTasksAndWebhooksReachAnIpv6Address()
+    {
+        // the two used to compare different forms of the host (the webhooks fd00::1, the service tasks [fd00::1]), and
+        // the API took only the bracketed one: no entry let a webhook reach an IPv6 address
+        foreach (var entry in new[] { "[fd00::1]", "fd00::1", "[FD00:0::1]" })
+        {
+            Assert.Empty(HostErrors(entry));
+            var s = new ProcessSettings { ConnectorAllowedHosts = [entry] };
+            Assert.Null(ExternalConnectors.CheckUrl("http://[fd00::1]:8080/esb", s));
+            Assert.Null(WebhookSender.CheckUrl("http://[fd00::1]/hooks", s.ConnectorAllowedHosts));
+            Assert.NotNull(ExternalConnectors.CheckUrl("http://[fd00::2]/esb", s));
+            Assert.NotNull(WebhookSender.CheckUrl("http://[fd00::2]/hooks", s.ConnectorAllowedHosts));
+        }
+        // a refusal names the host as the list writes it
+        Assert.Contains("«[fd00::2]»", WebhookSender.CheckUrl("http://[fd00::2]/hooks", ["[fd00::1]"]));
+        Assert.Contains("«[fd00::2]»", ExternalConnectors.CheckUrl("http://[fd00::2]/esb", new ProcessSettings { ConnectorAllowedHosts = ["[fd00::1]"] }));
+        // as web/src/modules/admin/hosts.test.ts tells them
+        Assert.Equal("[fd00::1]", ProcessSettingsRules.NormalizeHost(" FD00::1 "));
+        Assert.Empty(HostErrors("[::ffff:10.0.0.1]"));
+        foreach (var bad in new[] { "[1:2:3]", "[fd00::1%eth0]", "[fd00::g]", "1:2:3", "[fd00::1" }) Assert.Single(HostErrors(bad)); // no IPv6 address
+    }
+
+    [Fact]
+    public void ANameMatchesInItsPersianAndItsPunycodeForm()
+    {
+        foreach (var entry in new[] { "بانک.ایران", "xn--mgbb5gwr.xn--mgba3a4f16a", "*.ایران", "*.xn--mgba3a4f16a" })
+        {
+            Assert.Empty(HostErrors(entry));
+            foreach (var url in new[] { "https://بانک.ایران/hooks", "https://xn--mgbb5gwr.xn--mgba3a4f16a/hooks" })
+            {
+                Assert.Null(WebhookSender.CheckUrl(url, [entry]));
+                Assert.Null(ExternalConnectors.CheckUrl(url, new ProcessSettings { ConnectorAllowedHosts = [entry] }));
+            }
+        }
+        Assert.NotNull(WebhookSender.CheckUrl("https://بانک.ایران/hooks", ["بانک.ir"]));
+    }
+
+    [DbFact]
+    public async Task AnIpv6EntryTheApiTakesLetsAWebhookThrough()
+    {
+        var name = "psv6_" + Guid.NewGuid().ToString("N")[..6];
+        await app.CreateUser(name, admin: true);
+        var admin = await app.Login(name);
+        var webhooks = app.Services.GetRequiredService<WebhookSender>();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var body = (await admin.GetJson("/api/admin/settings/process")).AsObject();
+        try
+        {
+            foreach (var entry in new[] { "fd00::1", "[fd00::1]" })
+            {
+                body["connectorAllowedHosts"] = new JsonArray(entry);
+                var saved = await admin.PutAsJsonAsync("/api/admin/settings/process", body);
+                Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+                settings.Invalidate();
+                Assert.Null(WebhookSender.CheckUrl("http://[fd00::1]/hooks", await webhooks.AllowedHosts(default)));
+                Assert.Null(ExternalConnectors.CheckUrl("http://[fd00::1]/esb", await settings.Get<ProcessSettings>()));
+            }
+        }
+        finally
+        {
+            body["connectorAllowedHosts"] = new JsonArray();
+            await admin.PutJson("/api/admin/settings/process", body);
+        }
+    }
+
+    [Fact]
     public void ANullAllowListIsAnEmptyOne()
     {
         // a JSON null (an API client, or a section stored before the API checked it) is the list left out: empty, not a

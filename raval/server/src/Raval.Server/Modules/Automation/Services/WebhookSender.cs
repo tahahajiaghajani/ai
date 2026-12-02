@@ -26,7 +26,8 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
         "host", "content-length", "content-type", "transfer-encoding", "connection", "x-raval-signature", "x-raval-delivery", "x-raval-event",
     };
 
-    /// <summary>Why this URL may not be called (null: allowed). Same host matching as the connectors: exact or *.domain.</summary>
+    /// <summary>Why this URL may not be called (null: allowed). The connectors' host matching (ProcessSettingsRules.Allows):
+    /// exact or *.domain.</summary>
     public static string? CheckUrl(string? url, IReadOnlyList<string> allowedHosts)
     {
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https"))
@@ -34,15 +35,8 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
         if (!string.IsNullOrEmpty(u.UserInfo)) return "نام کاربری و گذرواژه در نشانی پذیرفته نیست؛ از سرآیند محرمانه استفاده کنید.";
         if (allowedHosts.Count == 0)
             return "هیچ میزبانی برای فراخوانی بیرونی مجاز نشده است؛ مدیر یکپارچه‌سازی باید میزبان را در تنظیمات فرایندها به فهرست مجاز بیفزاید.";
-        var host = u.IdnHost.ToLowerInvariant();
-        foreach (var raw in allowedHosts)
-        {
-            var allowed = raw.Trim().ToLowerInvariant();
-            if (allowed.Length == 0) continue;
-            if (allowed.StartsWith("*.") && (host.EndsWith(allowed[1..], StringComparison.Ordinal) || host == allowed[2..])) return null;
-            if (host == allowed) return null;
-        }
-        return $"میزبان «{host}» در فهرست میزبان‌های مجاز تنظیمات فرایندها نیست.";
+        if (ProcessSettingsRules.Allows(allowedHosts, u)) return null;
+        return $"میزبان «{ProcessSettingsRules.HostOf(u)}» در فهرست میزبان‌های مجاز تنظیمات فرایندها نیست.";
     }
 
     public async Task<IReadOnlyList<string>> AllowedHosts(CancellationToken ct) => (await settings.Get<ProcessSettings>(ct)).ConnectorAllowedHosts;

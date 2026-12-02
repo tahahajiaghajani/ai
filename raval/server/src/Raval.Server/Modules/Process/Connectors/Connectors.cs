@@ -248,13 +248,8 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https")) return $"نشانی «{url}» معتبر نیست (فقط http و https).";
         if (s.ConnectorAllowedHosts.Count == 0) return null;
-        var host = u.Host.ToLowerInvariant();
-        foreach (var allowed in s.ConnectorAllowedHosts.Select(a => a.Trim().ToLowerInvariant()))
-        {
-            if (allowed.StartsWith("*.") && (host.EndsWith(allowed[1..]) || host == allowed[2..])) return null;
-            if (host == allowed) return null;
-        }
-        return $"فراخوانی «{host}» در تنظیمات فرایندها مجاز نشده است.";
+        if (ProcessSettingsRules.Allows(s.ConnectorAllowedHosts, u)) return null;
+        return $"فراخوانی «{ProcessSettingsRules.HostOf(u)}» در تنظیمات فرایندها مجاز نشده است.";
     }
 
     // ------------------------------------------------------------------------------------------ SOAP
