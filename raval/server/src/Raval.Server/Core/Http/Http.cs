@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Primitives;
 using Npgsql;
+using Raval.Core.Data;
 
 namespace Raval.Core.Http;
 
@@ -106,6 +107,9 @@ public static class ErrorHandling
                 else if (status == 503)
                     ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
                         .LogWarning("unavailable [{TraceId}] {Path}: {Message}", ctx.TraceIdentifier, ctx.Request.Path, ex.Message);
+                else if (ex is PostgresException pg)
+                    ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
+                        .LogWarning("database refused [{TraceId}] {Method} {Path}: {SqlState} {Message}", ctx.TraceIdentifier, ctx.Request.Method, ctx.Request.Path, pg.SqlState, pg.MessageText);
                 // Clear() drops what the failing endpoint set for its own answer (a file name, a frame policy for a
                 // preview) and every other header with it: the security headers go back on, as the defaults, and the
                 // HSTS policy the request already had stays
@@ -135,7 +139,13 @@ public static class ErrorHandling
         PostgresException { SqlState: "23503" } => (409, "in_use", "این مورد به داده‌های دیگری وابسته است.", null, null),
         PostgresException { SqlState: "40001" or "40P01" } => (409, "retry", "تداخل هم‌زمانی؛ دوباره تلاش کنید.", null, null),
         PostgresException { SqlState: "57014" } => (503, "db_timeout", "پایگاه داده دیر پاسخ داد؛ کمی بعد دوباره تلاش کنید.", null, null),
-        NpgsqlException => (503, "db_unavailable", "پایگاه داده در دسترس نیست؛ کمی بعد دوباره تلاش کنید.", null, null),
+        // only a busy or unreachable database is "unavailable" (with Retry-After): a request the database refuses for its
+        // content is refused again on every try
+        NpgsqlException n when DbErrors.Transient(n) => (503, "db_unavailable", "پایگاه داده در دسترس نیست؛ کمی بعد دوباره تلاش کنید.", null, null),
+        // a value the database cannot store (a NUL character, a text or number too large, a date that does not exist)
+        PostgresException p when p.SqlState.StartsWith("22", StringComparison.Ordinal) => (400, "bad_value", "یکی از مقدارهای ارسالی را پایگاه داده نمی‌پذیرد.", null, null),
+        // another rule of the data (a check, a required value, an exclusion): the change does not fit the data as it is
+        PostgresException p when p.SqlState.StartsWith("23", StringComparison.Ordinal) => (409, "constraint", "این تغییر با قاعده‌های داده‌ها سازگار نیست.", null, null),
         _ => (500, "server_error", "خطای داخلی سرور. با پشتیبانی تماس بگیرید.", null, null),
     };
 }
