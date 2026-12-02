@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { usersExportUrl } from "./usersExport";
+import { IMPORT_MAX_MB, importFileProblem, usersExportUrl } from "./usersExport";
 
 describe("usersExportUrl", () => {
   it("leaves empty filters out", () => {
@@ -13,5 +13,19 @@ describe("usersExportUrl", () => {
     expect(url.searchParams.get("status")).toBe("disabled");
     expect(url.searchParams.get("orgUnitId")).toBe("u-1");
     expect(url.searchParams.get("subtree")).toBe("true");
+  });
+});
+
+describe("importFileProblem", () => {
+  const fa = (n: number) => `«${n}»`;
+
+  it("accepts spreadsheets and CSV files within the limit", () => {
+    expect(importFileProblem({ name: "users.XLSX", size: 1024 }, fa)).toBeNull();
+    expect(importFileProblem({ name: "کاربران.csv", size: IMPORT_MAX_MB * 1024 * 1024 }, fa)).toBeNull();
+  });
+
+  it("refuses other files and files over the limit, as the server does", () => {
+    expect(importFileProblem({ name: "users.xls", size: 10 }, fa)).toContain("xlsx");
+    expect(importFileProblem({ name: "users.csv", size: IMPORT_MAX_MB * 1024 * 1024 + 1 }, fa)).toBe(`حجم فایل ورود حداکثر «${IMPORT_MAX_MB}» مگابایت است.`);
   });
 });

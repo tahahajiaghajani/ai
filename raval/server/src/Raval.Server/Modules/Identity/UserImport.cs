@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json.Nodes;
 using ClosedXML.Excel;
@@ -45,6 +46,14 @@ public sealed record ImportCommitInput(List<ImportRowInput>? Rows, string? Mode,
 public sealed class UserImportService(Db db, AccessService access, AuditService audit, SettingsService settings, SodService sod)
 {
     public const int MaxRows = 20_000;
+    /// <summary>Columns an import file may have (a dozen known ones plus attributes).</summary>
+    public const int MaxColumns = 500;
+    /// <summary>Size of an import file: the row limit fits easily; larger files are refused before they are read.</summary>
+    public const int MaxFileMb = 30;
+    /// <summary>Unpacked size of an xlsx (its XML parts): a few-KB zip can otherwise unpack to gigabytes.</summary>
+    private const long MaxXlsxUnpacked = 200L * 1024 * 1024;
+    /// <summary>The import's commit body (the previewed rows as JSON), well above what a <see cref="MaxFileMb"/> file gives.</summary>
+    public const long MaxCommitBytes = 64L * 1024 * 1024;
 
     private static readonly (string Key, string Header, string[] Aliases)[] Columns =
     [
@@ -65,11 +74,19 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     private static string HeaderKey(string h) => PersianText.Normalize(h).Replace(" ", "").Replace("_", "").Replace("-", "").Trim();
 
     // ------------------------------------------------------------------------------------------ parsing
-    public static List<ImportRowInput> Parse(Stream file, string fileName)
+    /// <summary>The file's header row and its non-empty rows (each with its row number in the file), at most one past <see cref="MaxRows"/>.</summary>
+    private sealed record Table(string?[]? Headers, List<(int Row, string?[] Cells)> Rows);
+
+    public static ApiException FileTooLarge() => ApiException.BadRequest($"حجم فایل ورود حداکثر {PersianText.FormatNumber(MaxFileMb)} مگابایت است.");
+
+    private static ApiException TooManyColumns() =>
+        ApiException.BadRequest($"فایل بیش از {PersianText.FormatNumber(MaxColumns)} ستون دارد؛ فقط ستون‌های لازم را نگه دارید.");
+
+    public static List<ImportRowInput> Parse(Stream file, string fileName, CancellationToken ct = default)
     {
-        var table = fileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) ? ReadXlsx(file) : ReadCsv(file);
-        if (table.Count == 0) throw ApiException.BadRequest("فایل خالی است.");
-        var headers = table[0];
+        if (file.CanSeek && file.Length - file.Position > MaxFileMb * 1024L * 1024L) throw FileTooLarge();
+        var table = fileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) ? ReadXlsx(file, ct) : ReadCsv(file, ct);
+        if (table.Headers is not { } headers) throw ApiException.BadRequest("فایل خالی است.");
         var map = new Dictionary<int, string>();
         var attrs = new Dictionary<int, string>();
         for (var i = 0; i < headers.Length; i++)
@@ -85,19 +102,17 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             if (col.Key is not null && !map.ContainsValue(col.Key)) map[i] = col.Key;
         }
         if (!map.ContainsValue("username")) throw ApiException.BadRequest("ستون «نام کاربری» (username) در سطر اول فایل پیدا نشد.");
-        if (table.Count - 1 > MaxRows) throw ApiException.BadRequest($"حداکثر {PersianText.ToPersianDigits(MaxRows.ToString())} سطر در هر بار.");
+        if (table.Rows.Count > MaxRows) throw ApiException.BadRequest($"حداکثر {PersianText.FormatNumber(MaxRows)} سطر در هر بار.");
         var rows = new List<ImportRowInput>();
-        for (var r = 1; r < table.Count; r++)
+        foreach (var (row, cells) in table.Rows)
         {
-            var cells = table[r];
-            if (cells.All(string.IsNullOrWhiteSpace)) continue;
             string? Get(string key) => map.FirstOrDefault(x => x.Value == key) is { Value: not null } m && m.Key < cells.Length ? IdentityText.Trim(cells[m.Key]) : null;
             JsonObject? a = null;
             foreach (var (i, name) in attrs)
                 if (i < cells.Length && IdentityText.Trim(cells[i]) is { } v) (a ??= [])[name] = v;
             rows.Add(new ImportRowInput
             {
-                Row = r + 1, Username = Get("username"), DisplayName = Get("displayName"), Email = Get("email"), Mobile = Get("mobile"),
+                Row = row, Username = Get("username"), DisplayName = Get("displayName"), Email = Get("email"), Mobile = Get("mobile"),
                 NationalCode = Get("nationalCode"), EmployeeNo = Get("employeeNo"), Title = Get("title"), OrgUnit = Get("orgUnit"),
                 Manager = Get("manager"), Groups = Get("groups"), Status = Get("status"), Password = Get("password"), Attributes = a,
             });
@@ -105,58 +120,167 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         return rows;
     }
 
-    private static List<string?[]> ReadXlsx(Stream file)
+    /// <summary>The headers without the empty ones at the end; more than <see cref="MaxColumns"/> are refused.</summary>
+    private static string?[] Headers(IReadOnlyList<string?> names)
     {
-        using var wb = new XLWorkbook(file);
-        var ws = wb.Worksheets.First();
-        var used = ws.RangeUsed();
-        if (used is null) return [];
-        var lastCol = used.LastColumn().ColumnNumber();
-        var list = new List<string?[]>();
-        foreach (var row in ws.RowsUsed())
-        {
-            var cells = new string?[lastCol];
-            for (var c = 1; c <= lastCol; c++)
-            {
-                var cell = row.Cell(c);
-                cells[c - 1] = cell.IsEmpty() ? null : cell.DataType == XLDataType.Number ? cell.GetDouble().ToString("0.##########", System.Globalization.CultureInfo.InvariantCulture) : cell.GetFormattedString();
-            }
-            list.Add(cells);
-        }
-        return list;
+        var n = names.Count;
+        while (n > 0 && string.IsNullOrWhiteSpace(names[n - 1])) n--;
+        if (n > MaxColumns) throw TooManyColumns();
+        return [.. names.Take(n)];
     }
 
-    private static List<string?[]> ReadCsv(Stream file)
+    /// <summary>
+    /// The first sheet: its first used row as headers, then the used rows (empty ones skipped) up to one past the row
+    /// limit. Only cells that exist are read, so a sparse sheet (a cell in the last row or column) costs no more than
+    /// its cells; the unpacked size is checked before the workbook is opened, and a formula gives the value Excel saved
+    /// with it (the file's formulas are never calculated here).
+    /// </summary>
+    private static Table ReadXlsx(Stream file, CancellationToken ct)
     {
-        using var reader = new StreamReader(file, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        var text = reader.ReadToEnd();
-        var firstLine = text.Split('\n')[0];
-        var delimiter = new[] { ',', ';', '\t' }.OrderByDescending(d => firstLine.Count(ch => ch == d)).First();
-        var rows = new List<string?[]>();
-        var row = new List<string?>();
-        var field = new StringBuilder();
-        var quoted = false;
-        for (var i = 0; i < text.Length; i++)
+        if (!file.CanSeek)
         {
-            var ch = text[i];
+            // a zip is read from its end: keep a copy, but never more than the size limit
+            var copy = new MemoryStream();
+            var chunk = new byte[81920];
+            int n;
+            while ((n = file.Read(chunk)) > 0)
+            {
+                if (copy.Length + n > MaxFileMb * 1024L * 1024L) throw FileTooLarge();
+                copy.Write(chunk, 0, n);
+            }
+            copy.Position = 0;
+            file = copy;
+        }
+        try
+        {
+            using var zip = new ZipArchive(file, ZipArchiveMode.Read, leaveOpen: true);
+            long unpacked = 0;
+            foreach (var e in zip.Entries)
+                if ((unpacked += e.Length) > MaxXlsxUnpacked) throw ApiException.BadRequest("فایل اکسل برای ورود بیش از حد بزرگ است.");
+        }
+        catch (InvalidDataException) { throw ApiException.BadRequest("فایل اکسل خوانده نشد."); }
+        file.Position = 0;
+        using var wb = new XLWorkbook(file);
+        var ws = wb.Worksheets.First();
+        string?[]? headers = null;
+        var rows = new List<(int, string?[])>();
+        foreach (var r in ws.RowsUsed(XLCellsUsedOptions.AllContents))
+        {
+            ct.ThrowIfCancellationRequested();
+            var cells = r.CellsUsed(XLCellsUsedOptions.AllContents);
+            if (headers is null)
+            {
+                var used = cells.ToList();
+                var last = used.Count == 0 ? 0 : used.Max(c => c.Address.ColumnNumber);
+                if (last > MaxColumns * 4) throw TooManyColumns(); // a header cell far out (the names in between would all be empty)
+                var names = new string?[last];
+                foreach (var c in used) names[c.Address.ColumnNumber - 1] = CellText(c);
+                headers = Headers(names);
+                continue;
+            }
+            var row = new string?[headers.Length];
+            var any = false;
+            foreach (var c in cells)
+            {
+                var col = c.Address.ColumnNumber;
+                if (col > headers.Length) continue;
+                row[col - 1] = CellText(c);
+                any |= !string.IsNullOrWhiteSpace(row[col - 1]);
+            }
+            if (!any) continue;
+            rows.Add((r.RowNumber(), row));
+            if (rows.Count > MaxRows) break;
+        }
+        return new Table(headers, rows);
+    }
+
+    private static string? CellText(IXLCell cell)
+    {
+        var value = cell.HasFormula ? cell.CachedValue : cell.Value;
+        if (value.IsBlank) return null;
+        return value.IsNumber
+            ? value.GetNumber().ToString("0.##########", System.Globalization.CultureInfo.InvariantCulture)
+            : cell.HasFormula ? value.ToString(System.Globalization.CultureInfo.InvariantCulture) : cell.GetFormattedString();
+    }
+
+    /// <summary>Reads characters from the first line already taken out of the reader, then from the reader; never more
+    /// characters than the size limit has bytes (a stream of unknown length cannot grow one field without end).</summary>
+    private sealed class CharSource(string head, TextReader rest)
+    {
+        private int _i;
+        private long _read;
+        public int Read()
+        {
+            var c = _i < head.Length ? head[_i++] : rest.Read();
+            if (c >= 0 && ++_read > MaxFileMb * 1024L * 1024L) throw FileTooLarge();
+            return c;
+        }
+        public int Peek() => _i < head.Length ? head[_i] : rest.Peek();
+    }
+
+    /// <summary>
+    /// CSV (comma, semicolon or tab, as the first line suggests; UTF-8 or a byte order mark's encoding; quoted fields may
+    /// hold delimiters and line breaks; CRLF, LF or CR between records), read as a stream: fields past any sensible
+    /// header are dropped as they are read, empty records are skipped, and reading stops one row past the row limit.
+    /// </summary>
+    private static Table ReadCsv(Stream file, CancellationToken ct)
+    {
+        using var reader = new StreamReader(file, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 64 * 1024, leaveOpen: true);
+        var head = new StringBuilder();
+        int ch;
+        while (head.Length < 1 << 20 && (ch = reader.Read()) >= 0)
+        {
+            head.Append((char)ch);
+            if (ch is '\n' or '\r') break;
+        }
+        var firstLine = head.ToString();
+        var delimiter = new[] { ',', ';', '\t' }.OrderByDescending(d => firstLine.Count(c => c == d)).First();
+        var source = new CharSource(firstLine, reader);
+
+        string?[]? headers = null;
+        var rows = new List<(int, string?[])>();
+        var field = new StringBuilder();
+        var record = new List<string?>();
+        var quoted = false;
+        var number = 0;
+        // ends the current record; false once the row limit is passed (nothing more is read)
+        bool Take()
+        {
+            record.Add(field.ToString());
+            field.Clear();
+            number++;
+            if (headers is null) headers = Headers(record);
+            else if (record.Any(x => !string.IsNullOrWhiteSpace(x)))
+                rows.Add((number, [.. record.Take(headers.Length)]));
+            record.Clear();
+            if (number % 1024 == 0) ct.ThrowIfCancellationRequested();
+            return rows.Count <= MaxRows;
+        }
+        while ((ch = source.Read()) >= 0)
+        {
+            var c = (char)ch;
             if (quoted)
             {
-                if (ch == '"' && i + 1 < text.Length && text[i + 1] == '"') { field.Append('"'); i++; }
-                else if (ch == '"') quoted = false;
-                else field.Append(ch);
+                if (c == '"' && source.Peek() == '"') { field.Append('"'); source.Read(); }
+                else if (c == '"') quoted = false;
+                else field.Append(c);
             }
-            else if (ch == '"' && field.Length == 0) quoted = true;
-            else if (ch == delimiter) { row.Add(field.ToString()); field.Clear(); }
-            else if (ch == '\n' || ch == '\r')
+            else if (c == '"' && field.Length == 0) quoted = true;
+            else if (c == delimiter)
             {
-                if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
-                row.Add(field.ToString()); field.Clear();
-                rows.Add([.. row]); row.Clear();
+                // a field past any sensible header row is never mapped: dropped as it is read
+                if (record.Count <= MaxColumns) record.Add(field.ToString());
+                field.Clear();
             }
-            else field.Append(ch);
+            else if (c is '\n' or '\r')
+            {
+                if (c == '\r' && source.Peek() == '\n') source.Read();
+                if (!Take()) break;
+            }
+            else field.Append(c);
         }
-        if (field.Length > 0 || row.Count > 0) { row.Add(field.ToString()); rows.Add([.. row]); }
-        return rows;
+        if (field.Length > 0 || record.Count > 0) Take();
+        return new Table(headers, rows);
     }
 
     // ------------------------------------------------------------------------------------------ validation
@@ -648,21 +772,26 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             var file = form.Files.FirstOrDefault() ?? throw ApiException.BadRequest("فایل ارسال نشده است.");
             if (!file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) && !file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
                 throw ApiException.BadRequest("فقط فایل اکسل (.xlsx) یا CSV پذیرفته می‌شود.");
+            if (file.Length > MaxFileMb * 1024L * 1024L) throw FileTooLarge();
             await using var s = file.OpenReadStream();
             var buffer = new MemoryStream();
             await s.CopyToAsync(buffer, ct);
             buffer.Position = 0;
             List<ImportRowInput> rows;
-            try { rows = Parse(buffer, file.FileName); }
-            catch (ApiException) { throw; }
-            catch (Exception) { throw ApiException.BadRequest("فایل خوانده نشد؛ قالب آن را بررسی کنید."); }
+            try { rows = Parse(buffer, file.FileName, ct); }
+            catch (Exception e) when (e is not (ApiException or OperationCanceledException))
+            {
+                throw ApiException.BadRequest("فایل خوانده نشد؛ قالب آن را بررسی کنید.");
+            }
             return Results.Ok(await svc.Preview(who, rows, mode == "upsert" ? "upsert" : "create", ct));
-        }).DisableAntiforgery();
+        }).DisableAntiforgery()
+          // the server stops reading past the file limit (plus the form's own bytes) instead of buffering up to its general upload limit
+          .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxFileMb * 1024L * 1024L + 64 * 1024));
         g.MapPost("/import", async (ImportCommitInput input, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);
             return Results.Ok(await svc.Commit(who, input, ct));
-        });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxCommitBytes));
         g.MapGet("/import/template", async (UserContext who, AccessService access, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);

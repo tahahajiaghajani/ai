@@ -14,3 +14,16 @@ export function usersExportUrl(format: "xlsx" | "csv", filters: { q?: string; st
   }
   return `/api/admin/users/export?${p}`;
 }
+
+/** The import's file limit (UserImportService.MaxFileMb on the server, which refuses larger files anyway). */
+export const IMPORT_MAX_MB = 30;
+
+/**
+ * Why a file cannot go to the users import, before it is uploaded (null when it can): only .xlsx or .csv, at most
+ * IMPORT_MAX_MB megabytes.
+ */
+export function importFileProblem(file: { name: string; size: number }, fa: (n: number) => string): string | null {
+  if (!/\.(xlsx|csv)$/i.test(file.name)) return "فقط فایل اکسل (.xlsx) یا CSV پذیرفته می‌شود.";
+  if (file.size > IMPORT_MAX_MB * 1024 * 1024) return `حجم فایل ورود حداکثر ${fa(IMPORT_MAX_MB)} مگابایت است.`;
+  return null;
+}
