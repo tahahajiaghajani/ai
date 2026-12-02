@@ -1,6 +1,9 @@
 using System.Text.Json.Nodes;
 using Dapper;
 using Raval.Core.Conditions;
+using Raval.Modules.Automation.Services;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -107,6 +110,61 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         Assert.True(ConditionEvaluator.Evaluate(JsonNode.Parse("""{"field":"unit","op":"inMyUnitTree"}"""), k => rows[0][k]?.DeepClone(), ctx));
         Assert.False(ConditionEvaluator.Evaluate(JsonNode.Parse("""{"field":"level","op":"lte","ref":"user.attributes.clearance"}"""), k => rows[3][k]?.DeepClone(), ctx));
         Assert.False(ConditionEvaluator.Evaluate(JsonNode.Parse("""{"field":"level","op":"lte","ref":"user.attributes.clearance"}"""), k => rows[0][k]?.DeepClone(), ctx));
+    }
+
+    /// <summary>
+    /// A grid's rows compared with a whole row ("contains" / "does not contain"): automation's schedules read them in SQL as
+    /// jsonb text ({"price": 1, "title": "x"}, RecordSecurity.FieldSql), its runs in memory as compact JSON
+    /// ({"price":1,"title":"x"}, Persian letters escaped, FormsBridge.ConditionValue). Both compare them as JSON values:
+    /// the same cells with the same values whatever their order, spacing or number form, texts as normalised text.
+    /// </summary>
+    [DbFact]
+    public async Task GridRowsCompareAsJsonValuesInSqlAndInMemory()
+    {
+        var grid = new FieldDef
+        {
+            Type = "grid", Key = "items", Label = "اقلام",
+            Components = [new FieldDef { Type = "text", Key = "title", Label = "شرح" }, new FieldDef { Type = "number", Key = "price", Label = "مبلغ" }],
+        };
+        JsonObject[] records =
+        [
+            new() { ["items"] = JsonNode.Parse("""[{"title":"قلم","price":1},{"title":"دفتر","price":2.5}]""") },
+            new() { ["items"] = JsonNode.Parse("""[{"price":1.0,"title":"قلم"}]""") },             // other order, 1.0
+            new() { ["items"] = JsonNode.Parse("""[{"title":"قلم","price":1,"note":null}]""") },  // one more cell
+            new() { ["items"] = JsonNode.Parse("""[{"title":"قلم","price":"1"}]""") },            // the price as text
+            new() { ["items"] = JsonNode.Parse("""[{"title":"کیف","price":3}]""") },
+            new() { ["items"] = new JsonArray() },
+            new(),
+        ];
+        (string Json, int[] Matches)[] cases =
+        [
+            ("""{"field":"items","op":"contains","value":{"title":"قلم","price":1}}""", [0, 1]),
+            ("""{"field":"items","op":"contains","value":"{\"price\": 1, \"title\": \"قلم\"}"}""", [0, 1]),
+            ("""{"field":"items","op":"ncontains","value":{"price":1,"title":"قلم"}}""", [2, 3, 4, 5, 6]),
+            ("""{"field":"items","op":"contains","value":{"title":"دفتر","price":2.50}}""", [0]),
+            ("""{"field":"items","op":"contains","value":{"title":"كيف","price":3}}""", [4]),   // Arabic kaf and yeh
+            ("""{"field":"items","op":"contains","value":{"title":"قلم","price":"1"}}""", [3]),
+            ("""{"field":"items","op":"contains","value":"قلم"}""", []),                         // a text is not a row
+        ];
+        var (column, kind) = RecordSecurity.FieldSql(grid, "t.data");
+        await using var conn = await db.Db.OpenAsync();
+        foreach (var (json, matches) in cases)
+        {
+            var c = JsonNode.Parse(json);
+            // a run reads the grid as FormsBridge projects it, a schedule as RecordSecurity does
+            var memory = records.Select((r, i) => (r, i))
+                .Where(x => ConditionEvaluator.Evaluate(c, k => k == "items" ? FormsBridge.ConditionValue(grid, x.r["items"]) : null, Ctx)).Select(x => x.i).ToList();
+            var args = new DynamicParameters();
+            var where = new ConditionSql(f => f == "items" ? (column, kind) : null, Ctx, args).Compile(c);
+            args.Add("rows", records.Select(r => r.ToJsonString()).ToArray());
+            var sql = (await conn.QueryAsync<int>($"select (t.i - 1)::int from unnest(@rows::jsonb[]) with ordinality as t(data, i) where {where} order by 1", args)).ToList();
+            Assert.True(matches.SequenceEqual(memory) && matches.SequenceEqual(sql),
+                $"{json}: memory [{string.Join(",", memory)}], SQL [{string.Join(",", sql)}], expected [{string.Join(",", matches)}]");
+        }
+        // rows held as objects (a process variable) compare the same way
+        var variable = JsonNode.Parse("""[{"price":1.0,"title":"قلم"}]""");
+        Assert.True(ConditionEvaluator.Evaluate(JsonNode.Parse(cases[1].Json), k => k == "items" ? variable : null, Ctx));
+        Assert.False(ConditionEvaluator.Evaluate(JsonNode.Parse(cases[5].Json), k => k == "items" ? variable : null, Ctx));
     }
 }
 

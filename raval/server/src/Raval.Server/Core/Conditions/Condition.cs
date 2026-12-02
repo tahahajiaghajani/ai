@@ -19,6 +19,7 @@ namespace Raval.Core.Conditions;
 /// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays.
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
+/// "contains" on an array with a row (an object, or its JSON text — a grid's row) compares rows as JSON values.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -144,10 +145,10 @@ public static class ConditionEvaluator
             case "between":
                 return !IsBlank(left) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
             case "contains":
-                if (left is JsonArray la) return la.Any(x => EqualsLoose(x, right));
+                if (left is JsonArray la) return Holds(la, right);
                 return Norm(left).Contains(Norm(right), StringComparison.Ordinal);
             case "ncontains":
-                if (left is JsonArray la2) return !la2.Any(x => EqualsLoose(x, right));
+                if (left is JsonArray la2) return !Holds(la2, right);
                 return !Norm(left).Contains(Norm(right), StringComparison.Ordinal);
             case "startsWith": return Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
             case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
@@ -219,6 +220,90 @@ public static class ConditionEvaluator
             return x == y;
         return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Whether an array value holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element
+    /// is the same JSON value (<see cref="SameJson"/>): a grid's rows, which SQL reads as jsonb text ({"price": 1}) and
+    /// automation's runs as compact JSON ({"price":1}), match whatever the order of their cells, the spacing or the form of
+    /// their numbers (ConditionSql compares them as jsonb). Other values are held as <see cref="EqualsLoose"/> has it.
+    /// </summary>
+    private static bool Holds(JsonArray elements, JsonNode? value) =>
+        !IsBlank(value) && Row(value) is { } row
+            ? elements.Any(x => Row(x) is { } r && SameJson(r, row))
+            : elements.Any(x => EqualsLoose(x, value));
+
+    /// <summary>
+    /// A grid's row as conditions compare it: a JSON object, given as one or as its JSON text, with its names and texts
+    /// normalised (<see cref="PersianText.Normalize"/> — SQL normalises the text, then reads it as jsonb); null when the value
+    /// is not one. A name given twice keeps its last value, as in jsonb.
+    /// </summary>
+    public static JsonObject? Row(JsonNode? n)
+    {
+        string text;
+        switch (n)
+        {
+            case JsonObject o: text = o.ToJsonString(); break;
+            case JsonValue v when v.GetValueKind() == JsonValueKind.String:
+                text = PersianText.Normalize(v.GetValue<string>());
+                if (!text.AsSpan().TrimStart(" \t\r\n").StartsWith("{")) return null;
+                break;
+            default: return null;
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? (JsonObject?)NormalizedJson(doc.RootElement) : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return null; } // not JSON, or text that is no valid UTF-16
+    }
+
+    private static JsonNode? NormalizedJson(JsonElement e)
+    {
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var o = new JsonObject();
+                foreach (var p in e.EnumerateObject()) o[PersianText.Normalize(p.Name)] = NormalizedJson(p.Value);
+                return o;
+            case JsonValueKind.Array: return new JsonArray(e.EnumerateArray().Select(NormalizedJson).ToArray());
+            case JsonValueKind.String: return JsonValue.Create(PersianText.Normalize(e.GetString()));
+            case JsonValueKind.Number: return JsonValue.Create(e.Clone());
+            case JsonValueKind.True: return JsonValue.Create(true);
+            case JsonValueKind.False: return JsonValue.Create(false);
+            default: return null;
+        }
+    }
+
+    /// <summary>Equality of normalised JSON values as jsonb has it: objects with the same names and equal values, arrays
+    /// element by element, numbers by value (1.0 is 1), texts, booleans and null as they are — no text equals a number.</summary>
+    private static bool SameJson(JsonNode? a, JsonNode? b)
+    {
+        switch (a, b)
+        {
+            case (null, null): return true;
+            case (JsonObject x, JsonObject y):
+                return x.Count == y.Count && x.All(p => y.TryGetPropertyValue(p.Key, out var other) && SameJson(p.Value, other));
+            case (JsonArray x, JsonArray y):
+                return x.Count == y.Count && x.Zip(y).All(t => SameJson(t.First, t.Second));
+            case (JsonValue x, JsonValue y):
+                var kind = x.GetValueKind();
+                if (kind != y.GetValueKind()) return false;
+                return kind switch
+                {
+                    JsonValueKind.String => x.GetValue<string>() == y.GetValue<string>(),
+                    JsonValueKind.Number => SameNumber(x.ToJsonString(), y.ToJsonString()),
+                    _ => true,
+                };
+            default: return false;
+        }
+    }
+
+    private static bool SameNumber(string a, string b) =>
+        decimal.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) && decimal.TryParse(b, NumberStyles.Float, CultureInfo.InvariantCulture, out var y)
+            ? x == y
+            : double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var dx) && double.TryParse(b, NumberStyles.Float, CultureInfo.InvariantCulture, out var dy)
+                ? dx.Equals(dy)
+                : a == b;
 
     private static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
 
@@ -357,6 +442,12 @@ public sealed class ConditionSql
             {
                 string expr = kind switch
                 {
+                    // a row (an object or its JSON text) against elements that are JSON text — a grid's rows: compared as jsonb
+                    // after the normalisation the evaluator applies (ConditionEvaluator.Row), so the order of the cells, the
+                    // spacing and the form of numbers do not matter; elements that are no JSON hold no row
+                    FieldKind.TextArray when !ConditionEvaluator.IsBlank(right) && ConditionEvaluator.Row(right) is { } row =>
+                        $"{P(row.ToJsonString())}::jsonb = any(select case when pg_input_is_valid(e.n, 'jsonb') then e.n::jsonb end " +
+                        $"from (select core.fa_normalize(x) as n from unnest({col}) x) e)",
                     FieldKind.TextArray => $"core.fa_normalize({P(ConditionEvaluator.Str(right))}) = any(select core.fa_normalize(x) from unnest({col}) x)",
                     FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",
                     _ => $"strpos(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0",
