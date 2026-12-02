@@ -110,16 +110,38 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     // Every cached value carries the epoch (and a principal set its person's stripe count) read before the lookup, and a hit
     // must match the current one. Values are stored after the reading transaction commits (Db.AfterCommit), which can be
     // long after the read and after an invalidation: such a late store, or one that slips in between a store's check and
-    // its write, is never served.
-    public void InvalidateAcl() { Interlocked.Increment(ref _aclEpoch); _acls.Clear(); }
+    // its write, is never served. An invalidation made inside the transaction that writes the change (before its commit,
+    // e.g. Securables.Rename) counts again once that transaction committed: a read by someone else in between saw the
+    // state before the change.
+    public void InvalidateAcl()
+    {
+        DropAcls();
+        db.AfterCommit(DropAcls);
+    }
+
     public void InvalidateSecurables()
+    {
+        DropSecurables();
+        db.AfterCommit(DropSecurables);
+    }
+
+    public void InvalidatePrincipals(Guid? userId = null)
+    {
+        DropPrincipals(userId);
+        db.AfterCommit(() => DropPrincipals(userId));
+    }
+
+    private void DropAcls() { Interlocked.Increment(ref _aclEpoch); _acls.Clear(); }
+
+    private void DropSecurables()
     {
         Interlocked.Increment(ref _securableEpoch);
         Interlocked.Increment(ref _aclEpoch);
         _securables.Clear();
         _acls.Clear();
     }
-    public void InvalidatePrincipals(Guid? userId = null)
+
+    private void DropPrincipals(Guid? userId)
     {
         if (userId is { } u)
         {
