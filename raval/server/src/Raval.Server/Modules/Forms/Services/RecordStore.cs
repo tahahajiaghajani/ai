@@ -100,7 +100,8 @@ public sealed class RecordStore(
         var schema = version is { } v && await forms.Version(formId, v, ct) is { } s ? s.Parsed : current;
         var recordSecurable = recordId is { } rid ? await db.Scalar<Guid?>("select securable_id from forms.records where id = @rid", new { rid }, ct) : null;
         var perms = await security.RecordPerms(who, form, recordSecurable, ct);
-        return RecordSecurity.ForReader(data, schema, current, perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, ct), []);
+        // field access of that version and of the current one, as the record page reads a record of an older version
+        return RecordSecurity.ForReader(data, schema, current, perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct), []);
     }
 
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)

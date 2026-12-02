@@ -43,4 +43,34 @@ public class FormReaderContractTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("محرمانه", forAdmin["note"]!.GetValue<string>());
         Assert.Equal("1234", (await records.ForReader(UserContext.System(), formId, null, null, data))["pin"]!.GetValue<string>());
     }
+
+    /// <summary>A task bound to an older version of the form shows its data as the record page shows a record of that
+    /// version: a field a later version hides from the person (or makes sensitive) is left out (or masked) there too.</summary>
+    [DbFact]
+    public async Task WhatALaterVersionHidesOrMasksIsHiddenOrMaskedInDataOfAnOlderVersion()
+    {
+        await app.CreateUser("rdv_admin", admin: true);
+        var userId = await app.CreateUser("rdv_user");
+        var admin = await app.Login("rdv_admin");
+        var ws = await FormsKit.Workspace(admin, "readerv");
+        string Schema(string later) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری"},
+              {"type":"text","key":"account","label":"حساب"{{(later.Length > 0 ? ""","sensitive":true,"mask":"last4" """ : "")}}},
+              {"type":"textarea","key":"note","label":"یادداشت داخلی"{{later}}}
+            ]}
+            """;
+        var formId = await FormsKit.Form(admin, ws, "reader_versions", Schema(""));
+        var rev = (await admin.GetJson($"/api/forms/{formId}"))["draftRev"]!.GetValue<int>();
+        await admin.PutJson($"/api/forms/{formId}", new { schema = JsonNode.Parse(Schema($$""","access":{"hiddenFor":[{"type":"user","id":"{{userId}}","name":"u"}]}""")), rev });
+        await admin.PostJson($"/api/forms/{formId}/publish", new { note = "نسخهٔ دوم" });
+        var records = app.Services.GetRequiredService<IFormRecords>();
+        var data = JsonNode.Parse("""{"customer":"شرکت الف","account":"0101234567895678","note":"محرمانه"}""")!.AsObject();
+        var user = UserContext.For(new SessionUser(userId, "u", "u", null, false, true, false, "t"));
+
+        var forUser = await records.ForReader(user, formId, 1, null, data);
+        Assert.Equal("شرکت الف", forUser["customer"]!.GetValue<string>());
+        Assert.Equal("••••5678", forUser["account"]!.GetValue<string>());
+        Assert.False(forUser.ContainsKey("note"), "a field version 2 hides from the person is shown in data of version 1: " + forUser.ToJsonString());
+    }
 }
