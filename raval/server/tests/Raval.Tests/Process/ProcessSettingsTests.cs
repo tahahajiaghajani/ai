@@ -80,15 +80,16 @@ public class ProcessSettingsTests(ProcessTestApp app) : IClassFixture<ProcessTes
         var settings = app.Services.GetRequiredService<SettingsService>();
         var body = (await admin.GetJson("/api/admin/settings/process")).AsObject();
 
-        body["connectorAllowedHosts"] = new JsonArray("esb.bank.local", "https://partner.ir/api", "a*b.local");
+        body["connectorAllowedHosts"] = new JsonArray("esb.bank.local", "https://partner.ir/api", "a*b.local", "10.0.0.0/8");
         body["livePushLimit"] = -1;
         var refused = await admin.PutAsJsonAsync("/api/admin/settings/process", body);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
         var errors = JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["errors"]!;
         var hosts = errors["connectorAllowedHosts"]!.AsArray().Select(m => m!.GetValue<string>()).ToList();
-        Assert.Equal(2, hosts.Count);
+        Assert.Equal(3, hosts.Count);
         Assert.Contains("https://partner.ir/api", hosts[0]);
         Assert.Contains("a*b.local", hosts[1]);
+        Assert.Contains("بازهٔ نشانی است", hosts[2]);
         Assert.Single(errors["livePushLimit"]!.AsArray());
         settings.Invalidate();
         var stored = await settings.Get<ProcessSettings>();
@@ -127,6 +128,23 @@ public class ProcessSettingsTests(ProcessTestApp app) : IClassFixture<ProcessTes
         Assert.Equal("[fd00::1]", ProcessSettingsRules.NormalizeHost(" FD00::1 "));
         Assert.Empty(HostErrors("[::ffff:10.0.0.1]"));
         foreach (var bad in new[] { "[1:2:3]", "[fd00::1%eth0]", "[fd00::g]", "1:2:3", "[fd00::1" }) Assert.Single(HostErrors(bad)); // no IPv6 address
+    }
+
+    [Fact]
+    public void AnAddressRangeIsRefusedAsOneWithoutAnAddressToWriteInstead()
+    {
+        // administrators type ranges here (the security page's IP allow-list takes them); the matchers take none, and
+        // «10.0.0.0/8 … 10.0.0.0 بنویسید» would allow one unusable address, not the network
+        Assert.Equal("«⁦10.0.0.0/8⁩» بازهٔ نشانی است؛ این فهرست بازه نمی‌پذیرد، میزبان‌ها را یکی‌یکی بنویسید.", Assert.Single(HostErrors("10.0.0.0/8")));
+        foreach (var range in new[] { "10.1.0.0/16", "10/8", "fd00::/8", "[fd00::]/64", " 192.168.1.0/24 " })
+        {
+            var message = Assert.Single(HostErrors(range));
+            Assert.StartsWith($"«⁦{range.Trim()}⁩» بازهٔ نشانی است؛", message);
+            Assert.Equal(range.Trim(), ProcessSettingsRules.NormalizeHost(range)); // the page keeps it whole too (hosts.ts)
+        }
+        // a name with a path is still a pasted URL, and a URL keeps only its host
+        Assert.Contains("esb.bank.local⁩ بنویسید", Assert.Single(HostErrors("esb.bank.local/8")));
+        Assert.Contains("10.0.0.5⁩ بنویسید", Assert.Single(HostErrors("http://10.0.0.5/8")));
     }
 
     [Fact]

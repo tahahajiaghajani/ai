@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isHostPattern, normalizeHost, normalizeHosts } from "./hosts";
+import { hostsError, isAddressRange, isHostPattern, normalizeHost, normalizeHosts } from "./hosts";
 
 describe("allow-list hosts", () => {
   it("keeps the host of a pasted URL, as the server compares it", () => {
@@ -31,5 +31,27 @@ describe("allow-list hosts", () => {
     expect(normalizeHosts(["fd00::1", "[fd00::1]"])).toEqual(["[fd00::1]"]);
     for (const ok of ["[fd00::1]", "fd00::1", "[::ffff:10.0.0.1]"]) expect(isHostPattern(ok)).toBe(true);
     for (const bad of ["[1:2:3]", "[fd00::1%eth0]", "[fd00::g]", "1:2:3"]) expect(isHostPattern(bad)).toBe(false);
+  });
+
+  // ranges are typed here (the security page's IP allow-list takes them): the server matches none, and cutting
+  // «10.0.0.0/8» down to «10.0.0.0» as a path would allow one unusable address instead of the network
+  it("keeps an address range whole and refuses it as a range", () => {
+    for (const range of ["10.0.0.0/8", "10.1.0.0/16", "10/8", "fd00::/8", "[fd00::]/64"]) {
+      expect(normalizeHost(` ${range.toUpperCase()} `)).toBe(range);
+      expect(isAddressRange(range)).toBe(true);
+      expect(isHostPattern(range)).toBe(false);
+    }
+    expect(normalizeHost("esb.bank.local/8")).toBe("esb.bank.local"); // a name with a path is a pasted URL
+    expect(normalizeHost("http://10.0.0.5/8")).toBe("10.0.0.5");
+    expect(isAddressRange("esb.bank.local/8")).toBe(false);
+  });
+
+  it("explain what is wrong with the entries the server would refuse", () => {
+    expect(hostsError(["esb.bank.local", "*.cbi.ir", "[fd00::1]"])).toBeNull();
+    expect(hostsError(["esb.bank.local", "bank..local"])).toBe("«bank..local» نام میزبان نیست؛ مانند esb.bank.local یا ‎*.bank.local بنویسید.");
+    expect(hostsError(["10.0.0.0/8"])).toBe("«10.0.0.0/8» بازهٔ نشانی است؛ این فهرست بازه نمی‌پذیرد، میزبان‌ها را یکی‌یکی بنویسید.");
+    expect(hostsError(["a*b.local", "10.1.0.0/16"])).toBe(
+      "«a*b.local» نام میزبان نیست؛ مانند esb.bank.local یا ‎*.bank.local بنویسید. «10.1.0.0/16» بازهٔ نشانی است؛ این فهرست بازه نمی‌پذیرد، میزبان‌ها را یکی‌یکی بنویسید.",
+    );
   });
 });

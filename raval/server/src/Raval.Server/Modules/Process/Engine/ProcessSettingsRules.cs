@@ -31,21 +31,29 @@ public static partial class ProcessSettingsRules
     }
 
     /// <summary>Why an allow-list entry can never match a host (null: it can), with the host to write instead when the
-    /// entry is a URL or carries a port.</summary>
+    /// entry is a URL or carries a port. An address range («10.0.0.0/8») is refused as one: the matchers take no ranges,
+    /// and its network address alone would allow one unusable address.</summary>
     public static string? HostError(string? entry)
     {
         var text = (entry ?? "").Trim();
         if (IsHostPattern(text.ToLowerInvariant())) return null;
         if (text.Length == 0) return "سطر خالی در فهرست میزبان‌های مجاز است؛ آن را بردارید.";
+        if (IsAddressRange(text)) return $"«{ProcessText.Ltr(text)}» بازهٔ نشانی است؛ این فهرست بازه نمی‌پذیرد، میزبان‌ها را یکی‌یکی بنویسید.";
         var host = NormalizeHost(text);
         return IsHostPattern(host)
             ? $"«{ProcessText.Ltr(text)}» نام میزبان نیست؛ {ProcessText.Ltr(host)} بنویسید."
             : $"«{ProcessText.Ltr(text)}» نام میزبان نیست؛ مانند esb.bank.local یا {ProcessText.Ltr("*.bank.local")} بنویسید.";
     }
 
-    /// <summary>An entry as the matchers see a host (web: normalizeHost): a pasted URL keeps only its host.</summary>
+    /// <summary>Whether an entry is an address range written as address/prefix (web: isAddressRange): an IPv4 address
+    /// (or its first parts) or an IPv6 address, a slash and the prefix length.</summary>
+    public static bool IsAddressRange(string entry) => AddressRange().IsMatch(entry.Trim().ToLowerInvariant());
+
+    /// <summary>An entry as the matchers see a host (web: normalizeHost): a pasted URL keeps only its host; an address
+    /// range stays whole (HostError refuses it as one).</summary>
     public static string NormalizeHost(string raw)
     {
+        if (IsAddressRange(raw)) return raw.Trim().ToLowerInvariant();
         var h = Scheme().Replace(raw.Trim().ToLowerInvariant(), "");
         var end = h.IndexOfAny(['/', '?', '#']);
         if (end >= 0) h = h[..end];                                 // path, query, fragment
@@ -124,4 +132,5 @@ public static partial class ProcessSettingsRules
     [GeneratedRegex("^[a-z][a-z0-9+.-]*://")] private static partial Regex Scheme();
     [GeneratedRegex("^[^@]*@")] private static partial Regex UserInfo();
     [GeneratedRegex(":[0-9]*$")] private static partial Regex Port();
+    [GeneratedRegex(@"^([0-9]{1,3}(\.[0-9]{1,3}){0,3}|\[?[0-9a-f.]*:[0-9a-f:.]*\]?)/[0-9]{1,3}$")] private static partial Regex AddressRange();
 }
