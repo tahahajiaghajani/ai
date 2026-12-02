@@ -288,10 +288,12 @@ public static class ServerHost
 }
 
 /// <summary>Migrations and seed data before the server takes traffic; background services start after it.</summary>
-public sealed class StartupTasks(Db db, AccessService access, ILogger<StartupTasks> log) : IHostedService
+public sealed class StartupTasks(Db db, AccessService access, HardwareProfile profile, ILogger<StartupTasks> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken ct)
     {
+        // the sizing every capacity decision comes from (override: raval.json resources.profile, queue settings per lane)
+        log.LogInformation("{Profile}", profile.Describe());
         await Migrator.MigrateAsync(db.Source, m => log.LogInformation("{Message}", m), ct);
         await Seeder.Run(db, log, ct);
         access.InvalidateSecurables();
