@@ -11,6 +11,7 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Settings;
 using Raval.Modules.Documents;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 
 namespace Raval.Modules.Reports;
 
@@ -79,12 +80,13 @@ public sealed class ReportCache
 /// gaps, a «سایر» row, grand totals and the comparison with the previous period.
 /// </summary>
 public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, SettingsService settings, ReportCache cache, DocAccess documents,
-    ILogger<ReportEngine> log)
+    RecordSecurity records, ILogger<ReportEngine> log)
 {
     public const string Empty = "(خالی)";
 
     /// <param name="containerOnly">see <see cref="ScopeContext.ContainerOnly"/></param>
-    public ScopeContext Context(UserContext who, bool containerOnly = false) => new(who, access, db) { ContainerOnly = containerOnly, Documents = documents };
+    public ScopeContext Context(UserContext who, bool containerOnly = false) =>
+        new(who, access, db) { ContainerOnly = containerOnly, Documents = documents, Records = records };
 
     public Task<(DatasetDef Dataset, Scope Scope)> Resolve(ScopeContext sc, string? key, CancellationToken ct = default) => catalog.Resolve(sc, key, ct);
 

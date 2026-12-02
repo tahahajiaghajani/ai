@@ -43,14 +43,15 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
         finally { _lock.Release(); }
     }
 
-    /// <summary>Datasets the person may read (as they see them: without the fields hidden for them), with their row scopes.</summary>
+    /// <summary>Datasets the person may read (as they see them: without the fields hidden for them, <see cref="DatasetDef.For"/>),
+    /// with their row scopes.</summary>
     public async Task<List<(DatasetDef Dataset, Scope Scope)>> Visible(ScopeContext sc, CancellationToken ct = default)
     {
         var result = new List<(DatasetDef, Scope)>();
         foreach (var ds in await All(ct))
         {
             var scope = await sc.ScopeFor(ds, ct);
-            if (scope.Visible) result.Add((ds.Without(scope.HiddenFields), scope));
+            if (scope.Visible) result.Add((ds.For(scope), scope));
         }
         return result;
     }
@@ -63,7 +64,7 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
         var ds = await Get(key, ct) ?? throw ApiException.NotFound("منبع دادهٔ گزارش پیدا نشد.");
         var scope = await sc.ScopeFor(ds, ct);
         if (!scope.Visible) throw ApiException.NotFound("منبع دادهٔ گزارش پیدا نشد.");
-        return (ds.Without(scope.HiddenFields), scope);
+        return (ds.For(scope), scope);
     }
 
     // ------------------------------------------------------------------------------------------ client description

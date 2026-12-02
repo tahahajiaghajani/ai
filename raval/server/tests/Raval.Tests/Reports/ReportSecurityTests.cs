@@ -120,14 +120,29 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         return (id, sec);
     }
 
-    private async Task<Guid> Record(Guid form, Guid owner, Guid unit, JsonObject data, string number)
+    private async Task<Guid> Record(Guid form, Guid owner, Guid unit, JsonObject data, string number, int version = 1)
     {
         var id = Guid.CreateVersion7();
         await Db.Exec("""
             insert into forms.records (id, form_id, form_version, number, data, status, owner_id, org_unit_id, created_by, created_at, updated_at)
-            values (@id, @form, 1, @number, @data, 'submitted', @owner, @unit, @owner, now() - interval '3 days', now() - interval '3 days')
-            """, new { id, form, number, data = new Jsonb(data), owner, unit });
+            values (@id, @form, @version, @number, @data, 'submitted', @owner, @unit, @owner, now() - interval '3 days', now() - interval '3 days')
+            """, new { id, form, version, number, data = new Jsonb(data), owner, unit });
         return id;
+    }
+
+    /// <summary>Publishes the next version of a form (records keep the version they were saved under).</summary>
+    private Task Publish(Guid form, JsonObject schema) =>
+        Db.Exec("""
+            insert into forms.form_versions (form_id, version, schema) select id, current_version + 1, @schema from forms.forms where id = @form;
+            update forms.forms set current_version = current_version + 1, draft_schema = @schema where id = @form;
+            """, new { form, schema = new Jsonb(schema) });
+
+    /// <summary>The records the forms module lists for the person with a filter (POST /api/forms/{id}/records/query): number → data.</summary>
+    private async Task<Dictionary<string, JsonNode>> ListedRecords(string username, Guid form, string? filter = null)
+    {
+        var c = await fx.Client(username);
+        var list = await c.PostJson($"/api/forms/{form}/records/query", new { filter = filter is null ? null : JsonNode.Parse(filter), status = "submitted", pageSize = 100 });
+        return list["items"]!.AsArray().ToDictionary(i => i!["number"]!.ToString(), i => i!["data"]!);
     }
 
     /// <summary>Submitted records the forms module lists for the person (GET /api/forms/{id}/records).</summary>
@@ -249,6 +264,77 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(240_000_000, N((await fx.Run(S.Clerk2, sum)).Rows[0]["m0"]));
         Assert.Equal(1, N((await fx.Run(S.Clerk2, filtered)).Rows[0]["m0"]));
         Assert.Equal(2, (await fx.Run(S.Manager, listing)).Rows.Count);
+    }
+
+    private static string Grades(string protect) => $$"""
+        {"components":[
+          {"type":"text","key":"fullName","label":"نام"},
+          {"type":"currency","key":"salary","label":"حقوق"{{protect}}},
+          {"type":"select","key":"grade","label":"رتبه","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"},{"value":"c","label":"ج"}]{{protect}}}
+        ]}
+        """;
+
+    private static JsonObject Staff(string name, decimal salary, string grade) => new() { ["fullName"] = name, ["salary"] = salary, ["grade"] = grade };
+
+    [Raval.Tests.Core.DbTheory]
+    [InlineData("hidden")]
+    [InlineData("sensitive")]
+    public async Task WhatTheVersionOfOlderRecordsHidesOrMasksReadsAsEmptyThere(string protection)
+    {
+        // version 1 hides the salary and the grade from Clerk1 (or makes them sensitive: Clerk1 reads without
+        // «دیدن داده‌های حساس»); version 2 lifts that. Records keep their version, and the records list keeps them
+        // hidden or masked there
+        var key = "rpt-v-" + protection;
+        var protect = protection == "hidden" ? $$""","access":{"hiddenFor":[{"type":"user","id":"{{S.Clerk1}}"}]}""" : ""","sensitive":true""";
+        var (form, _) = await NewForm(key, JsonNode.Parse(Grades(protect))!.AsObject(), null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null),
+            (S.Manager, BuiltinLevels.FullControl.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, Staff("الف", 100_000_000, "a"), "V-1");
+        await Record(form, S.Manager, S.UnitTehran, Staff("ب", 900_000_000, "b"), "V-2");
+        await Publish(form, JsonNode.Parse(Grades(""))!.AsObject());
+        await Record(form, S.Manager, S.UnitTehran, Staff("ج", 700_000_000, "c"), "V-3", version: 2);
+        Fresh();
+        var dataset = FormDatasets.KeyOf(key);
+
+        var listed = await ListedRecords("rpt_clerk1", form);
+        Assert.Equal(700_000_000m, N(listed["V-3"]["salary"]));
+        Assert.DoesNotContain("900000000", listed["V-2"].ToJsonString());
+
+        // on the records of version 1 both read as empty in table rows, measures, filters and groups
+        var rows = (await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "salary" }, new() { Field = "grade" }] }))
+            .Rows.ToDictionary(r => r["d0"]!.ToString());
+        Assert.Null(rows["V-1"]["d1"]);
+        Assert.Null(rows["V-2"]["d2"]);
+        Assert.Equal(700_000_000m, N(rows["V-3"]["d1"]));
+        Assert.Equal("c", rows["V-3"]["d2"]!.ToString());
+        Assert.Equal(700_000_000m, N((await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "sum", Field = "salary" }] })).Rows[0]["m0"]));
+        Assert.Equal(700_000_000m, N((await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "max", Field = "salary" }] })).Rows[0]["m0"]));
+        const string over = """{"field":"salary","op":"gt","value":500000000}""";
+        Assert.Equal(1, await Count(S.Clerk1, dataset, over));
+        Assert.Equal((await ListedRecords("rpt_clerk1", form, over)).Count, await Count(S.Clerk1, dataset, over));
+        Assert.Equal(2, await Count(S.Clerk1, dataset, """{"field":"salary","op":"empty"}"""));
+        Assert.Equal(0, await Count(S.Clerk1, dataset, """{"field":"grade","op":"eq","value":"b"}"""));
+        var byGrade = (await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "grade" }], Measures = [new() { Agg = "count" }] }))
+            .Rows.ToDictionary(r => r["d0"]?.ToString() ?? "", r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["c"] = 1, [""] = 2 }, byGrade);
+        var clerk1 = await fx.Client("rpt_clerk1");
+        var spec = new { dataset, dimensions = new[] { new { field = "grade" } }, measures = new[] { new { agg = "count" } } };
+        var asked = await clerk1.PostJson("/api/reports/query", new { spec, rql = "salary > 500000000" });
+        Assert.Equal(1, N(asked["result"]!["totals"]!["m0"]));
+
+        // people the older version does not restrict read every record
+        Assert.Equal(1_700_000_000m, N((await fx.Run(S.Manager, new QuerySpec { Dataset = dataset, Measures = [new() { Agg = "sum", Field = "salary" }] })).Rows[0]["m0"]));
+        Assert.Equal(2, await Count(S.Manager, dataset, over));
+        if (protection == "sensitive")
+        {
+            // values sensitive on some records go to no model, even for people who read them
+            var manager = await fx.Client("rpt_manager");
+            var modelCalls = fx.App.Ai.Requests.Count;
+            var narrative = await manager.PostJson("/api/reports/narrative",
+                new { spec = new { dataset, dimensions = new[] { new { field = "fullName" } }, measures = new[] { new { agg = "sum", field = "salary" } } } });
+            Assert.False(narrative["polished"]!.GetValue<bool>());
+            Assert.Contains("محرمانه", narrative["note"]!.ToString());
+            Assert.Equal(modelCalls, fx.App.Ai.Requests.Count);
+        }
     }
 
     [DbFact]

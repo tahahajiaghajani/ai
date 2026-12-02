@@ -4,8 +4,10 @@ using Raval.Core.Access;
 using Raval.Core.Conditions;
 using Raval.Core.Forms;
 using static Raval.Modules.Reports.SystemDatasets;
+using FormsFormRow = Raval.Modules.Forms.Services.FormRow;
 using FormsSchema = Raval.Modules.Forms.Model.ParsedSchema;
 using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
+using VersionGuard = Raval.Modules.Forms.Services.VersionGuard;
 
 namespace Raval.Modules.Reports;
 
@@ -31,7 +33,9 @@ public sealed record SchemaField(string Key, string Label, string Type, bool Sen
 /// reportable field of the schema — numbers become measures, dates time dimensions, choices dimensions with
 /// option labels, people/units dimensions with names. Row security is the forms module's (RecordSecurity): the
 /// form's row access (all rows or the row filters of the assignments granting "view"), the "own items" setting,
-/// the submitter's own records, and records with unique permissions by their own ACL and its row filters.
+/// the submitter's own records, and records with unique permissions by their own ACL and its row filters. Fields
+/// read as the records list shows them: the current version's field access and sensitivity, and the older versions'
+/// on their own records (RecordSecurity.Guard).
 /// </summary>
 public static class FormDatasets
 {
@@ -239,16 +243,25 @@ public static class FormDatasets
     /// follow the form's row access (all rows or the row filters of the granting assignments), narrowed to the person's
     /// own records by the «own items» setting for people who do not design the form, plus their own records when they
     /// may submit; records with unique permissions follow their own ACL, with that ACL's row filters. Fields the form
-    /// hides from the person (field access «hiddenFor», RecordSecurity.FieldAccess) do not exist for them in reports.
+    /// hides from the person (field access «hiddenFor», RecordSecurity.FieldAccess) do not exist for them in reports;
+    /// what an older version hides from them or masks reads as empty on its records (<see cref="Versions"/>), as in the
+    /// records list.
     /// </summary>
     private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, CancellationToken ct)
     {
         var ps = new SqlParams("sf");
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
-        var hidden = (await new RecordSecurity(sc.Db, sc.Access).FieldAccess(sc.Who, schema, ct))
+        var hidden = (await sc.Records.FieldAccess(sc.Who, schema, ct))
             .Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
         if (await sc.SeesEverything(ct))
-            return new Scope { Predicate = sc.ContainerOnly ? $"{basePredicate} and {RecordInherits}" : basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden };
+        {
+            var (everyRead, everySecret) = await Versions(sc, form, schema, canSensitive: true, ct);
+            return new Scope
+            {
+                Predicate = sc.ContainerOnly ? $"{basePredicate} and {RecordInherits}" : basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden,
+                Read = everyRead, SensitiveKeys = everySecret,
+            };
+        }
         var p = await sc.Principals(ct);
         if (p is null || !p.Active) return Scope.Hidden;
         var eff = await sc.Effective(form.SecurableId, ct);
@@ -268,27 +281,67 @@ public static class FormDatasets
         if (eff.Has(Perm.AddItems)) inherit.Add($"({own})");
         var parts = new List<string>();
         if (inherit.Count > 0) parts.Add($"({RecordInherits} and ({string.Join(" or ", inherit)}))");
-        if (await UniqueRecords(sc, form, compiler, ps, ct) is { } unique) parts.Add(unique);
+        var acls = await UniqueAcls(sc, form, ct);
+        if (await UniqueRecords(sc, acls, compiler, ps, ct) is { } unique) parts.Add(unique);
         ps.Merge(dp);
         if (parts.Count == 0) return Scope.Hidden;
+        var canSensitive = eff.Has(Perm.ViewSensitive);
+        var (reading, secret) = await Versions(sc, form, schema, canSensitive, ct);
         return new Scope
         {
             Predicate = $"{basePredicate} and ({string.Join(" or ", parts)})",
             Args = ps.Values,
-            ViewSensitive = eff.Has(Perm.ViewSensitive),
+            ViewSensitive = canSensitive,
             CanExport = eff.Has(Perm.ExportData),
             HiddenFields = hidden,
+            Read = reading,
+            SensitiveKeys = secret,
         };
     }
 
-    /// <summary>Records of the form with unique permissions the person reads: per ACL, all of its records or those its
-    /// row filters allow (RecordSecurity.UniquePart); null when none.</summary>
-    private static async Task<string?> UniqueRecords(ScopeContext sc, FormRow form, ConditionSql compiler, SqlParams ps, CancellationToken ct)
+    /// <summary>
+    /// How the person reads the form's fields on the records of older versions, with the forms module's own guard
+    /// (RecordSecurity.Guard, as the records list filters, sorts and groups): a field hidden from them in a record's version,
+    /// or sensitive there while they read without «دیدن داده‌های حساس», reads as empty on that record — in filters, measures,
+    /// groups, time ranges and listed rows alike. A column masked for them anyway (sensitive in the current version) stays
+    /// masked there rather than empty. Also the fields sensitive in some version.
+    /// </summary>
+    private static async Task<(Func<FieldDef, FieldDef>? Read, IReadOnlySet<string> Secret)> Versions(ScopeContext sc, FormRow form, FormsSchema schema,
+        bool canSensitive, CancellationToken ct)
     {
-        var acls = (await sc.Db.Query<Guid>("""
+        var row = new FormsFormRow
+        {
+            Id = form.Id, Key = form.Key, Title = form.Title, Status = form.Status, WorkspaceId = form.WorkspaceId, SecurableId = form.SecurableId,
+            CurrentVersion = form.CurrentVersion, Settings = form.Settings ?? new JsonObject(),
+        };
+        var guard = await sc.Records.Guard(sc.Who, row, schema, canSensitive, ct);
+        var hiddenOnly = canSensitive ? guard : await sc.Records.Guard(sc.Who, row, schema, canSensitive: true, ct);
+        var secret = schema.Fields.Where(f => guard.Sensitive(f.Key)).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+        if (!schema.Fields.Any(f => guard.Closed(f.Key))) return (null, secret);
+        return (f => Guarded(f, f.Sensitive && !canSensitive ? hiddenOnly : guard), secret);
+    }
+
+    /// <summary>A field read through a version guard: empty on the records of the versions that do not show it (VersionGuard.Wrap).</summary>
+    private static FieldDef Guarded(FieldDef f, VersionGuard guard)
+    {
+        if (!guard.Closed(f.Key)) return f;
+        var array = f.ArraySql is null ? null
+            : f.ArrayIsJsonb ? $"(select g.v from {f.ArraySql} g where {guard.Wrap(f.Key, "true")})"
+            : guard.Wrap(f.Key, f.ArraySql);
+        return f.ReadAs(guard.Wrap(f.Key, f.Sql), array);
+    }
+
+    /// <summary>The ACLs of the form's records with permissions of their own (submitted, not deleted).</summary>
+    private static async Task<List<Guid>> UniqueAcls(ScopeContext sc, FormRow form, CancellationToken ct) =>
+        (await sc.Db.Query<Guid>("""
             select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
             where r.form_id = @form and r.securable_id is not null and r.deleted_at is null and r.status <> 'draft' and not s.inherits
             """, new { form = form.Id }, ct)).ToList();
+
+    /// <summary>Records of the form with unique permissions the person reads: per ACL, all of its records or those its
+    /// row filters allow (RecordSecurity.UniquePart); null when none.</summary>
+    private static async Task<string?> UniqueRecords(ScopeContext sc, List<Guid> acls, ConditionSql compiler, SqlParams ps, CancellationToken ct)
+    {
         if (acls.Count == 0) return null;
         string decided;
         if (acls.Count > MaxUniqueAcls)

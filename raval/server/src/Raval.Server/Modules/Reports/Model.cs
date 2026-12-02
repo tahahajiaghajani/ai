@@ -6,6 +6,7 @@ using Raval.Core.Conditions;
 using Raval.Core.Data;
 using Raval.Core.Settings;
 using Raval.Modules.Documents;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 
 namespace Raval.Modules.Reports;
 
@@ -71,6 +72,14 @@ public sealed class FieldDef
     public bool IsTime => Type == FieldType.Date;
     public bool IsNumeric => Type == FieldType.Number;
 
+    /// <summary>The same field read with other SQL (how one person reads it, <see cref="Scope.Read"/>).</summary>
+    public FieldDef ReadAs(string sql, string? arraySql) => new()
+    {
+        Key = Key, Label = Label, Synonyms = Synonyms, Type = Type, Sql = sql, Kind = Kind, Dimension = Dimension, Measure = Measure,
+        Filterable = Filterable, Options = Options, Sensitive = Sensitive, Mask = Mask, Format = Format, Unit = Unit, ArraySql = arraySql,
+        ArrayIsJsonb = ArrayIsJsonb, ElementType = ElementType, HighCardinality = HighCardinality, Description = Description,
+    };
+
     public string? OptionLabel(string? value)
     {
         if (value is null || Options is null) return null;
@@ -122,16 +131,19 @@ public sealed class DatasetDef
         return _byKey.GetValueOrDefault(key);
     }
 
-    /// <summary>The dataset as one person sees it: fields hidden for them (a form field's «hiddenFor» access) do not exist —
-    /// no dimension, measure, filter, time range, value list or question can name them.</summary>
-    public DatasetDef Without(IReadOnlySet<string> hidden)
+    /// <summary>The dataset as one person sees it (their <paramref name="scope"/>): fields hidden for them (a form field's
+    /// «hiddenFor» access) do not exist — no dimension, measure, filter, time range, value list or question can name them —
+    /// and the others read as <see cref="Scope.Read"/> says (empty on the records of form versions that hide or mask them).</summary>
+    public DatasetDef For(Scope scope)
     {
-        if (hidden.Count == 0 || !Fields.Any(f => hidden.Contains(f.Key))) return this;
+        var hidden = scope.HiddenFields;
+        var read = scope.Read;
+        if (read is null && (hidden.Count == 0 || !Fields.Any(f => hidden.Contains(f.Key)))) return this;
         string? Keep(string? key) => key is not null && hidden.Contains(key) ? null : key;
         return new DatasetDef
         {
             Key = Key, Label = Label, Noun = Noun, Description = Description, Synonyms = Synonyms, Group = Group, From = From,
-            Fields = Fields.Where(f => !hidden.Contains(f.Key)).ToList(),
+            Fields = Fields.Where(f => !hidden.Contains(f.Key)).Select(f => read is null ? f : read(f)).ToList(),
             DefaultTime = Keep(DefaultTime), MeField = Keep(MeField), UnitField = Keep(UnitField), DefaultMeasureField = Keep(DefaultMeasureField),
             SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, RqlNames = RqlNames, ScopeOf = ScopeOf,
         };
@@ -152,8 +164,17 @@ public sealed class Scope
     public bool ViewSensitive { get; init; }
     /// <summary>Excel export allowed.</summary>
     public bool CanExport { get; init; } = true;
-    /// <summary>Fields that do not exist for this person (form field access «hiddenFor»), see <see cref="DatasetDef.Without"/>.</summary>
+    /// <summary>Fields that do not exist for this person (form field access «hiddenFor»), see <see cref="DatasetDef.For"/>.</summary>
     public IReadOnlySet<string> HiddenFields { get; init; } = NoFields;
+    /// <summary>How this person reads a field, when not as defined (form datasets: empty on the records of the older versions
+    /// that hide it from them or mask it, RecordSecurity.Guard), see <see cref="DatasetDef.For"/>.</summary>
+    public Func<FieldDef, FieldDef>? Read { get; init; }
+    /// <summary>Fields sensitive in some version of the form (the current one or an older one): their values are sensitive on
+    /// the records of those versions.</summary>
+    public IReadOnlySet<string> SensitiveKeys { get; init; } = NoFields;
+
+    /// <summary>Whether the field's values are sensitive on some rows (its own flag, or an older form version's).</summary>
+    public bool Secret(FieldDef f) => f.Sensitive || SensitiveKeys.Contains(f.Key);
 
     public static readonly IReadOnlySet<string> NoFields = new HashSet<string>();
 }
@@ -178,6 +199,8 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     public Db Db { get; } = db;
     /// <summary>The documents module's read scope (documents a person sees, and which of their versions).</summary>
     public DocAccess Documents { get; init; } = null!;
+    /// <summary>The forms module's record rules (field access, and what older form versions hide or mask).</summary>
+    public RecordSecurity Records { get; init; } = null!;
     public DateTime NowUtc { get; init; } = RoundToMinute(DateTime.UtcNow);
     /// <summary>
     /// For numbers shown to everyone who reads all of a container (daily insights, computed in the system context): only
