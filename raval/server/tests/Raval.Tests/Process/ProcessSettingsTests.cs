@@ -47,6 +47,7 @@ public class ProcessSettingsTests(ProcessTestApp app) : IClassFixture<ProcessTes
         }
         Assert.Contains("مانند esb.bank.local", Assert.Single(HostErrors("a*b.local")));
         Assert.Contains("خالی", Assert.Single(HostErrors("")));
+        Assert.Contains("خالی", Assert.Single(HostErrors([null!]))); // a JSON null in the list: both matchers would fail on it (Trim)
         Assert.Equal(2, HostErrors("esb.bank.local", "https://partner.ir/api", "*.ok.ir", "a b").Length); // one message per unusable entry
     }
 
