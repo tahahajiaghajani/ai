@@ -36,7 +36,7 @@ public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
         Assert.True(e is null, $"after {watch.Elapsed}: {e}");
     }
 
-    /// <summary>The audit chain check (weekly, and POST /api/admin/audit/verify) reads the chain and then counts the rows
+    /// <summary>The audit chain check (weekly, and POST /api/admin/audit/chain) reads the chain and then counts the rows
     /// the sealer has not reached.</summary>
     [DbFact]
     public async Task AuditChainVerificationNeedsOneConnectionAtATime()
