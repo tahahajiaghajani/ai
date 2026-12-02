@@ -226,7 +226,8 @@ public sealed class Db : IAsyncDisposable
     }
 
     /// <summary>Runs <paramref name="action"/> once what the current flow read is committed: at once outside a
-    /// transaction, after the commit of the open one — never after a rollback.</summary>
+    /// transaction, after the commit of the open one — never after a rollback. Inside <see cref="Within{T}"/> it runs
+    /// when the caller runs the <see cref="AfterCommitWork"/> it passed there, after its commit (never without one).</summary>
     public void AfterCommit(Action action)
     {
         // the innermost transaction of this flow, also one whose own work already returned: its outcome decides
@@ -265,19 +266,34 @@ public sealed class Db : IAsyncDisposable
     public Task Tx(Func<NpgsqlConnection, NpgsqlTransaction, Task> work, CancellationToken ct = default) =>
         Tx<bool>(async (c, t) => { await work(c, t); return true; }, ct);
 
-    /// <summary>Runs <paramref name="work"/> with a transaction opened by hand (a read-only search, a dry run that rolls
-    /// back) as this flow's transaction: what it calls runs its statements on that connection, taking turns, instead of
-    /// waiting for a second one from the pool. Caches keep nothing read inside it (its caller decides whether it commits).</summary>
-    public async Task<T> Within<T>(NpgsqlTransaction tx, Func<Task<T>> work)
+    /// <summary>
+    /// Runs <paramref name="work"/> with a transaction opened by hand (a read-only search, a dry run that rolls back, an
+    /// import that commits) as this flow's transaction: what it calls runs its statements on that connection, taking
+    /// turns, instead of waiting for a second one from the pool. What <see cref="AfterCommit"/> defers inside it goes to
+    /// <paramref name="afterCommit"/> when the work returns, for the caller to run once its transaction committed
+    /// (<see cref="AfterCommitWork.Run"/>, or <see cref="AfterCommitWork.Drop"/> on a rollback); without one (a
+    /// transaction that never commits), or when the work throws (the caller rolls it back, perhaps to a savepoint), it
+    /// is dropped. On the transaction the flow already has, it only runs the work.
+    /// </summary>
+    public async Task<T> Within<T>(NpgsqlTransaction tx, Func<Task<T>> work, AfterCommitWork? afterCommit = null)
     {
+        for (var a = Current.Value; a is not null; a = a.Outer)
+            if (a.Open && ReferenceEquals(a.Tx, tx)) return await work();
         var scope = new Ambient(this, tx, Current.Value);
         Current.Value = scope;
-        try { return await work(); }
+        var done = false;
+        try
+        {
+            var result = await work();
+            done = true;
+            return result;
+        }
         finally
         {
             await Close(scope);
             Current.Value = scope.Outer;
-            scope.Work.Drop();
+            if (done && afterCommit is not null) scope.Work.HandTo(afterCommit);
+            else scope.Work.Drop();
         }
     }
 
@@ -326,23 +342,41 @@ public sealed class Db : IAsyncDisposable
 
 /// <summary>
 /// Work deferred to the commit of a transaction (<see cref="Db.AfterCommit"/>): run once it committed, dropped when it
-/// rolled back — also work that a flow forked inside the transaction defers after the transaction ended.
+/// rolled back. <see cref="Db.Within{T}"/> hands what its work deferred to the caller in one of these; the caller runs
+/// it after committing its transaction (<see cref="Run"/>) or drops it with a rollback (<see cref="Drop"/>).
 /// </summary>
 public sealed class AfterCommitWork
 {
     private readonly Lock _sync = new();
     private List<Action>? _pending = [];
+    private AfterCommitWork? _next;
     private bool _committed;
 
     /// <summary>Defers <paramref name="action"/>; after <see cref="Run"/> it runs at once, after <see cref="Drop"/> never.</summary>
     internal void Add(Action action)
     {
+        AfterCommitWork? next;
         lock (_sync)
         {
             if (_pending is not null) { _pending.Add(action); return; }
-            if (!_committed) return;
+            next = _next;
+            if (next is null && !_committed) return;
         }
-        action();
+        if (next is not null) next.Add(action);
+        else action();
+    }
+
+    /// <summary>Hands what is deferred, and what is deferred later, to <paramref name="next"/>.</summary>
+    internal void HandTo(AfterCommitWork next)
+    {
+        List<Action>? moved;
+        lock (_sync)
+        {
+            moved = _pending;
+            _pending = null;
+            _next = next;
+        }
+        foreach (var action in moved ?? []) next.Add(action);
     }
 
     /// <summary>The transaction committed: runs the deferred work (each action, also when one before it threw; the first

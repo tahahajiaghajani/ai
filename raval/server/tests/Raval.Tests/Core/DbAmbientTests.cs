@@ -133,3 +133,88 @@ public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
         }
     }
 }
+
+/// <summary>Db.Within: a transaction opened by hand as the flow's transaction, and the work AfterCommit defers in it.</summary>
+public class DbWithinTests(TestDb db) : IClassFixture<TestDb>
+{
+    private Db Pool(int size) => new(new NpgsqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = size, Timeout = 3 }.ConnectionString);
+
+    /// <summary>AfterCommit: "after the commit of the open one — never after a rollback". Inside Db.Within the work is
+    /// handed to the caller, which runs it once its transaction committed (the Excel import with commit).</summary>
+    [DbFact]
+    public async Task WorkAfterCommitRegisteredInsideWithinRunsWhenTheTransactionCommits()
+    {
+        await using var pool = Pool(2);
+        var ran = 0;
+        var afterCommit = new AfterCommitWork();
+        await using (var c = await pool.OpenAsync())
+        await using (var tx = await c.BeginTransactionAsync())
+        {
+            await pool.Within(tx, async () =>
+            {
+                await pool.Exec("create temp table within_probe (v int) on commit drop");
+                pool.AfterCommit(() => ran++);
+                return true;
+            }, afterCommit);
+            Assert.Equal(0, ran); // not before the commit
+            await tx.CommitAsync();
+            afterCommit.Run();
+        }
+        Assert.Equal(1, ran);
+        // work deferred after the commit ran runs at once
+        pool.AfterCommit(() => ran++);
+        Assert.Equal(2, ran);
+    }
+
+    /// <summary>Work whose Within failed (the Excel import rolls that row back to its savepoint) keeps nothing for the
+    /// commit; a transaction that rolls back runs nothing; without a list (a dry run) nothing is kept either.</summary>
+    [DbFact]
+    public async Task WorkAfterCommitOfAFailedOrRolledBackWithinNeverRuns()
+    {
+        await using var pool = Pool(2);
+        var ran = new List<string>();
+        var afterCommit = new AfterCommitWork();
+        await using (var c = await pool.OpenAsync())
+        await using (var tx = await c.BeginTransactionAsync())
+        {
+            await tx.SaveAsync("row");
+            await Assert.ThrowsAsync<ApplicationException>(() => pool.Within<bool>(tx, async () =>
+            {
+                await pool.Exec("select 1");
+                pool.AfterCommit(() => ran.Add("failed row"));
+                throw new ApplicationException("row refused");
+            }, afterCommit));
+            await tx.RollbackAsync("row");
+            await pool.Within(tx, async () => { await pool.Exec("select 1"); pool.AfterCommit(() => ran.Add("good row")); return true; }, afterCommit);
+            await pool.Within(tx, async () => { await pool.Exec("select 1"); pool.AfterCommit(() => ran.Add("dry run")); return true; });
+            await tx.CommitAsync();
+            afterCommit.Run();
+        }
+        Assert.Equal(["good row"], ran);
+
+        var dropped = new AfterCommitWork();
+        await using (var c = await pool.OpenAsync())
+        await using (var tx = await c.BeginTransactionAsync())
+        {
+            await pool.Within(tx, async () => { await pool.Exec("select 1"); pool.AfterCommit(() => ran.Add("rolled back")); return true; }, dropped);
+            await tx.RollbackAsync();
+            dropped.Drop();
+        }
+        Assert.Equal(["good row"], ran);
+    }
+
+    /// <summary>Within on the transaction the flow already has (a Tx body handing its own tx on) changes nothing: the
+    /// work defers to that transaction's commit.</summary>
+    [DbFact]
+    public async Task WithinTheFlowsOwnTransactionDefersToItsCommit()
+    {
+        await using var pool = Pool(1);
+        var ran = 0;
+        await pool.Tx(async (_, tx) =>
+        {
+            await pool.Within(tx, async () => { await pool.Exec("select 1"); pool.AfterCommit(() => ran++); return true; });
+            Assert.Equal(0, ran);
+        });
+        Assert.Equal(1, ran);
+    }
+}

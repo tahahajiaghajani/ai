@@ -297,6 +297,8 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
 
         var errors = new JsonArray();
         var valid = 0;
+        // what the saved rows defer to the commit (caches of what they read): run once the import committed
+        var afterCommit = new AfterCommitWork();
         await using var c = await db.OpenAsync(ct);
         await using var tx = await c.BeginTransactionAsync(ct);
         for (var i = 0; i < rows.Count; i++)
@@ -310,7 +312,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                 // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on);
                 // what the save reads (permissions, settings) runs on this transaction's connection, not a second pooled one
                 await db.Within(tx, () => records.SaveCore(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"),
-                    input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct));
+                    input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct), afterCommit);
                 await tx.ReleaseAsync("row", ct);
                 valid++;
             }
@@ -330,8 +332,13 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         {
             await audit.Write(who, "forms.imported", "form", form.Id.ToString(), new { form = form.Key, rows = rows.Count, imported = valid, failed, blob = input.BlobId }, form.WorkspaceId, tx, ct);
             await tx.CommitAsync(ct);
+            afterCommit.Run();
         }
-        else await tx.RollbackAsync(ct);
+        else
+        {
+            await tx.RollbackAsync(ct);
+            afterCommit.Drop();
+        }
         return new JsonObject
         {
             ["total"] = rows.Count,
