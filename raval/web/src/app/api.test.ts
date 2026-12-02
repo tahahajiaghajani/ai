@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { downloadPost } from "@/modules/reports/api";
-import { api, apiError, statusMessage } from "./api";
+import { api, ApiError, apiError, errorMessage, statusMessage, streamSse } from "./api";
 
 describe("statusMessage", () => {
   it("explains a refused burst instead of «خطای 429»", () => {
@@ -56,5 +56,68 @@ describe("errors of failed answers", () => {
     await expect(downloadPost("/reports/query/export", {}, "report.xlsx")).rejects.toMatchObject({ status: 413, message: "خطای ۴۱۳" });
     answer(400, JSON.stringify({ status: 400, code: "bad_request", title: "گزارش خالی است." }));
     await expect(downloadPost("/reports/query/export", {}, "report.xlsx")).rejects.toMatchObject({ message: "گزارش خالی است." });
+  });
+});
+
+// A request that gets no answer (no network, the server down, the connection cut while the answer arrives) explains
+// itself in Persian on every path — api.*, the reports' Excel download, a streamed AI answer (DocChat, useAiStream) —
+// not with the browser's «Failed to fetch»; a request the person cancelled stays an AbortError, which they tell apart.
+describe("requests that get no answer", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const NETWORK = { status: 0, code: "network", message: "ارتباط با سرور برقرار نشد؛ شبکه را بررسی کنید." };
+  const cut = () => {
+    throw new TypeError("network error");
+  };
+
+  it("explain it in Persian", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    }));
+    const failures = [
+      api.get("/x"),
+      downloadPost("/reports/export", {}, "report.xlsx"),
+      streamSse("/rag/ask", { question: "?" }, () => {}),
+    ].map((p) => p.then(() => null, (e) => e));
+    for (const e of await Promise.all(failures)) {
+      expect(e).toBeInstanceOf(ApiError);
+      expect(e).toMatchObject(NETWORK);
+      expect(errorMessage(e)).not.toMatch(/[A-Za-z0-9]/);
+    }
+  });
+
+  it("explain a connection cut while the answer arrives in Persian", async () => {
+    // a streamed answer: the first event arrives, then the connection drops
+    let reads = 0;
+    const body = {
+      getReader: () => ({
+        read: async () => (reads++ === 0 ? { done: false, value: new TextEncoder().encode('data: {"type":"delta","text":"سلام"}\n\n') } : cut()),
+      }),
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), body })));
+    const events: unknown[] = [];
+    await expect(streamSse("/rag/ask", { question: "?" }, (e) => events.push(e))).rejects.toMatchObject(NETWORK);
+    expect(events).toEqual([{ type: "delta", text: "سلام" }]);
+
+    // an answer or a file cut off while it is read
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => cut(), blob: async () => cut() })));
+    await expect(api.get("/x")).rejects.toMatchObject(NETWORK);
+    await expect(downloadPost("/reports/export", {}, "report.xlsx")).rejects.toMatchObject(NETWORK);
+  });
+
+  it("stay an AbortError when the person cancelled them", async () => {
+    const aborted = () => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    };
+    const ac = new AbortController();
+    ac.abort();
+    vi.stubGlobal("fetch", vi.fn(async () => aborted()));
+    await expect(api.get("/x", undefined, ac.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(streamSse("/rag/ask", {}, () => {}, ac.signal)).rejects.toMatchObject({ name: "AbortError" });
+    // stopped while the answer streams
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), body: { getReader: () => ({ read: async () => aborted() }) } })));
+    await expect(streamSse("/rag/ask", {}, () => {}, ac.signal)).rejects.toMatchObject({ name: "AbortError" });
   });
 });
