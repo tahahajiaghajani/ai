@@ -133,7 +133,7 @@ public sealed partial class HttpSmsSender(IHttpClientFactory http) : ISmsSender
         {
             var answer = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
-                throw new DeliveryException($"درگاه پیامک پاسخ {(int)resp.StatusCode} داد.",
+                throw new DeliveryException($"درگاه پیامک پاسخ {PersianText.ToPersianDigits(((int)resp.StatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture))} داد.",
                     (int)resp.StatusCode is >= 400 and < 500 and not 408 and not 429);
             if (!string.IsNullOrWhiteSpace(d.SmsSuccessText) && !answer.Contains(d.SmsSuccessText.Trim(), StringComparison.OrdinalIgnoreCase))
                 throw new DeliveryException($"درگاه پیامک ارسال را تأیید نکرد: {(answer.Length > 200 ? answer[..200] : answer)}", false);

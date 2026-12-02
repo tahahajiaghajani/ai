@@ -12,6 +12,7 @@ using MailKit.Security;
 using MimeKit;
 using Raval.Core.Ai;
 using Raval.Core.Expressions;
+using Raval.Core.Persian;
 using Raval.Core.Settings;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
@@ -120,7 +121,7 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         if (contentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true || text.TrimStart().StartsWith('{') || text.TrimStart().StartsWith('['))
             try { parsedBody = JsonNode.Parse(text); } catch (JsonException) { parsedBody = text; }
         var response = new JsonObject { ["status"] = status, ["headers"] = respHeaders, ["body"] = parsedBody };
-        return Map(call, response, status is >= 200 and < 300, $"HTTP_{status}", $"سرویس پاسخ {status} داد.");
+        return Map(call, response, status is >= 200 and < 300, $"HTTP_{status}", $"سرویس پاسخ {Fa(status)} داد.");
     }
 
     private ConnectorOutcome Map(ConnectorCall call, JsonObject response, bool success, string failureCode, string failureMessage)
@@ -218,20 +219,24 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
     {
         var headers = new JsonObject();
         foreach (var h in resp.Headers.Concat(resp.Content.Headers)) headers[h.Key] = string.Join(", ", h.Value);
-        var max = Math.Max(16, s.ConnectorMaxResponseKb) * 1024;
+        var maxKb = Math.Max(16, s.ConnectorMaxResponseKb);
+        var max = maxKb * 1024;
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         var buffer = new MemoryStream();
         var chunk = new byte[16 * 1024];
         int n;
         while ((n = await stream.ReadAsync(chunk, ct)) > 0)
         {
-            if (buffer.Length + n > max) throw new HttpRequestException($"پاسخ سرویس بزرگ‌تر از {s.ConnectorMaxResponseKb} کیلوبایت است.");
+            if (buffer.Length + n > max) throw new HttpRequestException($"پاسخ سرویس بزرگ‌تر از {PersianText.FormatNumber(maxKb)} کیلوبایت است.");
             buffer.Write(chunk, 0, n);
         }
         var charset = resp.Content.Headers.ContentType?.CharSet;
         var enc = charset is not null ? TryEncoding(charset) : Encoding.UTF8;
         return ((int)resp.StatusCode, headers, enc.GetString(buffer.ToArray()), resp.Content.Headers.ContentType?.MediaType);
     }
+
+    /// <summary>A service's HTTP status inside a Persian text people read (an incident, an error boundary's message).</summary>
+    private static string Fa(int status) => PersianText.ToPersianDigits(status.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
     private static Encoding TryEncoding(string name)
     {
@@ -268,7 +273,7 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
         var (status, _, text, _) = await Send(request, c, s, ct);
         XDocument doc;
         try { doc = BpmnParser.Load(text); }
-        catch (XmlException) { return ConnectorOutcome.Fail($"پاسخ سرویس SOAP خوانا نیست (وضعیت {status})."); }
+        catch (XmlException) { return ConnectorOutcome.Fail($"پاسخ سرویس SOAP خوانا نیست (وضعیت {Fa(status)})."); }
         var fault = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Fault");
         if (fault is not null)
         {
@@ -276,7 +281,7 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
             var code = fault.Descendants().FirstOrDefault(e => e.Name.LocalName is "faultcode" or "Value")?.Value;
             return ConnectorOutcome.Error("SOAP_FAULT", code is null ? reason : $"{code}: {reason}");
         }
-        if (status is < 200 or >= 300) return ConnectorOutcome.Fail($"سرویس SOAP پاسخ {status} داد.", $"HTTP_{status}");
+        if (status is < 200 or >= 300) return ConnectorOutcome.Fail($"سرویس SOAP پاسخ {Fa(status)} داد.", $"HTTP_{status}");
         var ns = new XmlNamespaceManager(new NameTable());
         if (c["namespaces"] is JsonObject map) foreach (var (prefix, uri) in map) ns.AddNamespace(prefix, uri.S() ?? "");
         var result = new JsonObject();
