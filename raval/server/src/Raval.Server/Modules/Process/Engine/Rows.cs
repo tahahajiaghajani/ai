@@ -219,8 +219,11 @@ public sealed class ModelCache(Db db)
 }
 
 [SettingsSection("process", Perm.ManageIntegrations)]
-public sealed class ProcessSettings
+public sealed class ProcessSettings : IValidatedSettings
 {
+    /// <summary>Checked when an administrator saves the section: what the «یکپارچه‌سازی» page refuses is refused here too.</summary>
+    public Dictionary<string, string[]> Validate() => ProcessSettingsRules.Errors(this);
+
     /// <summary>Hosts service tasks may call (empty = any). Exact names or *.domain.</summary>
     public List<string> ConnectorAllowedHosts { get; set; } = [];
     public int ConnectorTimeoutSeconds { get; set; } = 30;
