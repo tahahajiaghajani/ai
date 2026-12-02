@@ -1,13 +1,40 @@
 using System.Diagnostics;
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Settings;
+using Raval.Modules.Analytics;
+using Raval.Modules.Reports;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
+
+/// <summary>Background work that holds a connection it opened by hand, on a pool of one: anything that needs two
+/// connections at once cannot finish (the pool times out after three seconds).</summary>
+public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
+{
+    private Db Tiny() => new(new NpgsqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, Timeout = 3 }.ConnectionString);
+
+    /// <summary>The daily SLA-risk insight (InsightsJob, also the "insights now" button) counts a process's open tasks and
+    /// then reads the tasks and their risks.</summary>
+    [DbFact]
+    public async Task SlaRiskCountsOfTheDailyInsightsNeedOneConnectionAtATime()
+    {
+        await using var tiny = Tiny();
+        var settings = new SettingsService(tiny, new ServiceCollection().BuildServiceProvider());
+        var access = new AccessService(tiny, settings, NullLogger<AccessService>.Instance);
+        var analytics = new AnalyticsService(tiny, settings);
+        var sc = new ScopeContext(UserContext.System(), access, tiny);
+        var watch = Stopwatch.StartNew();
+        var e = await Record.ExceptionAsync(() => analytics.RiskCounts(sc, Guid.NewGuid(), CancellationToken.None));
+        Assert.True(e is null, $"after {watch.Elapsed}: {e}");
+    }
+}
 
 /// <summary>
 /// Code that opens a connection or a transaction by hand must not ask the pool for another while it holds it: once the
