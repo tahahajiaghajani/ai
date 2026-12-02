@@ -410,7 +410,8 @@ public sealed class RecordSecurity(Db db, AccessService access)
 /// The fields one person may not read on the records of some older versions of a form only: hidden for them, or
 /// sensitive without ViewSensitive, in the version a record was saved under — lists leave such a field out or mask it on
 /// those records although a newer version lifted that (<see cref="RecordSecurity.ForReader"/>). Filters, sorts, groups,
-/// suggestions and lookup options read it there as empty (<see cref="Wrap"/>), so none of them reveals a value the list
+/// board columns and lanes, calendar days, suggestions and lookup options read it there as empty (<see cref="Wrap"/>), and
+/// automation's schedules a condition over it as false (<see cref="Shown"/>), so none of them reveals a value the list
 /// does not show. The current version's rules hold for every record and are applied apart.
 /// </summary>
 public sealed class VersionGuard(IReadOnlyDictionary<string, int[]> closedIn, IReadOnlySet<string> sensitive, IReadOnlyDictionary<string, string[]> secretCells)
