@@ -181,6 +181,21 @@ public sealed class Db : IAsyncDisposable
     public Task Tx(Func<NpgsqlConnection, NpgsqlTransaction, Task> work, CancellationToken ct = default) =>
         Tx<bool>(async (c, t) => { await work(c, t); return true; }, ct);
 
+    /// <summary>Runs <paramref name="work"/> with a transaction opened by hand (a read-only search, a dry run that rolls
+    /// back) as this flow's transaction: what it calls runs its statements on that connection instead of waiting for a
+    /// second one from the pool. Caches keep nothing read inside it (its caller decides whether it commits).</summary>
+    public async Task<T> Within<T>(NpgsqlTransaction tx, Func<Task<T>> work)
+    {
+        var scope = new Ambient(this, tx, Current.Value);
+        Current.Value = scope;
+        try { return await work(); }
+        finally
+        {
+            scope.Open = false;
+            Current.Value = scope.Outer;
+        }
+    }
+
     public async Task<IEnumerable<T>> Query<T>(string sql, object? args = null, CancellationToken ct = default)
     {
         if (Joined() is { } a) return await a.Connection.QueryAsync<T>(a.Tx.Cmd(sql, args, ct));

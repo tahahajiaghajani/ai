@@ -106,6 +106,8 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         }
 
         var legs = new Dictionary<string, List<long>>();
+        // looked up before the connection is taken: nothing may wait for a second pooled connection while one is held
+        var iterative = qv is not null && await vectors.IterativeScan(ct);
         await using var c = await db.OpenAsync(ct);
         await using (var tx = await c.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct))
         {
@@ -137,7 +139,6 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
 
             if (qv is not null)
             {
-                var iterative = await vectors.IterativeScan(ct);
                 await c.ExecuteAsync(new CommandDefinition("select set_config('hnsw.ef_search', @ef, true)",
                     new { ef = (iterative ? 100 : 400).ToString(CultureInfo.InvariantCulture) }, tx, cancellationToken: ct));
                 if (iterative)
@@ -172,6 +173,8 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
             {from} left join docs.document_versions vv on vv.id = c.version_id
             where c.id = any(@ids) and {where}
             """, Args(new { ids = candidates, qv }), cancellationToken: ct))).ToList();
+        // the connection goes back to the pool before the reranker is asked (it may wait in the AI queue)
+        await c.DisposeAsync();
 
         var maxFused = fused.Values.Max(v => v.Score);
         foreach (var p in rows)

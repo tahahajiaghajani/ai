@@ -181,6 +181,45 @@ public sealed class SmallPoolApp : IAsyncLifetime
 }
 
 /// <summary>
+/// Document search runs its legs in a transaction it opens by hand; nothing it asks while holding that connection may
+/// wait for a second one (the load test's burst: twenty searches at once found the vector settings not yet cached,
+/// each held its connection and waited for another, and all of them failed after the 15-second pool timeout).
+/// </summary>
+public class PoolSearchTests(SmallPoolApp app) : IClassFixture<SmallPoolApp>
+{
+    [DbFact]
+    public async Task ConcurrentDocumentSearchesDoNotExhaustTheConnectionPool()
+    {
+        var admin = await app.Admin();
+        var ws = await Raval.Tests.Documents.DocsApi.Workspace(admin, "poolsearch");
+        var lib = await Raval.Tests.Documents.DocsApi.Library(admin, ws, "regs");
+        foreach (var (name, text) in new[]
+        {
+            ("loan.md", "شرایط وام مسکن: سقف وام مسکن برای خرید آپارتمان و ضمانت‌نامهٔ بانکی و نرخ سود تسهیلات."),
+            ("deposit.md", "سپرده کوتاه مدت عادی: سود روزشمار و شرایط افتتاح حساب سپرده برای اشخاص حقیقی."),
+            ("hours.md", "ساعت کاری شعبه‌ها از شنبه تا چهارشنبه است و پنجشنبه‌ها شعبه‌های کشیک باز هستند."),
+        })
+            await Raval.Tests.Documents.DocsApi.UploadId(admin, lib, name, text);
+        for (var i = 0; i < 600; i++)
+        {
+            if (await app.Database.Db.Scalar<long>("select count(*) from core.jobs where kind like 'docs.%' and status in ('queued','running') and priority >= 0") == 0) break;
+            await Task.Delay(100);
+        }
+        var watch = Stopwatch.StartNew();
+        var answers = await Task.WhenAll(Enumerable.Range(0, 20).Select(i =>
+            admin.GetAsync($"/api/rag/search?q={Uri.EscapeDataString(i % 2 == 0 ? "شرایط وام مسکن" : "سود سپرده کوتاه مدت")}")));
+        watch.Stop();
+        var failed = new List<string>();
+        foreach (var r in answers)
+            if (!r.IsSuccessStatusCode) failed.Add($"{(int)r.StatusCode}: {await r.Content.ReadAsStringAsync()}");
+        Assert.True(failed.Count == 0, string.Join("\n", failed));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"searches took {watch.Elapsed}");
+        // the semantic leg ran (it is the one that needed the vector settings)
+        Assert.Contains(answers, r => JsonNode.Parse(r.Content.ReadAsStringAsync().Result)!["vector"]!.GetValue<bool>());
+    }
+}
+
+/// <summary>
 /// The sign-in burst of the load test: case starts of a process whose start form and approval task use the same
 /// numbered form, next to new records of that form, on a pool of four connections. Each start holds the form's
 /// numbering counter row from its save to its commit; nothing it does in between may wait for another connection.

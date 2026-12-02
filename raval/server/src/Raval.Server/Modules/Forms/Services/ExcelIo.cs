@@ -307,9 +307,10 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             await tx.SaveAsync("row", ct);
             try
             {
-                // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on)
-                await records.SaveCore(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"),
-                    input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct);
+                // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on);
+                // what the save reads (permissions, settings) runs on this transaction's connection, not a second pooled one
+                await db.Within(tx, () => records.SaveCore(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"),
+                    input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct));
                 await tx.ReleaseAsync("row", ct);
                 valid++;
             }
