@@ -7,6 +7,7 @@ using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Settings;
+using Raval.Modules.Admin;
 using Raval.Modules.Analytics;
 using Raval.Modules.Reports;
 using Raval.Tests.Forms;
@@ -32,6 +33,18 @@ public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
         var sc = new ScopeContext(UserContext.System(), access, tiny);
         var watch = Stopwatch.StartNew();
         var e = await Record.ExceptionAsync(() => analytics.RiskCounts(sc, Guid.NewGuid(), CancellationToken.None));
+        Assert.True(e is null, $"after {watch.Elapsed}: {e}");
+    }
+
+    /// <summary>The audit chain check (weekly, and POST /api/admin/audit/verify) reads the chain and then counts the rows
+    /// the sealer has not reached.</summary>
+    [DbFact]
+    public async Task AuditChainVerificationNeedsOneConnectionAtATime()
+    {
+        await using var tiny = Tiny();
+        var chain = new AuditChainService(tiny, null!, null!, null!, null!, NullLogger<AuditChainService>.Instance);
+        var watch = Stopwatch.StartNew();
+        var e = await Record.ExceptionAsync(() => chain.Verify(CancellationToken.None));
         Assert.True(e is null, $"after {watch.Elapsed}: {e}");
     }
 }

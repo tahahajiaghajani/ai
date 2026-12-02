@@ -50,8 +50,10 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
                 prev = r.Hash; last = r.Seq; count++;
             }
         }
-        // rows that should have been sealed long ago point at a stopped sealer
-        var stale = await db.Scalar<long>("select count(*) from core.audit_log where seq is null and at < now() - interval '10 minutes'", ct: ct);
+        // rows that should have been sealed long ago point at a stopped sealer (counted on the connection this method
+        // already holds, not on a second one from the pool)
+        var stale = await c.ExecuteScalarAsync<long>(new CommandDefinition(
+            "select count(*) from core.audit_log where seq is null and at < now() - interval '10 minutes'", cancellationToken: ct));
         if (stale > 0) return new(false, count, cp.Seq, null, $"{PersianText.ToPersianDigits(stale.ToString())} رویداد هنوز در زنجیره ثبت نشده است.", sw.ElapsedMilliseconds);
         return new(true, count, cp.Seq, null, null, sw.ElapsedMilliseconds);
     }
