@@ -112,6 +112,7 @@ describe("Tehran time of the years with daylight saving (before 1401), as the se
     expect(dayOf("datetime", "2021-09-21T19:29:00Z")).toBe("2021-09-21"); // 23:59 (+04:30)
     expect(dayOf("datetime", "2021-09-21T20:29:00Z")).toBe("2021-09-21"); // 23:59 again (+03:30)
     expect(dayOf("datetime", "2021-09-21T20:30:00Z")).toBe("2021-09-22"); // midnight, ۳۱ شهریور
+    expect(jalaliOf("2021-09-22")).toEqual({ jy: 1400, jm: 6, jd: 31 });
     // ۲ فروردین ۱۴۰۰: from midnight Tehran is +04:30
     expect(dayOf("datetime", "2021-03-21T20:29:00Z")).toBe("2021-03-21"); // 23:59 on ۱ فروردین (+03:30)
     expect(dayOf("datetime", "2021-03-21T20:30:00Z")).toBe("2021-03-22"); // 01:00 on ۲ فروردین (+04:30)
@@ -127,7 +128,7 @@ describe("Tehran time of the years with daylight saving (before 1401), as the se
   it("moves an instant by Tehran days, keeping its wall-clock time across a change of the clocks", () => {
     // 10:00 on ۱ فروردین ۱۴۰۰ (+03:30) → 10:00 on ۳ فروردین (+04:30)
     expect(shiftValue("datetime", "2021-03-21T06:30:00.000Z", 2)).toBe("2021-03-23T05:30:00.000Z");
-    // 10:00 on ۳۰ شهریور ۱۴۰۰ (+04:30) → 10:00 on ۱ مهر (+03:30), and back
+    // 10:00 on ۳۰ شهریور ۱۴۰۰ (+04:30) → 10:00 on ۳۱ شهریور (+03:30), and back
     expect(shiftValue("datetime", "2021-09-21T05:30:00.000Z", 1)).toBe("2021-09-22T06:30:00.000Z");
     expect(shiftValue("datetime", "2021-09-22T06:30:00.000Z", -1)).toBe("2021-09-21T05:30:00.000Z");
     // within one season nothing changes but the day
