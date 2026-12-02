@@ -39,7 +39,9 @@ function xhrAnswering(status: number, body: string) {
       this.request.url = url;
     }
     setRequestHeader(name: string, value: string) {
-      this.request.headers[name] = value;
+      // as XMLHttpRequest does: a header set twice is sent once, with both values
+      const had = this.request.headers[name];
+      this.request.headers[name] = had === undefined ? value : `${had}, ${value}`;
     }
     abort() {}
     send(form: FormData) {

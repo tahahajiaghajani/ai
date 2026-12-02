@@ -153,8 +153,10 @@ export function uploadRequest({ action, method, filename, file, data, headers, w
   xhr.onerror = () => onError?.(networkError());
   xhr.open(method ?? "POST", action, true);
   if (withCredentials) xhr.withCredentials = true;
-  xhr.setRequestHeader("X-Raval-Request", "1");
-  for (const [name, value] of Object.entries(headers ?? {})) if (value != null) xhr.setRequestHeader(name, value);
+  // each header once (XMLHttpRequest joins the values of a header set twice): the CSRF header unless the Upload sets it
+  const given = Object.entries(headers ?? {}).filter(([, value]) => value != null);
+  if (!given.some(([name]) => name.toLowerCase() === "x-raval-request")) xhr.setRequestHeader("X-Raval-Request", "1");
+  for (const [name, value] of given) xhr.setRequestHeader(name, value);
   xhr.send(form);
   return { abort: () => xhr.abort() };
 }
