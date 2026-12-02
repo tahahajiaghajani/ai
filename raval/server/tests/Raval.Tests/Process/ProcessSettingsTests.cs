@@ -1,8 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Http;
 using Raval.Core.Settings;
+using Raval.Modules.Automation.Services;
+using Raval.Modules.Bpm.Connectors;
 using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
@@ -96,6 +100,43 @@ public class ProcessSettingsTests(ProcessTestApp app) : IClassFixture<ProcessTes
         var saved = await admin.PutJson("/api/admin/settings/process", body);
         Assert.Equal(["esb.bank.local", "*.partner.ir"], saved["connectorAllowedHosts"]!.AsArray().Select(h => h!.GetValue<string>()));
         Assert.Equal(50, (await settings.Get<ProcessSettings>()).LivePushLimit);
+
+        body["connectorAllowedHosts"] = new JsonArray();
+        body["livePushLimit"] = 300;
+        await admin.PutJson("/api/admin/settings/process", body);
+    }
+
+    [Fact]
+    public void ANullAllowListIsAnEmptyOne()
+    {
+        // a JSON null (an API client, or a section stored before the API checked it) is the list left out: empty, not a
+        // NullReferenceException in Validate (a 500), in the service tasks' check or in the webhooks'
+        var s = JsonSerializer.Deserialize<ProcessSettings>("""{"connectorAllowedHosts":null,"livePushLimit":50}""", Json.Options)!;
+        Assert.Empty(s.ConnectorAllowedHosts);
+        Assert.Equal(50, s.LivePushLimit);
+        Assert.Empty(s.Validate());
+        Assert.Null(ExternalConnectors.CheckUrl("https://esb.bank.local/loans", s)); // empty: service tasks call any host
+        Assert.NotNull(WebhookSender.CheckUrl("https://esb.bank.local/hooks", s.ConnectorAllowedHosts)); // webhooks none
+        Assert.Empty(new ProcessSettings { ConnectorAllowedHosts = null! }.ConnectorAllowedHosts);
+    }
+
+    [DbFact]
+    public async Task ANullAllowListIsSavedAsAnEmptyOne()
+    {
+        var name = "psnull_" + Guid.NewGuid().ToString("N")[..6];
+        await app.CreateUser(name, admin: true);
+        var admin = await app.Login(name);
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var body = (await admin.GetJson("/api/admin/settings/process")).AsObject();
+        body["connectorAllowedHosts"] = null;
+        body["livePushLimit"] = 40;
+        var saved = await admin.PutAsJsonAsync("/api/admin/settings/process", body);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode); // was 500 «خطای داخلی سرور»
+        settings.Invalidate();
+        var stored = await settings.Get<ProcessSettings>();
+        Assert.Empty(stored.ConnectorAllowedHosts);
+        Assert.Equal(40, stored.LivePushLimit);
+        Assert.Empty((await admin.GetJson("/api/admin/settings/process"))["connectorAllowedHosts"]!.AsArray());
 
         body["connectorAllowedHosts"] = new JsonArray();
         body["livePushLimit"] = 300;
