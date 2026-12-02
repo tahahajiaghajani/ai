@@ -409,7 +409,14 @@ function Test-CrashRecovery([string]$Label, [switch]$Tree, [switch]$FrozenChild)
     $watchBefore = Get-WatchStarts
     $killedAt = Get-Date
     $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-    if ($Tree) { Invoke-Native -File $taskkill -Arguments @('/PID', "$($postmaster.ProcessId)", '/T', '/F') -OkCodes @(0, 128) | Out-Null }
+    if ($Tree) {
+        # taskkill /T exits with 255 when a process of the tree ended by itself before its turn ("There is no running
+        # instance of the task"): PostgreSQL's children end as soon as they notice their server process is gone. Any
+        # other reason (access denied ...) still fails.
+        $out = Invoke-Native -File $taskkill -Arguments @('/PID', "$($postmaster.ProcessId)", '/T', '/F') -OkCodes @(0, 128, 255)
+        $refused = @($out | Where-Object { $_ -match '^\s*Reason:' -and $_ -notmatch 'There is no running instance of the task' })
+        if ($refused.Count -gt 0) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "taskkill /T did not end the tree of PostgreSQL's server process: $($refused -join '; ')" }
+    }
     else { Invoke-Native -File $taskkill -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null }
     Write-Log "PostgreSQL's server process ended (postgres.exe $($postmaster.ProcessId), $($children.Count) child processes$(if ($Tree) { ', killed with it' })); $dbService was process $dbPid, $appService process $appPid"
 
