@@ -8,6 +8,7 @@ using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
 using Raval.Core.Realtime;
+using Raval.Core.Settings;
 
 namespace Raval.Modules.Identity;
 
@@ -17,11 +18,16 @@ public sealed record DelegationInput(Guid? FromUserId, Guid ToUserId, DateTime? 
 /// Out-of-office delegation (iam.delegations): from a date to a date the tasks and approvals of a person also go to
 /// a delegate, for every process ({"all":true}) or only some ({"processes":[…]}). The process engine honours them in
 /// candidate resolution and records "done by X on behalf of Y". People manage their own; administrators (manage
-/// users) manage anyone's. Overlapping delegations of the same scope are refused so the delegate is unambiguous.
+/// users) manage anyone's, but like every other administrative change (<see cref="AdminGuard"/>) none that brings
+/// someone else's work to themselves: a delegation whose delegate is the acting administrator, or passes the work on
+/// to them, is made by the delegator — unless the administrator could already do all of that work. Overlapping
+/// delegations of the same scope are refused so the delegate is unambiguous.
 /// </summary>
-public sealed class DelegationService(Db db, AuditService audit, Notifier notifier)
+public sealed class DelegationService(Db db, AuditService audit, Notifier notifier, AccessService access, SettingsService settings)
 {
     public const int MaxDays = 366;
+    /// <summary>Delegations the engine follows from the delegator (<c>Assignment.Delegate</c>): the delegate and two more.</summary>
+    private const int Hops = 3;
 
     public Task<List<JsonObject>> List(Guid? userId, bool activeOnly, CancellationToken ct) => db.Rows("""
         select d.id, d.from_user, f.display_name as from_name, f.username::text as from_username, d.to_user, t.display_name as to_name,
@@ -42,6 +48,34 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
     private static HashSet<Guid>? ScopeProcesses(JsonNode? scope) =>
         scope?["processes"] is JsonArray a ? a.Select(x => Guid.TryParse(x?.ToString(), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToHashSet() : null;
 
+    /// <summary>
+    /// Whether work delegated to <paramref name="to"/> from <paramref name="validFrom"/> to <paramref name="validTo"/>
+    /// reaches <paramref name="me"/>: they are the delegate, or the delegate's own delegations (and theirs) in that time
+    /// lead to them, as far as the engine follows them. Scopes are not narrowed down (the measure errs on the large side).
+    /// </summary>
+    private async Task<bool> Reaches(Guid to, Guid me, DateTime validFrom, DateTime validTo, CancellationToken ct) =>
+        to == me || await db.Scalar<bool>("""
+            with recursive chain(u, depth) as (
+              select @to::uuid, 1
+              union
+              select d.to_user, chain.depth + 1 from iam.delegations d join chain on d.from_user = chain.u
+              where chain.depth < @hops and d.revoked_at is null and d.valid_to > now() and d.valid_from < @validTo and d.valid_to > @validFrom)
+            select exists(select 1 from chain where u = @me)
+            """, new { to, me, validFrom, validTo, hops = Hops }, ct);
+
+    /// <summary>
+    /// Whether the person could already do all the work a delegation hands over, for its whole period: the engine gives
+    /// a delegate the delegator's tasks, approvals and cases without asking the ACLs, including in cases given
+    /// permissions of their own later. Only a system administrator holds every right on every securable unconditionally
+    /// (and not with separation of duties, which keeps business data from them). Whoever manages a process's cases
+    /// (ManageInstances) takes over its tasks one by one instead, each reassignment checked and audited.
+    /// </summary>
+    private async Task<bool> CouldAlreadyDo(UserContext who, CancellationToken ct)
+    {
+        var p = await access.Principals(who.Require().Id, ct);
+        return p.Active && p.IsSystemAdmin && !(await settings.Get<SecuritySettings>(ct)).SeparationOfDuties;
+    }
+
     public async Task<Guid> Create(UserContext who, DelegationInput input, bool admin, CancellationToken ct)
     {
         var me = who.Require();
@@ -61,6 +95,21 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (all) scope = new JsonObject { ["all"] = true };
         else scope = new JsonObject { ["processes"] = new JsonArray([.. processes!.Select(p => (JsonNode)p.ToString())]) };
+
+        // someone else's work is not routed to the administrator who records the delegation (directly or through the
+        // delegate's own delegations): that is the delegator's decision, unless the administrator could already do it all
+        var toActor = from != me.Id && await Reaches(input.ToUserId, me.Id, validFrom, validTo!.Value, ct);
+        if (toActor && !await CouldAlreadyDo(who, ct))
+        {
+            var direct = input.ToUserId == me.Id;
+            await audit.Log(who, "delegation.refused", "delegation", null, new
+            {
+                from, to = input.ToUserId, scope, validFrom, validTo, reason = direct ? "delegate_is_actor" : "chain_reaches_actor",
+            }, ct: ct);
+            throw ApiException.Forbidden(direct
+                ? "جانشینی را که کارها و تأییدهای کس دیگری را به خودتان می‌سپارد باید خود آن شخص ثبت کند."
+                : "جانشین انتخاب‌شده کارهایش را مستقیم یا با واسطه به شما سپرده است؛ این جانشینی کارهای اصیل را به شما می‌رساند و باید خود اصیل آن را ثبت کند.");
+        }
 
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
@@ -93,7 +142,7 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
                 """, new { id, from, to = input.ToUserId, scope = new Jsonb(scope), validFrom, validTo, reason = IdentityText.Trim(input.Reason), by = me.Id }, ct));
             await audit.Log(who, "delegation.created", "delegation", id.ToString(), new
             {
-                from, to = input.ToUserId, scope, validFrom, validTo, input.Reason, onBehalf = from != me.Id,
+                from, to = input.ToUserId, scope, validFrom, validTo, input.Reason, onBehalf = from != me.Id, toActor,
             }, tx: tx, ct: ct);
             await notifier.Add(tx, Notice.Of(input.ToUserId, "delegation.created", "جانشینی به شما سپرده شد",
                 $"{people[from].Name} از {Jalali.Format(validFrom, true, true)} تا {Jalali.Format(validTo!.Value, true, true)} شما را جانشین خود کرد{(all ? "" : " (برای فرایندهای مشخص)")}.",
