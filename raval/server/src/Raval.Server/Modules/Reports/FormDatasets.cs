@@ -86,13 +86,20 @@ public static class FormDatasets
     private static string Node(string key) => $"(r.data->{Lit(key)})";
     private static string JsonArr(string key) => $"(case when jsonb_typeof(r.data->{Lit(key)}) = 'array' then r.data->{Lit(key)} else '[]'::jsonb end)";
 
+    /// <summary>Types whose stored value is an object or a list (a person, a group or unit, a lookup's value and label, choices):
+    /// the records list masks such a value whole (RecordSecurity.Mask), never by its last characters.</summary>
+    private static readonly HashSet<string> Structured = ["user", "users", "group", "orgUnit", "lookup", "multiselect", "checkboxes"];
+
+    /// <summary>How a sensitive field's values are masked: «last4» only when its schema asks for it and its value is one scalar.</summary>
+    public static string MaskStyle(string type, string? mask) => mask == "last4" && !Structured.Contains(type) ? "last4" : "all";
+
     /// <summary>Field definition of one schema field, or null when the type is not reportable (files, grids, rich text…).</summary>
     public static FieldDef? ToField(SchemaField f)
     {
         if (!SafeKey(f.Key)) return null;
         var k = f.Key;
         string[] syn = [];
-        var mask = f.Mask is "last4" ? "last4" : "all";
+        var mask = MaskStyle(f.Type, f.Mask);
         FieldDef? def = f.Type switch
         {
             "number" or "slider" or "rating" => Num(k, f.Label, $"rpt.num{Raw(k)}", f.Type == "rating" || f.Decimals == 0 ? "integer" : "decimal", syn: syn, dim: true),
@@ -158,6 +165,7 @@ public static class FormDatasets
         var fields = new List<FieldDef>();
         foreach (var sf in schemaFields)
             if (ToField(sf) is { } fd && fields.All(x => x.Key != fd.Key)) fields.Add(fd);
+        var masks = new VersionMasks(form, [.. fields]);
         var taken = fields.Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
         string Sys(string key) => taken.Contains(key) ? "_" + key : key;
         // the record's columns, named in RQL as the records list names them ($createdAt …, FormSchema.SystemFields)
@@ -206,7 +214,7 @@ public static class FormDatasets
             From = "forms.records r",
             Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key,
             SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion, RqlNames = rqlNames,
-            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, ct),
+            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, masks, ct),
         };
     }
 
@@ -244,10 +252,11 @@ public static class FormDatasets
     /// own records by the «own items» setting for people who do not design the form, plus their own records when they
     /// may submit; records with unique permissions follow their own ACL, with that ACL's row filters. Fields the form
     /// hides from the person (field access «hiddenFor», RecordSecurity.FieldAccess) do not exist for them in reports;
-    /// what an older version hides from them or masks reads as empty on its records (<see cref="Versions"/>), and a record's
-    /// own permissions decide whether its sensitive values are read (<see cref="SensitiveRows"/>) — as the records list.
+    /// what an older version hides from them or masks reads as empty on its records (<see cref="Versions"/>), a record's
+    /// own permissions decide whether its sensitive values are read (<see cref="SensitiveRows"/>), and a masked value is
+    /// masked as its record's version masks it (<see cref="VersionMasks"/>) — as the records list.
     /// </summary>
-    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, CancellationToken ct)
+    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, VersionMasks masks, CancellationToken ct)
     {
         var ps = new SqlParams("sf");
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
@@ -298,6 +307,8 @@ public static class FormDatasets
             Read = reading,
             SensitiveRows = sensitiveRows,
             SensitiveKeys = secret,
+            // values are masked for them on some rows
+            MaskStyles = secret.Count > 0 && (!canSensitive || sensitiveRows is not null) ? await masks.Styles(sc.Db, ct) : Scope.NoStyles,
         };
     }
 
@@ -331,6 +342,50 @@ public static class FormDatasets
             : f.ArrayIsJsonb ? $"(select g.v from {f.ArraySql} g where {guard.Wrap(f.Key, "true")})"
             : guard.Wrap(f.Key, f.ArraySql);
         return f.ReadAs(guard.Wrap(f.Key, f.Sql), array);
+    }
+
+    /// <summary>
+    /// How the records of each version of a form mask its sensitive fields, as the records list masks a record
+    /// (RecordSecurity.SensitiveDef): with the field of the record's own version when it is sensitive there, else with the
+    /// current one («••••••» when neither is) — field key → SQL of the style of each record, for the fields whose style is not
+    /// the same on every record. Versions never change: they are read once per dataset definition (the catalogue rebuilds
+    /// those every half minute), and only those with a sensitive field.
+    /// </summary>
+    private sealed class VersionMasks(FormRow form, IReadOnlyList<FieldDef> fields)
+    {
+        private IReadOnlyDictionary<string, string>? _styles;
+
+        public async Task<IReadOnlyDictionary<string, string>> Styles(Raval.Core.Data.Db db, CancellationToken ct)
+        {
+            if (_styles is { } known) return known;
+            var styles = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (form.CurrentVersion > 1)
+            {
+                // field key → version → its style there, for the older versions in which it is sensitive
+                var older = new Dictionary<string, Dictionary<int, string>>(StringComparer.Ordinal);
+                var versions = await db.Query<(int Version, JsonObject Schema)>("""
+                    select version, schema from forms.form_versions
+                    where form_id = @form and version < @current and jsonb_path_exists(schema, 'lax $.**.sensitive ? (@ == true || @ == "true")')
+                    """, new { form = form.Id, current = form.CurrentVersion }, ct);
+                foreach (var (version, schema) in versions)
+                    foreach (var f in FormsSchema.Parse(schema).Fields.Where(f => f.Sensitive))
+                    {
+                        if (!older.TryGetValue(f.Key, out var byVersion)) older[f.Key] = byVersion = [];
+                        byVersion[version] = MaskStyle(f.Type, f.Mask);
+                    }
+                foreach (var f in fields)
+                {
+                    if (!older.TryGetValue(f.Key, out var byVersion)) continue;
+                    // the records of the current version, and of the versions in which the field is not sensitive
+                    var usual = f.Sensitive ? f.Mask : "all";
+                    var other = byVersion.Where(x => x.Value != usual).Select(x => x.Key).Order().ToList();
+                    if (other.Count == 0) continue;
+                    var list = string.Join(", ", other.Select(v => v.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                    styles[f.Key] = $"(case when r.form_version in ({list}) then '{(usual == "all" ? "last4" : "all")}' else '{usual}' end)";
+                }
+            }
+            return _styles = styles;
+        }
     }
 
     /// <summary>

@@ -180,11 +180,19 @@ public sealed class Scope
     /// <summary>Fields sensitive in some version of the form (the current one or an older one): their values are sensitive on
     /// the records of those versions (<see cref="SensitiveRows"/>, and no model reads them).</summary>
     public IReadOnlySet<string> SensitiveKeys { get; init; } = NoFields;
+    /// <summary>Fields whose masked values do not read with their own <see cref="FieldDef.Mask"/> on every row (form datasets: the
+    /// records of an older version are masked as that version masks them, as in the records list): field key → SQL of the
+    /// style ('all' or 'last4') of each row.</summary>
+    public IReadOnlyDictionary<string, string> MaskStyles { get; init; } = NoStyles;
 
     /// <summary>Whether the field's values are sensitive on some rows (its own flag, or an older form version's).</summary>
     public bool Secret(FieldDef f) => f.Sensitive || SensitiveKeys.Contains(f.Key);
 
+    /// <summary>SQL of the style a field's values are masked with (the mode of rpt.mask), row by row where it varies.</summary>
+    public string MaskStyle(FieldDef f) => MaskStyles.TryGetValue(f.Key, out var sql) ? sql : f.Mask == "last4" ? "'last4'" : "'all'";
+
     public static readonly IReadOnlySet<string> NoFields = new HashSet<string>();
+    public static readonly IReadOnlyDictionary<string, string> NoStyles = new Dictionary<string, string>();
 }
 
 /// <summary>

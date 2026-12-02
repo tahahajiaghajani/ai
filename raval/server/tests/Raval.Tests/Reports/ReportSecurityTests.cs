@@ -433,6 +433,72 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal("••••••", amounts["AC-1"]);
     }
 
+    private static JsonObject CodeSchema(string mask) => JsonNode.Parse($$"""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"nationalCode","key":"nationalCode","label":"کد ملی","sensitive":true,"mask":"{{mask}}"}
+        ]}
+        """)!.AsObject();
+
+    [DbFact]
+    public async Task AMaskedValueIsMaskedAsItsRecordsVersionMasksIt()
+    {
+        // version 1 masks the national code whole, version 2 shows its last four digits: the records list masks a record as its
+        // own version does (RecordSecurity.SensitiveDef), so the records of version 1 never show their last four digits
+        var officer = await fx.App.CreateUser("rpt_officer_v");
+        var (form, _) = await NewForm("rpt-mask-v", CodeSchema("all"), null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null), (officer, BuiltinLevels.FullControl.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "الف", ["nationalCode"] = "0012345679" }, "MS-1");
+        var own = await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ب", ["nationalCode"] = "0076543210" }, "MS-2");
+        await Publish(form, CodeSchema("last4"));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ج", ["nationalCode"] = "0499370899" }, "MS-3", version: 2);
+        // MS-2's own permissions let the officer only read it (no «دیدن داده‌های حساس»)
+        await OwnPermissions(form, own, (officer, BuiltinLevels.ReadLevel.Id), (S.Clerk1, BuiltinLevels.ReadLevel.Id));
+        var dataset = FormDatasets.KeyOf("rpt-mask-v");
+
+        var clerkList = await ListedRecords("rpt_clerk1", form);
+        Assert.Equal(("••••••", "••••••", "••••0899"),
+            (clerkList["MS-1"]["nationalCode"]!.ToString(), clerkList["MS-2"]["nationalCode"]!.ToString(), clerkList["MS-3"]["nationalCode"]!.ToString()));
+        Assert.Equal("••••••", (await ListedRecords("rpt_officer_v", form))["MS-2"]["nationalCode"]!.ToString());
+
+        // reports mask the same rows the same way: without the right on the form, and where a record's own ACL withholds it
+        var spec = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "nationalCode" }] };
+        var clerk = (await fx.Run(S.Clerk1, spec)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => r["d1Label"]!.ToString());
+        Assert.Equal(("••••••", "••••••", "••••0899"), (clerk["MS-1"], clerk["MS-2"], clerk["MS-3"]));
+        var forOfficer = (await fx.Run(officer, spec)).Rows.ToDictionary(r => r["d0"]!.ToString(), r => r["d1Label"]!.ToString());
+        Assert.Equal(("0012345679", "••••••", "0499370899"), (forOfficer["MS-1"], forOfficer["MS-2"], forOfficer["MS-3"]));
+        var groups = (await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "nationalCode" }], Measures = [new() { Agg = "count" }] }))
+            .Rows.ToDictionary(r => r["d0Label"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["••••••"] = 2, ["••••0899"] = 1 }, groups);
+        Assert.DoesNotContain("5679", System.Text.Json.JsonSerializer.Serialize(groups));
+    }
+
+    [DbFact]
+    public async Task APersonOrALookupIsMaskedWholeAsInTheRecordsList()
+    {
+        // «last4» on a field whose value is an object: the records list masks it whole (RecordSecurity.Mask), reports did show
+        // the last four characters of the person's id or of the lookup's label
+        var schema = JsonNode.Parse("""
+            {"components":[
+              {"type":"user","key":"guarantor","label":"ضامن","sensitive":true,"mask":"last4"},
+              {"type":"lookup","key":"branchRef","label":"شعبهٔ مرجع","sensitive":true,"mask":"last4"}
+            ]}
+            """)!.AsObject();
+        var (form, _) = await NewForm("rpt-guarantor", schema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject
+        {
+            ["guarantor"] = new JsonObject { ["id"] = S.Clerk2.ToString(), ["name"] = "ضامن" },
+            ["branchRef"] = new JsonObject { ["value"] = "b-1029", ["label"] = "شعبهٔ مرکزی ۱۰۲۹" },
+        }, "G-1");
+        Fresh();
+        var listed = (await ListedRecords("rpt_clerk1", form))["G-1"];
+        Assert.Equal(("••••••", "••••••"), (listed["guarantor"]!.ToString(), listed["branchRef"]!.ToString()));
+        var row = (await fx.Run(S.Clerk1, new QuerySpec
+        {
+            Dataset = FormDatasets.KeyOf("rpt-guarantor"), Dimensions = [new() { Field = "number" }, new() { Field = "guarantor" }, new() { Field = "branchRef" }],
+        })).Rows.Single();
+        Assert.Equal(("••••••", "••••••"), (row["d1Label"]!.ToString(), row["d2Label"]!.ToString()));
+    }
+
     [DbFact]
     public async Task CasesWithTheirOwnSecurableNeedTheMonitorRightLikeTheProcessModule()
     {

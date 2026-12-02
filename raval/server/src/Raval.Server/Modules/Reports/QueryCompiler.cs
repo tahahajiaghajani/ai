@@ -415,7 +415,7 @@ public static class QueryCompiler
             var bucket = masked ? null : d.Bucket;
             if (masked)
             {
-                var mask = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+                var mask = $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
                 // the rows whose values the person reads (a record's own permissions) show them, as text like the mask
                 expr = scope.SensitiveRows is { } readable
                     ? $"(case when {readable} then {(f.Type == FieldType.Date ? Buckets.Sql("day", expr) : $"({expr})::text")} else {mask} end)"
