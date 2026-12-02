@@ -53,6 +53,12 @@ public interface IFormRecords
     /// by <paramref name="version"/> and the current one.</summary>
     Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default);
 
+    /// <summary>Keys of a form's fields whose values never go to a model (case summaries, AI tasks): marked sensitive — or, for
+    /// a grid, with a sensitive cell — in its current version or in any older one, since data captured under an older version
+    /// keeps that version's rule (its record masks it). Empty when no published form has the key. Read afresh on every call,
+    /// so a publish applies at once.</summary>
+    Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default);
+
     /// <summary>Validation only: field key → messages (empty = valid).</summary>
     IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates);
 

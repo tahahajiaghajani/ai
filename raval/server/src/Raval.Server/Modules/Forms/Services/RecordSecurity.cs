@@ -309,6 +309,22 @@ public sealed class RecordSecurity(Db db, AccessService access)
             cells.ToDictionary(x => x.Key, x => x.Value.ToArray(), StringComparer.Ordinal));
     }
 
+    /// <summary>The keys of the form's fields marked sensitive — or grids with a sensitive cell — in the current version or in
+    /// an older one (also fields an older version had and the current one dropped): what never goes to a model, whichever
+    /// version the data was captured under.</summary>
+    public async Task<IReadOnlySet<string>> SensitiveInAnyVersion(FormRow form, ParsedSchema current, CancellationToken ct = default)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        void Note(FieldDef f)
+        {
+            if (f.Sensitive || (f.Type == "grid" && f.Components?.Any(c => c.Sensitive) == true)) keys.Add(f.Key);
+        }
+        foreach (var f in current.Fields) Note(f);
+        foreach (var (_, fields) in await Restrictions(form, ct))
+            foreach (var f in fields) Note(f);
+        return keys;
+    }
+
     // what each older version restricts, kept small per version (versions never change; their schemas are not kept for it)
     private readonly ConcurrentDictionary<(Guid Form, int Version), FieldDef[]> _restrictions = new();
 

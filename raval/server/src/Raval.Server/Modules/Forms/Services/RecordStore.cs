@@ -109,6 +109,12 @@ public sealed class RecordStore(
         return RecordSecurity.ForReader(data, schema, current, perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct), []);
     }
 
+    public async Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default)
+    {
+        if (await forms.GetByKey(formKey, ct) is not { CurrentVersion: not null } form) return new HashSet<string>(StringComparer.Ordinal);
+        return await security.SensitiveInAnyVersion(form, (await forms.Current(form, ct)).Parsed, ct);
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());

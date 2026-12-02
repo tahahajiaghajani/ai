@@ -406,6 +406,15 @@ public sealed class FakeFormRecords : IFormRecords
         return Task.FromResult(o);
     }
 
+    /// <summary>One version per form here: the fields it marks sensitive.</summary>
+    public Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default)
+    {
+        FormDefinition? def;
+        lock (_forms) def = _forms.GetValueOrDefault(formKey);
+        IReadOnlySet<string> keys = def is null ? new HashSet<string>() : Fields(def.Schema).Where(f => f.Sensitive).Select(f => f.Key).ToHashSet();
+        return Task.FromResult(keys);
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var errors = new Dictionary<string, string[]>();
