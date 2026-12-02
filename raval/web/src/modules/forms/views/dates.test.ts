@@ -1,8 +1,10 @@
 // The Jalali calendar grid of the calendar layout: Saturday-first weeks, month lengths, Tehran days. Run: npx vitest run src/modules/forms/views
 import { describe, expect, it } from "vitest";
+import { formatJalali } from "@/lib/jalali";
+import { faDigits } from "@/lib/persian";
 import {
-  addDays, dayOf, diffDays, isoOfJalali, jalaliOf, monthGrid, monthLength, monthTitle, shiftValue, tehranDay, tehranMinutes, todayIso, weekdayIndex, weekGrid,
-  weekTitle,
+  addDays, dayOf, diffDays, isoOfJalali, jalaliOf, monthGrid, monthLength, monthTitle, shiftValue, tehranDay, tehranInstant, tehranMinutes, todayIso,
+  weekdayIndex, weekGrid, weekTitle,
 } from "./dates";
 
 describe("Jalali days", () => {
@@ -99,6 +101,27 @@ describe("Tehran time of the years with daylight saving (before 1401), as the se
     expect(tehranMinutes("2021-12-15T20:00:00Z")).toBe(23 * 60 + 30); // winter: 23:30
     expect(tehranDay("2021-12-15T20:00:00Z")).toBe("2021-12-15");
     expect(tehranMinutes("2025-06-15T20:00:00Z")).toBe(23 * 60 + 30); // no daylight saving since 1401
+  });
+
+  it("puts an instant near midnight of a summer day before 1401 on the day formatJalali and RQL show (one Tehran clock)", () => {
+    // ۲۶ خرداد ۱۴۰۰ (2021-06-16), +04:30: 23:59:59 and then midnight
+    expect(dayOf("datetime", "2021-06-16T19:29:59Z")).toBe("2021-06-16");
+    expect(dayOf("datetime", "2021-06-16T19:30:00Z")).toBe("2021-06-17");
+    expect(tehranMinutes("2021-06-16T19:29:59Z")).toBe(23 * 60 + 59);
+    // ۳۰ شهریور ۱۴۰۰ (2021-09-21): the clocks went back at midnight (+04:30 → +03:30), so 23:00–24:00 came twice
+    expect(dayOf("datetime", "2021-09-21T19:29:00Z")).toBe("2021-09-21"); // 23:59 (+04:30)
+    expect(dayOf("datetime", "2021-09-21T20:29:00Z")).toBe("2021-09-21"); // 23:59 again (+03:30)
+    expect(dayOf("datetime", "2021-09-21T20:30:00Z")).toBe("2021-09-22"); // midnight, ۳۱ شهریور
+    // ۲ فروردین ۱۴۰۰: from midnight Tehran is +04:30
+    expect(dayOf("datetime", "2021-03-21T20:29:00Z")).toBe("2021-03-21"); // 23:59 on ۱ فروردین (+03:30)
+    expect(dayOf("datetime", "2021-03-21T20:30:00Z")).toBe("2021-03-22"); // 01:00 on ۲ فروردین (+04:30)
+    expect(tehranInstant("2021-06-16", 23 * 60 + 59)).toBe("2021-06-16T19:29:00.000Z");
+    // the day a calendar puts an instant on is the one formatJalali writes — also where the clock's offset is not
+    // whole minutes (local mean time before 1314, +03:25:44, read as +03:26 by the server's TimeZoneInfo)
+    for (const at of ["2021-06-16T19:29:59Z", "2021-06-16T19:30:00Z", "2021-09-21T20:29:00Z", "2021-03-21T20:30:00Z", "1930-06-15T20:34:10Z"]) {
+      const j = jalaliOf(dayOf("datetime", at)!);
+      expect(formatJalali(at)).toBe(faDigits(`${j.jy}/${String(j.jm).padStart(2, "0")}/${String(j.jd).padStart(2, "0")}`));
+    }
   });
 
   it("moves an instant by Tehran days, keeping its wall-clock time across a change of the clocks", () => {
