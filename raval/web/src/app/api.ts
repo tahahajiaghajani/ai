@@ -47,9 +47,9 @@ export function networkError(): ApiError {
  * A step of a request that goes over the network — fetch, reading the answer — whose failure is networkError instead
  * of the browser's «Failed to fetch»; a request the person cancelled stays an AbortError (callers tell it apart).
  */
-export async function overNetwork<T>(step: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+export async function overNetwork<T>(step: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
   try {
-    return await step;
+    return await step();
   } catch (e: any) {
     if (e?.name === "AbortError" || signal?.aborted) throw e;
     throw networkError();
@@ -75,9 +75,9 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await overNetwork(fetch(`/api${path}${qs(query)}`, { method, headers, body: payload, credentials: "same-origin", signal }), signal);
+  const res = await overNetwork(() => fetch(`/api${path}${qs(query)}`, { method, headers, body: payload, credentials: "same-origin", signal }), signal);
   if (res.status === 204) return undefined as T;
-  const text = await overNetwork(res.text(), signal);
+  const text = await overNetwork(() => res.text(), signal);
   if (res.ok && as === "text") return text as T;
   let data: any = undefined;
   try {
@@ -173,7 +173,7 @@ export interface Paged<T> {
  * Used for streamed AI answers: events {type:"queue",position,eta} | {type:"delta",text} | {type:"final",...} | {type:"error",title}.
  */
 export async function streamSse(path: string, body: unknown, onEvent: (e: any) => void, signal?: AbortSignal): Promise<void> {
-  const res = await overNetwork(fetch(`/api${path}`, {
+  const res = await overNetwork(() => fetch(`/api${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Raval-Request": "1" },
     body: JSON.stringify(body),
@@ -193,7 +193,7 @@ export async function streamSse(path: string, body: unknown, onEvent: (e: any) =
   const decoder = new TextDecoder();
   let buffer = "";
   for (;;) {
-    const { value, done } = await overNetwork(reader.read(), signal);
+    const { value, done } = await overNetwork(() => reader.read(), signal);
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx: number;

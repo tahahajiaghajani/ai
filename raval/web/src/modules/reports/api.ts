@@ -286,7 +286,7 @@ export const reportsApi = {
 
 /** Downloads a file from a POST endpoint (Excel of an ad-hoc report). */
 export async function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
-  const res = await overNetwork(fetch(`/api${path}`, {
+  const res = await overNetwork(() => fetch(`/api${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Raval-Request": "1" },
     body: JSON.stringify(body),
@@ -301,7 +301,7 @@ export async function downloadPost(path: string, body: unknown, fallbackName: st
     }
     throw apiError(res.status, data);
   }
-  const blob = await overNetwork(res.blob());
+  const blob = await overNetwork(() => res.blob());
   const disposition = res.headers.get("Content-Disposition") ?? "";
   const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
   const plain = /filename="?([^";]+)"?/i.exec(disposition);

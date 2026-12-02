@@ -86,6 +86,10 @@ describe("requests that get no answer", () => {
       expect(e).toMatchObject(NETWORK);
       expect(errorMessage(e)).not.toMatch(/[A-Za-z0-9]/);
     }
+    // a fetch that throws at once (not through its promise)
+    vi.stubGlobal("fetch", vi.fn(() => cut()));
+    await expect(api.get("/x")).rejects.toMatchObject(NETWORK);
+    await expect(downloadPost("/reports/export", {}, "report.xlsx")).rejects.toMatchObject(NETWORK);
   });
 
   it("explain a connection cut while the answer arrives in Persian", async () => {
