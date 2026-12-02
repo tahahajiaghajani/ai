@@ -94,15 +94,23 @@ public sealed record EffectiveExplanation(Perm Effective, Perm Allowed, Perm Den
 /// </summary>
 public sealed class AccessService(Db db, SettingsService settings, ILogger<AccessService> log)
 {
-    private readonly ConcurrentDictionary<Guid, (PrincipalSet Set, DateTime At, long Epoch)> _principals = new();
-    private readonly ConcurrentDictionary<Guid, AssignmentRow[]> _acls = new();
-    private readonly ConcurrentDictionary<Guid, SecurableRow> _securables = new();
-    private List<(Guid Id, JsonNode Rule)>? _dynamicGroups;
-    private sealed record UnitPathCache(IReadOnlyDictionary<Guid, Guid[]> Paths, DateTime At);
+    private static readonly TimeSpan PrincipalTtl = TimeSpan.FromSeconds(60);
+    private readonly ConcurrentDictionary<Guid, (PrincipalSet Set, DateTime At, long Epoch, long Gen)> _principals = new();
+    private readonly ConcurrentDictionary<Guid, (AssignmentRow[] Rows, long Epoch)> _acls = new();
+    private readonly ConcurrentDictionary<Guid, (SecurableRow Row, long Epoch)> _securables = new();
+    private sealed record DynamicGroupCache(List<(Guid Id, JsonNode Rule)> Groups, long Epoch);
+    private DynamicGroupCache? _dynamicGroups;
+    private sealed record UnitPathCache(IReadOnlyDictionary<Guid, Guid[]> Paths, DateTime At, long Epoch);
     private UnitPathCache? _unitPaths;
     private long _principalEpoch, _securableEpoch, _aclEpoch;
+    // invalidations of one person count up in that person's stripe (people share a stripe by hash, which only costs a
+    // spare reload): bounded memory, and a count never goes back, so a captured value cannot come round again
+    private readonly long[] _principalGens = new long[4096];
 
-    // the epochs keep a read that raced an invalidation from storing what it read before the change (as Principals does)
+    // Every cached value carries the epoch (and a principal set its person's stripe count) read before the lookup, and a hit
+    // must match the current one. Values are stored after the reading transaction commits (Db.AfterCommit), which can be
+    // long after the read and after an invalidation: such a late store, or one that slips in between a store's check and
+    // its write, is never served.
     public void InvalidateAcl() { Interlocked.Increment(ref _aclEpoch); _acls.Clear(); }
     public void InvalidateSecurables()
     {
@@ -113,18 +121,25 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     }
     public void InvalidatePrincipals(Guid? userId = null)
     {
-        if (userId is { } u) _principals.TryRemove(u, out _);
+        if (userId is { } u)
+        {
+            Interlocked.Increment(ref _principalGens[Stripe(u)]);
+            _principals.TryRemove(u, out _);
+        }
         else { Interlocked.Increment(ref _principalEpoch); _principals.Clear(); _dynamicGroups = null; _unitPaths = null; }
     }
+
+    private int Stripe(Guid userId) => (int)((uint)userId.GetHashCode() % (uint)_principalGens.Length);
 
     /// <summary>Every org unit's path (deleted ones too, as the SQL form sees them), cached for a minute.</summary>
     private async Task<IReadOnlyDictionary<Guid, Guid[]>> UnitPaths(Npgsql.NpgsqlConnection c, CancellationToken ct)
     {
-        if (_unitPaths is { } hit && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60)) return hit.Paths;
+        var epoch = Interlocked.Read(ref _principalEpoch);
+        if (_unitPaths is { } hit && hit.Epoch == epoch && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60)) return hit.Paths;
+        var at = DateTime.UtcNow;
         var paths = (await c.QueryAsync<(Guid Id, Guid[] Path)>(new CommandDefinition("select id, path from iam.org_units", cancellationToken: ct)))
             .ToDictionary(x => x.Id, x => x.Path);
-        var epoch = Interlocked.Read(ref _principalEpoch);
-        db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _unitPaths = new UnitPathCache(paths, DateTime.UtcNow); });
+        db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _unitPaths = new UnitPathCache(paths, at, epoch); });
         return paths;
     }
 
@@ -134,10 +149,18 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task<PrincipalSet> Principals(Guid userId, CancellationToken ct = default)
     {
         var epoch = Interlocked.Read(ref _principalEpoch);
-        if (_principals.TryGetValue(userId, out var hit) && hit.Epoch == epoch && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(60))
+        var stripe = Stripe(userId);
+        var gen = Interlocked.Read(ref _principalGens[stripe]);
+        if (_principals.TryGetValue(userId, out var hit) && hit.Epoch == epoch && hit.Gen == gen && DateTime.UtcNow - hit.At < PrincipalTtl)
             return hit.Set;
+        // the age counts from the read, not from the (later) commit that keeps it
+        var at = DateTime.UtcNow;
         var set = await db.Use(c => LoadPrincipals(c, userId, ct), ct);
-        db.AfterCommit(() => _principals[userId] = (set, DateTime.UtcNow, epoch));
+        db.AfterCommit(() =>
+        {
+            if (Interlocked.Read(ref _principalEpoch) == epoch && Interlocked.Read(ref _principalGens[stripe]) == gen)
+                _principals[userId] = (set, at, epoch, gen);
+        });
         return set;
     }
 
@@ -180,14 +203,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             UnitPaths = await UnitPaths(c, ct),
         };
         // dynamic groups: rules over the person's attributes (user.attributes.*, user.orgUnitId, ...)
-        var dynamicGroups = _dynamicGroups;
-        if (dynamicGroups is null)
-        {
-            var epoch = Interlocked.Read(ref _principalEpoch);
-            var loaded = dynamicGroups = (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
-                "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", cancellationToken: ct))).ToList();
-            db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _dynamicGroups ??= loaded; });
-        }
+        var dynamicGroups = await DynamicGroups(c, ct);
         if (dynamicGroups.Count > 0)
         {
             var ctx = set.Context();
@@ -215,26 +231,25 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     // ------------------------------------------------------------------ securables and ACLs
     public async Task<SecurableRow?> Securable(Guid id, CancellationToken ct = default)
     {
-        if (_securables.TryGetValue(id, out var s)) return s;
         var epoch = Interlocked.Read(ref _securableEpoch);
-        s = await db.One<SecurableRow>("select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = @id", new { id }, ct);
-        if (s is { } row) db.AfterCommit(() => { if (Interlocked.Read(ref _securableEpoch) == epoch) _securables[id] = row; });
+        if (_securables.TryGetValue(id, out var hit) && hit.Epoch == epoch) return hit.Row;
+        var s = await db.One<SecurableRow>("select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = @id", new { id }, ct);
+        if (s is { } row) db.AfterCommit(() => { if (Interlocked.Read(ref _securableEpoch) == epoch) _securables[id] = (row, epoch); });
         return s;
     }
 
     public async Task<AssignmentRow[]> Acl(Guid aclId, CancellationToken ct = default)
     {
-        if (_acls.TryGetValue(aclId, out var a)) return a;
         var epoch = Interlocked.Read(ref _aclEpoch);
-        a = (await db.Query<AssignmentRow>("""
+        if (_acls.TryGetValue(aclId, out var hit) && hit.Epoch == epoch) return hit.Rows;
+        var rows = (await db.Query<AssignmentRow>("""
             select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
                    ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
             from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
             where ra.securable_id = @aclId
             """, new { aclId }, ct)).ToArray();
-        var rows = a;
-        db.AfterCommit(() => { if (Interlocked.Read(ref _aclEpoch) == epoch) _acls[aclId] = rows; });
-        return a;
+        db.AfterCommit(() => { if (Interlocked.Read(ref _aclEpoch) == epoch) _acls[aclId] = (rows, epoch); });
+        return rows;
     }
 
     public static bool PrincipalMatches(AssignmentRow a, PrincipalSet p) => a.PrincipalType switch
@@ -386,13 +401,16 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         return [.. (await Acl(root.AclId, ct)).Where(a => a.Effect == "allow" && (a.ValidTo is not { } to || to > now))];
     }
 
-    private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct)
+    private Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct) => db.Use(c => DynamicGroups(c, ct), ct);
+
+    /// <summary>The rules of the dynamic groups (cached until the next <see cref="InvalidatePrincipals"/> of everyone).</summary>
+    private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(Npgsql.NpgsqlConnection c, CancellationToken ct)
     {
-        if (_dynamicGroups is { } hit) return hit;
         var epoch = Interlocked.Read(ref _principalEpoch);
-        var loaded = (await db.Query<(Guid Id, JsonNode Rule)>(
-            "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", ct: ct)).ToList();
-        db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _dynamicGroups ??= loaded; });
+        if (_dynamicGroups is { } hit && hit.Epoch == epoch) return hit.Groups;
+        var loaded = (await c.QueryAsync<(Guid Id, JsonNode Rule)>(new CommandDefinition(
+            "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", cancellationToken: ct))).ToList();
+        db.AfterCommit(() => { if (Interlocked.Read(ref _principalEpoch) == epoch) _dynamicGroups = new DynamicGroupCache(loaded, epoch); });
         return loaded;
     }
 
