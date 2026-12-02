@@ -6,6 +6,7 @@ import { AuthProvider } from "./auth";
 import { AppShell } from "./AppShell";
 import { allRoutes } from "./modules";
 import { NotFound } from "@/components/NotFound";
+import { theme } from "./theme";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -23,17 +24,7 @@ const router = createBrowserRouter([
 
 export function App() {
   return (
-    <ConfigProvider
-      direction="rtl"
-      locale={faIR}
-      theme={{
-        token: {
-          fontFamily: "Vazirmatn, Tahoma, sans-serif",
-          colorPrimary: "#1f4e8c",
-          borderRadius: 6,
-        },
-      }}
-    >
+    <ConfigProvider direction="rtl" locale={faIR} theme={theme}>
       <AntApp>
         <QueryClientProvider client={queryClient}>
           <AuthProvider>
