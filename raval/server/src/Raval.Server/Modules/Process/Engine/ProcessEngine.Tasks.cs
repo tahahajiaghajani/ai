@@ -114,13 +114,17 @@ public sealed partial class ProcessEngine
         if (!task.ActionAllowed(action)) throw ApiException.BadRequest($"«{label}» برای این مرحله مجاز نیست.");
     }
 
-    private static async Task AffectCandidates(EngineRun run, TaskRow task, CancellationToken ct)
+    private async Task AffectCandidates(EngineRun run, TaskRow task, CancellationToken ct)
     {
         if (task.AssigneeId is { } a) run.Affected.Add(a);
         foreach (var u in task.CandidateUsers) run.Affected.Add(u);
         var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
         if (task.CandidateGroups.Length > 0 || task.CandidateUnits.Length > 0 || roles.Count > 0)
-            foreach (var u in await AssignmentResolver.ExpandUsers(run.Tx, [], task.CandidateGroups, task.CandidateUnits, roles, 300, ct)) run.Affected.Add(u);
+        {
+            // the same bound as a new task's announcement (ProcessSettings.LivePushLimit)
+            var limit = (await settings.Get<ProcessSettings>(ct)).LivePushLimit;
+            foreach (var u in await AssignmentResolver.ExpandUsers(run.Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, ct)) run.Affected.Add(u);
+        }
     }
 
     private static async Task<string> UserName(EngineRun run, Guid id, CancellationToken ct) =>

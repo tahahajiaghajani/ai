@@ -92,7 +92,10 @@ public sealed class JobWorker(
         {
             try
             {
-                await using var c = await db.OpenAsync(stop);
+                // a connection of its own, outside the pool: LISTEN holds it for the life of the process, and every pooled
+                // connection is needed by requests and jobs at peak hours
+                await using var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(db.ConnectionString) { Pooling = false }.ConnectionString);
+                await c.OpenAsync(stop);
                 c.Notification += (_, e) => Wake(e.Payload);
                 await c.ExecuteAsync($"listen {JobQueue.Channel}");
                 while (!stop.IsCancellationRequested) await c.WaitAsync(TimeSpan.FromSeconds(30), stop);

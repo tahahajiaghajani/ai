@@ -39,7 +39,7 @@ public sealed class AuthModule : IModule
         g.MapPost("/change-password", ChangePassword).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/setup", MfaSetup).RequireAuthorization();
         g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization().RequireRateLimiting("login");
-        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("login");
+        g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("mfa");
         g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization().RequireRateLimiting("login");
         // sessions that still work: not revoked, not expired, not idle past the policy (as SessionStore.Validate decides)
         g.MapGet("/sessions", async (UserContext who, Db db, SettingsService settings, CancellationToken ct) =>
@@ -106,7 +106,7 @@ public sealed class AuthModule : IModule
         if (u is { Source: "local" })
         {
             if (!s.AllowLocalLogin && !u.IsSystemAdmin) return await Fail("local_disabled", u.Id);
-            if (!PasswordHasher.Verify(req.Password, u.PasswordHash)) return await Fail("bad_password", u.Id);
+            if (!await PasswordHasher.VerifyAsync(req.Password, u.PasswordHash, ct)) return await Fail("bad_password", u.Id);
             userId = u.Id;
         }
         else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct))
@@ -199,7 +199,7 @@ public sealed class AuthModule : IModule
         if (string.IsNullOrEmpty(req.Current)) throw ApiException.Validation(new Dictionary<string, string[]> { ["current"] = ["گذرواژهٔ فعلی را وارد کنید."] });
         if (string.IsNullOrEmpty(req.New)) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = ["گذرواژهٔ جدید را وارد کنید."] });
         // a wrong current password counts like a failed sign-in: whoever holds a stolen session cannot find the password
-        if (!PasswordHasher.Verify(req.Current, row.Hash))
+        if (!await PasswordHasher.VerifyAsync(req.Current, row.Hash, ct))
         {
             await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
             throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
@@ -208,8 +208,9 @@ public sealed class AuthModule : IModule
         var errors = PasswordPolicy.Check(req.New, s, u.Username);
         if (req.New == req.Current) errors.Add("گذرواژهٔ جدید باید با قبلی فرق داشته باشد.");
         if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = [.. errors] });
+        var newHash = await PasswordHasher.HashAsync(req.New, ct);
         await db.Exec("update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = false, failed_logins = 0, updated_at = now() where id = @id",
-            new { id = u.Id, h = PasswordHasher.Hash(req.New) }, ct);
+            new { id = u.Id, h = newHash }, ct);
         await sessions.RevokeAll(u.Id, u.SessionId, ct);
         sessions.Forget(u.Id);
         await audit.Write(who, "auth.password_changed", "user", u.Id.ToString(), ct: ct);
@@ -304,7 +305,7 @@ public sealed class AuthModule : IModule
         {
             var password = req.Password ?? req.Current;
             if (string.IsNullOrEmpty(password)) throw ApiException.BadRequest("گذرواژهٔ حساب را وارد کنید.", "password_required");
-            if (!PasswordHasher.Verify(password, row.Hash))
+            if (!await PasswordHasher.VerifyAsync(password, row.Hash, ct))
             {
                 await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
                 throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
@@ -384,7 +385,7 @@ public sealed class AuthModule : IModule
         if (errors.Count > 0 || req.Username is null || req.DisplayName is null || req.Password is null)
             throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
         var id = Guid.CreateVersion7();
-        var hash = PasswordHasher.Hash(req.Password);
+        var hash = await PasswordHasher.HashAsync(req.Password, ct);
         await db.Tx(async (c, tx) =>
         {
             // submissions arriving together: one at a time, and only the first finds the database without people

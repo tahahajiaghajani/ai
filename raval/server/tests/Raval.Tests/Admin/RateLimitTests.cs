@@ -13,7 +13,8 @@ public class RateLimitTests(AdminApp app) : IClassFixture<AdminApp>
     {
         var c = app.Client();
         HttpResponseMessage? last = null;
-        for (var i = 0; i < 21; i++)
+        // one more than the sign-ins this address may make in a minute (server.loginsPerAddressPerMinute)
+        for (var i = 0; i <= app.Options.Server.LoginsPerAddressPerMinute; i++)
         {
             last?.Dispose();
             last = await c.PostAsJsonAsync("/api/auth/login", new { username = "", password = "" });

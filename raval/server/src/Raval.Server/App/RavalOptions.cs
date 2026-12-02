@@ -44,6 +44,13 @@ public sealed class ServerOptions
     public long MaxUploadBytes { get; set; } = 200L * 1024 * 1024;
     /// <summary>Path of the web app (index.html + assets); default: wwwroot next to the executable.</summary>
     public string? WebRoot { get; set; }
+    /// <summary>Reverse proxies or load balancers in front of Raval (IP addresses or CIDR ranges, e.g. "10.0.0.5",
+    /// "10.20.0.0/16"): only a request from one of these has its X-Forwarded-For taken as the client's address (sign-in
+    /// limits, IP allow list, sessions, audit). Empty: the TCP peer is the client.</summary>
+    public List<string> TrustedProxies { get; set; } = [];
+    /// <summary>Sign-ins allowed per client address and minute (two-step codes have the same budget of their own); a
+    /// branch behind one NAT address signs in through it at 8 o'clock. Accounts are protected by the lockout.</summary>
+    public int LoginsPerAddressPerMinute { get; set; } = 60;
 }
 
 public sealed class DbOptions

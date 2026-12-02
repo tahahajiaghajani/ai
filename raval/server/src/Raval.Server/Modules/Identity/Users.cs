@@ -226,13 +226,13 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
             {
                 var pe = PasswordPolicy.Check(input.Password, s, p.Username);
                 if (pe.Count > 0) errors["password"] = [.. pe];
-                hash = PasswordHasher.Hash(input.Password);
+                hash = await PasswordHasher.HashAsync(input.Password, ct);
                 mustChange = input.MustChangePassword ?? true;
             }
             else
             {
                 temporary = IdentityText.TemporaryPassword(s, p.Username);
-                hash = PasswordHasher.Hash(temporary);
+                hash = await PasswordHasher.HashAsync(temporary, ct);
                 mustChange = true;
             }
         }
@@ -422,13 +422,14 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         else if (PasswordPolicy.Check(password, s, cur.Username) is { Count: > 0 } pe)
             throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. pe] });
         var mustChange = temporary is not null || input.MustChange != false;
+        var hash = await PasswordHasher.HashAsync(password, ct);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
                 update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = @mustChange,
                   failed_logins = 0, locked_until = null, updated_at = now()
                 where id = @id
-                """, new { id, h = PasswordHasher.Hash(password), mustChange }, ct));
+                """, new { id, h = hash, mustChange }, ct));
             await audit.Log(who, "user.password_reset", "user", id.ToString(), new { mustChange, generated = temporary is not null }, tx: tx, ct: ct);
             if (who.User?.Id != id)
                 await notifier.Add(tx, Notice.Of(id, "security.password_reset", "گذرواژهٔ حساب شما بازنشانی شد",

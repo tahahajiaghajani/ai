@@ -56,6 +56,9 @@ public sealed class FakeLlm
     public int Completed;
     public int Running;
     public int MaxRunning;
+    /// <summary>Chat and embedding requests the server holds right now (received, not yet answered in full), and the most at once.</summary>
+    public int InFlight;
+    public int MaxInFlight;
     /// <summary>/health answers 503 ("Loading model") this many times before 200.</summary>
     public int LoadingHealthChecks;
     public int HealthCalls;
@@ -100,9 +103,20 @@ public sealed class FakeLlm
         return d.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(a.Contains) / (double)Math.Max(1, a.Count);
     }
 
+    private void EnterFlight() => InterlockedMax(ref MaxInFlight, Interlocked.Increment(ref InFlight));
+    private void LeaveFlight() => Interlocked.Decrement(ref InFlight);
+
     private async Task<HttpResponseMessage> Chat(JsonObject body, CancellationToken ct)
     {
         ChatRequests.Enqueue(body);
+        EnterFlight();
+        var streaming = false;
+        try { var r = await ChatAnswer(body, ct, () => streaming = true); return r; }
+        finally { if (!streaming) LeaveFlight(); }
+    }
+
+    private async Task<HttpResponseMessage> ChatAnswer(JsonObject body, CancellationToken ct, Action streaming)
+    {
         if (Interlocked.Decrement(ref FailChat) >= 0)
         {
             var failed = Json(FailStatus, new { error = new { message = FailMessage, type = "server_error" } });
@@ -118,6 +132,7 @@ public sealed class FakeLlm
         var pipe = new Pipe();
         var running = Interlocked.Increment(ref Running);
         InterlockedMax(ref MaxRunning, running);
+        streaming(); // the stream leaves the flight count when it ends
         _ = Task.Run(async () =>
         {
             var aborted = false;
@@ -137,6 +152,7 @@ public sealed class FakeLlm
             {
                 if (aborted) Interlocked.Increment(ref Aborted);
                 Interlocked.Decrement(ref Running);
+                LeaveFlight();
                 await pipe.Writer.CompleteAsync();
             }
         });
@@ -166,6 +182,13 @@ public sealed class FakeLlm
     private async Task<HttpResponseMessage> Embeddings(JsonObject body, CancellationToken ct)
     {
         EmbedRequests.Enqueue(body);
+        EnterFlight();
+        try { return await EmbeddingAnswer(body, ct); }
+        finally { LeaveFlight(); }
+    }
+
+    private async Task<HttpResponseMessage> EmbeddingAnswer(JsonObject body, CancellationToken ct)
+    {
         if (EmbedGate is { } gate) await gate.Task.WaitAsync(ct);
         var inputs = body["input"]!.AsArray().Select(x => x!.GetValue<string>()).ToList();
         return Json(HttpStatusCode.OK, new

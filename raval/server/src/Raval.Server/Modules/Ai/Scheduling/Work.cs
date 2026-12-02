@@ -41,6 +41,9 @@ internal abstract class WorkItem
     /// <summary>Fair-share key: one flow per person; system work (no person) per feature.</summary>
     public string Flow { get; }
     public bool IsSystem => Caller.UserId is null;
+    /// <summary>A call the person asked for (Interactive, Standard): counts against their queue limit. Background and
+    /// Bulk work under their name (their documents' embeddings and summaries, their cases' AI tasks) is system work.</summary>
+    public bool Personal => !IsSystem && Caller.Priority <= AiPriority.Standard;
     /// <summary>Estimated tokens: the deficit round-robin charges this, so heavy calls get fewer turns.</summary>
     public long Cost { get; }
     public TimeSpan Timeout { get; }
@@ -199,6 +202,9 @@ internal sealed record TargetSpec(
     bool Adaptive = false,
     bool External = false)
 {
+    /// <summary>Calls the provider takes at once over all its targets (one server hosting the chat and the embedding
+    /// model shares its GPU); 0 = no limit beyond each target's own slots (the bundled runtime runs a process per model).</summary>
+    public int ProviderCapacity { get; init; }
     public Func<TargetAvailability> Availability { get; init; } = () => TargetAvailability.Ready;
     /// <summary>Asks a lazily loaded model to start (called while work waits for an unloaded target).</summary>
     public Action? Wake { get; init; }
@@ -275,6 +281,8 @@ internal sealed class ClassQueue
     public int Count { get; private set; }
     public IEnumerable<WorkItem> Items => _ring.SelectMany(f => f.Items);
     internal IReadOnlyList<FlowQueue> Flows => _ring;
+    /// <summary>Calls of one flow waiting in this class.</summary>
+    public int CountOf(string flow) => _flows.TryGetValue(flow, out var f) ? f.Items.Count : 0;
 
     public void Add(WorkItem item, bool front = false)
     {

@@ -75,7 +75,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
         // only this fixture runs engine jobs (deterministic timers)
         var settings = Services.GetRequiredService<SettingsService>();
         var q = await settings.Get<QueueSettings>();
-        q.PausedLanes = ["engine"];
+        q.PausedLanes = ["engine", "ai"]; // process AI tasks run in the AI lane
         await settings.Set(q, null);
     }
 
@@ -262,6 +262,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
     private sealed class Claimed
     {
         public Guid Id { get; set; }
+        public string Lane { get; set; } = "";
         public string Kind { get; set; } = "";
         public JsonObject? Payload { get; set; }
         public int Attempts { get; set; }
@@ -272,7 +273,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
     /// <summary>Freezes the engine clock at a Tehran local time (SLA arithmetic exact to the second, whatever the machine load).</summary>
     public void FreezeAt(DateTime tehranLocal) => Clock.Frozen = Raval.Core.Persian.Jalali.FromTehran(tehranLocal);
 
-    /// <summary>Moves the engine clock forward and runs every engine job that is due by then (jobs they queue too).</summary>
+    /// <summary>Moves the engine clock forward and runs every engine job (and process AI task, AI lane) that is due by then (jobs they queue too).</summary>
     public async Task<int> RunJobs(TimeSpan? advance = null, int max = 500)
     {
         if (advance is { } a) Clock.Advance(a);
@@ -283,8 +284,8 @@ public sealed class ProcessTestApp : IAsyncLifetime
         {
             var job = await Database.Db.One<Claimed>("""
                 update core.jobs set status = 'running', attempts = attempts + 1, started_at = coalesce(started_at, now()), locked_by = 'test', locked_until = now() + interval '5 minutes'
-                where id = (select id from core.jobs where lane = 'engine' and status = 'queued' and run_at <= @until order by run_at, id limit 1 for update skip locked)
-                returning id, kind, payload, attempts, max_attempts, owner_id
+                where id = (select id from core.jobs where lane in ('engine', 'ai') and status = 'queued' and run_at <= @until order by run_at, id limit 1 for update skip locked)
+                returning id, lane, kind, payload, attempts, max_attempts, owner_id
                 """, new { until });
             if (job is null) break;
             JobOutcome outcome;
@@ -297,7 +298,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
                 {
                     outcome = await handler.Handle(new JobContext
                     {
-                        Id = job.Id, Kind = job.Kind, Lane = Lanes.Engine, Payload = job.Payload ?? [], Attempt = job.Attempts, MaxAttempts = job.MaxAttempts,
+                        Id = job.Id, Kind = job.Kind, Lane = job.Lane, Payload = job.Payload ?? [], Attempt = job.Attempts, MaxAttempts = job.MaxAttempts,
                         OwnerId = job.OwnerId, Services = scope.ServiceProvider,
                     }, default);
                 }
@@ -428,24 +429,30 @@ public sealed class FakeFormRecords : IFormRecords
 public sealed class RecordingHubLifetimeManager(Microsoft.Extensions.Logging.ILogger<Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>> log)
     : Microsoft.AspNetCore.SignalR.DefaultHubLifetimeManager<Raval.Core.Realtime.LiveHub>(log)
 {
-    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Group, string Type)> _sent = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Group, string Type, JsonNode? Data)> _sent = new();
 
     /// <summary>How many events of a type a person (group "u:{id}") got so far.</summary>
     public int Count(Guid user, string type) => _sent.Count(x => x.Group == "u:" + user && x.Type == type);
 
+    /// <summary>The data of the events of a type a person got so far.</summary>
+    public List<JsonNode?> Data(Guid user, string type) => _sent.Where(x => x.Group == "u:" + user && x.Type == type).Select(x => x.Data).ToList();
+
     public override Task SendGroupsAsync(IReadOnlyList<string> groupNames, string methodName, object?[] args, CancellationToken cancellationToken = default)
     {
-        foreach (var g in groupNames) _sent.Enqueue((g, TypeOf(args)));
+        foreach (var g in groupNames) _sent.Enqueue((g, TypeOf(args), DataOf(args)));
         return base.SendGroupsAsync(groupNames, methodName, args, cancellationToken);
     }
 
     public override Task SendGroupAsync(string groupName, string methodName, object?[] args, CancellationToken cancellationToken = default)
     {
-        _sent.Enqueue((groupName, TypeOf(args)));
+        _sent.Enqueue((groupName, TypeOf(args), DataOf(args)));
         return base.SendGroupAsync(groupName, methodName, args, cancellationToken);
     }
 
     private static string TypeOf(object?[] args) => args.FirstOrDefault() is { } a ? a.GetType().GetProperty("type")?.GetValue(a) as string ?? "" : "";
+
+    private static JsonNode? DataOf(object?[] args) =>
+        args.FirstOrDefault() is { } a && a.GetType().GetProperty("data")?.GetValue(a) is { } d ? JsonSerializer.SerializeToNode(d, Raval.Core.Http.Json.Options) : null;
 }
 
 /// <summary>Canned HTTP responses for connector tests.</summary>

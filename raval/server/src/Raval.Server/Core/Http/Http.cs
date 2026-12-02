@@ -115,8 +115,11 @@ public static class ErrorHandling
                 if (!StringValues.IsNullOrEmpty(hsts)) ctx.Response.Headers.StrictTransportSecurity = hsts;
                 ctx.Response.StatusCode = status == 499 ? 400 : status;
                 ctx.Response.ContentType = "application/problem+json";
-                if (ex is ApiException { Status: 429 } a && a.Extra is not null)
-                    ctx.Response.Headers.RetryAfter = JsonSerializer.SerializeToElement(a.Extra, Json.Options).GetProperty("retryAfter").ToString();
+                if (ex is ApiException { Status: 429 or 503, Extra: { } wait }
+                    && JsonSerializer.SerializeToElement(wait, Json.Options) is { ValueKind: JsonValueKind.Object } w && w.TryGetProperty("retryAfter", out var retryAfter))
+                    ctx.Response.Headers.RetryAfter = retryAfter.ToString();
+                // the database was busy (pool timeout, statement timeout): a client may try again shortly
+                if (code is "db_unavailable" or "db_timeout") ctx.Response.Headers.RetryAfter = "5";
                 await ctx.Response.WriteAsync(JsonSerializer.Serialize(new { status, code, title, errors, extra, traceId = ctx.TraceIdentifier }, Json.Options));
             }
         });

@@ -38,6 +38,7 @@ public sealed class ProcessModule : IModule
         services.AddJobHandler<TimerJob>();
         services.AddJobHandler<AsyncContinuationJob>();
         services.AddJobHandler<ServiceTaskJob>();
+        services.AddJobHandler<AiServiceTaskJob>();
         services.AddJobHandler<MessageJob>();
         services.AddJobHandler<SignalJob>();
         services.AddJobHandler<SlaJob>();

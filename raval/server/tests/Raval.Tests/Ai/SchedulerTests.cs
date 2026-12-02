@@ -53,6 +53,9 @@ internal sealed class GateExecutor : IWorkExecutor
     }
 
     public bool IsRunning(WorkItem item) => _gates.ContainsKey(item.Id);
+
+    /// <summary>Calls running now (single calls: one per batch).</summary>
+    public int RunningCount => _gates.Count;
 }
 
 public class SchedulerTests
@@ -63,7 +66,11 @@ public class SchedulerTests
     private readonly AiMetrics _metrics;
     private readonly AiScheduler _s;
 
-    public SchedulerTests()
+    private readonly Xunit.Abstractions.ITestOutputHelper? _output;
+
+    public SchedulerTests(Xunit.Abstractions.ITestOutputHelper output) : this() => _output = output;
+
+    private SchedulerTests()
     {
         _metrics = new AiMetrics(_time);
         _s = new AiScheduler(_exec, _res, _metrics, _time, NullLogger<AiScheduler>.Instance);
@@ -314,6 +321,130 @@ public class SchedulerTests
         _s.Dispose();
     }
 
+    private static async Task<AiBusyException> Refusal(ChatWork w) =>
+        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Channel.Reader.ReadAllAsync()) { } });
+
+    [Fact]
+    public async Task AFullQueueMakesRoomForSomeoneWithNothingWaitingByDroppingFromTheLongestFlow()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 6, PerUserConcurrency = 1 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        // one person runs four questions at once, two others one each: the queue is full
+        var greedy = Enumerable.Range(0, 4).Select(_ => Chat(1)).ToList();
+        foreach (var w in greedy) _s.Enqueue(w);
+        var two = Chat(2);
+        var three = Chat(3);
+        _s.Enqueue(two);
+        _s.Enqueue(three);
+        Assert.Equal(6, _s.Waiting);
+        // someone with nothing waiting gets in: the newest call of the person holding the most places makes room
+        var newcomer = Chat(4);
+        _s.Enqueue(newcomer);
+        Assert.Equal(6, _s.Waiting);
+        Assert.False(newcomer.IsFinished);
+        Assert.True(greedy[3].IsFinished);
+        Assert.Equal(WorkOutcome.Rejected, greedy[3].Outcome);
+        Assert.InRange((await Refusal(greedy[3])).RetryAfterSeconds, 3, 600);
+        Assert.All(greedy.Take(3).Concat([two, three]), w => Assert.False(w.IsFinished));
+        // the person still holding three places loses the next one to another newcomer
+        var other = Chat(5);
+        _s.Enqueue(other);
+        Assert.True(greedy[2].IsFinished);
+        Assert.False(other.IsFinished);
+        // now nobody holds clearly more places than a person already waiting: their second call is refused
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(2)));
+        Assert.Equal(6, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AFullQueueGivesAPlaceToSomeoneNotServedLatelyOverPeopleServedAgainAndAgain()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 3, PerUserConcurrency = 1 };
+        Targets(Target(capacity: 1));
+        // persons 1-3 asked and were answered three times each in the last minutes
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        for (var round = 0; round < 3; round++)
+            for (var p = 1; p <= 3; p++)
+            {
+                var w = Chat(p);
+                _s.Enqueue(w);
+                await Wait.Until(() => w.IsFinished, what: "answered");
+                _time.Advance(TimeSpan.FromSeconds(5));
+            }
+        _exec.Immediate = null;
+        _s.Enqueue(Chat(0));
+        await Wait.Until(() => _s.Running == 1, what: "the model is busy");
+        // they ask again at once and fill the queue; then someone who was not served lately comes
+        var cycling = Enumerable.Range(1, 3).Select(p => Chat(p)).ToList();
+        foreach (var w in cycling) _s.Enqueue(w);
+        var late = Chat(4);
+        _s.Enqueue(late);
+        Assert.False(late.IsFinished);
+        Assert.Single(cycling, w => w.IsFinished && w.Outcome == WorkOutcome.Rejected);
+        Assert.Equal(3, _s.Waiting);
+        // between people served about as often, nobody is pushed out: the full queue refuses the newcomer
+        var again = cycling.First(w => w.IsFinished);
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(Array.IndexOf(Users, again.Caller.UserId!.Value))));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AFullQueueGivesWayToHigherClassesBeforeRefusingThem()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 2 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        var summaries = new[] { Chat(1, AiPriority.Background), Chat(1, AiPriority.Background) };
+        foreach (var w in summaries) _s.Enqueue(w);
+        // a person at the assistant is not refused because document summaries fill the queue
+        var ask = Chat(2);
+        _s.Enqueue(ask);
+        Assert.False(ask.IsFinished);
+        Assert.True(summaries[1].IsFinished);
+        Assert.Equal(WorkOutcome.Rejected, summaries[1].Outcome);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AFullChatQueueDoesNotRefuseCallsForAnIdleEmbeddingModel()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 3 };
+        Targets(Target("t1", capacity: 1), Target("e1", capacity: 2, kind: WorkKind.Embed, batch: 32));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        for (var i = 1; i <= 3; i++) _s.Enqueue(Chat(i));
+        // the chat model's queue is full …
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(4)));
+        // … but a document search embeds its query on the idle embedding model at once
+        var search = Embed(5, 1, AiPriority.Interactive);
+        _s.Enqueue(search);
+        await Wait.Until(() => _exec.IsRunning(search), what: "the query embedding runs");
+        // and ingestion's embeddings wait in the embedding model's own queue
+        _s.Enqueue(Embed(6, 32));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task APersonsQueueLimitCountsWhatTheyAskNotTheSystemWorkUnderTheirName()
+    {
+        _s.Policy = _s.Policy with { MaxQueuePerUser = 2 };
+        Targets(Target(capacity: 1));
+        _s.Enqueue(Chat(0));
+        await StartedItems(1);
+        // the summaries of five documents they uploaded wait under their name: none is refused for their limit …
+        for (var i = 0; i < 5; i++) _s.Enqueue(Chat(1, AiPriority.Background));
+        // … and they do not use up the room for the person's own questions
+        _s.Enqueue(Chat(1));
+        _s.Enqueue(Chat(1, AiPriority.Standard));
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(1)));
+        Assert.Equal(7, _s.Waiting);
+        _s.Dispose();
+    }
+
     [Fact]
     public async Task CancellingAWaitingCallRemovesIt()
     {
@@ -347,6 +478,112 @@ public class SchedulerTests
         Assert.Contains(running.Id, _exec.Cancelled);
         Assert.Equal(WorkOutcome.Cancelled, running.Outcome);
         Assert.Equal(0, _s.Running);
+    }
+
+    [Fact]
+    public async Task AProvidersConcurrentRequestsAreSharedByItsModels()
+    {
+        // one GPU server hosts the chat and the embedding model; the administrator allows it two requests at once
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target("chat", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 },
+            Target("emb", capacity: 2, kind: WorkKind.Embed) with { ProviderId = "gpu", ProviderCapacity = 2 });
+        var calls = new List<WorkItem>();
+        for (var i = 0; i < 4; i++)
+        {
+            calls.Add(Chat(i, target: "chat"));
+            calls.Add(Embed(i + 4, 1, AiPriority.Interactive, target: "emb"));
+        }
+        foreach (var w in calls)
+        {
+            _s.Enqueue(w);
+            _time.Advance(TimeSpan.FromMilliseconds(1));
+        }
+        await Task.Delay(100);
+        Assert.Equal(2, _exec.RunningCount);
+        // as calls end, the oldest waiting call of either model takes the slot; never more than two run
+        var most = 0;
+        while (calls.Any(w => !w.IsFinished))
+        {
+            await Wait.Until(() => calls.Any(_exec.IsRunning), what: "a call runs");
+            most = Math.Max(most, _exec.RunningCount);
+            _exec.Finish(calls.First(_exec.IsRunning));
+            await Task.Delay(20);
+        }
+        Assert.Equal(2, most);
+        Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        // both models were served from the shared slots: the short embeddings did not wait for the whole chat queue
+        var lastChat = calls.OfType<ChatWork>().Max(w => w.StartSeq);
+        Assert.All(calls.OfType<EmbedWork>(), e => Assert.True(e.StartSeq < lastChat));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AShortQueryEmbeddingTakesTheProvidersNextSlotAheadOfItsChatQueue()
+    {
+        // one server, two requests at once, thirty people at the assistant: a document search's query embedding (tens of
+        // milliseconds) waits for the next free slot, not for the whole chat queue (minutes)
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target("chat", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 },
+            Target("emb", capacity: 2, kind: WorkKind.Embed) with { ProviderId = "gpu", ProviderCapacity = 2 });
+        var chats = Enumerable.Range(0, 12).Select(i => Chat(i % 10, target: "chat")).ToList();
+        foreach (var w in chats)
+        {
+            _s.Enqueue(w);
+            _time.Advance(TimeSpan.FromSeconds(1));
+        }
+        await StartedItems(2);
+        var search = Embed(9, 1, AiPriority.Interactive, target: "emb");
+        _s.Enqueue(search);
+        _exec.Finish(chats[0]);
+        await Wait.Until(() => _exec.IsRunning(search), what: "the query embedding takes the freed slot");
+        Assert.Equal(1, chats.Count(_exec.IsRunning));
+        // background embeddings (re-indexing) do not jump ahead of the people at the assistant
+        var reindex = Embed(8, 32, AiPriority.Background, target: "emb");
+        _s.Enqueue(reindex);
+        _exec.Finish(search);
+        await Wait.Until(() => chats.Count(_exec.IsRunning) == 2, what: "the next chat takes the slot");
+        Assert.False(_exec.IsRunning(reindex));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AProviderServingFewerThanItsSlotsIsNotHammeredWithRetries()
+    {
+        // the provider was registered with two slots but serves one call at a time now: a second call gets 429 with
+        // Retry-After 4 s at once (a shared gateway, a cloud rate limit)
+        Targets(Target(capacity: 2));
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        var refused = 0;
+        _exec.Immediate = (_, _) =>
+        {
+            if (_exec.RunningCount == 0) return null; // accepted: runs until the test finishes it
+            Interlocked.Increment(ref refused);
+            return ExecResult.Retry(new AiBusyException(4, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."), TimeSpan.FromSeconds(4));
+        };
+        var calls = Enumerable.Range(0, 15).Select(i => Chat(i % 10, timeout: TimeSpan.FromMinutes(10))).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        var answered = 0;
+        var runningSince = new Dictionary<long, int>();
+        for (var second = 0; second < 150 && answered < calls.Count; second++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            foreach (var w in calls.Where(_exec.IsRunning).ToList())
+            {
+                runningSince.TryAdd(w.Id, second);
+                if (second - runningSince[w.Id] < 3) continue; // 3 s an answer (shorter than the limiter's cooldown)
+                _exec.Finish(w);
+                answered++;
+            }
+            await Task.Delay(20);
+            _s.Tick();
+            await Task.Delay(20);
+        }
+        _output?.WriteLine($"{answered} answered, {calls.Count(w => w.Outcome == WorkOutcome.Error)} failed, provider refused {refused} calls");
+        Assert.Equal(calls.Count, answered);
+        // nobody's accepted call failed for "too many attempts", and the provider heard about one refused call per answer at most
+        Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        Assert.True(refused <= answered, $"{refused} refused calls for {answered} answers");
+        _s.Dispose();
     }
 
     [Fact]
@@ -686,7 +923,11 @@ public class SchedulerTests
         var now = _time.GetUtcNow();
         for (var i = 0; i < 3; i++) t.Limiter.OnOverload(now.AddSeconds(6 * i), _s.Policy.Aimd);
         Assert.Equal(1, t.Limiter.Limit);
-        // the re-index goes on: work keeps waiting, so the target is never idle at a tick
+        // while the provider's 429 holds the limit, an idle tick does not undo the cut
+        _s.Tick();
+        Assert.Equal(1, t.Limiter.Limit);
+        // a minute later the re-index goes on: work keeps waiting, so the target is never idle at a tick
+        _time.Advance(TimeSpan.FromMinutes(1.5));
         _exec.Immediate = (_, _) => ExecResult.Ok();
         var parts = Enumerable.Range(0, 40).Select(i => Embed(i % 10, 1)).ToList();
         foreach (var w in parts) _s.Enqueue(w);

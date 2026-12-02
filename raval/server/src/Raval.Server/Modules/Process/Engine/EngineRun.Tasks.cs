@@ -125,6 +125,7 @@ public sealed partial class EngineRun
             states = new Jsonb(t.FieldStates), config = new Jsonb(t.Config), ret = new Jsonb(t.ReturnInfo), t.Approval, t.ParentTaskId,
         }, Ct));
         CreatedTasks.Add(t.Id);
+        ChangedTasks.Add(t.Id);
     }
 
     /// <summary>Participants, notifications and live refresh for a new task.</summary>
@@ -312,11 +313,14 @@ public sealed partial class EngineRun
         await C.ExecuteAsync(Tx.Cmd("insert into bpm.comments (id, instance_id, task_id, author_id, body, created_at) values (@id, @instanceId, @taskId, @author, @body, @now)",
             new { id = Guid.CreateVersion7(), instanceId, taskId, author, body = body.Trim(), now = Now }, Ct));
 
-    public async Task TaskAction(Guid instanceId, Guid? taskId, string action, Guid? actor, Guid? onBehalfOf, Guid? target, string? note, JsonObject? data = null) =>
+    public async Task TaskAction(Guid instanceId, Guid? taskId, string action, Guid? actor, Guid? onBehalfOf, Guid? target, string? note, JsonObject? data = null)
+    {
+        if (taskId is { } changed) ChangedTasks.Add(changed);
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.task_actions (id, task_id, instance_id, action, actor_id, on_behalf_of, target_user_id, note, data, created_at)
             values (@id, @taskId, @instanceId, @action, @actor, @onBehalfOf, @target, @note, @data, @now)
             """, new { id = Guid.CreateVersion7(), taskId, instanceId, action, actor, onBehalfOf, target, note, data = new Jsonb(data), now = Now }, Ct));
+    }
 
     // ------------------------------------------------------------------------------------------ return («برگشت»)
     /// <summary>The step before a task (@i instance, @created the task's creation, @id the task): node and who did it.</summary>

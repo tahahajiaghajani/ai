@@ -72,7 +72,11 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var raw = tx is not null
             ? await tx.Connection!.QueryFirstOrDefaultAsync<JsonObject>(tx.Cmd(sql, new { formId, version }, ct))
             : await db.One<JsonObject>(sql, new { formId, version }, ct);
-        return raw is null ? null : cache.Put(formId, version, raw);
+        if (raw is null) return null;
+        var entry = SchemaCache.Entry(raw);
+        // read inside a transaction it may be the version that transaction publishes: kept once committed
+        db.AfterCommit(() => cache.Store(formId, version, entry));
+        return entry;
     }
 
     /// <summary>The current published schema, or the draft when the form was never published.</summary>

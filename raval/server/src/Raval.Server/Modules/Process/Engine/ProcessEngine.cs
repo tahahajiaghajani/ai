@@ -77,8 +77,9 @@ public sealed partial class ProcessEngine(
     public IFormRecords? Forms => services.GetService<IFormRecords>();
 
     // ====================================================================================== infrastructure
-    internal async Task<Guid> Enqueue(NpgsqlTransaction tx, string kind, object payload, DateTime runAt, string? dedupe, CancellationToken ct, int maxAttempts = 5) =>
-        await queue.Enqueue(Lanes.Engine, kind, payload, new EnqueueOptions(Priority: 10, RunAt: runAt, DedupeKey: dedupe, MaxAttempts: maxAttempts), tx, ct);
+    internal async Task<Guid> Enqueue(NpgsqlTransaction tx, string kind, object payload, DateTime runAt, string? dedupe, CancellationToken ct, int maxAttempts = 5,
+        string lane = Lanes.Engine) =>
+        await queue.Enqueue(lane, kind, payload, new EnqueueOptions(Priority: 10, RunAt: runAt, DedupeKey: dedupe, MaxAttempts: maxAttempts), tx, ct);
 
     internal static Task CancelJobs(NpgsqlTransaction tx, string dedupePattern, CancellationToken ct) =>
         tx.Connection!.ExecuteAsync(tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where status = 'queued' and dedupe_key like @p",
@@ -145,7 +146,8 @@ public sealed partial class ProcessEngine(
         if (run.Affected.Count == 0) return;
         try
         {
-            await live.ToUsers(run.Affected, "kartable.changed", new { instances = run.Instances.Select(i => i.Row.Id) });
+            // coalesced per person (a busy group queue would otherwise push to every member on every task event)
+            await live.KartableChanged(run.Affected, run.Instances.Select(i => i.Row.Id).ToList(), run.ChangedTasks.ToList());
         }
         catch (Exception e) { log.LogDebug(e, "live push failed"); }
     }
@@ -226,15 +228,18 @@ public sealed partial class ProcessEngine(
         var data = input.Data ?? [];
         var instanceId = Guid.CreateVersion7();
         var userId = who.User?.Id;
+        // the start form is looked up before the transaction: from its save on, the form's numbering counter stays locked until commit
+        var formKey = start.Obj("form")?["key"].S();
+        var startForm = formKey is not null && Forms is { } lookup
+            ? await lookup.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
+              ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.")
+            : null;
         var result = await InRun(who, null, async run =>
         {
             Guid? recordId = null;
             var vars = new JsonObject();
-            var formKey = start.Obj("form")?["key"].S();
-            if (formKey is not null && Forms is { } forms)
+            if (startForm is { } def && Forms is { } forms)
             {
-                var def = await forms.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
-                    ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.");
                 var fields = forms.Fields(def.Schema);
                 var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
                 var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
@@ -572,6 +577,9 @@ public sealed partial class ProcessEngine(
         ConnectorOutcome? outcome = null;
         if (ExternalConnectors.IsExternal(s.Config["type"].S()))
             outcome = await connectors.Execute(new ConnectorCall(s.Config, s.Vars, instanceId, s.NodeId, s.NodeName, s.Initiator, s.Sensitive), ct);
+        // the service is busy (the AI queue, memory pressure): the case keeps waiting at the task and the job comes back
+        // after the pause, without using up an attempt
+        if (outcome?.Defer is { } pause) return JobOutcome.Continue(pause);
         var final = await InRun(UserContext.System(), instanceId, async run =>
         {
             var inst = await run.Load(instanceId);

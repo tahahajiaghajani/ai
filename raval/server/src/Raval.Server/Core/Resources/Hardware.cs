@@ -233,13 +233,20 @@ public sealed record HardwareProfile(
         var aiThreads = Math.Max(2, hw.PhysicalCores - (hw.PhysicalCores >= 16 ? 4 : hw.PhysicalCores >= 8 ? 2 : 1));
         return tier switch
         {
-            "laptop" => new(tier, 12, Lanes(2, 1, 1, 2, 1, 1), 1, 4096, aiThreads, "lite", hw),
+            // the engine lane's jobs are short database work, but timers, SLA, continuations, automation runs and connector
+            // calls share its workers: two were too few on a 4-core VM at peak (automations 30-40 s behind)
+            "laptop" => new(tier, 12, Lanes(4, 1, 1, 2, 1, 1), 1, 4096, aiThreads, "lite", hw),
             "small" => new(tier, 20, Lanes(4, 2, 1, 2, 1, 1), 2, 8192, aiThreads, "standard", hw),
             "medium" => new(tier, 30, Lanes(6, 3, 2, 3, 2, 2), 4, 16384, aiThreads, "standard", hw),
             "large" => new(tier, 50, Lanes(8, 4, 3, 4, 3, 2), 6, 32768, aiThreads, "large", hw),
             _ => new("xlarge", 80, Lanes(12, 6, 4, 4, 4, 2), 8, 65536, aiThreads, "large", hw),
         };
     }
+
+    /// <summary>The sizing in one line (logged at start-up): tier, machine, database pool, lane workers, AI slots.</summary>
+    public string Describe() =>
+        $"hardware profile {Tier} ({Hardware.LogicalCores} cores, {Hardware.TotalRamMb / 1024.0:0.#} GB RAM): database pool {DbPoolSize}, " +
+        $"lane workers {string.Join(", ", LaneConcurrency.Select(l => $"{l.Key} {l.Value}"))}, AI slots {AiSlots}, model tier {ModelTier}";
 
     public static string Classify(HardwareInfo hw)
     {

@@ -643,7 +643,8 @@ public sealed class RecordStore(
         await using var tx = await c.BeginTransactionAsync(ct);
         try
         {
-            var r = await SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct);
+            // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
+            var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct));
             return (new Dictionary<string, string[]>(), r.Data);
         }
         catch (ApiException e) when (e.Errors is not null)

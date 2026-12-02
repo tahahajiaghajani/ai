@@ -4,6 +4,7 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
@@ -65,7 +66,7 @@ public static class ServerHost
         s.AddSingleton(options);
         s.AddSingleton(hardware);
         s.AddSingleton(profile);
-        s.AddSingleton(sp => new Db(options, profile));
+        s.AddSingleton(sp => new Db(options, profile, sp.GetRequiredService<ILogger<Db>>()));
         s.AddSingleton<SettingsService>();
         if (!string.IsNullOrWhiteSpace(options.Security.MasterKey)) s.AddSingleton<SecretProtector>();
         s.AddSingleton<AccessService>();
@@ -110,17 +111,13 @@ public static class ServerHost
         s.AddRateLimiter(o =>
         {
             o.RejectionStatusCode = 429;
-            // answered like every other error: Persian problem+json, and when to try again
-            o.OnRejected = async (rejected, ct) =>
-            {
-                var r = rejected.HttpContext.Response;
-                if (rejected.Lease.TryGetMetadata(System.Threading.RateLimiting.MetadataName.RetryAfter, out var after))
-                    r.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(after.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
-                await r.WriteAsJsonAsync(new { status = 429, code = "too_many", title = "درخواست‌ها بیش از حد است؛ کمی بعد دوباره تلاش کنید." },
-                    options: null, contentType: "application/problem+json", ct);
-            };
-            o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
-                _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            o.OnRejected = (ctx, ct) => RateLimited(ctx.HttpContext, ctx.Lease, ct);
+            // per client address (behind a configured reverse proxy: the address it forwards); a branch behind one NAT
+            // address signs in through it, so the budget is a branch's morning, and two-step codes have their own
+            var logins = Math.Max(1, options.Server.LoginsPerAddressPerMinute);
+            foreach (var policy in new[] { "login", "mfa" })
+                o.AddPolicy(policy, ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+                    _ => new FixedWindowRateLimiterOptions { PermitLimit = logins, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
             // per person: generous bursts, protects the server from runaway scripts
             o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
                 ctx.Request.Path.StartsWithSegments("/api")
@@ -135,6 +132,7 @@ public static class ServerHost
 
         var app = builder.Build();
         app.UseRavalErrors();
+        if (TrustedProxies(options.Server.TrustedProxies) is { } forwarded) app.UseForwardedHeaders(forwarded);
         app.UseResponseCompression();
         app.Use(SecurityHeaders.Middleware);
         if (options.Server.HttpsPort > 0)
@@ -244,13 +242,46 @@ public static class ServerHost
             password = new SecretProtector(options).Unprotect(password);
         return X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.MachineKeySet);
     }
+
+    /// <summary>X-Forwarded-For/-Proto are taken only from the configured reverse proxies (never from any client, which
+    /// could then pick its own address for the sign-in limit and the IP allow list); null when none is configured.</summary>
+    internal static ForwardedHeadersOptions? TrustedProxies(IEnumerable<string> proxies)
+    {
+        var o = new ForwardedHeadersOptions { ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto, ForwardLimit = 1 };
+        o.KnownProxies.Clear();
+        o.KnownIPNetworks.Clear();
+        foreach (var p in proxies.Select(p => p.Trim()).Where(p => p.Length > 0))
+        {
+            if (p.Contains('/') && System.Net.IPNetwork.TryParse(p, out var network)) o.KnownIPNetworks.Add(network);
+            else if (System.Net.IPAddress.TryParse(p, out var address)) o.KnownProxies.Add(address);
+            else throw new InvalidOperationException($"server.trustedProxies: \"{p}\" is not an IP address or CIDR range.");
+        }
+        return o.KnownProxies.Count + o.KnownIPNetworks.Count == 0 ? null : o;
+    }
+
+    /// <summary>A refusal of the rate limiter as every 429 of the API: problem+json with a Persian title and Retry-After.</summary>
+    private static async ValueTask RateLimited(HttpContext http, RateLimitLease lease, CancellationToken ct)
+    {
+        var retry = lease.TryGetMetadata(MetadataName.RetryAfter, out var wait) ? Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)) : 60;
+        var signIn = http.Request.Path.StartsWithSegments("/api/auth") || http.Request.Path.StartsWithSegments("/api/setup");
+        var title = signIn
+            ? $"تلاش‌های ورود از این نشانی شبکه بیش از حد است؛ {Raval.Core.Persian.PersianText.ToPersianDigits(retry.ToString())} ثانیهٔ دیگر دوباره تلاش کنید."
+            : $"درخواست‌ها بیش از حد زیاد است؛ {Raval.Core.Persian.PersianText.ToPersianDigits(retry.ToString())} ثانیهٔ دیگر دوباره تلاش کنید.";
+        http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        http.Response.Headers.RetryAfter = retry.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        http.Response.ContentType = "application/problem+json";
+        await http.Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(
+            new { status = 429, code = "too_many", title, errors = (object?)null, extra = new { retryAfter = retry }, traceId = http.TraceIdentifier }, Json.Options), ct);
+    }
 }
 
 /// <summary>Migrations and seed data before the server takes traffic; background services start after it.</summary>
-public sealed class StartupTasks(Db db, AccessService access, ILogger<StartupTasks> log) : IHostedService
+public sealed class StartupTasks(Db db, AccessService access, HardwareProfile profile, ILogger<StartupTasks> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken ct)
     {
+        // the sizing every capacity decision comes from (override: raval.json resources.profile, queue settings per lane)
+        log.LogInformation("{Profile}", profile.Describe());
         await Migrator.MigrateAsync(db.Source, m => log.LogInformation("{Message}", m), ct);
         await Seeder.Run(db, log, ct);
         access.InvalidateSecurables();

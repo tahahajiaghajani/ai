@@ -4,6 +4,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Expressions;
 using Raval.Core.Forms;
+using Raval.Core.Jobs;
 using Raval.Modules.Bpm.Connectors;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Model;
@@ -40,8 +41,14 @@ public sealed partial class EngineRun
 
     public async Task EnqueueService(InstanceState inst, TokenRow t, FlowNode node)
     {
-        var retries = node.Obj("connector")?["retries"].I() ?? (await _e.Settings.Get<ProcessSettings>(Ct)).ConnectorRetries;
-        await _e.Enqueue(Tx, "bpm.service", new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20));
+        var connector = node.Obj("connector");
+        var retries = connector?["retries"].I() ?? (await _e.Settings.Get<ProcessSettings>(Ct)).ConnectorRetries;
+        // a model call waits in the AI queue (behind people at the assistant; not at all under memory pressure): it runs in
+        // the AI lane, so the engine lane's few workers stay free for timers, SLA, continuations and automations
+        if (connector?["type"].S() == "ai")
+            await _e.Enqueue(Tx, AiServiceTaskJob.KindName, new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20), Lanes.Ai);
+        else
+            await _e.Enqueue(Tx, "bpm.service", new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20));
     }
 
     /// <summary>Connectors that run inside the transaction: set variables, decision table, notification, form record.</summary>

@@ -83,8 +83,10 @@ public sealed record SchedulerSnapshot(
 /// <item>slots reserved for Interactive (at least one when the model has two or more);</item>
 /// <item>admission from memory pressure (High: Background waits; Critical: only Interactive; Bulk only when the
 /// governor allows bulk work), an adaptive concurrency limit (AIMD) below the configured slots;</item>
-/// <item>a bounded queue (busy with Retry-After), deadlines, cancellation that removes a waiting call or aborts a
-/// running one, fallback to the next provider, merged embedding batches, and queue position/ETA pushed to waiters.</item>
+/// <item>a bounded queue per model (busy with a jittered Retry-After) with fair admission when full — the newest call of
+/// a lower class, or of whoever holds clearly more places and recent answers than the newcomer, makes room — deadlines,
+/// cancellation that removes a waiting call or aborts a running one, fallback to the next provider, merged embedding
+/// batches, and queue position/ETA pushed to waiters.</item>
 /// </list>
 /// All state is guarded by one lock; executors run outside it.
 /// </summary>
@@ -95,6 +97,7 @@ internal sealed class AiScheduler : IDisposable
     private readonly Dictionary<string, SchedTarget> _byId = new(StringComparer.Ordinal);
     /// <summary>Running calls of each flow (person or system feature), per priority class.</summary>
     private readonly Dictionary<string, int[]> _runningByFlow = new(StringComparer.Ordinal);
+    /// <summary>Waiting calls a person asked for (<see cref="WorkItem.Personal"/>): their queue limit.</summary>
     private readonly Dictionary<string, int> _waitingByFlow = new(StringComparer.Ordinal);
     private readonly Dictionary<long, WorkItem> _items = new();
     private readonly IWorkExecutor _executor;
@@ -126,7 +129,7 @@ internal sealed class AiScheduler : IDisposable
     public int Waiting { get { lock (_gate) return _waiting; } }
     public int Running { get { lock (_gate) return _targets.Sum(t => t.Running); } }
 
-    /// <summary>Calls of a person running or waiting right now.</summary>
+    /// <summary>Calls of a person running right now, and the calls they asked for waiting (system work under their name is not counted).</summary>
     public (int Running, int Waiting) FlowCounts(string flow)
     {
         lock (_gate) return (_runningByFlow.TryGetValue(flow, out var r) ? r.Sum() : 0, _waitingByFlow.GetValueOrDefault(flow));
@@ -183,6 +186,7 @@ internal sealed class AiScheduler : IDisposable
     {
         item.CallerToken.ThrowIfCancellationRequested();
         var wakes = new List<Action>(2);
+        var evicted = new List<WorkItem>(1);
         Exception? refused = null;
         lock (_gate)
         {
@@ -191,23 +195,33 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             var (target, unavailable) = Choose(item);
             if (target is null) throw new AiUnavailableException(unavailable ?? "مدلی برای این کار در دسترس نیست؛ مدیر سامانه باید مدل را راه‌اندازی کند.");
-            if (_waiting >= p.MaxQueue)
-                throw Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
-            if (!item.IsSystem && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
+            if (item.Personal && _waitingByFlow.GetValueOrDefault(item.Flow) >= p.MaxQueuePerUser)
                 throw Busy(target, item, "درخواست‌های شما در صف هوش مصنوعی زیاد است؛ کمی بعد دوباره تلاش کنید.");
             // the preferred model starts loading now, also when this call goes to another model or is refused below:
             // nothing else wakes a model no call waits for, so a slow loader would otherwise never load
             if (target.Availability().State == TargetState.Unloaded && target.Spec.Wake is { } wakePreferred) wakes.Add(wakePreferred);
+            // every model has its own queue (MaxQueue each): people waiting for the chat model never fill the room of an
+            // idle embedding model; a full preferred model hands the call to a candidate with room
+            if (target.Waiting >= p.MaxQueue && Choose(item, t => t.Waiting < p.MaxQueue).Target is { } roomier) target = roomier;
             if (item.Priority == AiPriority.Interactive && p.MaxInteractiveWaitSeconds > 0)
             {
                 var eta = EstimateIfAdded(target, item);
                 if (eta > p.MaxInteractiveWaitSeconds)
                 {
                     // a later candidate that answers in time (the normal chat model while the large one loads)
-                    var quicker = Choose(item, t => EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
+                    var quicker = Choose(item, t => t.Waiting < p.MaxQueue && EstimateIfAdded(t, item) <= p.MaxInteractiveWaitSeconds).Target;
                     if (quicker is null) refused = Busy(target, item, "هوش مصنوعی اکنون بسیار شلوغ است؛ چند دقیقهٔ دیگر دوباره تلاش کنید.", eta);
                     else target = quicker;
                 }
+            }
+            if (refused is null && target.Waiting >= p.MaxQueue)
+            {
+                // a full queue is not first come, first served: the newest call of whoever holds clearly more than the
+                // newcomer (places waiting plus calls served lately) makes room — so people refused before, or arriving
+                // late, are not locked out by those who resubmit at once or run several calls in parallel
+                if (Victim(target, item, now) is { } victim)
+                    Finish(victim, WorkOutcome.Rejected, Busy(target, victim, "صف هوش مصنوعی پر است؛ برای نوبت دیگران کمی بعد دوباره تلاش کنید."), now, evicted);
+                else refused = Busy(target, item, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
             }
             if (refused is null)
             {
@@ -222,6 +236,7 @@ internal sealed class AiScheduler : IDisposable
         }
         foreach (var w in wakes)
             try { w(); } catch (Exception e) { _log.LogWarning(e, "AI target wake-up failed"); }
+        Notify(evicted);
         if (refused is not null) throw refused;
         // outside the lock: the callback may run at once when the token is already cancelled
         item.CancelRegistration = item.Token.Register(static s => { var (sch, it) = ((AiScheduler, WorkItem))s!; sch.OnCancelled(it); }, (this, item));
@@ -239,7 +254,61 @@ internal sealed class AiScheduler : IDisposable
     {
         var wait = eta ?? EstimateIfAdded(target, item);
         var retry = Math.Clamp(wait, 3, 600);
+        // people refused together should not all come back in the same second (never sooner than the estimate)
+        retry = Math.Min(600, retry + (int)Math.Round(retry * 0.3 * Random.Shared.NextDouble()));
         return new AiBusyException(retry, message) { Extra = new { retryAfter = retry, eta = wait } };
+    }
+
+    /// <summary>Calls each flow started lately, halving every <see cref="ServedHalfLife"/>: who was served recently.</summary>
+    private readonly Dictionary<string, (double Value, DateTimeOffset At)> _served = new(StringComparer.Ordinal);
+    private DateTimeOffset _servedPruned = DateTimeOffset.MinValue;
+    internal static readonly TimeSpan ServedHalfLife = TimeSpan.FromMinutes(2);
+    /// <summary>How much more a flow must hold than a newcomer's to give up its newest waiting call for it.</summary>
+    internal const double FairShareMargin = 1.5;
+
+    private double Served(string flow, DateTimeOffset now) =>
+        _served.TryGetValue(flow, out var s) ? s.Value * Math.Pow(0.5, Math.Max(0, (now - s.At).TotalSeconds) / ServedHalfLife.TotalSeconds) : 0;
+
+    /// <summary>What a flow holds of a target: its calls waiting there plus the calls it was served lately.</summary>
+    private double Holding(SchedTarget t, string flow, DateTimeOffset now)
+    {
+        var waiting = 0;
+        foreach (var q in t.Queues) waiting += q.CountOf(flow);
+        return waiting + Served(flow, now);
+    }
+
+    /// <summary>
+    /// The call that makes room in a full queue for <paramref name="item"/>: the newest call of a lower class when there
+    /// is one (system and asynchronous work give way to people waiting on screen), else the newest call of the flow of the
+    /// same class that holds clearly more than the newcomer's — at least two more places waiting or calls served lately
+    /// (longest-queue drop, so a client that resubmits at once or runs several calls cannot keep the queue to itself, and
+    /// people refused earlier get in ahead of those served again and again). Null: the newcomer is refused.
+    /// </summary>
+    private WorkItem? Victim(SchedTarget t, WorkItem item, DateTimeOffset now)
+    {
+        for (var c = 3; c > item.Class; c--)
+        {
+            if (t.Queues[c].Count == 0) continue;
+            ClassQueue.FlowQueue? lower = null;
+            var most = double.MinValue;
+            foreach (var f in t.Queues[c].Flows)
+            {
+                var h = Holding(t, f.Key, now);
+                if (h > most) { most = h; lower = f; }
+            }
+            return lower?.Items.Last?.Value;
+        }
+        ClassQueue.FlowQueue? victim = null;
+        var threshold = Holding(t, item.Flow, now) + FairShareMargin;
+        foreach (var f in t.Queues[item.Class].Flows)
+        {
+            if (f.Key == item.Flow) continue;
+            var h = Holding(t, f.Key, now);
+            if (h < threshold) continue;
+            threshold = h;
+            victim = f;
+        }
+        return victim?.Items.Last?.Value;
     }
 
     /// <summary>The usable candidate with the least load inside the most preferred provider group (that has a
@@ -277,7 +346,7 @@ internal sealed class AiScheduler : IDisposable
     {
         t.Queues[item.Class].Add(item, front);
         _waiting++;
-        _waitingByFlow[item.Flow] = _waitingByFlow.GetValueOrDefault(item.Flow) + 1;
+        if (item.Personal) _waitingByFlow[item.Flow] = _waitingByFlow.GetValueOrDefault(item.Flow) + 1;
     }
 
     private void RemoveWaiting(SchedTarget t, WorkItem item)
@@ -289,7 +358,7 @@ internal sealed class AiScheduler : IDisposable
     private void TookWaiting(WorkItem item)
     {
         _waiting--;
-        Dec(_waitingByFlow, item.Flow);
+        if (item.Personal) Dec(_waitingByFlow, item.Flow);
     }
 
     private static void Dec(Dictionary<string, int> d, string key)
@@ -311,35 +380,55 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             var pressure = _resources.Pressure;
             var bulk = _resources.BulkMayRun;
+            var ready = new List<(SchedTarget Target, int Limit)>();
             foreach (var t in _targets)
             {
                 if (t.Waiting == 0) continue;
                 var a = t.Availability();
                 if (a.State == TargetState.Unloaded && t.Spec.Wake is { } w) wakes.Add(w);
                 if (a.State != TargetState.Ready) continue;
-                var limit = a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit;
-                while (t.Running < limit)
+                ready.Add((t, a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit));
+            }
+            // one call at a time, to the target whose next call has waited longest (aged by class): the models of one
+            // provider sharing its concurrent requests take turns in arrival order, not the first-listed model every time.
+            // Embeddings and rerank answer in milliseconds where a chat answer takes seconds: they count as having waited
+            // one aging step longer, so a search's query embedding takes the next free slot instead of waiting for a
+            // provider's whole chat queue (shortest job first, within the same class and the one below it)
+            while (true)
+            {
+                SchedTarget? t = null;
+                var limit = 0;
+                var earliest = DateTimeOffset.MaxValue;
+                foreach (var (candidate, candidateLimit) in ready)
                 {
-                    var leader = Pick(t, limit, now, pressure, bulk, null, rider: false);
-                    if (leader is null) break;
-                    var batch = new List<WorkItem> { leader };
-                    if (leader is EmbedWork first && t.Spec.BatchSize > 1)
-                    {
-                        var texts = first.Texts.Count;
-                        var max = Math.Min(t.Spec.BatchSize, _policy.EmbedBatchSize);
-                        while (texts < max)
-                        {
-                            var room = max - texts;
-                            var rider = Pick(t, limit, now, pressure, bulk,
-                                i => i is EmbedWork e && e.Texts.Count <= room && (leader.Class > 1 || i.Class <= 1), rider: true);
-                            if (rider is null) break;
-                            batch.Add(rider);
-                            texts += ((EmbedWork)rider).Texts.Count;
-                        }
-                    }
-                    MarkRunning(t, batch, now, bulk);
-                    start.Add((t, batch, t.Running));
+                    if (candidate.Running >= candidateLimit || !ProviderHasRoom(candidate.Spec)) continue;
+                    var (cls, key) = NextClass(candidate, candidateLimit, now, pressure, bulk, null, rider: false);
+                    if (cls >= 0 && candidate.Spec.Kind != WorkKind.Chat) key -= TimeSpan.FromSeconds(_policy.AgingSeconds);
+                    if (cls < 0 || key >= earliest) continue;
+                    t = candidate;
+                    limit = candidateLimit;
+                    earliest = key;
                 }
+                if (t is null) break;
+                var leader = Pick(t, limit, now, pressure, bulk, null, rider: false);
+                if (leader is null) break;
+                var batch = new List<WorkItem> { leader };
+                if (leader is EmbedWork first && t.Spec.BatchSize > 1)
+                {
+                    var texts = first.Texts.Count;
+                    var max = Math.Min(t.Spec.BatchSize, _policy.EmbedBatchSize);
+                    while (texts < max)
+                    {
+                        var room = max - texts;
+                        var rider = Pick(t, limit, now, pressure, bulk,
+                            i => i is EmbedWork e && e.Texts.Count <= room && (leader.Class > 1 || i.Class <= 1), rider: true);
+                        if (rider is null) break;
+                        batch.Add(rider);
+                        texts += ((EmbedWork)rider).Texts.Count;
+                    }
+                }
+                MarkRunning(t, batch, now, bulk);
+                start.Add((t, batch, t.Running));
             }
             PushStatuses(now, pressure, bulk);
         }
@@ -381,14 +470,38 @@ internal sealed class AiScheduler : IDisposable
 
     internal int Reserved(int limit) => limit >= 2 ? Math.Min(_policy.ReservedInteractiveSlots, limit - 1) : 0;
 
-    /// <summary>The next call for a free slot: the class whose oldest eligible call has the earliest aged start
-    /// time (ties go to the higher class), then deficit round-robin between people inside that class.</summary>
-    private WorkItem? Pick(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
+    /// <summary>Calls running on each provider that limits its concurrent requests over all its models (total, interactive).</summary>
+    private readonly Dictionary<string, (int Total, int Interactive)> _providerRunning = new(StringComparer.Ordinal);
+
+    private bool ProviderHasRoom(TargetSpec s) =>
+        s.ProviderCapacity <= 0 || _providerRunning.GetValueOrDefault(s.ProviderId).Total < s.ProviderCapacity;
+
+    /// <summary>Work that is not interactive keeps the provider's reserved slots free too (one GPU server shared by the
+    /// chat and the embedding model: re-indexing never takes the slot a person at the assistant needs).</summary>
+    private bool ProviderAdmitsNonInteractive(TargetSpec s)
+    {
+        if (s.ProviderCapacity <= 0) return true;
+        var (total, interactive) = _providerRunning.GetValueOrDefault(s.ProviderId);
+        return total - interactive < s.ProviderCapacity - Reserved(s.ProviderCapacity);
+    }
+
+    private void ProviderStarted(TargetSpec s, int cls, int delta)
+    {
+        if (s.ProviderCapacity <= 0 && !_providerRunning.ContainsKey(s.ProviderId)) return;
+        var (total, interactive) = _providerRunning.GetValueOrDefault(s.ProviderId);
+        total = Math.Max(0, total + delta);
+        interactive = Math.Max(0, interactive + (cls == 0 ? delta : 0));
+        if (total == 0) _providerRunning.Remove(s.ProviderId);
+        else _providerRunning[s.ProviderId] = (total, interactive);
+    }
+
+    /// <summary>The class a free slot would serve next: the one whose oldest eligible call has the earliest aged start
+    /// time (ties go to the higher class); -1 when none may start now.</summary>
+    private (int Class, DateTimeOffset Key) NextClass(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
     {
         var p = _policy;
-        var nonInteractiveOk = rider || t.Running - t.RunningByClass[0] < limit - Reserved(limit);
-        // a call pausing after an "overloaded" answer is not due yet
-        Func<WorkItem, bool> due = filter is null ? i => i.NotBefore <= now : i => i.NotBefore <= now && filter(i);
+        var nonInteractiveOk = rider || (t.Running - t.RunningByClass[0] < limit - Reserved(limit) && ProviderAdmitsNonInteractive(t.Spec));
+        var due = Due(now, filter);
         var bestClass = -1;
         var bestKey = DateTimeOffset.MaxValue;
         for (var c = 0; c < 4; c++)
@@ -406,13 +519,26 @@ internal sealed class AiScheduler : IDisposable
                 bestKey = key;
             }
         }
-        return bestClass < 0 ? null : t.Queues[bestClass].Pick(f => FlowEligible(f, bestClass), p.Quantum, due);
+        return (bestClass, bestKey);
+    }
+
+    /// <summary>A call pausing after an "overloaded" answer is not due yet.</summary>
+    private static Func<WorkItem, bool> Due(DateTimeOffset now, Func<WorkItem, bool>? filter) =>
+        filter is null ? i => i.NotBefore <= now : i => i.NotBefore <= now && filter(i);
+
+    /// <summary>The next call for a free slot: the class of <see cref="NextClass"/>, then deficit round-robin between
+    /// people inside that class.</summary>
+    private WorkItem? Pick(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
+    {
+        var (bestClass, _) = NextClass(t, limit, now, pressure, bulk, filter, rider);
+        return bestClass < 0 ? null : t.Queues[bestClass].Pick(f => FlowEligible(f, bestClass), _policy.Quantum, Due(now, filter));
     }
 
     private void MarkRunning(SchedTarget t, List<WorkItem> batch, DateTimeOffset now, bool bulk)
     {
         t.Running++;
         t.RunningByClass[batch[0].Class]++;
+        ProviderStarted(t.Spec, batch[0].Class, +1);
         foreach (var item in batch)
         {
             TookWaiting(item);
@@ -422,6 +548,7 @@ internal sealed class AiScheduler : IDisposable
             item.StartedAt = now;
             item.StartSeq = ++_seq;
             item.Attempts++;
+            if (item.Attempts == 1) _served[item.Flow] = (Served(item.Flow, now) + 1, now);
             _metrics.Waited(item.Class, now - item.WaitingSince);
             if (item.Priority == AiPriority.Bulk && (bulk || (now < _bulkLatchUntil && _resources.ActiveRequests <= 2)))
                 _bulkLatchUntil = now + SchedulerPolicy.BulkLatch;
@@ -486,6 +613,7 @@ internal sealed class AiScheduler : IDisposable
             var now = _time.GetUtcNow();
             t.Running = Math.Max(0, t.Running - 1);
             t.RunningByClass[batch[0].Class] = Math.Max(0, t.RunningByClass[batch[0].Class] - 1);
+            ProviderStarted(t.Spec, batch[0].Class, -1);
             // calls that left a merged batch early (cancelled, timed out) were settled then: the late result is dropped
             foreach (var item in batch) if (!item.IsFinished) FlowEnded(item);
             switch (r.Status)
@@ -497,7 +625,7 @@ internal sealed class AiScheduler : IDisposable
                         t.Limiter.OnSample(sample, runningAtStart, t.Waiting > 0, now, _policy.Aimd);
                     // no latency-based limit here (embeddings, rerank, adaptive concurrency switched off), but "overloaded"
                     // answers still cut it: answered calls grow it back while work waits (idle, the tick resets it)
-                    else t.Limiter.OnSuccess(t.Waiting > 0);
+                    else t.Limiter.OnSuccess(t.Waiting > 0, now);
                     foreach (var item in batch)
                     {
                         if (item.HasResult) Finish(item, WorkOutcome.Ok, null, now, finished);
@@ -506,7 +634,8 @@ internal sealed class AiScheduler : IDisposable
                     }
                     break;
                 case ExecStatus.Retry:
-                    t.Limiter.OnOverload(now, _policy.Aimd);
+                    // what still runs is all the provider takes now: no call goes into the slot it just refused
+                    t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter);
                     foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
                     break;
                 case ExecStatus.Fallback:
@@ -537,7 +666,10 @@ internal sealed class AiScheduler : IDisposable
             FinishCancelled(item, now, finished);
             return;
         }
-        if (item.Attempts >= _policy.MaxAttempts)
+        // an "overloaded" answer is a pause, not a failed attempt (the call's deadline ends a long one): only real
+        // failures use up MaxAttempts, and the overloads have a high bound of their own
+        var failures = item.Attempts - item.Overloads - (same is not null ? 1 : 0);
+        if (failures >= _policy.MaxAttempts || item.Overloads >= MaxOverloads)
         {
             Finish(item, WorkOutcome.Error, AsCallerError(error), now, finished);
             return;
@@ -577,6 +709,9 @@ internal sealed class AiScheduler : IDisposable
         item.NotBefore = ReferenceEquals(next, same) ? now + pause : DateTimeOffset.MinValue;
         AddWaiting(next, item, front: true);
     }
+
+    /// <summary>"Overloaded" answers one call may get before it ends with the provider's error (its deadline usually ends it first).</summary>
+    internal const int MaxOverloads = 30;
 
     internal static TimeSpan OverloadPause(int overloads, TimeSpan? retryAfter) =>
         retryAfter is { } asked && asked > TimeSpan.Zero
@@ -669,9 +804,14 @@ internal sealed class AiScheduler : IDisposable
         lock (_gate)
         {
             var now = _time.GetUtcNow();
+            if (now - _servedPruned > TimeSpan.FromSeconds(30))
+            {
+                _servedPruned = now;
+                foreach (var flow in _served.Keys.Where(f => Served(f, now) < 0.01).ToList()) _served.Remove(flow);
+            }
             foreach (var t in _targets)
             {
-                if (t.Running == 0 && t.Limiter.Limit < t.Limiter.Capacity) t.Limiter.Reset();
+                if (t.Running == 0 && t.Limiter.Limit < t.Limiter.Capacity) t.Limiter.Reset(now);
                 if (t.Waiting == 0) continue;
                 var a = t.Availability();
                 if (a.State == TargetState.Unavailable) Drain(t, now, finished, a.Message);

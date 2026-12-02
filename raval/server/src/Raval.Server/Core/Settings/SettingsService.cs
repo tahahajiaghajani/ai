@@ -57,8 +57,12 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         var json = await db.Scalar<string>("select value::text from core.settings where key = @k", new { k = KeyOf(typeof(T)) }, ct);
         var value = json is null ? new T() : JsonSerializer.Deserialize<T>(json, Json.Options) ?? new T();
         DecryptSecrets(value);
-        lock (_sync)
-            if (_saves == saves) _cache[typeof(T)] = value;
+        // read inside a transaction (on its connection): kept only once it committed, and only if no save overtook it
+        db.AfterCommit(() =>
+        {
+            lock (_sync)
+                if (_saves == saves) _cache[typeof(T)] = value;
+        });
         return value;
     }
 
@@ -70,6 +74,14 @@ public sealed class SettingsService(Db db, IServiceProvider services)
             insert into core.settings(key, value, updated_at, updated_by) values (@k, @v, now(), @by)
             on conflict (key) do update set value = excluded.value, updated_at = now(), updated_by = excluded.updated_by
             """, new { k = KeyOf(typeof(T)), v = new Jsonb(JsonSerializer.Serialize(copy, Json.Options)), by }, ct);
+        Invalidate<T>();
+        // written inside a transaction: until it commits other requests still read the old value and may cache it
+        db.AfterCommit(Invalidate<T>);
+    }
+
+    /// <summary>Drops the cached section and counts a save, so that a read that started before it is not cached.</summary>
+    private void Invalidate<T>()
+    {
         lock (_sync)
         {
             _saves++;

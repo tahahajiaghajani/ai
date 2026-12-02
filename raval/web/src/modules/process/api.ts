@@ -4,6 +4,7 @@ import { useCallback } from "react";
 import { api, type Paged } from "@/app/api";
 import { useLiveEvent } from "@/app/live";
 import type { FieldStates, FormSchema } from "@/components/forms/schema";
+import { kartableRefresh, type KartablePush } from "./live";
 
 export interface LintIssue {
   severity: "error" | "warning";
@@ -248,14 +249,11 @@ export function useKartable(folder: string, params: Record<string, any>) {
   });
 }
 
-/** Refreshes the kartable (and open task/instance pages) when the server says it changed. */
+/** Refreshes the kartable (and the open task/instance pages the push names) when the server says it changed —
+ * coalesced to at most one refresh per few seconds (see live.ts). */
 export function useKartableLive() {
   const qc = useQueryClient();
-  const handler = useCallback(() => {
-    qc.invalidateQueries({ queryKey: ["kartable"] });
-    qc.invalidateQueries({ queryKey: ["task"] });
-    qc.invalidateQueries({ queryKey: ["instance"] });
-  }, [qc]);
+  const handler = useCallback((data?: KartablePush) => kartableRefresh(qc)(data), [qc]);
   useLiveEvent("kartable.changed", handler);
 }
 
