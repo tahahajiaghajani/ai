@@ -379,6 +379,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 errors.AddRange(PasswordPolicy.Check(pwd, security, r.Username));
                 if (update) warnings.Add("گذرواژهٔ کاربر موجود تغییر نمی‌کند.");
             }
+            if (r.Attributes?.ContainsKey("department") == true) warnings.Add("ویژگی department را دامنه تعیین می‌کند و از فایل خوانده نمی‌شود.");
             if (update && lookup.Users[r.Username!].Source == "ldap") warnings.Add("حساب دامنه است؛ همگام‌سازی بعدی ممکن است مقادیر را بازنویسی کند.");
             result.Add(new RowResult(r.Row, r, errors.Count > 0 ? "error" : update ? "update" : "create", errors, warnings));
         }
@@ -449,14 +450,18 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             : Typed(text, stored);
     }
 
-    /// <summary>The attributes a row leaves the person with: the file's over the stored ones (typed as stored), profile fields mirrored.</summary>
+    /// <summary>
+    /// The attributes a row leaves the person with: the file's over the stored ones (typed as stored), profile fields
+    /// mirrored. The department stays what the directory recorded (<see cref="UserService.Department"/>), as on the user
+    /// form: a file that rewrote it would move where the guards place a directory administrator, not where the directory does.
+    /// </summary>
     private static JsonObject AttributesAfter(ImportRowInput d, UserProfile p, CurrentUser? cur)
     {
         if (cur is null) return UserService.MergeAttributes(d.Attributes?.DeepClone().AsObject(), p);
         var merged = cur.Attributes?.DeepClone().AsObject() ?? new JsonObject();
         if (d.Attributes is not null) foreach (var (k, v) in d.Attributes) merged[k] = FromCell(v, cur.Attributes?[k]);
         var profile = p with { Title = d.Title is null ? cur.Title : p.Title, EmployeeNo = d.EmployeeNo is null ? cur.EmployeeNo : p.EmployeeNo };
-        return UserService.MergeAttributes(merged, profile, merged["department"] is JsonValue dv && dv.TryGetValue<string>(out var dep) ? dep : null);
+        return UserService.MergeAttributes(merged, profile, UserService.Department(cur.Attributes));
     }
 
     /// <summary>
