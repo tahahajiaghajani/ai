@@ -334,7 +334,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         {
             workspaceId = S.Workspace, title = "داشبورد شعبه‌ها",
             layout = new object[] { new { type = "report", reportId = byBranch, span = 12 } },
-            filters = new object[] { new { type = "time", value = new { preset = "this_year" } }, new { field = "@unit", op = "eq", label = "واحد" } },
+            filters = new object[] { new { type = "time", value = new { preset = "last_n", last = 30, unit = "day" } }, new { field = "@unit", op = "eq", label = "واحد" } },
         }))["id"]!.ToString();
         static decimal Total(XLWorkbook wb) =>
             decimal.Parse(wb.Worksheets.First().RowsUsed().Single(r => r.Cell(1).GetString() == "جمع کل").Cell(2).GetString(), System.Globalization.CultureInfo.InvariantCulture);
@@ -345,10 +345,11 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             using var wb = new XLWorkbook(await response.Content.ReadAsStreamAsync());
             return Total(wb);
         }
-        var thisYear = Periods.Resolve(new TimeRangeSpec { Preset = "this_year" }, DateTime.UtcNow)!;
-        var stored = S.Records.Count(x => !x.Shared && x.CreatedAt >= thisYear.From && x.CreatedAt < thisYear.To);
+        // the stored 30 days hold about 15 of the seed's records (one every 47 hours), Isfahan alone 90 of them
+        var thirtyDays = Periods.Resolve(new TimeRangeSpec { Preset = "last_n", Last = 30, Unit = "day" }, DateTime.UtcNow)!;
+        var stored = S.Records.Count(x => !x.Shared && x.CreatedAt >= thirtyDays.From && x.CreatedAt < thirtyDays.To);
         var isfahanAllTime = S.Records.Count(x => !x.Shared && x.Branch != "tehran");
-        Assert.NotEqual(stored, isfahanAllTime);
+        Assert.InRange(stored, 1, isfahanAllTime / 2);
 
         // the viewer picks «همهٔ زمان‌ها» and the Isfahan unit: the dashboard shows that, and its Excel file holds the same
         var chosen = new { timeRange = new { preset = "all" }, filters = new[] { new { field = "@unit", op = "eq", value = S.UnitIsfahan.ToString() } } };
@@ -362,8 +363,8 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var audited = (await fx.App.Database.Db.Query<string>(
             "select details::text from core.audit_log where action = 'dashboard.exported' and object_id = @d order by id", new { d })).ToList();
         Assert.Equal(3, audited.Count);
-        Assert.DoesNotContain("this_year", audited[0]);
-        Assert.Contains("this_year", audited[1]);
+        Assert.DoesNotContain("last_n", audited[0]);
+        Assert.Contains("last_n", audited[1]);
     }
 
     private async Task<JsonNode> RunSchedule(string sid)
