@@ -1,5 +1,5 @@
 // Types and calls of the reports API (server: Modules/Reports). Specs are data, never SQL.
-import { api, ApiError } from "@/app/api";
+import { api, apiError } from "@/app/api";
 
 export interface FieldInfo {
   key: string;
@@ -299,7 +299,7 @@ export async function downloadPost(path: string, body: unknown, fallbackName: st
     } catch {
       data = undefined;
     }
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? `خطای ${res.status}`);
+    throw apiError(res.status, data);
   }
   const blob = await res.blob();
   const disposition = res.headers.get("Content-Disposition") ?? "";

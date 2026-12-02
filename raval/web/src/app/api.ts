@@ -24,6 +24,17 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The error of a failed answer, from its parsed body: the server's problem+json (Persian title, code, field errors), or
+ * for any other body (a proxy's page, nothing) statusMessage. Every request path builds its errors here — api.*,
+ * streamSse and the hand-made ones (a model upload over XMLHttpRequest, a report's Excel download).
+ */
+export function apiError(status: number, data?: unknown): ApiError {
+  const p = data && typeof data === "object" ? (data as Record<string, any>) : {};
+  const title = typeof p.title === "string" && p.title.trim() ? p.title : statusMessage(status);
+  return new ApiError(status, typeof p.code === "string" ? p.code : "error", title, p.errors, p.extra);
+}
+
 type Query = Record<string, string | number | boolean | null | undefined>;
 
 function qs(q?: Query): string {
@@ -34,8 +45,8 @@ function qs(q?: Query): string {
   return s ? `?${s}` : "";
 }
 
-async function request<T>(method: string, path: string, body?: unknown, query?: Query, signal?: AbortSignal): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+async function request<T>(method: string, path: string, body?: unknown, query?: Query, signal?: AbortSignal, as: "json" | "text" = "json"): Promise<T> {
+  const headers: Record<string, string> = { Accept: as === "json" ? "application/json" : "text/plain, */*" };
   let payload: BodyInit | undefined;
   if (method !== "GET") headers["X-Raval-Request"] = "1";
   if (body instanceof FormData) payload = body;
@@ -52,6 +63,7 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
   }
   if (res.status === 204) return undefined as T;
   const text = await res.text();
+  if (res.ok && as === "text") return text as T;
   let data: any = undefined;
   try {
     data = text ? JSON.parse(text) : undefined;
@@ -59,8 +71,7 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
     data = undefined;
   }
   if (!res.ok) {
-    const msg = data?.title ?? statusMessage(res.status);
-    const err = new ApiError(res.status, data?.code ?? "error", msg, data?.errors, data?.extra);
+    const err = apiError(res.status, data);
     if (res.status === 401 && !path.startsWith("/auth/")) window.dispatchEvent(new CustomEvent("raval:unauthorized"));
     if (res.status === 403 && (data?.code === "mfa_required" || data?.code === "password_change_required"))
       window.dispatchEvent(new CustomEvent("raval:session-gate", { detail: data.code }));
@@ -75,6 +86,8 @@ export const api = {
   put: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PUT", path, body ?? {}, query),
   patch: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PATCH", path, body ?? {}, query),
   del: <T = any>(path: string, query?: Query) => request<T>("DELETE", path, undefined, query),
+  /** A text answer (a document's text preview) with the errors of api.get. */
+  text: (path: string, query?: Query, signal?: AbortSignal) => request<string>("GET", path, undefined, query, signal, "text"),
   upload: async (files: File[] | FileList): Promise<UploadedFile[]> => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append("file", f, f.name));
@@ -117,7 +130,7 @@ export async function streamSse(path: string, body: unknown, onEvent: (e: any) =
     } catch {
       data = undefined;
     }
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? statusMessage(res.status), data?.errors, data?.extra);
+    throw apiError(res.status, data);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
