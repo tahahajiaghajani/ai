@@ -627,12 +627,14 @@ public sealed partial class ProcessEngine(
         return JobOutcome.Done(new JsonObject { ["result"] = final });
     }
 
-    private static readonly ConcurrentDictionary<Guid, HashSet<string>> SensitiveCache = new();
+    /// <summary>Sensitive field keys per published form version (a version never changes).</summary>
+    private static readonly ConcurrentDictionary<(Guid FormId, int Version), string[]> SensitiveFields = new();
 
-    /// <summary>Variables never sent to a model: process config sensitiveVariables + fields marked sensitive in the forms of the process.</summary>
+    /// <summary>Variables never sent to a model: process config sensitiveVariables + fields marked sensitive in the forms of
+    /// the process. Worked out on every call from the forms' current versions and the process settings as they are now:
+    /// a field marked sensitive in a newer version of a form counts at once, also for cases of older process versions.</summary>
     public async Task<HashSet<string>> SensitiveKeys(InstanceState inst, CancellationToken ct)
     {
-        if (SensitiveCache.TryGetValue(inst.Row.VersionId, out var hit)) return hit;
         var keys = new HashSet<string>();
         foreach (var k in inst.Model.Config["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
         foreach (var k in inst.Process.Settings["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
@@ -641,9 +643,8 @@ public sealed partial class ProcessEngine(
             var formKeys = inst.Model.Nodes.Values.Select(n => n.Obj("form")?["key"].S()).Where(k => k is not null).Distinct();
             foreach (var key in formKeys)
                 if (await forms.GetFormByKey(key!, null, ct) is { } def)
-                    foreach (var f in forms.Fields(def.Schema).Where(f => f.Sensitive)) keys.Add(f.Key);
+                    keys.UnionWith(SensitiveFields.GetOrAdd((def.Id, def.Version), _ => [.. forms.Fields(def.Schema).Where(f => f.Sensitive).Select(f => f.Key)]));
         }
-        SensitiveCache[inst.Row.VersionId] = keys;
         return keys;
     }
 
