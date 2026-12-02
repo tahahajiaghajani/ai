@@ -16,9 +16,12 @@ export default function OperationsPage() {
     ...(can("health") ? [{ key: "health", label: "سلامت سامانه", children: <Health /> }] : []),
     ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
+    // the settings sections «storage», «general», «documents» and «reports» (server: Perm.ManageSystem)
     ...(can("manage_system") ? [
       { key: "storage", label: "فایل‌ها", children: <Storage /> },
       { key: "general", label: "تنظیمات عمومی", children: <General /> },
+      { key: "documents", label: "اسناد", children: <DocumentsSettings /> },
+      { key: "reports", label: "گزارش‌ها", children: <ReportsSettings /> },
     ] : []),
   ];
   return (
@@ -191,6 +194,71 @@ function General() {
       <Form.Item name="publicUrl" label="نشانی عمومی سامانه (در ایمیل‌ها)" rules={[{ type: "url", message: "نشانی کامل مانند https://raval.bank.local" }]}><Input className="ltr" placeholder="https://raval.bank.local" /></Form.Item>
       <Form.Item name="supportContact" label="تماس پشتیبانی"><Input /></Form.Item>
       <Form.Item name="loginMessage" label="پیام صفحهٔ ورود"><Input.TextArea rows={2} /></Form.Item>
+    </SettingsForm>
+  );
+}
+
+const required = [{ required: true, message: "مقدار لازم است." }];
+
+/** A number the server needs (an emptied input would not be read as one), within the range the server uses. */
+function NumberItem({ name, label, min, max, step, precision = 0 }: { name: string; label: string; min: number; max: number; step?: number; precision?: number }) {
+  return (
+    <Form.Item name={name} label={label} rules={required}>
+      <InputNumber min={min} max={max} step={step} precision={precision} style={{ width: 160 }} />
+    </Form.Item>
+  );
+}
+
+/** Settings section «documents» (DocumentSettings): recycle bin, uploads, indexing and answers from documents. */
+function DocumentsSettings() {
+  return (
+    <SettingsForm section="documents" title="اسناد و پرسش از اسناد">
+      <Card size="small" type="inner" title="سطل بازیافت و بارگذاری" style={{ marginBottom: 16 }}>
+        <Space wrap size="large">
+          <NumberItem name="recycleBinDays" label="نگهداری در سطل بازیافت (روز؛ ۰ = همیشه)" min={0} max={3650} />
+          <NumberItem name="maxZipEntries" label="بیشترین فایل در یک فایل فشرده" min={1} max={100_000} />
+          <NumberItem name="maxZipTotalMb" label="بیشترین حجم بازشدهٔ فایل فشرده (مگابایت)" min={1} max={102_400} />
+        </Space>
+      </Card>
+      <Card size="small" type="inner" title="نمایه‌سازی (فایل‌هایی که از این پس نمایه می‌شوند)" style={{ marginBottom: 16 }}>
+        <Space wrap size="large">
+          <NumberItem name="chunkTargetTokens" label="اندازهٔ هر بخش (توکن)" min={100} max={4000} />
+          <NumberItem name="chunkMaxTokens" label="بیشترین اندازهٔ بخش (توکن)" min={120} max={6000} />
+          <NumberItem name="chunkOverlapTokens" label="هم‌پوشانی بخش‌ها (توکن)" min={0} max={1000} />
+          <NumberItem name="maxExtractChars" label="بیشترین متن خوانده از یک فایل (نویسه)" min={10_000} max={50_000_000} />
+          <NumberItem name="embedBatch" label="متن در هر درخواست بردار معنایی" min={1} max={256} />
+        </Space>
+      </Card>
+      <Card size="small" type="inner" title="پرسش از اسناد" style={{ marginBottom: 16 }}>
+        <Space wrap size="large">
+          <NumberItem name="ragContextChunks" label="بخش‌های فرستاده به مدل برای هر پاسخ" min={1} max={20} />
+          <NumberItem name="ragContextChars" label="بیشترین متن فرستاده به مدل (نویسه)" min={2000} max={200_000} />
+          <NumberItem name="minRelevance" label="کمترین ارتباط برای پاسخ (۰ تا ۱)" min={0} max={1} step={0.05} precision={2} />
+          <NumberItem name="minVectorSimilarity" label="کمترین شباهت معنایی (وابسته به مدل)" min={0.05} max={0.95} step={0.05} precision={2} />
+        </Space>
+      </Card>
+    </SettingsForm>
+  );
+}
+
+/** Settings section «reports» (ReportSettings): running reports, AI in reports and the daily insights. */
+function ReportsSettings() {
+  return (
+    <SettingsForm section="reports" title="گزارش‌ها و تحلیل">
+      <Card size="small" type="inner" title="اجرای گزارش" style={{ marginBottom: 16 }}>
+        <Space wrap size="large">
+          <NumberItem name="queryTimeoutSeconds" label="مهلت اجرای هر گزارش (ثانیه)" min={1} max={600} />
+          <NumberItem name="maxRows" label="بیشترین ردیف یک گزارش" min={100} max={100_000} />
+          <NumberItem name="cacheSeconds" label="نگهداری نتیجهٔ یکسان (ثانیه؛ ۰ = هرگز)" min={0} max={3600} />
+        </Space>
+      </Card>
+      <Card size="small" type="inner" title="هوش مصنوعی و بینش‌ها" style={{ marginBottom: 16 }}>
+        <Form.Item name="aiQuestions" valuePropName="checked" style={{ marginBottom: 4 }}><Checkbox>پرسش فارسی از گزارش‌ساز با کمک مدل</Checkbox></Form.Item>
+        <Form.Item name="aiNarrative" valuePropName="checked" style={{ marginBottom: 4 }}><Checkbox>روایت گزارش با کمک مدل</Checkbox></Form.Item>
+        <Form.Item name="insightsEnabled" valuePropName="checked" style={{ marginBottom: 4 }}><Checkbox>بینش‌های روزانه (پیش‌بینی، ناهنجاری، گلوگاه، خطر SLA، بار کار)</Checkbox></Form.Item>
+        <Form.Item name="aiRecommendations" valuePropName="checked"><Checkbox>پیشنهادهای بهبود در بینش‌ها با کمک مدل</Checkbox></Form.Item>
+        <Form.Item name="insightsAt" label="ساعت بینش‌های روزانه (به وقت تهران)" rules={[...required, timeRule]}><TimeInput /></Form.Item>
+      </Card>
     </SettingsForm>
   );
 }
