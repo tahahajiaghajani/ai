@@ -511,7 +511,38 @@ public class SchedulerTests
         }
         Assert.Equal(2, most);
         Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
-        Assert.Equal(calls.Select(w => w.Id), calls.OrderBy(w => w.StartSeq).Select(w => w.Id)); // in arrival order across both models
+        // both models were served from the shared slots: the short embeddings did not wait for the whole chat queue
+        var lastChat = calls.OfType<ChatWork>().Max(w => w.StartSeq);
+        Assert.All(calls.OfType<EmbedWork>(), e => Assert.True(e.StartSeq < lastChat));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AShortQueryEmbeddingTakesTheProvidersNextSlotAheadOfItsChatQueue()
+    {
+        // one server, two requests at once, thirty people at the assistant: a document search's query embedding (tens of
+        // milliseconds) waits for the next free slot, not for the whole chat queue (minutes)
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target("chat", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 },
+            Target("emb", capacity: 2, kind: WorkKind.Embed) with { ProviderId = "gpu", ProviderCapacity = 2 });
+        var chats = Enumerable.Range(0, 12).Select(i => Chat(i % 10, target: "chat")).ToList();
+        foreach (var w in chats)
+        {
+            _s.Enqueue(w);
+            _time.Advance(TimeSpan.FromSeconds(1));
+        }
+        await StartedItems(2);
+        var search = Embed(9, 1, AiPriority.Interactive, target: "emb");
+        _s.Enqueue(search);
+        _exec.Finish(chats[0]);
+        await Wait.Until(() => _exec.IsRunning(search), what: "the query embedding takes the freed slot");
+        Assert.Equal(1, chats.Count(_exec.IsRunning));
+        // background embeddings (re-indexing) do not jump ahead of the people at the assistant
+        var reindex = Embed(8, 32, AiPriority.Background, target: "emb");
+        _s.Enqueue(reindex);
+        _exec.Finish(search);
+        await Wait.Until(() => chats.Count(_exec.IsRunning) == 2, what: "the next chat takes the slot");
+        Assert.False(_exec.IsRunning(reindex));
         _s.Dispose();
     }
 

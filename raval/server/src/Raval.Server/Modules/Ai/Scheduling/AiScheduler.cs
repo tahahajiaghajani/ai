@@ -390,7 +390,10 @@ internal sealed class AiScheduler : IDisposable
                 ready.Add((t, a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit));
             }
             // one call at a time, to the target whose next call has waited longest (aged by class): the models of one
-            // provider sharing its concurrent requests take turns in arrival order, not the first-listed model every time
+            // provider sharing its concurrent requests take turns in arrival order, not the first-listed model every time.
+            // Embeddings and rerank answer in milliseconds where a chat answer takes seconds: they count as having waited
+            // one aging step longer, so a search's query embedding takes the next free slot instead of waiting for a
+            // provider's whole chat queue (shortest job first, within the same class and the one below it)
             while (true)
             {
                 SchedTarget? t = null;
@@ -400,6 +403,7 @@ internal sealed class AiScheduler : IDisposable
                 {
                     if (candidate.Running >= candidateLimit || !ProviderHasRoom(candidate.Spec)) continue;
                     var (cls, key) = NextClass(candidate, candidateLimit, now, pressure, bulk, null, rider: false);
+                    if (cls >= 0 && candidate.Spec.Kind != WorkKind.Chat) key -= TimeSpan.FromSeconds(_policy.AgingSeconds);
                     if (cls < 0 || key >= earliest) continue;
                     t = candidate;
                     limit = candidateLimit;
