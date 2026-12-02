@@ -446,13 +446,14 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
     public async Task AMaskedValueIsMaskedAsItsRecordsVersionMasksIt()
     {
         // version 1 masks the national code whole, version 2 shows its last four digits: the records list masks a record as its
-        // own version does (RecordSecurity.SensitiveDef), so the records of version 1 never show their last four digits
-        var officer = await fx.App.CreateUser("rpt_officer_v");
+        // own version does (RecordSecurity.SensitiveDef), so the records of version 1 never show their last four digits. The
+        // manager is the officer here, with «دیدن داده‌های حساس» on the form
+        var officer = S.Manager;
         var (form, _) = await NewForm("rpt-mask-v", CodeSchema("all"), null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null), (officer, BuiltinLevels.FullControl.Id, null));
-        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "الف", ["nationalCode"] = "0012345679" }, "MS-1");
-        var own = await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ب", ["nationalCode"] = "0076543210" }, "MS-2");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "الف", ["nationalCode"] = "0012345679" }, "MS-1");
+        var own = await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ب", ["nationalCode"] = "0076543210" }, "MS-2");
         await Publish(form, CodeSchema("last4"));
-        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ج", ["nationalCode"] = "0499370899" }, "MS-3", version: 2);
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ج", ["nationalCode"] = "0499370899" }, "MS-3", version: 2);
         // MS-2's own permissions let the officer only read it (no «دیدن داده‌های حساس»)
         await OwnPermissions(form, own, (officer, BuiltinLevels.ReadLevel.Id), (S.Clerk1, BuiltinLevels.ReadLevel.Id));
         var dataset = FormDatasets.KeyOf("rpt-mask-v");
@@ -460,7 +461,7 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         var clerkList = await ListedRecords("rpt_clerk1", form);
         Assert.Equal(("••••••", "••••••", "••••0899"),
             (clerkList["MS-1"]["nationalCode"]!.ToString(), clerkList["MS-2"]["nationalCode"]!.ToString(), clerkList["MS-3"]["nationalCode"]!.ToString()));
-        Assert.Equal("••••••", (await ListedRecords("rpt_officer_v", form))["MS-2"]["nationalCode"]!.ToString());
+        Assert.Equal("••••••", (await ListedRecords("rpt_manager", form))["MS-2"]["nationalCode"]!.ToString());
 
         // reports mask the same rows the same way: without the right on the form, and where a record's own ACL withholds it
         var spec = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "nationalCode" }] };
@@ -514,11 +515,11 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
     [DbFact]
     public async Task ARecordWithheldFromAnOfficerLeavesTheRestOfTheirListingAsItWas()
     {
-        // an officer with «دیدن داده‌های حساس» on the form lists accounts, and the two largest balances
-        var officer = await fx.App.CreateUser("rpt_officer_list");
-        var (form, _) = await NewForm("rpt-balances", BalanceSchema, null, (officer, BuiltinLevels.FullControl.Id, null), (S.Manager, BuiltinLevels.FullControl.Id, null));
-        await Record(form, S.Manager, S.UnitTehran, Opened("الف", 100_000_000, "2025-03-01T10:30:00Z"), "B-1");
-        await Record(form, S.Manager, S.UnitTehran, Opened("ج", 50_000_000, "2025-04-01T08:00:00Z"), "B-3");
+        // an officer (the manager) with «دیدن داده‌های حساس» on the form lists accounts, and the two largest balances
+        var officer = S.Manager;
+        var (form, _) = await NewForm("rpt-balances", BalanceSchema, null, (officer, BuiltinLevels.FullControl.Id, null));
+        await Record(form, S.Submitter, S.UnitTehran, Opened("الف", 100_000_000, "2025-03-01T10:30:00Z"), "B-1");
+        await Record(form, S.Submitter, S.UnitTehran, Opened("ج", 50_000_000, "2025-04-01T08:00:00Z"), "B-3");
         Fresh();
         var dataset = FormDatasets.KeyOf("rpt-balances");
         var top = new QuerySpec
@@ -530,9 +531,9 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         var before = await fx.Run(officer, listing);
         Assert.Equal(["B-1", "B-3"], (await fx.Run(officer, top)).Rows.Select(r => r["d0"]!.ToString()));
 
-        // a record they cannot see (its own permissions name only the manager) changes nothing of it
-        var hidden = await Record(form, S.Manager, S.UnitTehran, Opened("د", 700_000_000, "2025-05-01T09:00:00Z"), "B-4");
-        await OwnPermissions(form, hidden, (S.Manager, BuiltinLevels.FullControl.Id));
+        // a record they cannot see (its own permissions name only someone else) changes nothing of it
+        var hidden = await Record(form, S.Submitter, S.UnitTehran, Opened("د", 700_000_000, "2025-05-01T09:00:00Z"), "B-4");
+        await OwnPermissions(form, hidden, (S.Clerk2, BuiltinLevels.FullControl.Id));
         Assert.Equal(["B-1", "B-3"], (await fx.Run(officer, top)).Rows.Select(r => r["d0"]!.ToString()));
         var unchanged = await fx.Run(officer, listing);
         Assert.Equal(Json(before.Rows), Json(unchanged.Rows));
@@ -540,9 +541,9 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
 
         // one they read without the right (its own permissions let them only read it) is listed masked, and takes no part in a
         // listing ordered by the balance, as in the records list; the other rows keep their values, types, times and order
-        var vip = await Record(form, S.Manager, S.UnitTehran, Opened("ب", 900_000_000, "2025-02-01T07:00:00Z"), "B-2");
+        var vip = await Record(form, S.Submitter, S.UnitTehran, Opened("ب", 900_000_000, "2025-02-01T07:00:00Z"), "B-2");
         await OwnPermissions(form, vip, (officer, BuiltinLevels.ReadLevel.Id));
-        var client = await fx.Client("rpt_officer_list");
+        var client = await fx.Client("rpt_manager");
         var listed = await client.PostJson($"/api/forms/{form}/records/query", new { status = "submitted", sort = "balance:desc", pageSize = 2 });
         Assert.Equal(["B-1", "B-3"], listed["items"]!.AsArray().Select(i => i!["number"]!.ToString()));
         Assert.Equal(["B-1", "B-3"], (await fx.Run(officer, top)).Rows.Select(r => r["d0"]!.ToString()));
@@ -555,6 +556,44 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(before.Columns.Select(c => (c.Type, c.Format)), after.Columns.Select(c => (c.Type, c.Format)));
         Assert.DoesNotContain("900000000", Json(after.Rows));
         Assert.DoesNotContain("2025-02-01", Json(after.Rows));
+    }
+
+    private static readonly JsonObject TagsSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"multiselect","key":"tags","label":"برچسب","sensitive":true,"options":[{"value":"x","label":"ایکس"},{"value":"y","label":"وای"}]}
+        ]}
+        """)!.AsObject();
+
+    [DbFact]
+    public async Task AMaskedListIsOneMaskHoweverManyValuesItHolds()
+    {
+        // the records list masks a sensitive list whole («••••••»): reports show one mask per record, not one per value, so how
+        // many values a masked record holds stays unknown — to an officer on a record whose own ACL withholds the right, and to
+        // a clerk without it (the manager is the officer)
+        var officer = S.Manager;
+        var (form, _) = await NewForm("rpt-tags-secret", TagsSchema, null, (officer, BuiltinLevels.FullControl.Id, null), (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "الف", ["tags"] = new JsonArray("x") }, "TS-1");
+        var vip = await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ب", ["tags"] = new JsonArray("x", "y") }, "TS-2");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ج", ["tags"] = new JsonArray() }, "TS-3");
+        await OwnPermissions(form, vip, (officer, BuiltinLevels.ReadLevel.Id), (S.Clerk1, BuiltinLevels.ReadLevel.Id));
+        var dataset = FormDatasets.KeyOf("rpt-tags-secret");
+        Assert.Equal("••••••", (await ListedRecords("rpt_manager", form))["TS-2"]["tags"]!.ToString());
+        Assert.Equal("••••••", (await ListedRecords("rpt_clerk1", form))["TS-2"]["tags"]!.ToString());
+
+        var listing = new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "tags" }] };
+        static List<string> Labels(QueryResult r, string number) => r.Rows.Where(x => x["d0"]!.ToString() == number).Select(x => x["d1Label"]!.ToString()).ToList();
+        var forOfficer = await fx.Run(officer, listing);
+        Assert.Equal(["••••••"], Labels(forOfficer, "TS-2"));
+        Assert.Equal(["ایکس"], Labels(forOfficer, "TS-1"));
+        var forClerk = await fx.Run(S.Clerk1, listing);
+        Assert.Equal(["••••••"], Labels(forClerk, "TS-1"));
+        Assert.Equal(["••••••"], Labels(forClerk, "TS-2"));
+        Assert.Equal([ReportEngine.Empty], Labels(forClerk, "TS-3")); // an empty list shows no mask, as in the records list
+        // grouped by it, the clerk counts the records whose list is filled, not their values
+        var groups = (await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "tags" }], Measures = [new() { Agg = "count" }] }))
+            .Rows.ToDictionary(r => r["d0Label"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["••••••"] = 2, [ReportEngine.Empty] = 1 }, groups);
     }
 
     [DbFact]

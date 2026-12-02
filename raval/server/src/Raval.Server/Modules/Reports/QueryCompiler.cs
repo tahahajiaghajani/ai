@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using Dapper;
 using Raval.Core.Conditions;
 using Raval.Core.Http;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 
 namespace Raval.Modules.Reports;
 
@@ -429,26 +430,32 @@ public static class QueryCompiler
             var d = dims[i];
             var f = ds.Field(d.Field)!;
             var shown = Shown(f, scope, readableOnly);
-            string expr;
+            string expr, mask;
             if (f.Type == FieldType.Multi)
             {
-                joins.Add(f.ArrayIsJsonb ? $"left join lateral {f.ArraySql} mv{i} on true" : $"left join lateral unnest({f.ArraySql}) as mv{i}(v) on true");
+                // a row per value shown; a masked list is one mask, however many values it holds (the records list masks a list
+                // whole, RecordSecurity.Mask): only the lists of the rows that show them are unnested
+                if (shown is null)
+                    joins.Add(f.ArrayIsJsonb ? $"left join lateral {f.ArraySql} mv{i} on true" : $"left join lateral unnest({f.ArraySql}) as mv{i}(v) on true");
+                else if (shown != "false")
+                    joins.Add($"left join lateral (select x.v from {(f.ArrayIsJsonb ? $"{f.ArraySql} x" : $"unnest({f.ArraySql}) as x(v)")} where {shown}) mv{i} on true");
                 expr = $"mv{i}.v";
+                mask = $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
             }
-            else expr = f.Sql;
+            else
+            {
+                expr = f.Sql;
+                mask = $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
+            }
             // masking wins over a time bucket: a bucket of a masked date would be its value
             var bucket = shown is null ? d.Bucket : null;
-            if (shown is not null)
+            if (shown == "false") expr = mask;
+            else if (shown is not null)
             {
-                var mask = $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
-                if (shown == "false") expr = mask;
-                else
-                {
-                    // the rows that show the value keep it as it is (its type, order and labels); the others show the mask,
-                    // selected apart and put in its place (ReportEngine)
-                    masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}"));
-                    expr = $"(case when {shown} then {expr} end)";
-                }
+                // the rows that show the value keep it as it is (its type, order and labels); the others show the mask, selected
+                // apart and put in its place (ReportEngine) — a masked list has no value joined to it
+                masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}"));
+                if (f.Type != FieldType.Multi) expr = $"(case when {shown} then {expr} end)";
             }
             else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             select.Add($"{expr} as d{i}");
