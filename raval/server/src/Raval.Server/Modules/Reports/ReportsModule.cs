@@ -55,11 +55,13 @@ public sealed class ReportsModule : IModule
     }
 
     /// <summary>Whether a spec reads a field that is sensitive on some rows — its own flag, or (forms) an older version's, whose
-    /// records keep it sensitive (<see cref="Scope.Secret"/>): nothing of such a report goes to a model.</summary>
+    /// records keep it sensitive (<see cref="Scope.Secret"/>) — in a dimension, a measure, a filter or its time range (a
+    /// filter on its field): nothing of such a report goes to a model.</summary>
     private static bool UsesSensitive(DatasetDef ds, QuerySpec spec, Scope scope)
     {
         bool Secret(string? key) => ds.Field(key) is { } f && scope.Secret(f);
-        return spec.Dimensions.Any(d => Secret(d.Field)) || spec.Measures.Any(m => Secret(m.Field)) || QueryCompiler.FilterFields(spec.Filters).Any(Secret);
+        return spec.Dimensions.Any(d => Secret(d.Field)) || spec.Measures.Any(m => Secret(m.Field)) || QueryCompiler.FilterFields(spec.Filters).Any(Secret)
+            || spec.TimeRange is { } range && Secret(range.Field ?? ds.DefaultTime);
     }
 
     private static QuerySpec Spec(JsonNode? n)

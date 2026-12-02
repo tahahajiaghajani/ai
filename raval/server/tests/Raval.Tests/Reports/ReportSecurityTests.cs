@@ -719,6 +719,32 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
     }
 
     [DbFact]
+    public async Task ATimeRangeOnASensitiveDateKeepsTheNarrativeFromTheModel()
+    {
+        // a time range on a sensitive date decides which records count, as a filter on it does: no fact of the report (counts,
+        // period, title) goes to a model, even for someone who reads the date
+        var dataset = await Customers("rpt-birth-narrative");
+        var admin = await fx.Client("rpt_admin");
+        var dims = new[] { new { field = "segment" } };
+        var measures = new[] { new { agg = "count" } };
+        var modelCalls = fx.App.Ai.Requests.Count;
+        var asFilter = new { dataset, dimensions = dims, measures, filters = JsonNode.Parse("""{"field":"birthDate","op":"between","value":["1986-01-01","1986-12-31"]}""") };
+        var asRange = new { dataset, dimensions = dims, measures, timeRange = new { field = "birthDate", from = "1986-01-01", to = "1986-12-31" } };
+        foreach (var spec in new object[] { asFilter, asRange })
+        {
+            var narrative = await admin.PostJson("/api/reports/narrative", new { spec });
+            Assert.NotEmpty(narrative["facts"]!.AsArray());
+            Assert.False(narrative["polished"]!.GetValue<bool>());
+            Assert.Contains("محرمانه", narrative["note"]!.ToString());
+        }
+        Assert.Equal(modelCalls, fx.App.Ai.Requests.Count);
+
+        // a range on the time of registration is no sensitive value: the narrative is polished as usual
+        await admin.PostJson("/api/reports/narrative", new { spec = new { dataset, dimensions = dims, measures, timeRange = new { preset = "last_12_months" } } });
+        Assert.Equal(modelCalls + 1, fx.App.Ai.Requests.Count);
+    }
+
+    [DbFact]
     public async Task CountingAMaskedYesNoFieldRevealsOnlyWhetherItIsFilled()
     {
         var dataset = await Customers("rpt-cheque");
