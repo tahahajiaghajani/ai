@@ -1,48 +1,13 @@
-// Typed editor of a library's metadata columns (the form schema's field types). It does not use FormRenderer for
-// now: the shared JalaliDateInput breaks in production builds (the CommonJS default export of
-// react-multi-date-picker arrives as a module object under the bundler's Node-mode interop), so dates use the
-// interop-safe picker below. Values keep FormRenderer's shapes (dates "yyyy-mm-dd", people as {type, id, name}).
+// Typed editor of a library's metadata columns (the form schema's field types). Values keep FormRenderer's shapes
+// (dates "yyyy-mm-dd", date-times a UTC instant, people as {type, id, name}). Dates use the shared JalaliDateInput: it
+// unwraps react-multi-date-picker whatever the bundler's interop, leaves an empty date empty on focus, commits only
+// whole typed dates and keeps Escape to its calendar (this editor's own copy of the picker did none of that).
 import { Form, Input, InputNumber, Radio, Rate, Select, Switch } from "antd";
-import DatePickerModule, { DateObject } from "react-multi-date-picker";
-import TimePickerModule from "react-multi-date-picker/plugins/time_picker";
-import persian from "react-date-object/calendars/persian";
-import persian_fa from "react-date-object/locales/persian_fa";
+import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { PrincipalPicker } from "@/components/PrincipalPicker";
 import { enDigits } from "@/lib/persian";
 import { metaText } from "./bits";
 import type { ColumnDef } from "./types";
-
-/** CommonJS modules with exports.default reach us either as the export or as the module object. */
-function unwrap<T>(m: T): T {
-  const x = m as any;
-  return x && typeof x === "object" && "default" in x ? x.default : m;
-}
-const DatePicker = unwrap(DatePickerModule);
-const TimePicker = unwrap(TimePickerModule);
-
-export function JalaliPicker({ value, onChange, withTime, disabled }: { value?: string | null; onChange?: (v: string | null) => void; withTime?: boolean; disabled?: boolean }) {
-  const current = value ? new DateObject({ date: new Date(withTime ? value : value + "T00:00:00"), calendar: persian, locale: persian_fa }) : null;
-  return (
-    <DatePicker
-      calendar={persian}
-      locale={persian_fa}
-      calendarPosition="bottom-right"
-      value={current}
-      disabled={disabled}
-      format={withTime ? "YYYY/MM/DD HH:mm" : "YYYY/MM/DD"}
-      plugins={withTime ? [<TimePicker key="t" position="bottom" hideSeconds />] : []}
-      inputClass="ant-input"
-      style={{ width: "100%", height: 32 }}
-      containerStyle={{ width: "100%" }}
-      onChange={(d: any) => {
-        if (!d) return onChange?.(null);
-        const js: Date = d.toDate();
-        if (withTime) onChange?.(js.toISOString());
-        else onChange?.(`${js.getFullYear()}-${String(js.getMonth() + 1).padStart(2, "0")}-${String(js.getDate()).padStart(2, "0")}`);
-      }}
-    />
-  );
-}
 
 const LTR = ["email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode"];
 
@@ -55,8 +20,8 @@ function Field({ col, value, onChange }: { col: ColumnDef; value: any; onChange:
     case "percent":
       return <InputNumber style={{ width: "100%" }} value={value ?? null} onChange={(v) => onChange(v)} addonAfter={col.type === "currency" ? "ریال" : col.type === "percent" ? "٪" : undefined} />;
     case "rating": return <Rate value={value ?? 0} onChange={onChange} />;
-    case "date": return <JalaliPicker value={value} onChange={onChange} />;
-    case "datetime": return <JalaliPicker value={value} onChange={onChange} withTime />;
+    case "date": return <JalaliDateInput value={value} onChange={onChange} />;
+    case "datetime": return <JalaliDateInput value={value} onChange={onChange} withTime />;
     case "time": return <Input className="ltr" type="time" value={value ?? ""} onChange={(e) => onChange(e.target.value)} />;
     case "select": return <Select allowClear showSearch optionFilterProp="label" value={value ?? undefined} onChange={onChange} options={options} />;
     case "radio": return <Radio.Group value={value} onChange={(e) => onChange(e.target.value)} options={options} />;
