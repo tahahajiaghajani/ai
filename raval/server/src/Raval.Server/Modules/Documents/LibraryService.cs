@@ -429,8 +429,11 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, await docAccess.FolderSecurable(root.Id, lib, ct), Perm.DeleteItems, ct, "برای حذف این پوشه دسترسی «حذف» لازم است.");
         foreach (var s in folderSecurables.Distinct())
             if (!await access.Has(who, s, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+        // row filters read the version the person reads of each document, looked up once for all when one is needed
+        Task<Dictionary<Guid, VersionFields>>? read = null;
         foreach (var d in docs)
-            if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+            if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, async () => (await (read ??= docAccess.VersionRead(who, docs, lib, ct)))[d.Id], ct))
+                throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
     }
 
     /// <summary>Recycle-bin entries of a library: deleted documents (not inside a deleted folder) and deleted folder
@@ -440,8 +443,10 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     {
         var scope = await docAccess.Scope(who, [lib], ct: ct);
         var all = await access.Has(who, lib.SecurableId, Perm.DeleteItems, ct) || scope.Bypass;
+        // the size of the version the person read (a reader of the published version is not told a newer draft's)
         var docs = await db.Rows($"""
-            select 'document' as type, d.id, d.name, d.folder_id as parent_id, d.deleted_at, d.deleted_by, u.display_name as deleted_by_name, d.size
+            select 'document' as type, d.id, d.name, d.folder_id as parent_id, d.deleted_at, d.deleted_by, u.display_name as deleted_by_name,
+                   {DocAccess.ReadField("size", lib.Parsed)!.Value.Sql} as size
             from docs.documents d {scope.Joins} left join iam.users u on u.id = d.deleted_by
             where d.library_id = @lib and d.deleted_at is not null and l.deleted_at is null and vis.vid is not null and {scope.AccessSql}
               and (d.deleted_by = @me or @all)

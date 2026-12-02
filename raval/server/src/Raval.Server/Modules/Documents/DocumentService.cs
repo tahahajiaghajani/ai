@@ -709,28 +709,31 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             args.Add("tags", q.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             where.Add("d.tags && @tags::text[]");
         }
+        // status, size, file type and time are those of the version the person reads (DocAccess.ReadField), as the rows
+        // show them: a reader of the published version neither finds nor orders by a newer draft's
+        string Read(string field) => DocAccess.ReadField(field, lib.Parsed)!.Value.Sql;
         if (!string.IsNullOrWhiteSpace(q.Status))
         {
             args.Add("status", q.Status);
-            where.Add("d.status = @status");
+            where.Add($"{Read("status")} = @status");
         }
         if (!string.IsNullOrWhiteSpace(q.Filter))
         {
             JsonNode? cond;
             try { cond = JsonNode.Parse(q.Filter); } catch (JsonException) { throw ApiException.BadRequest("فیلتر معتبر نیست."); }
-            if (Condition.Validate(cond, f => DocAccess.Field(f, lib.Parsed) is not null) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
+            if (Condition.Validate(cond, f => DocAccess.ReadField(f, lib.Parsed) is not null) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
             var principals = who.User is null ? null : await access.Principals(who.User.Id, ct);
             var ctx = principals?.Context(who.Ip) ?? new ConditionContext { NowUtc = DateTime.UtcNow };
-            where.Add(new ConditionSql(f => DocAccess.Field(f, lib.Parsed), ctx, args, "flt").Compile(cond));
+            where.Add(new ConditionSql(f => DocAccess.ReadField(f, lib.Parsed), ctx, args, "flt").Compile(cond));
         }
         var order = (q.Sort ?? "name") switch
         {
-            "updatedAt" => "d.updated_at",
+            "updatedAt" => Read("updatedAt"),
             "createdAt" => "d.created_at",
-            "size" => "d.size",
+            "size" => Read("size"),
             "title" => "coalesce(d.title, d.name)",
-            "status" => "d.status",
-            var key when lib.Parsed.Columns.Any(c => c.Key == key) => DocAccess.Field(key, lib.Parsed)!.Value.Sql,
+            "status" => Read("status"),
+            var key when lib.Parsed.Columns.Any(c => c.Key == key) => Read(key),
             _ => "lower(d.name)",
         } + (q.Desc ? " desc nulls last" : " asc nulls last");
         var sqlWhere = string.Join(" and ", where);

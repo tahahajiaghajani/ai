@@ -81,6 +81,105 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
         Assert.NotEqual(published.Length, (await admin.GetJson($"/api/documents/{doc}"))["size"]!.GetValue<long>());
     }
 
+    /// <summary>A reader of the published version filters and sorts the list on that version: the status, size and time
+    /// of a newer draft are neither shown nor found by filters (the status box, a filter condition) or the sort order.</summary>
+    [DbFact]
+    public async Task ListFiltersAndSortsReadTheVersionTheReaderReads()
+    {
+        var (admin, ws) = await Setup("vfs");
+        var lib = await Library(admin, ws, "vfs-circulars", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("vfs_reader");
+        await Grant(admin, libSec, readerId, Read);
+        // «الف» published small, «ب» published later and larger, then a far larger draft of «الف»
+        var a = (await Upload(admin, lib, "الف.txt", TestFiles.Utf8(new string('ا', 100)), query: "&publish=true"))["documentId"].G();
+        await Task.Delay(20);
+        var b = (await Upload(admin, lib, "ب.txt", TestFiles.Utf8(new string('ب', 2_000)), query: "&publish=true"))["documentId"].G();
+        var bPublishedAt = (await admin.GetJson($"/api/documents/{b}"))["updatedAt"].S();
+        await Task.Delay(20);
+        (await NewVersion(admin, a, "الف.txt", TestFiles.Utf8(new string('ج', 20_000)))).EnsureSuccessStatusCode();
+
+        async Task<List<Guid>> Ids(HttpClient c, string query) =>
+            (await c.GetJson($"/api/documents?libraryId={lib}{query}"))["items"]!.AsArray().Select(x => x!["id"].G()).ToList();
+        static string Filter(string json) => "&filter=" + Uri.EscapeDataString(json);
+        var drafts = Filter("""{"field":"status","op":"eq","value":"draft"}""");
+        var large = Filter("""{"field":"size","op":"gt","value":10000}""");
+        var changed = Filter($$"""{"field":"updatedAt","op":"gt","value":"{{bPublishedAt}}"}""");
+
+        // the editor works on the draft
+        Assert.Equal([a], await Ids(admin, "&status=draft"));
+        Assert.Equal([a], await Ids(admin, drafts));
+        Assert.Equal([a], await Ids(admin, large));
+        Assert.Equal([a], await Ids(admin, changed));
+        Assert.Equal([b, a], await Ids(admin, "&sort=size"));
+
+        // the reader has two published documents, «الف» the smaller and older one, and no draft to find
+        Assert.Empty(await Ids(reader, "&status=draft"));
+        Assert.Equal(0, (await reader.GetJson($"/api/documents?libraryId={lib}&status=draft"))["total"]!.GetValue<long>());
+        Assert.Equal([a, b], await Ids(reader, "&status=published"));
+        Assert.Empty(await Ids(reader, drafts));
+        Assert.Empty(await Ids(reader, large));
+        Assert.Empty(await Ids(reader, changed));
+        Assert.Equal([a, b], await Ids(reader, "&sort=size"));
+        Assert.Equal([b, a], await Ids(reader, "&sort=size&desc=true"));
+        Assert.Equal([b, a], await Ids(reader, "&sort=updatedAt&desc=true"));
+        Assert.Equal([a, b], await Ids(reader, "&sort=status&desc=true")); // both published: the tie keeps the upload order
+    }
+
+    /// <summary>Row filters over status, size or time read the version the person reads too, in lists (SQL) and in the
+    /// decisions on one document (memory): a newer draft neither hides the published version from a reader whose filter it
+    /// meets, nor shows the document to a reader whose filter only the draft meets.</summary>
+    [DbFact]
+    public async Task RowFiltersReadTheVersionTheReaderReads()
+    {
+        var (admin, ws) = await Setup("vrf");
+        var lib = await Library(admin, ws, "vrf-notices", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (publishedId, published) = await Person("vrf_published");
+        var (draftsId, drafts) = await Person("vrf_drafts");
+        await Grant(admin, libSec, publishedId, Read, rowFilter: JsonNode.Parse("""{"field":"status","op":"eq","value":"published"}"""));
+        await Grant(admin, libSec, draftsId, Read, rowFilter: JsonNode.Parse("""{"field":"status","op":"eq","value":"draft"}"""));
+        var doc = (await Upload(admin, lib, "اطلاعیه.txt", TestFiles.Utf8("نسخهٔ منتشرشده"), query: "&publish=true"))["documentId"].G();
+        (await NewVersion(admin, doc, "اطلاعیه.txt", TestFiles.Utf8("پیش‌نویس تازه"))).EnsureSuccessStatusCode();
+
+        // the reader of published documents keeps the published version: listed, opened, and downloaded (a decision in memory)
+        var row = Assert.Single((await published.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray())!;
+        Assert.Equal(("published", "1.0"), (row["status"].S(), row["versionLabel"].S()));
+        var detail = await published.GetJson($"/api/documents/{doc}");
+        Assert.Equal("1.0", detail["versionLabel"].S());
+        Assert.Contains("export", detail["permissions"]!.AsArray().Select(p => p.S()));
+        var file = await published.GetAsync($"/api/documents/{doc}/download");
+        Assert.Equal(200, (int)file.StatusCode);
+        Assert.Equal("نسخهٔ منتشرشده", await file.Content.ReadAsStringAsync());
+
+        // a filter only the draft meets shows nothing: the draft's existence is not told
+        Assert.Empty((await drafts.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray());
+        Assert.Equal(404, (int)(await drafts.GetAsync($"/api/documents/{doc}")).StatusCode);
+        Assert.Equal(404, (int)(await drafts.GetAsync($"/api/documents/{doc}/download")).StatusCode);
+    }
+
+    /// <summary>The recycle bin lists a deleted document with the size of the version the person read, not its draft's.</summary>
+    [DbFact]
+    public async Task TheRecycleBinShowsTheSizeOfTheVersionThePersonRead()
+    {
+        var (admin, ws) = await Setup("vbin");
+        var lib = await Library(admin, ws, "vbin-forms", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (clerkId, clerk) = await Person("vbin_clerk");
+        // reads and deletes, but neither edits nor approves: the published version is the one the clerk reads
+        var level = (await admin.PostJson("/api/permission-levels", new { code = "vbin_delete", name = "خواندن و حذف (آزمون)", permissions = new[] { "browse", "view", "delete" } }))["id"].G();
+        await Grant(admin, libSec, clerkId, level);
+        var published = TestFiles.Utf8("فرم قدیمی");
+        var doc = (await Upload(admin, lib, "فرم.txt", published, query: "&publish=true"))["documentId"].G();
+        (await NewVersion(admin, doc, "فرم.txt", TestFiles.Utf8(new string('ب', 5_000)))).EnsureSuccessStatusCode();
+        Assert.Equal(published.Length, (await clerk.GetJson($"/api/documents/{doc}"))["size"]!.GetValue<long>());
+        (await clerk.DeleteAsync($"/api/documents/{doc}")).EnsureSuccessStatusCode();
+
+        var entry = (await clerk.GetJson($"/api/libraries/{lib}/recycle-bin")).AsArray().Single(x => x!["id"].G() == doc)!;
+        Assert.Equal(published.Length, entry["size"]!.GetValue<long>());
+        Assert.Equal(10_000, (await admin.GetJson($"/api/libraries/{lib}/recycle-bin")).AsArray().Single(x => x!["id"].G() == doc)!["size"]!.GetValue<long>());
+    }
+
     [DbFact]
     public async Task FolderSecurablesOnlyForThoseWhoMayShareTheFolder()
     {
