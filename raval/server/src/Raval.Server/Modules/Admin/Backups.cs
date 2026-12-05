@@ -256,6 +256,8 @@ public sealed class BackupJob(BackupService backups, SettingsService settings, D
     public string Lane => Lanes.System;
     /// <summary>A large database and the first copy of the files to a network share take hours.</summary>
     public TimeSpan? TimeLimit => TimeSpan.FromHours(12);
+    /// <summary>Who asked and what was written: the operator's own data.</summary>
+    public IReadOnlyCollection<string> ShownFields => [JobData.All];
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {

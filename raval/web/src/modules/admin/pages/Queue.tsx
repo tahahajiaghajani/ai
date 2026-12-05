@@ -274,7 +274,7 @@ function JobDetails({ id, onClose }: { id: string | null; onClose: () => void })
           {j.result != null && <><Typography.Title level={5} style={{ marginTop: 12 }}>نتیجه</Typography.Title><JsonView value={j.result} /></>}
           {j.progress != null && <><Typography.Title level={5} style={{ marginTop: 12 }}>پیشرفت</Typography.Title><JsonView value={j.progress} /></>}
           <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
-            گذرواژه‌ها، کلیدها و توکن‌ها پوشانده شده‌اند.
+            مقدار داده‌های کسب‌وکار، گذرواژه‌ها و کلیدها پوشانده شده‌اند؛ نام فیلدها و شناسه‌ها دیده می‌شوند.
           </Typography.Paragraph>
         </>
       )}

@@ -266,7 +266,7 @@ describe("dead letters", () => {
       "GET /admin/queue/jobs/0198a0b1-0000-7000-8000-000000000001": () => ({
         id: "0198a0b1-0000-7000-8000-000000000001", lane: "notify", kind: "notify.deliver", status: "dead", attempts: 4, maxAttempts: 4,
         lastError: "SMTP 451 for message 0198: try again in 15 s", createdAt: "2026-12-01T08:55:00Z", finishedAt: "2026-12-01T09:00:00Z",
-        payload: { notificationId: "n-1", smtpPassword: "••••••" }, result: null, progress: null,
+        payload: { notificationId: "0198a0b1-0000-7000-8000-0000000000aa", recipient: "••••••" }, result: null, progress: null,
       }),
     });
     const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=dead");
@@ -281,7 +281,7 @@ describe("dead letters", () => {
     await waitFor(() => !!document.querySelector(".ant-modal")?.textContent?.includes("notificationId"), "the job's data");
     const dialog = document.querySelector(".ant-modal")!.textContent!;
     expect(dialog).toContain("••••••");
-    expect(dialog).toContain("پوشانده شده‌اند");
+    expect(dialog).toContain("مقدار داده‌های کسب‌وکار، گذرواژه‌ها و کلیدها پوشانده شده‌اند");
     expect(dialog).toContain("۴/۴");
     await page.unmount();
   });

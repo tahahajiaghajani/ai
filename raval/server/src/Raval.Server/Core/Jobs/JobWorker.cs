@@ -94,7 +94,7 @@ public sealed class JobWorker(
         {
             using var scope = scopes.CreateScope();
             var h = (IJobHandler)scope.ServiceProvider.GetRequiredService(reg.Type);
-            registry.Add(h.Kind, h.Lane, reg.Type, h.TimeLimit);
+            registry.Add(h.Kind, h.Lane, reg.Type, h.TimeLimit, h.ShownFields);
         }
         foreach (var l in Lanes.All) _wake[l] = new SemaphoreSlim(0);
         await ReleaseOwnClaims(stop);

@@ -91,6 +91,11 @@ public interface IJobHandler
     /// <summary>How long one run may take when the queue settings name no limit for the kind (null = the lane's;
     /// <see cref="JobLimits"/>). At the limit the token is cancelled.</summary>
     TimeSpan? TimeLimit => null;
+    /// <summary>The fields of this kind's payload, result and progress whose values describe the work and are no one's
+    /// business data — a message's name, an SLA job's step, a backup's counts (<see cref="JobData.All"/>: every field):
+    /// the queue page shows their values to the people who manage the queue; of every other field it shows the name and
+    /// ids only (<see cref="JobData"/>). Paths from the data's root, parts joined with a dot (<c>items.id</c>).</summary>
+    IReadOnlyCollection<string> ShownFields => [];
     Task<JobOutcome> Handle(JobContext job, CancellationToken ct);
 }
 
@@ -209,15 +214,24 @@ public sealed class JobQueue(Db db, Backlog backlog)
         db.One<JobRow>("select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress, payload, result from core.jobs where id = @id", new { id }, ct);
 }
 
-/// <summary>Registry of handlers by kind (with the handler's own time limit, for the queue page and the health check;
-/// a run reads it from the handler itself).</summary>
+/// <summary>A registered job kind: its handler's type and lane, the handler's own time limit and the fields of its data the
+/// queue page shows (<see cref="IJobHandler.ShownFields"/>).</summary>
+public sealed record JobKind(Type Type, string Lane, TimeSpan? TimeLimit, IReadOnlySet<string> Shown);
+
+/// <summary>Registry of handlers by kind (with the handler's own time limit, for the queue page and the health check —
+/// a run reads it from the handler itself — and the fields of its data the queue page shows).</summary>
 public sealed class JobRegistry
 {
-    private readonly ConcurrentDictionary<string, (Type Type, string Lane, TimeSpan? TimeLimit)> _kinds = new();
-    public void Add(string kind, string lane, Type type, TimeSpan? timeLimit = null) => _kinds[kind] = (type, lane, timeLimit);
-    public bool TryGet(string kind, out (Type Type, string Lane, TimeSpan? TimeLimit) h) => _kinds.TryGetValue(kind, out h);
+    private readonly ConcurrentDictionary<string, JobKind> _kinds = new();
+    public void Add(string kind, string lane, Type type, TimeSpan? timeLimit = null, IEnumerable<string>? shown = null) =>
+        _kinds[kind] = new(type, lane, timeLimit, (shown ?? []).ToHashSet(StringComparer.Ordinal));
+    /// <summary>Registers a handler as it describes itself.</summary>
+    public void Add(IJobHandler handler) => Add(handler.Kind, handler.Lane, handler.GetType(), handler.TimeLimit, handler.ShownFields);
+    public bool TryGet(string kind, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out JobKind h) => _kinds.TryGetValue(kind, out h);
     public IEnumerable<(string Kind, string Lane)> Kinds => _kinds.Select(k => (k.Key, k.Value.Lane));
     public IEnumerable<(string Kind, string Lane, TimeSpan? TimeLimit)> Limits => _kinds.Select(k => (k.Key, k.Value.Lane, k.Value.TimeLimit));
+    /// <summary>What the queue page shows of a job's data (<see cref="JobData"/>): of a kind no handler here knows, names and ids only.</summary>
+    public JsonNode? Shown(string kind, JsonNode? data) => JobData.Show(data, _kinds.TryGetValue(kind, out var h) ? h.Shown : null);
 }
 
 public static class JobServiceExtensions

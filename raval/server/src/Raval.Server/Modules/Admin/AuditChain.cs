@@ -254,6 +254,8 @@ public sealed class AuditVerifyJob(AuditChainService chain) : IJobHandler
     public string Lane => Lanes.System;
     /// <summary>The whole chain is read again: millions of rows on an old installation.</summary>
     public TimeSpan? TimeLimit => TimeSpan.FromHours(4);
+    /// <summary>What the check found (counts, the first broken row's id): the operator's own data.</summary>
+    public IReadOnlyCollection<string> ShownFields => [JobData.All];
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {

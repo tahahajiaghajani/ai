@@ -4,8 +4,10 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
 using Raval.Core.Data;
 using Raval.Core.Jobs;
+using Raval.Core.Settings;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -42,6 +44,15 @@ public sealed class TimingOutJob : IJobHandler
         await Task.Yield();
         throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.");
     }
+}
+
+/// <summary>A delivery whose payload names its target — what the queue page may show of it — beside its recipient.</summary>
+public sealed class WebhookJob : IJobHandler
+{
+    public string Kind => "dlq.webhook";
+    public string Lane => Lanes.Notify;
+    public IReadOnlyCollection<string> ShownFields => ["url", "password", "apiKey", "tokenId", "headers", "connection", "callback"];
+    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => Task.FromResult(JobOutcome.Done());
 }
 
 /// <summary>Cancelling a job, and the jobs that failed or ran out of attempts (the dead-letter view of the queue).</summary>
@@ -244,6 +255,7 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task AJobsDataIsShownWithItsSecretsHiddenAndWhoLookedIsAudited()
     {
+        Registry.Add(new WebhookJob());
         var adminId = await app.CreateUser("dlq_reader", admin: true);
         var admin = await app.Login("dlq_reader");
         await app.CreateUser("dlq_curious");
@@ -269,11 +281,13 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("application/json", p["headers"]![1]!["value"]!.GetValue<string>());
         Assert.Equal("Host=db;Username=raval;Password=••••••;Database=raval", p["connection"]!.GetValue<string>());
         Assert.Equal("https://user:••••••@callback.bank.local/x", p["callback"]!.GetValue<string>());
-        // what is not a secret is shown as it is
+        // what the handler names and is not a secret is shown as it is; the recipient is business data, not the queue's
         Assert.Equal("0198a0b1", p["tokenId"]!.GetValue<string>());
-        Assert.Equal("علی رضایی", p["recipient"]!["name"]!.GetValue<string>());
-        foreach (var secret in new[] { "P@ssw0rd!", "sk-live", "abc123secret", "hunter2", "s3cret" })
-            Assert.DoesNotContain(secret, job.ToJsonString());
+        Assert.Equal("https://hooks.bank.local/in", p["url"]!.GetValue<string>());
+        Assert.Equal(SecretMask.Hidden, p["recipient"]!["name"]!.GetValue<string>());
+        Assert.Equal(SecretMask.Hidden, p["recipient"]!["mobile"]!.GetValue<string>());
+        foreach (var secret in new[] { "P@ssw0rd!", "sk-live", "abc123secret", "hunter2", "s3cret", "علی رضایی", "09120000000" })
+            Assert.DoesNotContain(secret, Text(job));
         // the job keeps its data
         Assert.Equal("P@ssw0rd!", await Db.Scalar<string>("select payload->>'password' from core.jobs where id = @id", new { id }));
 
@@ -281,6 +295,98 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(id.ToString(), Assert.Single(looked)!["objectId"]!.GetValue<string>());
         Assert.Equal(HttpStatusCode.Forbidden, (await curious.GetAsync($"/api/admin/queue/jobs/{id}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync($"/api/admin/queue/jobs/{Guid.NewGuid()}")).StatusCode);
+    }
+
+    private static string Text(JsonNode node) => node.ToJsonString(new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+    /// <summary>A person with the technical operator's level only (the queue, backups, health; no business rights).</summary>
+    private async Task Operator(string username)
+    {
+        var id = await app.CreateUser(username);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id)
+            values (gen_random_uuid(), @root, 'user', @id, @level)
+            """, new { root = WellKnown.SystemSecurable, id, level = BuiltinLevels.Operator.Id });
+        var access = app.Services.GetRequiredService<AccessService>();
+        access.InvalidateAcl();
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+    }
+
+    [DbFact]
+    public async Task TheQueueShowsNoBusinessDataToTheOperatorNorToAnAdministratorUnderSeparationOfDuties()
+    {
+        await Operator("dlq_technician");
+        var op = await app.Login("dlq_technician");
+        await app.CreateUser("dlq_sod_admin", admin: true);
+        var admin = await app.Login("dlq_sod_admin");
+        // a process's message to another instance: the instance that sent it names the work; the key and the variables are a customer's
+        var instance = Guid.CreateVersion7();
+        var id = await Dead("bpm.message", "dead", "no instance waits for message loan-decision", 5, payload: new
+        {
+            name = "loan-decision",
+            correlationKey = "0012345678",
+            sourceInstanceId = instance,
+            variables = new { customerName = "مریم احمدی", nationalId = "0012345678", monthlySalary = 987654321, diagnosis = "بیماری قلبی", decision = "رد وام", approved = false },
+        });
+        await Db.Exec("""update core.jobs set progress = '{"customer":"مریم احمدی"}', result = '{"matched":["مریم احمدی"]}' where id = @id""", new { id });
+        string[] business = ["0012345678", "987654321", "بیماری قلبی", "مریم احمدی", "رد وام"];
+
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        await settings.Update<SecuritySettings>(s => s.SeparationOfDuties = true, null);
+        try
+        {
+            foreach (var who in new[] { op, admin })
+            {
+                var job = await who.GetJson($"/api/admin/queue/jobs/{id}");
+                var p = job["payload"]!;
+                // what the data holds and the ids stay: the instance is found by its id, and opened with its own permission
+                Assert.Equal(instance.ToString(), p["sourceInstanceId"]!.GetValue<string>());
+                Assert.Equal(SecretMask.Hidden, p["correlationKey"]!.GetValue<string>());
+                Assert.Equal(SecretMask.Hidden, p["variables"]!["diagnosis"]!.GetValue<string>());
+                Assert.Equal(SecretMask.Hidden, p["variables"]!["monthlySalary"]!.GetValue<string>());
+                Assert.Equal(SecretMask.Hidden, p["variables"]!["approved"]!.GetValue<string>());
+                Assert.Equal(SecretMask.Hidden, job["result"]!["matched"]![0]!.GetValue<string>());
+                Assert.Equal("no instance waits for message loan-decision", job["lastError"]!.GetValue<string>());
+                // the lists show a job's progress the same way
+                var deadLetters = await who.GetJson("/api/admin/queue/dead-letters/jobs?kind=bpm.message");
+                var jobs = await who.GetJson("/api/admin/queue/jobs?kind=bpm.message");
+                Assert.Contains(deadLetters["items"]!.AsArray(), j => j!["id"]!.GetValue<string>() == id.ToString());
+                Assert.Contains(jobs["items"]!.AsArray(), j => j!["id"]!.GetValue<string>() == id.ToString());
+                foreach (var text in new[] { job, deadLetters, jobs }.Select(Text))
+                    foreach (var value in business) Assert.DoesNotContain(value, text);
+            }
+        }
+        finally { await settings.Update<SecuritySettings>(s => s.SeparationOfDuties = false, null); }
+        // the job keeps its data
+        Assert.Equal("رد وام", await Db.Scalar<string>("select payload->'variables'->>'decision' from core.jobs where id = @id", new { id }));
+    }
+}
+
+/// <summary>What the queue page shows of a job's data (pure).</summary>
+public class JobDataTests
+{
+    private static string Text(JsonNode? node) => node!.ToJsonString(new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+    private static string Show(string json, params string[] shown) => Text(JobData.Show(JsonNode.Parse(json), shown.ToHashSet()));
+
+    [Fact]
+    public void NamesAndIdsAreShownAndEveryOtherValueIsHidden() =>
+        Assert.Equal("""{"id":"0198a0b1-0000-7000-8000-000000000001","n":"••••••","flag":"••••••","none":null,"items":[{"id":"0198a0b1-0000-7000-8000-000000000002","v":"••••••"},"••••••"],"hex":"••••••"}""",
+            Show("""{"id":"0198a0b1-0000-7000-8000-000000000001","n":12,"flag":true,"none":null,"items":[{"id":"0198a0b1-0000-7000-8000-000000000002","v":"x"},"y"],"hex":"0198a0b100007000800000000000000a"}"""));
+
+    [Fact]
+    public void TheFieldsTheHandlerNamesAreShownWholeWithTheirSecretsHidden() =>
+        Assert.Equal("""{"name":"loan-decision","step":{"index":2,"password":"••••••"},"items":[{"id":"••••••","kind":"warn"}],"token":"••••••","other":"••••••"}""",
+            Show("""{"name":"loan-decision","step":{"index":2,"password":"p"},"items":[{"id":"a","kind":"warn"}],"token":"t","other":"o"}""",
+                "name", "step", "items.kind", "token"));
+
+    [Fact]
+    public void AKindWhoseFieldsAllDescribeTheWorkShowsThemWithSecretsHidden()
+    {
+        Assert.Equal("""{"manual":true,"files":3,"connection":"Host=db;Password=••••••"}""",
+            Show("""{"manual":true,"files":3,"connection":"Host=db;Password=x"}""", JobData.All));
+        Assert.Null(JobData.Show(null, null));
+        Assert.Equal("\"••••••\"", Text(JobData.Show(JsonValue.Create("text"), null)));
     }
 }
 

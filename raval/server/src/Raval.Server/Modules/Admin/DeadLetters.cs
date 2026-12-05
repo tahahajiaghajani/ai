@@ -20,9 +20,10 @@ public sealed record DeadLetterFilter(string? Lane = null, string? Kind = null, 
 /// lane, kind, status and error signature with counts, the jobs of a group, and audited bulk retry and discard. Retry
 /// queues a job again with all its attempts — one job per dedupe key, and none whose work is queued or running again.
 /// Discard cancels: the retention of finished jobs removes the job later (<c>RetentionSettings.JobsDoneDays</c>) and until
-/// then the jobs tab can run it again. A job's data is shown with its secrets hidden (<see cref="SecretMask"/>).
+/// then the jobs tab can run it again. A job's data is shown as the queue page shows it to people without business rights:
+/// field names, ids and the fields its handler names, secrets hidden (<see cref="JobData"/>).
 /// </summary>
-public sealed class DeadLetterService(Db db)
+public sealed class DeadLetterService(Db db, JobRegistry registry)
 {
     /// <summary>
     /// The error with what changes from one job to the next taken out — ids, long hexadecimal runs and numbers (Latin,
@@ -89,14 +90,14 @@ public sealed class DeadLetterService(Db db)
         };
     }
 
-    /// <summary>The jobs of the filter, newest failure first (their progress with its secrets hidden).</summary>
+    /// <summary>The jobs of the filter, newest failure first (their progress as <see cref="JobData"/> shows it).</summary>
     public async Task<Paged<JobRow>> Jobs(DeadLetterFilter filter, PageQuery page, CancellationToken ct)
     {
         var args = Args(filter);
         args.Add("size", page.SafeSize);
         args.Add("offset", page.Offset);
         var items = (await db.Query<JobRow>($"select {JobColumns} from core.jobs j where {Matching} order by finished_at desc nulls last, id limit @size offset @offset", args, ct)).ToList();
-        foreach (var j in items) j.Progress = SecretMask.Mask(j.Progress);
+        foreach (var j in items) j.Progress = registry.Shown(j.Kind, j.Progress);
         var total = await db.Scalar<long>($"select count(*) from core.jobs j where {Matching}", args, ct);
         return new Paged<JobRow>(items, total, page.SafePage, page.SafeSize);
     }
@@ -174,14 +175,15 @@ public sealed class DeadLetterService(Db db)
             }, ct);
             return Results.Ok(new { discarded });
         });
-        // one job with its data, secrets hidden; who looked is audited (a payload may name people and what they sent)
-        g.MapGet("/jobs/{id:guid}", async (Guid id, UserContext who, AccessService access, JobQueue queue, AuditService audit, CancellationToken ct) =>
+        // one job with its data as people without business rights may see it (JobData: managing the queue gives none —
+        // the operator's level, a system administrator's under separation of duties); who looked is audited
+        g.MapGet("/jobs/{id:guid}", async (Guid id, UserContext who, AccessService access, JobQueue queue, JobRegistry registry, AuditService audit, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
             var job = await queue.Get(id, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
-            job.Payload = SecretMask.Mask(job.Payload);
-            job.Result = SecretMask.Mask(job.Result);
-            job.Progress = SecretMask.Mask(job.Progress);
+            job.Payload = registry.Shown(job.Kind, job.Payload);
+            job.Result = registry.Shown(job.Kind, job.Result);
+            job.Progress = registry.Shown(job.Kind, job.Progress);
             await audit.Write(who, "queue.job_viewed", "job", id.ToString(), new { job.Kind, job.Status }, ct: ct);
             return Results.Ok(job);
         });
