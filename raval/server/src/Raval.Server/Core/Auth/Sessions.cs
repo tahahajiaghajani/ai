@@ -297,7 +297,7 @@ public sealed class SessionAuthHandler(
         // network rules that name them, as at sign-in — and a token's from its own networks too: anywhere else the
         // credential signs nobody in, and the answer says why (403, not a sign-in prompt). An emergency account's session
         // is exempt, as its sign-in was: break-glass access works when the policy shuts everyone out (EmergencyAccess)
-        var refused = user.Emergency && !user.IsApiToken ? null : await network.Refusal(user.Id, client, Context.RequestAborted);
+        var refused = EmergencyAccess.Exempt(user) ? null : await network.Refusal(user.Id, client, Context.RequestAborted);
         if (refused is not null || user.IsApiToken && !NetworkPolicy.TokenAllows(tokenNetworks, client))
         {
             var why = refused?.ToString() ?? "outside the token's own networks";

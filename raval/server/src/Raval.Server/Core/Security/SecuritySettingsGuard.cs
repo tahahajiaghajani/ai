@@ -14,8 +14,10 @@ namespace Raval.Core.Security;
 /// saves it from where they are (their own sign-in, and their own session, which is checked on every request:
 /// <see cref="NetworkPolicy"/>), a rule naming a person, group, role or unit that does not exist, and local sign-in
 /// switched off while no directory is connected (every account is then local: nobody but the system administrators
-/// could sign in). Its errors come together with the section's own (<see cref="SecuritySettings.Validate"/>), so one
-/// save shows them all.
+/// could sign in). An emergency account's session is not held to where it is (<see cref="EmergencyAccess.Exempt"/>), so a
+/// policy that leaves its address out shuts it out of nothing: from wherever it is, it puts right the policy that shut
+/// everyone else out, and is not made to add its own address for everyone. Its errors come together with the section's
+/// own (<see cref="SecuritySettings.Validate"/>), so one save shows them all.
 /// </summary>
 public sealed class SecuritySettingsGuard(IServiceProvider services) : ISettingsSaveGuard
 {
@@ -27,7 +29,7 @@ public sealed class SecuritySettingsGuard(IServiceProvider services) : ISettings
         catch (JsonException) { throw ApiException.BadRequest("تنظیمات امنیتی خوانده نشد."); }
         var errors = incoming.Validate();
         if (!errors.ContainsKey("networkRules")) await RulesNameWhatExists(incoming, errors, ct);
-        if (!errors.ContainsKey("ipAllowList") && !errors.ContainsKey("networkRules") && who.User is { } me
+        if (!errors.ContainsKey("ipAllowList") && !errors.ContainsKey("networkRules") && who.User is { } me && !EmergencyAccess.Exempt(me)
             && await services.GetRequiredService<NetworkPolicy>().Refusal(incoming, me.Id, who.Client, ct) is { } refused)
         {
             // a reverse proxy on this server that server.trustedProxies does not name: the address seen is the proxy's

@@ -73,6 +73,11 @@ public static class EmergencyAccess
     /// <summary>How long an emergency session lasts under the policy, in minutes.</summary>
     public static int SessionMinutes(SecuritySettings s) => Math.Min(s.EmergencySessionMinutes, s.SessionMaxHours * 60);
 
+    /// <summary>The network policy does not hold this credential to where it is: an emergency account's session (never a
+    /// token), as its sign-in was not — on every request (<see cref="SessionAuthHandler"/>), and so a policy it saves that
+    /// leaves its own address out shuts it out of nothing (<see cref="SecuritySettingsGuard"/>).</summary>
+    public static bool Exempt(SessionUser user) => user is { Emergency: true, IsApiToken: false };
+
     /// <summary>The server log's line, then the people. Never throws at the sign-in or command that raised it (a
     /// notification that cannot be written is logged): false when the people could not be told.</summary>
     public static async Task<bool> Alert(IServiceProvider sp, SecurityAlert alert, CancellationToken ct = default)

@@ -348,6 +348,54 @@ public class EmergencyAccessTests(AdminApp app) : IClassFixture<AdminApp>
         finally { await app.Get<SettingsService>().Set(before, null); }
     }
 
+    /// <summary>What break-glass is for: from where the policy shuts everyone out, the emergency session puts it right. That
+    /// session is exempt from the network policy on every request, so a policy that leaves its own address out shuts out
+    /// nobody who saves it: it is not made to add where it is (which would open the policy to that address for everyone).
+    /// Other sessions are still kept from shutting themselves out.</summary>
+    [DbFact]
+    public async Task TheEmergencySessionPutsThePolicyRightFromWhereItShutsEveryoneOut()
+    {
+        await app.User("eg_sys7", admin: true);
+        var glass = await app.User("eg_glass7", admin: true);
+        var sys = await app.Login("eg_sys7", from: Office);
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, "/api/admin/emergency", new { userId = glass }));
+        var password = (await sys.PostJson($"/api/admin/emergency/{glass}/seal", new { })).Str("password");
+        var before = await app.Get<SettingsService>().Get<SecuritySettings>();
+        try
+        {
+            // a wrong office range in the allow list, and local sign-in closed: nobody else gets in
+            await SignInKit.Security(app, s => { s.IpAllowList = ["10.30.0.0/16"]; s.AllowLocalLogin = false; });
+            Assert.Equal(403, await sys.Status(HttpMethod.Get, "/api/auth/me"));
+            var (status, body, glassClient) = await SignIn("eg_glass7", password, Outside);
+            Assert.True(status == 200, body?.ToJsonString());
+
+            // from outside every network it names: the right range, local sign-in open again, the administrators kept in the office
+            var settings = await glassClient.GetJson("/api/admin/settings/security");
+            settings["ipAllowList"] = new JsonArray("10.20.0.0/16");
+            settings["allowLocalLogin"] = true;
+            settings["networkRules"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "مدیران از دفتر", ["principalType"] = "admins", ["networks"] = new JsonArray("10.20.0.0/16"),
+            });
+            var (saved, refusal) = await glassClient.Send(HttpMethod.Put, "/api/admin/settings/security", settings);
+            Assert.True(saved == 200, refusal?.ToJsonString());
+            var stored = await app.Get<SettingsService>().Get<SecuritySettings>();
+            Assert.Equal(new[] { "10.20.0.0/16" }, stored.IpAllowList);
+            Assert.True(stored.AllowLocalLogin);
+            Assert.Equal("مدیران از دفتر", Assert.Single(stored.NetworkRules).Name);
+            Assert.Equal(200, await glassClient.Status(HttpMethod.Get, "/api/auth/me"));
+
+            // the administrators are back in, and an ordinary session is still kept from shutting itself out
+            Assert.Equal(200, await sys.Status(HttpMethod.Get, "/api/auth/me"));
+            var theirs = await sys.GetJson("/api/admin/settings/security");
+            theirs["ipAllowList"] = new JsonArray("10.30.0.0/16");
+            var (kept, errors) = await sys.Send(HttpMethod.Put, "/api/admin/settings/security", theirs);
+            Assert.True(kept == 422, errors?.ToJsonString());
+            Assert.NotNull(errors!["errors"]!["ipAllowList"]);
+        }
+        finally { await app.Get<SettingsService>().Set(before, null); }
+    }
+
     [DbFact]
     public async Task TheEmergencySessionLengthIsKeptWithinItsLimits()
     {
