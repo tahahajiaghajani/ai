@@ -132,6 +132,13 @@ public sealed class CompiledQuery
     /// <summary>Selected after the columns: the mask of a dimension on the rows that do not show its value (index in the
     /// selected values → the dimension's key), null on the rows that do. The row's value takes it (ReportEngine).</summary>
     public IReadOnlyList<(int Index, string Key)> Masks { get; init; } = [];
+    /// <summary>Selected last: the stage of a single grouping's row (<see cref="FieldDef.StageSql"/>), null when it has none.</summary>
+    public int? StageIndex { get; init; }
+    /// <summary>The spec's dimensions the query selects (their indexes, so their columns keep their keys d0, d1 …).</summary>
+    public IReadOnlyList<int> Dimensions { get; init; } = [];
+    /// <summary>Of a query by several grouping sets, selected last: <c>grouping(…)</c> of <see cref="Dimensions"/> — a bit per
+    /// dimension, the first the highest, set on the rows that total over it.</summary>
+    public int? GroupingIndex { get; init; }
 
     /// <summary>SQL text + parameter values: identical keys return identical rows, so people with the same access share entries.</summary>
     public string CacheKey
@@ -404,18 +411,28 @@ public static class QueryCompiler
 
     /// <summary>
     /// SQL of a validated spec. <paramref name="grandTotal"/> drops the dimensions (one row of totals over the same
-    /// rows). <paramref name="period"/> is the resolved time range (or the previous period when comparing).
+    /// rows). <paramref name="sets"/> totals the same rows by some of the dimensions instead (their indexes; which rows take
+    /// part stays the spec's, its sensitive-value rule included): one set groups by its dimensions alone, several make one
+    /// query by those grouping sets over every dimension, each row telling its set by <see cref="CompiledQuery.GroupingIndex"/>
+    /// — a list's (multi-valued) dimension, whose values multiply the rows, must then be in every set. The totals come
+    /// widest first. <paramref name="period"/> is the resolved time range (or the previous period when comparing).
     /// </summary>
-    public static CompiledQuery Compile(DatasetDef ds, QuerySpec spec, Scope scope, ConditionContext ctx, Period? period, int maxRows, bool grandTotal = false)
+    public static CompiledQuery Compile(DatasetDef ds, QuerySpec spec, Scope scope, ConditionContext ctx, Period? period, int maxRows, bool grandTotal = false,
+        IReadOnlyList<int[]>? sets = null)
     {
         var ps = new SqlParams("q");
         ps.Merge(scope.Args);
         var select = new List<string>();
         var joins = new List<string>();
         var cols = new List<ResultColumn>();
-        var masks = new List<(string Sql, string Key)>();
+        var masks = new List<(string Sql, string Key, int Dim)>();
+        var exprs = new List<string>();
         var raw = spec.Measures.Count == 0;
-        var dims = grandTotal ? [] : spec.Dimensions;
+        if (grandTotal) sets = [[]];
+        if (sets is not null && (raw || sets.Count == 0)) throw new ArgumentException("totals need measures and a set", nameof(sets));
+        // the dimensions selected (by their index in the spec): every one, or a single set's
+        List<int> ids = sets is { Count: 1 } ? [.. sets[0].Distinct().Order()] : [.. Enumerable.Range(0, spec.Dimensions.Count)];
+        var bySets = sets is { Count: > 1 };
         FieldDef? timeField = null;
         if (period is not null)
         {
@@ -425,9 +442,9 @@ public static class QueryCompiler
         // rows whose sensitive values the person may not read take no part where sensitive values decide the result
         var readableOnly = scope.ViewSensitive && scope.SensitiveRows is not null && BySensitive(ds, spec, scope, timeField);
 
-        for (var i = 0; i < dims.Count; i++)
+        foreach (var i in ids)
         {
-            var d = dims[i];
+            var d = spec.Dimensions[i];
             var f = ds.Field(d.Field)!;
             var shown = Shown(f, scope, readableOnly);
             string expr, mask;
@@ -454,10 +471,11 @@ public static class QueryCompiler
             {
                 // the rows that show the value keep it as it is (its type, order and labels); the others show the mask, selected
                 // apart and put in its place (ReportEngine) — a masked list has no value joined to it
-                masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}"));
+                masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}", i));
                 if (f.Type != FieldType.Multi) expr = $"(case when {shown} then {expr} end)";
             }
             else if (bucket is { } b) expr = Buckets.Sql(b, expr);
+            exprs.Add(expr);
             select.Add($"{expr} as d{i}");
             var type = bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
             cols.Add(new ResultColumn
@@ -481,9 +499,23 @@ public static class QueryCompiler
         }
 
         // the masks of the rows that do not show a dimension's value, after the columns (grouped and ordered with them)
-        var firstMask = dims.Count + spec.Measures.Count + 1;
+        var firstMask = ids.Count + spec.Measures.Count + 1;
         var maskPositions = Enumerable.Range(firstMask, masks.Count).ToList();
         for (var k = 0; k < masks.Count; k++) select.Add($"{masks[k].Sql} as x{k}");
+        // a single grouping's stages (process steps: how long after its case starts each comes, on average), for its funnel
+        int? stageIndex = null;
+        if (sets is null && !raw && ids.Count == 1 && cols[0] is { Bucket: null, Masked: false } && ds.Field(spec.Dimensions[0].Field)?.StageSql is { } stage)
+        {
+            stageIndex = select.Count;
+            select.Add($"avg(({stage})::double precision) as st");
+        }
+        // which set a row of a query by grouping sets totals: a bit per dimension it totals over
+        int? groupingIndex = null;
+        if (bySets)
+        {
+            groupingIndex = select.Count;
+            select.Add($"grouping({string.Join(", ", exprs)}) as g");
+        }
 
         var where = new List<string> { "(" + scope.Predicate + ")" };
         if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
@@ -502,11 +534,28 @@ public static class QueryCompiler
         if (!string.IsNullOrEmpty(scope.Joins)) sql.Append(' ').Append(scope.Joins);
         foreach (var j in joins) sql.Append(' ').Append(j);
         sql.Append(" where ").Append(string.Join(" and ", where));
-        if (!raw && dims.Count > 0) sql.Append(" group by ").Append(string.Join(", ", Enumerable.Range(1, dims.Count).Concat(maskPositions)));
-
-        var limit = grandTotal ? 1 : Math.Clamp(spec.Limit ?? (raw ? 500 : dims.Count == 0 ? 1 : 1000), 1, maxRows);
-        if (!grandTotal && (dims.Count > 0))
+        if (!raw && ids.Count > 0)
         {
+            // a dimension's mask is grouped with it (a set totalling over the dimension totals over its masks too)
+            List<int> Positions(IEnumerable<int> dims) =>
+                [.. dims.Select(i => ids.IndexOf(i) + 1).Concat(masks.Select((m, k) => (m.Dim, Pos: firstMask + k)).Where(x => dims.Contains(x.Dim)).Select(x => x.Pos)).Order()];
+            sql.Append(" group by ").Append(bySets
+                ? "grouping sets (" + string.Join(", ", sets!.Select(set => "(" + string.Join(", ", Positions(set)) + ")")) + ")"
+                : string.Join(", ", Positions(ids)));
+        }
+
+        var limit = sets is not null ? (ids.Count == 0 ? 1 : maxRows) : Math.Clamp(spec.Limit ?? (raw ? 500 : ids.Count == 0 ? 1 : 1000), 1, maxRows);
+        if (sets is not null && ids.Count > 0)
+        {
+            // totals: the widest first (the grand total heads a query by grouping sets), then by the groupings
+            var order = new List<string>();
+            if (groupingIndex is int gi) order.Add($"{gi + 1} desc");
+            order.AddRange(Enumerable.Range(1, ids.Count).Concat(maskPositions).Select(p => $"{p} asc nulls last"));
+            sql.Append(" order by ").Append(string.Join(", ", order));
+        }
+        else if (sets is null && ids.Count > 0)
+        {
+            var dims = spec.Dimensions;
             var order = new List<string>();
             var used = new HashSet<int>();
             foreach (var s in spec.Sort)
@@ -526,6 +575,7 @@ public static class QueryCompiler
         return new CompiledQuery
         {
             Sql = sql.ToString(), Params = ps, Columns = cols, Limit = limit, Masks = masks.Select((m, k) => (firstMask - 1 + k, m.Key)).ToList(),
+            StageIndex = stageIndex, Dimensions = ids, GroupingIndex = groupingIndex,
         };
     }
 }

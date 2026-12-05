@@ -1,29 +1,31 @@
-import { forwardRef, useMemo } from "react";
+import { useMemo } from "react";
 import ReactECharts from "echarts-for-react";
 import { Empty, Table, Typography } from "antd";
-import type { QueryResult, ResultColumn, Row } from "../api";
+import { faNum } from "@/lib/persian";
+import type { Goal, QueryResult, ResultColumn, Row } from "../api";
 import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
-import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, SURFACE, TEXT2, type ChartSettings } from "./options";
+import { cellStatus, goalStatus } from "./goals";
+import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, STATUS, SURFACE, TEXT2, type ChartSettings } from "./options";
+import { pivotModel, type PivotLine } from "./pivot";
 
 /**
- * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart. The ref is the ECharts component
- * (PNG export through getEchartsInstance().getDataURL()).
+ * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart (canvas: an image of the card it is in takes
+ * the chart from its instance, charts/snapshot.ts).
  */
-export const ReportChart = forwardRef<ReactECharts, {
+export function ReportChart({ result, type, settings, height = 340 }: {
   result: QueryResult;
   type: string;
   settings?: ChartSettings;
   height?: number;
-}>(function ReportChart({ result, type, settings, height = 340 }, ref) {
+}) {
   const option = useMemo(() => (type === "kpi" || type === "table" || type === "pivot" ? null : buildOption(result, type, settings)), [result, type, settings]);
-  if (type === "kpi") return <KpiTiles result={result} />;
-  if (type === "table") return <ResultTable result={result} />;
-  if (type === "pivot") return <PivotTable result={result} />;
+  if (type === "kpi") return <KpiTiles result={result} goals={settings?.goals} />;
+  if (type === "table") return <ResultTable result={result} goals={settings?.goals} />;
+  if (type === "pivot") return <PivotTable result={result} goals={settings?.goals} />;
   if (!result.rows.length) return <Empty description="داده‌ای برای نمایش نیست" />;
   if (!option) return <Empty description="این نمودار برای این داده مناسب نیست؛ نوع دیگری را انتخاب کنید." />;
   return (
     <ReactECharts
-      ref={ref}
       option={option}
       notMerge
       lazyUpdate
@@ -31,11 +33,12 @@ export const ReportChart = forwardRef<ReactECharts, {
       opts={{ renderer: "canvas" }}
     />
   );
-});
+}
 
 // ---------------------------------------------------------------------------------------------- KPI tiles
-/** Stat tiles: label, compact value, change against the named previous period, and a sparkline when time is a dimension. */
-export function KpiTiles({ result, accent }: { result: QueryResult; accent?: string }) {
+/** Stat tiles: label, compact value, change against the named previous period, and a sparkline when time is a dimension;
+ * with a goal, the tile takes the colour of where the value stands and says how far it is «نسبت به هدف». */
+export function KpiTiles({ result, accent, goals }: { result: QueryResult; accent?: string; goals?: Record<string, Goal> }) {
   const ms = measuresOf(result.columns);
   const ds = dimsOf(result.columns);
   const timeDim = ds.find((d) => d.bucket && ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"].includes(d.bucket));
@@ -46,10 +49,20 @@ export function KpiTiles({ result, accent }: { result: QueryResult; accent?: str
       {ms.slice(0, 4).map((m, i) => {
         const v = values?.[m.key];
         const change = num(values?.[m.key + "Change"]);
+        const goal = goals?.[m.key];
+        const target = goal?.target ?? null;
+        const status = goalStatus(num(v), goal);
+        const color = status ? STATUS[status] : accent;
         return (
-          <div className="rpt-kpi" key={m.key} style={accent ? { borderTopColor: accent } : undefined}>
+          <div className={status ? `rpt-kpi rpt-kpi-${status}` : "rpt-kpi"} key={m.key} style={color ? { borderTopColor: color } : undefined}>
             <div className="rpt-kpi-label">{m.label}</div>
             <div className="rpt-kpi-value" title={fmt(v, m.format, m.unit)}>{m.format === "date" ? fmt(v, "date") : fmtCompact(v, m.format)}</div>
+            {target !== null && num(v) !== null && (
+              <div className="rpt-kpi-goal">
+                {target !== 0 && <>نسبت به هدف: {fmt(num(v)! / target, "percent")} </>}
+                <span className="muted">(هدف {fmt(target, m.format, m.unit)})</span>
+              </div>
+            )}
             {change !== null && result.comparePeriod && (
               <div className="rpt-kpi-delta">
                 {fmtChange(change)} <span className="muted">نسبت به {result.comparePeriod.label}</span>
@@ -87,8 +100,11 @@ function Sparkline({ result, column, timeKey }: { result: QueryResult; column: R
 }
 
 // ---------------------------------------------------------------------------------------------- table
-/** Rows with Persian labels and formatted numbers, the previous period next to each measure, and a grand-total row. */
-export function ResultTable({ result, pageSize = 20, size = "small" }: { result: QueryResult; pageSize?: number; size?: "small" | "middle" }) {
+/** Rows with Persian labels and formatted numbers, the previous period next to each measure, and a grand-total row; a measure
+ * with a goal colours its cells by their rules, else by where each stands against the target. */
+export function ResultTable({ result, pageSize = 20, size = "small", goals }: {
+  result: QueryResult; pageSize?: number; size?: "small" | "middle"; goals?: Record<string, Goal>;
+}) {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns);
   const compare = !!result.comparePeriod;
@@ -108,6 +124,10 @@ export function ResultTable({ result, pageSize = 20, size = "small" }: { result:
         align: "left" as const,
         className: "num",
         render: (v: any) => fmt(v, m.format, m.unit),
+        onCell: (row: Row) => {
+          const st = row.isOther ? null : cellStatus(num(row[m.key]), goals?.[m.key]);
+          return st ? { className: `rpt-cell-${st}` } : {};
+        },
         sorter: (a: Row, b: Row) => (num(a[m.key]) ?? -Infinity) - (num(b[m.key]) ?? -Infinity),
       },
       ...(compare
@@ -148,56 +168,73 @@ export function ResultTable({ result, pageSize = 20, size = "small" }: { result:
 }
 
 // ---------------------------------------------------------------------------------------------- pivot
-/** First dimension(s) as rows, the last dimension as columns, the first measure in the cells, totals on both edges. */
-export function PivotTable({ result }: { result: QueryResult }) {
-  const ds = dimsOf(result.columns);
-  const m = measuresOf(result.columns)[0];
-  if (ds.length < 2 || !m) return <ResultTable result={result} />;
-  const colDim = ds[ds.length - 1];
-  const rowDims = ds.slice(0, -1);
-  const rowLabel = (r: Row) => rowDims.map((d) => cellLabel(r, d.key)).join(" / ");
-  const cols = Array.from(new Set(result.rows.map((r) => cellLabel(r, colDim.key))));
-  const rowsMap = new Map<string, Map<string, number>>();
-  for (const r of result.rows) {
-    const rl = rowLabel(r);
-    if (!rowsMap.has(rl)) rowsMap.set(rl, new Map());
-    const cell = rowsMap.get(rl)!;
-    cell.set(cellLabel(r, colDim.key), (cell.get(cellLabel(r, colDim.key)) ?? 0) + (num(r[m.key]) ?? 0));
-  }
-  const additive = m.agg === "count" || m.agg === "sum";
-  const data = [...rowsMap.entries()].map(([label, cells]) => ({
-    key: label,
-    label,
-    ...Object.fromEntries(cols.map((c) => [c, cells.get(c) ?? null])),
-    __total: additive ? [...cells.values()].reduce((a, b) => a + b, 0) : null,
-  }));
-  const columns: any[] = [
-    { key: "label", dataIndex: "label", title: rowDims.map((d) => d.label).join(" / "), fixed: "right" },
-    ...cols.map((c) => ({ key: c, dataIndex: c, title: c, align: "left" as const, className: "num", render: (v: any) => (v === null ? "—" : fmt(v, m.format, m.unit)) })),
-    ...(additive ? [{ key: "__total", dataIndex: "__total", title: "جمع", align: "left" as const, className: "num", render: (v: any) => <b>{fmt(v, m.format, m.unit)}</b> }] : []),
+/** The last grouping across — every measure under each of its values, then «جمع» —, the others down (an outer grouping's lines
+ * fold their inner ones), and «جمع کل»: every total is the server's (`result.pivot`), exact for a cut result and for an
+ * average; a measure with a goal colours its cells. */
+export function PivotTable({ result, goals }: { result: QueryResult; goals?: Record<string, Goal> }) {
+  const model = useMemo(() => pivotModel(result), [result]);
+  if (!model) return <ResultTable result={result} goals={goals} />;
+  const { down, across, measures, columns, lines, columnTotals, grandTotal, exact, tooMany } = model;
+  const single = measures.length === 1;
+  // a value across (or «جمع») over its measures; a single measure's columns are the values themselves
+  const under = (key: string, title: string, pick: (line: PivotLine) => Row | undefined, total: boolean) => {
+    const leaf = (m: ResultColumn) => ({
+      key: `${key}\u001e${m.key}`,
+      title: single ? title : m.label,
+      align: "left" as const,
+      className: "num",
+      render: (_: unknown, line: PivotLine) => {
+        const v = pick(line)?.[m.key];
+        const text = v === undefined ? "—" : fmt(v, m.format, m.unit);
+        return total || line.group ? <b>{text}</b> : text;
+      },
+      onCell: (line: PivotLine) => {
+        const st = total || line.group ? null : cellStatus(num(pick(line)?.[m.key]), goals?.[m.key]);
+        return st ? { className: `rpt-cell-${st}` } : {};
+      },
+    });
+    return single ? leaf(measures[0]) : { key, title, children: measures.map(leaf) };
+  };
+  const tableColumns: any[] = [
+    {
+      key: "label", dataIndex: "label", title: down.map((d) => d.label).join(" / "), fixed: "right",
+      render: (v: string, line: PivotLine) => (line.group ? <b>{v}</b> : v),
+    },
+    ...columns.map((c) => under(c.key, c.label, (line) => line.cells[c.key], false)),
+    under("\u0000total", "جمع", (line) => line.total, true),
   ];
+  const inner = lines.reduce((n, l) => n + (l.children?.length ?? 0), 0);
   return (
     <div>
-      <Typography.Text type="secondary" style={{ fontSize: 12 }}>{m.label} · ستون‌ها: {colDim.label}</Typography.Text>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {single ? `${measures[0].label} · ` : ""}ستون‌ها: {across.label}
+        {!exact && (tooMany ? " · جمع‌های جزء برای این تعداد گروه حساب نشد." : " · جمع‌های جزء در دسترس نیست.")}
+        {/* a cut result's totals are not its cells added up: as its Excel file says */}
+        {result.truncated &&
+          ` · فقط ${faNum(result.rows.length)} ردیف اول آمده است؛ ${exact ? "جمع‌ها همهٔ داده‌ها را می‌شمارند." : "جمع کل همهٔ داده‌ها را می‌شمارد."}`}
+      </Typography.Text>
       <Table
         size="small"
-        columns={columns}
-        dataSource={data}
+        bordered
+        rowKey="key"
+        columns={tableColumns}
+        dataSource={lines}
+        expandable={{ defaultExpandAllRows: inner <= 60 }}
         pagination={faPagination(25)}
         scroll={{ x: "max-content" }}
-        summary={additive ? () => (
+        summary={() => (
           <Table.Summary fixed>
             <Table.Summary.Row>
-              <Table.Summary.Cell index={0}><b>جمع</b></Table.Summary.Cell>
-              {cols.map((c, i) => (
-                <Table.Summary.Cell key={c} index={i + 1} align="left">
-                  <b className="num">{fmt(data.reduce((a, r: any) => a + (r[c] ?? 0), 0), m.format, m.unit)}</b>
-                </Table.Summary.Cell>
-              ))}
-              <Table.Summary.Cell index={cols.length + 1} align="left"><b className="num">{fmt(data.reduce((a, r: any) => a + (r.__total ?? 0), 0), m.format, m.unit)}</b></Table.Summary.Cell>
+              <Table.Summary.Cell index={0}><b>جمع کل</b></Table.Summary.Cell>
+              {[...columns.map((c) => columnTotals[c.key]), grandTotal].flatMap((source, i) =>
+                measures.map((m, j) => (
+                  <Table.Summary.Cell key={`${i}:${m.key}`} index={1 + i * measures.length + j} align="left">
+                    <b className="num">{source ? fmt(source[m.key], m.format, m.unit) : "—"}</b>
+                  </Table.Summary.Cell>
+                )))}
             </Table.Summary.Row>
           </Table.Summary>
-        ) : undefined}
+        )}
       />
     </div>
   );

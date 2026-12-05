@@ -13,6 +13,7 @@ import { reportsApi, type QuerySpec, type ReportOutput, type Schedule, type Visu
 import { Builder } from "./Builder";
 import { useCatalog } from "./ReportsPage";
 import { ReportView } from "./ReportView";
+import { realignVisual } from "./visual";
 
 const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
 const STATUS: Record<string, { label: string; color: string }> = { ok: { label: "ارسال شد", color: "green" }, failed: { label: "ناموفق", color: "red" }, skipped: { label: "رد شد", color: "default" } };
@@ -139,6 +140,7 @@ export function ReportPage() {
   const run = useQuery({ queryKey: ["report-run", id], queryFn: () => reportsApi.run(id!), enabled: !!report.data });
   const [editing, setEditing] = useState(false);
   const [preview, setPreview] = useState<ReportOutput | null>(null);
+  // the visual as changed here, of the measures shown (the preview's, else the report's)
   const [visual, setVisual] = useState<Visual | null>(null);
   const [title, setTitle] = useState<string | null>(null);
   const [perm, setPerm] = useState(false);
@@ -152,11 +154,16 @@ export function ReportPage() {
   const manage = r.permissions.includes("manage_reports");
   const output = preview ?? run.data;
   const dirty = !!preview || !!visual || (title !== null && title !== r.title);
+  const shown = visual ?? r.visual;
 
   const runSpec = async (spec: QuerySpec) => {
     setBusy(true);
     try {
-      setPreview(await reportsApi.query(spec));
+      const next = await reportsApi.query(spec);
+      // its goals, series and measure chosen follow their measures to the preview's columns (and go with a measure removed)
+      const from = preview?.spec ?? r.spec;
+      setVisual((v) => realignVisual(v ?? r.visual, from, next.spec));
+      setPreview(next);
     } catch (e) {
       message.error(errorMessage(e));
     } finally {
@@ -165,7 +172,7 @@ export function ReportPage() {
   };
   const save = async () => {
     try {
-      await reportsApi.update(r.id, { title: title ?? r.title, description: r.description, spec: preview?.spec ?? r.spec, visual: { ...r.visual, ...visual } });
+      await reportsApi.update(r.id, { title: title ?? r.title, description: r.description, spec: preview?.spec ?? r.spec, visual: shown });
       message.success("گزارش ذخیره شد.");
       setPreview(null);
       setVisual(null);
@@ -208,7 +215,7 @@ export function ReportPage() {
       <Spin spinning={run.isFetching || busy}>
         {run.error && <Alert type="error" title={errorMessage(run.error)} />}
         {output && (
-          <ReportView output={output} title={title ?? r.title} visual={{ ...r.visual, ...visual }} reportId={preview ? undefined : r.id}
+          <ReportView output={output} title={title ?? r.title} visual={shown} reportId={preview ? undefined : r.id}
             onVisualChange={manage ? (v) => setVisual(v) : undefined} />
         )}
       </Spin>

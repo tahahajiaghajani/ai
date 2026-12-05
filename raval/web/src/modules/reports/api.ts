@@ -104,6 +104,26 @@ export interface QueryResult {
   cached: boolean;
   elapsedMs: number;
   warnings: string[];
+  /** a single grouping's values in the order of their stages (a select's options, process steps by when they come in their
+   * cases): a funnel draws them so, whatever order the rows are listed in */
+  stages?: string[] | null;
+  /** the subtotals of two or three groupings with measures drawn as a pivot (none for a result drawn otherwise: drawn as one on
+   * screen only, it is run again with `chart: "pivot"`) */
+  pivot?: PivotTotals | null;
+}
+
+/** A pivot's subtotals, computed by the server over every row the result reads (exact for any aggregate, and for a cut
+ * result, whose listed groups' they are): by the leading row groupings with and without the column grouping. The grand total is
+ * the result's `totals`. */
+export interface PivotTotals {
+  /** the groupings down the side (their keys), outer first */
+  rows: string[];
+  /** the grouping across */
+  column: string;
+  /** each with the groupings it is by (`by`: their keys; their values and labels) and every measure */
+  totals: (Row & { by: string[] })[];
+  /** false when there are more subtotals than the server computes: none are given */
+  complete: boolean;
 }
 
 export interface ChartChoice {
@@ -127,6 +147,8 @@ export interface ReportOutput {
   chart: ChartChoice;
   narrative: NarrativeResult;
   extra?: any;
+  /** whether it may leave the screen — Excel, print or PDF, image — by the rule of its Excel file («خروجی و چاپ») */
+  canExport: boolean;
 }
 
 export interface NlAnswer {
@@ -143,14 +165,47 @@ export interface NlAnswer {
   narrative?: NarrativeResult | null;
   error?: string | null;
   suggestions?: string[] | null;
+  /** «خروجی و چاپ» on the answer's data */
+  canExport: boolean;
 }
 
-/** How a saved report is drawn (chart type and options). */
+/** How a saved report is drawn (chart type and options); the server keeps only these (Visuals.cs). */
 export interface Visual {
   type?: string;
   stacked?: boolean;
   measure?: string;
   showTable?: boolean;
+  /** per measure column (m0 …): its target, red line, gauge scale and table cell rules */
+  goals?: Record<string, Goal>;
+  /** per measure column (m0 …) of a bar, line or area chart of one grouping: bars or a line, and its value axis */
+  series?: Record<string, SeriesSetting>;
+}
+
+/** How a measure of a bar, line or area chart is drawn: as bars or a line, against the main value axis (on the right) or a
+ * second one on the left — each axis holds one unit —, or not at all. */
+export interface SeriesSetting {
+  type?: "bar" | "line";
+  axis?: "right" | "left";
+  hidden?: boolean;
+}
+
+/** A table cell rule: a value above or below this one takes the colour. */
+export interface CellRule {
+  op: "gt" | "gte" | "lt" | "lte";
+  value: number;
+  color: "good" | "warning" | "critical";
+}
+
+/** A measure's goal (in its own unit; a percentage as a ratio, 0.95 for 95%). Green when the target is met, amber up to the
+ * red line, red beyond it (without one: red as soon as the target is missed); `better: "lower"` mirrors it. */
+export interface Goal {
+  target?: number | null;
+  critical?: number | null;
+  better?: "higher" | "lower";
+  /** the gauge's scale */
+  min?: number | null;
+  max?: number | null;
+  rules?: CellRule[];
 }
 
 export interface SavedReportItem {
@@ -236,8 +291,20 @@ export interface WidgetRun {
   ok: boolean;
   error?: string;
   report?: { id: string; title: string; visual: Visual };
+  /** its canExport: the widget is a sheet of the dashboard's Excel file (export on the dashboard and on the widget's data) */
   output?: ReportOutput;
 }
+
+export interface DashboardRun {
+  id: string;
+  widgets: WidgetRun[];
+  timeRange?: TimeRange | null;
+  /** «خروجی و چاپ» on the dashboard: its Excel file, print and images (each widget's data by its own output.canExport) */
+  canExport: boolean;
+}
+
+/** A print (the browser's print or PDF) or an image (PNG). */
+export type PrintFormat = "print" | "png";
 
 export interface Schedule {
   id: string;
@@ -267,7 +334,8 @@ export const reportsApi = {
     api.post<{ id: string }>("/reports", body),
   update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: Visual }) => api.put(`/reports/${id}`, body),
   remove: (id: string) => api.del(`/reports/${id}`),
-  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
+  /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one) */
+  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any; chart?: string }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
   schedules: (id: string) => api.get<Schedule[]>(`/reports/${id}/schedules`),
   addSchedule: (id: string, body: any) => api.post<{ id: string }>(`/reports/${id}/schedules`, body),
   dashboardSchedules: (id: string) => api.get<Schedule[]>(`/dashboards/${id}/schedules`),
@@ -280,10 +348,17 @@ export const reportsApi = {
   createDashboard: (body: any) => api.post<{ id: string }>("/dashboards", body),
   updateDashboard: (id: string, body: any) => api.put(`/dashboards/${id}`, body),
   removeDashboard: (id: string) => api.del(`/dashboards/${id}`),
-  runDashboard: (id: string, input?: DashboardInput) =>
-    api.post<{ id: string; widgets: WidgetRun[] }>(`/dashboards/${id}/run`, input ?? {}),
+  runDashboard: (id: string, input?: DashboardInput) => api.post<DashboardRun>(`/dashboards/${id}/run`, input ?? {}),
   /** The dashboard's Excel file, made with the same run-time period and filters as the run the viewer sees. */
   exportDashboard: (id: string, input?: DashboardInput) => downloadPost(`/dashboards/${id}/export`, input ?? {}, "dashboard.xlsx"),
+  /** A saved report's Excel file. */
+  /** as it is drawn on the screen (`chart`: a pivot keeps its layout), else as it was saved */
+  exportReport: (id: string, chart?: string) =>
+    download("GET", `/reports/${id}/export${chart ? `?chart=${encodeURIComponent(chart)}` : ""}`, undefined, "report.xlsx"),
+  // a print or an image is allowed and audited by the server before the browser makes it (403 without «خروجی و چاپ»)
+  printed: (spec: QuerySpec, title: string | undefined, format: PrintFormat) => api.post("/reports/printed", { spec, title, format }),
+  reportPrinted: (id: string, format: PrintFormat) => api.post(`/reports/${id}/printed`, { format }),
+  dashboardPrinted: (id: string, format: PrintFormat, widgetId?: string) => api.post(`/dashboards/${id}/printed`, { format, widgetId }),
 };
 
 /** Run-time choices of a dashboard's viewer (its period and global filters), for its run and its Excel file alike. */
@@ -293,11 +368,16 @@ export interface DashboardInput {
 }
 
 /** Downloads a file from a POST endpoint (Excel of an ad-hoc report). */
-export async function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
+export function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
+  return download("POST", path, body, fallbackName);
+}
+
+/** Downloads a file; a refusal is an error with the server's Persian message (never a page of JSON in place of the app). */
+async function download(method: "GET" | "POST", path: string, body: unknown, fallbackName: string): Promise<void> {
   const res = await overNetwork(() => fetch(`/api${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Raval-Request": "1" },
-    body: JSON.stringify(body),
+    method,
+    headers: method === "POST" ? { "Content-Type": "application/json", "X-Raval-Request": "1" } : { "X-Raval-Request": "1" },
+    body: method === "POST" ? JSON.stringify(body) : undefined,
     credentials: "same-origin",
   }));
   if (!res.ok) {
@@ -326,13 +406,4 @@ export function saveBlob(blob: Blob, name: string) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
-}
-
-export function saveDataUrl(dataUrl: string, name: string) {
-  const a = document.createElement("a");
-  a.href = dataUrl;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
 }

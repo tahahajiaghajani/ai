@@ -31,6 +31,8 @@ public sealed class ReportRow
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
     public QuerySpec Query => QuerySpec.From(Spec) ?? new QuerySpec();
+    /// <summary>How it is drawn: the saved visual's chart type, else its spec's.</summary>
+    public string? Chart => Visual.Str("type") ?? Query.Chart;
 }
 
 public sealed class DashboardRow
@@ -71,8 +73,10 @@ public sealed record ReportInput(Guid? WorkspaceId, string? Title, string? Descr
 public sealed record DashboardInput(Guid? WorkspaceId, string? Title, string? Description, string? Kind, JsonNode? Layout, JsonNode? Filters, JsonNode? Settings);
 public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title);
 /// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions. On a dashboard, a missing time
-/// range means the stored one and preset <c>all</c> means none (each widget's own report's range).</summary>
-public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative);
+/// range means the stored one and preset <c>all</c> means none (each widget's own report's range).
+/// <c>Chart</c>: the chart a saved report is drawn as on screen when it is not its own (a pivot's subtotals come with a result
+/// drawn as one).</summary>
+public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative, string? Chart = null);
 
 /// <summary>
 /// Schedules «هر روز ساعت ۷:۳۰», «هر هفته شنبه ساعت ۸», «هر ماه روز ۱ ساعت ۹» (Jalali day of month, clamped to
@@ -161,6 +165,46 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         return (d, p);
     }
 
+    // ------------------------------------------------------------------------------------------ exports, prints and images
+    // One rule for everything that takes a report's data off the screen — the Excel file, a scheduled delivery, the browser's
+    // print or PDF and a chart's image: «خروجی و چاپ» (ExportData) on the report or dashboard and on the data under it.
+
+    public const string NoExport = "دسترسی «خروجی و چاپ» برای این داده‌ها لازم است.";
+
+    /// <summary>Whether a result may leave the screen: export on the report (or the dashboard it sits on) and on its data.</summary>
+    public static bool MayExport(Perm report, Scope data) => report.Has(Perm.ExportData) && data.CanExport;
+
+    /// <summary>A saved report the person may export (its Excel file, print or image): 404 as for opening it, 403 without the right.</summary>
+    public async Task<(ReportRow Report, ScopeContext Context, DatasetDef Dataset)> ReportForExport(UserContext who, Guid id, CancellationToken ct)
+    {
+        var (r, p) = await ReportFor(who, id, Perm.None, ct);
+        if (!p.Has(Perm.ExportData)) throw ApiException.Forbidden(NoExport);
+        var sc = engine.Context(who);
+        var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+        if (!scope.CanExport) throw ApiException.Forbidden(NoExport);
+        return (r, sc, ds);
+    }
+
+    /// <summary>A dashboard the person may export (as a workbook, a print or an image).</summary>
+    public async Task<DashboardRow> DashboardForExport(UserContext who, Guid id, CancellationToken ct)
+    {
+        var (d, p) = await DashboardFor(who, id, Perm.None, ct);
+        if (!p.Has(Perm.ExportData)) throw ApiException.Forbidden(NoExport);
+        return d;
+    }
+
+    /// <summary>One widget of a dashboard the person may export, taken out on its own (its image): it must be one of the
+    /// dashboard's sheets in its Excel file — a report widget whose report the person reads and whose data they may export.</summary>
+    public async Task ExportableWidget(UserContext who, ScopeContext sc, DashboardRow dash, string widgetId, CancellationToken ct)
+    {
+        var w = dash.Layout.OfType<JsonObject>().FirstOrDefault(x => x.Str("id") == widgetId);
+        if (w is null || !Guid.TryParse(w.Str("reportId"), out var rid)) throw ApiException.NotFound("این بخش در داشبورد پیدا نشد.");
+        var r = await Report(rid, ct) ?? throw ApiException.NotFound("گزارش این بخش پیدا نشد.");
+        if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) throw ApiException.Forbidden(NoExport);
+        var (_, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+        if (!scope.CanExport) throw ApiException.Forbidden(NoExport);
+    }
+
     private async Task<(Guid Id, Guid SecurableId)> Workspace(UserContext who, Guid? workspaceId, CancellationToken ct)
     {
         if (workspaceId is null) throw ApiException.Validation(new Dictionary<string, string[]> { ["workspaceId"] = ["فضای کاری را انتخاب کنید."] });
@@ -195,6 +239,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var title = Title(input.Title);
         var ws = await Workspace(who, input.WorkspaceId, ct);
         var spec = await CheckSpec(who, input.Spec, ct);
+        var visual = Visuals.Clean(input.Visual);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
@@ -204,7 +249,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 values (@id, @ws, @sid, @title, @desc, @spec, @visual, @source, @prompt, @by)
                 """, new
             {
-                id, ws = ws.Id, sid, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(input.Visual ?? new JsonObject()),
+                id, ws = ws.Id, sid, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(visual),
                 source = input.Source is "ai" or "rules" ? input.Source : "manual", prompt = input.Prompt, by = who.Id,
             }, ct));
             await audit.Write(who, "report.created", "report", id.ToString(), new { title, dataset = spec.Dataset }, ws.Id, tx, ct);
@@ -218,11 +263,13 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var (r, _) = await ReportFor(who, id, Perm.ManageReports, ct);
         var title = Title(input.Title);
         var spec = input.Spec is null ? r.Query : await CheckSpec(who, input.Spec, ct);
+        // a visual sent is of the spec it is saved with; the saved one, kept, follows its measures to their columns
+        var visual = input.Visual is not null ? Visuals.Clean(input.Visual) : input.Spec is null ? r.Visual : Visuals.Realign(r.Visual, r.Query, spec);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
                 update rpt.reports set title = @title, description = @desc, spec = @spec, visual = @visual, updated_at = now() where id = @id
-                """, new { id, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(input.Visual ?? r.Visual) }, ct));
+                """, new { id, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(visual) }, ct));
             if (title != r.Title) await securables.Rename(tx, r.SecurableId, title, ct);
             await audit.Write(who, "report.updated", "report", id.ToString(), new { title, dataset = spec.Dataset }, r.WorkspaceId, tx, ct);
         }, ct);
@@ -583,10 +630,10 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var sc = engine.Context(who);
                 var (ds, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
                 if (!scope.CanExport) return null;
-                var result = await engine.Run(sc, report.Query, ct);
+                var result = await engine.Run(sc, report.Query, ct, chart: report.Chart ?? "table");
                 var facts = Narrative.Facts(result, report.Query);
                 // described like the interactive export: what is measured, the period and the filters
-                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts))], report.Title);
+                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts), report.Chart)], report.Title);
             };
         }
         else if (s.DashboardId is { } did)
@@ -612,8 +659,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         if (!scope.CanExport) continue;
                         // the dashboard's own filters, as its interactive export applies and describes them
                         var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
-                        var result = await engine.Run(sc, spec, ct);
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec))));
+                        var drawn = w.Str("chart") ?? rep.Chart;
+                        var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }

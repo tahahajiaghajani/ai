@@ -61,7 +61,7 @@ describe("a dashboard's period", () => {
   it("and its unit make the Excel file too: «اکسل» exports what the viewer sees", async () => {
     const calls = fakeApi({
       "GET /dashboards/d1": () => dashboard(),
-      "POST /dashboards/d1/run": () => ({ id: "d1", widgets: [] }),
+      "POST /dashboards/d1/run": () => ({ id: "d1", widgets: [], canExport: true }),
     });
     // the file answer (a blob with its name), behind the fake JSON api
     const json = globalThis.fetch;
@@ -80,7 +80,8 @@ describe("a dashboard's period", () => {
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(this.download); });
     const runs = () => calls.filter((c) => c.method === "POST" && c.path === "/dashboards/d1/run");
     const page = await renderRoutes(routes, "/dashboards/d1");
-    await waitFor(() => runs().length > 0, "the first run");
+    // «اکسل» is offered once the run says the dashboard may be exported
+    await waitFor(() => runs().length > 0 && [...page.div.querySelectorAll("button")].some((b) => b.textContent?.trim() === "اکسل"), "the first run");
 
     // nothing chosen: the stored «امسال», as the dashboard shows it
     await click(button(page.div, "اکسل"));

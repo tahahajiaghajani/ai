@@ -10,10 +10,11 @@ using Raval.Core.Settings;
 
 namespace Raval.Modules.Reports;
 
-/// <summary>The answer to a natural-language question: the spec, how it was understood, and the report itself.</summary>
+/// <summary>The answer to a natural-language question: the spec, how it was understood, and the report itself (and whether it
+/// may leave the screen: «خروجی و چاپ» on its data).</summary>
 public sealed record NlAnswer(
     bool Ok, string Question, string Source, double Confidence, QuerySpec? Spec, string? Understood, List<string> Unknown, List<string> Notes,
-    QueryResult? Result, ChartChoice? Chart, NarrativeResult? Narrative, string? Error, List<string>? Suggestions);
+    QueryResult? Result, ChartChoice? Chart, NarrativeResult? Narrative, string? Error, List<string>? Suggestions, bool CanExport = false);
 
 /// <summary>
 /// Persian question → report. With a model: a JSON schema built from the person's catalogue (dataset and field
@@ -113,7 +114,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             }
         }
         return new NlAnswer(true, q, source, confidence, spec, Describe(ds, spec, rules?.ValueLabels), source == "rules" ? rules?.Unknown ?? [] : [], notes,
-            result, chart, new NarrativeResult(facts, Narrative.Text(facts), false, null), null, null);
+            result, chart, new NarrativeResult(facts, Narrative.Text(facts), false, null), null, null, scope.CanExport);
     }
 
     private static NlAnswer Fail(string q, string error, List<string>? suggestions) =>

@@ -40,9 +40,34 @@ public sealed class QueryResult
     /// <summary>The moment the result describes ("today" for partial periods).</summary>
     public DateTime AsOf { get; init; } = DateTime.UtcNow;
     public List<string> Warnings { get; init; } = [];
+    /// <summary>A single grouping's values in the order of their stages, when its field has stages (a select's options, process
+    /// steps by when they come in their cases): a funnel draws them so, whatever order the rows are listed in.</summary>
+    public List<string>? Stages { get; set; }
+    /// <summary>The subtotals of a result with two or three groupings and measures drawn as a pivot (<see cref="PivotTotals"/>);
+    /// null for any other.</summary>
+    public PivotTotals? Pivot { get; set; }
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
     public IEnumerable<ResultColumn> Measures => Columns.Where(c => c.Role == "measure");
+}
+
+/// <summary>
+/// The subtotals of a pivot: the last grouping across, the others down (outer first). Each total holds the groupings it is
+/// by (<c>by</c>: their keys, with their values and labels) and every measure, computed by the database over all the rows
+/// the result reads — never added up from the rows listed — so it is exact for every aggregate (an average's, a median's)
+/// and for a cut result. They are by the leading row groupings (none, the first, … all), each with and without the column
+/// grouping; by every grouping are the rows themselves, by none the grand total (<see cref="QueryResult.Totals"/>). A cut
+/// result has those of the groups it lists only.
+/// </summary>
+public sealed class PivotTotals
+{
+    /// <summary>The groupings down the side (their keys), outer first.</summary>
+    public List<string> Rows { get; init; } = [];
+    /// <summary>The grouping across the top.</summary>
+    public string Column { get; init; } = "";
+    public List<JsonObject> Totals { get; init; } = [];
+    /// <summary>False when there are more subtotals than a query returns: none are given (<see cref="Totals"/> is empty).</summary>
+    public bool Complete { get; init; } = true;
 }
 
 /// <summary>Short-lived result cache keyed by compiled SQL + parameters (i.e. by spec and the person's access).</summary>
@@ -100,7 +125,11 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         return applied;
     }
 
-    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default)
+    /// <param name="chart">The chart the result is drawn as, when its caller has one (a saved report's, a dashboard widget's, the
+    /// one on screen, an Excel sheet's): it if it fits the result, else the spec's or the advisor's (<see cref="ChartAdvisor.Drawn"/>).
+    /// Only a result of two or three groupings drawn as a pivot gets its subtotals (<see cref="QueryResult.Pivot"/>); any other
+    /// has its grand total alone.</param>
+    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default, string? chart = null)
     {
         var s = await settings.Get<ReportSettings>(ct);
         var (ds, scope) = await catalog.Resolve(sc, spec.Dataset, ct);
@@ -112,23 +141,33 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         var raw = await Execute(q, s, ct);
         var truncated = raw.Rows.Count > q.Limit;
         var rows = ToRows(q, raw.Rows.Take(q.Limit));
+        var stages = Stages(q, raw.Rows.Take(q.Limit).ToList(), rows);
 
         JsonObject? totals = null;
-        if (spec.Measures.Count > 0 && spec.Dimensions.Count > 0)
-        {
-            var tq = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, grandTotal: true);
-            totals = ToRows(tq, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
-        }
+        // two or three groupings: their totals wait for the rows, which tell how the result is drawn
+        var groupings = spec.Measures.Count > 0 && spec.Dimensions.Count > 1;
+        if (spec.Measures.Count > 0 && spec.Dimensions.Count == 1) totals = await GrandTotal(ds, spec, scope, ctx, period, s, ct);
         else if (spec.Measures.Count > 0 && spec.Dimensions.Count == 0) totals = rows.FirstOrDefault()?.DeepClone() as JsonObject;
 
         var result = new QueryResult
         {
             Dataset = ds.Key, DatasetLabel = ds.Label, Noun = ds.Noun, Columns = q.Columns, Rows = rows, Totals = totals,
             Period = PeriodInfo.Of(period), Truncated = truncated, Cached = raw.Cached, ElapsedMs = raw.ElapsedMs, AsOf = sc.NowUtc,
+            Stages = stages,
         };
         await Label(result.Columns, result.Rows, ct);
         if (!truncated) GapFill(result, spec, period, sc.NowUtc);
         if (spec.Others && truncated) AddOthers(result, spec);
+        if (groupings)
+        {
+            // a pivot's subtotals (of the groups a cut result lists) only for a result drawn as one; else the grand total alone
+            if (ChartAdvisor.Drawn(chart, spec, result) == "pivot")
+            {
+                (result.Totals, result.Pivot) = await Pivot(ds, spec, scope, ctx, period, s, q.Columns, truncated ? result.Rows : null, ct);
+                if (!truncated && result.Pivot.Complete) GapTotals(result, result.Pivot);
+            }
+            else result.Totals = await GrandTotal(ds, spec, scope, ctx, period, s, ct);
+        }
 
         if (spec.Compare is { } mode && period is not null && spec.Measures.Count > 0)
         {
@@ -155,6 +194,94 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             result.ComparePeriod = PeriodInfo.Of(prevPeriod);
         }
         return result;
+    }
+
+    // ------------------------------------------------------------------------------------------ pivot totals
+    /// <summary>The grouping sets of a pivot of <paramref name="n"/> groupings (the last across, see <see cref="PivotTotals"/>):
+    /// by the leading row groupings — none, the first, … all — with and without the column grouping, but for the rows.</summary>
+    public static List<int[]> PivotSets(int n)
+    {
+        var sets = new List<int[]>();
+        for (var p = 0; p < n; p++)
+        {
+            int[] down = [.. Enumerable.Range(0, p)];
+            sets.Add(down);
+            if (p < n - 1) sets.Add([.. down, n - 1]);
+        }
+        return sets;
+    }
+
+    /// <summary>The totals of the rows the spec reads, over every grouping.</summary>
+    private async Task<JsonObject?> GrandTotal(DatasetDef ds, QuerySpec spec, Scope scope, Raval.Core.Conditions.ConditionContext ctx, Period? period,
+        ReportSettings s, CancellationToken ct)
+    {
+        var tq = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, grandTotal: true);
+        return ToRows(tq, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
+    }
+
+    /// <summary>The grand total and a pivot's subtotals over the rows the spec reads: one query by grouping sets, or — when a
+    /// grouping is a list, whose values multiply the rows the totals over it must not count — one query per set. Of a cut result
+    /// (<paramref name="listed"/>: its rows), the subtotals of the groups it lists only; none (not complete) when they are more
+    /// than a query returns.</summary>
+    private async Task<(JsonObject? Totals, PivotTotals Pivot)> Pivot(DatasetDef ds, QuerySpec spec, Scope scope, Raval.Core.Conditions.ConditionContext ctx, Period? period,
+        ReportSettings s, List<ResultColumn> columns, List<JsonObject>? listed, CancellationToken ct)
+    {
+        var n = spec.Dimensions.Count;
+        var sets = PivotSets(n);
+        var found = new List<(int[] Set, JsonObject Row)>();
+        var complete = true;
+        if (spec.Dimensions.Any(d => ds.Field(d.Field)?.Type == FieldType.Multi))
+            foreach (var set in sets)
+            {
+                var q = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, sets: [set]);
+                var raw = await Execute(q, s, ct);
+                complete &= raw.Rows.Count <= q.Limit;
+                found.AddRange(ToRows(q, raw.Rows.Take(q.Limit)).Select(r => (set, r)));
+            }
+        else
+        {
+            var q = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, sets: sets);
+            var raw = await Execute(q, s, ct);
+            complete = raw.Rows.Count <= q.Limit;
+            var taken = raw.Rows.Take(q.Limit).ToList();
+            var rows = ToRows(q, taken);
+            for (var k = 0; k < taken.Count; k++)
+            {
+                // grouping(…): a bit per grouping, the first the highest, set where the row totals over it
+                var g = Convert.ToInt32(taken[k][q.GroupingIndex!.Value], CultureInfo.InvariantCulture);
+                found.Add(([.. Enumerable.Range(0, n).Where(i => (g & (1 << (n - 1 - i))) == 0)], rows[k]));
+            }
+        }
+        var total = found.FirstOrDefault(x => x.Set.Length == 0).Row;
+        List<string> down = [.. Enumerable.Range(0, n - 1).Select(i => $"d{i}")];
+        var subtotals = found.Where(x => x.Set.Length > 0).ToList();
+        if (!complete) subtotals = [];
+        else if (listed is not null)
+        {
+            // a cut result's: the groups it lists, by their values as its rows hold them
+            static string Key(JsonObject row, int[] set) => string.Join("\u001f", set.Select(i => row[$"d{i}"]?.ToJsonString() ?? "\u0000"));
+            var shown = new Dictionary<string, HashSet<string>>();
+            bool Listed(int[] set, JsonObject row)
+            {
+                var by = string.Join(",", set);
+                if (!shown.TryGetValue(by, out var keys)) shown[by] = keys = [.. listed.Select(r => Key(r, set))];
+                return keys.Contains(Key(row, set));
+            }
+            subtotals = [.. subtotals.Where(x => Listed(x.Set, x.Row))];
+        }
+        // a total has the groupings it is by and no others (theirs are not empty values: they are not there)
+        foreach (var (set, row) in subtotals)
+            for (var i = 0; i < n; i++)
+                if (!set.Contains(i)) row.Remove($"d{i}");
+        for (var i = 0; i < n; i++) total?.Remove($"d{i}");
+        if (!complete) return (total, new PivotTotals { Rows = down, Column = $"d{n - 1}", Complete = false });
+        foreach (var group in subtotals.GroupBy(x => string.Join(",", x.Set)))
+        {
+            var keys = group.First().Set.Select(i => $"d{i}").ToHashSet();
+            await Label([.. columns.Where(c => c.Role == "dimension" && keys.Contains(c.Key))], [.. group.Select(x => x.Row)], ct);
+        }
+        foreach (var (set, row) in subtotals) row["by"] = new JsonArray([.. set.Select(i => (JsonNode)$"d{i}")]);
+        return (total, new PivotTotals { Rows = down, Column = $"d{n - 1}", Totals = [.. subtotals.Select(x => x.Row)] });
     }
 
     // ------------------------------------------------------------------------------------------ execution
@@ -244,6 +371,26 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 if (index < values.Length && values[index] is string mask) o[key] = mask;
             return o;
         }).ToList();
+
+    /// <summary>The values of a single grouping in stage order: by the stage its query selected (process steps), else by its
+    /// select options' order; values without one (and empty groups) are left out. Null when the grouping has no stages.</summary>
+    private static List<string>? Stages(CompiledQuery q, List<object?[]> raw, List<JsonObject> rows)
+    {
+        var dims = q.Columns.Where(c => c.Role == "dimension").ToList();
+        if (dims.Count != 1 || dims[0].Bucket is not null || dims[0].Masked) return null;
+        var values = rows.Select(r => r[dims[0].Key] is JsonNode n ? ConditionStr(n) : null).ToList();
+        IEnumerable<(string? Value, double Rank, int Index)> ranked;
+        if (q.StageIndex is int si)
+            ranked = values.Select((v, i) => (v, raw[i].Length > si && raw[i][si] is { } x ? Convert.ToDouble(x, CultureInfo.InvariantCulture) : double.MaxValue, i));
+        else if (dims[0].Def?.Options is { Count: > 0 } options)
+        {
+            var order = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < options.Count; i++) order.TryAdd(options[i].Value, i);
+            ranked = values.Select((v, i) => (v, v is not null && order.TryGetValue(v, out var o) ? o : double.MaxValue, i));
+        }
+        else return null;
+        return ranked.Where(x => x.Value is not null && x.Rank < double.MaxValue).OrderBy(x => x.Rank).ThenBy(x => x.Index).Select(x => x.Value!).ToList();
+    }
 
     // ------------------------------------------------------------------------------------------ labels
     /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>
@@ -365,13 +512,36 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 }
                 var k = RowKey(row, dims);
                 if (existing.TryGetValue(k, out var hit)) { filled.Add(hit); continue; }
-                foreach (var m in res.Measures) row[m.Key] = m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+                foreach (var m in res.Measures) row[m.Key] = Nothing(m);
                 filled.Add(row);
             }
         // rows outside the period (should not exist) and null time keys are kept at the end
         var seen = filled.ToHashSet();
         filled.AddRange(res.Rows.Where(r => !seen.Contains(r)));
         res.Rows = filled;
+    }
+
+    /// <summary>A measure of no records: zero for a count or a sum, else none.</summary>
+    private static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+
+    /// <summary>The subtotals of the time buckets a pivot's rows were filled with (<see cref="GapFill"/>: buckets without records,
+    /// which no total of the database's is by): what their zero cells add up to, as the buckets with records have theirs.</summary>
+    private static void GapTotals(QueryResult res, PivotTotals pivot)
+    {
+        var dims = res.Dimensions.ToList();
+        var time = dims.FirstOrDefault(c => Buckets.IsContinuous(c.Bucket));
+        if (time is null || dims.Count != 2) return;
+        var key = time.Key;
+        var have = pivot.Totals.Where(t => t["by"] is JsonArray { Count: 1 } by && by[0]?.ToString() == key && t[key] is not null)
+            .Select(t => ConditionStr(t[key]!)).ToHashSet();
+        foreach (var row in res.Rows)
+        {
+            if (row[key] is not JsonNode value || !have.Add(ConditionStr(value))) continue;
+            var total = new JsonObject { [key] = value.DeepClone(), [key + "Label"] = row[key + "Label"]?.DeepClone() };
+            foreach (var m in res.Measures) total[m.Key] = Nothing(m);
+            total["by"] = new JsonArray((JsonNode)key);
+            pivot.Totals.Add(total);
+        }
     }
 
     /// <summary>«سایر»: the grand total minus the listed groups (count and sum only).</summary>

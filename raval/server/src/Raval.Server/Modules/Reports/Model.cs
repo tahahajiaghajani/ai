@@ -68,6 +68,9 @@ public sealed class FieldDef
     /// <summary>Mostly unique values (numbers, names): listed but not suggested as a grouping.</summary>
     public bool HighCardinality { get; init; }
     public string? Description { get; init; }
+    /// <summary>Stages a grouping by this field goes through (a funnel draws them in this order): SQL of a number per row whose
+    /// average orders the groups — a process step by how long after its case starts it comes. A select's stages are its options.</summary>
+    public string? StageSql { get; init; }
 
     public bool IsTime => Type == FieldType.Date;
     public bool IsNumeric => Type == FieldType.Number;
@@ -77,7 +80,7 @@ public sealed class FieldDef
     {
         Key = Key, Label = Label, Synonyms = Synonyms, Type = Type, Sql = sql, Kind = Kind, Dimension = Dimension, Measure = Measure,
         Filterable = Filterable, Options = Options, Sensitive = Sensitive, Mask = Mask, Format = Format, Unit = Unit, ArraySql = arraySql,
-        ArrayIsJsonb = ArrayIsJsonb, ElementType = ElementType, HighCardinality = HighCardinality, Description = Description,
+        ArrayIsJsonb = ArrayIsJsonb, ElementType = ElementType, HighCardinality = HighCardinality, Description = Description, StageSql = StageSql,
     };
 
     public string? OptionLabel(string? value)

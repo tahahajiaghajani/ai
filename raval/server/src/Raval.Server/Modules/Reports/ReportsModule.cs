@@ -20,6 +20,9 @@ public sealed record QueryRequest(JsonNode? Spec, string? Rql = null);
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
 public sealed record ExportRequest(JsonNode? Spec, string? Title);
+/// <summary>A print (the browser's print or PDF) or an image (PNG) of what the person sees: an ad-hoc result (<c>Spec</c>), a saved
+/// report, a dashboard or one of its widgets (<c>WidgetId</c>).</summary>
+public sealed record PrintRequest(string? Format, JsonNode? Spec = null, string? Title = null, string? WidgetId = null);
 
 /// <summary>
 /// Smart report builder («گزارش‌ساز هوشمند»): semantic catalogue, spec queries, Persian questions, narratives,
@@ -43,16 +46,21 @@ public sealed class ReportsModule : IModule
         services.AddRecurringJob(ScheduleTickJob.KindName, Lanes.Reports, TimeSpan.FromMinutes(15));
     }
 
-    /// <summary>What the web shows for a result: the (normalised) spec, how it reads, rows, chart and narrative.</summary>
-    public static object Present(DatasetDef ds, QuerySpec spec, QueryResult result, NarrativeResult? narrative = null, object? extra = null)
+    /// <summary>What the web shows for a result: the (normalised) spec, how it reads, rows, chart and narrative, and whether it may
+    /// leave the screen (<paramref name="canExport"/>: Excel, print and image, by the rule of the Excel file it would be).</summary>
+    public static object Present(DatasetDef ds, QuerySpec spec, QueryResult result, bool canExport, NarrativeResult? narrative = null, object? extra = null)
     {
         var facts = narrative?.Facts ?? Narrative.Facts(result, spec);
         return new
         {
             spec, understood = NlService.Describe(ds, spec), result, chart = ChartAdvisor.Recommend(spec, result),
-            narrative = narrative ?? new NarrativeResult(facts, Narrative.Text(facts), false, null), extra,
+            narrative = narrative ?? new NarrativeResult(facts, Narrative.Text(facts), false, null), extra, canExport,
         };
     }
+
+    /// <summary>The kind of a print or image: «print» (the browser's print or PDF) or «png».</summary>
+    private static string OutputFormat(string? format) =>
+        format is "print" or "png" ? format : throw ApiException.BadRequest("نوع خروجی (چاپ یا تصویر) شناخته نیست.", "bad_format");
 
     /// <summary>Whether a spec reads a field that is sensitive on some rows — its own flag, or (forms) an older version's, whose
     /// records keep it sensitive (<see cref="Scope.Secret"/>) — in a dimension, a measure, a filter or its time range (a
@@ -113,7 +121,7 @@ public sealed class ReportsModule : IModule
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
             if (!string.IsNullOrWhiteSpace(req.Rql)) spec = await RqlFilter.Apply(spec, ds, scope, req.Rql, sc, ct);
             var result = await engine.Run(sc, spec, ct);
-            return Results.Ok(Present(ds, spec, result));
+            return Results.Ok(Present(ds, spec, result, scope.CanExport));
         });
 
         g.MapPost("/nl", async (NlRequest req, UserContext who, ReportEngine engine, NlService nl, CancellationToken ct) =>
@@ -124,7 +132,8 @@ public sealed class ReportsModule : IModule
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-            var result = await engine.Run(sc, spec, ct);
+            // facts only: drawn as nothing (no pivot's subtotals)
+            var result = await engine.Run(sc, spec, ct, chart: "table");
             var facts = Narrative.Facts(result, spec);
             var s = await settings.Get<ReportSettings>(ct);
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
@@ -140,12 +149,29 @@ public sealed class ReportsModule : IModule
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-            if (!scope.CanExport) throw ApiException.Forbidden("دسترسی «خروجی و چاپ» برای این داده‌ها لازم است.");
-            var result = await engine.Run(sc, spec, ct);
+            if (!scope.CanExport) throw ApiException.Forbidden(ReportStore.NoExport);
+            // the file is drawn as the spec's chart: a pivot's layout, else a table
+            var result = await engine.Run(sc, spec, ct, chart: spec.Chart ?? "table");
             var title = string.IsNullOrWhiteSpace(req.Title) ? NlService.Describe(ds, spec) : PersianText.Clean(req.Title);
-            var bytes = ExcelExport.Workbook([new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)))], who.DisplayName);
+            var bytes = ExcelExport.Workbook([new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), spec.Chart)], who.DisplayName);
             await audit.Write(who, "report.exported", "dataset", ds.Key, new { title, rows = result.Rows.Count, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(title));
+        });
+
+        // prints and images: the browser prints a report or saves its image only once the server has allowed it — by the rule of its
+        // Excel file — and audited it
+        g.MapPost("/printed", async (PrintRequest req, UserContext who, ReportEngine engine, AuditService audit, CancellationToken ct) =>
+        {
+            var format = OutputFormat(req.Format);
+            var spec = Spec(req.Spec);
+            var sc = engine.Context(who);
+            var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
+            if (!scope.CanExport) throw ApiException.Forbidden(ReportStore.NoExport);
+            QueryCompiler.Validate(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct), scope, int.MaxValue);
+            var title = string.IsNullOrWhiteSpace(req.Title) ? NlService.Describe(ds, spec) : PersianText.Clean(req.Title);
+            if (title.Length > 200) title = title[..200];
+            await audit.Write(who, "report.printed", "dataset", ds.Key, new { format, title, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
+            return Results.Ok(new { ok = true });
         });
 
         g.MapGet("/questions", async (UserContext who, Db db, CancellationToken ct) =>
@@ -186,26 +212,34 @@ public sealed class ReportsModule : IModule
 
         g.MapPost("/{id:guid}/run", async (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, CancellationToken ct) =>
         {
-            var (r, _) = await store.ReportFor(who, id, Perm.ViewReports, ct);
-            var sc = engine.Context(who);
-            var (ds, _) = await engine.Resolve(sc, r.Query.Dataset, ct);
-            var warnings = new List<string>();
-            var spec = ReportStore.Apply(r.Query, ds, input?.TimeRange, input?.Filters, warnings);
-            var result = await engine.Run(sc, spec, ct);
-            result.Warnings.AddRange(warnings);
-            return Results.Ok(Present(ds, spec, result, extra: new { r.Id, r.Title, r.Visual }));
-        });
-
-        g.MapGet("/{id:guid}/export", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, CancellationToken ct) =>
-        {
-            var (r, _) = await store.ReportFor(who, id, Perm.ExportData, ct);
+            var (r, p) = await store.ReportFor(who, id, Perm.ViewReports, ct);
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
-            if (!scope.CanExport) throw ApiException.Forbidden("دسترسی «خروجی و چاپ» برای این داده‌ها لازم است.");
-            var result = await engine.Run(sc, r.Query, ct);
-            var bytes = ExcelExport.Workbook([new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)))], who.DisplayName);
+            var warnings = new List<string>();
+            var spec = ReportStore.Apply(r.Query, ds, input?.TimeRange, input?.Filters, warnings);
+            // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one)
+            var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart);
+            result.Warnings.AddRange(warnings);
+            return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
+        });
+
+        // ?chart=: as it is drawn on the screen (a pivot keeps its layout), else as it was saved
+        g.MapGet("/{id:guid}/export", async (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, CancellationToken ct) =>
+        {
+            var (r, sc, ds) = await store.ReportForExport(who, id, ct);
+            var drawn = chart is not null && ChartAdvisor.Types.Contains(chart) ? chart : r.Chart;
+            var result = await engine.Run(sc, r.Query, ct, chart: drawn ?? "table");
+            var bytes = ExcelExport.Workbook([new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), drawn)], who.DisplayName);
             await audit.Write(who, "report.exported", "report", id.ToString(), new { r.Title, rows = result.Rows.Count }, r.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(r.Title));
+        });
+
+        g.MapPost("/{id:guid}/printed", async (Guid id, PrintRequest req, UserContext who, ReportStore store, AuditService audit, CancellationToken ct) =>
+        {
+            var format = OutputFormat(req.Format);
+            var (r, _, _) = await store.ReportForExport(who, id, ct);
+            await audit.Write(who, "report.printed", "report", id.ToString(), new { format, r.Title }, r.WorkspaceId, ct: ct);
+            return Results.Ok(new { ok = true });
         });
 
         // ---- schedules
@@ -268,7 +302,7 @@ public sealed class ReportsModule : IModule
         });
         d.MapPost("/{id:guid}/run", async (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, CancellationToken ct) =>
         {
-            var (dash, _) = await store.DashboardFor(who, id, Perm.ViewReports, ct);
+            var (dash, dp) = await store.DashboardFor(who, id, Perm.ViewReports, ct);
             var sc = engine.Context(who);
             var (time, filters) = Globals(dash, input);
             var widgets = new List<object>();
@@ -280,23 +314,26 @@ public sealed class ReportsModule : IModule
                 try
                 {
                     var (r, _) = await store.ReportFor(who, rid, Perm.ViewReports, ct);
-                    var (ds, _) = await engine.Resolve(sc, r.Query.Dataset, ct);
+                    var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
-                    var result = await engine.Run(sc, spec, ct);
+                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles)
+                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart);
                     result.Warnings.AddRange(warnings);
-                    widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, r.Visual }, output = Present(ds, spec, result) });
+                    // exactly when the dashboard's Excel file holds this widget's sheet
+                    var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));
+                    widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, r.Visual }, output });
                 }
                 catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status }); }
             }
-            return Results.Ok(new { id, widgets, timeRange = time });
+            return Results.Ok(new { id, widgets, timeRange = time, canExport = dp.Has(Perm.ExportData) });
         });
         // the Excel file of a dashboard as the viewer sees it: the same run-time period and unit as /run (POST), or the stored
         // filters as the dashboard opens (GET)
         async Task<IResult> ExportDashboard(Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
             CancellationToken ct)
         {
-            var (dash, _) = await store.DashboardFor(who, id, Perm.ExportData, ct);
+            var dash = await store.DashboardForExport(who, id, ct);
             var sc = engine.Context(who);
             var (time, filters) = Globals(dash, input);
             var sheets = new List<ExportSheet>();
@@ -309,8 +346,9 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     if (!scope.CanExport) continue;
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
-                    var result = await engine.Run(sc, spec, ct);
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec))));
+                    var drawn = w.Str("chart") ?? r.Chart;
+                    var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
+                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
                 }
                 catch (ApiException) { /* widget not available to this person */ }
             }
@@ -322,6 +360,16 @@ public sealed class ReportsModule : IModule
             ExportDashboard(id, null, who, store, engine, access, audit, ct));
         d.MapPost("/{id:guid}/export", (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
             CancellationToken ct) => ExportDashboard(id, input, who, store, engine, access, audit, ct));
+        d.MapPost("/{id:guid}/printed", async (Guid id, PrintRequest req, UserContext who, ReportStore store, ReportEngine engine, AuditService audit,
+            CancellationToken ct) =>
+        {
+            var format = OutputFormat(req.Format);
+            var dash = await store.DashboardForExport(who, id, ct);
+            // one widget's image: a sheet of the dashboard's Excel file (its report readable, its data exportable)
+            if (req.WidgetId is { } wid) await store.ExportableWidget(who, engine.Context(who), dash, wid, ct);
+            await audit.Write(who, "dashboard.printed", "dashboard", id.ToString(), new { format, dash.Title, widget = req.WidgetId }, dash.WorkspaceId, ct: ct);
+            return Results.Ok(new { ok = true });
+        });
         d.MapGet("/{id:guid}/schedules", async (Guid id, UserContext who, ReportStore store, CancellationToken ct) =>
         {
             await store.DashboardFor(who, id, Perm.ManageReports, ct);

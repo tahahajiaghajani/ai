@@ -524,15 +524,19 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     }
 
     // ------------------------------------------------------------------------------------------ anomalies
-    public async Task<List<AnomalyPoint>> Anomalies(ScopeContext sc, Guid? processId, int days, CancellationToken ct, IEnumerable<string>? metrics = null)
+    /// <summary>Unusual days among the last <paramref name="days"/> (<see cref="AnomalyDetector"/>), by the business calendar —
+    /// loaded unless the caller has it (<paramref name="calendar"/>): official holidays are no unusual days.</summary>
+    public async Task<List<AnomalyPoint>> Anomalies(ScopeContext sc, Guid? processId, int days, CancellationToken ct, IEnumerable<string>? metrics = null,
+        BusinessCalendar? calendar = null)
     {
         var today = Periods.Utc(Periods.LocalToday(sc.NowUtc));
         var from = today.AddDays(-(Math.Clamp(days, 1, 90) + 63));
+        calendar ??= await BusinessCalendar.Load(settings, db, sc.NowUtc, ct);
         var list = new List<AnomalyPoint>();
         foreach (var m in metrics ?? ["cases", "completed", "tasks", "tasksCompleted", "overdue"])
         {
             var series = await Series(sc, m, "day", processId, from, today, ct);
-            list.AddRange(AnomalyDetector.Scan(m, series.Select(p => (p.Start, p.Value)).ToList(), Math.Clamp(days, 1, 90)));
+            list.AddRange(AnomalyDetector.Scan(m, series.Select(p => (p.Start, p.Value)).ToList(), Math.Clamp(days, 1, 90), calendar));
         }
         return list.OrderByDescending(a => Math.Abs(a.Z)).ToList();
     }

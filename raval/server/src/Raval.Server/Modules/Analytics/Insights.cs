@@ -149,25 +149,27 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
             order by p.name limit 200
             """, ct: ct);
         var today = Periods.Utc(Periods.LocalToday(DateTime.UtcNow));
+        // official holidays are no unusual days
+        var calendar = await BusinessCalendar.Load(settings, db, DateTime.UtcNow, ct);
         foreach (var p in processes)
         {
-            try { drafts.AddRange(await ForProcess(sc, p, today, ct)); }
+            try { drafts.AddRange(await ForProcess(sc, p, today, calendar, ct)); }
             catch (Exception e) when (e is not OperationCanceledException) { log.LogWarning(e, "insights for process {Process} failed", p.Id); }
         }
         foreach (var ds in (await catalog.All(ct)).Where(d => d.Group == "form" && d.SecurableId is not null))
         {
-            try { drafts.AddRange(await ForForm(sc, ds, today, ct)); }
+            try { drafts.AddRange(await ForForm(sc, ds, today, calendar, ct)); }
             catch (Exception e) when (e is not OperationCanceledException) { log.LogWarning(e, "insights for form {Form} failed", ds.Key); }
         }
         return drafts;
     }
 
-    private async Task<List<InsightDraft>> ForProcess(ScopeContext sc, ProcessRow p, DateTime today, CancellationToken ct)
+    private async Task<List<InsightDraft>> ForProcess(ScopeContext sc, ProcessRow p, DateTime today, BusinessCalendar calendar, CancellationToken ct)
     {
         var list = new List<InsightDraft>();
         var name = p.Name;
         // unusual days (yesterday and the day before)
-        foreach (var a in (await analytics.Anomalies(sc, p.Id, 2, ct)).Take(3))
+        foreach (var a in (await analytics.Anomalies(sc, p.Id, 2, ct, calendar: calendar)).Take(3))
         {
             var label = AnalyticsService.Metrics[a.Metric];
             list.Add(new InsightDraft("anomaly", AnomalyFingerprint($"{p.Id}:{a.Metric}", a.Day), ScopeOf(p), p.SecurableId,
@@ -224,7 +226,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         return list;
     }
 
-    private async Task<List<InsightDraft>> ForForm(ScopeContext sc, DatasetDef ds, DateTime today, CancellationToken ct)
+    private async Task<List<InsightDraft>> ForForm(ScopeContext sc, DatasetDef ds, DateTime today, BusinessCalendar calendar, CancellationToken ct)
     {
         var spec = new QuerySpec
         {
@@ -234,7 +236,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         var r = await engine.Run(sc, spec, ct);
         var series = r.Rows.Select(x => (Day: Buckets.StartOf("day", x["d0"]?.ToString()) ?? today, Value: (double)(ReportEngine.Num(x["m0"]) ?? 0))).ToList();
         var list = new List<InsightDraft>();
-        foreach (var a in AnomalyDetector.Scan("records", series, 2).Take(1))
+        foreach (var a in AnomalyDetector.Scan("records", series, 2, calendar).Take(1))
             list.Add(new InsightDraft("anomaly", AnomalyFingerprint(ds.Key, a.Day), new JsonObject { ["formId"] = ds.FormId?.ToString(), ["dataset"] = ds.Key, ["formName"] = ds.Label },
                 ds.SecurableId, $"{(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی ثبت «{ds.Label}»",
                 $"{Fmt.Number(a.Value, 0)} مورد در {Jalali.Format(a.Day, persianDigits: true)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} در روزهای مشابه.",
@@ -242,7 +244,8 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         return list;
     }
 
-    /// <summary>Up to three recommendations per process from its warning insights; numbers must come from the insights.</summary>
+    /// <summary>Up to three recommendations per process from its warning insights; a recommendation is kept only when it keeps
+    /// to them (<see cref="FactCheck"/>: their numbers, each with its process, step or day, and their directions).</summary>
     private async Task<List<InsightDraft>> Recommend(List<InsightDraft> drafts, CancellationToken ct)
     {
         var result = new List<InsightDraft>();
@@ -256,7 +259,12 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
             try
             {
                 var answer = await ai.ChatJson([
-                    ChatMessage.System("تو مشاور بهبود فرایندهای یک بانک هستی. از روی یافته‌ها حداکثر سه پیشنهاد عملی و کوتاه به فارسی بده. هیچ عدد تازه‌ای ننویس؛ اگر عددی می‌آوری باید دقیقاً در یافته‌ها باشد."),
+                    ChatMessage.System("""
+                        تو مشاور بهبود فرایندهای یک بانک هستی. از روی یافته‌ها حداکثر سه پیشنهاد عملی و کوتاه به فارسی بده.
+                        هیچ عدد تازه‌ای ننویس؛ اگر عددی می‌آوری باید دقیقاً همان عدد یافته‌ها باشد، با رقم (نه با حروف) و کنار همان
+                        فرایند، مرحله یا روزی که در یافته‌ها کنارش آمده؛ نسبت تازه مثل «دو برابر» یا «نیمی» نساز و افزایش و کاهشِ یافته‌ها
+                        را وارونه نگو.
+                        """),
                     ChatMessage.User("یافته‌ها:\n" + string.Join("\n", facts.Select(f => "- " + f.Text))),
                 ], schema, new AiCaller(null, "reports.insights", AiPriority.Background), 600, ct: ct);
                 var first = g.First();
@@ -266,7 +274,11 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
                     var title = PersianText.Clean(rec.Str("title"));
                     var body = PersianText.Clean(rec.Str("body"));
                     if (title.Length == 0 || title.Length > 200 || body.Length > 1000) continue;
-                    if (!Narrative.Verify(title + " " + body, facts)) continue;
+                    if (FactCheck.Problem(title + "\n" + body, facts, advice: true) is { } problem)
+                    {
+                        log.LogDebug("AI recommendation «{Title}» dropped: {Problem}", title, problem);
+                        continue;
+                    }
                     result.Add(new InsightDraft("recommendation", $"recommendation:{g.Key}:{i++}", (JsonObject)first.Scope.DeepClone(), first.SecurableId, title, body,
                         new JsonObject { ["source"] = "ai" }, "info", TimeSpan.FromDays(2)));
                 }

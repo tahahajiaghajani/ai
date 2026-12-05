@@ -23,7 +23,8 @@ public sealed class ReportsFixture : IAsyncLifetime
 
     public ReportEngine Engine => App.Services.GetRequiredService<ReportEngine>();
 
-    public Task<QueryResult> Run(Guid user, QuerySpec spec) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec);
+    /// <param name="chart">the chart it is drawn as (a pivot's subtotals come with a result drawn as one)</param>
+    public Task<QueryResult> Run(Guid user, QuerySpec spec, string? chart = null) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec, chart: chart);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<HttpClient>> _clients = new();
 
@@ -44,6 +45,174 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     private static decimal N(JsonNode? n) => ReportEngine.Num(n) ?? 0;
     private static Dictionary<string, decimal> ByKey(QueryResult r, string m = "m0") =>
         r.Rows.Where(x => x["isOther"] is null).ToDictionary(x => x["d0"]?.ToString() ?? "", x => N(x[m]));
+
+    /// <summary>The groupings a pivot's total is by ("d0,d2").</summary>
+    internal static string By(JsonObject total) => string.Join(",", total["by"]!.AsArray().Select(x => x!.ToString()));
+
+    /// <summary>A pivot's subtotals are the queries grouped by their groupings alone — every measure and label, and nothing of
+    /// the groupings they total over —, one per set and value (of a cut result, per value it lists), and its grand total is the
+    /// ungrouped query's.</summary>
+    internal static async Task SubtotalsAreTheQueriesByTheirGroupings(ReportsFixture fx, Guid who, QuerySpec spec, QueryResult r)
+    {
+        var n = spec.Dimensions.Count;
+        Assert.Equal([.. Enumerable.Range(0, n - 1).Select(i => $"d{i}")], r.Pivot!.Rows);
+        Assert.Equal($"d{n - 1}", r.Pivot.Column);
+        var sets = ReportEngine.PivotSets(n);
+        foreach (var set in sets)
+        {
+            var alone = await fx.Run(who, new QuerySpec
+            {
+                Dataset = spec.Dataset, Dimensions = [.. set.Select(i => spec.Dimensions[i])], Measures = spec.Measures, Filters = spec.Filters,
+                TimeRange = spec.TimeRange, Limit = 5000,
+            });
+            if (set.Length == 0)
+            {
+                foreach (var m in r.Measures) Assert.Equal(N(alone.Rows[0][m.Key]), N(r.Totals![m.Key]));
+                Assert.Null(r.Totals!["by"]);
+                continue;
+            }
+            var by = string.Join(",", set.Select(i => $"d{i}"));
+            var totals = r.Pivot.Totals.Where(t => By(t) == by).ToList();
+            // the query by the set alone names its groupings d0, d1 …; the pivot's totals keep the pivot's keys
+            bool Of(JsonObject x, JsonObject row) => set.Select((i, k) => JsonNode.DeepEquals(x[$"d{i}"], row[$"d{k}"])).All(same => same);
+            var groups = alone.Rows.Where(row => !r.Truncated || r.Rows.Any(x => Of(x, row))).ToList();
+            Assert.Equal(groups.Count, totals.Count);
+            foreach (var row in groups)
+            {
+                var t = Assert.Single(totals, x => Of(x, row));
+                foreach (var m in r.Measures) Assert.Equal(N(row[m.Key]), N(t[m.Key]));
+                for (var k = 0; k < set.Length; k++) Assert.Equal(row[$"d{k}Label"]!.ToString(), t[$"d{set[k]}Label"]!.ToString());
+                foreach (var i in Enumerable.Range(0, n).Except(set)) Assert.False(t.ContainsKey($"d{i}") || t.ContainsKey($"d{i}Label"), $"d{i} in a total over it");
+            }
+        }
+        Assert.Equal(sets.Count - 1, r.Pivot.Totals.Select(By).Distinct().Count());
+    }
+
+    [DbFact]
+    public async Task PivotSubtotalsAreExactForEveryAggregateAndACutList()
+    {
+        // count, sum, average and median of the amount — by branch and loan type, and by decision too — of the top three rows only:
+        // a pivot's subtotals and grand total are the database's over every record, not a sum of the rows listed
+        List<MeasureSpec> measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }, new() { Agg = "avg", Field = "amount" }, new() { Agg = "median", Field = "amount" }];
+        foreach (var fields in new[] { new[] { "branch", "loanType" }, new[] { "branch", "loanType", "decision" } })
+        {
+            var spec = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Chart = "pivot", Dimensions = [.. fields.Select(f => new DimensionSpec { Field = f })], Measures = measures, Limit = 3,
+            };
+            var r = await fx.Run(S.Admin, spec);
+            Assert.True(r.Truncated);
+            Assert.Equal(3, r.Rows.Count);
+            await SubtotalsAreTheQueriesByTheirGroupings(fx, S.Admin, spec, r);
+            // the branches listed: every record of each, not only its rows listed
+            foreach (var g in S.Records.GroupBy(x => x.Branch).Where(g => r.Rows.Any(x => x["d0"]!.ToString() == g.Key)))
+            {
+                var t = r.Pivot!.Totals.Single(x => By(x) == "d0" && x["d0"]!.ToString() == g.Key);
+                Assert.Equal(g.Count(), N(t["m0"]));
+                Assert.Equal(g.Sum(x => x.Amount), N(t["m1"]));
+                Assert.Equal(Math.Round(g.Average(x => x.Amount), 4), Math.Round(N(t["m2"]), 4));
+                Assert.Equal(new[] { "تهران", "اصفهان", "مشهد" }[Array.IndexOf(["tehran", "isfahan", "mashhad"], g.Key)], t["d0Label"]!.ToString());
+            }
+            Assert.Equal(S.Records.Count, N(r.Totals!["m0"]));
+            Assert.Equal(S.Records.Sum(x => x.Amount), N(r.Totals["m1"]));
+        }
+        // a single grouping and a listing have none
+        Assert.Null((await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "branch"), "pivot")).Pivot);
+        Assert.Null((await fx.Run(S.Admin, new QuerySpec { Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branch" }], Limit = 5 }, "pivot")).Pivot);
+    }
+
+    [DbFact]
+    public async Task PivotSubtotalsAreOnlyOfAResultDrawnAsOneAndOfTheGroupsItLists()
+    {
+        // the five largest of a grouping with a value per record (its number) by branch, drawn as bars: no subtotals — it shows
+        // none —, its grand total over every record from the one query that gives it
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Chart = "bar", Limit = 5,
+            Dimensions = [new() { Field = "number" }, new() { Field = "branch" }], Measures = [new() { Agg = "count" }, new() { Agg = "avg", Field = "amount" }],
+        };
+        var bar = await fx.Run(S.Admin, spec);
+        Assert.True(bar.Truncated);
+        Assert.Equal(5, bar.Rows.Count);
+        Assert.Null(bar.Pivot);
+        Assert.Equal(S.Records.Count, N(bar.Totals!["m0"]));
+        Assert.Equal(Math.Round(S.Records.Average(x => x.Amount), 4), Math.Round(N(bar.Totals["m1"]), 4));
+        Assert.False(bar.Totals.ContainsKey("d0") || bar.Totals.ContainsKey("d1"));
+
+        // drawn as a pivot (switched to one on screen): the subtotals of the five numbers and the branches it lists, none of the
+        // other 175 records' numbers, each over every record of its group
+        var pivot = await fx.Run(S.Admin, spec, "pivot");
+        Assert.True(pivot.Pivot!.Complete);
+        Assert.Equal(5, pivot.Pivot.Totals.Count(x => By(x) == "d0"));
+        var branches = pivot.Rows.Select(x => x["d1"]!.ToString()).Distinct().ToList();
+        Assert.Equal(branches.Order(), pivot.Pivot.Totals.Where(x => By(x) == "d1").Select(x => x["d1"]!.ToString()).Order());
+        foreach (var b in branches)
+            Assert.Equal(S.Records.Count(x => x.Branch == b), N(pivot.Pivot.Totals.Single(x => By(x) == "d1" && x["d1"]!.ToString() == b)["m0"]));
+        Assert.Equal(S.Records.Count, N(pivot.Totals!["m0"]));
+        await SubtotalsAreTheQueriesByTheirGroupings(fx, S.Admin, spec, pivot);
+
+        // with no chart asked for, the advisor's: three groupings are a pivot, unless a chart that draws them is asked for; a chart
+        // that cannot draw them is no chart
+        var three = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }, new() { Field = "loanType" }, new() { Field = "decision" }], Measures = [new() { Agg = "count" }],
+        };
+        Assert.NotNull((await fx.Run(S.Admin, three)).Pivot);
+        Assert.Null((await fx.Run(S.Admin, three, "table")).Pivot);
+        Assert.NotNull((await fx.Run(S.Admin, three, "pie")).Pivot);
+    }
+
+    [DbFact]
+    public async Task APivotsMonthsWithoutRecordsHaveTheirZeroTotals()
+    {
+        // Mashhad's loans of the lowest amount over twelve months: four records, the other months listed as zero rows — each with
+        // its total too (zero; an average none), as the months with records have the database's: the month across, its column
+        // total («—» on screen and blank in Excel before), and down, its row total
+        var filters = JsonNode.Parse("""{"all":[{"field":"branch","op":"eq","value":"mashhad"},{"field":"amount","op":"eq","value":50000000}]}""");
+        DimensionSpec month = new() { Field = "createdAt", Bucket = "jalali_month" }, branch = new() { Field = "branch" };
+        foreach (var (dims, t) in new[] { (new[] { branch, month }, "d1"), (new[] { month, branch }, "d0") })
+        {
+            var spec = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Chart = "pivot", Dimensions = [.. dims], Filters = filters,
+                Measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }, new() { Agg = "avg", Field = "amount" }],
+                TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 12, Unit = "month" },
+            };
+            var r = await fx.Run(S.Admin, spec);
+            Assert.False(r.Truncated);
+            Assert.True(r.Pivot!.Complete);
+            var records = S.Records.Where(x => x.Branch == "mashhad" && x.Amount == 50_000_000m && x.CreatedAt >= r.Period!.From && x.CreatedAt < r.Period.To).ToList();
+            List<SeedRecord> Of(string m) => [.. records.Where(x => Buckets.KeyOf("jalali_month", x.CreatedAt) == m)];
+            var months = r.Rows.Select(x => x[t]!.ToString()).Distinct().ToList();
+            Assert.Contains(months, m => Of(m).Count == 0);
+            Assert.Contains(months, m => Of(m).Count > 0);
+            foreach (var m in months)
+            {
+                var total = Assert.Single(r.Pivot.Totals, x => By(x) == t && x[t]!.ToString() == m);
+                Assert.Equal(Of(m).Count, N(total["m0"]));
+                Assert.Equal(Of(m).Sum(x => x.Amount), N(total["m1"]));
+                if (Of(m).Count == 0) Assert.Null(total["m2"]);
+                Assert.Equal(Buckets.KeyLabel("jalali_month", m), total[t + "Label"]!.ToString());
+            }
+            Assert.Equal(months.Count, r.Pivot.Totals.Count(x => By(x) == t));
+            Assert.Equal(records.Count, N(r.Totals!["m0"]));
+
+            // the Excel file's: a month's count where it is totalled (the «جمع کل» row of its column, or its row's «جمع»)
+            using var wb = new ClosedXML.Excel.XLWorkbook(new MemoryStream(ExcelExport.Workbook([new ExportSheet("وام‌های مشهد", r, null, null, "pivot")])));
+            var ws = wb.Worksheets.First();
+            var used = ws.LastRowUsed()!.RowNumber();
+            var width = ws.LastColumnUsed()!.ColumnNumber();
+            int Row(string label) => Enumerable.Range(1, used).Single(i => ws.Cell(i, 1).GetString() == label);
+            int Column(string label) => Enumerable.Range(1, width).Single(c => ws.Cell(4, c).GetString() == label);
+            foreach (var m in months)
+            {
+                var label = Buckets.KeyLabel("jalali_month", m);
+                var cell = t == "d1" ? ws.Cell(Row("جمع کل"), Column(label)) : ws.Cell(Row(label), Column("جمع"));
+                Assert.False(cell.IsEmpty(), $"{label}'s total is blank");
+                Assert.Equal(Of(m).Count, cell.GetDouble());
+            }
+        }
+    }
 
     [DbFact]
     public async Task ReportRqlNamesTheRecordColumnsAsTheRecordsListDoes()
@@ -323,6 +492,48 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var bp = bb.ComparePeriod!;
         foreach (var row in bb.Rows)
             Assert.Equal(S.Records.Count(x => x.Branch == row["d0"]!.ToString() && x.CreatedAt >= bp.From && x.CreatedAt < bp.To), N(row["m0Prev"]));
+    }
+
+    [DbFact]
+    public async Task AGroupingsStagesKeepTheirOrderWhateverTheRowsOrder()
+    {
+        // a select's stages are its options in their order, however the rows are sorted
+        var branches = await fx.Run(S.Analyst, new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }], Measures = [new() { Agg = "count" }], Sort = [new() { By = "m0", Dir = "asc" }],
+        });
+        Assert.Equal(["mashhad", "isfahan", "tehran"], branches.Rows.Select(r => r["d0"]!.ToString()));
+        Assert.Equal(["tehran", "isfahan", "mashhad"], branches.Stages);
+
+        // process steps by when they come in their cases: «بررسی کارشناس» (56, done twice in a rework) is listed before «شروع» (48)
+        // but comes after it; the end comes last
+        var steps = await fx.Run(S.Monitor, new QuerySpec { Dataset = "activity", Dimensions = [new() { Field = "node" }], Measures = [new() { Agg = "count" }] });
+        Assert.Equal("بررسی کارشناس", steps.Rows[0]["d0"]!.ToString());
+        Assert.Equal(["شروع", "بررسی کارشناس"], steps.Stages!.Take(2));
+        Assert.Equal("پایان", steps.Stages![^1]);
+        Assert.Equal(steps.Rows.Select(r => r["d0"]!.ToString()).Order(), steps.Stages!.Order());
+        Assert.True(steps.Stages!.IndexOf("تأیید رئیس") > steps.Stages.IndexOf("بررسی کارشناس"));
+        var tasks = await fx.Run(S.Monitor, new QuerySpec { Dataset = "tasks", Dimensions = [new() { Field = "step" }], Measures = [new() { Agg = "count" }] });
+        Assert.Equal("بررسی کارشناس", tasks.Stages![0]);
+
+        // no stages for a grouping without them (people), by a time bucket, or by two groupings
+        Assert.Null((await fx.Run(S.Monitor, new QuerySpec { Dataset = "tasks", Dimensions = [new() { Field = "assignee" }], Measures = [new() { Agg = "count" }] })).Stages);
+        Assert.Null((await fx.Run(S.Analyst, ReportsFixture.Spec(ReportSeed.Dataset, "createdAt", bucket: "jalali_month"))).Stages);
+        Assert.Null((await fx.Run(S.Monitor, new QuerySpec
+        {
+            Dataset = "activity", Dimensions = [new() { Field = "node" }, new() { Field = "actor" }], Measures = [new() { Agg = "count" }],
+        })).Stages);
+
+        // a funnel draws every stage: two to ten of them, never the top groups of a cut list
+        var funnel = new QuerySpec { Dataset = "activity", Dimensions = [new() { Field = "node" }], Measures = [new() { Agg = "count" }], Chart = "funnel" };
+        Assert.Equal("funnel", ChartAdvisor.Recommend(funnel, steps).Type);
+        funnel.Limit = 3;
+        var cut = await fx.Run(S.Monitor, funnel);
+        Assert.True(cut.Truncated);
+        Assert.False(ChartAdvisor.Fits("funnel", funnel, cut));
+        var instead = ChartAdvisor.Recommend(funnel, cut);
+        Assert.NotEqual("funnel", instead.Type);
+        Assert.StartsWith("نمودار قیفی برای این نتیجه مناسب نیست", instead.Reason);
     }
 
     [DbFact]

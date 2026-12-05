@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
@@ -597,6 +598,90 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(new Dictionary<string, decimal> { ["••••••"] = 2, [ReportEngine.Empty] = 1 }, groups);
     }
 
+    private static readonly JsonObject GradeSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"select","key":"grade","label":"درجه","sensitive":true,"options":[{"value":"a","label":"ممتاز"},{"value":"b","label":"عادی"}]},
+          {"type":"currency","key":"balance","label":"مانده","sensitive":true}
+        ]}
+        """)!.AsObject();
+
+    [DbFact]
+    public async Task APivotsTotalsShowNoMoreThanItsRows()
+    {
+        // the clerk reads the grade of one account only (its own permissions give them «دیدن داده‌های حساس»): in a pivot by name
+        // and grade it is a group of its own and the others one mask — in the rows and in every subtotal over them
+        var (form, _) = await NewForm("rpt-grade-pivot", GradeSchema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        var theirs = await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "الف", ["grade"] = "a", ["balance"] = 100_000_000 }, "P-1");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "الف", ["grade"] = "b", ["balance"] = 250_000_000 }, "P-2");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ب", ["grade"] = "a", ["balance"] = 900_000_000 }, "P-3");
+        await OwnPermissions(form, theirs, (S.Clerk1, BuiltinLevels.FullControl.Id));
+        Fresh();
+        var dataset = FormDatasets.KeyOf("rpt-grade-pivot");
+        var spec = new QuerySpec
+        {
+            Dataset = dataset, Chart = "pivot", Dimensions = [new() { Field = "name" }, new() { Field = "grade" }],
+            Measures = [new() { Agg = "count" }, new() { Agg = "count", Field = "balance" }],
+        };
+        var r = await fx.Run(S.Clerk1, spec);
+        Assert.True(r.Columns[1].Masked);
+        // «ممتاز» is the one they read; the other two (one of them «ممتاز» too) are a mask
+        var byGrade = r.Pivot!.Totals.Where(x => ReportQueryTests.By(x) == "d1").ToDictionary(x => x["d1Label"]!.ToString(), x => (N(x["m0"]), N(x["m1"])));
+        Assert.Equal(new Dictionary<string, (decimal, decimal)> { ["ممتاز"] = (1, 1), ["••••••"] = (2, 2) }, byGrade);
+        var byName = r.Pivot.Totals.Where(x => ReportQueryTests.By(x) == "d0").ToDictionary(x => x["d0"]!.ToString(), x => N(x["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["الف"] = 2, ["ب"] = 1 }, byName);
+        var shown = System.Text.Json.JsonSerializer.Serialize(new { r.Rows, r.Pivot, r.Totals });
+        Assert.DoesNotContain("\"b\"", shown);
+        Assert.DoesNotContain("عادی", shown);
+        await ReportQueryTests.SubtotalsAreTheQueriesByTheirGroupings(fx, S.Clerk1, spec, r);
+
+        // a masked field is counted in a pivot, never summed, averaged or told apart
+        foreach (var agg in new[] { "sum", "avg", "min", "max", "median", "count_distinct" })
+        {
+            var e = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() =>
+                fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = spec.Dimensions, Measures = [new() { Agg = agg, Field = "balance" }] }));
+            Assert.Equal(422, e.Status);
+        }
+    }
+
+    private static readonly JsonObject TaggedSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"multiselect","key":"tags","label":"برچسب","options":[{"value":"x","label":"ایکس"},{"value":"y","label":"وای"}]},
+          {"type":"select","key":"branch","label":"شعبه","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"}]},
+          {"type":"number","key":"amount","label":"مبلغ"}
+        ]}
+        """)!.AsObject();
+
+    [DbFact]
+    public async Task APivotByAListTotalsEachRecordOnceOverIt()
+    {
+        // a record with two tags is in both tags' rows; the totals over the tags (by branch, and the grand total) count it once
+        var (form, _) = await NewForm("rpt-tagged", TaggedSchema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "یک", ["tags"] = new JsonArray("x"), ["branch"] = "a", ["amount"] = 10 }, "T-1");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "دو", ["tags"] = new JsonArray("x", "y"), ["branch"] = "a", ["amount"] = 20 }, "T-2");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "سه", ["tags"] = new JsonArray(), ["branch"] = "b", ["amount"] = 40 }, "T-3");
+        Fresh();
+        var spec = new QuerySpec
+        {
+            Dataset = FormDatasets.KeyOf("rpt-tagged"), Chart = "pivot", Dimensions = [new() { Field = "tags" }, new() { Field = "branch" }],
+            Measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }],
+        };
+        var r = await fx.Run(S.Clerk1, spec);
+        (decimal, decimal) Total(string by, string? value)
+        {
+            var t = r.Pivot!.Totals.Single(x => ReportQueryTests.By(x) == by && x[by]?.ToString() == value);
+            return (N(t["m0"]), N(t["m1"]));
+        }
+        Assert.Equal((2m, 30m), Total("d1", "a")); // not 3 and 50: «دو» is one record, with two tags
+        Assert.Equal((1m, 40m), Total("d1", "b"));
+        Assert.Equal((2m, 30m), Total("d0", "x"));
+        Assert.Equal((1m, 20m), Total("d0", "y"));
+        Assert.Equal((1m, 40m), Total("d0", null));
+        Assert.Equal((3m, 70m), (N(r.Totals!["m0"]), N(r.Totals["m1"])));
+        await ReportQueryTests.SubtotalsAreTheQueriesByTheirGroupings(fx, S.Clerk1, spec, r);
+    }
+
     [DbFact]
     public async Task CasesWithTheirOwnSecurableNeedTheMonitorRightLikeTheProcessModule()
     {
@@ -863,6 +948,90 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(0, await Deliveries(noDataExport));
         Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'dashboard.exported' and object_id = @dashboard and actor_id = @user",
             new { dashboard, user = S.TehranReader }));
+    }
+
+    [DbFact]
+    public async Task PrintsAndImagesNeedTheExportRightAndAreAudited()
+    {
+        // as for Excel: a view-only person on the report and its data, one view-only only on the data, the Tehran reader with both
+        var viewOnly = await fx.App.CreateUser("rpt_noprint", orgUnitId: S.UnitTehran);
+        var noDataExport = await fx.App.CreateUser("rpt_noprint_data", orgUnitId: S.UnitTehran);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values
+              (gen_random_uuid(), @ws, 'user', @viewOnly, @vo), (gen_random_uuid(), @form, 'user', @viewOnly, @vo),
+              (gen_random_uuid(), @ws, 'user', @noDataExport, @read), (gen_random_uuid(), @form, 'user', @noDataExport, @vo)
+            """, new { ws = S.WorkspaceSec, form = S.FormSec, viewOnly, noDataExport, vo = BuiltinLevels.ViewOnly.Id, read = BuiltinLevels.ReadLevel.Id });
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } };
+        var report = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌ها برای چاپ", spec }))["id"]!.ToString();
+        var dashboard = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد چاپی", layout = new object[] { new { id = "w1", type = "report", reportId = report, span = 24 } },
+        }))["id"]!.ToString();
+        var reader = await fx.Client("rpt_tehran");
+        var vo = await fx.Client("rpt_noprint");
+        var nde = await fx.Client("rpt_noprint_data");
+        static bool May(JsonNode n) => n["canExport"]!.GetValue<bool>();
+
+        // every output says whether it may leave the screen, by the rule of its Excel file
+        Assert.True(May(await reader.PostJson($"/api/reports/{report}/run", new { })));
+        Assert.False(May(await vo.PostJson($"/api/reports/{report}/run", new { })));
+        Assert.False(May(await nde.PostJson($"/api/reports/{report}/run", new { })));
+        Assert.True(May(await reader.PostJson("/api/reports/query", new { spec })));
+        Assert.False(May(await vo.PostJson("/api/reports/query", new { spec })));
+        Assert.False(May(await nde.PostJson("/api/reports/query", new { spec })));
+        Assert.True(May(await reader.PostJson("/api/reports/nl", new { question = "تعداد وام‌ها به تفکیک شعبه", ai = false })));
+        Assert.False(May(await vo.PostJson("/api/reports/nl", new { question = "تعداد وام‌ها به تفکیک شعبه", ai = false })));
+        var readerDash = await reader.PostJson($"/api/dashboards/{dashboard}/run", new { });
+        Assert.True(May(readerDash) && May(readerDash["widgets"]![0]!["output"]!));
+        var voDash = await vo.PostJson($"/api/dashboards/{dashboard}/run", new { });
+        Assert.False(May(voDash) || May(voDash["widgets"]![0]!["output"]!));
+        // the dashboard may be exported (its own right), its widget's data may not
+        var ndeDash = await nde.PostJson($"/api/dashboards/{dashboard}/run", new { });
+        Assert.True(May(ndeDash));
+        Assert.False(May(ndeDash["widgets"]![0]!["output"]!));
+
+        // the browser prints or saves an image only once the server has allowed and audited it
+        Task<HttpResponseMessage> Printed(HttpClient c, string path, object body) => c.PostAsJsonAsync(path, body);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/reports/{report}/printed", new { format = "print" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, "/api/reports/printed", new { spec, title = "پرسش من", format = "png" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "print" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "w1" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(nde, $"/api/dashboards/{dashboard}/printed", new { format = "print" })).StatusCode);
+        // the whole dashboard's image, as its print: the dashboard's own right (a widget whose data may not leave is its notice)
+        Assert.Equal(HttpStatusCode.OK, (await Printed(nde, $"/api/dashboards/{dashboard}/printed", new { format = "png" })).StatusCode);
+        foreach (var (c, path, body) in new (HttpClient, string, object)[]
+                 {
+                     (vo, $"/api/reports/{report}/printed", new { format = "print" }), (nde, $"/api/reports/{report}/printed", new { format = "png" }),
+                     (vo, "/api/reports/printed", new { spec, format = "print" }), (nde, "/api/reports/printed", new { spec, format = "png" }),
+                     (vo, $"/api/dashboards/{dashboard}/printed", new { format = "print" }), (nde, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "w1" }),
+                     (vo, $"/api/dashboards/{dashboard}/printed", new { format = "png" }),
+                 })
+        {
+            var refused = await Printed(c, path, body);
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.Contains("خروجی و چاپ", await refused.Content.ReadAsStringAsync());
+        }
+        Assert.Equal(HttpStatusCode.BadRequest, (await Printed(reader, $"/api/reports/{report}/printed", new { format = "docx" })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "nope" })).StatusCode);
+
+        var rows = (await Db.Query<(string Action, string ObjectType, string ObjectId, Guid ActorId, string Details)>("""
+            select action, object_type, object_id, actor_id, details::text from core.audit_log
+            where action in ('report.printed', 'dashboard.printed') and actor_id = any(@people) order by id
+            """, new { people = new[] { S.TehranReader, viewOnly, noDataExport } })).ToList();
+        Assert.Equal(6, rows.Count); // the allowed ones only
+        Assert.Equal(("report.printed", "report", report, S.TehranReader), (rows[0].Action, rows[0].ObjectType, rows[0].ObjectId, rows[0].ActorId));
+        Assert.Contains("\"print\"", rows[0].Details);
+        Assert.Equal(("report.printed", "dataset", ReportSeed.Dataset), (rows[1].Action, rows[1].ObjectType, rows[1].ObjectId));
+        Assert.Contains("پرسش من", rows[1].Details);
+        Assert.Contains("\"png\"", rows[1].Details);
+        Assert.Equal(("dashboard.printed", "dashboard", dashboard), (rows[2].Action, rows[2].ObjectType, rows[2].ObjectId));
+        Assert.Contains("w1", rows[3].Details);
+        Assert.Equal(noDataExport, rows[4].ActorId);
+        Assert.Equal(("dashboard.printed", noDataExport), (rows[5].Action, rows[5].ActorId));
+        Assert.Contains("\"png\"", rows[5].Details);
+        Assert.DoesNotContain("w1", rows[5].Details);
     }
 
     private async Task GenerateInsights()

@@ -1,12 +1,15 @@
 // ECharts options for report results. Right-to-left (category axes start at the right, value axes on the right,
 // legends with the swatch after the text), Persian digits everywhere, the validated categorical palette in fixed
-// order (never cycled: extra categories fold into «سایر»), one value axis per chart (measures of another format are
-// shown one at a time), thin marks with a surface gap, selective labels.
+// order (never cycled: extra categories fold into «سایر»), a value axis per unit (a bar, line or area chart of one
+// grouping draws two units on two axes, each measure as bars or a line; other charts show one unit at a time), thin
+// marks with a surface gap, selective labels.
 import type { EChartsOption } from "echarts";
 import { toGregorian, toJalaali, MONTHS } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
 import type { QueryResult, ResultColumn, Row } from "../api";
+import type { Goal, SeriesSetting } from "../api";
 import { cellLabel, dims as dimsOf, fmt, fmtCompact, measures as measuresOf, num } from "../format";
+import { gaugeBands, gaugeScale, goalStatus, type GoalStatus } from "./goals";
 
 export const FONT = "Vazirmatn, Tahoma, sans-serif";
 /** Categorical slots (validated: adjacent CVD ΔE ≥ 11.8, normal-vision ≥ 20.5 on white). */
@@ -16,6 +19,8 @@ export const SEQ = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#175
 /** Ordinal steps (funnel stages): the lightest still clears 2:1 on white. */
 export const ORDINAL = ["#0e3d7e", "#0f4a96", "#1757ac", "#1b64be", "#2370cd", "#257de0", "#338ced", "#519ced", "#6aabf1", "#84b9f3"];
 export const STATUS = { good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d" };
+/** Status colours behind text (table cells) and on a gauge's track: light enough for dark text. */
+export const STATUS_SOFT: Record<GoalStatus, string> = { good: "#d4f2d9", warning: "#fdebb3", critical: "#f8cfcf" };
 export const TEXT = "#1f2937";
 export const TEXT2 = "#6b7280";
 export const GRID = "#e9ecf1";
@@ -31,11 +36,17 @@ export const CONTAIN_LABELS = { outerBoundsMode: "same", outerBoundsContain: "ax
 
 export interface ChartSettings {
   stacked?: boolean;
-  /** measure column to draw (others of a different format would need a second axis) */
+  /** the one measure column to draw */
   measure?: string;
+  /** per measure column: target, red line, gauge scale, cell rules (the saved Visual's) */
+  goals?: Record<string, Goal>;
+  /** per measure column of a bar, line or area chart of one grouping: its mark and value axis (the saved Visual's) */
+  series?: Record<string, SeriesSetting>;
 }
 
 const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
+/** Data in a tooltip: ECharts shows a formatter's text as HTML, and labels are what people typed into forms. */
+const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const pad = (n: number) => String(n).padStart(2, "0");
 const CONTINUOUS = ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"];
 
@@ -75,7 +86,7 @@ function base(): EChartsOption {
 const legend = (show: boolean): EChartsOption["legend"] =>
   show ? { type: "scroll", top: 0, right: 0, align: "right", itemWidth: 12, itemHeight: 8, itemGap: 14, textStyle: { color: TEXT2, fontFamily: FONT } } : { show: false };
 
-/** Measures drawn together: the chosen one, or the first and those sharing its format (one axis only). */
+/** Measures drawn together on one axis: the chosen one, or the first and those of its unit. */
 export function chartMeasures(result: QueryResult, measure?: string): ResultColumn[] {
   const ms = measuresOf(result.columns).filter((m) => m.type !== "date");
   if (measure) {
@@ -83,7 +94,78 @@ export function chartMeasures(result: QueryResult, measure?: string): ResultColu
     if (m) return [m];
   }
   if (ms.length === 0) return [];
-  return ms.filter((m) => (m.format ?? "") === (ms[0].format ?? "") && (m.unit ?? "") === (ms[0].unit ?? ""));
+  return ms.filter((m) => unitOf(m) === unitOf(ms[0]));
+}
+
+/** What an axis's labels read: a measure's format and unit. */
+export const unitOf = (m: ResultColumn) => `${m.format ?? ""}\u001f${m.unit ?? ""}`;
+
+export type Side = "right" | "left";
+const SIDES: Side[] = ["right", "left"];
+/** A measure as a bar, line or area chart draws it: its mark and its value axis. */
+export interface PlannedSeries {
+  measure: ResultColumn;
+  type: "bar" | "line";
+  axis: Side;
+}
+
+/** Whether the chart draws each measure as its own bars or line on up to two value axes: a bar, line or area chart of one
+ * grouping, neither stacked nor showing a single measure. */
+export function combines(result: QueryResult, type: string, s: ChartSettings = {}): boolean {
+  return (type === "bar" || type === "line" || type === "area") && dimsOf(result.columns).length === 1 && !s.stacked && !s.measure;
+}
+
+/**
+ * The measures a bar, line or area chart draws, each with its mark and value axis. A chart that does not combine them
+ * draws the chosen measure, or the first and those of its unit, on the main axis. One that does draws them all on two
+ * axes, each axis holding one unit (its labels read right for every measure on it): first the measures whose axis the
+ * visual names (in column order, while that axis is free or holds their unit), then each of the others beside those of
+ * its unit, else on a free axis, the main one (right) first; a measure the visual hides, or of a third unit, is not drawn
+ * (were all hidden, none is). A measure's mark is the visual's, else the chart's own on the main axis and a line on the
+ * second.
+ */
+export function seriesPlan(result: QueryResult, type: string, s: ChartSettings = {}): PlannedSeries[] {
+  const mark: "bar" | "line" = type === "line" || type === "area" ? "line" : "bar";
+  if (!combines(result, type, s)) return chartMeasures(result, s.measure).map((m) => ({ measure: m, type: mark, axis: "right" }));
+  const all = measuresOf(result.columns).filter((m) => m.type !== "date");
+  const shown = all.filter((m) => !s.series?.[m.key]?.hidden);
+  const ms = shown.length ? shown : all;
+  const held = new Map<Side, string>();
+  const side = new Map<string, Side>();
+  const put = (m: ResultColumn, at: Side) => {
+    held.set(at, unitOf(m));
+    side.set(m.key, at);
+  };
+  for (const m of ms) {
+    const at = s.series?.[m.key]?.axis;
+    if (at && SIDES.includes(at) && (held.get(at) ?? unitOf(m)) === unitOf(m)) put(m, at);
+  }
+  for (const m of ms) {
+    if (side.has(m.key)) continue;
+    const at = SIDES.find((x) => held.get(x) === unitOf(m)) ?? SIDES.find((x) => !held.has(x));
+    if (at) put(m, at);
+  }
+  return ms.filter((m) => side.has(m.key)).map((m) => {
+    const axis = side.get(m.key)!;
+    const asked = s.series?.[m.key]?.type;
+    return { measure: m, axis, type: asked === "bar" || asked === "line" ? asked : axis === "right" ? mark : "line" };
+  });
+}
+
+/** The visual's series after one measure's change: every measure drawn keeps its mark and axis as drawn (moving one moves
+ * no other), hidden ones stay hidden, and the change applies to that measure — given a mark or an axis, it is shown. */
+export function changeSeries(result: QueryResult, type: string, s: ChartSettings, key: string, change: SeriesSetting): Record<string, SeriesSetting> {
+  const next: Record<string, SeriesSetting> = {};
+  for (const [k, v] of Object.entries(s.series ?? {})) if (v.hidden) next[k] = { hidden: true };
+  for (const p of seriesPlan(result, type, s)) next[p.measure.key] = { type: p.type, axis: p.axis };
+  const { hidden: _, ...was } = next[key] ?? {};
+  next[key] = change.hidden ? { ...was, hidden: true } : { ...was, ...change };
+  return next;
+}
+
+/** Whether a measure may go to that axis: it holds no other unit (a measure of another unit drawn on it). */
+export function axisFree(plan: PlannedSeries[], side: Side, m: ResultColumn): boolean {
+  return !plan.some((p) => p.axis === side && p.measure.key !== m.key && unitOf(p.measure) !== unitOf(m));
 }
 
 /** Groups beyond the eighth slot fold into «سایر» (largest first). */
@@ -114,10 +196,13 @@ const categoryAxis = (data: string[], extra: Record<string, any> = {}) => ({
 });
 
 // ---------------------------------------------------------------------------------------------- bar / line
+/** Bars and lines along the first grouping: a second grouping as series (one measure), else every measure the plan draws
+ * (`seriesPlan`), against a second value axis on the left when they are of two units. */
 function cartesian(result: QueryResult, type: string, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
-  const ms = chartMeasures(result, s.measure);
-  if (ds.length === 0 || ms.length === 0) return null;
+  const plan = seriesPlan(result, type, s);
+  if (ds.length === 0 || plan.length === 0) return null;
+  const ms = plan.map((p) => p.measure);
   const rows = result.rows;
   const horizontal = type === "hbar";
   const isLine = type === "line" || type === "area";
@@ -125,6 +210,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   const fmtKey = ms[0].format;
   const unit = ms[0].unit;
   let categories: string[];
+  // each with its mark, axis and measure (its own format in labels and the tooltip)
   let series: any[];
   const axisKeys = uniq(rows.map((r) => String(r[ds[0].key] ?? "")));
   const running = currentBucketKey(ds[0].bucket);
@@ -150,20 +236,28 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
       name,
       data: categories.map((c) => cell.get(c + "\u001f" + name) ?? (isLine ? null : 0)),
       itemStyle: name === OTHER ? { color: MUTED } : { color: SERIES[i] },
+      mark: plan[0].type, axis: plan[0].axis, measure: m,
     }));
   } else {
     const d0 = ds[0];
     categories = rows.map((r) => cellLabel(r, d0.key));
-    series = ms.map((m, i) => ({
-      name: m.label,
-      data: rows.map((r) => (r.isOther ? { value: num(r[m.key]), itemStyle: { color: MUTED } } : num(r[m.key]))),
+    series = plan.map((p, i) => ({
+      name: p.measure.label,
+      data: rows.map((r) => (r.isOther ? { value: num(r[p.measure.key]), itemStyle: { color: MUTED } } : num(r[p.measure.key]))),
       itemStyle: { color: SERIES[i] },
+      mark: p.type, axis: p.axis, measure: p.measure,
     }));
     const prevKey = ms[0].key + "Prev";
     if (result.comparePeriod && rows.some((r) => r[prevKey] !== undefined)) {
-      series.push({ name: `${ms[0].label} (${result.comparePeriod.label})`, data: rows.map((r) => num(r[prevKey])), itemStyle: { color: MUTED }, prev: true });
+      series.push({
+        name: `${ms[0].label} (${result.comparePeriod.label})`, data: rows.map((r) => num(r[prevKey])), itemStyle: { color: MUTED },
+        mark: plan[0].type, axis: plan[0].axis, measure: ms[0],
+      });
     }
   }
+  const sides = uniq(series.map((x) => x.axis)) as Side[];
+  const dual = !horizontal && sides.length === 2;
+  const bars = series.some((x) => x.mark === "bar");
   const single = series.length === 1;
   const fewBars = categories.length <= 15;
   // the running period (this month so far) is drawn lighter / hollow: it is not comparable yet
@@ -177,8 +271,17 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
       })),
     }));
   series = series.map((x) => {
-    const common = { name: x.name, data: x.data, itemStyle: x.itemStyle, emphasis: { focus: "series" as const } };
-    if (isLine) {
+    const m: ResultColumn = x.measure;
+    const common = {
+      name: x.name,
+      data: x.data,
+      itemStyle: x.itemStyle,
+      emphasis: { focus: "series" as const },
+      yAxisIndex: dual && x.axis === "left" ? 1 : undefined,
+      // every value in its own measure's format, whichever axis it is against
+      tooltip: { valueFormatter: (v: any) => fmt(v, m.format, m.unit) },
+    };
+    if (x.mark === "line") {
       return {
         ...common,
         type: "line",
@@ -190,7 +293,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
         lineStyle: { width: 2, color: x.itemStyle?.color, type: "solid" as const },
         itemStyle: { ...x.itemStyle, borderColor: SURFACE, borderWidth: 2 },
         areaStyle: type === "area" || stacked ? { opacity: 0.1 } : undefined,
-        endLabel: single && categories.length > 1 ? { show: true, color: TEXT, fontFamily: FONT, formatter: (p: any) => fmtCompact(p.value, fmtKey) } : undefined,
+        endLabel: single && categories.length > 1 ? { show: true, color: TEXT, fontFamily: FONT, formatter: (p: any) => fmtCompact(p.value, m.format) } : undefined,
       };
     }
     return {
@@ -203,7 +306,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
         ? { ...x.itemStyle, borderColor: SURFACE, borderWidth: 1 }
         : { ...x.itemStyle, borderRadius: horizontal ? [4, 0, 0, 4] : [4, 4, 0, 0] },
       label: single && fewBars && !stacked
-        ? { show: true, position: horizontal ? "left" : "top", color: TEXT2, fontFamily: FONT, fontSize: 11, formatter: (p: any) => fmtCompact(p.value, fmtKey) }
+        ? { show: true, position: horizontal ? "left" : "top", color: TEXT2, fontFamily: FONT, fontSize: 11, formatter: (p: any) => fmtCompact(p.value, m.format) }
         : undefined,
     };
   });
@@ -211,15 +314,20 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   const cat = categoryAxis(categories, horizontal
     ? { inverse: true, position: "right" }
     : { inverse: true, axisLabel: { color: TEXT2, fontFamily: FONT, hideOverlap: true, rotate: !horizontal && categories.length > 8 && longLabels ? 35 : 0 } });
-  const val = valueAxis(fmtKey, horizontal ? { inverse: true } : { position: "right" });
+  // an axis of its side's unit; of two, the second's ticks at the first's lines (its own lines not drawn), and the legend
+  // names the measures against it — names above the axes would run into each other on a narrow card
+  const axisOf = (side: Side) =>
+    valueAxis(plan.find((p) => p.axis === side)!.measure.format, { position: side, ...(dual && side === "left" ? { alignTicks: true, splitLine: { show: false } } : {}) });
+  const val = horizontal ? valueAxis(fmtKey, { inverse: true }) : dual ? SIDES.map(axisOf) : axisOf(sides[0]);
+  const second = new Set(series.filter((x) => x.yAxisIndex === 1).map((x) => x.name as string));
   return {
     ...base(),
-    legend: legend(series.length > 1),
+    legend: series.length > 1 ? { ...(legend(true) as object), formatter: (name: string) => (second.has(name) ? `${name} (محور چپ)` : name) } : legend(false),
     grid: { left: 12, right: 12, top: series.length > 1 ? 40 : 24, bottom: 8, ...CONTAIN_LABELS },
     tooltip: {
       ...(base().tooltip as object),
       trigger: "axis",
-      axisPointer: { type: isLine ? "line" : "shadow", lineStyle: { color: MUTED } },
+      axisPointer: { type: bars ? "shadow" : "line", lineStyle: { color: MUTED } },
       valueFormatter: (v: any) => fmt(v, fmtKey, unit),
     },
     xAxis: horizontal ? val : cat,
@@ -241,7 +349,7 @@ function pie(result: QueryResult, donut: boolean, s: ChartSettings): EChartsOpti
     tooltip: {
       ...(base().tooltip as object),
       trigger: "item",
-      formatter: (p: any) => `${p.marker} ${p.name}: ${fmt(p.value, m.format, m.unit)} (${faNum(round(p.percent))}٪)`,
+      formatter: (p: any) => `${p.marker} ${esc(p.name)}: ${fmt(p.value, m.format, m.unit)} (${faNum(round(p.percent))}٪)`,
     },
     series: [{
       type: "pie",
@@ -256,24 +364,59 @@ function pie(result: QueryResult, donut: boolean, s: ChartSettings): EChartsOpti
   } as EChartsOption;
 }
 
+/** A funnel draws every stage, each in its own colour: no more than this many (the server's ChartAdvisor.MaxFunnelStages). */
+export const MAX_FUNNEL_STAGES = ORDINAL.length;
+
+/** The rows of a funnel in its stages' order — the server's (a select's options, process steps by when they come in their
+ * cases), else as listed —, or null when it cannot draw them all: fewer than two or more than ten, or the top groups of a
+ * cut list. Never by size: a later step with more items (rework) must not jump ahead. */
+export function funnelRows(result: QueryResult): Row[] | null {
+  const d0 = dimsOf(result.columns)[0];
+  const rows = result.rows.filter((r) => !r.isOther);
+  if (!d0 || result.truncated || rows.length < 2 || rows.length > MAX_FUNNEL_STAGES) return null;
+  const order = new Map((result.stages ?? []).map((v, i) => [v, i]));
+  const rank = (r: Row) => order.get(String(r[d0.key])) ?? Number.MAX_SAFE_INTEGER;
+  return rows.map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).map((x) => x.r);
+}
+
+/** Stages top to bottom in their order, each as wide as its value, with the conversion from the first stage (label) and
+ * from the first and the previous one (tooltip). */
 function funnel(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const d0 = dimsOf(result.columns)[0];
   const m = chartMeasures(result, s.measure)[0];
-  if (!d0 || !m) return null;
-  const items = result.rows.map((r) => ({ name: cellLabel(r, d0.key), value: num(r[m.key]) ?? 0 })).sort((a, b) => b.value - a.value).slice(0, ORDINAL.length);
+  const rows = funnelRows(result);
+  if (!d0 || !m || !rows) return null;
+  const items = rows.map((r) => ({ name: cellLabel(r, d0.key), value: Math.max(0, num(r[m.key]) ?? 0) }));
+  const share = (i: number, of: number) => (items[of].value > 0 ? fmt(items[i].value / items[of].value, "percent") : "—");
   return {
     ...base(),
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${p.name}: ${fmt(p.value, m.format, m.unit)}` },
+    tooltip: {
+      ...(base().tooltip as object),
+      trigger: "item",
+      formatter: (p: any) => {
+        const i: number = p.dataIndex;
+        const head = `${esc(p.name)}: ${fmt(p.value, m.format, m.unit)}`;
+        if (!i) return head;
+        return `${head}<br/>نسبت به «${esc(items[0].name)}»: ${share(i, 0)}<br/>نسبت به «${esc(items[i - 1].name)}»: ${share(i, i - 1)}`;
+      },
+    },
     series: [{
       type: "funnel",
       left: "8%",
       right: "8%",
       top: 8,
       bottom: 8,
-      sort: "descending",
+      sort: "none",
+      // widths by value (ECharts' own scale ends at 100)
+      min: 0,
+      max: Math.max(1, ...items.map((it) => it.value)),
       gap: 2,
       minSize: "10%",
-      label: { position: "inside", fontFamily: FONT, formatter: (p: any) => `${p.name}  ${fmtCompact(p.value, m.format)}` },
+      label: {
+        position: "inside",
+        fontFamily: FONT,
+        formatter: (p: any) => `${p.name}  ${fmtCompact(p.value, m.format)}${p.dataIndex ? `  (${share(p.dataIndex, 0)})` : ""}`,
+      },
       itemStyle: { borderColor: SURFACE, borderWidth: 1 },
       data: items.map((it, i) => ({ ...it, itemStyle: { color: ORDINAL[i] }, label: { color: i < 7 ? "#ffffff" : TEXT } })),
     }],
@@ -304,7 +447,7 @@ function treemap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   }
   return {
     ...base(),
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${p.treePathInfo?.slice(1).map((x: any) => x.name).join(" / ") ?? p.name}: ${fmt(p.value, m.format, m.unit)}` },
+    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(p.treePathInfo?.slice(1).map((x: any) => x.name).join(" / ") ?? p.name)}: ${fmt(p.value, m.format, m.unit)}` },
     series: [{
       type: "treemap",
       roam: false,
@@ -335,7 +478,7 @@ function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   return {
     ...base(),
     grid: { left: 12, right: 12, top: 12, bottom: 56, ...CONTAIN_LABELS },
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${xs[p.value[0]]} · ${ys[p.value[1]]}: ${fmt(p.value[2], m.format, m.unit)}` },
+    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(xs[p.value[0]])} · ${esc(ys[p.value[1]])}: ${fmt(p.value[2], m.format, m.unit)}` },
     xAxis: categoryAxis(xs, { inverse: true, splitArea: { show: false } }),
     yAxis: categoryAxis(ys, { position: "right", splitArea: { show: false } }),
     visualMap: {
@@ -375,7 +518,7 @@ function sankey(result: QueryResult, s: ChartSettings): EChartsOption | null {
     .filter((l) => l.value > 0);
   return {
     ...base(),
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => (p.dataType === "edge" ? `${p.data.source} ← ${p.data.target}: ${fmt(p.data.value, m.format, m.unit)}` : p.name) },
+    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => (p.dataType === "edge" ? `${esc(p.data.source)} ← ${esc(p.data.target)}: ${fmt(p.data.value, m.format, m.unit)}` : esc(p.name)) },
     series: [{
       type: "sankey",
       left: 8,
@@ -429,59 +572,98 @@ function radar(result: QueryResult): EChartsOption | null {
   } as EChartsOption;
 }
 
-function scatter(result: QueryResult): EChartsOption | null {
+/** A bubble's diameter in pixels: its area grows with the value (the square root of its share of the largest), between
+ * BUBBLE_MIN and BUBBLE_MAX so that the smallest stays visible and the largest does not cover the rest; none below zero. */
+export const BUBBLE_MIN = 6;
+export const BUBBLE_MAX = 48;
+export function bubbleSize(value: number | null, largest: number): number {
+  if (value === null || !(value > 0) || !(largest > 0)) return BUBBLE_MIN;
+  return Math.max(BUBBLE_MIN, Math.min(BUBBLE_MAX, BUBBLE_MAX * Math.sqrt(value / largest)));
+}
+
+/** One point per group, the first two measures on the axes. A bubble chart takes the third as the point's size and colours
+ * its groups (of more than eight the seven largest, the rest grey as «سایر»), the largest drawn first so that none hides a
+ * smaller one. The tooltip gives every value in its own format. */
+function scatter(result: QueryResult, bubble: boolean): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns).filter((m) => m.type !== "date");
-  if (ms.length < 2) return null;
-  const [mx, my] = ms;
-  const data = result.rows.filter((r) => !r.isOther).map((r) => ({ name: ds[0] ? cellLabel(r, ds[0].key) : "", value: [num(r[mx.key]), num(r[my.key])] }));
+  if (ms.length < (bubble ? 3 : 2)) return null;
+  const shown = ms.slice(0, bubble ? 3 : 2);
+  const [mx, my, mz] = shown;
+  const points = result.rows.filter((r) => !r.isOther).map((r) => ({ name: ds[0] ? cellLabel(r, ds[0].key) : "", value: shown.map((m) => num(r[m.key])) }));
+  const mark = { borderColor: SURFACE, borderWidth: 2, opacity: 0.9 };
+  let series: any[];
+  if (!bubble) series = [{ type: "scatter", symbolSize: 10, data: points, itemStyle: { color: SERIES[0], ...mark } }];
+  else {
+    const largest = Math.max(0, ...points.map((p) => p.value[2] ?? 0));
+    const sized = points
+      .map((p) => ({ ...p, symbolSize: bubbleSize(p.value[2], largest) }))
+      .sort((a, b) => (b.value[2] ?? 0) - (a.value[2] ?? 0));
+    const bubbles = { ...mark, opacity: 0.8 };
+    if (!ds.length) series = [{ type: "scatter", data: sized, itemStyle: { color: SERIES[0], ...bubbles } }];
+    else {
+      const keep = sized.length > MAX_SLOTS ? MAX_SLOTS - 1 : sized.length;
+      series = sized.slice(0, keep).map((p, i) => ({ type: "scatter", name: p.name, data: [p], itemStyle: { color: SERIES[i], ...bubbles } }));
+      if (sized.length > keep) series.push({ type: "scatter", name: OTHER, data: sized.slice(keep), z: 1, itemStyle: { color: MUTED, ...bubbles } });
+    }
+    series = series.map((x) => ({ ...x, emphasis: { focus: "series" } }));
+  }
+  const axisName = { nameTextStyle: { color: TEXT2, fontFamily: FONT } };
+  const many = series.length > 1;
   return {
     ...base(),
-    grid: { left: 16, right: 16, top: 24, bottom: 36, ...CONTAIN_LABELS },
+    legend: legend(many),
+    // the value axis's name stands above it: under the legend, not on it
+    grid: { left: 16, right: 16, top: many ? 56 : 24, bottom: bubble ? 56 : 36, ...CONTAIN_LABELS },
     tooltip: {
       ...(base().tooltip as object),
       trigger: "item",
-      formatter: (p: any) => `${p.name ? p.name + "<br/>" : ""}${mx.label}: ${fmt(p.value[0], mx.format, mx.unit)}<br/>${my.label}: ${fmt(p.value[1], my.format, my.unit)}`,
+      formatter: (p: any) => (p.name ? esc(p.name) + "<br/>" : "") + shown.map((m, i) => `${esc(m.label)}: ${fmt(p.value[i], m.format, m.unit)}`).join("<br/>"),
     },
-    xAxis: valueAxis(mx.format, { name: mx.label, nameLocation: "middle", nameGap: 30, nameTextStyle: { color: TEXT2, fontFamily: FONT } }),
-    yAxis: valueAxis(my.format, { name: my.label, nameTextStyle: { color: TEXT2, fontFamily: FONT } }),
-    series: [{ type: "scatter", symbolSize: 10, data, itemStyle: { color: SERIES[0], borderColor: SURFACE, borderWidth: 2, opacity: 0.9 } }],
+    xAxis: valueAxis(mx.format, { name: mx.label, nameLocation: "middle", nameGap: 30, ...axisName }),
+    yAxis: valueAxis(my.format, { name: my.label, ...axisName }),
+    // what a bubble's size stands for, on a printed chart too
+    graphic: bubble ? [{ type: "text", right: 16, bottom: 0, style: { text: `اندازهٔ حباب: ${mz.label}`, fill: TEXT2, fontFamily: FONT, fontSize: 12 } }] : undefined,
+    series,
   } as EChartsOption;
 }
 
+/** One value on an arc: on the goal's scale with its red, amber and green track, a mark at the target, the bar in the colour of
+ * where the value stands; without a goal, from zero to a round number above the value (a ratio's to 100%). */
 function gauge(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const m = chartMeasures(result, s.measure)[0];
   if (!m) return null;
   const row: Row | undefined = result.totals ?? result.rows[0];
   const v = num(row?.[m.key]) ?? 0;
-  const percent = m.format === "percent";
-  const max = percent ? 1 : niceCeil(v * 1.25);
-  return {
-    ...base(),
-    series: [{
-      type: "gauge",
-      min: 0,
-      max,
-      startAngle: 210,
-      endAngle: -30,
-      progress: { show: true, width: 14, roundCap: true, itemStyle: { color: SERIES[0] } },
-      axisLine: { roundCap: true, lineStyle: { width: 14, color: [[1, "#e3edf9"]] } },
-      pointer: { show: false },
-      axisTick: { show: false },
-      splitLine: { show: false },
-      axisLabel: { show: false },
-      anchor: { show: false },
-      title: { show: true, offsetCenter: [0, "38%"], color: TEXT2, fontFamily: FONT, fontSize: 13 },
-      detail: { offsetCenter: [0, "0%"], color: TEXT, fontFamily: FONT, fontSize: 26, fontWeight: 600, formatter: (x: number) => fmtCompact(x, m.format) },
-      data: [{ value: v, name: m.label }],
-    }],
-  } as EChartsOption;
-}
-
-function niceCeil(v: number): number {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  return Math.ceil(v / p) * p;
+  const goal = s.goals?.[m.key];
+  const { min, max } = gaugeScale(v, goal, m.format === "percent");
+  const bands = gaugeBands(goal, min, max);
+  const status = goalStatus(v, goal);
+  const arc = { type: "gauge" as const, min, max, startAngle: 210, endAngle: -30, axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false }, anchor: { show: false } };
+  const target = goal?.target ?? null;
+  const series: any[] = [{
+    ...arc,
+    progress: { show: true, width: bands ? 8 : 14, roundCap: !bands, itemStyle: { color: status ? STATUS[status] : SERIES[0] } },
+    axisLine: { roundCap: !bands, lineStyle: { width: 14, color: bands ? bands.map(([at, st]) => [at, STATUS_SOFT[st]]) : [[1, "#e3edf9"]] } },
+    pointer: { show: false },
+    title: { show: true, offsetCenter: [0, "38%"], color: TEXT2, fontFamily: FONT, fontSize: 13 },
+    detail: { offsetCenter: [0, "0%"], color: TEXT, fontFamily: FONT, fontSize: 26, fontWeight: 600, formatter: (x: number) => fmtCompact(x, m.format) },
+    data: [{ value: v, name: target === null ? m.label : `${m.label} · هدف ${fmtCompact(target, m.format)}` }],
+  }];
+  // the target: a mark across the track that stays where it is
+  if (target !== null)
+    series.push({
+      ...arc,
+      z: 3,
+      axisLine: { show: false },
+      progress: { show: false },
+      pointer: { show: true, icon: "rect", width: 3, length: "22%", offsetCenter: [0, "-80%"], itemStyle: { color: TEXT } },
+      title: { show: false },
+      detail: { show: false },
+      silent: true,
+      data: [{ value: Math.min(max, Math.max(min, target)), name: "هدف" }],
+    });
+  return { ...base(), series } as EChartsOption;
 }
 
 // ---------------------------------------------------------------------------------------------- Jalali calendar heatmap
@@ -592,7 +774,9 @@ export function buildOption(result: QueryResult, type: string, s: ChartSettings 
     case "radar":
       return radar(result);
     case "scatter":
-      return scatter(result);
+      return scatter(result, false);
+    case "bubble":
+      return scatter(result, true);
     case "gauge":
       return gauge(result, s);
     case "calendar":
@@ -606,6 +790,8 @@ export function buildOption(result: QueryResult, type: string, s: ChartSettings 
 export function fittingTypes(result: QueryResult): string[] {
   const nd = dimsOf(result.columns).length;
   const nm = measuresOf(result.columns).length;
+  // points take their place from numbers: a date measure (the latest date of a group) is no axis of them
+  const numeric = measuresOf(result.columns).filter((m) => m.type !== "date").length;
   const first = dimsOf(result.columns)[0];
   const ok: Record<string, boolean> = {
     table: true,
@@ -619,13 +805,14 @@ export function fittingTypes(result: QueryResult): string[] {
     stacked: nm >= 1 && (nd === 2 || (nd === 1 && nm >= 2)),
     pie: nd === 1 && nm >= 1,
     donut: nd === 1 && nm >= 1,
-    funnel: nd === 1 && nm >= 1,
+    funnel: nd === 1 && nm >= 1 && funnelRows(result) !== null,
     treemap: (nd === 1 || nd === 2) && nm >= 1,
-    scatter: nm >= 2 && nd <= 1,
+    scatter: numeric >= 2 && nd <= 1,
+    bubble: numeric >= 3 && nd <= 1,
     heatmap: nd === 2 && nm >= 1,
     calendar: nd === 1 && nm >= 1 && first?.bucket === "day",
     sankey: nd === 2 && nm >= 1,
-    radar: nm >= 1 && ((nd === 1 && nm >= 3) || nd === 2),
+    radar: numeric >= 1 && ((nd === 1 && numeric >= 3) || nd === 2),
   };
   return Object.keys(ok).filter((k) => ok[k]);
 }

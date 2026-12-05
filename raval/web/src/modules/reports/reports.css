@@ -4,12 +4,24 @@
 .rpt-kpi-label { color: rgba(0, 0, 0, 0.55); font-size: 13px; }
 .rpt-kpi-value { font-size: 26px; font-weight: 600; color: #1f2937; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rpt-kpi-delta { font-size: 12px; color: #374151; }
+.rpt-kpi-goal { font-size: 12px; color: #374151; }
+/* where a value stands against its goal (text stays dark on the light status colours) */
+.rpt-kpi-good { background: #f1fbf3; }
+.rpt-kpi-warning { background: #fffaeb; }
+.rpt-kpi-critical { background: #fdf2f2; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-good { background: #d4f2d9; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-warning { background: #fdebb3; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-critical { background: #f8cfcf; }
 
 .rpt-narrative { background: #f8fafc; border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 14px; line-height: 2; }
 .rpt-narrative ul { margin: 0; padding-inline-start: 18px; }
 .rpt-understood { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .rpt-ask textarea { font-size: 15px; }
 .rpt-chart-card .ant-card-body { padding: 12px 16px; }
+/* «سری‌ها»: a measure per row, its mark and its axis */
+.rpt-series { display: flex; flex-direction: column; gap: 8px; }
+.rpt-series-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rpt-series-label { width: 140px; }
 .rpt-example { cursor: pointer; }
 
 /* dashboards */
@@ -36,7 +48,19 @@
 .rpt-variant-step { display: inline-flex; align-items: center; gap: 4px; }
 .rpt-risk-breached { color: #dc3c3d; }
 
+/* a report or widget whose data may not leave the screen («خروجی و چاپ») prints as this notice only */
+.rpt-print-refused { display: none; margin: 12px 0; padding: 16px; border: 1px dashed #9ca3af; border-radius: 8px; color: #374151; text-align: center; }
+/* a dashboard's title and period on paper and in its image (on screen its page header shows them) */
+.rpt-print-title { display: none; margin-bottom: 12px; }
+.rpt-print-title h2 { margin: 0 0 4px; font-size: 20px; }
+
+/* the image of a card or a dashboard (charts/snapshot.ts) shows what its print shows */
+.rpt-snapshot .no-print, .rpt-snapshot .rpt-no-export, .rpt-snapshot .ant-tabs-nav, .rpt-snapshot .ant-pagination { display: none !important; }
+.rpt-snapshot .rpt-print-refused, .rpt-snapshot .rpt-print-title { display: block; }
+
 @media print {
+  .rpt-no-export { display: none !important; }
+  .rpt-print-refused, .rpt-print-title { display: block; }
   .rpt-infographic { border: 0; }
   .rpt-widget { break-inside: avoid; page-break-inside: avoid; }
   .ant-card { break-inside: avoid; }

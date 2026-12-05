@@ -1,3 +1,4 @@
+using Raval.Core.Persian;
 using Raval.Modules.Reports;
 
 namespace Raval.Modules.Analytics;
@@ -181,6 +182,12 @@ public sealed record AnomalyPoint(string Metric, DateTime Day, double Value, dou
 /// eight weeks (or the previous 28 days when there is too little history), robust z = 0.6745·(x − median)/MAD; |z| ≥ 3.5
 /// is unusual, ≥ 6 critical. A count must also be improbable for a Poisson count at the baseline's rate (p &lt; 0.001,
 /// critical p &lt; 10⁻⁶): on a quiet process a day with one to three cases is chance, whatever the robust z of a few zeros says.
+/// <para>
+/// By the business calendar (<see cref="BusinessCalendar"/>), an official holiday is neither an unusual day nor a day to
+/// compare with: its weekday's work did not happen. Nor is the first working day after a holiday that fell on a working
+/// weekday a day to compare with — it takes in the work the holiday held back, so only a drop is unusual there. With too
+/// little history, a working day is compared with the working days before it and a day off with the days off.
+/// </para>
 /// </summary>
 public static class AnomalyDetector
 {
@@ -189,18 +196,30 @@ public static class AnomalyDetector
     /// <summary>The least daily rate a baseline is read as (eight quiet weeks do not prove that a day never has a case).</summary>
     private const double MinRate = 0.5;
 
-    public static List<AnomalyPoint> Scan(string metric, IReadOnlyList<(DateTime Day, double Value)> series, int lastDays)
+    /// <param name="series">daily counts, a point a day (its start: Tehran midnight), oldest first</param>
+    /// <param name="lastDays">how many of the last days to check</param>
+    /// <param name="calendar">the working weekdays and official holidays; without it every day is a working day</param>
+    public static List<AnomalyPoint> Scan(string metric, IReadOnlyList<(DateTime Day, double Value)> series, int lastDays, BusinessCalendar? calendar = null)
     {
+        var kinds = series.Select(p => calendar is null ? DayKind.Working : KindOf(calendar, Jalali.ToTehran(p.Day).Date)).ToList();
+        bool Typical(int k) => kinds[k] is DayKind.Working or DayKind.Off;
+        static bool Working(DayKind kind) => kind is DayKind.Working or DayKind.AfterHoliday;
         var result = new List<AnomalyPoint>();
         for (var i = Math.Max(0, series.Count - lastDays); i < series.Count; i++)
         {
+            if (kinds[i] == DayKind.Holiday) continue;
             var (day, value) = series[i];
             var sameWeekday = new List<double>();
-            for (var k = i - 7; k >= 0 && sameWeekday.Count < 8; k -= 7) sameWeekday.Add(series[k].Value);
-            var baseline = sameWeekday.Count >= 4 ? sameWeekday : series.Skip(Math.Max(0, i - 28)).Take(i - Math.Max(0, i - 28)).Select(x => x.Value).ToList();
+            for (var k = i - 7; k >= 0 && sameWeekday.Count < 8; k -= 7)
+                if (Typical(k)) sameWeekday.Add(series[k].Value);
+            var first = Math.Max(0, i - 28);
+            var baseline = sameWeekday.Count >= 4 ? sameWeekday
+                : Enumerable.Range(first, i - first).Where(k => Typical(k) && Working(kinds[k]) == Working(kinds[i])).Select(k => series[k].Value).ToList();
             if (baseline.Count < 7 && sameWeekday.Count < 4) continue;
             var z = Stats.RobustZ(value, baseline);
             if (Math.Abs(z) < Threshold) continue;
+            // the first working day after a holiday takes in the work the holiday held back
+            if (kinds[i] == DayKind.AfterHoliday && z > 0) continue;
             var rate = Math.Max(MinRate, Math.Max(baseline.Average(), Stats.Median(baseline)));
             var p = Stats.PoissonTail((int)Math.Round(value), rate, upper: z > 0);
             if (p >= Unusual) continue;
@@ -208,5 +227,18 @@ public static class AnomalyDetector
                 z > 0 ? "up" : "down", Math.Abs(z) >= 6 && p < Rare ? "critical" : "warning"));
         }
         return result;
+    }
+
+    private enum DayKind { Working, Off, Holiday, AfterHoliday }
+
+    /// <summary>A Tehran date by the calendar: an official holiday, a day off (the weekend), the first working day after a
+    /// holiday that fell on a working weekday, or another working day.</summary>
+    private static DayKind KindOf(BusinessCalendar calendar, DateTime local)
+    {
+        if (calendar.IsHoliday(local)) return DayKind.Holiday;
+        if (!calendar.IsWorkDay(local)) return DayKind.Off;
+        for (var (d, guard) = (local.AddDays(-1), 0); !calendar.IsWorkDay(d) && guard < 60; d = d.AddDays(-1), guard++)
+            if (calendar.IsHoliday(d) && calendar.IsWorkWeekday(d)) return DayKind.AfterHoliday;
+        return DayKind.Working;
     }
 }

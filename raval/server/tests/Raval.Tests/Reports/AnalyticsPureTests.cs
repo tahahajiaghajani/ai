@@ -163,6 +163,44 @@ public class AnalyticsPureTests
         Assert.Equal((series[90].Day, "up"), (burst.Day, burst.Direction));
     }
 
+    [Fact]
+    public void HolidaysAreNoUnusualDays()
+    {
+        // a busy process: about forty cases a working day (Saturday to Wednesday), six on Thursday, none on Friday
+        var start = Jalali.ToUtc(1405, 6, 1); // a Sunday
+        var holiday = Jalali.ToUtc(1405, 8, 4); // a Monday
+        var calendar = new BusinessCalendar([0, 1, 2, 3, 4], new TimeSpan(7, 30, 0), new TimeSpan(15, 30, 0), [DateOnly.FromDateTime(Jalali.ToTehran(holiday).Date)]);
+        static double Usual(DateTime day, int i) => (((int)Jalali.ToTehran(day).DayOfWeek + 1) % 7) switch { 5 => 6, 6 => 0, _ => 40 + i * 7 % 5 };
+        List<(DateTime Day, double Value)> Series(int days) => [.. Enumerable.Range(0, days).Select(i => (start.AddDays(i), Usual(start.AddDays(i), i)))];
+        var series = Series(70);
+        var h = series.FindIndex(p => p.Day == holiday);
+        Assert.Equal(64, h);
+        Assert.Empty(AnomalyDetector.Scan("cases", series, 14, calendar));
+
+        // nothing on the holiday, and the next day twice the usual: without the calendar a critical drop and a rise
+        series[h] = (series[h].Day, 0);
+        series[h + 1] = (series[h + 1].Day, 2 * series[h + 1].Value);
+        var plain = AnomalyDetector.Scan("cases", series, 14);
+        Assert.Equal([(holiday, "down"), (series[h + 1].Day, "up")], plain.Select(a => (a.Day, a.Direction)));
+        Assert.Equal("critical", plain[0].Severity);
+        Assert.Empty(AnomalyDetector.Scan("cases", series, 14, calendar));
+
+        // a real drop still is one: on a working Monday, and on the day after the holiday
+        series[h - 7] = (series[h - 7].Day, 3);
+        series[h + 1] = (series[h + 1].Day, 3);
+        Assert.Equal([(series[h - 7].Day, "down"), (series[h + 1].Day, "down")], AnomalyDetector.Scan("cases", series, 14, calendar).Select(a => (a.Day, a.Direction)));
+
+        // with too little history to compare a day with its own weekday, a working day is compared with the working days
+        // before it and a day off with the days off: a young process's quiet Thursday and Friday were critical drops
+        var young = Series(27);
+        Assert.Equal((DayOfWeek.Thursday, DayOfWeek.Friday), (Jalali.ToTehran(young[25].Day).DayOfWeek, Jalali.ToTehran(young[26].Day).DayOfWeek));
+        Assert.Equal([(young[25].Day, "down"), (young[26].Day, "down")], AnomalyDetector.Scan("cases", young, 7).Select(a => (a.Day, a.Direction)));
+        Assert.Empty(AnomalyDetector.Scan("cases", young, 7, calendar));
+        young[23] = (young[23].Day, 5);
+        var drop = Assert.Single(AnomalyDetector.Scan("cases", young, 7, calendar));
+        Assert.Equal((young[23].Day, "down"), (drop.Day, drop.Direction));
+    }
+
     private static readonly Guid U1 = Guid.NewGuid(), U2 = Guid.NewGuid(), Unit1 = Guid.NewGuid(), Unit2 = Guid.NewGuid();
 
     private static (List<CaseInfo>, List<LogEvent>) KnownLog()

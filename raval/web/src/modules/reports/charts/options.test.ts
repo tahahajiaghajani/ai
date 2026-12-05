@@ -1,7 +1,10 @@
-// Chart options: axis labels stay inside the card. Run: npx vitest run src/modules/reports
+// Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals, bubbles their sizes,
+// two units their two value axes. Run: npx vitest run src/modules/reports
 import { describe, expect, it } from "vitest";
-import type { QueryResult } from "../api";
-import { buildOption, CONTAIN_LABELS } from "./options";
+import type { QueryResult, ResultColumn } from "../api";
+import {
+  axisFree, BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, changeSeries, CONTAIN_LABELS, fittingTypes, MUTED, SERIES, seriesPlan, STATUS, STATUS_SOFT,
+} from "./options";
 
 const months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر"];
 const monthly: QueryResult = {
@@ -21,5 +24,290 @@ describe("chart grids", () => {
     expect(o.xAxis.axisLabel.rotate).toBe(35);
     expect(o.grid).toMatchObject(CONTAIN_LABELS);
     expect(o.grid.containLabel).toBeUndefined();
+  });
+});
+
+// a loan's stages, listed by the server as most reports are (largest first): the rework step «اصلاح مدارک» (later, but
+// with more items than the approval) and the payment (fewer than the review) are out of the stages' order
+const stagesResult = (stages: string[] | null, n = 5): QueryResult => {
+  const all = [
+    { d0: "review", d0Label: "بررسی", m0: 120 },
+    { d0: "fix", d0Label: "اصلاح مدارک", m0: 90 },
+    { d0: "register", d0Label: "ثبت", m0: 150 },
+    { d0: "approve", d0Label: "تأیید", m0: 60 },
+    { d0: "pay", d0Label: "پرداخت", m0: 45 },
+  ];
+  const rows = Array.from({ length: n }, (_, i) => (i < all.length ? all[i] : { d0: `s${i}`, d0Label: `مرحلهٔ ${i}`, m0: 10 }));
+  return {
+    dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+    columns: [
+      { key: "d0", label: "مرحله", role: "dimension", type: "select", field: "stage", masked: false },
+      { key: "m0", label: "تعداد", role: "measure", type: "number", agg: "count", format: "integer", masked: false },
+    ],
+    rows, stages, truncated: false, cached: false, elapsedMs: 1, warnings: [],
+  };
+};
+
+describe("a funnel", () => {
+  it("keeps the stages' order, not the values' (a later step with more items does not jump ahead)", () => {
+    const o: any = buildOption(stagesResult(["register", "review", "approve", "fix", "pay"]), "funnel");
+    const s = o.series[0];
+    expect(s.sort).toBe("none");
+    expect(s.data.map((d: any) => d.name)).toEqual(["ثبت", "بررسی", "تأیید", "اصلاح مدارک", "پرداخت"]);
+    // widths by value: the largest stage is full width (ECharts' own max is 100)
+    expect(s.max).toBe(150);
+    expect(s.min).toBe(0);
+  });
+
+  it("without stages keeps the order the rows are listed in", () => {
+    const o: any = buildOption(stagesResult(null), "funnel");
+    expect(o.series[0].sort).toBe("none");
+    expect(o.series[0].data.map((d: any) => d.name)).toEqual(["بررسی", "اصلاح مدارک", "ثبت", "تأیید", "پرداخت"]);
+  });
+
+  it("shows the conversion from the first stage and from the one before it", () => {
+    const o: any = buildOption(stagesResult(["register", "review", "approve", "fix", "pay"]), "funnel");
+    const label = o.series[0].label.formatter;
+    const tip = o.tooltip.formatter;
+    const at = (i: number) => ({ name: o.series[0].data[i].name, value: o.series[0].data[i].value, dataIndex: i });
+    expect(label(at(0))).toBe("ثبت  ۱۵۰");
+    expect(label(at(2))).toBe("تأیید  ۶۰  (۴۰٪)");
+    expect(tip(at(0))).toBe("ثبت: ۱۵۰");
+    // approval: 60 of the 150 registered, 50% of the 120 reviewed
+    expect(tip(at(2))).toBe("تأیید: ۶۰<br/>نسبت به «ثبت»: ۴۰٪<br/>نسبت به «بررسی»: ۵۰٪");
+    // more than the stage before it (the rework step): over 100%, as it is
+    expect(tip(at(3))).toBe("اصلاح مدارک: ۹۰<br/>نسبت به «ثبت»: ۶۰٪<br/>نسبت به «تأیید»: ۱۵۰٪");
+  });
+
+  it("draws two to ten stages, and never the top groups of a cut list", () => {
+    expect(fittingTypes(stagesResult(null, 10))).toContain("funnel");
+    expect(buildOption(stagesResult(null, 10), "funnel")).not.toBeNull();
+    expect(fittingTypes(stagesResult(null, 11))).not.toContain("funnel");
+    expect(buildOption(stagesResult(null, 11), "funnel")).toBeNull();
+    expect(fittingTypes(stagesResult(null, 1))).not.toContain("funnel");
+    const cut = { ...stagesResult(null), truncated: true };
+    expect(fittingTypes(cut)).not.toContain("funnel");
+    expect(buildOption(cut, "funnel")).toBeNull();
+    // the other part-to-whole charts still take them (they fold the rest into «سایر»)
+    expect(fittingTypes(stagesResult(null, 11))).toContain("pie");
+  });
+});
+
+// SLA compliance this month: 92% against a 95% target, red below 90%
+const compliance = (v: number, format = "percent"): QueryResult => ({
+  dataset: "system:tasks", datasetLabel: "کارها", noun: "کار",
+  columns: [{ key: "m0", label: "انجام در مهلت", role: "measure", type: "number", agg: "avg", format, masked: false }],
+  rows: [{ m0: v }], totals: { m0: v }, truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+
+describe("a gauge", () => {
+  it("with a goal draws its red, amber and green track, the bar in the colour of where the value stands, and the target", () => {
+    const o: any = buildOption(compliance(0.92), "gauge", { goals: { m0: { target: 0.95, critical: 0.9 } } });
+    const [arc, mark] = o.series;
+    expect([arc.min, arc.max]).toEqual([0, 1]);
+    expect(arc.axisLine.lineStyle.color.map((c: [number, string]) => c[1])).toEqual([STATUS_SOFT.critical, STATUS_SOFT.warning, STATUS_SOFT.good]);
+    expect(arc.axisLine.lineStyle.color[0][0]).toBeCloseTo(0.9);
+    expect(arc.progress.itemStyle.color).toBe(STATUS.warning);
+    expect(arc.data[0]).toEqual({ value: 0.92, name: "انجام در مهلت · هدف ۹۵٪" });
+    // the target's mark: a pointer that stays at 95% whatever the value
+    expect(mark.pointer.show).toBe(true);
+    expect(mark.data[0].value).toBe(0.95);
+    expect([mark.min, mark.max]).toEqual([0, 1]);
+    expect(mark.silent).toBe(true);
+  });
+
+  it("is green once the target is met, and red past the red line", () => {
+    const at = (v: number) => (buildOption(compliance(v), "gauge", { goals: { m0: { target: 0.95, critical: 0.9 } } }) as any).series[0].progress.itemStyle.color;
+    expect(at(0.97)).toBe(STATUS.good);
+    expect(at(0.85)).toBe(STATUS.critical);
+  });
+
+  it("of a count stands on the goal's scale, not always four-fifths full", () => {
+    const loans = compliance(37, "integer");
+    const plain: any = buildOption(loans, "gauge");
+    expect(plain.series).toHaveLength(1);
+    expect([plain.series[0].min, plain.series[0].max]).toEqual([0, 50]);
+    const planned: any = buildOption(loans, "gauge", { goals: { m0: { target: 120, min: 0, max: 150 } } });
+    expect([planned.series[0].min, planned.series[0].max]).toEqual([0, 150]);
+    expect(planned.series[0].progress.itemStyle.color).toBe(STATUS.critical);
+    expect(planned.series[1].data[0].value).toBe(120);
+    // a target beyond the scale is marked at its end
+    const beyond: any = buildOption(loans, "gauge", { goals: { m0: { target: 400, max: 150 } } });
+    expect(beyond.series[1].data[0].value).toBe(150);
+  });
+
+  it("without a target keeps its single colour and draws no mark", () => {
+    const o: any = buildOption(compliance(0.92), "gauge", { goals: { m0: { min: 0.5, max: 1 } } });
+    expect(o.series).toHaveLength(1);
+    expect(o.series[0].min).toBe(0.5);
+    expect(o.series[0].axisLine.lineStyle.color).toEqual([[1, "#e3edf9"]]);
+    expect(o.series[0].data[0].name).toBe("انجام در مهلت");
+  });
+});
+
+// branches by their number of loans (x), approval rate (y) and the loans' total amount (size): 400, 100, 25, 0 and −5
+// million, then a few million each
+const AMOUNTS = [400, 100, 25, 0, -5];
+const branches = (n: number, third: "currency" | "date" = "currency"): QueryResult => ({
+  dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+  columns: [
+    { key: "d0", label: "شعبه", role: "dimension", type: "unit", field: "branch", masked: false },
+    { key: "m0", label: "تعداد", role: "measure", type: "number", agg: "count", format: "integer", masked: false },
+    { key: "m1", label: "نرخ تأیید", role: "measure", type: "number", agg: "avg", format: "percent", masked: false },
+    third === "date"
+      ? { key: "m2", label: "آخرین ثبت", role: "measure", type: "date", agg: "max", format: "date", masked: false }
+      : { key: "m2", label: "مجموع مبلغ", role: "measure", type: "number", agg: "sum", format: "currency", masked: false },
+  ],
+  rows: Array.from({ length: n }, (_, i) => ({
+    d0: `b${i}`, d0Label: `شعبهٔ ${i + 1}`, m0: 10 + i, m1: 0.5 + i / 100,
+    m2: third === "date" ? "1405-01-01" : (AMOUNTS[i] ?? 1 + (i % 3)) * 1e6,
+  })),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+
+describe("a bubble chart", () => {
+  it("draws the third measure as the bubble's area: its diameter by the square root, kept between the smallest and largest size", () => {
+    expect(bubbleSize(400, 400)).toBe(BUBBLE_MAX);
+    expect(bubbleSize(100, 400)).toBe(BUBBLE_MAX / 2);
+    expect(bubbleSize(25, 400)).toBe(BUBBLE_MAX / 4);
+    expect(bubbleSize(1, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(0, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(-5, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(null, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(3, 0)).toBe(BUBBLE_MIN);
+  });
+
+  it("puts the first two measures on the axes and colours each branch, the largest first", () => {
+    const o: any = buildOption(branches(5), "bubble");
+    expect(o.xAxis.name).toBe("تعداد");
+    expect(o.yAxis.name).toBe("نرخ تأیید");
+    expect(o.series.map((s: any) => s.name)).toEqual(["شعبهٔ 1", "شعبهٔ 2", "شعبهٔ 3", "شعبهٔ 4", "شعبهٔ 5"]);
+    expect(o.series.map((s: any) => s.itemStyle.color)).toEqual(SERIES.slice(0, 5));
+    expect(o.series.map((s: any) => s.data[0].symbolSize)).toEqual([BUBBLE_MAX, BUBBLE_MAX / 2, BUBBLE_MAX / 4, BUBBLE_MIN, BUBBLE_MIN]);
+    expect(o.series[1].data[0].value).toEqual([11, 0.51, 100e6]);
+    expect(o.legend.show).not.toBe(false);
+    // what the size stands for, on a printed chart too
+    expect(o.graphic[0].style.text).toBe("اندازهٔ حباب: مجموع مبلغ");
+  });
+
+  it("shows all three values in the tooltip, each in its own format", () => {
+    const o: any = buildOption(branches(5), "bubble");
+    const d = o.series[1].data[0];
+    expect(o.tooltip.formatter({ name: d.name, value: d.value })).toBe("شعبهٔ 2<br/>تعداد: ۱۱<br/>نرخ تأیید: ۵۱٪<br/>مجموع مبلغ: ۱۰۰٬۰۰۰٬۰۰۰ ریال");
+  });
+
+  it("of more than eight branches colours the seven largest and draws the rest grey as «سایر», under them", () => {
+    const o: any = buildOption(branches(12), "bubble");
+    expect(o.series).toHaveLength(8);
+    expect(o.series.slice(0, 7).map((s: any) => s.itemStyle.color)).toEqual(SERIES.slice(0, 7));
+    const rest = o.series[7];
+    expect(rest.name).toBe("سایر");
+    expect(rest.itemStyle.color).toBe(MUTED);
+    expect(rest.data).toHaveLength(5);
+    expect(rest.z).toBeLessThan(2);
+  });
+
+  it("needs three numeric measures and at most one grouping (as the server's advisor)", () => {
+    expect(fittingTypes(branches(5))).toEqual(expect.arrayContaining(["bubble", "scatter", "radar"]));
+    // the latest date of a branch is no axis of a point
+    const dated = branches(5, "date");
+    expect(fittingTypes(dated)).not.toContain("bubble");
+    expect(fittingTypes(dated)).not.toContain("radar");
+    expect(fittingTypes(dated)).toContain("scatter");
+    expect(buildOption(dated, "bubble")).toBeNull();
+    const two = { ...branches(5), columns: branches(5).columns.slice(0, 3) };
+    expect(fittingTypes(two)).not.toContain("bubble");
+    const grouped = { ...branches(5), columns: [{ key: "d1", label: "نوع وام", role: "dimension" as const, type: "select", masked: false }, ...branches(5).columns] };
+    expect(fittingTypes(grouped)).not.toContain("bubble");
+  });
+});
+
+// the loans of each month: their total amount (rial), their number, and more measures as a test needs them
+const measure = (key: string, label: string, agg: string, format: string): ResultColumn =>
+  ({ key, label, role: "measure", type: "number", agg, format, masked: false });
+const AMOUNT = measure("m0", "مجموع مبلغ", "sum", "currency");
+const COUNT = measure("m1", "تعداد", "count", "integer");
+const loans = (...extra: ResultColumn[]): QueryResult => ({
+  dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+  columns: [{ key: "d0", label: "ماه", role: "dimension", type: "text", bucket: "jalali_month", masked: false }, AMOUNT, COUNT, ...extra],
+  rows: ["فروردین", "اردیبهشت", "خرداد"].map((m, i) => ({
+    d0: `1404-0${i + 1}`, d0Label: `${m} ۱۴۰۴`, m0: (20 + i) * 1e9, m1: 40 + i, m2: (2 + i) * 1e8, m3: 0.9 - i / 10,
+  })),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+const drawn = (o: any) => o.series.map((s: any) => [s.name, s.type, s.yAxisIndex ?? 0]);
+
+describe("a bar, line or area chart of two units", () => {
+  it("draws the second unit as a line against a second value axis on the left", () => {
+    const o: any = buildOption(loans(), "bar");
+    expect(o.yAxis.map((a: any) => a.position)).toEqual(["right", "left"]);
+    expect(o.yAxis[0].axisLabel.formatter(2e10)).toBe("۲۰ میلیارد ریال");
+    expect(o.yAxis[1].axisLabel.formatter(40)).toBe("۴۰");
+    // the second axis's ticks at the first one's lines, which alone are drawn
+    expect(o.yAxis[1]).toMatchObject({ alignTicks: true, splitLine: { show: false } });
+    expect(drawn(o)).toEqual([["مجموع مبلغ", "bar", 0], ["تعداد", "line", 1]]);
+    // each value in its own format, whichever axis; the legend names the measures against the second axis
+    expect(o.series[0].tooltip.valueFormatter(2e10)).toBe("۲۰٬۰۰۰٬۰۰۰٬۰۰۰ ریال");
+    expect(o.series[1].tooltip.valueFormatter(42)).toBe("۴۲");
+    expect(o.legend.formatter("تعداد")).toBe("تعداد (محور چپ)");
+    expect(o.legend.formatter("مجموع مبلغ")).toBe("مجموع مبلغ");
+    // a line chart's main measure is a line too
+    expect(drawn(buildOption(loans(), "line"))).toEqual([["مجموع مبلغ", "line", 0], ["تعداد", "line", 1]]);
+  });
+
+  it("draws each measure as the visual says: its mark and its axis", () => {
+    const swapped: any = buildOption(loans(), "bar", { series: { m0: { type: "line", axis: "left" }, m1: { type: "bar", axis: "right" } } });
+    expect(drawn(swapped)).toEqual([["مجموع مبلغ", "line", 1], ["تعداد", "bar", 0]]);
+    expect(swapped.yAxis[0].axisLabel.formatter(40)).toBe("۴۰");
+    expect(swapped.yAxis[1].axisLabel.formatter(2e10)).toBe("۲۰ میلیارد ریال");
+    // one unit on two axes: the average loan (millions) beside the total (billions) on its own scale
+    const AVERAGE = measure("m2", "میانگین مبلغ", "avg", "currency");
+    const split: any = buildOption(loans(AVERAGE), "bar", { series: { m0: { axis: "right" }, m1: { hidden: true }, m2: { axis: "left", type: "bar" } } });
+    expect(drawn(split)).toEqual([["مجموع مبلغ", "bar", 0], ["میانگین مبلغ", "bar", 1]]);
+    // all of one side: a single axis there
+    const left: any = buildOption(loans(), "bar", { series: { m0: { axis: "left" }, m1: { hidden: true } } });
+    expect(left.yAxis.position).toBe("left");
+    expect(drawn(left)).toEqual([["مجموع مبلغ", "line", 0]]);
+  });
+
+  it("keeps one unit on an axis: a measure asked onto another unit's axis goes to the free one, a third unit waits for one", () => {
+    const plan = (s: any, ...extra: ResultColumn[]) => seriesPlan(loans(...extra), "bar", { series: s }).map((p) => `${p.measure.key}:${p.axis}`);
+    // asked onto one axis, the first keeps it and the other takes the free one
+    expect(plan({ m0: { axis: "right" }, m1: { axis: "right" } })).toEqual(["m0:right", "m1:left"]);
+    const RATE = measure("m3", "نرخ تأیید", "avg", "percent");
+    expect(plan({}, RATE)).toEqual(["m0:right", "m1:left"]);
+    // hiding one frees its axis
+    expect(plan({ m1: { hidden: true } }, RATE)).toEqual(["m0:right", "m3:left"]);
+    // were all hidden, all would be drawn
+    expect(plan({ m0: { hidden: true }, m1: { hidden: true } })).toEqual(["m0:right", "m1:left"]);
+    // an axis is free for a measure of its unit or when no other unit is on it
+    const p = seriesPlan(loans(RATE), "bar");
+    expect([axisFree(p, "right", AMOUNT), axisFree(p, "left", AMOUNT), axisFree(p, "left", RATE), axisFree(p, "left", COUNT)]).toEqual([true, false, false, true]);
+  });
+
+  it("changes one measure and keeps the others as they are drawn", () => {
+    const AVERAGE = measure("m2", "میانگین مبلغ", "avg", "currency");
+    // the average off the total's axis: the total stays on the right, the number keeps its line on the left
+    const moved = changeSeries(loans(AVERAGE), "bar", {}, "m2", { axis: "left" });
+    expect(moved).toEqual({ m0: { type: "bar", axis: "right" }, m1: { type: "line", axis: "left" }, m2: { type: "bar", axis: "left" } });
+    // which cannot be drawn: the left axis holds the number
+    expect(seriesPlan(loans(AVERAGE), "bar", { series: moved }).map((p) => `${p.measure.key}:${p.axis}`)).toEqual(["m0:right", "m1:left", "m2:right"]);
+    // hidden stays hidden, and given an axis a hidden measure is shown
+    const hidden = changeSeries(loans(), "bar", {}, "m1", { hidden: true });
+    expect(hidden).toEqual({ m0: { type: "bar", axis: "right" }, m1: { type: "line", axis: "left", hidden: true } });
+    expect(changeSeries(loans(), "bar", { series: hidden }, "m0", { type: "line" })).toEqual({ m0: { type: "line", axis: "right" }, m1: { hidden: true } });
+    expect(changeSeries(loans(), "bar", { series: hidden }, "m1", { axis: "left" })).toEqual({ m0: { type: "bar", axis: "right" }, m1: { axis: "left" } });
+  });
+
+  it("is not drawn so for one measure chosen, a stacked chart, two groupings or horizontal bars: one unit, one axis", () => {
+    const one: any = buildOption(loans(), "bar", { measure: "m1" });
+    expect(one.yAxis.position).toBe("right");
+    expect(drawn(one)).toEqual([["تعداد", "bar", 0]]);
+    expect(drawn(buildOption(loans(), "bar", { stacked: true }))).toEqual([["مجموع مبلغ", "bar", 0]]);
+    const flat: any = buildOption(loans(), "hbar");
+    expect(flat.xAxis.inverse).toBe(true);
+    expect(drawn(flat)).toEqual([["مجموع مبلغ", "bar", 0]]);
+    const twice: QueryResult = { ...loans(), columns: [{ key: "d1", label: "نوع", role: "dimension", type: "select", masked: false }, ...loans().columns] };
+    expect(Array.isArray((buildOption(twice, "bar") as any).yAxis)).toBe(false);
   });
 });

@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type ReactECharts from "echarts-for-react";
 import { Alert, Button, Card, Col, Empty, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from "antd";
 import {
   ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, LockOutlined,
@@ -13,12 +12,13 @@ import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
-import { reportsApi, saveDataUrl, type Dashboard, type DashboardInput, type TimeRange, type Widget, type WidgetRun } from "./api";
+import { reportsApi, saveBlob, type Dashboard, type DashboardInput, type TimeRange, type Widget, type WidgetRun } from "./api";
 import { CHART_NAMES, PRESETS } from "./format";
 import { KpiTiles, ReportChart } from "./charts/ReportChart";
 import { fittingTypes } from "./charts/options";
-import { chartPng } from "./charts/png";
-import { NarrativeBox } from "./ReportView";
+import { snapshotPng } from "./charts/snapshot";
+import { NarrativeBox, NOT_PRINTED } from "./ReportView";
+import { imageAfter, printAfter, usePrintLog } from "./print";
 import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
 import { useReportWorkspaces } from "./ReportsPage";
 
@@ -87,27 +87,46 @@ export function DashboardList({ workspaceId, compact }: { workspaceId?: string; 
   );
 }
 
-function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRun; infographic: boolean; height: number }) {
-  const ref = useRef<ReactECharts>(null);
+/** One widget. Its data leaves the screen (image, print) only as a sheet of the dashboard's Excel file would:
+ * `output.canExport`; the image of its card (chart, table or pivot, with its title and narrative) is allowed and audited
+ * by the server first (`logImage`). */
+function WidgetView({ w, run, infographic, height, logImage }: {
+  w: Widget; run?: WidgetRun; infographic: boolean; height: number; logImage: (widgetId: string) => Promise<unknown>;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
   if (w.type === "text") return <Card className="rpt-widget" size="small" title={w.title || undefined}><div className="rpt-widget-text">{w.text}</div></Card>;
   if (!run) return <Card className="rpt-widget" size="small" title={w.title}><Spin /></Card>;
   if (!run.ok || !run.output) return <Card className="rpt-widget" size="small" title={w.title}><Alert type="warning" showIcon title={run.error ?? "این بخش در دسترس نیست."} /></Card>;
   const out = run.output;
   const title = w.title || run.report?.title;
-  if (w.type === "kpi") return <div className="rpt-widget"><KpiTiles result={out.result} /></div>;
+  const refused = !out.canExport && <div className="rpt-print-refused">{title ? `«${title}»: ` : ""}{NOT_PRINTED}</div>;
+  const cls = out.canExport ? "rpt-widget" : "rpt-widget rpt-no-export";
+  if (w.type === "kpi") return <>{refused}<div className={cls}><KpiTiles result={out.result} goals={run.report?.visual?.goals} /></div></>;
   const fitting = fittingTypes(out.result);
   const wanted = w.chart ?? run.report?.visual?.type ?? out.spec.chart ?? out.chart.type;
   const type = fitting.includes(wanted) ? wanted : out.chart.type;
+  const image = async () => {
+    const card = ref.current;
+    if (!card) return;
+    try {
+      await imageAfter(() => logImage(w.id), async () => saveBlob(await snapshotPng(card), `${title ?? "بخش"}.png`));
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+  };
   return (
-    <Card className="rpt-widget" size="small" title={title}
-      extra={type !== "table" && type !== "pivot" && type !== "kpi" && (
-        <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />}
-          onClick={() => { const inst = ref.current?.getEchartsInstance(); if (inst) saveDataUrl(chartPng(inst), `${title}.png`); }} />
-      )}>
-      {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
-      <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked }} />
-      {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
-    </Card>
+    <>
+      {refused}
+      <Card ref={ref} className={cls} size="small" title={title}
+        extra={out.canExport && (
+          <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />} aria-label="تصویر این بخش" title="تصویر (PNG)" onClick={image} />
+        )}>
+        {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
+        <ReportChart result={out.result} type={type} height={height}
+          settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals, series: run.report?.visual?.series }} />
+        {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
+      </Card>
+    </>
   );
 }
 
@@ -145,6 +164,32 @@ export function DashboardPage() {
     queryFn: () => reportsApi.runDashboard(id!, input),
     enabled: !!dash.data,
   });
+  // the dashboard's own «خروجی و چاپ» (its Excel file, print and images); each widget's data by its output.canExport
+  const canExport = !!run.data?.canExport;
+  usePrintLog(canExport ? () => reportsApi.dashboardPrinted(id!, "print") : null);
+  const print = async () => {
+    try {
+      await printAfter(() => reportsApi.dashboardPrinted(id!, "print"));
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+  };
+  const logImage = (widgetId: string) => reportsApi.dashboardPrinted(id!, "png", widgetId);
+  // the whole dashboard as one image, as its print shows it (its title, every widget, a notice for data that may not leave)
+  const sheet = useRef<HTMLDivElement>(null);
+  const [imaging, setImaging] = useState(false);
+  const image = async (name: string) => {
+    const node = sheet.current;
+    if (!node) return;
+    setImaging(true);
+    try {
+      await imageAfter(() => reportsApi.dashboardPrinted(id!, "png"), async () => saveBlob(await snapshotPng(node), `${name}.png`));
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setImaging(false);
+    }
+  };
   const [exporting, setExporting] = useState(false);
   const exportExcel = async () => {
     setExporting(true);
@@ -183,6 +228,7 @@ export function DashboardPage() {
     }
   };
   const presetValue = effectiveTime?.preset ?? (effectiveTime ? "custom" : "all");
+  const periodLabel = effectiveTime ? PRESETS.find((p) => p.value === effectiveTime.preset)?.label : "همهٔ زمان‌ها";
 
   const widgets = d.layout.map((w, i) => (
     <Col key={w.id} xs={24} lg={w.span}>
@@ -200,7 +246,7 @@ export function DashboardPage() {
           <Button size="small" danger icon={<DeleteOutlined />} onClick={() => setD({ layout: d.layout.filter((x) => x.id !== w.id) })} />
         </Space>
       )}
-      <WidgetView w={w} run={runs.get(w.id)} infographic={infographic} height={w.height ?? (w.span >= 16 ? 340 : 280)} />
+      <WidgetView w={w} run={runs.get(w.id)} infographic={infographic} height={w.height ?? (w.span >= 16 ? 340 : 280)} logImage={logImage} />
     </Col>
   ));
 
@@ -216,8 +262,9 @@ export function DashboardPage() {
               {editing && <Button icon={<PlusOutlined />} onClick={() => setAdding(true)}>افزودن بخش</Button>}
               {manage && !editing && <Button icon={<EditOutlined />} onClick={() => { setDraft(structuredClone(dash.data!)); setEditing(true); }}>ویرایش</Button>}
               {editing && <Button onClick={() => { setDraft(null); setEditing(false); }}>انصراف</Button>}
-              <Button icon={<PrinterOutlined />} onClick={() => window.print()}>چاپ / PDF</Button>
-              <Button icon={<FileExcelOutlined />} loading={exporting} onClick={exportExcel}>اکسل</Button>
+              {canExport && <Button icon={<FileImageOutlined />} loading={imaging} disabled={run.isFetching} onClick={() => image(d.title)}>تصویر</Button>}
+              {canExport && <Button icon={<PrinterOutlined />} onClick={print}>چاپ / PDF</Button>}
+              {canExport && <Button icon={<FileExcelOutlined />} loading={exporting} onClick={exportExcel}>اکسل</Button>}
               {manage && !editing && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)} />}
               {d.permissions.includes("manage_permissions") && !editing && <Button icon={<LockOutlined />} onClick={() => setPerm(true)} />}
               {manage && !editing && (
@@ -252,20 +299,31 @@ export function DashboardPage() {
         <DeliveredFile file={params.get("file")} />
       </div>
       {run.error && <Alert type="error" title={errorMessage(run.error)} />}
-      {d.layout.length === 0 ? (
-        <Empty description={manage ? "با «ویرایش» و «افزودن بخش» گزارش‌های ذخیره‌شده را به این داشبورد بیاورید." : "این داشبورد هنوز بخشی ندارد."} />
-      ) : infographic ? (
-        <div className={`rpt-infographic theme-${theme}`}>
-          <div className="rpt-infographic-head">
+      {!canExport && d.layout.length > 0 && <div className="rpt-print-refused">این داشبورد بدون دسترسی «خروجی و چاپ» چاپ نمی‌شود.</div>}
+      <div ref={sheet} className={canExport ? undefined : "rpt-no-export"}>
+        {!infographic && d.layout.length > 0 && (
+          <div className="rpt-print-title">
             <h2>{d.title}</h2>
-            <div className="sub">{d.settings?.subtitle || d.description || (effectiveTime ? PRESETS.find((p) => p.value === effectiveTime.preset)?.label : "همهٔ زمان‌ها")}</div>
+            <Typography.Text type="secondary">
+              {[periodLabel, unit?.name, `تهیه‌شده در ${formatJalali(new Date(), true)}`].filter(Boolean).join(" · ")}
+            </Typography.Text>
           </div>
-          <div className="rpt-body"><Row gutter={[20, 20]}>{widgets}</Row></div>
-          <Typography.Paragraph type="secondary" style={{ fontSize: 12, padding: "12px 20px 0" }}>تهیه‌شده در {formatJalali(new Date(), true)} · اعداد از داده‌های سامانه</Typography.Paragraph>
-        </div>
-      ) : (
-        <Spin spinning={run.isFetching}><Row gutter={[16, 16]}>{widgets}</Row></Spin>
-      )}
+        )}
+        {d.layout.length === 0 ? (
+          <Empty description={manage ? "با «ویرایش» و «افزودن بخش» گزارش‌های ذخیره‌شده را به این داشبورد بیاورید." : "این داشبورد هنوز بخشی ندارد."} />
+        ) : infographic ? (
+          <div className={`rpt-infographic theme-${theme}`}>
+            <div className="rpt-infographic-head">
+              <h2>{d.title}</h2>
+              <div className="sub">{d.settings?.subtitle || d.description || periodLabel}</div>
+            </div>
+            <div className="rpt-body"><Row gutter={[20, 20]}>{widgets}</Row></div>
+            <Typography.Paragraph type="secondary" style={{ fontSize: 12, padding: "12px 20px 0" }}>تهیه‌شده در {formatJalali(new Date(), true)} · اعداد از داده‌های سامانه</Typography.Paragraph>
+          </div>
+        ) : (
+          <Spin spinning={run.isFetching}><Row gutter={[16, 16]}>{widgets}</Row></Spin>
+        )}
+      </div>
       <AddWidget open={adding} onClose={() => setAdding(false)} reports={(reports.data ?? []).map((r) => ({ value: r.id, label: r.title }))}
         onAdd={(w) => { setD({ layout: [...d.layout, w] }); setAdding(false); }} />
       <PermissionsPanel securableId={d.securableId} open={perm} onClose={() => setPerm(false)} title={`دسترسی‌های «${d.title}»`} />

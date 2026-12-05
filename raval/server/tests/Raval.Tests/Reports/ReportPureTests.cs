@@ -238,7 +238,8 @@ public class ReportPureTests
         p = Parse("نمودار دایره‌ای وام‌ها بر اساس نوع وام");
         Assert.Equal(("pie", "loanType"), (p.Spec!.Chart, p.Spec.Dimensions.Single().Field));
         foreach (var (q, chart) in new[] { ("روند ماهانه پرونده‌ها به صورت خطی", "line"), ("نقشه حرارتی کارها بر اساس روز هفته و ساعت", "heatmap"),
-                     ("نمودار قیفی وضعیت پرونده‌ها", "funnel"), ("جدول محوری وام‌ها", "pivot"), ("نمودار راداری وام‌ها", "radar") })
+                     ("نمودار قیفی وضعیت پرونده‌ها", "funnel"), ("جدول محوری وام‌ها", "pivot"), ("نمودار راداری وام‌ها", "radar"),
+                     ("نمودار حبابی وام‌ها به تفکیک شعبه", "bubble") })
             Assert.Equal(chart, Parse(q).Spec!.Chart);
         Assert.Null(NlParser.ChooseDataset("هوای فردا چطور است", Catalog));
     }
@@ -359,6 +360,53 @@ public class ReportPureTests
         Assert.Contains("line", ChartAdvisor.Recommend(spec, months).Alternatives);
         // a requested chart that cannot show the data is ignored
         Assert.NotEqual("heatmap", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "heatmap" }, cats).Type);
+
+        // three measures of many branches: two on the axes, the third as the bubble's size
+        var three = Points(20, "number", "number", "number");
+        var bubble = ChartAdvisor.Recommend(spec, three);
+        Assert.Equal(("bubble", "رابطهٔ سه سنجه"), (bubble.Type, bubble.Reason));
+        Assert.Contains("scatter", bubble.Alternatives);
+        Assert.Equal("حبابی", ChartAdvisor.Name("bubble"));
+        // a few of them compare as profiles, but a bubble chart asked for is drawn, also of more measures (the first three)
+        var few = Points(6, "number", "number", "number");
+        Assert.Equal("radar", ChartAdvisor.Recommend(spec, few).Type);
+        Assert.Contains("bubble", ChartAdvisor.Recommend(spec, few).Alternatives);
+        Assert.Equal("bubble", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "bubble" }, few).Type);
+        Assert.True(ChartAdvisor.Fits("bubble", spec, Points(1, "number", "number", "number", "number")));
+        // two measures, or a date as the third (the latest date of a branch is no axis of a point), make no bubbles
+        Assert.False(ChartAdvisor.Fits("bubble", spec, Points(20, "number", "number")));
+        var dated = Points(20, "number", "number", "date");
+        Assert.False(ChartAdvisor.Fits("bubble", spec, dated));
+        Assert.True(ChartAdvisor.Fits("scatter", spec, dated));
+        Assert.NotEqual("bubble", ChartAdvisor.Recommend(spec, dated).Type);
+        Assert.False(ChartAdvisor.Fits("scatter", spec, Points(20, "number", "date")));
+        var radarless = Points(6, "number", "number", "date");
+        Assert.NotEqual("radar", ChartAdvisor.Recommend(spec, radarless).Type);
+        Assert.False(ChartAdvisor.Fits("radar", spec, radarless));
+        // nor do two groupings
+        three.Columns.Insert(1, new ResultColumn { Key = "d1", Label = "نوع وام", Role = "dimension" });
+        Assert.False(ChartAdvisor.Fits("bubble", spec, three));
+        Assert.NotEqual("bubble", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "bubble" }, three).Type);
+    }
+
+    /// <summary>One measure column of each type per branch (a sum, or a date's latest).</summary>
+    private static QueryResult Points(int branches, params string[] types)
+    {
+        var cols = new List<ResultColumn> { new() { Key = "d0", Label = "شعبه", Role = "dimension" } };
+        cols.AddRange(types.Select((t, j) => new ResultColumn
+        {
+            Key = $"m{j}", Label = $"سنجه {j}", Role = "measure", Agg = t == "date" ? "max" : "sum", Format = t == "date" ? "date" : "currency", Type = t,
+        }));
+        return new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "وام‌ها", Noun = "وام", Columns = cols, AsOf = Now,
+            Rows = [.. Enumerable.Range(0, branches).Select(i =>
+            {
+                var row = new JsonObject { ["d0"] = $"b{i}", ["d0Label"] = $"شعبه {i}" };
+                for (var j = 0; j < types.Length; j++) row[$"m{j}"] = types[j] == "date" ? "1405-01-01" : (i + 1) * 10 + j;
+                return row;
+            })],
+        };
     }
 
     [Fact]
@@ -493,6 +541,247 @@ public class ReportPureTests
         Assert.DoesNotContain(mf, f => f.Text.Contains("کاهش") || f.Text.Contains("تیر"));
     }
 
+    /// <summary>A polished text keeps the facts' numbers as they are — written in words or digits, with their magnitude, with
+    /// the value (branch, month, period) and the measure they are of, and with their direction.</summary>
+    [Fact]
+    public void VerifiedNumbersKeepTheirWordsLabelsAndDirections()
+    {
+        var branch = new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "branch" }] };
+        var facts = Narrative.Facts(Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]), branch);
+        bool Ok(string text) => Narrative.Verify(text, facts);
+
+        // numbers written as words are read
+        Assert.True(Ok("چهارصد و پنجاه درخواست از تهران بوده است."));
+        Assert.False(Ok("پانصد درخواست از تهران بوده است."));
+        Assert.False(Ok("تهران تقریباً دو برابر اصفهان درخواست دارد."));
+        Assert.False(Ok("تهران دوبرابر اصفهان درخواست دارد."));
+        Assert.False(Ok("نیمی از درخواست‌ها از تهران است."));
+        Assert.False(Ok("چهار شعبه بیشتر درخواست‌ها را دارند."));
+        Assert.False(Ok("تهران ۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹ درخواست دارد."));
+        // a magnitude word changes the number
+        Assert.False(Ok("تهران ۴۵۰ هزار درخواست دارد."));
+        // a true number tied to another branch
+        Assert.True(Ok("بیشترین درخواست در تهران با ۴۵۰ و کمترین در شیراز با ۴۰ است."));
+        Assert.False(Ok("بیشترین درخواست در شیراز با ۴۵۰ و کمترین در تهران با ۴۰ است."));
+        Assert.False(Ok("شیراز با ۴۵٪ بیشترین سهم را دارد."));
+        Assert.False(Ok("اصفهان با ۴۵۰ درخواست در صدر است.")); // a branch no fact names is a branch still
+        Assert.True(Ok("اصفهان پس از تهران با ۴۵۰ درخواست دوم است."));
+        Assert.False(Ok("شیراز، با ۴۵٪ از کل، بیشترین سهم را دارد."));
+        Assert.True(Ok("تهران، با ۴۵٪ از کل، بیشترین سهم را دارد."));
+        Assert.True(Ok("تهران با ٪۴۵ بیشترین سهم را دارد."));
+        Assert.True(Ok("تهران ۴۵٪ از کل ۱٬۰۰۰ درخواست را دارد."));
+        Assert.True(Ok("تهران در صدر است و سه مورد اول ۹۰٪ کل را دارند."));
+        // branches have no direction to tell
+        Assert.False(Ok("درخواست‌های تهران افزایش یافته است."));
+        // the report's period may be named, in digits or words, and is no branch's number
+        var cats = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]);
+        var recent = Narrative.Facts(new QueryResult
+        {
+            Dataset = cats.Dataset, DatasetLabel = cats.DatasetLabel, Noun = cats.Noun, Columns = cats.Columns, Rows = cats.Rows, Totals = cats.Totals,
+            AsOf = Now, Period = new PeriodInfo(Now.AddDays(-30), Now, "۳۰ روز اخیر"),
+        }, branch);
+        Assert.True(Narrative.Verify("در ۳۰ روز اخیر تهران با ۴۵۰ درخواست در صدر است.", recent));
+        Assert.True(Narrative.Verify("تهران در سی روز اخیر ۴۵۰ درخواست داشته است.", recent));
+        Assert.False(Narrative.Verify("تهران در ۳۰ روز اخیر ۴۰ درخواست داشته است.", recent));
+
+        // amounts: the same amount in other words, not another magnitude or currency
+        var amounts = Narrative.Facts(Result(null, [("teh", "تهران", 12_500_000_000), ("isf", "اصفهان", 3_200_000_000), ("msh", "مشهد", 900_000_000)], "sum", "currency"), branch);
+        Assert.Contains(amounts, f => f.Kind == "max" && f.Text.Contains("۱۲٫۵ میلیارد ریال"));
+        Assert.True(Narrative.Verify("تهران با ۱۲٫۵ میلیارد ریال در صدر است.", amounts));
+        Assert.True(Narrative.Verify("تهران با ۱۲۵۰۰ میلیون ریال در صدر است.", amounts));
+        Assert.False(Narrative.Verify("تهران با ۱۲٫۵ میلیون ریال در صدر است.", amounts));
+        Assert.False(Narrative.Verify("تهران با ۱۲٫۵ هزار میلیارد ریال در صدر است.", amounts));
+        Assert.False(Narrative.Verify("تهران با ۱۲٫۵ میلیارد تومان در صدر است.", amounts));
+        Assert.False(Narrative.Verify("مشهد با ۱۲٫۵ میلیارد ریال در صدر است.", amounts));
+
+        // a series: months and directions
+        var growth = Result("jalali_month", Enumerable.Range(1, 8).Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), 100.0 + i * 20)).ToArray());
+        var gf = Narrative.Facts(growth, new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.Contains(gf, f => f.Kind == "last" && f.Text.Contains("۸٫۳٪ افزایش"));
+        Assert.True(Narrative.Verify("درخواست‌ها از ۱۲۰ در فروردین به ۲۶۰ در آبان رسیده‌اند (۱۱۷٪ افزایش) و روند افزایشی است.", gf));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ رشد داشته و بیشترین مقدار در آبان (۲۶۰) بوده است.", gf));
+        Assert.False(Narrative.Verify("درخواست‌ها از ۱۲۰ در فروردین به ۲۶۰ در آبان رسیده‌اند (۱۱۷٪ کاهش).", gf));
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ افت داشته است.", gf));
+        Assert.False(Narrative.Verify("روند درخواست‌ها کاهشی است.", gf));
+        Assert.False(Narrative.Verify("درخواست‌ها از ۲۶۰ در فروردین به ۱۲۰ در آبان رسیده‌اند.", gf));
+        Assert.False(Narrative.Verify("بیشترین مقدار در فروردین (۲۶۰) بوده است.", gf));
+        Assert.False(Narrative.Verify("تیر با ۲۶۰ درخواست بیشترین مقدار را داشته است.", gf));
+        // a low month in a rising series is no fall
+        Assert.True(Narrative.Verify("فروردین با ۱۲۰ درخواست پایین‌ترین ماه بوده است.", gf));
+        // without a clear trend none may be told, and an unusual month keeps its side
+        double[] flat = [100, 102, 98, 101, 99, 100, 300, 101];
+        var of = Narrative.Facts(Result("jalali_month", flat.Select((v, i) => ($"1405-{i + 1:00}", Buckets.KeyLabel("jalali_month", $"1405-{i + 1:00}"), v)).ToArray()),
+            new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.Contains(of, f => f.Kind == "anomaly" && f.Text.Contains("مهر ۱۴۰۵"));
+        Assert.False(Narrative.Verify("روند درخواست‌ها افزایشی است.", of));
+        Assert.True(Narrative.Verify("مهر با ۳۰۰ درخواست به‌طور غیرعادی بالا بوده است.", of));
+        Assert.False(Narrative.Verify("مهر با ۳۰۰ درخواست به‌طور غیرعادی پایین بوده است.", of));
+        Assert.False(Narrative.Verify("تیر با ۳۰۰ درخواست به‌طور غیرعادی بالا بوده است.", of));
+
+        // two measures: a number of one is not the other's
+        var two = new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", AsOf = Now,
+            Columns = [new ResultColumn { Key = "m0", Label = "تعداد درخواست", Role = "measure", Agg = "count", Format = "integer", Type = "number" },
+                       new ResultColumn { Key = "m1", Label = "میانگین مبلغ", Role = "measure", Agg = "avg", Format = "currency", Type = "number" }],
+            Rows = [new JsonObject { ["m0"] = 450, ["m1"] = 120_000_000 }],
+        };
+        var tf = Narrative.Facts(two, new QuerySpec { Dataset = "x", Measures = [new(), new() { Agg = "avg", Field = "amount" }] });
+        Assert.True(Narrative.Verify("تعداد درخواست‌ها ۴۵۰ و میانگین مبلغ ۱۲۰ میلیون ریال است.", tf));
+        Assert.False(Narrative.Verify("میانگین مبلغ ۴۵۰ ریال و تعداد درخواست‌ها ۱۲۰ میلیون است.", tf));
+    }
+
+    private static readonly QuerySpec ByBranch = new() { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "branch" }] };
+
+    /// <summary>Tehran 450 (45% of 1,000, the most), Isfahan 300, Mashhad 150, Tabriz 60, Shiraz 40 (the least).</summary>
+    private static List<Fact> BranchFacts(PeriodInfo? period = null)
+    {
+        var r = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]);
+        return Narrative.Facts(period is null ? r : new QueryResult
+        {
+            Dataset = r.Dataset, DatasetLabel = r.DatasetLabel, Noun = r.Noun, Columns = r.Columns, Rows = r.Rows, Totals = r.Totals, AsOf = Now, Period = period,
+        }, ByBranch);
+    }
+
+    /// <summary>Farvardin to Aban 1405, month by month.</summary>
+    private static List<Fact> MonthlyFacts(Func<int, double> value) =>
+        Narrative.Facts(Result("jalali_month", Enumerable.Range(1, 8).Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), value(i))).ToArray()),
+            new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+
+    /// <summary>A direction is read however it is written — a comparative with a number or against an earlier time, «کم/زیاد
+    /// شده», «کاسته شده», «بالا رفته», denied («کاهش نداشته») — and measured from the later month it is the other way round;
+    /// a share is no rise, and a superlative keeps the highest and the lowest.</summary>
+    [Fact]
+    public void VerifiedDirectionsReadComparativesChangeVerbsAndDenials()
+    {
+        var rise = MonthlyFacts(i => 100.0 + i * 20);
+        var fall = MonthlyFacts(i => 300.0 - i * 20);
+        Assert.Contains(rise, f => f.Kind == "last" && f.Text.Contains("۸٫۳٪ افزایش"));
+        Assert.Contains(fall, f => f.Kind == "last" && f.Text.Contains("۱۲٫۵٪ کاهش"));
+        // comparatives: from Mehr to Aban the change, from Aban to Mehr the other way round
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ کمتر بوده است.", rise));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ بیشتر بوده است.", rise));
+        Assert.False(Narrative.Verify("آبان از مهر کمتر بوده است.", rise));
+        Assert.False(Narrative.Verify("آبان، نسبت به مهر، ۸٫۳٪ کمتر بوده است.", rise));
+        Assert.True(Narrative.Verify("مهر نسبت به آبان کمتر بوده است.", rise));
+        Assert.False(Narrative.Verify("مهر نسبت به آبان ۸٫۳٪ بیشتر بوده است.", rise));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ کمتر بوده است.", fall));
+        // verbs of change
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ کاسته شده است.", rise));
+        Assert.False(Narrative.Verify("درخواست‌ها از فروردین تا آبان ۱۱۷٪ کم شده‌اند.", rise));
+        Assert.True(Narrative.Verify("درخواست‌ها از فروردین تا آبان ۱۱۷٪ زیاد شده‌اند.", rise));
+        Assert.False(Narrative.Verify("درخواست‌ها از آبان تا فروردین ۱۱۷٪ افزایش یافته‌اند.", rise));
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ بالا رفته است.", fall));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ پایین آمده است.", fall));
+        Assert.False(Narrative.Verify("درخواست‌ها رو به فزونی است.", fall));
+        // a denied direction is not one the facts state
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ کاهش نداشته است.", fall));
+        Assert.False(Narrative.Verify("درخواست‌ها در آبان نسبت به مهر ۱۲٫۵٪ کمتر نشده‌اند.", fall));
+        Assert.True(Narrative.Verify("درخواست‌ها افزایش نداشته‌اند و روند کاهشی است.", fall));
+        var flat = Narrative.Facts(Result("jalali_month", new[] { 100.0, 102, 98, 101, 99, 100, 300, 101 }
+            .Select((v, i) => ($"1405-{i + 1:00}", Buckets.KeyLabel("jalali_month", $"1405-{i + 1:00}"), v)).ToArray()),
+            new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.True(Narrative.Verify("روند مشخص افزایشی یا کاهشی دیده نمی‌شود.", flat));
+        Assert.True(Narrative.Verify("روند نه افزایشی است و نه کاهشی.", flat));
+        // a share is no rise: branches have no change to tell, against the others they keep their level
+        var branches = BranchFacts();
+        Assert.False(Narrative.Verify("تهران ۴۵٪ بیشتر از قبل درخواست داشته است.", branches));
+        Assert.False(Narrative.Verify("تهران ۴۵٪ بیشتر درخواست داشته است.", branches));
+        Assert.True(Narrative.Verify("تهران با ۴۵٪ بیشتر از بقیه درخواست دارد.", branches));
+        Assert.True(Narrative.Verify("اصفهان از تهران کمتر درخواست دارد.", branches));
+        Assert.False(Narrative.Verify("تهران با ۴۵۰ درخواست کمتر از اصفهان دارد.", branches));
+        // superlatives
+        Assert.False(Narrative.Verify("شیراز با ۴۰ درخواست بیشترین درخواست را دارد.", branches));
+        Assert.True(Narrative.Verify("شیراز با ۴۰ درخواست کمترین درخواست را دارد.", branches));
+        Assert.False(Narrative.Verify("آبان با ۲۶۰ درخواست پایین‌ترین ماه بوده است.", rise));
+    }
+
+    /// <summary>A number is its label's wherever the label is: in another clause («شیراز، با ۴۵۰ …») or in the next sentence
+    /// («… ۴۵۰ است. این مقدار مربوط به شیراز است.»).</summary>
+    [Fact]
+    public void VerifiedNumbersStayWithTheirLabelAcrossClausesAndSentences()
+    {
+        var branches = BranchFacts();
+        Assert.False(Narrative.Verify("شیراز، با ۴۵۰ درخواست، بیشترین درخواست را دارد.", branches));
+        Assert.True(Narrative.Verify("تهران، با ۴۵۰ درخواست، بیشترین درخواست را دارد.", branches));
+        Assert.False(Narrative.Verify("بیشترین تعداد درخواست ۴۵۰ است. این مقدار مربوط به شیراز است.", branches));
+        Assert.True(Narrative.Verify("بیشترین تعداد درخواست ۴۵۰ است. این مقدار مربوط به تهران است.", branches));
+        Assert.True(Narrative.Verify("تهران در صدر است. بیشترین تعداد درخواست ۴۵۰ است.", branches));
+        // a sentence that states its own numbers lends its labels to no other
+        Assert.True(Narrative.Verify("شیراز با ۴۰ درخواست کمترین را دارد. بیشترین تعداد درخواست ۴۵۰ است.", branches));
+        var rise = MonthlyFacts(i => 100.0 + i * 20);
+        Assert.False(Narrative.Verify("بیشترین مقدار ۲۶۰ بوده است. این مقدار در فروردین ثبت شده است.", rise));
+        Assert.True(Narrative.Verify("بیشترین مقدار ۲۶۰ بوده است. این مقدار در آبان ثبت شده است.", rise));
+    }
+
+    /// <summary>The report's period may be named with its numbers, which are no counts («۳۰ روز اخیر» has no 30 requests), and
+    /// a year of the labels is a year only where it is dated («آبان ۱۴۰۵», «در سال ۱۴۰۵»).</summary>
+    [Fact]
+    public void ThePeriodsNumbersAndTheLabelsYearsAreNoCounts()
+    {
+        var recent = BranchFacts(new PeriodInfo(Now.AddDays(-30), Now, "۳۰ روز اخیر"));
+        Assert.False(Narrative.Verify("تهران ۳۰ درخواست داشته است.", recent));
+        Assert.False(Narrative.Verify("در ۳۰ روز اخیر، ۳۰ درخواست از تهران بوده است.", recent));
+        Assert.True(Narrative.Verify("در ۳۰ روز گذشته تهران با ۴۵۰ درخواست در صدر است.", recent));
+        var thisYear = BranchFacts(new PeriodInfo(Jalali.ToUtc(1405, 1, 1), Now, "امسال (۱۴۰۵)"));
+        Assert.False(Narrative.Verify("تهران ۱۴۰۵ درخواست داشته است.", thisYear));
+        Assert.True(Narrative.Verify("امسال (۱۴۰۵) تهران با ۴۵۰ درخواست در صدر است.", thisYear));
+        Assert.True(Narrative.Verify("در سال ۱۴۰۵ تهران با ۴۵۰ درخواست در صدر است.", thisYear));
+        var rise = MonthlyFacts(i => 100.0 + i * 20);
+        Assert.False(Narrative.Verify("در این دوره ۱۴۰۵ درخواست ثبت شده است.", rise));
+        Assert.False(Narrative.Verify("در ۱۴۰۵ مورد درخواست ثبت شده است.", rise));
+        Assert.True(Narrative.Verify("در آبان ۱۴۰۵ بیشترین مقدار (۲۶۰) ثبت شده است.", rise));
+        Assert.True(Narrative.Verify("در ۱۴۰۵ روند افزایشی بوده است.", rise));
+    }
+
+    /// <summary>A vague magnitude («هزاران», «صدها», «ده‌ها», «چند صد») is a number no fact states, and «به ترتیب» ties the
+    /// listed names to the listed numbers in their order.</summary>
+    [Fact]
+    public void VagueMagnitudesAndRespectiveListsAreChecked()
+    {
+        var branches = BranchFacts();
+        foreach (var vague in new[] { "هزاران", "صدها", "ده‌ها", "چند صد", "صدها هزار" })
+            Assert.False(Narrative.Verify($"تهران {vague} درخواست داشته است.", branches), vague);
+        Assert.True(Narrative.Verify("تهران و شیراز به ترتیب ۴۵۰ و ۴۰ درخواست داشته‌اند.", branches));
+        Assert.False(Narrative.Verify("شیراز و تهران به ترتیب ۴۵۰ و ۴۰ درخواست داشته‌اند.", branches));
+        var two = new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", AsOf = Now,
+            Columns = [new ResultColumn { Key = "m0", Label = "تعداد درخواست", Role = "measure", Agg = "count", Format = "integer", Type = "number" },
+                       new ResultColumn { Key = "m1", Label = "میانگین مبلغ", Role = "measure", Agg = "avg", Format = "currency", Type = "number" }],
+            Rows = [new JsonObject { ["m0"] = 450, ["m1"] = 120_000_000 }],
+        };
+        var tf = Narrative.Facts(two, new QuerySpec { Dataset = "x", Measures = [new(), new() { Agg = "avg", Field = "amount" }] });
+        Assert.False(Narrative.Verify("میانگین مبلغ و تعداد درخواست به ترتیب ۴۵۰ و ۱۲۰ میلیون است.", tf));
+        Assert.True(Narrative.Verify("تعداد درخواست و میانگین مبلغ به ترتیب ۴۵۰ و ۱۲۰ میلیون ریال است.", tf));
+        Assert.False(Narrative.Verify("۴۵۰ و ۱۲۰ میلیون به ترتیب میانگین مبلغ و تعداد درخواست است.", tf));
+        Assert.False(Narrative.Verify("میلیون‌ها ریال وام با میانگین مبلغ ۱۲۰ میلیون ریال داده شده است.", tf));
+    }
+
+    /// <summary>A recommendation is advice: a change word there is a goal, but it keeps the insights' numbers, their process,
+    /// step or day, and their directions as a narrative does.</summary>
+    [Fact]
+    public void RecommendationsKeepTheInsightsNumbers()
+    {
+        List<Fact> insights =
+        [
+            new("bottleneck", "گلوگاه «تأیید وام»: مرحلهٔ «بررسی اسناد»: ۴۵٪ از زمان پرونده‌ها در ۶۰ روز اخیر صرف «بررسی اسناد» شده است (میانگین ۳٫۲ روز برای هر بار)."),
+            new("sla_risk", "۱۲ کار «تأیید وام» در خطر نقض موعد: ۵ کار از موعد گذشته و ۷ کار با احتمال زیاد از موعد می‌گذرد."),
+            new("anomaly", "کاهش غیرعادی پرونده‌های تازه در «تأیید وام»: پرونده‌های تازه در ۱۴۰۵/۰۸/۱۰: ۳ در برابر میانهٔ ۲۰ در روزهای مشابه."),
+        ];
+        bool Ok(string title, string body) => Narrative.Verify(title + "\n" + body, insights, advice: true);
+        Assert.True(Ok("کاهش زمان «بررسی اسناد»", "برای کاهش ۴۵٪ زمانی که صرف «بررسی اسناد» می‌شود، یک کارشناس دیگر به این مرحله اضافه کنید."));
+        Assert.True(Ok("رسیدگی به کارهای معوق", "۵ کار از موعد گذشته را امروز بین همکاران پخش کنید."));
+        Assert.True(Ok("بررسی افت ۱۰ آبان", "علت کاهش پرونده‌های تازه در ۱۰ آبان (۳ در برابر ۲۰) را بررسی کنید."));
+        // invented numbers, in words, as ratios or fractions
+        Assert.False(Ok("کاهش زمان «بررسی اسناد»", "زمان این مرحله را به نصف برسانید."));
+        Assert.False(Ok("تقویت نیرو", "نیروی «بررسی اسناد» را دو برابر کنید."));
+        Assert.False(Ok("رسیدگی", "پانزده کار معوق را بررسی کنید."));
+        // a true number given to another step, and a direction turned
+        Assert.False(Ok("رسیدگی به «بررسی اسناد»", "۵ کار از موعد گذشتهٔ «بررسی اسناد» را پخش کنید."));
+        Assert.False(Ok("بررسی جهش پرونده‌ها", "علت افزایش پرونده‌های تازه در ۱۰ آبان (۳ در برابر ۲۰) را بررسی کنید."));
+    }
+
     [Fact]
     public async Task PolishFallsBackWhenTheModelInventsNumbers()
     {
@@ -521,5 +810,46 @@ public class ReportPureTests
         // Azar has 30 days: the 31st is clamped to the month's last day
         Assert.Equal(Jalali.ToUtc(1405, 9, 30, 9, 0), ScheduleCalc.Next(monthly, Now));
         Assert.Throws<Raval.Core.Http.ApiException>(() => ScheduleCalc.Next(JsonNode.Parse("""{"every":"hourly"}""")!.AsObject(), Now));
+    }
+
+    /// <summary>A report's goals, series and chosen measure are kept per measure column (m0 …): when its measures change they
+    /// follow their measure — its aggregation of its field, whatever its label — and go with it, never staying on the column
+    /// for the measure that comes to hold it.</summary>
+    [Fact]
+    public void AVisualFollowsItsMeasuresWhenTheyChange()
+    {
+        static QuerySpec Of(string dataset, params (string Agg, string? Field, string? Label)[] measures) => new()
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [.. measures.Select(m => new MeasureSpec { Agg = m.Agg, Field = m.Field, Label = m.Label })],
+        };
+        static void Same(string expected, JsonNode actual) =>
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected), actual), $"expected {expected}, got {actual.ToJsonString()}");
+
+        var visual = JsonNode.Parse("""
+            {"type":"bar","stacked":true,"measure":"m1","showTable":true,
+             "goals":{"m0":{"target":80,"critical":40},"m1":{"better":"lower","target":2.5e9},"m2":{"target":1}},
+             "series":{"m0":{"type":"line","axis":"left"},"m1":{"type":"bar"}}}
+            """)!.AsObject();
+        var countAndSum = Of("form:loan", ("count", null, null), ("sum", "amount", null));
+
+        // reordered (and relabelled): each keeps its own; a key no measure had (m2) is gone
+        Same("""
+            {"type":"bar","stacked":true,"measure":"m0","showTable":true,
+             "goals":{"m1":{"target":80,"critical":40},"m0":{"better":"lower","target":2.5e9}},
+             "series":{"m1":{"type":"line","axis":"left"},"m0":{"type":"bar"}}}
+            """, Visuals.Realign(visual, countAndSum, Of("form:loan", ("sum", "amount", "مبلغ کل"), ("count", null, null))));
+        // the count removed: its goal and series go with it, the sum's move to m0
+        Same("""{"type":"bar","stacked":true,"measure":"m0","showTable":true,"goals":{"m0":{"better":"lower","target":2.5e9}},"series":{"m0":{"type":"bar"}}}""",
+            Visuals.Realign(visual, countAndSum, Of("form:loan", ("sum", "amount", null))));
+        // the sum's field or aggregation changed: another measure, which takes none of its settings
+        Same("""{"type":"bar","stacked":true,"showTable":true,"goals":{"m0":{"target":80,"critical":40}},"series":{"m0":{"type":"line","axis":"left"}}}""",
+            Visuals.Realign(visual, countAndSum, Of("form:loan", ("count", null, null), ("avg", "amount", null))));
+        // equal measures pair in order; another dataset's measures are other measures
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m1", ["m1"] = "m2" },
+            Visuals.Moves(Of("form:loan", ("count", null, null), ("count", null, null)), Of("form:loan", ("sum", "amount", null), ("count", null, null), ("count", null, null))));
+        Same("""{"type":"bar","stacked":true,"showTable":true}""", Visuals.Realign(visual, countAndSum, Of("form:other", ("count", null, null), ("sum", "amount", null))));
+        // the same measures keep everything they had
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m0", ["m1"] = "m1" }, Visuals.Moves(countAndSum, countAndSum));
     }
 }

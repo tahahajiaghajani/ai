@@ -195,21 +195,94 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
   «به تفکیک …», chart words «دایره‌ای/میله‌ای/خطی/…»). Chart recommendation heuristics; narrative insights
   computed deterministically (max/min/share/trend/change %) and optionally polished by the LLM using only those
-  numbers (verified: every number in the text must appear in the result set).
-- **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter,
+  numbers. The polished text is kept only when it keeps to the facts (`FactCheck`), else the rule-based text is shown:
+  every number — in digits or in words («چهارصد و پنجاه»), with its magnitude («میلیون»، «هزار میلیارد») and unit
+  («٪»، «برابر»، ریال/تومان, durations), fraction words («نیمی»، «یک سوم») too — is a number of a fact, and a vague one
+  («هزاران»، «صدها»، «چند صد») is none; a grouping value (any of the result's, not only those the facts name), time
+  bucket, compared period or measure is tied to the nearest number of its clause (unless another value is nearer to
+  it) and that number must be its own (`Fact.Pairs`); a number no grouping value ties is checked against its
+  sentence's values or — when its sentence names none — those of a sentence next to it that names some and states no
+  number; names listed before «به ترتیب» pair in order with the numbers after it. A word of direction — a noun of
+  change («افزایش»، «کاهش»، «رشد»، «افت» …), a comparative («بیشتر/کمتر»، «بالاتر»), a verb («کاسته شده»، «بالا رفته»),
+  denied or not («نداشته»، «بدون») — is read from what it is measured against («نسبت به»، «از … تا»; `Fact.Since`):
+  with numbers it must be the direction of a fact they are of, none may turn a fact's direction or give one to a flat
+  trend, a share is no change, and «بالا/پایین» may not turn a level a fact calls unusual. The report's period may be
+  named freely — its numbers with their own unit only («۳۰ روز», not «۳۰ درخواست»), a year only as a date. The
+  insights' AI recommendations pass the same check as advice (a change word no insight gives a direction to is a goal
+  there) and are dropped otherwise.
+- **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter, bubble,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
-  RTL legends. **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
+  RTL legends. A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
+  the axes, the third as the bubble's area (its diameter by the square root, 6–48 px) —, colours each group (the
+  seven largest of more than eight, the rest grey as «سایر») and names the size measure under the chart; the advisor
+  picks it for exactly three measures over more than twelve groups (radar for fewer). Points (scatter, bubble) and
+  radars count only numeric measures: a date measure is no axis of them. A **bar, line or area chart of one
+  grouping** (not stacked) draws every measure unless one is chosen («سنجه»): each value axis holds one unit (format
+  and unit), the main one on the right, a second on the left (its ticks aligned to the first's lines; the legend adds
+  «(محور چپ)» to its measures); by default the first unit's measures take the chart's own mark on the main axis and
+  the second unit's are lines on the second; a third unit has no axis until one is freed. «سری‌ها» sets each
+  measure's mark (bars or a line), axis or hiding — kept in the saved visual as `visual.series` (per measure column:
+  `type` bar|line, `axis` right|left, `hidden`); a measure asked onto an axis another unit holds is drawn on the free
+  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
+  from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
+  `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when
+  met), a red line (amber between the two, red beyond; without one red as soon as the target is missed), `better:
+  lower` to mirror it, the gauge's `min`/`max`, and up to 10 table cell rules (`gt|gte|lt|lte` a value → good,
+  warning or critical; the first that holds wins, else the target decides). KPI tiles take the status colour and
+  show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
+  The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
+  (422; the same checks in `charts/goals.ts`). A visual is of its spec's measures: when they change, its goals,
+  series and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
+  its new column and go with a measure removed — the saved one when a spec is saved without a visual
+  (`Visuals.Realign`), the one being edited when the report page previews an edited spec (`visual.ts`); a visual
+  saved with a spec is that spec's. A **pivot** takes 2–3 groupings and any measures: the last
+  grouping across (every measure under each of its values, then «جمع»), the others down — an outer grouping's
+  line folds its inner ones and carries their subtotals —, «جمع کل» at the foot. Every subtotal is the
+  database's, from one `grouping sets` query over the same rows (`QueryResult.pivot`: `rows`, `column`, `totals`
+  each with `by`), so an average, a median or a result cut by its limit totals exactly as the whole data does;
+  a list (multi-select) grouping counts a record once per total (a query per grouping set), and a masked
+  column's values are grouped as they are shown. Only a result drawn as a pivot gets them (`ReportEngine.Run`'s
+  `chart` — the saved visual's type, a widget's chart, an Excel sheet's, the screen's: `POST /{id}/run` with
+  `chart`, the ad hoc spec's — else the spec's or the advisor's, `ChartAdvisor.Drawn`); any other result runs its
+  grand total alone, and one switched to a pivot on screen is run again for them. A cut result's are those of the
+  groups it lists; more than a query returns are none (`complete: false`). A time bucket a result fills in without
+  records (its zero rows) has its total too — zero, an average none —, as one with records has the database's. A cut
+  pivot says, on screen as in Excel, that it lists its first rows and its totals count every record. Excel draws the same layout (header rows, bold group lines
+  with their inner lines outlined under them) when the report is drawn as a pivot: the saved visual's type, or
+  the chart on screen (`GET /api/reports/{id}/export?chart=`; the ad hoc export's `spec.chart`).
+  **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
+- **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
+  delivery, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
+  its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every
+  output (`/query`, `/nl`, `/{id}/run`, each dashboard widget) carries `canExport`, and a dashboard run its own;
+  the web offers no print, PDF, PNG or Excel without it and prints such a card as a notice only. A print or image
+  is allowed and audited by the server before the browser makes it (`POST /api/reports/printed` with the spec,
+  `/api/reports/{id}/printed`, `/api/dashboards/{id}/printed` with an optional `widgetId`; `format` print|png;
+  audit `report.printed` / `dashboard.printed`); a print the browser starts itself (Ctrl+P) is logged as it starts.
+  An image is a PNG of a whole report card (chart, KPI tiles, table or pivot with its title, tags and narrative),
+  a dashboard widget's card, or the whole dashboard or infographic (its title, period and every widget), made in
+  the browser without a library or the server (`web/.../charts/snapshot.ts`): the part is copied with its on-screen
+  styles into an SVG `<foreignObject>`, each chart as its own image and the bundled Vazirmatn embedded, and drawn
+  on a canvas at twice its size. It shows what the print shows (`.rpt-snapshot` in `reports.css`): no controls, no
+  pager, and a widget whose data may not leave the screen as its notice. A dashboard's print and image carry its
+  title, period, unit and date (`.rpt-print-title`).
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
   per open task (empirical remaining-time distribution per process+node, by business time) shown in the kartable
   via an API the process module can call; workload per person/unit and assignment suggestion (least loaded,
-  fastest historical handler); anomaly detection (robust z-score/MAD) on daily metrics; an `insights` job
+  fastest historical handler); anomaly detection (robust z-score/MAD against the same weekday, and a Poisson tail)
+  on daily metrics by the business calendar (`core.holidays`, working weekdays): an official holiday is neither an
+  unusual day nor a day to compare with, the first working day after a holiday on a working weekday (the work it
+  held back) only a drop, and with less than four weeks of history a working day is compared with working days and a
+  day off with days off — in `/api/analytics/anomalies` and the daily insights alike; an `insights` job
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
-  (Background priority).
-- **API** `/api/reports` (catalogue, query, nl, CRUD, export), `/api/dashboards`, `/api/analytics/*`.
+  (Background priority), each kept only when it keeps to the insights' numbers, names and directions (`FactCheck`, as
+  for narratives).
+- **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
   page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).

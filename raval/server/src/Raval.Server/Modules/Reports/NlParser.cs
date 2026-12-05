@@ -162,6 +162,7 @@ public static partial class NlParser
         C("line", "خطی", "نمودار خطی", "خط");
         C("area", "سطحی", "ناحیه ای", "مساحتی");
         C("scatter", "پراکندگی", "نقطه ای", "پراکنش", "نمودار پراکندگی");
+        C("bubble", "حبابی", "حباب", "نمودار حبابی");
         C("heatmap", "نقشه حرارتی", "حرارتی", "گرمایی", "هیت مپ", "نقشه گرمایی");
         C("calendar", "تقویم", "تقویمی", "تقویم حرارتی", "نقشه تقویمی");
         C("funnel", "قیفی", "قیف", "نمودار قیفی");
@@ -273,44 +274,81 @@ public static partial class NlParser
         {
             var w = raw[i];
             if (w.StartsWith('⟨') && w.EndsWith('⟩') && int.TryParse(w[1..^1], out var di)) { toks.Add(new Tok(w, null, di)); continue; }
-            if (IsNumberStart(raw, i))
+            if (ReadNumber(raw, i, out var j) is { } value)
             {
-                decimal total = 0, current = 0;
-                var j = i;
-                var any = false;
-                while (j < raw.Count)
-                {
-                    var t = raw[j];
-                    if (Numeric().IsMatch(t)) { current += decimal.Parse(t, CultureInfo.InvariantCulture); any = true; }
-                    else if (NumberWords.TryGetValue(t, out var nw) && (t != "سی" || any || j + 1 < raw.Count)) { current += nw; any = true; }
-                    else if (t == "نه" && j + 1 < raw.Count && NineContext.Contains(raw[j + 1])) { current += 9; any = true; }
-                    else if (t == "نیم" && any) current += 0.5m;
-                    else if (Scales.TryGetValue(t, out var sc) && any) { total += (current == 0 ? 1 : current) * sc; current = 0; }
-                    else if (t == "و" && any && j + 1 < raw.Count && (Numeric().IsMatch(raw[j + 1]) || NumberWords.ContainsKey(raw[j + 1]) || raw[j + 1] == "نیم")) { }
-                    else break;
-                    j++;
-                }
-                if (any)
-                {
-                    toks.Add(new Tok(raw[i], total + current, -1));
-                    // keep the original words' positions: one token per consumed word, the first carries the value
-                    for (var k = i + 1; k < j; k++) toks.Add(new Tok("⟨n⟩", null, -1));
-                    i = j - 1;
-                    continue;
-                }
+                toks.Add(new Tok(raw[i], value, -1));
+                // keep the original words' positions: one token per consumed word, the first carries the value
+                for (var k = i + 1; k < j; k++) toks.Add(new Tok("⟨n⟩", null, -1));
+                i = j - 1;
+                continue;
             }
             toks.Add(new Tok(Stem(w), null, -1));
         }
         return toks;
     }
 
-    private static bool IsNumberStart(List<string> raw, int i)
+    /// <summary>
+    /// The number phrase that starts at <paramref name="i"/> of normalised words (<see cref="Normalize"/>: Latin digits, «.»
+    /// for the decimal point), and the index after it (<paramref name="next"/>): digits, number words and «نیم», scales and
+    /// the «و» that joins their parts — «دو میلیون و پانصد هزار» → 2500000, «۱۲٫۵ هزار میلیارد» → 12.5·10¹², «صد و بیست» → 120.
+    /// Digits come at the start, after a scale or after «و»: two groups of digits are two numbers («۱۲۰ و ۵», «بین ۵۰ و ۱۰۰»),
+    /// and so are a number word and digits after it («دو ۱۴۰۵»), unless a scale or «و» joins them («۲ میلیون و ۵۰۰ هزار»,
+    /// «صد و ۲۰»). With <paramref name="bareScale"/> a scale may start the phrase («میلیون» → 1000000). Null when no number
+    /// starts there, or when it is too large for a decimal.
+    /// </summary>
+    internal static decimal? ReadNumber(IReadOnlyList<string> words, int i, out int next, bool bareScale = false)
+    {
+        next = i;
+        var start = IsNumberStart(words, i) || (bareScale && Scales.ContainsKey(words[i]));
+        if (!start) return null;
+        decimal total = 0, current = 0;
+        decimal? lastScale = null;
+        var (j, any, digits, open) = (i, false, false, true); // open: digits may come next
+        try
+        {
+            while (j < words.Count)
+            {
+                var t = words[j];
+                if (Numeric().IsMatch(t))
+                {
+                    if (!open || !decimal.TryParse(t, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var d)) break;
+                    current += d;
+                    (any, digits, open) = (true, true, false);
+                }
+                else if (NumberWords.TryGetValue(t, out var nw) && (t != "سی" || any || j + 1 < words.Count)) { current += nw; (any, digits, open) = (true, false, false); }
+                // «نه» is nine after «و» in a number («نود و نه») or before a counted word («نه روز»), else «no»
+                else if (t == "نه" && ((any && words[j - 1] == "و") || (j + 1 < words.Count && NineContext.Contains(words[j + 1]))))
+                { current += 9; (any, digits, open) = (true, false, false); }
+                else if (t == "نیم" && any) { current += 0.5m; open = false; }
+                else if (Scales.TryGetValue(t, out var sc) && (any || bareScale && j == i))
+                {
+                    // «هزار میلیارد»: a larger scale right after a smaller one scales all before it
+                    if (current == 0 && lastScale is { } ls && sc > ls) total *= sc;
+                    else total += (current == 0 ? 1 : current) * sc;
+                    (current, lastScale, any, digits, open) = (0, sc, true, false, true);
+                }
+                else if (t == "و" && any && j + 1 < words.Count
+                         && (Numeric().IsMatch(words[j + 1]) ? !digits : NumberWords.ContainsKey(words[j + 1]) || words[j + 1] is "نیم" or "نه")) open = true;
+                else break;
+                j++;
+            }
+            if (!any) return null;
+            next = j;
+            return total + current;
+        }
+        catch (OverflowException) { return null; }
+    }
+
+    private static bool IsNumberStart(IReadOnlyList<string> raw, int i)
     {
         var t = raw[i];
         if (Numeric().IsMatch(t)) return true;
         if (NumberWords.ContainsKey(t)) return t != "یک" || (i + 1 < raw.Count && (Scales.ContainsKey(raw[i + 1]) || NineContext.Contains(raw[i + 1]) || raw[i + 1] == "و"));
         return t == "نه" && i + 1 < raw.Count && NineContext.Contains(raw[i + 1]);
     }
+
+    /// <summary>A number word or a scale: «دو», «صد», «هزار», «میلیون».</summary>
+    internal static bool IsNumberWord(string word) => NumberWords.ContainsKey(word) || Scales.ContainsKey(word);
 
     // ------------------------------------------------------------------------------------------ matching
     private static IEnumerable<Hit> Find(IReadOnlyList<Tok> toks, IEnumerable<Phrase> vocab)
