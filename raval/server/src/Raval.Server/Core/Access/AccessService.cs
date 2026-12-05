@@ -382,7 +382,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             "select id, rule from iam.groups where kind = 'dynamic' and rule is not null and deleted_at is null", ct: ct)).ToList();
 
     /// <summary>The groups and every (non-deleted) group they are nested in.</summary>
-    private async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct) =>
+    public async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct = default) =>
         (await db.Query<Guid>("""
             with recursive up(id) as (
               select unnest(@ids::uuid[])

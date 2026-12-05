@@ -321,3 +321,84 @@ public class DirectoryMappingSelfTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(200, await orgAdmin.Status(HttpMethod.Put, $"/api/admin/org/units/{vault}", new { name = "حراست", kind = "department" }));
     }
 }
+
+/// <summary>
+/// A directory administrator becomes a member of a group that a mapping fills, and lands in the unit their department
+/// is placed in, only at their next sign-in or sync. The mapping guard measures a target when the mapping is saved; until
+/// the next sign-in the group page counts such groups (and those they are nested in) as the administrator's own too,
+/// so nesting a mapped group under one with rights they lack, or a dynamic rule the next sign-in would satisfy, brings
+/// them nothing. For local administrators only today's memberships count, as before.
+/// </summary>
+public class DirectoryPendingMembershipTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    private const string Password = "Dir-Pass-1";
+
+    [DbFact]
+    public async Task WhatTheyMappedIsTheirOwnBeforeTheirNextSignIn()
+    {
+        await app.User("pm_sys", admin: true);
+        var sys = await app.Login("pm_sys");
+        await app.Get<SettingsService>().Set(new DirectorySettings
+        {
+            Enabled = true, Host = "dc1.bank.local", BindDn = app.Ldap.ServiceDn, BindPassword = app.Ldap.ServicePassword,
+            BaseDn = "DC=bank,DC=local", Domain = "BANK", MapDepartments = true, CreateUsersOnLogin = true,
+        }, null);
+        var ws = Guid.Parse((await sys.PostJson("/api/workspaces", new { key = "pm-loans", name = "اعتبارات (نگاشت)" })).Str("id"));
+        var wsSecurable = await app.Db.Scalar<Guid>("select securable_id from core.workspaces where id = @ws", new { ws });
+        async Task FullControl(string type, string id) =>
+            await sys.PostJson($"/api/securables/{wsSecurable}/permissions", new { principalType = type, principalId = id, permissionLevelId = BuiltinLevels.FullControl.Id });
+        var managers = (await sys.PostJson("/api/admin/groups", new { name = "مدیران اعتبارات (نگاشت)" })).Str("id");
+        await FullControl("group", managers);
+        var staff = (await sys.PostJson("/api/admin/groups", new { name = "کارکنان (نگاشت)" })).Str("id");
+        var tellers = (await sys.PostJson("/api/admin/groups", new { name = "تحویلداران (نگاشت)" })).Str("id");
+        var nobody = JsonNode.Parse("""{"field":"user.username","op":"eq","value":"nobody"}""");
+        var dynamic = (await sys.PostJson("/api/admin/groups", new { name = "پویای اعتبارات (نگاشت)", kind = "dynamic", rule = nobody })).Str("id");
+        await FullControl("group", dynamic);
+        var desk = (await sys.PostJson("/api/admin/org/units", new { parentId = Seeder.RootOrgUnit, name = "میز امنیت (نگاشت)" })).Str("id");
+
+        // a directory account in «Domain Users», signed in once, with the security administrator level
+        var domainUsers = app.Ldap.AddGroup("Domain Users");
+        app.Ldap.AddUser("pm.sec", "Admin pm.sec", Password, department: "حراست", memberOf: domainUsers.Dn);
+        var sec = await app.Login("BANK\\pm.sec", Password);
+        var secId = await app.Db.Scalar<Guid>("select id from iam.users where username = 'pm.sec'");
+        await app.Db.Exec("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @root, 'user', @secId, @lvl)",
+            new { root = WellKnown.SystemSecurable, secId, lvl = BuiltinLevels.SecurityAdmin.Id });
+        var access = app.Get<AccessService>();
+        access.InvalidatePrincipals();
+        access.InvalidateSecurables();
+
+        // the mapping guard: not the group with full control, but an empty one and an empty unit for their department
+        var form = (await sec.GetJson("/api/admin/settings/directory")).AsObject();
+        form["groupMappings"] = new JsonArray { new JsonObject { ["directoryGroup"] = "Domain Users", ["groupId"] = managers } };
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form["groupMappings"] = new JsonArray { new JsonObject { ["directoryGroup"] = "Domain Users", ["groupId"] = staff } };
+        form["unitMappings"] = new JsonArray { new JsonObject { ["department"] = "حراست", ["orgUnitId"] = desk } };
+        Assert.Equal(200, await sec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+
+        // the reported way: «staff» nested under the group with full control before the next sign-in makes them a member
+        Assert.Equal(403, await sec.Status(HttpMethod.Post, $"/api/admin/groups/{managers}/children", new { groupId = staff }));
+        // nor a dynamic rule their next sign-in satisfies: a member of «staff», or in the unit their department lands in
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/groups/{dynamic}",
+            new { name = "پویای اعتبارات (نگاشت)", rule = JsonNode.Parse($$"""{"field":"user.groups","op":"contains","value":"{{staff}}"}""") }));
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, $"/api/admin/groups/{dynamic}",
+            new { name = "پویای اعتبارات (نگاشت)", rule = JsonNode.Parse($$"""{"field":"user.orgUnitId","op":"eq","value":"{{desk}}"}""") }));
+
+        // the next sign-in: a member of «staff», in the desk, and still nothing on the workspace
+        Assert.NotNull(await app.Get<DirectoryService>().Authenticate("pm.sec", Password, default));
+        access.InvalidatePrincipals();
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_members where group_id = @staff::uuid and user_id = @secId)", new { staff, secId }));
+        Assert.Equal(Guid.Parse(desk), await app.Db.Scalar<Guid?>("select org_unit_id from iam.users where id = @secId", new { secId }));
+        Assert.False((await access.Effective(app.Ctx(secId), wsSecurable)).Has(Perm.ManagePermissions));
+
+        // a group the directory does not fill for them is other people's: only global rights count
+        Assert.Equal(200, await sec.Status(HttpMethod.Post, $"/api/admin/groups/{managers}/children", new { groupId = tellers }));
+        Assert.Equal(200, await sec.Status(HttpMethod.Put, $"/api/admin/groups/{dynamic}",
+            new { name = "پویای اعتبارات (نگاشت)", rule = JsonNode.Parse($$"""{"field":"user.groups","op":"contains","value":"{{tellers}}"}""") }));
+        // a local security administrator manages other people's memberships as before
+        await app.User("pm_lsec", levels: [BuiltinLevels.SecurityAdmin]);
+        var lsec = await app.Login("pm_lsec");
+        Assert.Equal(200, await lsec.Status(HttpMethod.Post, $"/api/admin/groups/{managers}/children", new { groupId = staff }));
+        access.InvalidatePrincipals();
+        Assert.True((await access.Effective(app.Ctx(secId), wsSecurable)).Has(Perm.ManagePermissions));
+    }
+}
