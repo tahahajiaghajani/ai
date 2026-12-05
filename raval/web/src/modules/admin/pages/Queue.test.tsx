@@ -182,21 +182,34 @@ describe("dead letters", () => {
   });
 
   it("discards what the filter shows", async () => {
+    let answer!: () => void;
+    const filtered = new Promise<void>((r) => { answer = r; });
     const calls = fakeApi({
-      "GET /admin/queue/dead-letters": (_, query) => {
+      "GET /admin/queue/dead-letters": async (_, query) => {
         const all = groups();
         const kind = query.get("kind");
-        return kind ? { failed: 1, dead: 0, groups: all.groups.filter((g) => g.kind === kind) } : all;
+        if (!kind) return all;
+        await filtered;
+        return { failed: 1, dead: 0, groups: all.groups.filter((g) => g.kind === kind) };
       },
       "POST /admin/queue/dead-letters/discard": () => ({ discarded: 1 }),
     });
     const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=dead");
     await waitFor(() => !!page.div.textContent?.includes("notify.deliver"), "the groups");
+    expect(page.div.textContent).toContain("کنار گذاشتن همه");
     typeInto(page.div.querySelector<HTMLInputElement>(".ant-input-search input")!, "docs.ingest");
     // the search button (the clear icon is a button too)
     await click(page.div.querySelector<HTMLElement>(".ant-input-search-btn")!);
     await waitFor(() => calls.some((c) => c.path === "/admin/queue/dead-letters" && c.query.get("kind") === "docs.ingest"), "the filtered view");
+    // while the filter's own view loads, the page neither says there is nothing to see nor acts on the whole of a list
+    // whose count belongs to the filter before
+    expect(page.div.textContent).toContain("notify.deliver");
+    expect(page.div.textContent).not.toContain("کار ناموفقی نیست");
+    expect(page.div.textContent).not.toContain("کنار گذاشتن همه");
+    expect(page.div.textContent).not.toContain("اجرای دوبارهٔ همه");
+    await act(async () => answer());
     await waitFor(() => !page.div.textContent?.includes("notify.deliver"), "the filtered groups");
+    expect(page.div.textContent).toContain("۱ کار ناموفق و ۰ کار متوقف پس از تلاش‌ها");
 
     await click(button(page.div, "کنار گذاشتن همه"));
     await waitFor(() => !!document.body.textContent?.includes("دورهٔ نگهداری"), "what discarding means");

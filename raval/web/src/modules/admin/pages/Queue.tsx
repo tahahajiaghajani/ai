@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Alert, Button, Card, Col, Descriptions, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import { DeleteOutlined, PauseCircleOutlined, PlayCircleOutlined, RedoOutlined, ReloadOutlined } from "@ant-design/icons";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -72,7 +72,8 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
   const [kind, setKind] = useState("");
   const [page, setPage] = useState(1);
   const [shown, setShown] = useState<string | null>(null);
-  const q = useQuery({ queryKey: ["queue-jobs", lane, status, kind, page], queryFn: () => api.get<Paged<any>>("/admin/queue/jobs", { lane, status, kind, page, pageSize: 50 }), refetchInterval: 10_000 });
+  // the rows shown stay until those of another filter or page arrive (no «nothing here» in between)
+  const q = useQuery({ queryKey: ["queue-jobs", lane, status, kind, page], queryFn: () => api.get<Paged<any>>("/admin/queue/jobs", { lane, status, kind, page, pageSize: 50 }), refetchInterval: 10_000, placeholderData: keepPreviousData });
   const refresh = useRefresh();
   return (
     <>
@@ -84,7 +85,7 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
         <Button icon={<ReloadOutlined />} onClick={() => q.refetch()} />
       </Space>
       <ErrorAlert error={q.error} />
-      <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data?.items ?? []}
+      <Table size="small" rowKey="id" loading={q.isLoading || q.isPlaceholderData} dataSource={q.data?.items ?? []}
         pagination={{ current: page, pageSize: 50, total: q.data?.total ?? 0, onChange: setPage, showSizeChanger: false }}
         expandable={{
           expandedRowRender: (j: any) => (
@@ -135,9 +136,16 @@ function DeadLetters() {
   const [status, setStatus] = useState("");
   const [kind, setKind] = useState("");
   const [shown, setShown] = useState<string | null>(null);
-  const q = useQuery({ queryKey: ["queue-dead", lane, status, kind], queryFn: () => api.get<DeadView>("/admin/queue/dead-letters", { lane, status, kind }), refetchInterval: 15_000 });
+  const q = useQuery({
+    queryKey: ["queue-dead", lane, status, kind],
+    queryFn: () => api.get<DeadView>("/admin/queue/dead-letters", { lane, status, kind }),
+    refetchInterval: 15_000,
+    placeholderData: keepPreviousData,
+  });
   const refresh = useRefresh();
   const total = (q.data?.failed ?? 0) + (q.data?.dead ?? 0);
+  // while another filter's view loads the groups before it stay on screen, but «all of this list» waits for its own count
+  const whole = total > 0 && !q.isPlaceholderData;
   // a blank filter is left out: the server reads it as «any»
   const shownFilter: DeadFilter = { lane: lane || undefined, kind: kind || undefined, status: status || undefined };
   const after = () => refresh("queue-dead", "queue-jobs", "queue-stats");
@@ -164,7 +172,7 @@ function DeadLetters() {
         ]} />
         <Input.Search allowClear placeholder="نوع کار (مثل notify.deliver)" className="ltr" style={{ width: 240 }} onSearch={(v) => setKind(v.trim())} />
         <Button icon={<ReloadOutlined />} onClick={() => q.refetch()} />
-        {total > 0 && (
+        {whole && (
           <>
             <Popconfirm title={`همهٔ ${faNum(total)} کار این فهرست دوباره اجرا شوند؟`} onConfirm={() => retry(shownFilter)}>
               <Button icon={<RedoOutlined />}>اجرای دوبارهٔ همه</Button>
@@ -181,7 +189,7 @@ function DeadLetters() {
           {faNum(q.data.failed)} کار ناموفق و {faNum(q.data.dead)} کار متوقف پس از تلاش‌ها
         </Typography.Paragraph>
       )}
-      <Table size="small" loading={q.isLoading} dataSource={q.data?.groups ?? []} pagination={{ pageSize: 20, hideOnSinglePage: true }}
+      <Table size="small" loading={q.isLoading || q.isPlaceholderData} dataSource={q.data?.groups ?? []} pagination={{ pageSize: 20, hideOnSinglePage: true }}
         rowKey={(g) => [g.lane, g.kind, g.status, g.error].join("\n")}
         locale={{ emptyText: "کار ناموفقی نیست." }}
         expandable={{ expandedRowRender: (g) => <GroupJobs group={g} onShow={setShown} /> }}
@@ -223,11 +231,12 @@ function GroupJobs({ group, onShow }: { group: DeadGroup; onShow: (id: string) =
   const q = useQuery({
     queryKey: ["queue-dead", "jobs", group.lane, group.kind, group.status, group.error, page],
     queryFn: () => api.get<Paged<any>>("/admin/queue/dead-letters/jobs", { ...groupFilter(group), page, pageSize: 10 }),
+    placeholderData: keepPreviousData,
   });
   return (
     <>
       <ErrorAlert error={q.error} />
-      <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data?.items ?? []}
+      <Table size="small" rowKey="id" loading={q.isLoading || q.isPlaceholderData} dataSource={q.data?.items ?? []}
         pagination={{ current: page, pageSize: 10, total: q.data?.total ?? 0, onChange: setPage, showSizeChanger: false, hideOnSinglePage: true }}
         columns={[
           { title: "خطا", dataIndex: "lastError", render: (v) => <Typography.Text style={{ maxWidth: 420 }} ellipsis={{ tooltip: v }}>{v}</Typography.Text> },
