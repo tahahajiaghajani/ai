@@ -116,14 +116,14 @@ public sealed partial class ProcessEngine
 
     private async Task AffectCandidates(EngineRun run, TaskRow task, CancellationToken ct)
     {
-        if (task.AssigneeId is { } a) run.Affected.Add(a);
-        foreach (var u in task.CandidateUsers) run.Affected.Add(u);
+        if (task.AssigneeId is { } a) run.Affect(a, task.InstanceId, task.Id);
+        foreach (var u in task.CandidateUsers) run.Affect(u, task.InstanceId, task.Id);
         var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
         if (task.CandidateGroups.Length > 0 || task.CandidateUnits.Length > 0 || roles.Count > 0)
         {
             // the same bound as a new task's announcement (ProcessSettings.LivePushLimit)
             var limit = (await settings.Get<ProcessSettings>(ct)).LivePushLimit;
-            foreach (var u in await AssignmentResolver.ExpandUsers(run.Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, ct)) run.Affected.Add(u);
+            foreach (var u in await AssignmentResolver.ExpandUsers(run.Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, ct)) run.Affect(u, task.InstanceId, task.Id);
         }
     }
 
@@ -144,7 +144,7 @@ public sealed partial class ProcessEngine
         await run.Participant(inst.Row.Id, me, "assignee");
         await run.TaskAction(inst.Row.Id, task.Id, "claim", me, acting.OnBehalfOf, null, null);
         await AffectCandidates(run, task, ct);
-        run.Affected.Add(me);
+        run.Affect(me, inst.Row.Id, task.Id);
     }, ct);
 
     public Task Unclaim(UserContext who, Guid taskId, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
@@ -155,7 +155,7 @@ public sealed partial class ProcessEngine
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = null, claimed_at = null, delegated_from = null, updated_at = now() where id = @id", new { id = task.Id }, ct));
         await run.TaskAction(inst.Row.Id, task.Id, "unclaim", me, null, null, null);
         await AffectCandidates(run, task, ct);
-        run.Affected.Add(me);
+        run.Affect(me, inst.Row.Id, task.Id);
     }, ct);
 
     // ------------------------------------------------------------------------------------------ forward («ارجاع») with a margin note («هامش»)
@@ -180,7 +180,7 @@ public sealed partial class ProcessEngine
                     update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
                     """, new { id = task.Id, target = input.TargetId, now = run.Now }, ct));
                 await run.Participant(inst.Row.Id, input.TargetId, "assignee");
-                await run.Notify(input.TargetId, "task.forwarded", $"ارجاع: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}");
+                await run.Notify(input.TargetId, "task.forwarded", $"ارجاع: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}", inst.Row.Id, task.Id);
                 break;
             }
             case "group":
@@ -210,7 +210,7 @@ public sealed partial class ProcessEngine
         await run.TaskAction(inst.Row.Id, task.Id, "forward", me, acting?.OnBehalfOf, type == "user" ? input.TargetId : null, input.Note?.Trim(),
             new JsonObject { ["targetType"] = type, ["targetId"] = input.TargetId.ToString(), ["targetName"] = targetName });
         await AffectCandidates(run, task, ct);
-        run.Affected.Add(me);
+        run.Affect(me, inst.Row.Id, task.Id);
         await audit.Write(who, "process.task_forwarded", "task", task.Id.ToString(), new { to = targetName, type, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
     }, ct);
 
@@ -232,7 +232,7 @@ public sealed partial class ProcessEngine
                 insert into bpm.task_cc (id, task_id, instance_id, user_id, from_user, note, created_at) values (@id, @task, @inst, @u, @me, @note, @now)
                 """, new { id = Guid.CreateVersion7(), task = task.Id, inst = inst.Row.Id, u, me, note = input.Note?.Trim(), now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "cc");
-            await run.Notify(u, "task.cc", $"رونوشت: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}");
+            await run.Notify(u, "task.cc", $"رونوشت: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}", inst.Row.Id, task.Id);
         }
         await run.TaskAction(inst.Row.Id, task.Id, "cc", me, acting?.OnBehalfOf, null, input.Note?.Trim(),
             new JsonObject { ["users"] = new JsonArray(active.Select(u => (JsonNode?)u.ToString()).ToArray()) });
@@ -256,8 +256,8 @@ public sealed partial class ProcessEngine
         await run.Participant(inst.Row.Id, input.TargetId, "assignee");
         await run.Participant(inst.Row.Id, me, "delegator");
         await run.TaskAction(inst.Row.Id, task.Id, "delegate", me, acting.OnBehalfOf, input.TargetId, input.Note?.Trim(), new JsonObject { ["targetName"] = name });
-        await run.Notify(input.TargetId, "task.delegated", $"تفویض: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}");
-        run.Affected.Add(me);
+        await run.Notify(input.TargetId, "task.delegated", $"تفویض: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}", inst.Row.Id, task.Id);
+        run.Affect(me, inst.Row.Id, task.Id);
         await audit.Write(who, "process.task_delegated", "task", task.Id.ToString(), new { to = name, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
     }, ct);
 
@@ -304,7 +304,7 @@ public sealed partial class ProcessEngine
         if (info is { } i)
         {
             var infoAssignee = await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("select assignee_id from bpm.tasks where id = @i", new { i }, ct));
-            if (infoAssignee is { } ia) run.Affected.Add(ia);
+            if (infoAssignee is { } ia) run.Affect(ia, inst.Row.Id, i);
         }
         await run.ResumeAfterInfo(inst, task, acting.UserId, null, info);
     }, ct);
@@ -316,7 +316,7 @@ public sealed partial class ProcessEngine
         var acting = await Holder(run, who, task, inst, ct);
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set data = @data, draft_by = @me, draft_saved_at = @now, updated_at = now() where id = @id",
             new { id = task.Id, data = new Jsonb(data), me = acting.UserId, now = run.Now }, ct));
-        run.Affected.Add(acting.UserId);
+        run.Affect(acting.UserId, inst.Row.Id, task.Id);
     }, ct);
 
     /// <summary>Participants of a case (holders, people in it) and its managers/monitors may comment and attach files.</summary>
@@ -341,14 +341,14 @@ public sealed partial class ProcessEngine
                 throw ApiException.NotFound("کار پیدا نشد.");
             await run.AddComment(instanceId, taskId, me, body);
             await run.Participant(instanceId, me, "commenter");
-            await AffectCase(run, instanceId, ct);
+            await AffectCase(run, instanceId, taskId, ct);
             return true;
         }, ct);
     }
 
     /// <summary>A comment or file changes the case pages of everyone in the case: its participants and the holders of its
     /// open tasks get the live refresh (their open task and case pages reload).</summary>
-    private static async Task AffectCase(EngineRun run, Guid instanceId, CancellationToken ct)
+    private static async Task AffectCase(EngineRun run, Guid instanceId, Guid? taskId, CancellationToken ct)
     {
         foreach (var u in await run.C.QueryAsync<Guid>(run.Tx.Cmd("""
             select u from (
@@ -357,7 +357,7 @@ public sealed partial class ProcessEngine
               union select unnest(candidate_users) from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting')
             ) x(u) limit 1000
             """, new { instanceId }, ct)))
-            run.Affected.Add(u);
+            run.Affect(u, instanceId, taskId);
     }
 
     public async Task<int> Attach(UserContext who, Guid instanceId, Guid? taskId, Guid[] blobIds, CancellationToken ct)
@@ -376,7 +376,7 @@ public sealed partial class ProcessEngine
                     insert into bpm.attachments (id, instance_id, task_id, blob_id, name, uploaded_by, created_at) values (@id, @instanceId, @taskId, @blob, @name, @me, @now)
                     """, new { id = Guid.CreateVersion7(), instanceId, taskId, blob = b.Id, name = b.FileName, me, now = run.Now }, ct));
             await run.Participant(instanceId, me, "commenter");
-            await AffectCase(run, instanceId, ct);
+            await AffectCase(run, instanceId, taskId, ct);
             return blobs.Count;
         }, ct);
     }
@@ -394,7 +394,7 @@ public sealed partial class ProcessEngine
             await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @u, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id",
                 new { id = task.Id, u, now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "assignee");
-            await run.Notify(u, "task.assigned", $"کار جدید: {task.Name}", input.Note ?? ProcessText.Case(inst.Row.Number), $"/tasks/{task.Id}");
+            await run.Notify(u, "task.assigned", $"کار جدید: {task.Name}", input.Note ?? ProcessText.Case(inst.Row.Number), $"/tasks/{task.Id}", inst.Row.Id, task.Id);
         }
         else
         {

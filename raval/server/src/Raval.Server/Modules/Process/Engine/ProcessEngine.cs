@@ -146,8 +146,9 @@ public sealed partial class ProcessEngine(
         if (run.Affected.Count == 0) return;
         try
         {
-            // coalesced per person (a busy group queue would otherwise push to every member on every task event)
-            await live.KartableChanged(run.Affected, run.Instances.Select(i => i.Row.Id).ToList(), run.ChangedTasks.ToList());
+            // per person, naming only their own cases and tasks, coalesced (a busy group queue would otherwise push to every
+            // member on every task event)
+            await live.KartableChanged(run.Affected);
         }
         catch (Exception e) { log.LogDebug(e, "live push failed"); }
     }
@@ -688,15 +689,15 @@ public sealed partial class ProcessEngine(
             {
                 case "warn":
                     if (task.SlaStatus == Sla.OnTrack) await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", ProcessText.Case(inst.Row.Number), link);
+                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
                     break;
                 case "due":
                     await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", ProcessText.Case(inst.Row.Number), link);
+                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
                     break;
                 case "remind":
                 {
-                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", ProcessText.Case(inst.Row.Number), link);
+                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
                     var index = payload["index"].I() ?? 0;
                     var left = payload["left"].I() ?? 0;
                     if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
@@ -761,13 +762,13 @@ public sealed partial class ProcessEngine(
                     update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
                     """, new { id = task.Id, target, now = run.Now }, ct));
                 await run.Participant(inst.Row.Id, target, "assignee");
-                if (task.AssigneeId is { } old) run.Affected.Add(old);
-                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}");
+                if (task.AssigneeId is { } old) run.Affect(old, inst.Row.Id, task.Id);
+                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}", inst.Row.Id, task.Id);
             }
         }
         if (action != "reassign")
             foreach (var t in targets)
-                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} از مهلت گذشته است.", $"/tasks/{task.Id}");
+                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} از مهلت گذشته است.", $"/tasks/{task.Id}", inst.Row.Id, task.Id);
         await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, targets.Count > 0 ? targets[0] : null, null,
             new JsonObject { ["action"] = action, ["level"] = index + 1 });
     }

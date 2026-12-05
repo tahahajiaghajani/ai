@@ -99,6 +99,59 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task APushNamesToEachPersonOnlyTheCasesAndTasksThatConcernThem()
+    {
+        // the credit department's own process, called by a branch's loan process: one engine run (the officer finishes
+        // «prepare») moves the loan case on and opens the credit case with a task in the department's queue
+        var applicant = await app.CreateUser(Uniq("pp_app"));
+        var officer = await app.CreateUser(Uniq("pp_off"));
+        var credit1 = await app.CreateUser(Uniq("pp_cr1"));
+        var credit2 = await app.CreateUser(Uniq("pp_cr2"));
+        var creditDept = await app.CreateGroup(Uniq("pp_credit"), credit1, credit2);
+        var childKey = "pp_child_" + Guid.NewGuid().ToString("N")[..6];
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("assess", new { assignment = B.ToGroup(creditDept) })}}{{B.End()}}{{B.Flows("start", "assess", "end")}}"""), childKey);
+        var loan = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("prepare", B.UserTask(officer))}}{{B.Call("credit", childKey, new { inputs = "none" })}}{{B.User("decide", B.UserTask(officer))}}{{B.End()}}
+            {{B.Flows("start", "prepare", "credit", "decide", "end")}}
+            """));
+        var r = await app.Start(loan, applicant, new { amount = 5_000_000_000 });
+        var prepare = await app.OneTask(r.InstanceId, "prepare");
+        await Task.Delay(LiveEvents.KartableWindow * 2); // nobody has a window open: the pushes go out at once
+        var before = new[] { officer, credit1, credit2 }.ToDictionary(u => u, u => app.Live.Count(u, "kartable.changed"));
+        await app.Complete(officer, prepare.Id);
+        var assess = await app.OneTask(r.InstanceId, "assess");
+        var child = assess.InstanceId;
+        Assert.NotEqual(r.InstanceId, child);
+        foreach (var u in before.Keys)
+            await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(u, "kartable.changed") > before[u], 5000, "every affected person is pushed");
+        (HashSet<Guid> Instances, HashSet<Guid> Tasks) Named(Guid u)
+        {
+            var pushed = app.Live.Data(u, "kartable.changed").Skip(before[u]).ToList();
+            Assert.All(pushed, d => Assert.False(d?["all"]?.GetValue<bool>() ?? false));
+            return (pushed.SelectMany(d => d?["instances"]?.AsArray() ?? []).Select(x => x!.GetValue<Guid>()).ToHashSet(),
+                pushed.SelectMany(d => d?["tasks"]?.AsArray() ?? []).Select(x => x!.GetValue<Guid>()).ToHashSet());
+        }
+        // the credit officers may not open the loan case: they hear of the credit case and its task only
+        foreach (var credit in new[] { credit1, credit2 })
+        {
+            var (instances, tasks) = Named(credit);
+            Assert.Equal([child], instances);
+            Assert.Equal([assess.Id], tasks);
+        }
+        Assert.False(await app.WithScope(async sp =>
+        {
+            try { await sp.GetRequiredService<ProcessQueries>().Instance(Ctx(credit1), r.InstanceId, default); return true; }
+            catch (ApiException e) when (e.Status == 404) { return false; }
+        }));
+        // the officer hears of their own step and case (their open pages refresh), not of the credit department's
+        var mine = Named(officer);
+        Assert.Contains(r.InstanceId, mine.Instances);
+        Assert.Contains(prepare.Id, mine.Tasks);
+        Assert.DoesNotContain(child, mine.Instances);
+        Assert.DoesNotContain(assess.Id, mine.Tasks);
+    }
+
+    [DbFact]
     public async Task AssigneeSuggestionsLeaveOutTheHolder()
     {
         var holder = await app.CreateUser(Uniq("sg_holder"));
