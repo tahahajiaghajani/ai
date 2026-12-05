@@ -6,6 +6,7 @@ using Raval.Core.Ai;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Expressions;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Settings;
@@ -166,9 +167,11 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
     }
 
     // ------------------------------------------------------------------------------------------ case summary
+    /// <summary>A summary of the case for the person asking: its history and the case data they may read
+    /// (<see cref="Readable"/>) go to the model, and the summary comes back to them.</summary>
     public async Task<object> Summarize(UserContext who, Guid instanceId, CancellationToken ct)
     {
-        var (inst, p, _) = await queries.Instance(who, instanceId, ct);
+        var (inst, p, rights) = await queries.Instance(who, instanceId, ct);
         var timeline = await queries.Timeline(instanceId, ct);
         var model = await models.Get(inst.VersionId, ct: ct);
         var state = new InstanceState { Row = inst, Model = model, Process = p };
@@ -192,11 +195,8 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
             if (line is not null) facts.AppendLine(line);
         }
         var vars = new StringBuilder();
-        foreach (var (k, v) in inst.Variables.Take(40))
-        {
-            if (k is "tasks" or "outcome" || sensitive.Contains(k) || v is null) continue;
-            vars.AppendLine($"{k}: {Truncate(v is JsonValue jv && jv.TryGetValue<string>(out var sv) ? sv : v.ToJsonString(), 200)}");
-        }
+        foreach (var (k, v) in (await Readable(who, inst, model, rights, sensitive, ct)).Take(40))
+            vars.AppendLine($"{k}: {Truncate(v is JsonValue jv && jv.TryGetValue<string>(out var sv) ? sv : v!.ToJsonString(), 200)}");
         var fallback = $"{ProcessText.Case(inst.Number)} در فرایند «{p.Name}» در {Jalali.Format(inst.StartedAt, true, true)} " +
                        $"{(initiator is null ? "" : $"توسط {initiator} ")}آغاز شد. وضعیت: {StatusLabel(inst.Status)}." +
                        (open.Any() ? $" مرحلهٔ جاری: {string.Join("، ", open)}." : "") +
@@ -222,6 +222,71 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
         {
             return new { summary = fallback, ai = false, message = e.Message };
         }
+    }
+
+    /// <summary>
+    /// The case's variables this person may read, for what is made from them and given back to them (the case summary):
+    /// <list type="bullet">
+    /// <item>never a sensitive one: <see cref="ProcessEngine.SensitiveKeys"/>, and the fields marked sensitive in any version of
+    /// a form a step of the case showed (also one its process version no longer names, after a migration);</item>
+    /// <item>never a field a form of the case hides from the person — field access «hiddenFor» of the version a record was
+    /// saved under or of the current one, as the task page reads the case data (<see cref="IFormRecords.ForReader"/>):
+    /// the forms of the case's steps, of its record and of its process version's nodes all count;</item>
+    /// <item>for people who are not monitors of the case — the case page shows the variables to monitors only — only fields
+    /// a step of the case shows on its task page (the step's form version without the fields the step hides; everyone
+    /// who views the case may open each of its steps).</item>
+    /// </list>
+    /// </summary>
+    private async Task<JsonObject> Readable(UserContext who, InstanceRow inst, ProcessModel model, ProcessQueries.Rights rights,
+        HashSet<string> sensitive, CancellationToken ct)
+    {
+        var data = new JsonObject();
+        foreach (var (k, v) in inst.Variables)
+            if (k is not ("tasks" or "outcome") && !sensitive.Contains(k) && v is not null) data[k] = v.DeepClone();
+        if (data.Count == 0) return data;
+        // without a forms module no field has access rules, and steps show no form: the variables are the monitors' alone
+        if (engine.Forms is not { } forms) return who.IsSystem || rights.Monitor ? data : [];
+        var hidden = new HashSet<string>(StringComparer.Ordinal);
+        var seenForms = new HashSet<string>(StringComparer.Ordinal);
+        var seenReads = new HashSet<(Guid, int?, Guid?)>();
+        async Task Read(FormDefinition def, int? version, Guid? recordId)
+        {
+            if (seenForms.Add(def.Key)) hidden.UnionWith(await forms.SensitiveKeys(def.Key, ct));
+            if (who.IsSystem || !seenReads.Add((def.Id, version, recordId))) return;
+            // left out for the person, or masked (sensitive in a record's own version): not readable here
+            var shown = await forms.ForReader(who, def.Id, version, recordId, data, ct);
+            foreach (var (k, v) in data)
+                if (!shown.TryGetPropertyValue(k, out var s) || !JsonNode.DeepEquals(s, v)) hidden.Add(k);
+        }
+        // each step showing a form reads the case data as its task page does (ProcessQueries.TaskDetail)
+        var steps = await db.Query<(Guid FormId, int? Version, Guid? RecordId, JsonObject? States, string? DefaultState)>("""
+            select distinct t.form_id, t.form_version,
+                   case when coalesce(t.config->>'formMode', 'case') = 'case' then i.record_id else t.record_id end,
+                   t.field_states, t.config->>'defaultFieldState'
+            from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+            where t.instance_id = @id and t.form_id is not null
+            """, new { id = inst.Id }, ct);
+        var shownBySteps = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var step in steps)
+        {
+            if (await forms.GetForm(step.FormId, step.Version, ct) is not { } def) continue;
+            var fields = forms.Fields(def.Schema);
+            var states = ProcessEngine.EffectiveStates(step.States, step.DefaultState, fields);
+            foreach (var f in fields)
+                if (states?.GetValueOrDefault(f.Key) != "hidden") shownBySteps.Add(f.Key);
+            await Read(def, step.Version, step.RecordId);
+        }
+        // the case record's form (read by the record's own version) and the forms of the version's nodes (the start form,
+        // steps still to come)
+        var caseKey = inst.CaseFormKey ?? model.NoneStarts(null).FirstOrDefault()?.Obj("form")?["key"].S();
+        var keys = model.Nodes.Values.Select(n => n.Obj("form")?["key"].S()).Append(caseKey).OfType<string>().Distinct();
+        foreach (var key in keys)
+            if (await forms.GetFormByKey(key, ct: ct) is { } def)
+                await Read(def, null, key == caseKey ? inst.RecordId : null);
+        var result = new JsonObject();
+        foreach (var (k, v) in data)
+            if (!hidden.Contains(k) && (who.IsSystem || rights.Monitor || shownBySteps.Contains(k))) result[k] = v?.DeepClone();
+        return result;
     }
 
     private static string? Truncate(string? s, int n) => s is null ? null : s.Length > n ? s[..n] + "…" : s;
