@@ -619,16 +619,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                 return ConditionEvaluator.Num(raw) is { } n ? (JsonValue.Create(n), null) : (null, "عدد معتبر نیست.");
             case "date":
             {
-                // as JalaliDateInput keeps it: the Gregorian day "yyyy-mm-dd" (Jalali «۱۴۰۵/۰۱/۰۱» accepted too)
+                // as JalaliDateInput keeps it: the Gregorian day "yyyy-mm-dd" (Jalali «۱۴۰۵/۰۱/۰۱» accepted too); a time is the
+                // Tehran day it falls on — its own day when it names no zone — never the server machine's
                 if (Jalali.TryParse(str, out var j) && !str.Contains('T')) return (JsonValue.Create(Jalali.ToTehran(j).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), null);
-                return DateTime.TryParse(PersianText.ToLatinDigits(str), CultureInfo.InvariantCulture, DateTimeStyles.None, out var g)
-                    ? (JsonValue.Create(g.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), null) : (null, "تاریخ معتبر نیست.");
+                return TehranClock.TryParseInstant(PersianText.ToLatinDigits(str), out var g)
+                    ? (JsonValue.Create(Jalali.ToTehran(g).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), null) : (null, "تاریخ معتبر نیست.");
             }
             case "datetime":
             {
-                if (Jalali.TryParse(str, out var j) && !str.Contains('T')) return (JsonValue.Create(j.ToString("O")), null);
-                return DateTime.TryParse(PersianText.ToLatinDigits(str), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var g)
-                    ? (JsonValue.Create(g.ToString("O")), null) : (null, "تاریخ معتبر نیست.");
+                // the instant: Tehran's wall clock when the text names no zone, as JalaliDateInput types it
+                if (Jalali.TryParse(str, out var j) && !str.Contains('T')) return (JsonValue.Create(j.ToString("O", CultureInfo.InvariantCulture)), null);
+                return TehranClock.TryParseInstant(PersianText.ToLatinDigits(str), out var g)
+                    ? (JsonValue.Create(g.ToString("O", CultureInfo.InvariantCulture)), null) : (null, "تاریخ معتبر نیست.");
             }
             case "time":
                 return TimeOnly.TryParse(PersianText.ToLatinDigits(str), CultureInfo.InvariantCulture, out var t) ? (JsonValue.Create(t.ToString("HH:mm")), null) : (null, "ساعت معتبر نیست.");

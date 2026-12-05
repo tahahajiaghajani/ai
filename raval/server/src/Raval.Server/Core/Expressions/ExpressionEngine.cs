@@ -193,11 +193,15 @@ public sealed class ExpressionEngine
         // invariant: a fa-IR culture would write the days with .NET's PersianCalendar
         e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
         e.SetValue("now", new Func<string>(() => DateTime.UtcNow.ToString("O")));
-        e.SetValue("addDays", new Func<JsValue, JsValue, string>((d, n) =>
-            ParseDate(d) is { } dt ? dt.AddDays(Num(n)).ToString(d.ToString().Length <= 10 ? "yyyy-MM-dd" : "O", CultureInfo.InvariantCulture) : ""));
+        // dates on Tehran's wall clock (DateValue), as web/src/lib/expr.ts reads them: a date stays a date, a time moves by
+        // Tehran days and keeps its Tehran time of day, and is written back as the instant it then is (UTC, milliseconds)
+        e.SetValue("addDays", new Func<JsValue, JsValue, string>((d, n) => DateValue(d) is not { } x ? ""
+            : x.DateOnly ? x.Wall.AddDays(Num(n)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : Jalali.FromTehran(x.Wall.AddDays(Num(n))).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)));
+        // rounded to hundredths as JavaScript's Math.round (half up), not .NET's banker's rounding: 3 hours is 0.13 in both
         e.SetValue("diffDays", new Func<JsValue, JsValue, double>((a, b) =>
-            ParseDate(a) is { } x && ParseDate(b) is { } y ? Math.Round((x - y).TotalDays, 2) : 0));
-        e.SetValue("jalali", new Func<JsValue, string>(d => ParseDate(d) is { } dt ? Jalali.Format(dt.Kind == DateTimeKind.Utc ? dt : Jalali.FromTehran(dt)) : ""));
+            DateValue(a) is { } x && DateValue(b) is { } y ? Math.Floor((x.Wall - y.Wall).TotalDays * 100 + 0.5) / 100 : 0));
+        e.SetValue("jalali", new Func<JsValue, string>(d => DateValue(d) is { } x ? JalaliText(x.Wall) : ""));
         e.SetValue("faDigits", new Func<JsValue, string>(v => PersianText.ToPersianDigits(v.ToString())));
         e.SetValue("enDigits", new Func<JsValue, string>(v => PersianText.ToLatinDigits(v.ToString())));
         e.SetValue("validNationalCode", new Func<JsValue, bool>(v => IranValidators.NationalCode(v.ToString())));
@@ -208,12 +212,30 @@ public sealed class ExpressionEngine
         e.SetValue("validPostalCode", new Func<JsValue, bool>(v => IranValidators.PostalCode(v.ToString())));
     }
 
-    private static DateTime? ParseDate(JsValue v)
+    /// <summary>
+    /// A value as the date helpers (addDays, diffDays, jalali) read it, on Tehran's wall clock — never the operating system's
+    /// zone: a Jalali date (1405/01/01, ۱۴۰۵/۰۱/۰۱) is its day and a Jalali time (1405/01/01 08:30) that time in Tehran; a
+    /// date (2026-03-21, or other text of ten characters or fewer) is its own day; a time is the instant it names
+    /// (<see cref="TehranClock.TryParseInstant"/>: Tehran's wall clock when it names no zone, so 2026-03-20T22:00 is 22:00 in
+    /// Tehran) as Tehran's clock reads it. web/src/lib/expr.ts reads them the same way
+    /// (tests/Raval.Tests/Core/date-text-cases.json).
+    /// </summary>
+    private static (DateTime Wall, bool DateOnly)? DateValue(JsValue v)
     {
-        var s = v.ToString();
-        if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d))
-            return s.Length <= 10 ? DateTime.SpecifyKind(d.Date, DateTimeKind.Unspecified) : d;
-        return Jalali.TryParse(s, out var j) ? j : null;
+        var s = PersianText.ToLatinDigits(v.ToString()).Trim();
+        // Jalali first: .NET's parser would read 1405/01/01 as a day of the Gregorian year 1405
+        if (Jalali.TryParse(s, out var j)) return s.Contains(':') ? (Jalali.ToTehran(j), false) : (Jalali.ToTehran(j).Date, true);
+        if (s.Length <= 10 && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out var day)
+            && day.Date != DateTime.MinValue.Date)
+            return (day.Date, true);
+        return TehranClock.TryParseInstant(s, out var utc) ? (Jalali.ToTehran(utc), false) : null;
+    }
+
+    /// <summary>1405/01/01: the Jalali date of a wall-clock day.</summary>
+    private static string JalaliText(DateTime wall)
+    {
+        var (y, m, d) = Jalali.ToJalali(wall);
+        return string.Create(CultureInfo.InvariantCulture, $"{y:0000}/{m:00}/{d:00}");
     }
 
     private static void SetJson(Engine engine, string name, JsonNode? value)

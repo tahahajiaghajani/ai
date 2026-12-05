@@ -73,15 +73,46 @@ public static class TehranClock
     /// (a day whose midnight was skipped starts at the change, 01:00), a time they repeated with the offset after it (the
     /// later of the two instants). SQL's core.tehran_instant and the web's fromTehran read wall times the same way.
     /// </summary>
-    public static DateTime FromTehran(DateTime local)
+    public static DateTime FromTehran(DateTime local) =>
+        new(Clamp(local.Ticks - WallOffsetMinutes(local) * TimeSpan.TicksPerMinute), DateTimeKind.Utc);
+
+    /// <summary>The minutes <see cref="FromTehran"/> takes from a wall-clock time (whatever its kind): the offset at the
+    /// instant the wall time gives with the offset at the wall time read as UTC — for callers that keep the instant's range
+    /// themselves instead of clamping it.</summary>
+    public static int WallOffsetMinutes(DateTime local)
     {
         var wall = local.Ticks;
-        var first = OffsetAt(wall);
-        var offset = OffsetAt(Clamp(wall - first * TimeSpan.TicksPerMinute));
-        return new DateTime(Clamp(wall - offset * TimeSpan.TicksPerMinute), DateTimeKind.Utc);
+        return OffsetAt(Clamp(wall - OffsetAt(wall) * TimeSpan.TicksPerMinute));
     }
 
     private static long Clamp(long ticks) => Math.Clamp(ticks, DateTime.MinValue.Ticks, DateTime.MaxValue.Ticks);
+
+    /// <summary>
+    /// The instant (kind Utc) a date or time written as text names, read with the invariant culture and never through the
+    /// operating system's zone: with "Z" or an offset the instant it names; without one Tehran's wall clock
+    /// (<see cref="FromTehran"/>), a date alone its Tehran midnight. SQL's core.try_timestamptz and the web's parseInstant
+    /// (lib/jalali) read ISO text the same way (tests/Raval.Tests/Core/date-text-cases.json). False for text that is no date
+    /// of the invariant culture (Jalali text is <see cref="Jalali.TryParse"/>'s) and for a time without a date (08:15), which
+    /// .NET would put on the machine's today.
+    /// </summary>
+    public static bool TryParseInstant(string? text, out DateTime utc)
+    {
+        utc = default;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var s = text.Trim();
+        // RoundtripKind leaves a time without a zone as it is (Unspecified); "Z" makes it Utc, an offset Local — the machine's
+        // zone, which the offset is read again without
+        if (!DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind | DateTimeStyles.NoCurrentDateDefault, out var parsed)
+            || parsed.Date == DateTime.MinValue.Date) return false;
+        if (parsed.Kind == DateTimeKind.Unspecified)
+        {
+            utc = FromTehran(parsed);
+            return true;
+        }
+        if (!DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var named)) return false;
+        utc = named.UtcDateTime;
+        return true;
+    }
 
     /// <summary>The instant (kind Utc) a <see cref="DateTime"/> names, without the operating system's zone: kind Utc as it
     /// is, Unspecified (a date or time given without a zone) as Tehran's wall clock, Local (what .NET makes of a text with an

@@ -26,8 +26,7 @@ public static class ValueText
                 return J.Text(v) is { } d && DateTime.TryParseExact(d, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
                     ? Jalali.Format(Jalali.FromTehran(day)) : J.Text(v) ?? "";
             case "datetime":
-                return J.Text(v) is { } dt && DateTimeOffset.TryParse(dt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
-                    ? Jalali.Format(at.UtcDateTime, withTime: true) : J.Text(v) ?? "";
+                return J.Text(v) is { } dt && TehranClock.TryParseInstant(dt, out var at) ? Jalali.Format(at, withTime: true) : J.Text(v) ?? "";
             case "user" or "group" or "orgUnit" or "file" or "image" or "signature":
                 return v is JsonObject o ? J.Str(o, "name") ?? "" : J.Text(v) ?? "";
             case "users" or "files":

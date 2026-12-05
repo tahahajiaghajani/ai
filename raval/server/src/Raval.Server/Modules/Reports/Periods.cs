@@ -138,7 +138,8 @@ public static partial class Periods
 
     [GeneratedRegex(@"^\d{4}-\d{2}-\d{2}$")] private static partial Regex IsoDate();
 
-    /// <summary>ISO date (Tehran midnight), Jalali date (1405/01/01, Persian digits too) or an ISO instant.</summary>
+    /// <summary>ISO date (Tehran midnight), Jalali date (1405/01/01, Persian digits too) or an ISO instant (Tehran's wall
+    /// clock when it names no zone: <see cref="TehranClock.TryParseInstant"/>).</summary>
     public static bool TryParseInstant(string? s, out DateTime utc, out bool dateOnly)
     {
         utc = default;
@@ -158,12 +159,8 @@ public static partial class Periods
             dateOnly = !t.Contains(':');
             return true;
         }
-        if (DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var any))
-        {
-            utc = DateTime.SpecifyKind(any, DateTimeKind.Utc);
-            return true;
-        }
-        return false;
+        // an instant: Tehran's wall clock when it names no zone (a bank's own times), never UTC or the machine's zone
+        return TehranClock.TryParseInstant(t, out utc);
     }
 
     private static bool IsMonthStart(DateTime utc)
