@@ -173,6 +173,16 @@ export interface Visual {
   showTable?: boolean;
   /** per measure column (m0 …): its target, red line, gauge scale and table cell rules */
   goals?: Record<string, Goal>;
+  /** per measure column (m0 …) of a bar, line or area chart of one grouping: bars or a line, and its value axis */
+  series?: Record<string, SeriesSetting>;
+}
+
+/** How a measure of a bar, line or area chart is drawn: as bars or a line, against the main value axis (on the right) or a
+ * second one on the left — each axis holds one unit —, or not at all. */
+export interface SeriesSetting {
+  type?: "bar" | "line";
+  axis?: "right" | "left";
+  hidden?: boolean;
 }
 
 /** A table cell rule: a value above or below this one takes the colour. */

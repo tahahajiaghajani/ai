@@ -6,11 +6,15 @@ import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
 import { downloadPost, reportsApi, saveDataUrl, type NarrativeResult, type PrintFormat, type ReportOutput, type Visual } from "./api";
 import { CHART_NAMES, measures as measuresOf } from "./format";
-import { fittingTypes } from "./charts/options";
+import { combines, fittingTypes, type ChartSettings } from "./charts/options";
 import { chartPng } from "./charts/png";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
 import { GoalEditor } from "./GoalEditor";
+import { SeriesEditor } from "./SeriesEditor";
+
+/** The measure choice of a chart that draws every measure (on two axes for two units). */
+const ALL = "*";
 
 /** Facts as a short list, or the model's rewrite once its numbers were checked against the data. */
 export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: NarrativeResult; onPolish?: () => void; polishing?: boolean }) {
@@ -39,7 +43,9 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
  * browser's print, Excel from the server (the saved report's own export, or the ad-hoc spec). Exports are offered only
  * when the output may leave the screen (`canExport`); a print or image is allowed and audited by the server first, and
  * without the right the card prints as a notice only. The measures' goals (`visual.goals`) colour the tiles, the gauge
- * and the table's cells; whoever may change the visual sets them («هدف»).
+ * and the table's cells; whoever may change the visual sets them («هدف»). A bar, line or area chart of one grouping draws
+ * every measure — two units on two value axes — each as bars or a line («سری‌ها», `visual.series`), unless one measure
+ * is chosen.
  */
 export function ReportView({ output, title, visual, onVisualChange, reportId, height }: {
   output: ReportOutput;
@@ -54,6 +60,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   const fitting = fittingTypes(output.result);
   const [type, setType] = useState(fitting.includes(preferred) ? preferred : output.chart.type);
   const [measure, setMeasure] = useState<string | undefined>(visual?.measure);
+  const [series, setSeries] = useState(visual?.series);
   const [narrative, setNarrative] = useState<NarrativeResult>(output.narrative);
   const [polishing, setPolishing] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(false);
@@ -67,6 +74,9 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   const ms = measuresOf(output.result.columns).filter((m) => m.type !== "date");
   const mixed = ms.some((m) => (m.format ?? "") !== (ms[0]?.format ?? ""));
   const change = (next: Visual) => onVisualChange?.({ ...visual, ...next });
+  const settings: ChartSettings = { measure, stacked: visual?.stacked, goals: visual?.goals, series };
+  // every measure drawn unless one is chosen
+  const all = combines(output.result, type, { ...settings, measure: undefined });
 
   const polish = async () => {
     setPolishing(true);
@@ -129,10 +139,17 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
                 size="small"
                 style={{ minWidth: 150 }}
                 placeholder="سنجه"
-                value={measure ?? ms[0]?.key}
-                onChange={(m) => { setMeasure(m); change({ measure: m }); }}
-                options={ms.map((m) => ({ value: m.key, label: m.label }))}
+                value={measure ?? (all ? ALL : ms[0]?.key)}
+                onChange={(m) => {
+                  const one = m === ALL ? undefined : m;
+                  setMeasure(one);
+                  change({ measure: one });
+                }}
+                options={[...(all ? [{ value: ALL, label: "همهٔ سنجه‌ها" }] : []), ...ms.map((m) => ({ value: m.key, label: m.label }))]}
               />
+            )}
+            {all && !measure && ms.length > 1 && (
+              <SeriesEditor result={r} type={type} settings={settings} onChange={(next) => { setSeries(next); change({ series: next }); }} />
             )}
             {onVisualChange && ms.length > 0 && (
               <Button size="small" icon={<AimOutlined />} onClick={() => setGoalsOpen(true)}>هدف</Button>
@@ -154,7 +171,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         }
       >
         {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-        <ReportChart ref={chartRef} result={r} type={type} settings={{ measure, stacked: visual?.stacked, goals: visual?.goals }} height={height} />
+        <ReportChart ref={chartRef} result={r} type={type} settings={settings} height={height} />
         <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
           {r.period && <Tag>{r.period.label}</Tag>}
           {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}

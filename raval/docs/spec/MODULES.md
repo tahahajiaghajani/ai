@@ -210,7 +210,14 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the axes, the third as the bubble's area (its diameter by the square root, 6–48 px) —, colours each group (the
   seven largest of more than eight, the rest grey as «سایر») and names the size measure under the chart; the advisor
   picks it for exactly three measures over more than twelve groups (radar for fewer). Points (scatter, bubble) and
-  radars count only numeric measures: a date measure is no axis of them. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  radars count only numeric measures: a date measure is no axis of them. A **bar, line or area chart of one
+  grouping** (not stacked) draws every measure unless one is chosen («سنجه»): each value axis holds one unit (format
+  and unit), the main one on the right, a second on the left (its ticks aligned to the first's lines; the legend adds
+  «(محور چپ)» to its measures); by default the first unit's measures take the chart's own mark on the main axis and
+  the second unit's are lines on the second; a third unit has no axis until one is freed. «سری‌ها» sets each
+  measure's mark (bars or a line), axis or hiding — kept in the saved visual as `visual.series` (per measure column:
+  `type` bar|line, `axis` right|left, `hidden`); a measure asked onto an axis another unit holds is drawn on the free
+  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
   from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
   `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when

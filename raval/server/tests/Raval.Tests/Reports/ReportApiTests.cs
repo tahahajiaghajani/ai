@@ -357,6 +357,32 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task AReportsSeriesKeepTheirMarksAndAxes()
+    {
+        // the loans' amount and number by branch: the amount as bars on the main axis, the number a line on the second
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new object[] { new { agg = "sum", field = "amount" }, new { agg = "count" } } };
+        var visual = JsonNode.Parse("""
+            {"type":"bar","series":{"m0":{"type":"bar","axis":"right","colour":"red"},"m1":{"type":"line","axis":"left"},
+                                    "m2":{"hidden":true,"type":"pie","axis":"top"},"m3":{"hidden":"yes"},"m9":{"type":"line"},"d0":{"axis":"left"},"m4":"line"}}
+            """)!;
+        var id = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "مبلغ و تعداد وام‌ها", spec, visual }))["id"]!.ToString();
+        var kept = """{"type":"bar","series":{"m0":{"type":"bar","axis":"right"},"m1":{"type":"line","axis":"left"},"m2":{"hidden":true}}}""";
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+        // every run carries it: the report page, its dashboards' widgets
+        Same(kept, (await analyst.PostJson($"/api/reports/{id}/run", new { }))["extra"]!["visual"]);
+
+        // changing how it is drawn is changing the report: refused to its readers, audited for its editors
+        var reader = await fx.Client("rpt_tehran");
+        var swapped = new { type = "line", series = new { m0 = new { type = "line", axis = "left" }, m1 = new { type = "bar", axis = "right" } } };
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.PutAsJsonAsync($"/api/reports/{id}", new { title = "مبلغ و تعداد وام‌ها", visual = swapped })).StatusCode);
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+        Assert.Equal(HttpStatusCode.OK, (await analyst.PutAsJsonAsync($"/api/reports/{id}", new { title = "مبلغ و تعداد وام‌ها", visual = swapped })).StatusCode);
+        Same("""{"type":"line","series":{"m0":{"type":"line","axis":"left"},"m1":{"type":"bar","axis":"right"}}}""", (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+        Assert.Equal(1, await fx.App.Database.Db.Scalar<long>("select count(*) from core.audit_log where action = 'report.updated' and object_id = @id", new { id }));
+    }
+
+    [DbFact]
     public async Task DashboardsRunWidgetsWithGlobalFilters()
     {
         var analyst = await fx.Client("rpt_analyst");

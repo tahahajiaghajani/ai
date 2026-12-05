@@ -1,12 +1,13 @@
 // ECharts options for report results. Right-to-left (category axes start at the right, value axes on the right,
 // legends with the swatch after the text), Persian digits everywhere, the validated categorical palette in fixed
-// order (never cycled: extra categories fold into «سایر»), one value axis per chart (measures of another format are
-// shown one at a time), thin marks with a surface gap, selective labels.
+// order (never cycled: extra categories fold into «سایر»), a value axis per unit (a bar, line or area chart of one
+// grouping draws two units on two axes, each measure as bars or a line; other charts show one unit at a time), thin
+// marks with a surface gap, selective labels.
 import type { EChartsOption } from "echarts";
 import { toGregorian, toJalaali, MONTHS } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
 import type { QueryResult, ResultColumn, Row } from "../api";
-import type { Goal } from "../api";
+import type { Goal, SeriesSetting } from "../api";
 import { cellLabel, dims as dimsOf, fmt, fmtCompact, measures as measuresOf, num } from "../format";
 import { gaugeBands, gaugeScale, goalStatus, type GoalStatus } from "./goals";
 
@@ -35,10 +36,12 @@ export const CONTAIN_LABELS = { outerBoundsMode: "same", outerBoundsContain: "ax
 
 export interface ChartSettings {
   stacked?: boolean;
-  /** measure column to draw (others of a different format would need a second axis) */
+  /** the one measure column to draw */
   measure?: string;
   /** per measure column: target, red line, gauge scale, cell rules (the saved Visual's) */
   goals?: Record<string, Goal>;
+  /** per measure column of a bar, line or area chart of one grouping: its mark and value axis (the saved Visual's) */
+  series?: Record<string, SeriesSetting>;
 }
 
 const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
@@ -83,7 +86,7 @@ function base(): EChartsOption {
 const legend = (show: boolean): EChartsOption["legend"] =>
   show ? { type: "scroll", top: 0, right: 0, align: "right", itemWidth: 12, itemHeight: 8, itemGap: 14, textStyle: { color: TEXT2, fontFamily: FONT } } : { show: false };
 
-/** Measures drawn together: the chosen one, or the first and those sharing its format (one axis only). */
+/** Measures drawn together on one axis: the chosen one, or the first and those of its unit. */
 export function chartMeasures(result: QueryResult, measure?: string): ResultColumn[] {
   const ms = measuresOf(result.columns).filter((m) => m.type !== "date");
   if (measure) {
@@ -91,7 +94,78 @@ export function chartMeasures(result: QueryResult, measure?: string): ResultColu
     if (m) return [m];
   }
   if (ms.length === 0) return [];
-  return ms.filter((m) => (m.format ?? "") === (ms[0].format ?? "") && (m.unit ?? "") === (ms[0].unit ?? ""));
+  return ms.filter((m) => unitOf(m) === unitOf(ms[0]));
+}
+
+/** What an axis's labels read: a measure's format and unit. */
+export const unitOf = (m: ResultColumn) => `${m.format ?? ""}\u001f${m.unit ?? ""}`;
+
+export type Side = "right" | "left";
+const SIDES: Side[] = ["right", "left"];
+/** A measure as a bar, line or area chart draws it: its mark and its value axis. */
+export interface PlannedSeries {
+  measure: ResultColumn;
+  type: "bar" | "line";
+  axis: Side;
+}
+
+/** Whether the chart draws each measure as its own bars or line on up to two value axes: a bar, line or area chart of one
+ * grouping, neither stacked nor showing a single measure. */
+export function combines(result: QueryResult, type: string, s: ChartSettings = {}): boolean {
+  return (type === "bar" || type === "line" || type === "area") && dimsOf(result.columns).length === 1 && !s.stacked && !s.measure;
+}
+
+/**
+ * The measures a bar, line or area chart draws, each with its mark and value axis. A chart that does not combine them
+ * draws the chosen measure, or the first and those of its unit, on the main axis. One that does draws them all on two
+ * axes, each axis holding one unit (its labels read right for every measure on it): first the measures whose axis the
+ * visual names (in column order, while that axis is free or holds their unit), then each of the others beside those of
+ * its unit, else on a free axis, the main one (right) first; a measure the visual hides, or of a third unit, is not drawn
+ * (were all hidden, none is). A measure's mark is the visual's, else the chart's own on the main axis and a line on the
+ * second.
+ */
+export function seriesPlan(result: QueryResult, type: string, s: ChartSettings = {}): PlannedSeries[] {
+  const mark: "bar" | "line" = type === "line" || type === "area" ? "line" : "bar";
+  if (!combines(result, type, s)) return chartMeasures(result, s.measure).map((m) => ({ measure: m, type: mark, axis: "right" }));
+  const all = measuresOf(result.columns).filter((m) => m.type !== "date");
+  const shown = all.filter((m) => !s.series?.[m.key]?.hidden);
+  const ms = shown.length ? shown : all;
+  const held = new Map<Side, string>();
+  const side = new Map<string, Side>();
+  const put = (m: ResultColumn, at: Side) => {
+    held.set(at, unitOf(m));
+    side.set(m.key, at);
+  };
+  for (const m of ms) {
+    const at = s.series?.[m.key]?.axis;
+    if (at && SIDES.includes(at) && (held.get(at) ?? unitOf(m)) === unitOf(m)) put(m, at);
+  }
+  for (const m of ms) {
+    if (side.has(m.key)) continue;
+    const at = SIDES.find((x) => held.get(x) === unitOf(m)) ?? SIDES.find((x) => !held.has(x));
+    if (at) put(m, at);
+  }
+  return ms.filter((m) => side.has(m.key)).map((m) => {
+    const axis = side.get(m.key)!;
+    const asked = s.series?.[m.key]?.type;
+    return { measure: m, axis, type: asked === "bar" || asked === "line" ? asked : axis === "right" ? mark : "line" };
+  });
+}
+
+/** The visual's series after one measure's change: every measure drawn keeps its mark and axis as drawn (moving one moves
+ * no other), hidden ones stay hidden, and the change applies to that measure — given a mark or an axis, it is shown. */
+export function changeSeries(result: QueryResult, type: string, s: ChartSettings, key: string, change: SeriesSetting): Record<string, SeriesSetting> {
+  const next: Record<string, SeriesSetting> = {};
+  for (const [k, v] of Object.entries(s.series ?? {})) if (v.hidden) next[k] = { hidden: true };
+  for (const p of seriesPlan(result, type, s)) next[p.measure.key] = { type: p.type, axis: p.axis };
+  const { hidden: _, ...was } = next[key] ?? {};
+  next[key] = change.hidden ? { ...was, hidden: true } : { ...was, ...change };
+  return next;
+}
+
+/** Whether a measure may go to that axis: it holds no other unit (a measure of another unit drawn on it). */
+export function axisFree(plan: PlannedSeries[], side: Side, m: ResultColumn): boolean {
+  return !plan.some((p) => p.axis === side && p.measure.key !== m.key && unitOf(p.measure) !== unitOf(m));
 }
 
 /** Groups beyond the eighth slot fold into «سایر» (largest first). */
@@ -122,10 +196,13 @@ const categoryAxis = (data: string[], extra: Record<string, any> = {}) => ({
 });
 
 // ---------------------------------------------------------------------------------------------- bar / line
+/** Bars and lines along the first grouping: a second grouping as series (one measure), else every measure the plan draws
+ * (`seriesPlan`), against a second value axis on the left when they are of two units. */
 function cartesian(result: QueryResult, type: string, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
-  const ms = chartMeasures(result, s.measure);
-  if (ds.length === 0 || ms.length === 0) return null;
+  const plan = seriesPlan(result, type, s);
+  if (ds.length === 0 || plan.length === 0) return null;
+  const ms = plan.map((p) => p.measure);
   const rows = result.rows;
   const horizontal = type === "hbar";
   const isLine = type === "line" || type === "area";
@@ -133,6 +210,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   const fmtKey = ms[0].format;
   const unit = ms[0].unit;
   let categories: string[];
+  // each with its mark, axis and measure (its own format in labels and the tooltip)
   let series: any[];
   const axisKeys = uniq(rows.map((r) => String(r[ds[0].key] ?? "")));
   const running = currentBucketKey(ds[0].bucket);
@@ -158,20 +236,28 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
       name,
       data: categories.map((c) => cell.get(c + "\u001f" + name) ?? (isLine ? null : 0)),
       itemStyle: name === OTHER ? { color: MUTED } : { color: SERIES[i] },
+      mark: plan[0].type, axis: plan[0].axis, measure: m,
     }));
   } else {
     const d0 = ds[0];
     categories = rows.map((r) => cellLabel(r, d0.key));
-    series = ms.map((m, i) => ({
-      name: m.label,
-      data: rows.map((r) => (r.isOther ? { value: num(r[m.key]), itemStyle: { color: MUTED } } : num(r[m.key]))),
+    series = plan.map((p, i) => ({
+      name: p.measure.label,
+      data: rows.map((r) => (r.isOther ? { value: num(r[p.measure.key]), itemStyle: { color: MUTED } } : num(r[p.measure.key]))),
       itemStyle: { color: SERIES[i] },
+      mark: p.type, axis: p.axis, measure: p.measure,
     }));
     const prevKey = ms[0].key + "Prev";
     if (result.comparePeriod && rows.some((r) => r[prevKey] !== undefined)) {
-      series.push({ name: `${ms[0].label} (${result.comparePeriod.label})`, data: rows.map((r) => num(r[prevKey])), itemStyle: { color: MUTED }, prev: true });
+      series.push({
+        name: `${ms[0].label} (${result.comparePeriod.label})`, data: rows.map((r) => num(r[prevKey])), itemStyle: { color: MUTED },
+        mark: plan[0].type, axis: plan[0].axis, measure: ms[0],
+      });
     }
   }
+  const sides = uniq(series.map((x) => x.axis)) as Side[];
+  const dual = !horizontal && sides.length === 2;
+  const bars = series.some((x) => x.mark === "bar");
   const single = series.length === 1;
   const fewBars = categories.length <= 15;
   // the running period (this month so far) is drawn lighter / hollow: it is not comparable yet
@@ -185,8 +271,17 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
       })),
     }));
   series = series.map((x) => {
-    const common = { name: x.name, data: x.data, itemStyle: x.itemStyle, emphasis: { focus: "series" as const } };
-    if (isLine) {
+    const m: ResultColumn = x.measure;
+    const common = {
+      name: x.name,
+      data: x.data,
+      itemStyle: x.itemStyle,
+      emphasis: { focus: "series" as const },
+      yAxisIndex: dual && x.axis === "left" ? 1 : undefined,
+      // every value in its own measure's format, whichever axis it is against
+      tooltip: { valueFormatter: (v: any) => fmt(v, m.format, m.unit) },
+    };
+    if (x.mark === "line") {
       return {
         ...common,
         type: "line",
@@ -198,7 +293,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
         lineStyle: { width: 2, color: x.itemStyle?.color, type: "solid" as const },
         itemStyle: { ...x.itemStyle, borderColor: SURFACE, borderWidth: 2 },
         areaStyle: type === "area" || stacked ? { opacity: 0.1 } : undefined,
-        endLabel: single && categories.length > 1 ? { show: true, color: TEXT, fontFamily: FONT, formatter: (p: any) => fmtCompact(p.value, fmtKey) } : undefined,
+        endLabel: single && categories.length > 1 ? { show: true, color: TEXT, fontFamily: FONT, formatter: (p: any) => fmtCompact(p.value, m.format) } : undefined,
       };
     }
     return {
@@ -211,7 +306,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
         ? { ...x.itemStyle, borderColor: SURFACE, borderWidth: 1 }
         : { ...x.itemStyle, borderRadius: horizontal ? [4, 0, 0, 4] : [4, 4, 0, 0] },
       label: single && fewBars && !stacked
-        ? { show: true, position: horizontal ? "left" : "top", color: TEXT2, fontFamily: FONT, fontSize: 11, formatter: (p: any) => fmtCompact(p.value, fmtKey) }
+        ? { show: true, position: horizontal ? "left" : "top", color: TEXT2, fontFamily: FONT, fontSize: 11, formatter: (p: any) => fmtCompact(p.value, m.format) }
         : undefined,
     };
   });
@@ -219,15 +314,20 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   const cat = categoryAxis(categories, horizontal
     ? { inverse: true, position: "right" }
     : { inverse: true, axisLabel: { color: TEXT2, fontFamily: FONT, hideOverlap: true, rotate: !horizontal && categories.length > 8 && longLabels ? 35 : 0 } });
-  const val = valueAxis(fmtKey, horizontal ? { inverse: true } : { position: "right" });
+  // an axis of its side's unit; of two, the second's ticks at the first's lines (its own lines not drawn), and the legend
+  // names the measures against it — names above the axes would run into each other on a narrow card
+  const axisOf = (side: Side) =>
+    valueAxis(plan.find((p) => p.axis === side)!.measure.format, { position: side, ...(dual && side === "left" ? { alignTicks: true, splitLine: { show: false } } : {}) });
+  const val = horizontal ? valueAxis(fmtKey, { inverse: true }) : dual ? SIDES.map(axisOf) : axisOf(sides[0]);
+  const second = new Set(series.filter((x) => x.yAxisIndex === 1).map((x) => x.name as string));
   return {
     ...base(),
-    legend: legend(series.length > 1),
+    legend: series.length > 1 ? { ...(legend(true) as object), formatter: (name: string) => (second.has(name) ? `${name} (محور چپ)` : name) } : legend(false),
     grid: { left: 12, right: 12, top: series.length > 1 ? 40 : 24, bottom: 8, ...CONTAIN_LABELS },
     tooltip: {
       ...(base().tooltip as object),
       trigger: "axis",
-      axisPointer: { type: isLine ? "line" : "shadow", lineStyle: { color: MUTED } },
+      axisPointer: { type: bars ? "shadow" : "line", lineStyle: { color: MUTED } },
       valueFormatter: (v: any) => fmt(v, fmtKey, unit),
     },
     xAxis: horizontal ? val : cat,

@@ -122,7 +122,8 @@ function WidgetView({ w, run, infographic, height, logImage }: {
           <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />} aria-label="تصویر نمودار" onClick={image} />
         )}>
         {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
-        <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals }} />
+        <ReportChart ref={ref} result={out.result} type={type} height={height}
+          settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals, series: run.report?.visual?.series }} />
         {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
       </Card>
     </>

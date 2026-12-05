@@ -1,8 +1,10 @@
-// Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals, bubbles their sizes.
-// Run: npx vitest run src/modules/reports
+// Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals, bubbles their sizes,
+// two units their two value axes. Run: npx vitest run src/modules/reports
 import { describe, expect, it } from "vitest";
-import type { QueryResult } from "../api";
-import { BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, CONTAIN_LABELS, fittingTypes, MUTED, SERIES, STATUS, STATUS_SOFT } from "./options";
+import type { QueryResult, ResultColumn } from "../api";
+import {
+  axisFree, BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, changeSeries, CONTAIN_LABELS, fittingTypes, MUTED, SERIES, seriesPlan, STATUS, STATUS_SOFT,
+} from "./options";
 
 const months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر"];
 const monthly: QueryResult = {
@@ -217,5 +219,95 @@ describe("a bubble chart", () => {
     expect(fittingTypes(two)).not.toContain("bubble");
     const grouped = { ...branches(5), columns: [{ key: "d1", label: "نوع وام", role: "dimension" as const, type: "select", masked: false }, ...branches(5).columns] };
     expect(fittingTypes(grouped)).not.toContain("bubble");
+  });
+});
+
+// the loans of each month: their total amount (rial), their number, and more measures as a test needs them
+const measure = (key: string, label: string, agg: string, format: string): ResultColumn =>
+  ({ key, label, role: "measure", type: "number", agg, format, masked: false });
+const AMOUNT = measure("m0", "مجموع مبلغ", "sum", "currency");
+const COUNT = measure("m1", "تعداد", "count", "integer");
+const loans = (...extra: ResultColumn[]): QueryResult => ({
+  dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+  columns: [{ key: "d0", label: "ماه", role: "dimension", type: "text", bucket: "jalali_month", masked: false }, AMOUNT, COUNT, ...extra],
+  rows: ["فروردین", "اردیبهشت", "خرداد"].map((m, i) => ({
+    d0: `1404-0${i + 1}`, d0Label: `${m} ۱۴۰۴`, m0: (20 + i) * 1e9, m1: 40 + i, m2: (2 + i) * 1e8, m3: 0.9 - i / 10,
+  })),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+const drawn = (o: any) => o.series.map((s: any) => [s.name, s.type, s.yAxisIndex ?? 0]);
+
+describe("a bar, line or area chart of two units", () => {
+  it("draws the second unit as a line against a second value axis on the left", () => {
+    const o: any = buildOption(loans(), "bar");
+    expect(o.yAxis.map((a: any) => a.position)).toEqual(["right", "left"]);
+    expect(o.yAxis[0].axisLabel.formatter(2e10)).toBe("۲۰ میلیارد ریال");
+    expect(o.yAxis[1].axisLabel.formatter(40)).toBe("۴۰");
+    // the second axis's ticks at the first one's lines, which alone are drawn
+    expect(o.yAxis[1]).toMatchObject({ alignTicks: true, splitLine: { show: false } });
+    expect(drawn(o)).toEqual([["مجموع مبلغ", "bar", 0], ["تعداد", "line", 1]]);
+    // each value in its own format, whichever axis; the legend names the measures against the second axis
+    expect(o.series[0].tooltip.valueFormatter(2e10)).toBe("۲۰٬۰۰۰٬۰۰۰٬۰۰۰ ریال");
+    expect(o.series[1].tooltip.valueFormatter(42)).toBe("۴۲");
+    expect(o.legend.formatter("تعداد")).toBe("تعداد (محور چپ)");
+    expect(o.legend.formatter("مجموع مبلغ")).toBe("مجموع مبلغ");
+    // a line chart's main measure is a line too
+    expect(drawn(buildOption(loans(), "line"))).toEqual([["مجموع مبلغ", "line", 0], ["تعداد", "line", 1]]);
+  });
+
+  it("draws each measure as the visual says: its mark and its axis", () => {
+    const swapped: any = buildOption(loans(), "bar", { series: { m0: { type: "line", axis: "left" }, m1: { type: "bar", axis: "right" } } });
+    expect(drawn(swapped)).toEqual([["مجموع مبلغ", "line", 1], ["تعداد", "bar", 0]]);
+    expect(swapped.yAxis[0].axisLabel.formatter(40)).toBe("۴۰");
+    expect(swapped.yAxis[1].axisLabel.formatter(2e10)).toBe("۲۰ میلیارد ریال");
+    // one unit on two axes: the average loan (millions) beside the total (billions) on its own scale
+    const AVERAGE = measure("m2", "میانگین مبلغ", "avg", "currency");
+    const split: any = buildOption(loans(AVERAGE), "bar", { series: { m0: { axis: "right" }, m1: { hidden: true }, m2: { axis: "left", type: "bar" } } });
+    expect(drawn(split)).toEqual([["مجموع مبلغ", "bar", 0], ["میانگین مبلغ", "bar", 1]]);
+    // all of one side: a single axis there
+    const left: any = buildOption(loans(), "bar", { series: { m0: { axis: "left" }, m1: { hidden: true } } });
+    expect(left.yAxis.position).toBe("left");
+    expect(drawn(left)).toEqual([["مجموع مبلغ", "line", 0]]);
+  });
+
+  it("keeps one unit on an axis: a measure asked onto another unit's axis goes to the free one, a third unit waits for one", () => {
+    const plan = (s: any, ...extra: ResultColumn[]) => seriesPlan(loans(...extra), "bar", { series: s }).map((p) => `${p.measure.key}:${p.axis}`);
+    // asked onto one axis, the first keeps it and the other takes the free one
+    expect(plan({ m0: { axis: "right" }, m1: { axis: "right" } })).toEqual(["m0:right", "m1:left"]);
+    const RATE = measure("m3", "نرخ تأیید", "avg", "percent");
+    expect(plan({}, RATE)).toEqual(["m0:right", "m1:left"]);
+    // hiding one frees its axis
+    expect(plan({ m1: { hidden: true } }, RATE)).toEqual(["m0:right", "m3:left"]);
+    // were all hidden, all would be drawn
+    expect(plan({ m0: { hidden: true }, m1: { hidden: true } })).toEqual(["m0:right", "m1:left"]);
+    // an axis is free for a measure of its unit or when no other unit is on it
+    const p = seriesPlan(loans(RATE), "bar");
+    expect([axisFree(p, "right", AMOUNT), axisFree(p, "left", AMOUNT), axisFree(p, "left", RATE), axisFree(p, "left", COUNT)]).toEqual([true, false, false, true]);
+  });
+
+  it("changes one measure and keeps the others as they are drawn", () => {
+    const AVERAGE = measure("m2", "میانگین مبلغ", "avg", "currency");
+    // the average off the total's axis: the total stays on the right, the number keeps its line on the left
+    const moved = changeSeries(loans(AVERAGE), "bar", {}, "m2", { axis: "left" });
+    expect(moved).toEqual({ m0: { type: "bar", axis: "right" }, m1: { type: "line", axis: "left" }, m2: { type: "bar", axis: "left" } });
+    // which cannot be drawn: the left axis holds the number
+    expect(seriesPlan(loans(AVERAGE), "bar", { series: moved }).map((p) => `${p.measure.key}:${p.axis}`)).toEqual(["m0:right", "m1:left", "m2:right"]);
+    // hidden stays hidden, and given an axis a hidden measure is shown
+    const hidden = changeSeries(loans(), "bar", {}, "m1", { hidden: true });
+    expect(hidden).toEqual({ m0: { type: "bar", axis: "right" }, m1: { type: "line", axis: "left", hidden: true } });
+    expect(changeSeries(loans(), "bar", { series: hidden }, "m0", { type: "line" })).toEqual({ m0: { type: "line", axis: "right" }, m1: { hidden: true } });
+    expect(changeSeries(loans(), "bar", { series: hidden }, "m1", { axis: "left" })).toEqual({ m0: { type: "bar", axis: "right" }, m1: { axis: "left" } });
+  });
+
+  it("is not drawn so for one measure chosen, a stacked chart, two groupings or horizontal bars: one unit, one axis", () => {
+    const one: any = buildOption(loans(), "bar", { measure: "m1" });
+    expect(one.yAxis.position).toBe("right");
+    expect(drawn(one)).toEqual([["تعداد", "bar", 0]]);
+    expect(drawn(buildOption(loans(), "bar", { stacked: true }))).toEqual([["مجموع مبلغ", "bar", 0]]);
+    const flat: any = buildOption(loans(), "hbar");
+    expect(flat.xAxis.inverse).toBe(true);
+    expect(drawn(flat)).toEqual([["مجموع مبلغ", "bar", 0]]);
+    const twice: QueryResult = { ...loans(), columns: [{ key: "d1", label: "نوع", role: "dimension", type: "select", masked: false }, ...loans().columns] };
+    expect(Array.isArray((buildOption(twice, "bar") as any).yAxis)).toBe(false);
   });
 });

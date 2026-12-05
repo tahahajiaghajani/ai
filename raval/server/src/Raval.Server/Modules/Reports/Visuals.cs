@@ -7,8 +7,10 @@ namespace Raval.Modules.Reports;
 /// <summary>
 /// How a saved report is drawn (<c>rpt.reports.visual</c>): the chart type and its options, and per measure column (m0 …)
 /// its goal — a target and the red line beyond it (green when the target is met, amber between, red beyond the red line;
-/// higher or lower being better), the gauge's scale, and table cell rules (above or below a value → a status colour).
-/// Kept as written only where it is one of these; anything else is dropped, and a goal that contradicts itself is refused.
+/// higher or lower being better), the gauge's scale, and table cell rules (above or below a value → a status colour); and
+/// per measure column of a bar, line or area chart its series (<c>series</c>: bars or a line, the right — main — or left
+/// value axis, or hidden; the web keeps one unit per axis). Kept as written only where it is one of these; anything else is
+/// dropped, and a goal that contradicts itself is refused.
 /// </summary>
 public static partial class Visuals
 {
@@ -16,6 +18,8 @@ public static partial class Visuals
 
     private static readonly string[] Ops = ["gt", "gte", "lt", "lte"];
     private static readonly string[] Colors = ["good", "warning", "critical"];
+    private static readonly string[] Marks = ["bar", "line"];
+    private static readonly string[] Axes = ["right", "left"];
     public const int MaxRules = 10;
 
     public static JsonObject Clean(JsonNode? visual)
@@ -39,6 +43,20 @@ public static partial class Visuals
             }
             if (errors.Count > 0) throw ApiException.Validation(errors, "هدف یا آستانه‌های گزارش درست نیست.");
             if (clean.Count > 0) o["goals"] = clean;
+        }
+        if (v["series"] is JsonObject series)
+        {
+            var clean = new JsonObject();
+            foreach (var (key, node) in series)
+            {
+                if (!MeasureKey().IsMatch(key) || node is not JsonObject s) continue;
+                var one = new JsonObject();
+                if (s.Str("type") is { } mark && Marks.Contains(mark)) one["type"] = mark;
+                if (s.Str("axis") is { } axis && Axes.Contains(axis)) one["axis"] = axis;
+                if (Bool(s["hidden"]) == true) one["hidden"] = true;
+                if (one.Count > 0) clean[key] = one;
+            }
+            if (clean.Count > 0) o["series"] = clean;
         }
         return o;
     }
