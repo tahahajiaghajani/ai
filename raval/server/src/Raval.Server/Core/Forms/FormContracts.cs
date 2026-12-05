@@ -97,4 +97,15 @@ public interface ICaseSteps
     /// (hidden | readonly | editable | required) of the form's fields in the case's open user tasks on that form (the most
     /// restrictive state when parallel tasks disagree), empty when no open task shows the form.</summary>
     Task<IReadOnlyDictionary<string, string>?> OpenFieldStates(Guid instanceId, Guid formId, CancellationToken ct = default);
+
+    /// <summary>The same for the records of several cases at once (a page of «کارهای من»), each case with the form of its
+    /// record: a case that is not open is left out. One read for them all where the implementation can.</summary>
+    async Task<IReadOnlyDictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>>> OpenFieldStates(
+        IReadOnlyCollection<(Guid Instance, Guid Form)> cases, CancellationToken ct = default)
+    {
+        var result = new Dictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>>();
+        foreach (var c in cases.Distinct())
+            if (await OpenFieldStates(c.Instance, c.Form, ct) is { } states) result[c] = states;
+        return result;
+    }
 }

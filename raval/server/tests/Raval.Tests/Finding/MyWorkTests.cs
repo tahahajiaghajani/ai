@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Raval.Core.Access;
+using Raval.Tests.Bpm;
 using Raval.Tests.Documents;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
@@ -379,6 +380,103 @@ public class MyWorkTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("handler", AssignField(Item(await Work(s.Lead), closed)));
         (await Assign(s.Lead, s.Locked, closed, 1)).EnsureSuccessStatusCode();
         Assert.Contains("assigned", Reasons(await Work(s.Lead), closed));
+    }
+
+    [DbFact]
+    public async Task AssignToMeTakesTheFirstResponsibleFieldTheFormsRulesLeaveOpenInTheRecordsNewState()
+    {
+        var s = await Init();
+        // on branch B the approver locks once filled, the reviewer is read-only, the checker and the auditor's section are not
+        // shown: only the team is open there; on branch A the approver is
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "mw_rules", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"user","key":"approver","label":"تأییدکننده","responsible":true,"readOnlyIf":"approver && branch == 'B'"},
+              {"type":"user","key":"reviewer","label":"بررسی‌کننده","responsible":true,"readOnlyIf":"branch == 'B'"},
+              {"type":"user","key":"checker","label":"کنترل‌کننده","responsible":true,"visibleIf":"branch == 'A'"},
+              {"type":"section","key":"audit","label":"ممیزی","visibleIf":"branch == 'A'","components":[
+                {"type":"user","key":"auditor","label":"ممیز","responsible":true}
+              ]},
+              {"type":"users","key":"team","label":"گروه کار","responsible":true}
+            ],"settings":{"titleTemplate":"{{customer}}"}}
+            """);
+        var sid = await FormsKit.SecurableOf(s.Admin, form);
+        var (me, meId) = await Person(s, "mw_t12", "کارشناس دوازدهم", BuiltinLevels.ContributeLevel.Id, null, sid);
+        var inB = Id(await FormsKit.Create(s.Admin, form, new { customer = "شرکت قفل", branch = "B", team = new[] { User(s.AdminId) } }));
+        var inA = Id(await FormsKit.Create(s.Admin, form, new { customer = "شرکت باز", branch = "A" }));
+        foreach (var rid in new[] { inB, inA }) await s.Admin.PostJson(Url(form, rid, "/comments"), new { body = "@mw_t12 ببینید." });
+
+        var list = await Work(me);
+        Assert.Equal("team", AssignField(Item(list, inB)));
+        Assert.Equal("approver", AssignField(Item(list, inA)));
+        // what the list offered is what «به من بسپار» does
+        var b = await Assign(me, form, inB, Item(list, inB)["version"]!.GetValue<int>());
+        Assert.True(b.IsSuccessStatusCode, $"{(int)b.StatusCode}: {await b.Content.ReadAsStringAsync()}");
+        var answer = await b.Json();
+        Assert.Equal(("team", "گروه کار"), (answer["field"]!.GetValue<string>(), answer["label"]!.GetValue<string>()));
+        var data = answer["record"]!["data"]!;
+        Assert.Equal([s.AdminId.ToString(), meId.ToString()], data["team"]!.AsArray().Select(p => p!["id"]!.GetValue<string>()));
+        Assert.Null(data["reviewer"]);
+        Assert.Null(data["approver"]);
+        var a = await (await Assign(me, form, inA, Item(list, inA)["version"]!.GetValue<int>())).Json();
+        Assert.Equal("approver", a["field"]!.GetValue<string>());
+        Assert.Equal(meId.ToString(), a["record"]!["data"]!["approver"]!["id"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task OnACaseRecordAssignToMeFollowsTheOpenStepAndTheKartable()
+    {
+        var s = await Init();
+        // a process started with the cases form, then a step that keeps the reviewer read-only
+        var key = "mwflow" + Guid.NewGuid().ToString("N")[..6];
+        var processId = (await s.Admin.PostJson("/api/processes", new { workspaceId = s.Workspace, key, name = "گردش پرونده" }))["id"]!.GetValue<Guid>();
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = "mw_cases" } })}}
+            {{B.User("review", new { assignment = B.ToUser(s.AdminId), form = new { key = "mw_cases" }, fieldStates = new { reviewer = "readonly" } }, "بررسی پرونده")}}
+            {{B.End()}}{{B.Flows("start", "review", "end")}}
+            """);
+        await s.Admin.PutJson($"/api/processes/{processId}/draft", new { xml });
+        await s.Admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        async Task<(Guid Instance, string Record)> Start(string customer)
+        {
+            var started = await s.Admin.PostJson($"/api/processes/{processId}/start", new { data = new { customer, branch = "A" } });
+            var instanceId = started["instanceId"]!.GetValue<Guid>();
+            return (instanceId, (await app.Database.Db.Scalar<Guid>("select id from forms.records where process_instance_id = @instanceId", new { instanceId })).ToString());
+        }
+        var (_, rid) = await Start("پروندهٔ گردش");
+        var (doneCase, done) = await Start("پروندهٔ گردش دوم");
+        // list designers, for whom the reviewer is open but for the step, and a clerk who may edit the list's records
+        var (designer, designerId) = await Person(s, "mw_t13", "طراح فهرست", BuiltinLevels.FullControl.Id);
+        var (second, _) = await Person(s, "mw_t15", "طراح دوم", BuiltinLevels.FullControl.Id);
+        var (clerk, _) = await Person(s, "mw_t14", "کارشناس چهاردهم", BuiltinLevels.ContributeLevel.Id);
+        foreach (var r in new[] { rid, done })
+            await s.Admin.PostJson(Url(s.Cases, r, "/comments"), new { body = "@mw_t13 و @mw_t14 و @mw_t15 این پرونده را ببینید." });
+
+        // the designer is offered the team, the first «مسئول» field the open steps leave open (both cases' steps read at
+        // once), and gets it
+        var list = await Work(designer);
+        Assert.Equal(("team", "team"), (AssignField(Item(list, rid)), AssignField(Item(list, done))));
+        var item = Item(list, rid);
+        var taken = await Assign(designer, s.Cases, rid, item["version"]!.GetValue<int>());
+        Assert.True(taken.IsSuccessStatusCode, $"{(int)taken.StatusCode}: {await taken.Content.ReadAsStringAsync()}");
+        var answer = await taken.Json();
+        Assert.Equal("team", answer["field"]!.GetValue<string>());
+        Assert.Equal([designerId.ToString()], answer["record"]!["data"]!["team"]!.AsArray().Select(p => p!["id"]!.GetValue<string>()));
+        // the clerk changes a case's record from the kartable only: nothing offered, and the server says why
+        Assert.Null(Item(await Work(clerk), rid)["assign"]);
+        var refused = await Assign(clerk, s.Cases, rid, await VersionOf(rid));
+        Assert.Equal(403, (int)refused.StatusCode);
+        Assert.Contains("کارتابل", (await FormsKit.ErrorBody(refused))["title"]!.GetValue<string>());
+
+        // once the second case is finished no step holds its record: the reviewer is open there, the team still here
+        var task = (await s.Admin.GetJson("/api/kartable?folder=current"))["items"]!.AsArray().Single(t => t!["instanceId"]!.GetValue<Guid>() == doneCase)!;
+        (await s.Admin.PostAsJsonAsync($"/api/tasks/{task["id"]!.GetValue<Guid>()}/complete", new { data = new { } })).EnsureSuccessStatusCode();
+        Assert.Equal("completed", (await s.Admin.GetJson($"/api/instances/{doneCase}"))["instance"]!["status"]!.GetValue<string>());
+        list = await Work(second);
+        Assert.Equal(("team", "reviewer"), (AssignField(Item(list, rid)), AssignField(Item(list, done))));
+        (await Assign(second, s.Cases, done, Item(list, done)["version"]!.GetValue<int>())).EnsureSuccessStatusCode();
+        Assert.Contains("assigned", Reasons(await Work(second), done));
     }
 
     [DbFact]

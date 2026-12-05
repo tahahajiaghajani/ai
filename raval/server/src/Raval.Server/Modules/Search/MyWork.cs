@@ -3,9 +3,11 @@ using Dapper;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
+using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Search;
 
@@ -24,10 +26,11 @@ public sealed record AssignToMeInput(Guid FormId, Guid RecordId, int? ExpectedVe
 /// <para>«به من بسپار» (<see cref="AssignToMe"/>) puts the person into the record's first «مسئول» field they may change,
 /// or makes them its owner when the record's version has no «مسئول» field, through the record patch path
 /// (<see cref="RecordPatch"/>): edit rights, field access, the open step of the record's case, the form's rules and
-/// validation, the version the person saw (409), history, audit and automation, as a card moved on a board.</para>
+/// validation, the version the person saw (409), history, audit and automation, as a card moved on a board. The list
+/// offers it as the action decides it (<see cref="TargetOf"/>), so what it offers is what the action does.</para>
 /// </summary>
 public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSecurity security, AccessService access, RecordStore records,
-    RecordPatch patch)
+    RecordPatch patch, FormValidator validator, IEnumerable<ICaseSteps> caseSteps)
 {
     public const int DefaultPageSize = 20, MaxPageSize = 100;
 
@@ -47,6 +50,7 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
         public DateTime UpdatedAt { get; set; }
         public int Version { get; set; }
         public Guid? SecurableId { get; set; }
+        public Guid? ProcessInstanceId { get; set; }
         public bool Owned { get; set; }
         public bool Assigned { get; set; }
         public bool Watching { get; set; }
@@ -66,7 +70,8 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
     /// <summary>GET /api/me/work?tab=&amp;page=&amp;pageSize= → <c>{ tab, page, pageSize, total, counts, items }</c>.</summary>
     public async Task<JsonObject> List(UserContext who, string? tab, int? page, int? pageSize, CancellationToken ct)
     {
-        var me = who.Require().Id;
+        var user = who.Require();
+        var me = user.Id;
         tab = string.IsNullOrWhiteSpace(tab) ? "all" : tab.Trim();
         if (!Tabs.Contains(tab)) throw ApiException.BadRequest("زبانهٔ «کارهای من» درست نیست.");
         var size = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
@@ -105,6 +110,7 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
                 // the records' own securables and ACLs at once (unique permissions), not one by one
                 await access.Warm(rows.Where(r => r.SecurableId is not null).Select(r => r.SecurableId!.Value), ct);
                 var byId = current.ToDictionary(c => c.Form.Id);
+                var hints = await Hints(who, user, rows, byId, named, ct);
                 foreach (var row in rows)
                 {
                     var (form, schema) = byId[row.FormId];
@@ -122,7 +128,7 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
                         ["version"] = row.Version,
                         ["reasons"] = new JsonArray(Reasons(row).Select(r => (JsonNode?)r).ToArray()),
                         ["link"] = $"/forms/{row.FormId}/records/{row.Id}",
-                        ["assign"] = await Hint(who, row, form, schema, named, ct),
+                        ["assign"] = hints.GetValueOrDefault(row.Id),
                     });
                 }
             }
@@ -176,7 +182,7 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
             union select c.record_id from forms.comment_mentions m join forms.record_comments c on c.id = m.comment_id
                   where m.user_id = @me and c.deleted_at is null{named.Candidates}
         ), work as (
-            select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at, r.version, r.securable_id,
+            select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at, r.version, r.securable_id, r.process_instance_id,
                    coalesce(r.owner_id = @me, false) as owned,
                    coalesce({named.Assigned}, false) as assigned,
                    coalesce(w.watching, coalesce(r.created_by = @me, false) or coalesce(r.owner_id = @me, false) or coalesce({named.Any}, false)) as watching,
@@ -288,34 +294,110 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
         public static readonly Target ToOwner = new(null, true), Nowhere = new(null, false);
     }
 
-    /// <summary>The first «مسئول» user field of the record's version (<see cref="Collaboration.ResponsibleFields"/>, the
-    /// record's definition first) that is not hidden or read-only for the person and whose value they see (a sensitive
-    /// one with ViewSensitive: a users field keeps the people already in it).</summary>
-    private static Target TargetOf(ParsedSchema schema, ParsedSchema current, IReadOnlyDictionary<string, string> fieldAccess, bool canSensitive)
-    {
-        var fields = Collaboration.ResponsibleFields(schema, current).Select(f => schema.Field(f.Key)).OfType<FieldDef>()
+    /// <summary>What «به من بسپار» is decided on, as the record patch path decides a change: the record's version and the
+    /// form's current one, the record's data, the person's field access and their right to sensitive values on the record,
+    /// and the field states of the open step of the record's case (null when no open case holds it).</summary>
+    private sealed record Facts(ParsedSchema Schema, ParsedSchema Current, JsonObject Data, IReadOnlyDictionary<string, string> FieldAccess,
+        IReadOnlyDictionary<string, string>? Step, bool CanSensitive);
+
+    /// <summary>The «مسئول» user fields of the record's version (<see cref="Collaboration.ResponsibleFields"/>, the record's
+    /// definition first).</summary>
+    private static List<FieldDef> Responsible(ParsedSchema schema, ParsedSchema current) =>
+        Collaboration.ResponsibleFields(schema, current).Select(f => schema.Field(f.Key)).OfType<FieldDef>()
             .Where(f => f.Type is "user" or "users").ToList();
+
+    /// <summary>Whether the form's rules can make the field hidden or read-only: its own visibleIf or readOnlyIf, or a
+    /// container's visibleIf (otherwise only field access and the case's step can).</summary>
+    private static bool RuleBound(ParsedSchema schema, FieldDef f) =>
+        !string.IsNullOrWhiteSpace(f.VisibleIf) || !string.IsNullOrWhiteSpace(f.ReadOnlyIf) || schema.ByKey[f.Key].ContainerConditions.Count > 0;
+
+    /// <summary>The value «به من بسپار» writes into the field: the person in a user field; added to a users field, the
+    /// people already in it kept.</summary>
+    private static JsonNode With(FieldDef f, JsonObject data, SessionUser user)
+    {
+        var me = new JsonObject { ["type"] = "user", ["id"] = user.Id.ToString(), ["name"] = user.DisplayName };
+        if (f.Type == "user") return me;
+        List<JsonNode?> people = data[f.Key] switch
+        {
+            JsonArray a => a.Select(x => x?.DeepClone()).ToList(),
+            JsonObject o => [o.DeepClone()],
+            _ => [],
+        };
+        if (!Collaboration.UserIds(data[f.Key]).Contains(user.Id)) people.Add(me);
+        return new JsonArray(people.ToArray());
+    }
+
+    /// <summary>
+    /// The first «مسئول» user field of the record's version (<see cref="Responsible"/>) that the record patch path lets the
+    /// person fill (<see cref="RecordPatch.Apply"/>): not hidden or read-only for them (field access) nor in the open step of
+    /// the record's case, whose value they see (a sensitive one with ViewSensitive), and that the form's rules — its own
+    /// visibleIf and readOnlyIf, its containers' — keep shown and editable in the state the record takes with the person in
+    /// it, as the patch decides them. The owner when the version has no «مسئول» user field; nowhere when none is theirs to
+    /// change. The list's offer and the action both come from here.
+    /// </summary>
+    private Target TargetOf(Facts x, SessionUser user)
+    {
+        var fields = Responsible(x.Schema, x.Current);
         if (fields.Count == 0) return Target.ToOwner;
+        var states = RecordSecurity.MergeStates(x.Step, x.FieldAccess);
         foreach (var f in fields)
-            if (fieldAccess.GetValueOrDefault(f.Key) is not ("hidden" or "readonly") && (canSensitive || !Sensitive(schema, current, f.Key)))
-                return new Target(f, false);
+        {
+            if (x.FieldAccess.GetValueOrDefault(f.Key) is "hidden" or "readonly") continue;
+            if (x.Step?.GetValueOrDefault(f.Key) is "hidden" or "readonly") continue;
+            if (!x.CanSensitive && Sensitive(x.Schema, x.Current, f.Key)) continue;
+            if (RuleBound(x.Schema, f))
+            {
+                var asked = FormValidator.Clone(x.Data);
+                asked[f.Key] = ValueNormalizer.Normalize(f, With(f, x.Data, user));
+                var scope = FormValidator.Scope(x.Schema, validator.ApplyCalcs(x.Schema, asked));
+                if (!validator.Mode(x.Schema.ByKey[f.Key], scope, states).Editable) continue;
+            }
+            return new Target(f, false);
+        }
         return Target.Nowhere;
     }
 
-    /// <summary>The «به من بسپار» of a listed record: <c>{ field, label }</c> when the person may edit it and is not in its
-    /// «مسئول» fields yet (or, for the owner, may change the owner and is not it); null otherwise.</summary>
-    private async Task<JsonObject?> Hint(UserContext who, WorkRow row, FormRow form, ParsedSchema current, Named named, CancellationToken ct)
+    /// <summary>
+    /// The «به من بسپار» of each listed record (<see cref="TargetOf"/>): <c>{ field, label }</c> when the person may edit
+    /// the record — one of a process case only with list design rights, as its save allows — and is not in its «مسئول»
+    /// fields yet, or, for the owner, may change the owner and is not it; null otherwise. The data of the records it is
+    /// decided on and the open steps of their cases are read at once, not record by record.
+    /// </summary>
+    private async Task<Dictionary<Guid, JsonObject?>> Hints(UserContext who, SessionUser user, List<WorkRow> rows,
+        Dictionary<Guid, (FormRow Form, ParsedSchema Schema)> byId, Named named, CancellationToken ct)
     {
-        if (!row.Editable) return null;
-        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        var target = named.Schemas.TryGetValue((form.Id, row.FormVersion), out var schema)
-            ? TargetOf(schema, current, await security.FieldAccess(who, schema, current, ct), perms.Has(Perm.ViewSensitive))
-            : Target.ToOwner;
-        if (target.Field is { } f)
-            return row.Assigned ? null : new JsonObject { ["field"] = f.Key, ["label"] = f.Label };
-        if (target.Owner && perms.Has(Perm.ManageLists) && !row.Owned)
-            return new JsonObject { ["field"] = "$owner", ["label"] = OwnerLabel };
-        return null;
+        var hints = new Dictionary<Guid, JsonObject?>();
+        var decide = new List<(WorkRow Row, FormRow Form, ParsedSchema Schema, ParsedSchema Current, Perm Perms)>();
+        foreach (var row in rows)
+        {
+            if (!row.Editable) continue;
+            var (form, current) = byId[row.FormId];
+            var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+            // a record of a process case changes from the kartable, unless the person designs the list (RecordStore.Save)
+            if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) continue;
+            // none of the form's versions has a «مسئول» field (FormSchemas.ResponsibleKeys), or not this one: the owner
+            if (!named.Schemas.TryGetValue((form.Id, row.FormVersion), out var schema) || Responsible(schema, current).Count == 0)
+            {
+                if (perms.Has(Perm.ManageLists) && !row.Owned) hints[row.Id] = new JsonObject { ["field"] = "$owner", ["label"] = OwnerLabel };
+                continue;
+            }
+            if (!row.Assigned) decide.Add((row, form, schema, current, perms));
+        }
+        if (decide.Count == 0) return hints;
+        var data = (await db.Query<(Guid Id, JsonObject Data)>("select id, data from forms.records where id = any(@ids)",
+            new { ids = decide.Select(d => d.Row.Id).ToArray() }, ct)).ToDictionary(x => x.Id, x => x.Data);
+        var cases = decide.Where(d => d.Row.ProcessInstanceId is not null).Select(d => (d.Row.ProcessInstanceId!.Value, d.Form.Id)).ToList();
+        IReadOnlyDictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>> steps = cases.Count > 0 && caseSteps.FirstOrDefault() is { } stepsOf
+            ? await stepsOf.OpenFieldStates(cases, ct)
+            : new Dictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>>();
+        foreach (var (row, form, schema, current, perms) in decide)
+        {
+            if (!data.TryGetValue(row.Id, out var recordData)) continue;
+            var step = row.ProcessInstanceId is { } instance ? steps.GetValueOrDefault((instance, form.Id)) : null;
+            var facts = new Facts(schema, current, recordData, await security.FieldAccess(who, schema, current, ct), step, perms.Has(Perm.ViewSensitive));
+            if (TargetOf(facts, user).Field is { } f) hints[row.Id] = new JsonObject { ["field"] = f.Key, ["label"] = f.Label };
+        }
+        return hints;
     }
 
     /// <summary>
@@ -334,24 +416,14 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
         var (row, schema, _) = await records.Readable(who, form, input.RecordId, ct: ct);
         var current = (await forms.Current(form, ct)).Parsed;
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        var target = TargetOf(schema, current, await security.FieldAccess(who, schema, current, ct), perms.Has(Perm.ViewSensitive));
+        // the open step of the record's case, as the patch reads it
+        var step = row.ProcessInstanceId is { } instance && caseSteps.FirstOrDefault() is { } steps ? await steps.OpenFieldStates(instance, form.Id, ct) : null;
+        var target = TargetOf(new Facts(schema, current, row.Data, await security.FieldAccess(who, schema, current, ct), step, perms.Has(Perm.ViewSensitive)), user);
         var set = new JsonObject();
         string field, label;
         if (target.Field is { } f)
         {
-            var me = new JsonObject { ["type"] = "user", ["id"] = user.Id.ToString(), ["name"] = user.DisplayName };
-            if (f.Type == "user") set[f.Key] = me;
-            else
-            {
-                List<JsonNode?> people = row.Data[f.Key] switch
-                {
-                    JsonArray a => a.Select(x => x?.DeepClone()).ToList(),
-                    JsonObject o => [o.DeepClone()],
-                    _ => [],
-                };
-                if (!Collaboration.UserIds(row.Data[f.Key]).Contains(user.Id)) people.Add(me);
-                set[f.Key] = new JsonArray(people.ToArray());
-            }
+            set[f.Key] = With(f, row.Data, user);
             (field, label) = (f.Key, f.Label);
         }
         else if (target.Owner)
