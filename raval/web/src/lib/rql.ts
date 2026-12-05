@@ -6,8 +6,8 @@
 //   amount > 500000000 AND status IN ("ثبت‌شده", "در حال بررسی") ORDER BY amount DESC
 //
 // Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (Asia/Tehran: +03:30, +04:30 in the
-// summers of daylight saving before 1401). Guide: docs/RQL_FA.md.
+// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (lib/jalali's embedded clock: +03:30,
+// +04:30 in the summers of daylight saving before 1401). Guide: docs/RQL_FA.md.
 import type { Condition } from "./conditions";
 import { normalize } from "./persian";
 import { fromTehran, tehranOffset, toGregorian, toJalaali } from "./jalali";

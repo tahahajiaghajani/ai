@@ -73,8 +73,8 @@ public sealed class RqlFormatOptions
 /// </code>
 /// No new evaluator: the compiled condition runs through <see cref="ConditionEvaluator"/> and <see cref="ConditionSql"/>.
 /// Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (<see cref="Jalali"/>: Asia/Tehran, +03:30
-/// and +04:30 in the summers of daylight saving before 1401).
+/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (<see cref="Jalali"/>: the embedded
+/// clock, +03:30 and +04:30 in the summers of daylight saving before 1401).
 /// web/src/lib/rql.ts is the same parser, compiler and formatter; both pass tests/Raval.Tests/Core/rql-cases.json.
 /// Guide: docs/RQL_FA.md.
 /// </summary>
