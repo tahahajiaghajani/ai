@@ -291,6 +291,9 @@ public static class Linter
             else if (rule.Needed(members.Count) > members.Count) Err($"کمیتهٔ «{name}» {Fa(rule.Needed(members.Count))} رأی موافق لازم دارد اما {Fa(members.Count)} عضو دارد.");
             if (rule.Chair is { } c && Guid.TryParse(c, out var chairId) && !members.Any(x => Guid.TryParse(x, out var g) && g == chairId))
                 Err($"رئیس کمیتهٔ «{name}» در فهرست اعضای آن نیست.");
+            // one person, one vote: the engine stops a committee that lists someone twice
+            if (members.GroupBy(x => Guid.TryParse(x, out var g) ? g.ToString() : x.Trim().ToLowerInvariant()).Any(g => g.Count() > 1))
+                Err($"در فهرست اعضای کمیتهٔ «{name}» یک نفر دو بار آمده است؛ هر عضو یک رأی دارد.");
         }
     }
 

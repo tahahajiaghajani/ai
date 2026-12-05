@@ -235,6 +235,8 @@ export interface CommitteeMinutes {
   votes: {
     index: number; memberName: string; chair: boolean; outcome?: string | null; outcomeLabel?: string | null; comment?: string | null; at?: string | null;
     byName?: string | null; onBehalfOfName?: string | null;
+    /** false: a second vote of the same person (one person, one vote), shown but not counted. */
+    counted?: boolean | null;
   }[];
   instance: { id: string; number?: string | null; title?: string | null; processName: string };
 }

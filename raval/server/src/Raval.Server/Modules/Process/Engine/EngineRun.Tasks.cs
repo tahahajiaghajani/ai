@@ -67,6 +67,8 @@ public sealed partial class EngineRun
                 Tx = Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = node, Vars = vars,
                 Approval = approval, MakerChecker = makerChecker, Excluded = excluded, Now = Now,
             }, node.Obj("assignment"), Ct);
+        // a committee member's vote never reaches someone who has another vote in the committee
+        assignment = await CommitteeRoute(inst, t, node, assignment);
         var (formId, formVersion, formKey, mode) = await ResolveTaskForm(inst, node, node.Obj("form"));
         DateTime? due = null, warn = null;
         if (node.Obj("due") is { } dueCfg) (due, warn) = await DueAndWarn(dueCfg, Now, vars, $"مهلت «{node.DisplayName}»");

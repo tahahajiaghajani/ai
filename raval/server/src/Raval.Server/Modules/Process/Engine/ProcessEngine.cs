@@ -269,14 +269,27 @@ public sealed partial class ProcessEngine(
     }
 
     // ====================================================================================== complete
+    /// <summary>The code of the refusal of a second committee vote by one person (403).</summary>
+    public const string CommitteeVoteRefused = "committee_vote";
+
     public async Task<CompleteResult> Complete(UserContext who, Guid taskId, CompleteInput input, CancellationToken ct)
     {
         var me = who.Require().Id;
         var instanceId = await InstanceOfTask(taskId, ct);
-        await InRun(who, instanceId, async run =>
+        Guid? workspace = null;
+        await CommitteeAudited(who, taskId, () => workspace, () => InRun(who, instanceId, Work, ct), ct);
+        var next = await db.Scalar<Guid?>("""
+            select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+            where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
+              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc limit 1
+            """, new { instanceId, me }, ct);
+        return new CompleteResult(instanceId, next);
+
+        async Task<bool> Work(EngineRun run)
         {
             var task = await LoadTask(run.Tx, taskId, ct);
             var inst = await run.Load(task.InstanceId);
+            workspace = inst.Process.WorkspaceId;
             EnsureWorkable(inst, task);
             var acting = await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
             var outcomes = task.Outcomes;
@@ -292,6 +305,8 @@ public sealed partial class ProcessEngine(
                 if (task.ParentTaskId is { } parentId) await run.ResumeAfterInfo(inst, await LoadTask(run.Tx, parentId, ct), acting.UserId, input.Comment, null);
                 return true;
             }
+            // one person, one vote: not a second vote in a committee, nor a member's vote cast by another member
+            await DemandCommitteeSeat(run, inst, task, acting.UserId, null, handoff: false);
             var (data, recordId) = outcome == "withdraw" && task.Kind == "rework"
                 ? ([], null)
                 : await SaveTaskForm(run, inst, task, input.Data ?? [], who, ct);
@@ -300,13 +315,7 @@ public sealed partial class ProcessEngine(
             await audit.Write(who, "process.task_completed", "task", taskId.ToString(),
                 new { outcome, onBehalfOf = acting.OnBehalfOf, instance = inst.Row.Number, step = task.Name }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
-        }, ct);
-        var next = await db.Scalar<Guid?>("""
-            select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
-            where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
-              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc limit 1
-            """, new { instanceId, me }, ct);
-        return new CompleteResult(instanceId, next);
+        }
     }
 
     internal static void EnsureWorkable(InstanceState inst, TaskRow task)
@@ -820,6 +829,9 @@ public sealed partial class ProcessEngine(
             if (target.Assignee is { } person)
             {
                 if (await MakerCheckerBlocks(run, inst, task, person, ct)) problem = $"طبق اصل چهار چشم «{targetName}» نمی‌تواند این مرحله را انجام دهد؛ فقط اعلان شد.";
+                // one person, one vote: a committee member's vote is not handed to someone who has another one
+                else if (person != task.AssigneeId && await run.CommitteeRefusal(inst, task, person, holding: true) is not null)
+                    problem = $"«{targetName}» در این کمیته رأی دیگری دارد؛ رأی این عضو به او سپرده نشد و فقط اعلان شد.";
                 else if (person != task.AssigneeId)
                 {
                     await run.C.ExecuteAsync(run.Tx.Cmd("""

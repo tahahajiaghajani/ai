@@ -230,8 +230,9 @@ public class ModelTests
             {{B.User("badOutcome", Step(new { chair = c.ToString(), vetoOutcome = "block" }), null, mi)}}
             {{B.User("notApproval", Step(new { quorum = 2 }, approval: false), null, mi)}}
             {{B.User("badChair", Step(new { chair = "form.chair ==" }, "form.members"), null, mi)}}
+            {{B.User("twice", Step(new { quorum = 2 }, System.Text.Json.JsonSerializer.Serialize(new[] { a.ToString(), b.ToString(), a.ToString().ToUpperInvariant() })), null, mi)}}
             {{B.End()}}
-            {{B.Flows("start", "ok", "fromForm", "noMi", "noChair", "tooMany", "outsider", "badOutcome", "notApproval", "badChair", "end")}}
+            {{B.Flows("start", "ok", "fromForm", "noMi", "noChair", "tooMany", "outsider", "badOutcome", "notApproval", "badChair", "twice", "end")}}
             """);
         var r = await Linter.Run(xml, Expr, new Refs());
         List<string> Committee(string id) => [.. r.Issues.Where(i => i.ElementId == id && i.Code == "committee").Select(i => i.Message)];
@@ -244,6 +245,9 @@ public class ModelTests
         Assert.Contains(Committee("badOutcome"), m => m.Contains("block"));
         Assert.Contains(Committee("notApproval"), m => m.Contains("approve"));
         Assert.Single(Committee("badChair"));
+        // one person, one vote: a member listed twice (however the id is written) is refused before publishing
+        Assert.Contains(Committee("twice"), m => m.Contains("دو بار"));
+        Assert.DoesNotContain(Committee("ok"), m => m.Contains("دو بار"));
     }
 
     [Fact]

@@ -730,7 +730,7 @@ public sealed partial class EngineRun
         }
         if (n > 1000) throw new EngineFault($"چندنمونه‌ای «{node.DisplayName}» بیش از ۱۰۰۰ نمونه دارد.");
         var committee = CommitteeRule.Of(node.Obj("committee"));
-        var chair = committee is null ? null : CommitteeChair(node, committee, items, vars);
+        var (chair, people) = committee is null ? (null, null) : await CommitteeStart(node, committee, items, vars);
         body.Loop = new JsonObject
         {
             ["n"] = n, ["completed"] = 0, ["active"] = 0, ["next"] = 0, ["sequential"] = mi.Sequential,
@@ -741,6 +741,8 @@ public sealed partial class EngineRun
         {
             body.L["startedAt"] = Now.ToString("O");
             body.L["chair"] = chair;
+            // the person of each member's place: no vote is routed to, nor cast by, someone who has another one
+            body.L["people"] = people;
         }
         await Wait(inst, body, "mi");
         if (n <= 0)

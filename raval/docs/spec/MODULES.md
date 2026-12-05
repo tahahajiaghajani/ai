@@ -67,8 +67,16 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   `tasks.<step>` {outcome, approved, reason, minutes}), the minutes («صورتجلسه», `bpm.committee_minutes`: the rule,
   every member's vote, comment and time, who voted for whom, the members who did not vote) are kept with the case
   and printed from the case page (`/instances/:id/minutes/:mid`), the history shows `committee_decision` and the audit
-  `process.committee_decided`. A committee whose chair is not a member, with no members or more approvals needed than
-  members raises a `committee` incident; the linter checks the same where it can. A **simple designer** too:
+  `process.committee_decided`. A committee whose chair is not a member, with no members, more approvals needed than
+  members or one person listed twice raises a `committee` incident; the linter checks the same where it can. **One
+  person, one vote:** the person of each member's place is kept with the vote (loop `people`); a member's vote is never
+  routed to someone who has another vote in the committee (another member, whoever holds another member's open vote or
+  cast one) — an out-of-office deputy who has one is passed over and the vote stays with the member, noted; any other
+  such route (the rule, maker-checker's manager) raises a `committee` incident on that vote. Casting a second vote, or a
+  member's vote as another member's deputy, is refused (403 `committee_vote`, audited outside the rolled-back
+  transaction as `process.committee_vote_refused`; the task page shows why and offers nothing), and so is claiming,
+  forwarding, delegating or reassigning a member's vote to such a person. The decision counts people, not tasks: of one
+  person's votes only the first counts (the minutes mark the others `counted: false`). A **simple designer** too:
   a linear approval chain (steps + approvers + conditions) that generates BPMN with auto layout.
   **Lint** before publish: dead ends, missing default flow, user task without assignment, service task without
   error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts.

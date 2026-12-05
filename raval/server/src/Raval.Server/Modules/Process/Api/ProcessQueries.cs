@@ -443,10 +443,14 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var task = await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
         var (inst, p, rights) = await Instance(who, task.InstanceId, ct);
         var acting = task.Open ? await engine.ActingFor(who, task, p, ct) : null;
-        // maker-checker: the initiator and exclusive performers (or people acting for them) see the step but hold nothing
-        var blocked = acting is not null && await engine.MakerCheckerBlocked(task, inst, acting, ct);
-        var holder = acting is not null && task.Open && !blocked;
         var model = await models.Get(inst.VersionId, ct: ct);
+        var node = model.Nodes.GetValueOrDefault(task.NodeId);
+        // maker-checker: the initiator and exclusive performers (or people acting for them) see the step but hold nothing;
+        // so does, in a committee, whoever has another vote in it (one person, one vote)
+        var blocked = acting is not null && await engine.MakerCheckerBlocked(task, inst, acting, ct);
+        var committeeRefusal = acting is not null && !blocked ? await engine.CommitteeRefusal(task, node, acting.UserId, ct) : null;
+        blocked = blocked || committeeRefusal is not null;
+        var holder = acting is not null && task.Open && !blocked;
         var contribute = rights.View;
 
         // form: schema + field states + data
@@ -511,7 +515,6 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             attach = contribute,
             reassign = task.Open && rights.Manage,
         };
-        var node = model.Nodes.GetValueOrDefault(task.NodeId);
         var names = await db.Rows("""
             select (select display_name from iam.users where id = @a) as assignee, (select display_name from iam.users where id = @d) as delegated_from,
                    (select display_name from iam.users where id = @c) as completed_by, (select display_name from iam.users where id = @o) as on_behalf_of,
@@ -549,7 +552,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             },
             form,
             actions,
-            makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
+            makerChecker = committeeRefusal ?? (blocked ? ProcessEngine.MakerCheckerMessage : null),
             canAct = holder,
             infoRequests = info,
             history = await Timeline(inst.Id, ct),

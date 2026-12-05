@@ -65,7 +65,10 @@ export function MinutesPage() {
                 {v.memberName} {v.chair && <Tag color="gold">رئیس</Tag>}
                 {v.byName && <div className="muted" style={{ fontSize: 12 }}>ثبت رأی: {v.byName}{v.onBehalfOfName ? ` به جانشینی از ${v.onBehalfOfName}` : ""}</div>}
               </td>
-              <td style={cell}>{v.outcome ? v.outcomeLabel ?? v.outcome : <span className="muted">رأی نداد</span>}</td>
+              <td style={cell}>
+                {v.outcome ? v.outcomeLabel ?? v.outcome : <span className="muted">رأی نداد</span>}
+                {v.counted === false && <div className="muted" style={{ fontSize: 12 }}>شمرده نشد: رأی دوم همان شخص</div>}
+              </td>
               <td style={{ ...cell, whiteSpace: "pre-wrap" }}>{v.comment ?? ""}</td>
               <td style={cell}>{v.at ? formatJalali(v.at, true) : ""}</td>
               <td style={cell} />

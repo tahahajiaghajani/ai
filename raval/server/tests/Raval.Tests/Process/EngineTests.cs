@@ -581,6 +581,103 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task OnePersonHasOneVoteInACommitteeEvenAsAnAbsentMembersDeputy()
+    {
+        // the chair is away and their out-of-office deputy sits on the committee: «two of three with the chair» must not be
+        // decided by two people, one of them voting twice
+        var a = await User("one_a");
+        var b = await User("one_b");
+        var chair = await User("one_chair");
+        var init = await User("one_init");
+        await app.Delegate(chair, a);
+        var p = await app.Deploy(CommitteeProcess(CommitteeStep([a, b, chair], new { chair = chair.ToString(), quorum = 2, chairMustApprove = true })));
+        var r = await app.Start(p, init);
+        var tasks = await app.OpenTasks(r.InstanceId);
+        // the chair's vote is not routed to the deputy, who has a vote of their own: it stays with the chair, noted
+        Assert.Equal(new[] { a, b, chair }.OrderBy(x => x), tasks.Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        var chairs = tasks.Single(t => t.AssigneeId == chair);
+        Assert.Null(chairs.DelegatedFrom);
+        Assert.Contains("خود در این کمیته رأی دارد", chairs.Config!["note"]!.GetValue<string>());
+        Guid TaskOf(Guid u) => tasks.Single(t => t.AssigneeId == u).Id;
+
+        // the deputy still acts for the chair, but the task page offers them nothing and the vote is refused — and audited
+        var page = KartableTests.J(await app.WithScope(sp => sp.GetRequiredService<ProcessQueries>().TaskDetail(ProcessTestApp.Ctx(a), chairs.Id, default)));
+        Assert.False(page["canAct"]!.GetValue<bool>());
+        Assert.Contains("هر نفر یک رأی", page["makerChecker"]!.GetValue<string>());
+        var refused = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Complete(a, chairs.Id, "approve"));
+        Assert.Equal((403, ProcessEngine.CommitteeVoteRefused), (refused.Status, refused.Code));
+        Assert.Equal(1, await app.Database.Db.Scalar<long>(
+            "select count(*) from core.audit_log where action = 'process.committee_vote_refused' and object_id = @id", new { id = chairs.Id.ToString() }));
+        Assert.Equal(3, (await app.OpenTasks(r.InstanceId)).Count);
+        // nor is a member's vote handed to another member
+        var handed = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Engine(e => e.Forward(ProcessTestApp.Ctx(b), TaskOf(b), new ForwardInput(a, "user", null), default)));
+        Assert.Equal(ProcessEngine.CommitteeVoteRefused, handed.Code);
+
+        // the two members approve: the chair's approval is still needed, and the deputy, having voted, cannot give it
+        await app.Complete(a, TaskOf(a), "approve");
+        await app.Complete(b, TaskOf(b), "approve");
+        Assert.Equal(chairs.Id, Assert.Single(await app.OpenTasks(r.InstanceId)).Id);
+        var again = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Complete(a, chairs.Id, "approve"));
+        Assert.Equal(ProcessEngine.CommitteeVoteRefused, again.Code);
+        await app.Complete(chair, chairs.Id, "approve");
+        Assert.Contains("approved", await app.Trail(r.InstanceId));
+        var votes = (await Minutes(init, r.InstanceId))["votes"]!.AsArray();
+        Assert.All(votes, v => Assert.True(v!["counted"]!.GetValue<bool>()));
+        Assert.All(votes, v => Assert.Null(v!["byName"]));
+    }
+
+    [DbFact]
+    public async Task ACommitteeThatWouldGiveOnePersonTwoVotesStops()
+    {
+        var a = await User("twice_a");
+        var b = await User("twice_b");
+        var init = await User("twice_init");
+        var p = await app.Deploy(CommitteeProcess(new
+        {
+            assignment = new { rule = "variable", variable = "member" }, approval = true,
+            multiInstance = new { collection = "committee", elementVariable = "member", outputCollection = "votes" },
+            committee = new { quorum = 2 },
+        }));
+        // a member listed twice: the step stops with an incident naming them, before any vote goes out
+        var r = await app.Start(p, init, new { committee = new[] { a.ToString(), b.ToString(), a.ToString() } });
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        var (node, error) = Assert.Single(await app.Incidents(r.InstanceId));
+        Assert.Equal("committee", node);
+        Assert.Contains("دو بار", error);
+
+        // the initiator sits on the committee: maker-checker sends their vote to their manager, who sits on it too — that
+        // vote stops instead of becoming the manager's second
+        var manager = await User("twice_mgr");
+        var maker = await app.CreateUser("twice_maker_" + Guid.NewGuid().ToString("N")[..6], managerId: manager);
+        var r2 = await app.Start(p, maker, new { committee = new[] { maker.ToString(), manager.ToString(), b.ToString() } });
+        Assert.Equal(new[] { manager, b }.OrderBy(x => x), (await app.OpenTasks(r2.InstanceId)).Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        var stopped = Assert.Single(await app.Incidents(r2.InstanceId));
+        Assert.Contains("رأی دیگری دارد", stopped.Error);
+    }
+
+    [Fact]
+    public void ACommitteeCountsPeopleNotTasks()
+    {
+        var rule = CommitteeRule.Of(new JsonObject { ["quorum"] = 2 })!;
+        var one = Guid.NewGuid();
+        JsonObject Vote(int i, Guid by, string outcome = "approve") => new() { ["index"] = i, ["item"] = $"m{i}", ["outcome"] = outcome, ["by"] = by.ToString() };
+        // one person's two approvals are one: undecided while the third member may still vote, lost when the vote ended
+        Assert.False(Committee.Decide(rule, 3, [Vote(0, one), Vote(1, one)], null, final: false).Decided);
+        var lost = Committee.Decide(rule, 3, [Vote(0, one), Vote(1, one), Vote(2, Guid.NewGuid(), "reject")], null, final: true);
+        Assert.Equal((true, false), (lost.Decided, lost.Approved));
+        Assert.Equal(2, Committee.Counted([Vote(0, one), Vote(1, one), Vote(2, Guid.NewGuid())]).Count);
+        // two people: carried
+        Assert.True(Committee.Decide(rule, 3, [Vote(0, one), Vote(1, Guid.NewGuid())], null, final: false).Approved);
+        // a refusal: a second vote, or another member's place
+        var loop = new JsonObject { ["results"] = new JsonArray(Vote(0, one)) };
+        Guid?[] people = [one, Guid.NewGuid(), Guid.NewGuid()];
+        Assert.NotNull(Committee.Refusal(loop, 1, one, people));
+        Assert.NotNull(Committee.Refusal(new JsonObject(), 2, people[1]!.Value, people));
+        Assert.Null(Committee.Refusal(loop, 2, people[2]!.Value, people));
+        Assert.Null(Committee.Refusal(loop, 2, Guid.NewGuid(), people));
+    }
+
+    [DbFact]
     public async Task TheCompletionConditionSeesWhoVotedWhat()
     {
         var a = await User("ccw_a");

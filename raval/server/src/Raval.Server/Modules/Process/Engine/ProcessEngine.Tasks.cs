@@ -4,6 +4,7 @@ using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Engine;
 
@@ -20,13 +21,37 @@ public sealed partial class ProcessEngine
     {
         who.Require();
         var instanceId = await InstanceOfTask(taskId, ct);
-        await InRun(who, instanceId, async run =>
+        Guid? workspace = null;
+        await CommitteeAudited(who, taskId, () => workspace, () => InRun(who, instanceId, async run =>
         {
             var task = await LoadTask(run.Tx, taskId, ct);
             var inst = await run.Load(task.InstanceId);
+            workspace = inst.Process.WorkspaceId;
             await op(run, inst, task);
             return true;
-        }, ct);
+        }, ct), ct);
+    }
+
+    /// <summary>Runs a task action; a second committee vote it refused (<see cref="CommitteeVoteRefused"/>, inside the
+    /// transaction it rolled back) is audited after that transaction, outside it.</summary>
+    private async Task CommitteeAudited(UserContext who, Guid taskId, Func<Guid?> workspace, Func<Task> action, CancellationToken ct)
+    {
+        try { await action(); }
+        catch (ApiException e) when (e.Code == CommitteeVoteRefused)
+        {
+            await audit.Write(who, "process.committee_vote_refused", "task", taskId.ToString(), new { reason = e.Message }, workspace(), null, ct);
+            throw;
+        }
+    }
+
+    /// <summary>One person, one vote: a committee member's vote is not cast by, nor (<paramref name="handoff"/>) claimed by,
+    /// handed to or reassigned to <paramref name="person"/> when they have another vote in the committee
+    /// (<see cref="EngineRun.CommitteeRefusal"/>). <paramref name="name"/>: the person's name when they are not the one acting.</summary>
+    private static async Task DemandCommitteeSeat(EngineRun run, InstanceState inst, TaskRow task, Guid person, string? name, bool handoff = true)
+    {
+        if (await run.CommitteeRefusal(inst, task, person, holding: handoff) is not { } refusal) return;
+        throw new ApiException(403, CommitteeVoteRefused, name is null ? refusal
+            : $"«{name}» در این کمیته رأی دیگری دارد و رأی این عضو به او سپرده نمی‌شود؛ هر نفر یک رأی دارد.");
     }
 
     /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing).</summary>
@@ -96,6 +121,23 @@ public sealed partial class ProcessEngine
         return excluded.Contains(acting.UserId) || acting.OnBehalfOf is { } b && excluded.Contains(b);
     }
 
+    /// <summary>
+    /// The task page's reading of <see cref="EngineRun.CommitteeRefusal"/> (outside an engine transaction): why
+    /// <paramref name="actor"/> may not cast this committee member's vote — they voted in the committee already, or sit on
+    /// it and would vote in another member's place — or null. <paramref name="node"/> is the task's step.
+    /// </summary>
+    public async Task<string?> CommitteeRefusal(TaskRow task, FlowNode? node, Guid actor, CancellationToken ct)
+    {
+        if (node?.Obj("committee") is null || task.TokenId is not { } tid || !task.Open) return null;
+        var child = await db.One<TokenRow>($"select {TokenRow.Columns} from bpm.tokens where id = @tid", new { tid }, ct);
+        if (child is not { IsMiChild: true, ParentId: { } bid }) return null;
+        var body = await db.One<TokenRow>($"select {TokenRow.Columns} from bpm.tokens where id = @bid and status in ('active', 'waiting')", new { bid }, ct);
+        if (body is null) return null;
+        // the people its start found (a vote started before they were kept: the members' ids)
+        var people = (body.L["people"] as JsonArray ?? body.L["items"] as JsonArray ?? []).Select(p => p.G()).ToList();
+        return Committee.Refusal(body.L, child.Loop?["index"].I() ?? 0, actor, people);
+    }
+
     /// <summary>The people who may not hold this approval step (empty when it is not one or maker-checker is off).</summary>
     public async Task<HashSet<Guid>> MakerCheckerExcluded(TaskRow task, InstanceRow inst, CancellationToken ct)
     {
@@ -129,6 +171,7 @@ public sealed partial class ProcessEngine
         if (task.AssigneeId == me) return;
         if (task.AssigneeId is not null) throw ApiException.Conflict("این کار را همکار دیگری برداشته است.", "claimed");
         var acting = await Holder(run, who, task, inst, ct);
+        await DemandCommitteeSeat(run, inst, task, me, null);
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @me, claimed_at = @now, delegated_from = @behalf, updated_at = now() where id = @id",
             new { id = task.Id, me, now = run.Now, behalf = acting.OnBehalfOf }, ct));
         await run.Participant(inst.Row.Id, me, "assignee");
@@ -166,6 +209,7 @@ public sealed partial class ProcessEngine
                 targetName = await UserName(run, input.TargetId, ct);
                 if (await MakerCheckerBlocks(run, inst, task, input.TargetId, ct))
                     throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{targetName}» نمی‌تواند این مرحله را انجام دهد.");
+                await DemandCommitteeSeat(run, inst, task, input.TargetId, targetName);
                 await run.C.ExecuteAsync(run.Tx.Cmd("""
                     update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
                     """, new { id = task.Id, target = input.TargetId, now = run.Now }, ct));
@@ -239,6 +283,7 @@ public sealed partial class ProcessEngine
         var name = await UserName(run, input.TargetId, ct);
         if (await MakerCheckerBlocks(run, inst, task, input.TargetId, ct))
             throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{name}» نمی‌تواند این مرحله را انجام دهد.");
+        await DemandCommitteeSeat(run, inst, task, input.TargetId, name);
         var owner = task.DelegatedFrom ?? acting.OnBehalfOf ?? me;
         await run.C.ExecuteAsync(run.Tx.Cmd("""
             update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = @owner, updated_at = now() where id = @id
@@ -381,6 +426,7 @@ public sealed partial class ProcessEngine
         {
             var name = await UserName(run, u, ct);
             if (await MakerCheckerBlocks(run, inst, task, u, ct)) throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{name}» نمی‌تواند این مرحله را انجام دهد.");
+            await DemandCommitteeSeat(run, inst, task, u, name);
             await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @u, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id",
                 new { id = task.Id, u, now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "assignee");

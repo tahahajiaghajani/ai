@@ -125,6 +125,19 @@ describe("committee minutes", () => {
     expect(rows[2]).toContain("رئیس");
     expect(rows[2]).toContain("خارج از سیاست اعتباری");
     expect(text).toContain("تصمیم کمیته: ردرئیس کمیته وتو کرد.");
+    expect(text).not.toContain("شمرده نشد");
+    await page.unmount();
+  });
+
+  it("show a second vote of one person, marked as not counted (one person, one vote)", async () => {
+    const twice = { ...minutes.votes[1], outcome: "approve", outcomeLabel: "تأیید", byName: "سارا جانشین", counted: false };
+    fakeApi({ "GET /instances/i1/minutes/m1": () => ({ ...minutes, votes: [{ ...minutes.votes[0], counted: true }, twice, { ...minutes.votes[2], counted: true }] }) });
+    const page = await renderRoutes([{ path: "/instances/:id/minutes/:mid", element: <MinutesPage /> }], "/instances/i1/minutes/m1");
+    await waitFor(() => page.div.textContent!.includes("صورتجلسهٔ کمیتهٔ اعتباری"), "the minutes");
+    const rows = [...page.div.querySelectorAll("tbody")[1].querySelectorAll("tr")].map((r) => r.textContent);
+    expect(rows[0]).not.toContain("شمرده نشد");
+    expect(rows[1]).toContain("تأیید");
+    expect(rows[1]).toContain("شمرده نشد");
     await page.unmount();
   });
 
