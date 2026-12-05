@@ -20,8 +20,9 @@ namespace Raval.Core.Conditions;
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// Arrays (tags, multi-selects, a grid's rows): contains/ncontains ask what they hold — a row (an object, or its JSON text: a
-/// grid's row) as a JSON value, as jsonb compares it. An array is no single value: eq, in, ordering and the date operators
-/// never hold for it (ne and nin always), except that an empty one equals a blank value.
+/// grid's row) as a JSON value, as jsonb compares it (a row jsonb cannot hold is held by none). An array
+/// is no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty
+/// one equals a blank value.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -237,11 +238,12 @@ public static class ConditionEvaluator
     /// Whether an array holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element is the
     /// same JSON value (<see cref="SameJson"/>): a grid's rows, which SQL reads as jsonb text ({"price": 1}) and automation's
     /// runs as compact JSON ({"price":1}), match whatever the order of their cells, the spacing or the form of their numbers
-    /// (ConditionSql compares them as jsonb). Other values are held as <see cref="EqualsLoose"/> has it.
+    /// (ConditionSql compares them as jsonb). A row jsonb cannot hold (<see cref="Storable"/>) is held by none and an element
+    /// jsonb cannot hold holds none, as SQL can read neither. Other values are held as <see cref="EqualsLoose"/> has it.
     /// </summary>
     private static bool Holds(JsonArray elements, JsonNode? value) =>
         Row(value) is { } row
-            ? elements.Any(x => Row(x) is { } r && SameJson(r, row))
+            ? Storable(row) && elements.Any(x => Row(x) is { } r && Storable(r) && SameJson(r, row))
             : elements.Any(x => EqualsLoose(x, value));
 
     /// <summary>
@@ -316,6 +318,15 @@ public static class ConditionEvaluator
             : double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var dx) && double.TryParse(b, NumberStyles.Float, CultureInfo.InvariantCulture, out var dy)
                 ? dx.Equals(dy)
                 : a == b;
+
+    /// <summary>Whether PostgreSQL's jsonb can hold the value: no U+0000 in a name or a text (jsonb rejects \u0000).</summary>
+    public static bool Storable(JsonNode? n) => n switch
+    {
+        JsonObject o => o.All(p => !p.Key.Contains('\0') && Storable(p.Value)),
+        JsonArray a => a.All(Storable),
+        JsonValue v when v.GetValueKind() == JsonValueKind.String => !v.GetValue<string>().Contains('\0'),
+        _ => true,
+    };
 
     private static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
 
@@ -465,9 +476,10 @@ public sealed class ConditionSql
             {
                 // a row (an object, or its JSON text — a grid's row) is compared as jsonb with the elements that are JSON,
                 // normalised as the evaluator normalises them (ConditionEvaluator.Row), so the order of the cells, the spacing
-                // and the form of numbers do not matter; elements that are no JSON hold no row
+                // and the form of numbers do not matter; elements that are no JSON hold no row, and a row jsonb cannot hold
+                // (ConditionEvaluator.Storable) is held by none
                 var row = ConditionEvaluator.Row(right);
-                string Held(string rows) => $"{P(row!.ToJsonString())}::jsonb = any({rows})";
+                string Held(string rows) => row is not null && ConditionEvaluator.Storable(row) ? $"{P(row.ToJsonString())}::jsonb = any({rows})" : "false";
                 string expr = kind switch
                 {
                     FieldKind.TextArray when row is not null =>

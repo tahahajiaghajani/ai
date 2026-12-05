@@ -171,7 +171,8 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
     /// web/src/lib/conditions.test.ts). Automation's runs read a grid in memory as FormsBridge projects it (each row's compact
     /// JSON, Persian letters escaped), its schedules and the record lists in SQL as RecordSecurity reads it (each row's jsonb
     /// text): rows compare as JSON values whatever the order of their cells, their spacing or the form of their numbers,
-    /// numbers by value; an array equals, orders against and dates no single value. Nothing fails in SQL.
+    /// numbers by value, and a row jsonb cannot hold is held by none; an array equals, orders against
+    /// and dates no single value. Nothing fails in SQL.
     /// </summary>
     [DbFact]
     public async Task ArraysAndGridRowsAgreeInMemoryAndInSql()

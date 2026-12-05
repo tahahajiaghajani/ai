@@ -55,6 +55,9 @@
     { "condition": { "field": "tags", "op": "in", "value": ["", "الف"] }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
     { "condition": { "field": "tags", "op": "eq", "value": "" }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
     { "condition": { "field": "tags", "op": "lt", "value": "ی" }, "matches": [] },
-    { "condition": { "field": "tags", "op": "contains", "value": { "الف": 1 } }, "matches": [] }
+    { "condition": { "field": "tags", "op": "contains", "value": { "الف": 1 } }, "matches": [] },
+
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"\\u0000\"}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "ncontains", "value": { "title": "\u0000" } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }
   ]
 }
