@@ -1,0 +1,338 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using System.Text;
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.Core.Persian;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Core;
+
+/// <summary>
+/// tehran-cases.json: Tehran's clock (minutes ahead of UTC at every instant, IANA's Asia/Tehran in whole minutes up to the
+/// abolition of daylight saving in 1401, +03:30 since) and the Jalali calendar (the 33-year arithmetic) as one data set,
+/// which the server (<see cref="Jalali"/>), SQL (core.tehran_time, core.g2j …) and the browser (web/src/lib/jalali.test.ts)
+/// all read.
+/// </summary>
+internal static class TehranCases
+{
+    private static readonly Lazy<JsonObject> File = new(() => JsonNode.Parse(System.IO.File.ReadAllText(Locate()))!.AsObject());
+
+    private static string Locate([CallerFilePath] string source = "")
+    {
+        var beside = Path.Combine(Path.GetDirectoryName(source) ?? "", "tehran-cases.json");
+        if (System.IO.File.Exists(beside)) return beside;
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "Core", "tehran-cases.json");
+            if (System.IO.File.Exists(Path.Combine(dir.FullName, "Raval.Tests.csproj")) && System.IO.File.Exists(candidate)) return candidate;
+        }
+        throw new FileNotFoundException("tehran-cases.json not found");
+    }
+
+    public static DateTime Utc(string iso) => DateTime.Parse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
+    public static DateTime Local(string iso) => DateTime.SpecifyKind(DateTime.Parse(iso, CultureInfo.InvariantCulture), DateTimeKind.Unspecified);
+
+    private static readonly Lazy<int> Initial = new(() => File.Value["clock"]!["initialOffset"]!.GetValue<int>());
+    public static int InitialOffset => Initial.Value;
+
+    private static readonly Lazy<(DateTime At, int Offset)[]> TransitionList = new(() =>
+        File.Value["clock"]!["transitions"]!.AsArray().Select(t => (Utc(t!["at"]!.GetValue<string>()), t["offset"]!.GetValue<int>())).ToArray());
+    public static IReadOnlyList<(DateTime At, int Offset)> Transitions => TransitionList.Value;
+
+    public static IReadOnlyList<(DateTime At, int Offset, DateTime Tehran)> Instants =>
+        File.Value["instants"]!.AsArray().Select(t => (Utc(t!["at"]!.GetValue<string>()), t["offset"]!.GetValue<int>(), Local(t["tehran"]!.GetValue<string>()))).ToList();
+
+    public static IReadOnlyList<(DateTime Tehran, DateTime At, string Kind)> Walls =>
+        File.Value["walls"]!["cases"]!.AsArray().Select(t => (Local(t!["tehran"]!.GetValue<string>()), Utc(t["at"]!.GetValue<string>()), t["kind"]!.GetValue<string>())).ToList();
+
+    public static (int Y, int M, int D) Jalali(string text)
+    {
+        var p = text.Split('/');
+        return (int.Parse(p[0], CultureInfo.InvariantCulture), int.Parse(p[1], CultureInfo.InvariantCulture), int.Parse(p[2], CultureInfo.InvariantCulture));
+    }
+
+    public static IReadOnlyList<((int Y, int M, int D) Jalali, DateTime Gregorian)> Dates =>
+        File.Value["calendar"]!["dates"]!.AsArray().Select(t => (Jalali(t!["jalali"]!.GetValue<string>()), Local(t["gregorian"]!.GetValue<string>()))).ToList();
+
+    public static IReadOnlyList<(int Y, int M, int D)> NoSuchDays =>
+        File.Value["calendar"]!["noSuchDays"]!.AsArray().Select(t => Jalali(t!.GetValue<string>())).ToList();
+
+    public static IReadOnlySet<int> LeapYears => File.Value["calendar"]!["leapYears"]!.AsArray().Select(t => t!.GetValue<int>()).ToHashSet();
+
+    /// <summary>The Gregorian date of 1 Farvardin of each year 1200–1701.</summary>
+    public static IReadOnlyDictionary<int, DateTime> FirstDays =>
+        File.Value["calendar"]!["firstDays"]!.AsObject().ToDictionary(p => int.Parse(p.Key, CultureInfo.InvariantCulture), p => Local(p.Value!.GetValue<string>()));
+
+/// <summary>The table's offset (minutes) at an instant.</summary>
+    public static int OffsetAt(DateTime utc)
+    {
+        var o = InitialOffset;
+        foreach (var (at, offset) in TransitionList.Value)
+        {
+            if (utc < at) break;
+            o = offset;
+        }
+        return o;
+    }
+
+    /// <summary>Every day of the Jalali years 1200–1700 (1200/01/01 … 1700/12/29 and 1700/12/30, a leap day) with its
+    /// Gregorian date: 1 Farvardin of each year and the months' lengths (31 × 6, 30 × 5, then 29, or 30 in a leap year).</summary>
+    public static IEnumerable<((int Y, int M, int D) Jalali, DateTime Gregorian)> EveryDay()
+    {
+        var first = FirstDays;
+        var leap = LeapYears;
+        for (var y = 1200; y <= 1700; y++)
+        {
+            var day = first[y];
+            for (var m = 1; m <= 12; m++)
+                for (int d = 1, length = m <= 6 ? 31 : m <= 11 ? 30 : leap.Contains(y) ? 30 : 29; d <= length; d++, day = day.AddDays(1))
+                    yield return ((y, m, d), day);
+            if (day != first[y + 1]) throw new InvalidOperationException($"tehran-cases.json: {y} does not end the day before {first[y + 1]:yyyy-MM-dd}");
+        }
+    }
+
+    /// <summary>Instants every <paramref name="hours"/> hours from 1900 to 2041 and around every transition (± a minute, a
+    /// second before), as the comparisons with other clocks read them.</summary>
+    public static List<DateTime> Grid(int hours)
+    {
+        var list = new List<DateTime>();
+        for (var t = new DateTime(1900, 1, 1, 0, 0, 0, DateTimeKind.Utc); t < new DateTime(2041, 1, 1, 0, 0, 0, DateTimeKind.Utc); t = t.AddHours(hours)) list.Add(t);
+        foreach (var (at, _) in Transitions) list.AddRange([at.AddMinutes(-1), at.AddSeconds(-1), at, at.AddMinutes(1)]);
+        list.Sort();
+        return list;
+    }
+}
+
+/// <summary>The server's clock and calendar (<see cref="Jalali"/>) read tehran-cases.json as SQL and the browser do.</summary>
+public class TehranTimeTests
+{
+    private static string Show((int Y, int M, int D) j) => $"{j.Y:0000}/{j.M:00}/{j.D:00}";
+
+    [Fact]
+    public void TheClockGivesTheCasesInstantsTheirTehranTime()
+    {
+        var wrong = TehranCases.Instants.Where(x => Jalali.ToTehran(x.At) != x.Tehran)
+            .Select(x => $"{x.At:O}: {Jalali.ToTehran(x.At):yyyy-MM-ddTHH:mm:ss}, the cases {x.Tehran:yyyy-MM-ddTHH:mm:ss}").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
+    }
+
+    /// <summary>A time the clocks skipped reads with the offset before the change (a day whose midnight was skipped starts
+    /// at the change, 01:00), a time they repeated with the offset after it.</summary>
+    [Fact]
+    public void WallClockTimesReadAsTheCasesSay()
+    {
+        var wrong = TehranCases.Walls.Where(x => Jalali.FromTehran(x.Tehran) != x.At)
+            .Select(x => $"{x.Tehran:yyyy-MM-ddTHH:mm:ss} ({x.Kind}): {Jalali.FromTehran(x.Tehran):O}, the cases {x.At:O}").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
+        Assert.All(TehranCases.Walls, x => Assert.Equal(DateTimeKind.Utc, Jalali.FromTehran(x.Tehran).Kind));
+    }
+
+    [Fact]
+    public void TheClockIsTheTableAtEveryInstant()
+    {
+        var wrong = TehranCases.Grid(3).Where(u => (Jalali.ToTehran(u) - u).TotalMinutes != TehranCases.OffsetAt(u))
+            .Select(u => $"{u:O}: {(Jalali.ToTehran(u) - u).TotalMinutes} minutes, the table {TehranCases.OffsetAt(u)}").ToList();
+        Assert.True(wrong.Count == 0, $"{wrong.Count} instants:\n" + string.Join("\n", wrong.Take(20)));
+    }
+
+    [Fact]
+    public void TheCalendarReadsTheCasesDates()
+    {
+        foreach (var ((y, m, d), g) in TehranCases.Dates)
+        {
+            var start = Jalali.ToUtc(y, m, d);
+            Assert.True(Jalali.ToTehran(start).Date == g, $"{Show((y, m, d))}: {Jalali.ToTehran(start):yyyy-MM-dd}, the cases {g:yyyy-MM-dd}");
+            Assert.Equal((y, m, d), Jalali.Parts(Jalali.FromTehran(g.AddHours(12))));
+            Assert.Equal(Show((y, m, d)), Jalali.Format(start));
+            Assert.True(y > 1600 || Jalali.TryParse($"{y}/{m}/{d}", out var parsed) && parsed == start, Show((y, m, d)));
+        }
+        foreach (var (y, m, d) in TehranCases.NoSuchDays)
+        {
+            Assert.False(Jalali.TryParse(Show((y, m, d)), out _), Show((y, m, d)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => Jalali.ToUtc(y, m, d));
+        }
+    }
+
+    [Fact]
+    public void LeapYearsAndMonthLengthsAreTheCases()
+    {
+        var leap = TehranCases.LeapYears;
+        var wrong = Enumerable.Range(1200, 501).Where(y => Jalali.IsLeap(y) != leap.Contains(y) || Jalali.DaysInMonth(y, 12) != (leap.Contains(y) ? 30 : 29))
+            .Select(y => $"{y}: {(Jalali.IsLeap(y) ? "leap" : "common")}, Esfand {Jalali.DaysInMonth(y, 12)} days; the cases {(leap.Contains(y) ? "leap" : "common")}").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong));
+        Assert.All(Enumerable.Range(1, 11), m => Assert.Equal(m <= 6 ? 31 : 30, Jalali.DaysInMonth(1403, m)));
+    }
+
+    /// <summary>Every day 1200/01/01 … 1700/12/29 (and 1700/12/30) converts both ways as SQL and the browser convert it.</summary>
+    [Fact]
+    public void EveryDayFrom1200To1700ConvertsAsTheCasesSay()
+    {
+        var wrong = new List<string>();
+        foreach (var (j, g) in TehranCases.EveryDay())
+        {
+            DateTime? day = null;
+            try { day = Jalali.ToTehran(Jalali.ToUtc(j.Y, j.M, j.D)).Date; } catch (ArgumentOutOfRangeException) { }
+            var back = Jalali.Parts(Jalali.FromTehran(g.AddHours(12)));
+            if (day != g || back != j) wrong.Add($"{Show(j)} = {g:yyyy-MM-dd}: to Gregorian {(day is { } x ? x.ToString("yyyy-MM-dd") : "no such day")}, from Gregorian {Show(back)}");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} days:\n" + string.Join("\n", wrong.Take(20)));
+    }
+}
+
+/// <summary>SQL reads the same clock and calendar: tehran-cases.json, the server's own conversions and PostgreSQL's IANA
+/// Asia/Tehran (which the test database has on every platform: PostgreSQL ships its own on Windows).</summary>
+public class TehranTimeSqlTests(TestDb fx) : IClassFixture<TestDb>
+{
+    [DbFact]
+    public async Task SqlGivesTheCasesInstantsTheirTehranTime()
+    {
+        var instants = TehranCases.Instants;
+        await using var c = await fx.Db.OpenAsync();
+        var got = (await c.QueryAsync<(DateTime At, DateTime Tehran)>(
+            "select t, core.tehran_time(t) from unnest(@at::timestamptz[]) t", new { at = instants.Select(x => x.At).ToArray() })).ToList();
+        var wrong = instants.Zip(got).Where(p => p.Second.Tehran != p.First.Tehran)
+            .Select(p => $"{p.First.At:O}: {p.Second.Tehran:yyyy-MM-ddTHH:mm:ss}, the cases {p.First.Tehran:yyyy-MM-ddTHH:mm:ss}").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
+    }
+
+    /// <summary>The embedded clock against PostgreSQL's own Asia/Tehran (IANA, offsets rounded to whole minutes) every three
+    /// hours from 1900 to 2040 and a minute and a second around every transition: the table, the server's clock and SQL's.</summary>
+    [DbFact]
+    public async Task TheClockIsPostgresIanaTehranInWholeMinutes()
+    {
+        var grid = TehranCases.Grid(3);
+        await using var c = await fx.Db.OpenAsync();
+        var rows = (await c.QueryAsync<(DateTime At, int Iana, DateTime Sql)>("""
+            select t, round(extract(epoch from (t at time zone 'Asia/Tehran') - (t at time zone 'UTC')) / 60)::int, core.tehran_time(t)
+            from unnest(@at::timestamptz[]) t
+            """, new { at = grid.ToArray() }, commandTimeout: 300)).ToList();
+        Assert.Equal(grid.Count, rows.Count);
+        var wrong = new List<string>();
+        foreach (var (at, iana, sql) in rows)
+        {
+            var table = TehranCases.OffsetAt(at);
+            var server = (Jalali.ToTehran(at) - at).TotalMinutes;
+            var inSql = (sql - DateTime.SpecifyKind(at, DateTimeKind.Unspecified)).TotalMinutes;
+            if (table != iana || server != iana || inSql != iana) wrong.Add($"{at:O}: IANA {iana}, the table {table}, the server {server}, SQL {inSql}");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} of {rows.Count} instants:\n" + string.Join("\n", wrong.Take(20)));
+    }
+
+    /// <summary>Every Gregorian day of the Jalali years 1200–1700 converts in SQL (core.g2j, and core.jalali_date at 09:00
+    /// UTC, between 12:26 and 14:00 in Tehran) as tehran-cases.json and the server (<see cref="Jalali.Parts"/>) convert it.</summary>
+    [DbFact]
+    public async Task SqlConvertsEveryDayFrom1200To1700AsTheServer()
+    {
+        var days = TehranCases.EveryDay().ToList();
+        await using var c = await fx.Db.OpenAsync();
+        var sql = (await c.QueryAsync<(DateTime Day, int Y, int M, int D, string Key)>("""
+            select d, j.jy, j.jm, j.jd, core.jalali_date((d::date + time '09:00') at time zone 'UTC')
+            from generate_series(@first::timestamp, @last::timestamp, interval '1 day') d,
+                 core.g2j(extract(year from d)::int, extract(month from d)::int, extract(day from d)::int) j
+            order by d
+            """, new { first = days[0].Gregorian, last = days[^1].Gregorian }, commandTimeout: 300)).ToList();
+        Assert.Equal(days.Count, sql.Count);
+        var wrong = new List<string>();
+        for (var i = 0; i < days.Count; i++)
+        {
+            var (j, g) = days[i];
+            var server = Jalali.Parts(Jalali.FromTehran(g.AddHours(12)));
+            var key = $"{j.Y:0000}-{j.M:00}-{j.D:00}";
+            if (sql[i].Day != g || (sql[i].Y, sql[i].M, sql[i].D) != j || sql[i].Key != key || server != j)
+                wrong.Add($"{g:yyyy-MM-dd}: the cases {key}, SQL {sql[i].Y}/{sql[i].M}/{sql[i].D} ({sql[i].Key}), the server {server.Year}/{server.Month}/{server.Day}");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} days:\n" + string.Join("\n", wrong.Take(20)));
+    }
+}
+
+/// <summary>Tests that read the operating system's zones, or change where it finds them: never in parallel with others.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class SystemZones
+{
+    public const string Name = "system time zones";
+}
+
+[Collection(SystemZones.Name)]
+public class TehranSystemZoneTests
+{
+    /// <summary>Where .NET's own Asia/Tehran is IANA's (Linux, macOS), it is the table: a minute and a second around every
+    /// transition and every three hours from 1900 to 2040 (whole minutes: .NET reads +03:25:44 as +03:26 too).</summary>
+    [Fact]
+    public void DotNetsIanaTehranIsTheTable()
+    {
+        if (!TimeZoneInfo.TryFindSystemTimeZoneById("Asia/Tehran", out var zone) || !zone.HasIanaId || OperatingSystem.IsWindows()) return;
+        var wrong = TehranCases.Grid(3).Where(u => zone.GetUtcOffset(u).TotalMinutes != TehranCases.OffsetAt(u))
+            .Select(u => $"{u:O}: .NET {zone.GetUtcOffset(u)}, the table {TehranCases.OffsetAt(u)} minutes").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
+    }
+
+    /// <summary>
+    /// A server whose operating system keeps another Tehran — Windows' «Iran Standard Time» has none of Tehran's history
+    /// before its first daylight-saving entry, and an air-gapped server not patched since 1401 still puts the clocks forward
+    /// every summer — reads the same clock as everywhere else: Raval reads no zone data of the operating system. Simulated on
+    /// Unix with such a zone in a zone directory of its own (TZDIR) and a fresh copy of the server's assembly, whose clock
+    /// starts up there.
+    /// </summary>
+    [Fact]
+    public void AnotherTehranOfTheOperatingSystemChangesNothing()
+    {
+        if (OperatingSystem.IsWindows()) return; // Windows reads its registry: there the real «Iran Standard Time» makes the point
+        var dir = Directory.CreateTempSubdirectory("raval-tz-");
+        var tzdir = Environment.GetEnvironmentVariable("TZDIR");
+        AssemblyLoadContext? alc = null;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(dir.FullName, "Asia"));
+            System.IO.File.WriteAllBytes(Path.Combine(dir.FullName, "Asia", "Tehran"), WindowsLikeTehran());
+            Environment.SetEnvironmentVariable("TZDIR", dir.FullName);
+            TimeZoneInfo.ClearCachedData();
+            // the simulation holds: the operating system's Tehran is now an hour ahead in the summer of 1402
+            Assert.Equal(TimeSpan.FromMinutes(270), TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran").GetUtcOffset(new DateTime(2023, 7, 1, 0, 0, 0, DateTimeKind.Utc)));
+
+            alc = new AssemblyLoadContext("windows-like-tehran", isCollectible: true);
+            var jalali = alc.LoadFromAssemblyPath(typeof(Jalali).Assembly.Location).GetType(typeof(Jalali).FullName!)!;
+            var toTehran = jalali.GetMethod(nameof(Jalali.ToTehran), [typeof(DateTime)])!;
+            var fromTehran = jalali.GetMethod(nameof(Jalali.FromTehran), [typeof(DateTime)])!;
+            var wrong = TehranCases.Instants.Where(x => (DateTime)toTehran.Invoke(null, [x.At])! != x.Tehran)
+                .Select(x => $"{x.At:O}: {(DateTime)toTehran.Invoke(null, [x.At])!:yyyy-MM-ddTHH:mm:ss}, the cases {x.Tehran:yyyy-MM-ddTHH:mm:ss}")
+                .Concat(TehranCases.Walls.Where(x => (DateTime)fromTehran.Invoke(null, [x.Tehran])! != x.At)
+                    .Select(x => $"{x.Tehran:yyyy-MM-ddTHH:mm:ss}: {(DateTime)fromTehran.Invoke(null, [x.Tehran])!:O}, the cases {x.At:O}")).ToList();
+            Assert.True(wrong.Count == 0, $"{wrong.Count} cases:\n" + string.Join("\n", wrong.Take(20)));
+        }
+        finally
+        {
+            alc?.Unload();
+            Environment.SetEnvironmentVariable("TZDIR", tzdir);
+            TimeZoneInfo.ClearCachedData();
+            dir.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>A TZif (version 1) Asia/Tehran as an unpatched Windows keeps it: +03:30, and +04:30 every summer of 1970–2037
+    /// (from 1 Farvardin 24:00 to 30 Shahrivar 24:00, as the rule before 1401 had it) — no local mean time, no 1977–1978.</summary>
+    private static byte[] WindowsLikeTehran()
+    {
+        var transitions = new List<(long At, byte Type)>();
+        for (var y = 1970; y <= 2037; y++)
+        {
+            transitions.Add((new DateTimeOffset(y, 3, 21, 20, 30, 0, TimeSpan.Zero).ToUnixTimeSeconds(), 1));
+            transitions.Add((new DateTimeOffset(y, 9, 21, 19, 30, 0, TimeSpan.Zero).ToUnixTimeSeconds(), 0));
+        }
+        (int Offset, bool Dst, int Name)[] types = [(12600, false, 0), (16200, true, 6)];
+        var names = Encoding.ASCII.GetBytes("+0330\0+0430\0");
+        var file = new List<byte>();
+        void Int(long v) { var b = new byte[4]; BinaryPrimitives.WriteInt32BigEndian(b, checked((int)v)); file.AddRange(b); }
+        file.AddRange(Encoding.ASCII.GetBytes("TZif"));
+        file.Add(0); // version 1
+        file.AddRange(new byte[15]);
+        Int(0); Int(0); Int(0); Int(transitions.Count); Int(types.Length); Int(names.Length); // ut/local, std/wall, leap, times, types, chars
+        foreach (var (at, _) in transitions) Int(at);
+        foreach (var (_, type) in transitions) file.Add(type);
+        foreach (var (offset, dst, name) in types) { Int(offset); file.Add(dst ? (byte)1 : (byte)0); file.Add((byte)name); }
+        file.AddRange(names);
+        return file.ToArray();
+    }
+}
