@@ -50,7 +50,7 @@ public class IngestionTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task AChangedEmbeddingModelIsReEmbeddedAndItsOldIndexDropped()
     {
-        var (admin, _, lib) = await Setup("remb");
+        var (admin, _, lib) = await Setup("remb", new { aiEnabled = true }); // only a library whose AI is on is embedded
         var doc = await UploadId(admin, lib, "متن.txt", "متن آزمایشی برای بردارسازی دوباره با مدل تازه.");
         await WaitJobs(app);
         var vectors = app.Services.GetRequiredService<VectorIndexes>();

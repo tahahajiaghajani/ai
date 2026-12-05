@@ -171,9 +171,10 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
             delete from docs.chunks c using docs.documents d
             where d.id = @doc and c.document_id = d.id and c.version_id <> d.current_version_id and c.version_id is distinct from d.published_version_id
             """, new { doc = t.DocumentId }, ct);
-        // confidential and secret libraries never reach a model: full-text search only, no summaries
+        // only a library whose AI is on (and neither confidential nor secret) reaches a model: embeddings, summaries;
+        // the others are searched by full text and trigrams (the sweep embeds what is there when its AI is turned on)
         var library = Raval.Modules.Documents.LibrarySettings.From(t.LibrarySettings);
-        if (count > 0 && !library.Closed && ai.IsAvailable(AiCapability.Embed) && ai.EmbeddingModel is not null)
+        if (count > 0 && library.AiOpen && ai.IsAvailable(AiCapability.Embed) && ai.EmbeddingModel is not null)
             await queue.Enqueue(Lanes.Ingest, EmbedJob.KindName, new { versionId, bulk },
                 new EnqueueOptions(bulk ? -10 : 0, OwnerId: job.OwnerId, DedupeKey: "docs.embed:" + versionId), ct: ct);
         if (count > 0 && library.AutoSummary && library.AiOpen && ai.IsAvailable(AiCapability.Chat))
@@ -201,8 +202,8 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
 }
 
 /// <summary>docs.embed (lane ingest): embeddings of a version's chunks in batches through the AI gateway
-/// (Background, or Bulk for re-indexing). Without an embedding model the chunks stay full-text only, as do those of
-/// confidential and secret libraries (never given to a model).</summary>
+/// (Background, or Bulk for re-indexing). Without an embedding model the chunks stay full-text only, as do those of a
+/// library whose AI is off, confidential and secret ones included (never given to a model).</summary>
 public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, SettingsService settings) : IJobHandler
 {
     public const string KindName = "docs.embed";
@@ -216,11 +217,12 @@ public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, Settin
         if (!ai.IsAvailable(AiCapability.Embed) || ai.EmbeddingModel is not { Length: > 0 } model || ai.EmbeddingDimensions <= 0)
             return JobOutcome.Done(new JsonObject { ["skipped"] = "no embedding model" });
         var dims = ai.EmbeddingDimensions;
-        if (await db.Scalar<bool>($"""
+        // read when it runs: the library's AI may have been turned off (or the library classified) since it was queued
+        if (!await db.Scalar<bool>($"""
             select exists(select 1 from docs.document_versions v join docs.documents d on d.id = v.document_id join docs.libraries l on l.id = d.library_id
-                          where v.id = @versionId and {LibrarySettings.ClosedSql("l")})
+                          where v.id = @versionId and {LibrarySettings.AiOpenSql("l")})
             """, new { versionId }, ct))
-            return JobOutcome.Done(new JsonObject { ["skipped"] = "confidential library" });
+            return JobOutcome.Done(new JsonObject { ["skipped"] = "the library's AI is off" });
         await vectors.Ensure(model, dims, ct);
         var size = Math.Clamp((await settings.Get<DocumentSettings>(ct)).EmbedBatch, 1, 256);
         var rows = (await db.Query<(long Id, string? Heading, string Content)>("""
@@ -259,9 +261,9 @@ public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, Settin
     }
 }
 
-/// <summary>docs.embed-sweep (recurring): makes sure the active model has its vector index, queues chunks that were
-/// never embedded (model was down) and re-embeds chunks of an older model (Bulk), then drops unused indexes. Chunks
-/// of confidential and secret libraries are left alone.</summary>
+/// <summary>docs.embed-sweep (recurring, and queued when a library's AI is turned on): makes sure the active model has
+/// its vector index, queues chunks that were never embedded (model was down, the library's AI was off) and re-embeds
+/// chunks of an older model (Bulk), then drops unused indexes. Chunks of libraries whose AI is off are left alone.</summary>
 public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIndexes vectors) : IJobHandler
 {
     public const string KindName = "docs.embed-sweep";
@@ -276,7 +278,7 @@ public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIn
             return new JsonObject { ["skipped"] = "no embedding model" };
         await vectors.Ensure(model, ai.EmbeddingDimensions, ct);
         var old = (await db.Query<string>("select distinct model from docs.vector_indexes where model <> @model", new { model }, ct)).ToArray();
-        var open = $"not {LibrarySettings.ClosedSql("l")}";
+        var open = LibrarySettings.AiOpenSql("l");
         var stale = old.Length == 0 ? [] : (await db.Query<Guid>($"""
             select distinct c.version_id from docs.chunks c join docs.documents d on d.id = c.document_id and d.deleted_at is null
             join docs.libraries l on l.id = d.library_id

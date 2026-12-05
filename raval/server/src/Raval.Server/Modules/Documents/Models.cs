@@ -18,8 +18,9 @@ public sealed class LibrarySettings
     public bool RequireCheckout { get; set; }
     /// <summary>Major versions wait for someone with «تأیید محتوا» before readers see them.</summary>
     public bool ContentApproval { get; set; }
-    /// <summary>Per-library AI switch, off for a new library: answers («پرسش از اسناد», «پرسش از همین سند») and summaries
-    /// draw on its documents only while it is on. Holders of «مدیریت دسترسی» turn it on, after an access review
+    /// <summary>Per-library AI switch, off for a new library: its documents reach a model only while it is on — answers
+    /// («پرسش از اسناد», «پرسش از همین سند»), summaries, embeddings and the reranker (plain search finds them by full text
+    /// and trigrams while it is off). Holders of «مدیریت دسترسی» turn it on, after an access review
     /// (<see cref="AiGovernance"/>).</summary>
     public bool AiEnabled { get; set; }
     /// <summary>Summaries are generated in the background after indexing (needs <see cref="AiEnabled"/>).</summary>
@@ -37,11 +38,15 @@ public sealed class LibrarySettings
     public bool Minor => Versioning == "major_minor";
     /// <summary>Confidential or secret: never given to a model.</summary>
     [JsonIgnore] public bool Closed => Sensitivity is "confidential" or "secret";
-    /// <summary>Its documents may reach a model for answers and summaries (the switch on, neither confidential nor secret).</summary>
+    /// <summary>Its documents may reach a model (the switch on, neither confidential nor secret): answers, summaries,
+    /// embeddings and the reranker — for the people it is not off for (<see cref="AiExcluded"/>, DocAccess.AiRefusal).</summary>
     [JsonIgnore] public bool AiOpen => AiEnabled && !Closed;
 
     /// <summary><see cref="Closed"/> over the docs.libraries row <paramref name="alias"/> in SQL (jobs that see only rows).</summary>
     public static string ClosedSql(string alias) => $"coalesce({alias}.settings->>'sensitivity', 'internal') in ('confidential', 'secret')";
+
+    /// <summary><see cref="AiOpen"/> over the docs.libraries row <paramref name="alias"/> in SQL (jobs that see only rows).</summary>
+    public static string AiOpenSql(string alias) => $"(coalesce({alias}.settings->>'aiEnabled', 'false') = 'true' and not {ClosedSql(alias)})";
 
     /// <summary>The person is one of <see cref="AiExcluded"/>: the library's AI is off for them.</summary>
     public bool AiExcludes(PrincipalSet p) => AiExcluded.Any(x => x.Id is { } id && x.Type switch

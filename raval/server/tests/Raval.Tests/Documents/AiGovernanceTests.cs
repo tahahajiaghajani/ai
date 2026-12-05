@@ -297,6 +297,88 @@ public class AiGovernanceTests(TestApp app) : IClassFixture<TestApp>
         await WaitJobs(app);
     }
 
+    /// <summary>
+    /// The AI switch covers every model a library's documents could reach, not only answers and summaries: while it is
+    /// off (a new library) its documents are not embedded and plain search ranks them by full text and trigrams, without
+    /// vectors or the reranker; turned on, they are embedded and searched semantically; for the people it is off for, and
+    /// once it is off again (the vectors made meanwhile are kept, unused), searching it uses neither.
+    /// </summary>
+    [DbFact]
+    public async Task ALibraryWhoseAiIsNotOpenIsSearchedWithoutAModel()
+    {
+        var (admin, ws) = await Setup("gov_srch");
+        var lib = await Library(admin, ws, "gov-srch-docs");
+        var readerId = await app.CreateUser("gov_srch_reader");
+        await Grant(admin, await SecurableOf(admin, lib), readerId, Read);
+        var reader = await app.Login("gov_srch_reader");
+        var docs = new[]
+        {
+            await UploadId(admin, lib, "وام اضطراری.txt", "ماده ۲- سقف وام اضطراری کارکنان شعب مرزی سیصد میلیون ریال است."),
+            await UploadId(admin, lib, "وام اضطراری-۲.txt", "تبصره - وام اضطراری کارکنان شعب مرزی در سی و شش قسط بازپرداخت می‌شود."),
+        };
+        await WaitJobs(app);
+        const string query = "وام اضطراری کارکنان شعب مرزی";
+        Task<long> Embedded() => app.Database.Db.Scalar<long>("""
+            select count(*) from docs.chunks c join docs.documents d on d.id = c.document_id where d.library_id = @lib and c.embedding is not null
+            """, new { lib });
+        async Task<JsonNode> Found(HttpClient c)
+        {
+            var search = await Search(c, query, $"&workspaceId={ws}");
+            Assert.Equal(docs.Order(), DocumentIds(search).Order());
+            return search;
+        }
+        static bool UsedVectors(JsonNode search) => search["results"]!.AsArray().Any(r => r!["ranks"]!["vector"] is not null);
+        bool Reranked() => app.Ai.Reranked.Any(t => t.Contains("مرزی", StringComparison.Ordinal));
+
+        // off: never given to the embedding model, not even by the sweep that embeds what was missed
+        Assert.Equal(0, await Embedded());
+        Assert.DoesNotContain(app.Ai.Embedded, t => t.Contains("مرزی", StringComparison.Ordinal));
+        using (var scope = app.Services.CreateScope()) await scope.ServiceProvider.GetRequiredService<EmbedSweepJob>().Sweep();
+        await WaitJobs(app);
+        Assert.Equal(0, await Embedded());
+        app.Ai.RerankEnabled = true;
+        try
+        {
+            app.Ai.Reranked.Clear();
+            var off = await Found(admin);
+            Assert.False(off["reranked"]!.GetValue<bool>());
+            Assert.False(UsedVectors(off));
+            Assert.False(Reranked());
+
+            // on: embedded (queued when it is turned on), searched with vectors and the reranker
+            var settings = await SettingsOf(admin, lib);
+            settings["aiEnabled"] = true;
+            (await Save(admin, lib, settings)).EnsureSuccessStatusCode();
+            await WaitJobs(app);
+            Assert.True(await Embedded() > 0);
+            var on = await Found(reader);
+            Assert.True(on["reranked"]!.GetValue<bool>());
+            Assert.True(UsedVectors(on));
+            Assert.True(Reranked());
+
+            // off for the reader: their searches of it go without vectors and the reranker, the others' as before
+            settings["aiExcluded"] = new JsonArray(new JsonObject { ["type"] = "user", ["id"] = readerId });
+            (await Save(admin, lib, settings)).EnsureSuccessStatusCode();
+            app.Ai.Reranked.Clear();
+            var excluded = await Found(reader);
+            Assert.False(excluded["reranked"]!.GetValue<bool>());
+            Assert.False(UsedVectors(excluded));
+            Assert.False(Reranked());
+            Assert.True((await Found(admin))["reranked"]!.GetValue<bool>());
+
+            // off again: the vectors are kept but not used
+            settings["aiEnabled"] = false;
+            (await Save(admin, lib, settings)).EnsureSuccessStatusCode();
+            app.Ai.Reranked.Clear();
+            var again = await Found(admin);
+            Assert.False(again["reranked"]!.GetValue<bool>());
+            Assert.False(UsedVectors(again));
+            Assert.False(Reranked());
+            Assert.True(await Embedded() > 0);
+        }
+        finally { app.Ai.RerankEnabled = false; }
+    }
+
     /// <summary>A report's narrative over documents is rewritten by a model only when the documents a model may be given
     /// make the same facts: names, tags and counts of a secret library's documents, or of a library whose AI is off, never
     /// reach it (the plain text of the facts is still shown to their reader).</summary>

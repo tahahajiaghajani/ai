@@ -66,7 +66,7 @@ export function AiSettings({ value, onChange, canGovern, libraryId }: {
         {libraryId && (
           <>
             <Col xs={24} md={12}>
-              <Form.Item label="پاسخ و خلاصهٔ هوش مصنوعی از اسناد">
+              <Form.Item label="هوش مصنوعی روی اسناد (جست‌وجوی معنایی، پاسخ و خلاصه)">
                 <Switch checked={value.aiEnabled} loading={checking} disabled={!canGovern || closed} aria-label="هوش مصنوعی"
                   onChange={(on) => (on ? openReview() : set({ aiEnabled: false, autoSummary: false }))} />
               </Form.Item>
@@ -102,7 +102,8 @@ function ReviewBody({ review }: { review: AiReview }) {
   return (
     <>
       <Typography.Paragraph>
-        هر کس اسناد این کتابخانه را بخواند، در «پرسش از اسناد» پاسخ‌هایی ساخته‌شده از آن‌ها می‌گیرد. خوانندگان: {faNum(review.readers)} نفر.
+        متن اسناد این کتابخانه به مدل‌های هوش مصنوعی داده می‌شود (جست‌وجوی معنایی، پاسخ و خلاصه) و هر کس آن‌ها را بخواند، در
+        «پرسش از اسناد» پاسخ‌هایی ساخته‌شده از آن‌ها می‌گیرد. خوانندگان: {faNum(review.readers)} نفر.
       </Typography.Paragraph>
       {review.warnings.map((w) => <Alert key={w} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
       <Table<AiReviewGrant> size="small" pagination={false} dataSource={review.grants}

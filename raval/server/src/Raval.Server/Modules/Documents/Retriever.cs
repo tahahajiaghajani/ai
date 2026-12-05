@@ -47,9 +47,10 @@ public sealed record SearchResult(List<Passage> Passages, IReadOnlyList<QueryTer
 /// installed pgvector has it) — each leg with the person's read scope inside its WHERE clause, so security trimming
 /// happens before ranking, never after a top-k. Legs are fused with reciprocal-rank fusion (k = 60), optionally
 /// re-ranked by the reranker model, and every candidate gets a relevance (term coverage, vector similarity or the
-/// reranker's score) that decides «پاسخ در اسناد پیدا نشد». Confidential and secret libraries are searched by full text
-/// and trigrams only: no vectors (they are never embedded; vectors kept from before they were classified are not used)
-/// and never the reranker; answers never retrieve them (<see cref="DocAccess.AiRefusal"/>).
+/// reranker's score) that decides «پاسخ در اسناد پیدا نشد». A library whose AI is not open to the person — its switch
+/// off (a new library), confidential or secret, or off for them (<see cref="DocAccess.AiRefusal"/>) — is searched by full
+/// text and trigrams only: no vectors (only libraries whose AI is on are embedded; vectors kept from before it was
+/// turned off or classified are not used) and never the reranker; answers never retrieve it.
 /// </summary>
 public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorIndexes vectors, SettingsService settings, ILogger<Retriever> log)
 {
@@ -71,14 +72,17 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         if (libs.Count == 0) return SearchResult.None;
         var read = await docAccess.Scope(who, libs, forAi, ct);
         if (read.Empty) return new SearchResult([], terms, false, false, false, 0);
-        // libraries a model never reads (confidential, secret): no vectors, no reranker
-        var closed = libs.Where(l => l.Parsed.Closed).Select(l => l.Id).ToArray();
+        // libraries whose AI is not open to the person (off, confidential or secret, off for them): no vectors, no reranker
+        var closedList = new List<Guid>();
+        foreach (var l in libs)
+            if (await docAccess.AiRefusal(who, l, ct) is not null) closedList.Add(l.Id);
+        var closed = closedList.ToArray();
 
-        // the question's embedding (search without it when the model is busy or missing)
+        // the question's embedding (search without it when the model is busy or missing, or no library has vectors to use)
         float[]? qv = null;
         var model = ai.EmbeddingModel;
         var dims = ai.EmbeddingDimensions;
-        if (ai.IsAvailable(AiCapability.Embed) && model is { Length: > 0 } && dims > 0 && await vectors.Exists(model, dims, ct))
+        if (closed.Length < libs.Count && ai.IsAvailable(AiCapability.Embed) && model is { Length: > 0 } && dims > 0 && await vectors.Exists(model, dims, ct))
         {
             try
             {
@@ -191,7 +195,7 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         }
 
         var reranked = false;
-        // only passages a model may read go to the reranker
+        // only passages a model may read for the person go to the reranker
         var modelMayRead = libs.Where(l => !closed.Contains(l.Id)).Select(l => l.Id).ToHashSet();
         var open = rows.Where(r => modelMayRead.Contains(r.LibraryId)).ToList();
         if (open.Count > 1 && ai.IsAvailable(AiCapability.Rerank))

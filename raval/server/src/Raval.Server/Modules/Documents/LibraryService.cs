@@ -160,6 +160,11 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             if (input.Name is not null) await securables.Rename(tx, lib.SecurableId, input.Name.Trim(), ct);
             await audit.Write(who, "documents.library_updated", "library", id.ToString(), new { input.Name, settings = settings.ToJson() }, lib.WorkspaceId, tx, ct);
             await governance.Record(who, audit, lib, lib.Parsed, settings, tx, ct);
+            // the AI just turned on: what is already there is embedded for semantic search (the sweep queues what has no
+            // vectors, now rather than at its next run)
+            if (settings.AiOpen && !lib.Parsed.AiOpen)
+                await queue.Enqueue(Lanes.Ingest, EmbedSweepJob.KindName, new { libraryId = id },
+                    new EnqueueOptions(0, OwnerId: who.User?.Id, DedupeKey: EmbedSweepJob.KindName + ":opened"), tx, ct);
             // summaries just switched on: summarise what is already there (in the background)
             if (settings.AutoSummary && !lib.Parsed.AutoSummary)
                 await c.ExecuteAsync(tx.Cmd("""

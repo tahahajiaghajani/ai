@@ -207,13 +207,15 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   restart or a busy model resumes where it stopped, a new version or a re-index starts again. The document's
   `summarizing` (`{status, done, total}` of a queued or running summary) lets the summary tab say how far it has got.
 - **AI governance (`AiGovernance`):** a library's AI switch (`settings.aiEnabled`) is **off for a new library**;
-  answers («پرسش از اسناد», "ask this document") and summaries (automatic or asked for) draw on its documents only
-  while it is on. Its **classification** (`settings.sensitivity`: public | internal | confidential | secret, also
+  its documents reach a model only while it is on — answers («پرسش از اسناد», "ask this document"), summaries
+  (automatic or asked for), embeddings and the reranker: while it is off they are not embedded (turned on, the
+  `docs.embed-sweep` job embeds what is there; turned off, the vectors made meanwhile are kept but not used) and plain
+  search finds them by full text and trigrams only. Its **classification** (`settings.sensitivity`: public | internal | confidential | secret, also
   written to `iam.securables.sensitivity` of the library and of its folders and documents with their own
   permissions, which the access reports show): confidential and secret libraries never reach a model — no answers,
   summaries, embeddings or reranking — and their AI cannot be turned on; plain search still finds their documents
   for their readers (full-text and trigram). `settings.aiExcluded` names users, groups, units (with their sub-units)
-  and roles for whom the AI of the library is off. Changing the switch, the classification or the exclusions needs
+  and roles for whom the AI of the library is off (their searches of it use neither vectors nor the reranker). Changing the switch, the classification or the exclusions needs
   «مدیریت دسترسی» (`ManagePermissions`) on the library (on the workspace for a library created with them) and is
   audited (`documents.library_ai_enabled` with the review's findings, `documents.library_ai_disabled`,
   `documents.library_classified`); only those holders get the exclusions in the library's settings, and a change

@@ -20,7 +20,7 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
     public async Task HybridSearchFindsTheRightPassage()
     {
         var (admin, ws) = await Setup("hyb");
-        var lib = await Library(admin, ws, "rules");
+        var lib = await Library(admin, ws, "rules", new { aiEnabled = true }); // only a library whose AI is on is embedded
         var loan = await UploadId(admin, lib, "وام-ازدواج.txt",
             "ماده ۵- سقف تسهیلات قرض‌الحسنهٔ ازدواج برای هر یک از زوجین سیصد میلیون ریال است.\n\nتبصره - بازپرداخت در شصت قسط ماهانه انجام می‌شود.");
         var guarantee = await UploadId(admin, lib, "ضمانت‌نامه.txt", "ماده ۱- صدور ضمانت‌نامهٔ بانکی منوط به ارائهٔ وثیقهٔ ملکی یا سپردهٔ نقدی است.");
@@ -28,7 +28,7 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
         await UploadId(admin, lib, "ساعت-کاری.txt", "ساعت کاری شعب از هفت و سی دقیقه تا چهارده است.");
         await WaitJobs(app);
 
-        // the fake model's vector index was created at run time and every chunk is embedded
+        // the fake model's vector index was created at run time and every chunk of the library is embedded
         var name = VectorIndexes.Name("fake-embed", 64);
         await using (var c = await app.Database.Db.OpenAsync())
         {
@@ -37,7 +37,10 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
             Assert.Contains("hnsw", def);
             Assert.Contains("vector(64)", def);
             Assert.Contains("'fake-embed'", def);
-            Assert.Equal(0, await c.ExecuteScalarAsync<long>("select count(*) from docs.chunks where embedding is null or embed_model <> 'fake-embed'"));
+            Assert.Equal(0, await c.ExecuteScalarAsync<long>("""
+                select count(*) from docs.chunks c join docs.documents d on d.id = c.document_id
+                where d.library_id = @lib and (c.embedding is null or c.embed_model <> 'fake-embed')
+                """, new { lib }));
         }
 
         var scope = $"&workspaceId={ws}";
