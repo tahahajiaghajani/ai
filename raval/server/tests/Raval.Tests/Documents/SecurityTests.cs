@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Raval.Core.Access;
 using Raval.Tests.Infrastructure;
 using static Raval.Tests.Documents.DocsApi;
 
@@ -250,6 +251,77 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         var r = await small.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = pending["currentVersionId"].G(), comment = "تأیید" });
         Assert.Equal(403, (int)r.StatusCode);
         Assert.Equal("pending_approval", (await admin.GetJson($"/api/documents/{doc}"))["status"].S());
+    }
+
+    /// <summary>«مشاهدهٔ نسخه‌ها» and «حذف نسخه‌ها» given with a row filter: the rights codes of the document page (the
+    /// versions tab, the delete buttons) offer them only on documents where the server allows them.</summary>
+    [DbFact]
+    public async Task RowFilteredVersionRightsAreOfferedOnlyWhereTheyHold()
+    {
+        var (admin, ws) = await Setup("rfv");
+        var lib = await Library(admin, ws, "rfv-letters");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (archivistId, archivist) = await Person("rfv_archivist");
+        await Grant(admin, libSec, archivistId, ViewOnly);
+        var level = (await admin.PostJson("/api/permission-levels", new { code = "rfv_versions", name = "نسخه‌های نامه‌های عمومی (آزمون)", permissions = new[] { "versions", "delete_versions" } }))["id"].G();
+        await Grant(admin, libSec, archivistId, level, rowFilter: JsonNode.Parse("""{"field":"name","op":"startsWith","value":"عمومی"}"""));
+
+        // two letters with an old version each (1.0 under 2.0): the archivist's filter admits one of them
+        var open = await UploadId(admin, lib, "عمومی-نامه.txt", "نامهٔ عمومی، نسخهٔ نخست");
+        var closed = await UploadId(admin, lib, "محرمانه-نامه.txt", "نامهٔ محرمانه، نسخهٔ نخست");
+        foreach (var (d, name) in new[] { (open, "عمومی-نامه.txt"), (closed, "محرمانه-نامه.txt") })
+            (await NewVersion(admin, d, name, TestFiles.Utf8("نسخهٔ دوم"))).EnsureSuccessStatusCode();
+        async Task<Guid> Old(Guid d) => (await admin.GetJson($"/api/documents/{d}/versions")).AsArray().Single(v => v!["label"].S() == "1.0")!["id"].G();
+        async Task<string[]> Codes(Guid d) => (await archivist.GetJson($"/api/documents/{d}"))["permissions"]!.AsArray().Select(p => p.S()).ToArray();
+        async Task<int> Status(Task<HttpResponseMessage> call) => (int)(await call).StatusCode;
+
+        // where the filter does not hold the server refuses the history and the deletion, and the page offers neither
+        Assert.Equal(403, await Status(archivist.GetAsync($"/api/documents/{closed}/versions")));
+        Assert.Equal(403, await Status(archivist.DeleteAsync($"/api/documents/{closed}/versions/{await Old(closed)}")));
+        var closedCodes = await Codes(closed);
+        Assert.DoesNotContain("versions", closedCodes);
+        Assert.DoesNotContain("delete_versions", closedCodes);
+
+        // where it holds both are offered and allowed
+        var openCodes = await Codes(open);
+        Assert.Contains("versions", openCodes);
+        Assert.Contains("delete_versions", openCodes);
+        Assert.Equal(["2.0", "1.0"], (await archivist.GetJson($"/api/documents/{open}/versions")).AsArray().Select(v => v!["label"].S()));
+        Assert.Equal(200, await Status(archivist.DeleteAsync($"/api/documents/{open}/versions/{await Old(open)}")));
+    }
+
+    /// <summary>«لغو قفل» of someone else's lock is offered on the document page as the server decides it: to an approver
+    /// of the document or a manager of the library («طراحی فرم و فهرست» on the library), not to someone holding that
+    /// right only on a folder with unique permissions.</summary>
+    [DbFact]
+    public async Task DiscardingALockIsOfferedAsTheServerDecides()
+    {
+        var (admin, ws) = await Setup("dlk");
+        var lib = await Library(admin, ws, "dlk-files");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (keeperId, keeper) = await Person("dlk_keeper");
+        var (managerId, manager) = await Person("dlk_manager");
+        await Grant(admin, libSec, managerId, BuiltinLevels.Edit.Id);
+        // the folder's own permissions: the keeper edits it («ویرایش» holds «طراحی فرم و فهرست»), the manager reads it
+        var folder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "احکام کارگزینی" }))["id"].G();
+        var folderSec = (await admin.PostJson($"/api/libraries/{lib}/folders/{folder}/securable", new { }))["securableId"].G();
+        await BreakInheritance(admin, folderSec);
+        await Grant(admin, folderSec, keeperId, BuiltinLevels.Edit.Id);
+        await Grant(admin, folderSec, managerId, Read);
+        var doc = await UploadId(admin, lib, "حکم.txt", "حکم کارگزینی", folder);
+        await admin.PostJson($"/api/documents/{doc}/checkout", new { });
+        async Task<string[]> Codes(HttpClient c) => (await c.GetJson($"/api/documents/{doc}"))["permissions"]!.AsArray().Select(p => p.S()).ToArray();
+
+        // the folder's editor may not discard the administrator's lock, and the page does not offer it
+        Assert.Equal(403, (int)(await keeper.PostAsync($"/api/documents/{doc}/discard-checkout", null)).StatusCode);
+        var keeperCodes = await Codes(keeper);
+        Assert.Contains("edit", keeperCodes);
+        Assert.DoesNotContain("approve", keeperCodes);
+        Assert.DoesNotContain("manage_lists", keeperCodes);
+        // the library's manager may, and the page offers it
+        Assert.Contains("manage_lists", await Codes(manager));
+        (await manager.PostAsync($"/api/documents/{doc}/discard-checkout", null)).EnsureSuccessStatusCode();
+        Assert.Null((await admin.GetJson($"/api/documents/{doc}"))["checkedOutBy"]);
     }
 
     /// <summary>Uploads one file with the part's Content-Type the client chooses.</summary>

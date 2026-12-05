@@ -371,18 +371,29 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         if (!await Allows(who, d, lib, perm, ct)) throw ApiException.Forbidden(message ?? "دسترسی لازم برای این کار را ندارید.");
     }
 
-    /// <summary>Permission codes on a document (for the UI); row filters considered for the library's ACL.</summary>
+    /// <summary>The rights the server decides per document with the row filters of the granting assignments
+    /// (<see cref="Demand"/>, <see cref="Allows(UserContext, DocumentRow, LibraryRow, Perm, CancellationToken)"/>).</summary>
+    public static bool ItemRight(Perm perm) =>
+        perm is Perm.ViewItems or Perm.EditItems or Perm.DeleteItems or Perm.ApproveItems or Perm.ExportData or Perm.ViewVersions or Perm.DeleteVersions;
+
+    /// <summary>
+    /// Permission codes on a document for the UI, each decided as the server decides the actions it offers: the item
+    /// rights (<see cref="ItemRight"/>) with their row filters, as <see cref="Demand"/> does; «طراحی فرم و فهرست» is the
+    /// library's (what «لغو قفل» checks, <c>DocumentService.DiscardCheckOut</c>); the others are the rights on the ACL that
+    /// decides for the document.
+    /// </summary>
     public async Task<List<string>> Codes(UserContext who, DocumentRow d, LibraryRow lib, CancellationToken ct = default)
     {
         var eff = EffectiveSecurable(d, lib);
         var perms = await access.Effective(who, eff, ct);
+        var libraryPerms = eff == lib.SecurableId ? perms : await access.Effective(who, lib.SecurableId, ct);
         var codes = new List<string>();
         Task<VersionFields>? read = null;
         foreach (var info in Perms.Catalog)
         {
-            if (((long)info.Perm & Perms.GlobalMask) != 0 || !perms.Has(info.Perm)) continue;
-            if ((info.Perm is Perm.ViewItems or Perm.EditItems or Perm.DeleteItems or Perm.ApproveItems or Perm.ExportData)
-                && !await Allows(who, d, lib, info.Perm, () => read ??= VersionRead(who, d, lib, ct), ct)) continue;
+            if (((long)info.Perm & Perms.GlobalMask) != 0) continue;
+            if (!(info.Perm == Perm.ManageLists ? libraryPerms : perms).Has(info.Perm)) continue;
+            if (ItemRight(info.Perm) && !await Allows(who, d, lib, info.Perm, () => read ??= VersionRead(who, d, lib, ct), ct)) continue;
             codes.Add(info.Code);
         }
         return codes;
