@@ -23,6 +23,9 @@ public sealed class PrincipalSet
     public Guid? OrgUnitId { get; init; }
     public Guid[] OrgUnitPath { get; init; } = [];
     public HashSet<Guid> Groups { get; init; } = [];
+    /// <summary>Of <see cref="Groups"/>, those the person is in by membership (direct or nested), without the ones dynamic
+    /// rules add: what dynamic rules see (null: all of <see cref="Groups"/>).</summary>
+    public HashSet<Guid>? StaticGroups { get; init; }
     public List<RoleHolding> Roles { get; init; } = [];
     public JsonObject Attributes { get; init; } = new();
     /// <summary>Paths of all org units (shared, cached by <see cref="AccessService"/>) for "inMyUnitTree" in memory.</summary>
@@ -30,7 +33,14 @@ public sealed class PrincipalSet
 
     public sealed record RoleHolding(Guid RoleId, Guid? UnitId, Guid[] UnitPath);
 
-    public ConditionContext Context(string? ip = null, DateTime? now = null) => new()
+    /// <summary>What a condition reads of the person, on a request from <paramref name="ip"/> at <paramref name="now"/>.</summary>
+    public ConditionContext Context(string? ip = null, DateTime? now = null) => Build(Groups, ip, now);
+
+    /// <summary>What a dynamic group's rule reads of the person, as <see cref="AccessService"/> evaluates it each time it
+    /// loads them: their groups by membership only (a rule sees no dynamic group) and no network address.</summary>
+    public ConditionContext RuleContext(DateTime? now = null) => Build(StaticGroups ?? Groups, null, now);
+
+    private ConditionContext Build(IEnumerable<Guid> groups, string? ip, DateTime? now) => new()
     {
         UserId = UserId,
         Username = Username,
@@ -39,7 +49,7 @@ public sealed class PrincipalSet
         ManagerId = ManagerId,
         OrgUnitId = OrgUnitId,
         OrgUnitPath = OrgUnitPath,
-        Groups = [.. Groups],
+        Groups = [.. groups],
         Roles = [.. Roles.Select(r => r.RoleId).Distinct()],
         Attributes = Attributes,
         NowUtc = now ?? DateTime.UtcNow,
@@ -220,6 +230,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             OrgUnitId = u.OrgUnitId,
             OrgUnitPath = path,
             Groups = groups,
+            StaticGroups = [.. groups],
             Roles = roles,
             Attributes = attrs,
             UnitPaths = await UnitPaths(c, ct),
@@ -228,7 +239,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         var dynamicGroups = await DynamicGroups(c, ct);
         if (dynamicGroups.Count > 0)
         {
-            var ctx = set.Context();
+            var ctx = set.RuleContext();
             var dynamicHits = new List<Guid>();
             foreach (var (id, rule) in dynamicGroups)
                 try { if (ConditionEvaluator.Evaluate(rule, _ => null, ctx)) dynamicHits.Add(id); }
@@ -354,17 +365,32 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
 
     /// <summary>
     /// The global rights a principal set can come to exercise, for privilege containment ("nobody resets, enables or
-    /// edits an account that holds more than they do"): every allow on the system root that names the set and has not
-    /// expired, whatever the account's status, the assignment's condition or start date, and before denies. A
-    /// disabled, conditional or future administrator is protected like an active one.
+    /// edits an account that holds more than they do"): every allow on the system root that names the set — also through
+    /// a dynamic group that takes the person in at some other moment (<see cref="GroupsByRuleAtOtherMoments"/>) — and has
+    /// not expired, whatever the account's status, the assignment's condition or start date, and before denies. A
+    /// disabled, conditional, future or office-hours administrator is protected like an active one.
     /// </summary>
     public async Task<Perm> PotentialGlobal(PrincipalSet p, CancellationToken ct = default)
     {
         if (p.IsSystemAdmin) return Perms.AllGlobal;
+        var byRule = await GroupsByRuleAtOtherMoments(p, ct);
         var allow = Perm.None;
         foreach (var a in await RootAllows(ct))
-            if (PrincipalMatches(a, p)) allow |= (Perm)a.Permissions;
+            if (PrincipalMatches(a, p) || (a.PrincipalType == "group" && a.PrincipalId is { } g && byRule.Contains(g))) allow |= (Perm)a.Permissions;
         return allow & (Perm)Perms.GlobalMask;
+    }
+
+    /// <summary>
+    /// Beyond <see cref="PrincipalSet.Groups"/>, the dynamic groups whose rule takes the person in at another moment
+    /// (<see cref="RuleChange.MayHold"/>), with the groups they are nested in. The engine evaluates the rules each time it
+    /// loads the person, so a rule that reads the time takes them in at times only: what the person may hold, or whether a
+    /// change concerns them, counts it whenever it is asked.
+    /// </summary>
+    public async Task<HashSet<Guid>> GroupsByRuleAtOtherMoments(PrincipalSet p, CancellationToken ct = default)
+    {
+        var ctx = p.RuleContext();
+        var hits = (await DynamicGroups(ct)).Where(d => !p.Groups.Contains(d.Id) && RuleChange.MayHold(d.Rule, ctx)).Select(d => d.Id).ToArray();
+        return hits.Length > 0 ? await GroupsAndParents(hits, ct) : [];
     }
 
     /// <inheritdoc cref="PotentialGlobal(PrincipalSet, CancellationToken)"/>
@@ -551,35 +577,34 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         return new PrincipalSet
         {
             UserId = p.UserId, Username = username, Title = title, EmployeeNo = employeeNo, ManagerId = managerId, Active = p.Active,
-            IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = orgUnitId, OrgUnitPath = path, Groups = p.Groups, Roles = p.Roles,
+            IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = orgUnitId, OrgUnitPath = path, Groups = p.Groups, StaticGroups = p.StaticGroups, Roles = p.Roles,
             Attributes = attributes ?? new JsonObject(), UnitPaths = p.UnitPaths,
         };
     }
 
     /// <summary>
     /// What starts or stops applying when a person's profile changes from <paramref name="before"/> to
-    /// <paramref name="after"/> (see <see cref="WithProfile"/>): the assignments of dynamic groups whose rule answers
-    /// differently (with the groups they are nested in), and assignments whose unit match or condition answers
+    /// <paramref name="after"/> (see <see cref="WithProfile"/>): the assignments of dynamic groups whose rule may answer
+    /// differently (with the groups they are nested in), and assignments whose unit match or condition may answer
     /// differently — a condition of the person's also when it may through those groups, which conditions see
-    /// (<see cref="RuleChange"/>) —, allow and deny; on the system root only, or <paramref name="everywhere"/>.
+    /// (<see cref="RuleChange"/>) —, allow and deny; on the system root only, or <paramref name="everywhere"/>. A rule
+    /// answers differently when it does at any moment the engine evaluates it (<see cref="RuleChange.MayDiffer"/>): a
+    /// dynamic group's as the person is loaded (no network address), a condition's on any request.
     /// </summary>
     public async Task<List<Carried>> ChangedByProfile(PrincipalSet before, PrincipalSet after, bool everywhere, CancellationToken ct = default)
     {
-        ConditionContext cb = before.Context(), ca = after.Context();
-        static bool Eval(JsonNode rule, ConditionContext c)
-        {
-            try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
-            catch { return false; } // a broken rule matches nobody (as in LoadPrincipals)
-        }
-        var flipped = (await DynamicGroups(ct)).Where(d => Eval(d.Rule, cb) != Eval(d.Rule, ca)).Select(d => d.Id).ToArray();
+        ConditionContext rb = before.RuleContext(), ra = after.RuleContext();
+        var flipped = (await DynamicGroups(ct)).Where(d => RuleChange.MayDiffer(d.Rule, rb, d.Rule, ra, RuleChange.Use.DynamicGroup)).Select(d => d.Id).ToArray();
         Guid[] groups = flipped.Length > 0 ? [.. await GroupsAndParents(flipped, ct)] : [];
         // both sides keep the person's groups as they are (WithProfile): the dynamic ones the change fills or empties are
         // measured as a change of groups
         var regrouped = RuleChange.Groups(groups);
-        bool Applies(AssignmentRow a, PrincipalSet p, ConditionContext c) => PrincipalMatches(a, p) && (a.Condition is null || Eval(a.Condition, c));
+        ConditionContext cb = before.Context(), ca = after.Context();
+        JsonNode Applies(AssignmentRow a, PrincipalSet p) => PrincipalMatches(a, p) ? a.Condition ?? RuleChange.Always : RuleChange.Never;
         return PerSecurable(await LiveAssignments(everywhere,
             "ra.principal_type = 'org_unit' or ra.condition is not null or (ra.principal_type = 'group' and ra.principal_id = any(@groups))", new { groups },
-            a => (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) || Applies(a, before, cb) != Applies(a, after, ca)
+            a => (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g))
+                 || RuleChange.MayDiffer(Applies(a, before), cb, Applies(a, after), ca, RuleChange.Use.Condition)
                  || (a.Condition is not null && (PrincipalMatches(a, before) || PrincipalMatches(a, after)) && regrouped.MayFlip(a.Condition)), ct));
     }
 

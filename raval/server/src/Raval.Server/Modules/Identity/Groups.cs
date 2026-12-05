@@ -83,27 +83,23 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     /// <summary>
     /// Whether a dynamic group's new rule takes the acting person in or out: as they are today, or as the directory may
     /// make them at their next sign-in (<see cref="PendingFor"/>: in the groups mappings fill, in the unit their
-    /// department lands in).
+    /// department lands in) — at any moment, and as the engine reads a dynamic rule: without a network address and
+    /// without the dynamic groups (<see cref="PrincipalSet.RuleContext"/>), not as this request would.
     /// </summary>
     private async Task<bool> RuleFlipsForActor(UserContext who, JsonNode? before, JsonNode? after, CancellationToken ct)
     {
         if (who.User is not { } me) return false;
         var p = await access.Principals(me.Id, ct);
-        static bool Eval(JsonNode? rule, ConditionContext c)
-        {
-            if (rule is null) return false;
-            try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
-            catch { return false; } // a broken rule matches nobody (as the access engine reads it)
-        }
-        bool Flips(ConditionContext c) => Eval(before, c) != Eval(after, c);
-        if (Flips(p.Context(who.Ip))) return true;
+        // a dynamic group without a rule has no members (AccessService reads only rules that exist)
+        bool Flips(ConditionContext c) => RuleChange.MayDiffer(before ?? RuleChange.Never, c, after ?? RuleChange.Never, c, RuleChange.Use.DynamicGroup);
+        if (Flips(p.RuleContext())) return true;
         if (await PendingFor(who, ct) is not { } next) return false;
         return Flips(new PrincipalSet
         {
             UserId = p.UserId, Username = p.Username, Title = p.Title, EmployeeNo = p.EmployeeNo, ManagerId = p.ManagerId, Active = p.Active,
             IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = next.UnitId, OrgUnitPath = next.UnitPath, Groups = [.. p.Groups, .. next.Groups],
-            Roles = p.Roles, Attributes = p.Attributes, UnitPaths = p.UnitPaths,
-        }.Context(who.Ip));
+            StaticGroups = [.. p.StaticGroups ?? p.Groups, .. next.Groups], Roles = p.Roles, Attributes = p.Attributes, UnitPaths = p.UnitPaths,
+        }.RuleContext());
     }
 
     public static List<string> ValidateRule(JsonNode? rule)

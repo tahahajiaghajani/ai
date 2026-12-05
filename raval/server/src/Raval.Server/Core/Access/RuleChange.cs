@@ -14,6 +14,8 @@ namespace Raval.Core.Access;
 /// on both sides of it; one that also reads something else of the person or the time (an attribute, the title,
 /// env.now), compares the unit as a text (contains, ordering, dates) or uses an operator not known here counts as
 /// answering differently. Like the rest of these measures, it errs on the large side.
+/// <see cref="MayDiffer"/> compares two known people (a profile before and after a change, a rule before and after an
+/// edit) at every moment the engine may evaluate the rule, not only at the moment of the change.
 /// </summary>
 public sealed class RuleChange
 {
@@ -33,6 +35,11 @@ public sealed class RuleChange
         "eq", "ne", "gt", "gte", "lt", "lte", "in", "nin", "contains", "ncontains", "empty", "notEmpty", "between",
         "isMe", "inMyGroups", "inMyUnit", "inMyUnitTree", "withinLastDays", "olderThanDays",
     ];
+
+    /// <summary>Operators <see cref="MayDiffer"/> evaluates on both people as the engine would (it compares their own values,
+    /// so the order of a list read as a text is theirs): of these only withinLastDays and olderThanDays read the time. An
+    /// operator added later is not known here.</summary>
+    private static readonly HashSet<string> Evaluated = [.. Measured, "startsWith", "endsWith"];
 
     /// <summary>Operators that take a single value for what it is (equal, present, the person's own unit) rather than as a
     /// text (contains, ordering, dates), which a value the rule does not name can match.</summary>
@@ -87,6 +94,110 @@ public sealed class RuleChange
         )]));
     }
 
+    /// <summary>How the access engine evaluates a rule: a dynamic group's each time it loads the person, with no network
+    /// address (<see cref="PrincipalSet.RuleContext"/>); an assignment's condition on each request, with its address.</summary>
+    public enum Use { DynamicGroup, Condition }
+
+    /// <summary>A rule that holds for everyone (an assignment without a condition).</summary>
+    public static JsonObject Always => new() { ["all"] = new JsonArray() };
+
+    /// <summary>A rule that holds for no one (a dynamic group without a rule, an assignment that does not name the person).</summary>
+    public static JsonObject Never => new() { ["not"] = Always };
+
+    /// <summary>More comparisons of the time or the address than this in two rules count as answering differently.</summary>
+    private const int MaxOpen = 10;
+
+    /// <summary>Marks a comparison taken as a variable in a rule being measured (no rule can hold this name).</summary>
+    private static readonly string OpenKey = "$open:" + Guid.NewGuid().ToString("N");
+
+    /// <summary>
+    /// Whether <paramref name="a"/> for the person of <paramref name="ca"/> and <paramref name="b"/> for the person of
+    /// <paramref name="cb"/> may answer differently at one and the same moment, at any moment the engine evaluates them
+    /// (<paramref name="use"/>), not only now: each comparison that reads the time (env.now, the date, the hour, the
+    /// weekday, an age in days), for a condition also each one that reads the request's network address, and each one
+    /// with an operator not known here may answer either way. Such a comparison answers alike on both sides when it is
+    /// the same and reads nothing else that differs between the two people; two different ones are taken as independent
+    /// (the measure errs on the large side). The rest is evaluated on each side, as the engine would.
+    /// </summary>
+    public static bool MayDiffer(JsonNode? a, ConditionContext ca, JsonNode? b, ConditionContext cb, Use use)
+    {
+        var open = new Opening(use);
+        var ta = open.Template(a, ca, cb, "a", 0);
+        var tb = open.Template(b, cb, ca, "b", 0);
+        if (open.TooDeep || open.Keys.Count > MaxOpen) return true;
+        for (var mask = 0; mask < 1 << open.Keys.Count; mask++)
+            if (Evaluate(Fill(ta, mask), ca) != Evaluate(Fill(tb, mask), cb)) return true;
+        return false;
+    }
+
+    /// <summary>Whether a dynamic group's <paramref name="rule"/> may take the person of <paramref name="c"/> (their
+    /// <see cref="PrincipalSet.RuleContext"/>) in at some moment.</summary>
+    public static bool MayHold(JsonNode? rule, ConditionContext c) => rule is not null && MayDiffer(rule, c, Never, c, Use.DynamicGroup);
+
+    /// <summary>The variables of the rules <see cref="MayDiffer"/> compares.</summary>
+    private sealed class Opening(Use use)
+    {
+        public Dictionary<string, int> Keys { get; } = new(StringComparer.Ordinal);
+        public bool TooDeep { get; private set; }
+
+        /// <summary>The rule as <see cref="ConditionEvaluator.Evaluate"/> walks it, with each comparison that may answer
+        /// either way at another moment in place of a variable (<see cref="OpenKey"/>, filled by <see cref="Fill"/>).</summary>
+        public JsonNode? Template(JsonNode? c, ConditionContext self, ConditionContext other, string side, int depth)
+        {
+            if (c is not JsonObject o) return c?.DeepClone();
+            if (depth > 64)
+            {
+                TooDeep = true;
+                return null;
+            }
+            if (o["all"] is JsonArray all) return new JsonObject { ["all"] = new JsonArray([.. all.Select(x => Template(x, self, other, side, depth + 1))]) };
+            if (o["any"] is JsonArray any) return new JsonObject { ["any"] = new JsonArray([.. any.Select(x => Template(x, self, other, side, depth + 1))]) };
+            if (o.ContainsKey("not")) return new JsonObject { ["not"] = Template(o["not"], self, other, side, depth + 1) };
+            var reads = Reads(o, out var op);
+            var known = Evaluated.Contains(op);
+            var time = !known || op is "withinLastDays" or "olderThanDays" || reads.Any(r => r.StartsWith("env.", StringComparison.Ordinal) && r != "env.ip");
+            var network = use == Use.Condition && reads.Contains("env.ip");
+            // one that answers the same whenever it is asked, or that cannot be evaluated at all (a broken rule: the
+            // engine's evaluation fails when it reaches it, so it stays as it is)
+            if (!(time || network) || Fails(o, self)) return o.DeepClone();
+            var key = o.ToJsonString() + (Alike(reads, known, self, other) ? "" : "\u0001" + side);
+            if (!Keys.TryGetValue(key, out var n)) Keys[key] = n = Keys.Count;
+            return new JsonObject { [OpenKey] = n };
+        }
+
+        /// <summary>Whether the comparison reads the same of both people (the time and the address being the same).</summary>
+        private static bool Alike(HashSet<string> reads, bool known, ConditionContext self, ConditionContext other)
+        {
+            if (ReferenceEquals(self, other)) return true;
+            if (!known) return false; // it may read anything of the person
+            foreach (var r in reads)
+            {
+                if (r.StartsWith("env.", StringComparison.Ordinal)) continue;
+                if (r == TreeRef ? !ReferenceEquals(self.UnitPaths, other.UnitPaths) : !JsonNode.DeepEquals(self.Ref(r), other.Ref(r))) return false;
+            }
+            return true;
+        }
+
+        private static bool Fails(JsonObject comparison, ConditionContext c)
+        {
+            try
+            {
+                ConditionEvaluator.Evaluate(comparison, _ => null, c);
+                return false;
+            }
+            catch { return true; }
+        }
+    }
+
+    /// <summary>The template with its variables set by the bits of <paramref name="mask"/>.</summary>
+    private static JsonNode? Fill(JsonNode? t, int mask) => t switch
+    {
+        JsonObject o when o.Count == 1 && o[OpenKey] is JsonValue v => ((mask >> v.GetValue<int>()) & 1) == 1 ? Always : Never,
+        JsonObject o => new JsonObject(o.Select(p => KeyValuePair.Create(p.Key, Fill(p.Value, mask)))),
+        JsonArray a => new JsonArray([.. a.Select(x => Fill(x, mask))]),
+        _ => t?.DeepClone(),
+    };
+
     /// <summary>This change and <paramref name="other"/> together.</summary>
     public RuleChange And(RuleChange other) =>
         other._parts.Length == 0 ? this : _parts.Length == 0 ? other : new([.. _parts, .. other._parts]);
@@ -140,9 +251,9 @@ public sealed class RuleChange
 
     private static string? Text(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.String ? v.GetValue<string>() : null;
 
-    private static bool Evaluate(JsonObject comparison, ConditionContext c)
+    private static bool Evaluate(JsonNode? rule, ConditionContext c)
     {
-        try { return ConditionEvaluator.Evaluate(comparison, _ => null, c); }
+        try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
         catch { return false; } // a broken rule matches nobody (as the access engine reads it)
     }
 }
