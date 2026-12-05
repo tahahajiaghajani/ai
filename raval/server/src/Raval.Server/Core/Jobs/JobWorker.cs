@@ -9,6 +9,7 @@ using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Settings;
+using Claimed = Raval.Core.Jobs.FairClaim.Job;
 
 namespace Raval.Core.Jobs;
 
@@ -18,8 +19,9 @@ public sealed record LaneState(string Lane, int Concurrency, int Running, bool P
 public sealed record AbandonedRun(Guid Id, string Kind, string Lane, DateTime StartedAt, DateTime GivenUpAt, string Machine);
 
 /// <summary>
-/// Runs queued jobs: per lane a loop that claims up to its free worker slots with FOR UPDATE SKIP LOCKED,
-/// fair across owners (one job per owner per round before a second one), highest priority first. Jobs with
+/// Runs queued jobs: per lane a loop that claims up to its free worker slots with FOR UPDATE SKIP LOCKED
+/// (<see cref="FairClaim"/>): highest priority first, and inside a priority the owners take turns (one job per owner
+/// per round before a second one, the turns going round from claim to claim). Jobs with
 /// negative priority are bulk work and wait for off-peak hours or an idle machine. Leases are renewed every
 /// minute; a job whose worker died is re-queued (or marked dead after its last attempt) by the reaper, and a run whose
 /// job is no longer its worker's (cancelled, or taken back by the reaper) is stopped at its next heartbeat.
@@ -44,6 +46,7 @@ public sealed class JobWorker(
     private readonly ConcurrentDictionary<Guid, Running> _inflight = new();
     private readonly ConcurrentDictionary<Guid, AbandonedRun> _abandoned = new();
     private readonly ConcurrentDictionary<string, (long Done, long Failed, double TotalMs)> _stats = new();
+    private readonly FairClaim _fair = new();
 
     public IReadOnlyList<LaneState> States()
     {
@@ -166,44 +169,10 @@ public sealed class JobWorker(
         }
     }
 
-    private sealed class Claimed
-    {
-        public Guid Id { get; set; }
-        public string Lane { get; set; } = "";
-        public string Kind { get; set; } = "";
-        public JsonObject? Payload { get; set; }
-        public int Attempts { get; set; }
-        public int MaxAttempts { get; set; }
-        public Guid? OwnerId { get; set; }
-    }
-
     private async Task<List<Claimed>> Claim(string lane, int n, bool bulk, CancellationToken ct)
     {
         await using var c = await db.OpenAsync(ct);
-        return (await c.QueryAsync<Claimed>(new CommandDefinition("""
-            with cand as (
-              select id, priority, run_at,
-                     row_number() over (partition by owner_id order by priority desc, run_at) as rn
-              from core.jobs
-              where lane = @lane and status = 'queued' and run_at <= now() and (@bulk or priority >= 0)
-              order by priority desc, run_at
-              limit 200
-            ), pick as (
-              -- the status is checked again here: under the row lock PostgreSQL re-evaluates only this query's own
-              -- conditions on the newest row version, so a job cancelled (or claimed by another server) after the
-              -- statement's snapshot is skipped instead of being set back to running
-              select j.id from core.jobs j join cand on cand.id = j.id
-              where j.status = 'queued' and j.run_at <= now()
-              order by cand.rn, cand.priority desc, cand.run_at
-              limit @n
-              for update of j skip locked
-            )
-            update core.jobs j
-               set status = 'running', locked_by = @worker, locked_until = now() + @lease, attempts = j.attempts + 1,
-                   started_at = coalesce(j.started_at, now()), run_started_at = now()
-              from pick where j.id = pick.id and j.status = 'queued'
-            returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.owner_id
-            """, new { lane, n, bulk, worker = _worker, lease = Lease }, cancellationToken: ct))).ToList();
+        return await _fair.Claim(c, lane, n, bulk, _worker, Lease, ct);
     }
 
     private enum StopReason { None = 0, TimeLimit = 1, Abort = 2 }
