@@ -59,6 +59,7 @@ public sealed partial class ProcessEngine(
     ProcessClock clock,
     LiveEvents live,
     ExternalConnectors connectors,
+    AiTaskCalls aiCalls,
     IServiceProvider services,
     ILogger<ProcessEngine> log)
 {
@@ -142,6 +143,8 @@ public sealed partial class ProcessEngine(
 
     private async Task AfterCommit(EngineRun run)
     {
+        // the AI task calls this change left without their task give their place in the AI queue back
+        aiCalls.Check(run.Instances);
         try { await notifier.Flush(); } catch (Exception e) { log.LogDebug(e, "notification flush failed"); }
         if (run.Affected.Count == 0) return;
         try
@@ -569,6 +572,9 @@ public sealed partial class ProcessEngine(
     /// <summary>A service task's call: the connector runs outside any transaction, the result is applied under the case lock.</summary>
     public async Task<JobOutcome> RunService(Guid instanceId, Guid tokenId, Guid jobId, int attempt, int maxAttempts, CancellationToken ct)
     {
+        // an AI task's call may wait long for the model: registered before the case is read, so whatever leaves the task
+        // without it from now on (the case cancelled or suspended, a boundary event, another job) aborts it once committed
+        using var call = aiCalls.Begin(jobId, instanceId, tokenId, ct);
         var snap = await db.Tx(async (_, tx) =>
         {
             var run = new EngineRun(this, tx, UserContext.System(), clock.UtcNow, ct);
@@ -578,9 +584,22 @@ public sealed partial class ProcessEngine(
             return new ServiceSnapshot(node.Obj("connector") ?? [], run.VarsFor(inst, t), node.Id, node.DisplayName, inst.Row.InitiatorId, await SensitiveKeys(inst, ct));
         }, ct);
         if (snap is not { } s) return JobOutcome.Done(new JsonObject { ["result"] = "stale" });
+        call.NodeId = s.NodeId;
         ConnectorOutcome? outcome = null;
         if (ExternalConnectors.IsExternal(s.Config["type"].S()))
-            outcome = await connectors.Execute(new ConnectorCall(s.Config, s.Vars, instanceId, s.NodeId, s.NodeName, s.Initiator, s.Sensitive), ct);
+        {
+            try
+            {
+                outcome = await connectors.Execute(new ConnectorCall(s.Config, s.Vars, instanceId, s.NodeId, s.NodeName, s.Initiator, s.Sensitive),
+                    s.Config["type"].S() == "ai" ? call.Token : ct);
+            }
+            catch (OperationCanceledException) when (call.Aborted && !ct.IsCancellationRequested)
+            {
+                // the case went on without this call: nothing to apply
+                return JobOutcome.Done(new JsonObject { ["result"] = "stale" });
+            }
+        }
+        call.Dispose();
         // the service is busy (the AI queue, memory pressure): the case keeps waiting at the task and the job comes back
         // after the pause, without using up an attempt (the failed attempts before it still count)
         if (outcome?.Defer is { } pause) return JobOutcome.Defer(pause);
