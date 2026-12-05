@@ -231,9 +231,15 @@ public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, Settin
         {
             return JobOutcome.Done(new JsonObject { ["skipped"] = "embedding model unavailable" }); // the sweep tries again later
         }
+        // the model worked on it until the deadline: a failed attempt, not "busy" (asked again for ever otherwise)
+        catch (AiBusyException e) when (e.ModelTimedOut)
+        {
+            return JobOutcome.Retry(e.Message, TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 600)));
+        }
+        // busy: not now — the run gives back its own attempt only (Continue would start the count again)
         catch (AiBusyException e)
         {
-            return JobOutcome.Continue(TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 600)));
+            return JobOutcome.Defer(TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 600)));
         }
         if (vectorsOut.Length != rows.Count || vectorsOut.Any(v => v.Length != dims))
             return JobOutcome.Fail($"embedding model returned {vectorsOut.Length} vectors / wrong dimension (expected {dims})");
@@ -326,10 +332,15 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
                 ],
                 MaxTokens = 500,
                 Temperature = 0.2,
-            }, new AiCaller(job.OwnerId, "docs.summary", AiPriority.Background), ct);
+                // a summary a person asked for («خلاصه بساز», force) is their own call: charged to their daily quota and
+                // limited by it; the summaries of uploads and of a library that switched them on are system work
+            }, new AiCaller(job.OwnerId, "docs.summary", force ? AiPriority.Standard : AiPriority.Background), ct);
         }
         catch (AiUnavailableException) { return JobOutcome.Done(new JsonObject { ["skipped"] = "chat unavailable" }); }
-        catch (AiBusyException e) { return JobOutcome.Continue(TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 900))); }
+        // the model worked on it until the deadline: a failed attempt (a document it never summarises in time ends the job)
+        catch (AiBusyException e) when (e.ModelTimedOut) { return JobOutcome.Retry(e.Message, TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 900))); }
+        // busy, or the person's quota used up: not now (only this run's attempt is given back)
+        catch (AiBusyException e) { return JobOutcome.Defer(TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 900))); }
         var summary = r.Content.Trim();
         if (summary.Length == 0) return JobOutcome.Done(new JsonObject { ["skipped"] = "empty" });
         await db.Exec("update docs.documents set summary = @summary, summary_version_id = @vid, summary_at = now() where id = @documentId",

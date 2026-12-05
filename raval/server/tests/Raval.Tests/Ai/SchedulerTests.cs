@@ -410,6 +410,134 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ALowerClassCallThatAgedToTheFrontIsNotDroppedForANewcomer()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 2, PerUserConcurrency = 1 };
+        Targets(Target(capacity: 1));
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        await Wait.Until(() => _exec.IsRunning(blocker), what: "the model is busy");
+        // a case's AI task (Background) has waited five minutes: aged by 2 × 60 s it is ahead of any interactive call that
+        // came less than three minutes after it — the next call this model serves
+        var task = Chat(1, AiPriority.Background, timeout: TimeSpan.FromMinutes(30));
+        _s.Enqueue(task);
+        _time.Advance(TimeSpan.FromMinutes(5));
+        var ask = Chat(2);
+        _s.Enqueue(ask);
+        // a newcomer finds the queue full: the call next in line is not thrown out for it (nor is the person who holds no
+        // more than the newcomer), so the newcomer is refused
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(3)));
+        Assert.False(task.IsFinished);
+        Assert.False(ask.IsFinished);
+        _exec.Finish(blocker);
+        await Wait.Until(() => _exec.IsRunning(task), what: "the aged call is served next");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task UnderAQueueThatStaysFullAProcessAiTaskStillGetsServed()
+    {
+        // peak hour: twelve people keep the chat model's queue full (each asks again 2-5 s after an answer, 6 s an answer on
+        // two slots); a process AI task (Background) asks again after each refusal's Retry-After, at least 30 s, as the AI
+        // task job does. Once it is in the queue, aging must bring it to the front instead of the next person pushing it out
+        _s.Policy = _s.Policy with { MaxQueue = 6, PerUserConcurrency = 1, ReservedInteractiveSlots = 0 };
+        Targets(Target(capacity: 2));
+        var rng = new Random(3);
+        ChatWork Ask(Guid who, AiPriority priority) =>
+            new(new ChatRequest { Messages = [ChatMessage.User("q")] }, AiCapability.Chat, new AiCaller(who, "assistant", priority), 2048,
+                TimeSpan.FromMinutes(30), visible: false, default) { Candidates = [new Candidate("t1", 0)] };
+        var people = Enumerable.Range(0, 12).Select(_ => (Id: Guid.NewGuid(), Next: rng.NextDouble() * 5, Current: (ChatWork?)null)).ToList();
+        var owner = Guid.NewGuid();
+        ChatWork? task = null;
+        double taskNext = 20; // the people fill the queue first
+        int tries = 0, admitted = 0, pushedOut = 0, answered = 0;
+        var started = new Dictionary<long, double>();
+        var t = 0.0;
+        for (; t < 900 && task is not { Outcome: WorkOutcome.Ok }; t += 0.5)
+        {
+            _time.Advance(TimeSpan.FromSeconds(0.5));
+            foreach (var w in _exec.Started.SelectMany(s => s.Batch).Where(_exec.IsRunning).ToList())
+            {
+                if (!started.TryGetValue(w.Id, out var at)) started[w.Id] = at = t;
+                if (t - at < 6) continue;
+                _exec.Finish(w);
+                answered++;
+            }
+            await Task.Delay(5);
+            for (var i = 0; i < people.Count; i++)
+            {
+                var p = people[i];
+                if (p.Current is { IsFinished: true }) p = p with { Current = null, Next = t + 2 + rng.NextDouble() * 3 };
+                if (p.Current is null && p.Next <= t)
+                {
+                    var w = Ask(p.Id, AiPriority.Interactive);
+                    try { _s.Enqueue(w); p = p with { Current = w }; }
+                    catch (AiBusyException e) { p = p with { Next = t + Math.Min(e.RetryAfterSeconds, 20) }; }
+                }
+                people[i] = p;
+            }
+            if (task is { IsFinished: true, Outcome: not WorkOutcome.Ok })
+            {
+                pushedOut++;
+                task = null;
+                taskNext = t + 30;
+            }
+            if (task is null && taskNext <= t)
+            {
+                var w = Ask(owner, AiPriority.Background);
+                tries++;
+                try
+                {
+                    _s.Enqueue(w);
+                    task = w;
+                    admitted++;
+                }
+                catch (AiBusyException e) { taskNext = t + Math.Max(30, e.RetryAfterSeconds); }
+            }
+            await Task.Delay(5);
+            if (Math.Abs(t % 1) < 1e-9) _s.Tick();
+        }
+        _output?.WriteLine($"{t:0} s: {answered} answers to people; the AI task asked {tries} times, got into the queue {admitted} times, pushed out {pushedOut} times, served: {task is { Outcome: WorkOutcome.Ok }}");
+        _s.Dispose();
+        Assert.Equal(WorkOutcome.Ok, task?.Outcome);
+        Assert.Equal(0, pushedOut);
+        Assert.True(answered >= t / 6, $"{answered} answers in {t:0} s");
+    }
+
+    [Fact]
+    public async Task SystemWorkUnderAPersonsNameAndOtherModelsDoNotCostThemTheirPlaceAtAFullQueue()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 100, PerUserConcurrency = 1 };
+        Targets(Target("t1", capacity: 1), Target("e1", capacity: 4, kind: WorkKind.Embed));
+        // person 1 uploaded a long document: its 32 embedding parts ran on the embedding model under their name, and the
+        // summary of another of their documents ran on the chat model (system work, never charged to them)
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        var work = Enumerable.Range(0, 32).Select(_ => (WorkItem)Embed(1, 1)).Append(Chat(1, AiPriority.Background)).ToList();
+        foreach (var w in work) _s.Enqueue(w);
+        await Wait.Until(() => work.All(w => w.IsFinished), what: "upload embedded and summarised");
+        Assert.All(work, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        _exec.Immediate = null;
+        _s.Policy = _s.Policy with { MaxQueue = 3 };
+        // the chat model is busy; person 2 runs three questions at once and fills its queue
+        _s.Enqueue(Chat(0));
+        await Wait.Until(() => _s.Running == 1, what: "the chat model is busy");
+        var greedy = Enumerable.Range(0, 3).Select(_ => Chat(2)).ToList();
+        foreach (var w in greedy) _s.Enqueue(w);
+        // person 3 (nothing waiting, never answered) gets a place: person 2's newest call makes room
+        var three = Chat(3);
+        _s.Enqueue(three);
+        Assert.False(three.IsFinished);
+        Assert.True(greedy[2].IsFinished);
+        // person 1 asked the chat model nothing either: they get a place the same way, while person 2 still holds two
+        var one = Chat(1);
+        _s.Enqueue(one);
+        Assert.False(one.IsFinished);
+        Assert.True(greedy[1].IsFinished);
+        Assert.Equal(3, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task AFullChatQueueDoesNotRefuseCallsForAnIdleEmbeddingModel()
     {
         _s.Policy = _s.Policy with { MaxQueue = 3 };
@@ -547,6 +675,42 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task TheWaitEstimateOfAModelCountsTheOtherModelsOfItsProvider()
+    {
+        // one server hosts the large and the normal chat model and takes two requests at once; the large model has ten calls
+        // waiting behind the two it runs
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target("large", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 },
+            Target("chat", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 });
+        var large = Enumerable.Range(0, 12).Select(i => Chat(i % 10, target: "large")).ToList();
+        foreach (var w in large)
+        {
+            _s.Enqueue(w);
+            _time.Advance(TimeSpan.FromMilliseconds(10));
+        }
+        await Wait.Until(() => _exec.RunningCount == 2, what: "the provider is busy");
+        // a call of the normal model waits for the provider's slots behind those ten: it is told so, not "position 1, 0 s"
+        var statuses = new List<AiQueueStatus>();
+        var waiting = Chat(9, target: "chat", statuses: statuses);
+        _s.Enqueue(waiting);
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds >= 60, $"told {statuses.Last()}");
+        // a person who may wait 30 s at most is refused at once (and goes the non-AI way), with a Retry-After that fits
+        _s.Policy = _s.Policy with { MaxInteractiveWaitSeconds = 30 };
+        var e = Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(8, target: "chat")));
+        Assert.True(e.RetryAfterSeconds >= 60, $"Retry-After {e.RetryAfterSeconds}");
+        // the estimate is right: the ten calls of the large model run first
+        var before = 0;
+        while (!_exec.IsRunning(waiting))
+        {
+            _exec.Finish(large.First(_exec.IsRunning));
+            await Wait.Until(() => _exec.RunningCount == 2, what: "the next call takes the slot");
+            if (!_exec.IsRunning(waiting)) before++;
+        }
+        Assert.InRange(before, 9, 10);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task AProviderServingFewerThanItsSlotsIsNotHammeredWithRetries()
     {
         // the provider was registered with two slots but serves one call at a time now: a second call gets 429 with
@@ -583,6 +747,117 @@ public class SchedulerTests
         // nobody's accepted call failed for "too many attempts", and the provider heard about one refused call per answer at most
         Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
         Assert.True(refused <= answered, $"{refused} refused calls for {answered} answers");
+        _s.Dispose();
+    }
+
+    private static ExecResult TooMany(int seconds) =>
+        ExecResult.Retry(new AiBusyException(seconds, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."), TimeSpan.FromSeconds(seconds));
+
+    /// <summary>Moves virtual time on second by second, with the scheduler's tick, until <paramref name="done"/> or the time is up.</summary>
+    private async Task Seconds(int seconds, Func<bool>? done = null)
+    {
+        for (var i = 0; i < seconds && done?.Invoke() != true; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            _s.Tick();
+            await Task.Delay(15);
+        }
+        await Task.Delay(50);
+    }
+
+    [Fact]
+    public async Task AProviderThatRefusesEverythingIsProbedOncePerPauseNotSentTheWholeQueue()
+    {
+        // a cloud provider whose rate-limit window is used up refuses every request with 429 and Retry-After 30 s
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target(capacity: 2));
+        var calls = Enumerable.Range(0, 10).Select(i => Chat(i)).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        await Wait.Until(() => _exec.RunningCount == 2, what: "two calls sent");
+        _exec.Immediate = (_, _) => TooMany(30);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w, TooMany(30));
+        await Task.Delay(200);
+        _s.Tick();
+        await Task.Delay(100);
+        // nothing else runs on the provider: none of the eight waiting calls is sent into the refusal, and they are told so
+        Assert.Equal(2, _exec.Started.Count);
+        Assert.All(_s.Snapshot().Items, i => Assert.True(i.Eta >= 29, $"call {i.Id} told {i.Eta} s"));
+        // two minutes of refusals: one probe each time the pause is over (30 s, then doubled), never a wave of waiting calls
+        await Seconds(120);
+        _output?.WriteLine($"requests in the 2 minutes the provider refused everything: {_exec.Started.Count}");
+        Assert.InRange(_exec.Started.Count, 3, 4);
+        // the provider takes calls again: a probe, then the limit grows back and every call is answered
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        await Seconds(240, () => calls.All(w => w.IsFinished));
+        Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AnIdleTargetCutByA429IsProbedFromOneCallNotResetToAllItsSlots()
+    {
+        // the provider refused a call with nothing else running, and nobody asks for a while after its pause
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target(capacity: 4));
+        _exec.Immediate = (_, _) => TooMany(5);
+        var first = Chat(0, timeout: TimeSpan.FromSeconds(3));
+        _s.Enqueue(first);
+        await Wait.Until(() => first.IsFinished, what: "refused, and over before the provider's pause");
+        _exec.Immediate = null;
+        await Seconds(10);
+        // four people ask: one call probes the provider before the others follow, as it answers
+        var calls = Enumerable.Range(1, 4).Select(i => Chat(i)).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        await Wait.Until(() => _exec.RunningCount == 1, what: "a probe");
+        await Task.Delay(100);
+        Assert.Equal(1, _exec.RunningCount);
+        _exec.Finish(calls.First(_exec.IsRunning));
+        await Wait.Until(() => _exec.RunningCount == 2, what: "the limit grows as the provider answers");
+        // a minute without a 429: an idle target is back to its slots
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w);
+        await Wait.Until(() => calls.All(w => w.IsFinished || _exec.IsRunning(w)), what: "all sent");
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w);
+        await Seconds(60);
+        Assert.Equal(4, _s.Target("t1")!.Limiter.Limit);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task ARefusedSpikeOfTheCallsInFlightIsOneOverload()
+    {
+        // four calls run on a 4-slot provider when it spikes once: all four are refused together with Retry-After 4 s, and
+        // it answers every call in 2 s from then on
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target(capacity: 4));
+        var calls = Enumerable.Range(0, 30).Select(i => Chat(i % 10)).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        await Wait.Until(() => _exec.RunningCount == 4, what: "four calls sent");
+        _time.Advance(TimeSpan.FromSeconds(1));
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w, TooMany(4));
+        await Task.Delay(200);
+        var t = _s.Target("t1")!;
+        var spike = _time.GetUtcNow();
+        // one overload: held for its Retry-After (at least the 5-second cooldown), not doubled once per call in flight
+        Assert.Equal(TimeSpan.FromSeconds(5), t.Limiter.HeldUntil - spike);
+        var startedAt = new Dictionary<long, DateTimeOffset>();
+        var most = 0;
+        for (var second = 1; second <= 30 && calls.Any(w => !w.IsFinished); second++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            foreach (var w in calls.Where(_exec.IsRunning).ToList())
+            {
+                if (!startedAt.TryGetValue(w.Id, out var at)) startedAt[w.Id] = at = _time.GetUtcNow();
+                if (_time.GetUtcNow() - at >= TimeSpan.FromSeconds(2)) _exec.Finish(w);
+            }
+            await Task.Delay(20);
+            _s.Tick();
+            await Task.Delay(20);
+            most = Math.Max(most, _exec.RunningCount);
+        }
+        // the limit grows back to the four slots within seconds of the pause
+        Assert.Equal(4, most);
+        Assert.Equal(TimeSpan.FromSeconds(5), t.Limiter.HeldUntil - spike);
         _s.Dispose();
     }
 
@@ -806,6 +1081,49 @@ public class SchedulerTests
         Assert.Equal(WorkOutcome.Timeout, late.Outcome);
         await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in late.Channel.Reader.ReadAllAsync()) { } });
         Assert.Equal(0, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task ACallTheModelWorksOnUntilItsDeadlineIsAModelTimeoutNotABusyQueue()
+    {
+        Targets(Target(capacity: 1));
+        // the model works on the call until its deadline
+        var ran = Chat(1, timeout: TimeSpan.FromMilliseconds(300));
+        _s.Enqueue(ran);
+        await Wait.Until(() => _exec.IsRunning(ran), what: "running");
+        await Wait.Until(() => ran.IsFinished, what: "deadline");
+        Assert.Equal(WorkOutcome.Timeout, ran.Outcome);
+        var e = await Refusal(ran);
+        Assert.True(e.ModelTimedOut);
+        Assert.Equal("پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.", e.Message);
+
+        // waiting in the queue until the deadline is a busy queue …
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        await Wait.Until(() => _exec.IsRunning(blocker), what: "the model is busy");
+        var waited = Chat(2, timeout: TimeSpan.FromMilliseconds(300));
+        _s.Enqueue(waited);
+        await Wait.Until(() => waited.IsFinished, what: "deadline in the queue");
+        Assert.False((await Refusal(waited)).ModelTimedOut);
+        // … and so is a call that waited ten minutes and had just started when its deadline came
+        var late = Chat(3, timeout: TimeSpan.FromSeconds(1));
+        _s.Enqueue(late);
+        _time.Advance(TimeSpan.FromMinutes(10));
+        _exec.Finish(blocker);
+        await Wait.Until(() => _exec.IsRunning(late), what: "started at last");
+        await Wait.Until(() => late.IsFinished, 3000, "deadline");
+        Assert.Equal(WorkOutcome.Timeout, late.Outcome);
+        Assert.False((await Refusal(late)).ModelTimedOut);
+
+        // as is one waiting again after the provider refused its attempt (429)
+        _exec.Immediate = (_, _) => TooMany(1);
+        var refused = Chat(4, timeout: TimeSpan.FromSeconds(2));
+        _s.Enqueue(refused);
+        await Wait.Until(() => refused.IsFinished, 5000, "deadline after a 429");
+        Assert.Equal(WorkOutcome.Timeout, refused.Outcome);
+        Assert.Equal(1, refused.Attempts);
+        Assert.False((await Refusal(refused)).ModelTimedOut);
         _s.Dispose();
     }
 

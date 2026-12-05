@@ -81,6 +81,11 @@ public sealed class AiBusyException : ApiException
 {
     public int RetryAfterSeconds { get; }
 
+    /// <summary>The call ran on a model until its deadline (it ran at least as long as it had waited): the model, not a
+    /// busy queue, took the time. Work that retries (a process AI task) counts it as a failed attempt instead of "not now",
+    /// so a prompt the model never finishes in time ends in an incident instead of being asked again for ever.</summary>
+    public bool ModelTimedOut { get; init; }
+
     public AiBusyException(int retryAfterSeconds, string message = "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.")
         : base(429, "ai_busy", message)
     {

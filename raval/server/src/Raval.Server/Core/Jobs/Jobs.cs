@@ -33,13 +33,21 @@ public enum JobOutcomeKind { Done, Retry, Fail, Continue }
 
 public sealed record JobOutcome(JobOutcomeKind Kind, JsonNode? Result = null, string? Error = null, TimeSpan? Delay = null, JsonObject? Payload = null)
 {
+    /// <summary>Set by <see cref="Defer"/>: only this run's attempt is given back, earlier failed attempts still count.</summary>
+    public bool GivesBackAttempt { get; init; }
+
     public static JobOutcome Done(JsonNode? result = null) => new(JobOutcomeKind.Done, result);
     /// <summary>Try again later (counts as a failed attempt).</summary>
     public static JobOutcome Retry(string error, TimeSpan? delay = null) => new(JobOutcomeKind.Retry, Error: error, Delay: delay);
     /// <summary>Fail for good (a clear error the person must fix).</summary>
     public static JobOutcome Fail(string error) => new(JobOutcomeKind.Fail, Error: error);
-    /// <summary>A step finished; run again after <paramref name="delay"/> with a new payload (does not count as an attempt).</summary>
+    /// <summary>A step finished; run again after <paramref name="delay"/> with a new payload (the attempts start again:
+    /// the job made progress).</summary>
     public static JobOutcome Continue(TimeSpan delay, JsonObject? payload = null) => new(JobOutcomeKind.Continue, Delay: delay, Payload: payload);
+    /// <summary>Not now (a busy service, memory pressure): run again after <paramref name="delay"/>. This run does not count
+    /// as an attempt, but failed attempts before it still do — a job that alternates between failing and waiting still
+    /// runs out of attempts (unlike <see cref="Continue"/>, which starts the count again).</summary>
+    public static JobOutcome Defer(TimeSpan delay) => new(JobOutcomeKind.Continue, Delay: delay) { GivesBackAttempt = true };
 }
 
 public sealed class JobContext

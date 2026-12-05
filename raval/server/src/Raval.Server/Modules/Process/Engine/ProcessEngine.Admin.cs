@@ -43,6 +43,10 @@ public sealed partial class ProcessEngine
             inst.Row.Status = "suspended";
             inst.Row.SuspendedAt = run.Now;
             inst.Dirty = true;
+            // a service call queued for later (an AI task deferred while the model is busy, a retry after a failure) is
+            // withdrawn: Resume queues it again, and two jobs for one task would call the service (or the model) twice
+            foreach (var t in inst.Tokens.Values.Where(t => t.Live && t.WaitKind == "service"))
+                await run.CancelServiceJob(t);
             // open tasks' SLA jobs are parked (a task awaiting information has parked its own already)
             foreach (var task in await run.C.QueryAsync<TaskRow>(run.Tx.Cmd($"select {TaskRow.Columns} from bpm.tasks where instance_id = @instanceId and status = 'open'", new { instanceId }, ct)))
                 await run.ParkSla(task);

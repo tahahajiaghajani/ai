@@ -58,6 +58,91 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task SuspendingAndResumingACaseWhoseAiTaskWaitsForTheModelAsksItOnce()
+    {
+        var u = await User("airesume");
+        var p = await app.Deploy(AiProcess(u, retries: 3));
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        var asked = 0;
+        app.Ai.Responder = _ => throw new AiBusyException(45, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+        try
+        {
+            var r = await app.Start(p, u);
+            await app.RunJobs(); // busy: the task's job comes back in 45 s
+            await app.Engine(e => e.Suspend(admin, r.InstanceId, "بررسی", default));
+            await app.Engine(e => e.Resume(admin, r.InstanceId, default));
+            app.Ai.Responder = _ =>
+            {
+                // two AI-lane workers: while the model answers one job, a second job of the task (if any) runs too
+                if (Interlocked.Increment(ref asked) == 1) Task.Run(() => app.RunJobs()).GetAwaiter().GetResult();
+                return "پرونده کامل است.";
+            };
+            await app.RunJobs(TimeSpan.FromMinutes(1));
+            Assert.NotNull(await app.OneTask(r.InstanceId, "next"));
+            Assert.Equal(1, asked);
+            // the job deferred before the suspension was withdrawn; the one Resume queued asked the model
+            var jobs = await app.Database.Db.Query<string>(
+                "select status from core.jobs where payload->>'instanceId' = @id and kind = 'bpm.service.ai' order by created_at, id", new { id = r.InstanceId.ToString() });
+            Assert.Equal(["cancelled", "done"], jobs);
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
+    public async Task OnlyTheJobAnAiTaskWaitsForCallsTheModel()
+    {
+        var u = await User("aiowner");
+        var p = await app.Deploy(AiProcess(u));
+        var asked = 0;
+        app.Ai.Responder = _ =>
+        {
+            // two AI-lane workers: while the model answers one job, the other runs too
+            if (Interlocked.Increment(ref asked) == 1) Task.Run(() => app.RunJobs()).GetAwaiter().GetResult();
+            return "پاسخ";
+        };
+        try
+        {
+            var r = await app.Start(p, u);
+            // a second job for the same wait (one queued before the case was resumed, a job copied by hand …)
+            await app.Database.Db.Exec("""
+                insert into core.jobs (id, lane, kind, payload, priority, run_at, max_attempts)
+                select gen_random_uuid(), lane, kind, payload, priority, run_at - interval '1 second', max_attempts from core.jobs
+                where payload->>'instanceId' = @id and kind = 'bpm.service.ai'
+                """, new { id = r.InstanceId.ToString() });
+            await app.RunJobs();
+            Assert.Equal(1, asked);
+            Assert.NotNull(await app.OneTask(r.InstanceId, "next"));
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
+    public async Task AModelThatWorksOnTheTaskUntilItsDeadlineUsesUpItsAttempts()
+    {
+        var u = await User("aideadline");
+        var p = await app.Deploy(AiProcess(u, retries: 2));
+        var asked = 0;
+        // what the AI scheduler throws when the model worked on the call until its deadline (a long prompt on a CPU model,
+        // a model looping to its token limit): not "busy", a failed attempt
+        app.Ai.Responder = _ =>
+        {
+            Interlocked.Increment(ref asked);
+            throw new AiBusyException(30, "پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.") { ModelTimedOut = true };
+        };
+        try
+        {
+            var r = await app.Start(p, u);
+            for (var i = 0; i < 6; i++) await app.RunJobs(TimeSpan.FromMinutes(31));
+            // retried once, then an incident: not asked again every 30 s for ever with the case waiting silently
+            Assert.Equal(2, asked);
+            var incident = Assert.Single(await app.Incidents(r.InstanceId));
+            Assert.Equal("ask", incident.Node);
+            Assert.Contains("بیش از حد طول کشید", incident.Error);
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task UnderMemoryPressureAnAiTaskWaitsWithoutHoldingAWorker()
     {
         var u = await User("aipressure");
@@ -87,6 +172,60 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 /// <summary>The real job worker: AI tasks waiting for a model leave the engine lane's workers to timers.</summary>
 public class AiTaskWorkerTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 {
+    [DbFact]
+    public async Task ABusyModelGivesBackOnlyItsOwnAttemptSoAFlappingTaskStillBecomesAnIncident()
+    {
+        // the real worker runs the AI lane
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var q = await settings.Get<QueueSettings>();
+        q.PausedLanes = ["engine"];
+        await settings.Set(q, null);
+        var worker = app.Services.GetRequiredService<JobWorker>();
+        var u = await app.CreateUser("aiflap_" + Guid.NewGuid().ToString("N")[..6]);
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Service("ask", new { connector = new { type = "ai", prompt = "خلاصه", resultVariable = "summary", retries = 2, onUnavailable = "wait" } })}}
+            {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "ask", "next", "end")}}
+            """));
+        async Task<(int Attempts, string Status, double RunsIn)> Job(Guid id) =>
+            await app.Database.Db.One<(int, string, double)>("""
+                select attempts, status, extract(epoch from run_at - now())::float8 from core.jobs
+                where payload->>'instanceId' = @id and kind = 'bpm.service.ai'
+                """, new { id = id.ToString() });
+        async Task RunNow(Guid id)
+        {
+            await app.Database.Db.Exec("update core.jobs set run_at = now() where payload->>'instanceId' = @id and kind = 'bpm.service.ai' and status = 'queued'",
+                new { id = id.ToString() });
+            worker.Wake(Lanes.Ai);
+        }
+        try
+        {
+            // the model is down (its provider's circuit is open): with onUnavailable "wait" a try is a failed attempt, retried in 5 min
+            app.Ai.Available = false;
+            var r = await app.Start(p, u);
+            worker.Wake(Lanes.Ai);
+            await Raval.Tests.Ai.Wait.Until(() => Job(r.InstanceId).Result is { Status: "queued", RunsIn: > 120 }, 20_000, "a failed attempt");
+            Assert.Equal(1, (await Job(r.InstanceId)).Attempts);
+            // it is back but busy: "not now" gives back the attempt of that run, not the failure before it
+            app.Ai.Available = true;
+            app.Ai.Responder = _ => throw new AiBusyException(45, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+            await RunNow(r.InstanceId);
+            await Raval.Tests.Ai.Wait.Until(() => Job(r.InstanceId).Result is { Status: "queued", RunsIn: > 10 and < 60 }, 20_000, "deferred");
+            Assert.Equal(1, (await Job(r.InstanceId)).Attempts);
+            // down again: the second failure is the last of retries = 2, and the case gets an incident
+            app.Ai.Responder = null;
+            app.Ai.Available = false;
+            await RunNow(r.InstanceId);
+            await Raval.Tests.Ai.Wait.Until(() => app.Incidents(r.InstanceId).Result.Count > 0, 20_000, "an incident after two failed attempts");
+        }
+        finally
+        {
+            app.Ai.Available = true;
+            app.Ai.Responder = null;
+            q.PausedLanes = ["engine", "ai"];
+            await settings.Set(q, null);
+        }
+    }
+
     [DbFact]
     public async Task TimersFireWhileAiTasksWaitForTheModel()
     {
