@@ -28,7 +28,8 @@ namespace Raval.Core.Conditions;
 /// Dates: a value stored as an ISO date or instant (2025-09-23, 2025-09-23T08:00:00Z) compares with a date literal — ISO,
 /// or Jalali as people type it (1404/07/01, ۱۴۰۴/۰۷/۰۱, 1404/07/01 08:30) — as instants, a Jalali day being its Tehran day
 /// from midnight to midnight ("&lt;= 1404/07/01" holds all through that day); a Date-kind column the same way in SQL.
-/// Numbers: a JSON number (a literal, or a ref's value) equals text holding that number ("0123" is 123), other text as text.
+/// Numbers: a JSON number (a literal, or a ref's value) equals text holding that number ("0123" is 123), other text as text;
+/// an array holding such text holds the number (contains).
 /// Both are rules for one value: an array, or the JSON text of a non-empty one, equals and orders against no date and no
 /// number either, and the rows an array holds compare as JSON values (a date in a row is the text it is).
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
@@ -712,6 +713,11 @@ public sealed class ConditionSql
                 string expr = kind switch
                 {
                     FieldKind.TextArray when row is not null => Held($"select {RowOfText("x")} from unnest({col}) x"),
+                    // a JSON number is held by an element holding that number ("0123" holds 123), other elements as text —
+                    // the evaluator's Holds compares elements as EqualsLoose, as Equal does without dates
+                    FieldKind.TextArray when NumberOf(right) is { } number =>
+                        $"exists (select 1 from unnest({col}) x where case when core.try_numeric(x) is not null then core.try_numeric(x) = {P(number)}::numeric " +
+                        $"else core.fa_normalize(x) = core.fa_normalize({P(ConditionEvaluator.Str(right))}) end)",
                     FieldKind.TextArray => $"core.fa_normalize({P(ConditionEvaluator.Str(right))}) = any(select core.fa_normalize(x) from unnest({col}) x)",
                     FieldKind.UuidArray when row is not null => "false",
                     FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",

@@ -99,7 +99,9 @@
     { "condition": { "field": "tags", "op": "eq", "value": 123 }, "matches": [] },
     { "condition": { "field": "tags", "op": "in", "value": [123, ""] }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
     { "condition": { "field": "tags", "op": "gt", "value": 100 }, "matches": [] },
-    { "condition": { "field": "tags", "op": "contains", "value": "123" }, "matches": [] }
+    { "condition": { "field": "tags", "op": "contains", "value": "123" }, "matches": [] },
+    { "condition": { "field": "tags", "op": "contains", "value": 123 }, "matches": [12] },
+    { "condition": { "field": "tags", "op": "ncontains", "value": 123 }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] }
   ],
   "variables": {
     "about": [
