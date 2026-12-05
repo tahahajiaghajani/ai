@@ -94,6 +94,46 @@ export interface TaskListItem {
   risk?: TaskRiskTag | null;
 }
 
+/** An incident of a case the person monitors (GET /api/incidents); canManage: they may retry it or cancel its case. */
+export interface IncidentItem {
+  id: string;
+  instanceId: string;
+  nodeId?: string | null;
+  nodeName?: string | null;
+  kind: string;
+  error: string;
+  attempts: number;
+  createdAt: string;
+  resolvedAt?: string | null;
+  resolvedByName?: string | null;
+  number?: string | null;
+  title?: string | null;
+  instanceStatus: string;
+  processId: string;
+  processName: string;
+  canManage: boolean;
+}
+
+/** The incidents list, with what its filters offer (the person's open incidents; the steps of the chosen process). */
+export interface IncidentList {
+  items: IncidentItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  facets: {
+    processes: { id: string; name: string; count: number }[];
+    nodes: { nodeId: string; nodeName?: string | null; count: number }[];
+    kinds: { kind: string; count: number }[];
+  };
+}
+
+/** What a bulk retry or cancel did to each incident. */
+export interface IncidentBulkResult {
+  results: { incidentId: string; ok: boolean; error?: string | null; code?: string | null }[];
+  done: number;
+  failed: number;
+}
+
 /** A case of the follow-up folder; recallTaskId is a forward of mine its receiver has not opened or claimed yet. */
 export interface FollowUpItem {
   instanceId: string;

@@ -1,8 +1,10 @@
-// «پرونده‌ها»: the monitoring list — the cases a person may see (participant, monitor rights, row filters), filterable.
+// «پرونده‌ها»: the monitoring list — the cases a person may see (participant, monitor rights, row filters), filterable
+// (also to the cases with an unresolved incident); «خطاها» (/cases/incidents) lists the incidents themselves.
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Badge, Col, Input, Row, Segmented, Select, Table, Tag } from "antd";
+import { Badge, Button, Checkbox, Col, Input, Row, Segmented, Select, Table, Tag } from "antd";
+import { WarningOutlined } from "@ant-design/icons";
 import { api, type Paged } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
@@ -64,6 +66,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
     from: params.get("from") ?? undefined,
     to: nextDay(params.get("to")), // the chosen day is included
     mine: scope === "mine" ? true : undefined,
+    incidents: params.get("incidents") === "1" ? true : undefined,
     page: Number(params.get("page") ?? 1),
     pageSize: 30,
   };
@@ -113,6 +116,11 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
         </Col>
         <Col flex="150px"><JalaliDateInput placeholder="آغاز از" value={filters.from} onChange={(v) => set("from", v)} /></Col>
         <Col flex="150px"><JalaliDateInput placeholder="تا" value={params.get("to")} onChange={(v) => set("to", v)} /></Col>
+        {!board && (
+          <Col style={{ display: "flex", alignItems: "center" }}>
+            <Checkbox checked={!!filters.incidents} onChange={(e) => set("incidents", e.target.checked ? "1" : null)}>فقط دارای خطا</Checkbox>
+          </Col>
+        )}
       </Row>
       {board && <CasesBoard filters={{ processId: filters.processId, sla: filters.sla, q: filters.q, from: filters.from, to: filters.to, mine: filters.mine }} showProcess={!fixedProcess} />}
       {!board && <Table<InstanceListItem>
@@ -142,7 +150,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
   if (embedded) return body;
   return (
     <div className="page">
-      <PageHeader title="پرونده‌ها" actions={<StartMenu />} />
+      <PageHeader title="پرونده‌ها" actions={<><Button icon={<WarningOutlined />} onClick={() => nav("/cases/incidents")}>خطاها</Button><StartMenu /></>} />
       {body}
     </div>
   );

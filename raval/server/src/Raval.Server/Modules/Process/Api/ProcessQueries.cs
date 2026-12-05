@@ -19,8 +19,17 @@ namespace Raval.Modules.Bpm.Api;
 /// </summary>
 public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30,
     string? Risk = null, string? Sort = null);
-/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock.</summary>
-public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);
+/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock;
+/// <c>Incidents</c> keeps the cases with an unresolved incident.</summary>
+public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30,
+    bool? Incidents = null);
+
+/// <summary>
+/// The incidents list: <c>Status</c> open (default), resolved or all; <c>Kind</c> the engine's kind of failure (service,
+/// connector, expression …); <c>OlderThanHours</c> keeps those raised at least that long ago; <c>Q</c> searches the case
+/// number and title and the error.
+/// </summary>
+public sealed record IncidentQuery(Guid? ProcessId, string? NodeId, string? Kind, int? OlderThanHours, string? Status, string? Q, int Page = 1, int PageSize = 30);
 
 /// <summary>Read models of the module: kartable folders, case lists (security-trimmed), task and case details, timelines.</summary>
 public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine engine, ModelCache models, IServiceProvider services)
@@ -358,37 +367,56 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             $"exists (select 1 from bpm.participants pp where pp.instance_id = {i}.id and pp.user_id = @vme)",
             $"exists (select 1 from bpm.tasks vt where vt.instance_id = {i}.id and vt.status in ('open', 'waiting') and {ActorSql(await Actors(who, ct), args, "vt", prefix: "v")})",
         };
+        parts.AddRange(await GrantedInstances(who, args, i, processId, Perm.MonitorInstances, "v", ct));
+        return "(" + string.Join(" or ", parts) + ")";
+    }
+
+    /// <summary>
+    /// The cases a person holds <paramref name="perm"/> on (MonitorInstances, ManageInstances): through the process (all its
+    /// cases, or those its row filters let through) or the case's own ACL (unique permissions). SQL over the instance alias
+    /// <paramref name="i"/>; "true" for the system, "false" for no case. <paramref name="prefix"/> names its parameters.
+    /// </summary>
+    public async Task<string> GrantedInstancesSql(UserContext who, DynamicParameters args, string i, Guid? processId, Perm perm, string prefix, CancellationToken ct)
+    {
+        if (who.IsSystem) return "true";
+        var parts = await GrantedInstances(who, args, i, processId, perm, prefix, ct);
+        return parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
+    }
+
+    private async Task<List<string>> GrantedInstances(UserContext who, DynamicParameters args, string i, Guid? processId, Perm perm, string prefix, CancellationToken ct)
+    {
+        var parts = new List<string>();
         var processes = await db.Query<(Guid Id, Guid SecurableId)>("select id, securable_id from bpm.processes where (@processId::uuid is null or id = @processId)", new { processId }, ct);
         var all = new List<Guid>();
         var n = 0;
         foreach (var p in processes)
         {
-            var rows = await access.Rows(who, p.SecurableId, Perm.MonitorInstances, ct);
+            var rows = await access.Rows(who, p.SecurableId, perm, ct);
             if (!rows.Allowed) continue;
             if (rows.All) { all.Add(p.Id); continue; }
             var ctx = rows.Principals!.Context(who.Ip);
             var filters = new List<string>();
             foreach (var f in rows.Filters)
             {
-                var compiler = new ConditionSql(name => InstanceColumn(i, name), ctx, args, $"rf{n++}_");
+                var compiler = new ConditionSql(name => InstanceColumn(i, name), ctx, args, $"{prefix}rf{n++}_");
                 filters.Add(compiler.Compile(f));
             }
-            args.Add($"vp{n}", p.Id);
-            parts.Add($"({i}.process_id = @vp{n} and {i}.securable_id is null and ({string.Join(" or ", filters)}))");
+            args.Add($"{prefix}p{n}", p.Id);
+            parts.Add($"({i}.process_id = @{prefix}p{n} and {i}.securable_id is null and ({string.Join(" or ", filters)}))");
             n++;
         }
         if (all.Count > 0)
         {
-            args.Add("vall", all.ToArray());
-            parts.Add($"({i}.process_id = any(@vall) and {i}.securable_id is null)");
+            args.Add($"{prefix}all", all.ToArray());
+            parts.Add($"({i}.process_id = any(@{prefix}all) and {i}.securable_id is null)");
         }
-        var acls = await access.AclIdsWith(who, Perm.MonitorInstances, ct);
+        var acls = await access.AclIdsWith(who, perm, ct);
         if (acls.Count > 0)
         {
-            args.Add("vacls", acls.ToArray());
-            parts.Add($"({i}.securable_id is not null and exists (select 1 from iam.securables s where s.id = {i}.securable_id and s.acl_id = any(@vacls)))");
+            args.Add($"{prefix}acls", acls.ToArray());
+            parts.Add($"({i}.securable_id is not null and exists (select 1 from iam.securables s where s.id = {i}.securable_id and s.acl_id = any(@{prefix}acls)))");
         }
-        return "(" + string.Join(" or ", parts) + ")";
+        return parts;
     }
 
     /// <summary>Instance fields for row filters: columns by name, anything else a variable — its jsonb (Json kind), so the
@@ -424,6 +452,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         if (q.To is { } to) { args.Add("to", TehranClock.Instant(to)); where.Add("i.started_at < @to"); }
         if (q.Initiator is { } init) { args.Add("init", init); where.Add("i.initiator_id = @init"); }
         if (q.Mine == true && who.User is { } u) { args.Add("mine", u.Id); where.Add("exists (select 1 from bpm.participants mp where mp.instance_id = i.id and mp.user_id = @mine)"); }
+        if (q.Incidents == true) where.Add("exists (select 1 from bpm.incidents ix where ix.instance_id = i.id and ix.resolved_at is null)");
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
             args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
@@ -444,6 +473,68 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from bpm.instances i where {sql}", args, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    // ====================================================================================== incidents across cases
+    /// <summary>
+    /// The incidents of the cases the person monitors (MonitorInstances on the process, its row filters, or on the case's own
+    /// ACL — taking part in a case is not monitoring it), newest first, with whether they may manage each case (retry,
+    /// cancel), and what the filters offer: the processes of the incidents they monitor, and the steps and kinds of the
+    /// chosen process's (all of them, so a chosen one stays on offer), each with its count under the status filter.
+    /// </summary>
+    public async Task<object> Incidents(UserContext who, IncidentQuery q, CancellationToken ct)
+    {
+        var page = new PageQuery(q.Page, q.PageSize);
+        var args = new DynamicParameters();
+        var monitored = await GrantedInstancesSql(who, args, "i", q.ProcessId, Perm.MonitorInstances, "m", ct);
+        var status = (q.Status ?? "open") switch
+        {
+            "open" => "x.resolved_at is null",
+            "resolved" => "x.resolved_at is not null",
+            "all" => "true",
+            _ => throw ApiException.BadRequest("وضعیت خطا شناخته نیست."),
+        };
+        var where = new List<string> { monitored, status };
+        if (q.ProcessId is { } pid) { args.Add("pid", pid); where.Add("i.process_id = @pid"); }
+        if (!string.IsNullOrWhiteSpace(q.NodeId)) { args.Add("node", q.NodeId.Trim()); where.Add("x.node_id = @node"); }
+        if (!string.IsNullOrWhiteSpace(q.Kind)) { args.Add("kind", q.Kind.Trim()); where.Add("coalesce(x.kind, 'node') = @kind"); }
+        // the database's clock, as the incident's own time is (bpm.incidents.created_at)
+        if (q.OlderThanHours is > 0 and var hours) { args.Add("olderThan", hours); where.Add("x.created_at <= now() - make_interval(hours => @olderThan)"); }
+        if (!string.IsNullOrWhiteSpace(q.Q))
+        {
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
+            where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || x.error) like @q");
+        }
+        var manage = await GrantedInstancesSql(who, args, "i", q.ProcessId, Perm.ManageInstances, "g", ct);
+        args.Add("size", page.SafeSize);
+        args.Add("offset", page.Offset);
+        var sql = string.Join(" and ", where);
+        const string From = "bpm.incidents x join bpm.instances i on i.id = x.instance_id join bpm.processes p on p.id = i.process_id";
+        var items = await db.Rows($"""
+            select x.id, x.instance_id, x.node_id, coalesce(x.kind, 'node') as kind, x.error, x.attempts, x.created_at, x.resolved_at,
+                   ru.display_name as resolved_by_name, i.number, i.title, i.status as instance_status, p.id as process_id, p.name as process_name,
+                   (select a.node_name from bpm.activity_log a where a.instance_id = x.instance_id and a.node_id = x.node_id order by a.id desc limit 1) as node_name,
+                   {manage} as can_manage
+            from {From} left join iam.users ru on ru.id = x.resolved_by
+            where {sql} order by x.created_at desc, x.id desc limit @size offset @offset
+            """, args, ct);
+        var total = await db.Scalar<long>($"select count(*) from {From} where {sql}", args, ct);
+        // what the filters offer: the processes across all the person monitors (not only the chosen one), the steps and
+        // kinds of the chosen process; of any status, counted under the status filter
+        var everywhere = q.ProcessId is null ? monitored : await GrantedInstancesSql(who, args, "i", null, Perm.MonitorInstances, "f", ct);
+        var processes = await db.Rows($"""
+            select p.id, p.name, count(*) filter (where {status}) as count from {From} where {everywhere} group by p.id, p.name order by p.name
+            """, args, ct);
+        var chosen = q.ProcessId is null ? monitored : $"{monitored} and i.process_id = @pid";
+        var nodes = q.ProcessId is null ? [] : await db.Rows($"""
+            select x.node_id, max((select a.node_name from bpm.activity_log a where a.instance_id = x.instance_id and a.node_id = x.node_id order by a.id desc limit 1)) as node_name,
+                   count(*) filter (where {status}) as count
+            from {From} where {chosen} group by x.node_id order by 2, 1
+            """, args, ct);
+        var kinds = await db.Rows($"""
+            select coalesce(x.kind, 'node') as kind, count(*) filter (where {status}) as count from {From} where {chosen} group by 1 order by 1
+            """, args, ct);
+        return new { items, total, page = page.SafePage, pageSize = page.SafeSize, facets = new { processes, nodes, kinds } };
     }
 
     // ====================================================================================== single case rights

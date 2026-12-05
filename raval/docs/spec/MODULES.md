@@ -107,6 +107,19 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (its due time still ahead) a job every 15 minutes (`analytics.sla-risk.alerts`, lane `reports`) tells its holder
   and the holder's manager (`task.sla_risk`, once per task: `bpm.task_risk_alerts`); the manager only when they
   may read the case. A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
+- **Incidents across cases («خطاها»):** `GET /api/incidents` lists the incidents of the cases a person monitors
+  (`MonitorInstances` on the process with its row filters, or on a case with unique permissions), filtered by process,
+  step (of the chosen process), kind, age (`olderThanHours`), status (open, resolved, all) and a search over the case's
+  number and title and the error; the filters offer the processes of the incidents the person monitors and the steps and
+  kinds of the chosen process, each with its count. `POST /api/incidents/retry` and
+  `/api/incidents/cancel` (a reason required; each case cancelled once) take up to 100 selected incidents, each through
+  the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
+  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
+  queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every
+  half hour queues what that missed): the people granted `MonitorInstances` on the process (at most 50) hear of the new
+  incidents of the cases they monitor (`process.incident`), at most once every half hour per process
+  (`bpm.incident_notices`), each incident once (`bpm.incidents.noticed_at`), with the count and the latest case and
+  step — never the error text, which may go out by email or SMS.
 - **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
   آغازگر»), direct manager of initiator / of previous assignee, manager chain up N levels, expression, lane
   default, round-robin, least-loaded, same as step X.
@@ -119,18 +132,19 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
   forms of every case of its call tree (a call activity hands the variables both ways): their sensitive and hidden
   fields hold in each case, also after such a form is deleted, for summaries and AI service tasks alike.
-- **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/decisions`): definitions CRUD, draft XML save,
+- **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/incidents`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
   history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
   field states + data, the seal, how a signature is confirmed, the steps it may return to, the SLA risk), task actions
   (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
-  decisions CRUD + test. The case page gives monitors the variables as the
+  the incidents across cases with bulk retry and cancel (`/api/incidents`), decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
   sets or removes only variables they read.
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
   (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
   tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
-  (`/instances/:id/print`), monitoring list, decision table editor, a home widget «کارهای من».
+  (`/instances/:id/print`), monitoring list (with «فقط دارای خطا») and its «خطاها» (`/cases/incidents`), decision table
+  editor, a home widget «کارهای من».
 - Permissions: `StartProcess` to start, `DesignProcess` to model/publish, `MonitorInstances` to see all
   instances, `ManageInstances` for admin actions; participants (initiator, assignees, candidates, CC) see their
   cases; process securable per definition (child of the workspace); instances may have unique permissions.
