@@ -31,17 +31,33 @@ public sealed class RecordSecurity(Db db, AccessService access)
 {
     public const string Join = "left join iam.securables rs on rs.id = r.securable_id";
 
-    private static int _seq;
-
     /// <summary>Above this many unique ACLs in one form its records are decided by ACL alone (<see cref="AccessService.AclIdsWith"/>).</summary>
     private const int ManyUniqueAcls = 300;
+
+    /// <summary>
+    /// The beginning of the names of the parameters one predicate adds to <paramref name="args"/>: the letter, the number of
+    /// parameters args holds so far and "_" — the first such that no name in args starts with it. A predicate adds its names
+    /// under it before the next one asks, so the predicates of one statement (the readable and the editable clauses of
+    /// «کارهای من», the view and recycle-bin clauses of a run log) never share a name, and the names depend on that
+    /// statement alone. No counter the process shares: one taken modulo 100000 gave a later predicate of a statement an
+    /// earlier one's names (its values then replaced), and an int one turned the names negative after 2^31 of them.
+    /// </summary>
+    private static string Prefix(DynamicParameters args, char letter)
+    {
+        var names = args.ParameterNames.ToList();
+        for (var n = names.Count; ; n++)
+        {
+            var p = string.Create(CultureInfo.InvariantCulture, $"{letter}{n}_");
+            if (!names.Exists(x => x.StartsWith(p, StringComparison.Ordinal))) return p;
+        }
+    }
 
     /// <summary>SQL boolean over r (forms.records) and rs (its securable) for <paramref name="perm"/> (ViewItems, EditItems, DeleteItems).</summary>
     public async Task<string> Predicate(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, CancellationToken ct = default)
     {
         if (who.IsSystem) return "true";
         if (who.User is null) return "false";
-        return (await Parts(who, form, schema, perm, args, null, null, ct)).Sql;
+        return (await Parts(who, form, schema, perm, args, Prefix(args, 's'), null, null, ct)).Sql;
     }
 
     /// <summary>
@@ -55,7 +71,7 @@ public sealed class RecordSecurity(Db db, AccessService access)
         CancellationToken ct = default)
     {
         if (forms.Count == 0 || (who.User is null && !who.IsSystem)) return "false";
-        var p = "m" + Interlocked.Increment(ref _seq) % 100000 + "_";
+        var p = Prefix(args, 'm');
         if (who.IsSystem)
         {
             args.Add(p + "all", forms.Select(f => f.Form.Id).ToArray());
@@ -68,9 +84,12 @@ public sealed class RecordSecurity(Db db, AccessService access)
         var every = new List<Guid>();
         var parts = new List<string>();
         var i = 0;
+        var k = 0;
         foreach (var (form, schema) in forms)
         {
-            var x = await Parts(who, form, schema, perm, args, unique.GetValueOrDefault(form.Id) ?? [], Granting, ct);
+            // each form's names under this predicate's own: "m3_0_me", "m3_1_c0", …
+            var x = await Parts(who, form, schema, perm, args, string.Create(CultureInfo.InvariantCulture, $"{p}{k++}_"),
+                unique.GetValueOrDefault(form.Id) ?? [], Granting, ct);
             if (x.None) continue;
             if (x.Every) { every.Add(form.Id); continue; }
             var name = $"{p}f{i++}";
@@ -96,13 +115,12 @@ public sealed class RecordSecurity(Db db, AccessService access)
     /// and none with them, <see cref="None"/>: it admits no record.</summary>
     private sealed record PredicateParts(string Sql, bool Every, bool None);
 
-    /// <summary>The predicate of one form for a person. <paramref name="knownAcls"/>: the unique ACLs of the form's records
-    /// when already read (<see cref="AcrossForms"/>), <paramref name="granting"/>: the ACLs granting the permission, shared
-    /// by the forms of one query.</summary>
-    private async Task<PredicateParts> Parts(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args,
+    /// <summary>The predicate of one form for a person, its parameters named <paramref name="p"/>… (<see cref="Prefix"/>).
+    /// <paramref name="knownAcls"/>: the unique ACLs of the form's records when already read (<see cref="AcrossForms"/>),
+    /// <paramref name="granting"/>: the ACLs granting the permission, shared by the forms of one query.</summary>
+    private async Task<PredicateParts> Parts(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, string p,
         IReadOnlyList<Guid>? knownAcls, Func<Task<HashSet<Guid>>>? granting, CancellationToken ct)
     {
-        var p = "s" + Interlocked.Increment(ref _seq) % 100000 + "_";
         var me = who.User!.Id;
         args.Add(p + "me", me);
         var settings = form.LiveSettings;
