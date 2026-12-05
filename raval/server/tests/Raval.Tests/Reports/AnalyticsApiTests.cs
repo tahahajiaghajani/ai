@@ -299,6 +299,54 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         }
     }
 
+    /// <summary>
+    /// A process with no history yet (the elapsed/budget rule): on Thursday at 11:00, two reviews opened at 10:50, one due at
+    /// 07:29 on Saturday (no working time before it) and one at 07:31 (one working minute), read the same level — round 6
+    /// read the first "high" (a spent budget) and the second "low" (none of its one minute spent).
+    /// </summary>
+    [DbFact]
+    public async Task DueTimesAMinuteEitherSideOfOfficeHoursReadTheSameWithoutHistory()
+    {
+        var db = fx.App.Database.Db;
+        var (process, version, instance) = (Guid.CreateVersion7(), Guid.CreateVersion7(), Guid.CreateVersion7());
+        var securables = fx.App.Services.GetRequiredService<Raval.Core.Access.Securables>();
+        await db.Tx(async (c, tx) =>
+        {
+            var sec = await securables.Create(tx, "process", S.WorkspaceSec, "بدون سابقه", S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.processes (id, workspace_id, securable_id, key, name, status, current_version) values (@process, @ws, @sec, 'no-history', 'بدون سابقه', 'published', 1)
+                """, new { process, ws = S.Workspace, sec }));
+            await c.ExecuteAsync(tx.Cmd("insert into bpm.process_versions (id, process_id, version, bpmn_xml, model) values (@version, @process, 1, '<definitions/>', @model)",
+                new { version, process, model = new Jsonb(ReportSeed.Model) }));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.instances (id, process_id, version_id, number, title, status, initiator_id, started_at) values (@instance, @process, @version, 'NH-1', 'بدون سابقه', 'active', @who, now() - interval '30 days')
+                """, new { instance, process, version, who = S.Submitter }));
+        });
+        fx.App.Services.GetRequiredService<Raval.Core.Access.AccessService>().InvalidateSecurables();
+        var thursday = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0);
+        var (none, minute) = (Guid.CreateVersion7(), Guid.CreateVersion7());
+        foreach (var (id, due) in new[] { (none, Raval.Core.Persian.Jalali.ToUtc(1405, 9, 14, 7, 29)), (minute, Raval.Core.Persian.Jalali.ToUtc(1405, 9, 14, 7, 31)) })
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@id, @instance, @process, 'review', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { id, instance, process, clerk = S.Clerk2, created = thursday.AddMinutes(-10), due });
+        try
+        {
+            var analyst = await fx.Client("rpt_analyst");
+            JsonArray risks;
+            using (ClockAt(thursday))
+                risks = (await analyst.GetJson($"/api/analytics/sla-risk?taskIds={none},{minute}")).AsArray();
+            Assert.Equal(2, risks.Count);
+            Assert.All(risks, r => Assert.Equal(("high", "heuristic", 0), (r!["level"]!.ToString(), r["basis"]!.ToString(), r["samples"]!.GetValue<int>())));
+            Assert.Equal((0.0, 0.02), (risks[0]!["budgetHours"]!.GetValue<double>(), risks[1]!["budgetHours"]!.GetValue<double>()));
+        }
+        finally
+        {
+            // no open work and no process left for the daily insights of the class's other tests
+            await db.Exec("delete from bpm.tasks where process_id = @process; update bpm.processes set deleted_at = now() where id = @process", new { process });
+        }
+    }
+
     [DbFact]
     public async Task DailyInsightsWithVerifiedRecommendations()
     {

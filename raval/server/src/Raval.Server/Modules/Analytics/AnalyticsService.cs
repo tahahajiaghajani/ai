@@ -274,10 +274,15 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         return lo.Working == hi.Working ? new WorkSpan(lo.Working, Mid(lo.Still, hi.Still)) : new WorkSpan(Mid(lo.Working, hi.Working), TimeSpan.Zero);
     }
 
-    /// <summary>The elapsed/budget rule: low until about 80% of the working budget is spent; a budget of no working time
-    /// at all (due before the next working minute) is spent.</summary>
+    /// <summary>
+    /// The elapsed/budget rule, for a process with too little history: low until about 80% of the working budget is spent.
+    /// One working hour is added to both, so a short budget reads by how little working time is left of it, not only by its
+    /// share: ten working minutes to the due time are high risk though none of them has passed, as no working time at all is
+    /// (due before office hours resume), and the rule runs on from no budget to a long one without a step. A spent budget
+    /// reads the same whatever its length; long budgets read by their share.
+    /// </summary>
     public static double Heuristic(double elapsed, double budget) =>
-        Math.Round(1 / (1 + Math.Exp(-8 * ((budget <= 0 ? 1 : elapsed / budget) - 0.8))), 4);
+        Math.Round(1 / (1 + Math.Exp(-8 * ((elapsed + 1) / (Math.Max(0, budget) + 1) - 0.8))), 4);
 
     public static string Level(double? risk, string basis) => basis == "overdue" ? "breached" : risk switch
     {

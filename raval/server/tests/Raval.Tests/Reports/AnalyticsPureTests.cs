@@ -308,6 +308,34 @@ public class AnalyticsPureTests
         Assert.Equal(AnalyticsService.Heuristic(1, 1), AnalyticsService.Heuristic(0, 0));
     }
 
+    /// <summary>
+    /// The elapsed/budget rule (a new process, no history) reads how little working time is left, not only its share: due
+    /// before office hours resume (no working budget) and due a working minute after they do read the same, high — round 6
+    /// read the first "high" (a spent budget) and the second "low" (none of it spent) — and the rule runs on, without a step,
+    /// from no budget to a long one, rising with the time spent and falling with the time given. A spent budget is high
+    /// whatever its length, and long budgets read by their share as before.
+    /// </summary>
+    [Fact]
+    public void TheElapsedBudgetRuleReadsHowLittleWorkingTimeIsLeft()
+    {
+        string Level(double elapsed, double budget) => AnalyticsService.Level(AnalyticsService.Heuristic(elapsed, budget), "heuristic");
+        Assert.Equal(new[] { "high", "high", "high", "low" }, new[] { Level(0, 0), Level(0, 1 / 60.0), Level(0, 1 / 6.0), Level(0, 1) });
+        for (var minutes = 0; minutes < 64 * 60; minutes++)
+        {
+            var (b, next) = (minutes / 60.0, (minutes + 1) / 60.0);
+            Assert.True(AnalyticsService.Heuristic(0, next) <= AnalyticsService.Heuristic(0, b), $"a minute more to the due time reads riskier at {minutes}");
+            Assert.True(AnalyticsService.Heuristic(0, b) - AnalyticsService.Heuristic(0, next) < 0.05, $"a step at {minutes} minutes");
+            Assert.True(AnalyticsService.Heuristic(next, 64) >= AnalyticsService.Heuristic(b, 64), $"a minute more spent reads safer at {minutes}");
+            Assert.Equal(AnalyticsService.Heuristic(0, 0), AnalyticsService.Heuristic(b, b));
+        }
+        foreach (var (e, b) in new[] { (0.0, 64.0), (32.0, 64.0), (40.0, 48.0), (60.0, 64.0) })
+        {
+            var share = 1 / (1 + Math.Exp(-8 * (e / b - 0.8)));
+            Assert.True(Math.Abs(share - AnalyticsService.Heuristic(e, b)) < 0.01, $"{e} of {b}");
+            Assert.Equal(AnalyticsService.Level(share, "heuristic"), Level(e, b));
+        }
+    }
+
     private static WorkSpan Span(int workingMinutes, int stillMinutes = 0) => new(TimeSpan.FromMinutes(workingMinutes), TimeSpan.FromMinutes(stillMinutes));
 
     /// <summary>
