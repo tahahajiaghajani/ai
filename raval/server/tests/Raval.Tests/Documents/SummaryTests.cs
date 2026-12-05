@@ -150,7 +150,8 @@ public class SummaryTests(TestApp app) : IClassFixture<TestApp>
         try
         {
             var summarizing = (await admin.GetJson($"/api/documents/{doc}"))["summarizing"];
-            Assert.Equal(3, summarizing!["done"]!.GetValue<int>());
+            Assert.Equal("queued", summarizing!["status"].S());
+            Assert.Equal(3, summarizing["done"]!.GetValue<int>());
             Assert.Equal(9, summarizing["total"]!.GetValue<int>());
         }
         finally { await app.Database.Db.Exec("delete from core.jobs where dedupe_key = 'docs.summarize:' || @doc", new { doc = doc.ToString() }); }

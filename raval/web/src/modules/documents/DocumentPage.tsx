@@ -171,10 +171,11 @@ function VersionsTab({ doc, onChanged, onPreview }: { doc: DocDetail; onChanged:
 
 /** How far a summary being made has got: a long document is summarised part by part, then as a whole. */
 function summaryProgress(p: NonNullable<DocDetail["summarizing"]>): string {
-  if (p.done == null || !p.total) return "خلاصه در صف ساخت است.";
-  if (p.total < 2) return "خلاصه در حال ساخت است.";
-  if (p.done < p.total) return `در حال ساخت خلاصه: ${faNum(p.done)} بخش از ${faNum(p.total)} بخش سند خوانده شده است.`;
-  return `هر ${faNum(p.total)} بخش سند خوانده شده است؛ خلاصهٔ کل سند در حال ساخت است.`;
+  if (p.done != null && p.total != null && p.total > 1)
+    return p.done < p.total
+      ? `در حال ساخت خلاصه: ${faNum(p.done)} بخش از ${faNum(p.total)} بخش سند خوانده شده است.`
+      : `هر ${faNum(p.total)} بخش سند خوانده شده است؛ خلاصهٔ کل سند در حال ساخت است.`;
+  return p.status === "running" ? "خلاصه در حال ساخت است." : "خلاصه در صف ساخت است.";
 }
 
 function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void }) {
@@ -185,11 +186,13 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
   useEffect(() => { if (making) setWaiting(false); }, [making]);
   useEffect(() => { if (doc.summary) setWaiting(false); }, [doc.summary]);
   const busy = waiting || making;
+  // often while it is being made, seldom while it only waits in the queue (a library's backlog may wait for the night)
+  const queued = !waiting && doc.summarizing?.status === "queued" && doc.summarizing.done == null;
   useEffect(() => {
     if (!busy) return;
-    const t = setInterval(onChanged, 5000);
+    const t = setInterval(onChanged, queued ? 30000 : 5000);
     return () => clearInterval(t);
-  }, [busy, onChanged]);
+  }, [busy, queued, onChanged]);
   const make = async () => {
     try {
       await api.post(`/documents/${doc.id}/summarize`);

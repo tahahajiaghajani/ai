@@ -86,7 +86,7 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
         var library = await db.One<LibraryRow>("select * from docs.libraries where id = @id", new { id = d.LibraryId }, ct);
         if (library is not { Parsed.AiOpen: true }) return JobOutcome.Done(new JsonObject { ["skipped"] = "library AI off" });
         if ((d.PublishedVersionId ?? d.CurrentVersionId) is not { } vid) return JobOutcome.Done();
-        var state = job.Get<State?>("state", null);
+        var state = Saved(job);
         if (state is not null && state.Version != vid) state = null; // a new version since: that one is summarised
         if (state is null && !force && d.SummaryVersionId == vid) return JobOutcome.Done();
         var (indexStatus, indexedAt) = await db.One<(string?, DateTime?)>(
@@ -166,6 +166,13 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
         catch (AiBusyException e) when (e.ModelTimedOut) { return JobOutcome.Retry(e.Message, TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 900))); }
         // busy, or the person's quota used up: not now (only this run's attempt is given back)
         catch (AiBusyException e) { return JobOutcome.Defer(TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 900))); }
+    }
+
+    /// <summary>The state an earlier run left (null: none, or one this version of the job cannot read — it starts again).</summary>
+    private static State? Saved(JobContext job)
+    {
+        try { return job.Get<State?>("state", null); }
+        catch (JsonException) { return null; }
     }
 
     private async Task<ChatResult> Ask(string system, string user, int maxTokens, AiCaller caller, CancellationToken ct) =>

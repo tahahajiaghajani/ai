@@ -48,7 +48,7 @@ const makeButton = (div: HTMLElement) => [...div.querySelectorAll<HTMLButtonElem
 
 describe("the summary of a long document", () => {
   it("says how far it has got and shows the summary once it is written", async () => {
-    let current = detail({ summarizing: { done: 3, total: 9 } });
+    let current = detail({ summarizing: { status: "running", done: 3, total: 9 } });
     const { calls, page } = await summaryTab(() => current);
     await waitFor(() => has(page.div, "در حال ساخت خلاصه: ۳ بخش از ۹ بخش سند خوانده شده است."), "the progress");
     await waitFor(() => !!makeButton(page.div), "the button");
@@ -66,13 +66,18 @@ describe("the summary of a long document", () => {
   }, 15000);
 
   it("says when every part is read and the whole is being summarised, or when it waits in the queue", async () => {
-    const reading = await summaryTab(() => detail({ summarizing: { done: 9, total: 9 } }));
+    const reading = await summaryTab(() => detail({ summarizing: { status: "queued", done: 9, total: 9 } }));
     await waitFor(() => has(reading.page.div, "هر ۹ بخش سند خوانده شده است؛ خلاصهٔ کل سند در حال ساخت است."), "the last step");
     await reading.page.unmount();
     document.body.innerHTML = "";
 
-    const queued = await summaryTab(() => detail({ summarizing: { done: null, total: null } }));
+    const queued = await summaryTab(() => detail({ summarizing: { status: "queued", done: null, total: null } }));
     await waitFor(() => has(queued.page.div, "خلاصه در صف ساخت است."), "the queue");
     await queued.page.unmount();
+    document.body.innerHTML = "";
+
+    const running = await summaryTab(() => detail({ summarizing: { status: "running", done: null, total: null } }));
+    await waitFor(() => has(running.page.div, "خلاصه در حال ساخت است."), "a short document's summary");
+    await running.page.unmount();
   });
 });
