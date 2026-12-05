@@ -668,4 +668,264 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var grouped = await fx.Run(S.Analyst, ReportsFixture.Spec(ReportSeed.Dataset, "branch"), page: new ListPage(1, 1));
         Assert.Equal((3, (long?)null), (grouped.Rows.Count, grouped.Total));
     }
+
+    // ------------------------------------------------------------------------------------------ calculated measures
+    private static JsonNode Cond(string json) => JsonNode.Parse(json)!;
+
+    /// <summary>The approved loans over a hundred million rials — a condition of the measure's own, not the report's.</summary>
+    private const string ApprovedLarge = """{"all":[{"field":"decision","op":"eq","value":"approved"},{"field":"amount","op":"gt","value":100000000}]}""";
+
+    [DbFact]
+    public async Task CalculatedMeasuresMatchTheRecordsCountedByHand()
+    {
+        // per branch: the approved large loans (a count of its own condition), every loan, their rate (a formula over the two), the
+        // amount of VIP customers' loans, the branch's share of every loan and an amount worked out of two measures
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }],
+            Measures =
+            [
+                new() { Agg = "count", Filter = Cond(ApprovedLarge) },
+                new() { Agg = "count" },
+                new() { Agg = Aggregations.Formula, Formula = "m0 / m1", Format = "percent" },
+                new() { Agg = "sum", Field = "amount", Filter = Cond("""{"field":"vip","op":"eq","value":true}""") },
+                new() { Agg = "count", Window = "percent_of_total" },
+                new() { Agg = Aggregations.Formula, Formula = "(m3 - m0 × ۱۰۰۰۰۰۰) ÷ 2", Format = "currency" },
+            ],
+        };
+        var r = await fx.Run(S.Admin, spec);
+        bool Large(SeedRecord x) => x.Status == "approved" && x.Amount > 100_000_000;
+        Assert.Equal(3, r.Rows.Count);
+        foreach (var g in S.Records.GroupBy(x => x.Branch))
+        {
+            var row = r.Rows.Single(x => x["d0"]!.ToString() == g.Key);
+            decimal large = g.Count(Large), all = g.Count();
+            var vip = g.Where(x => x.Vip).Sum(x => x.Amount);
+            Assert.Equal(large, N(row["m0"]));
+            Assert.Equal(all, N(row["m1"]));
+            Assert.Equal(Math.Round(large / all, 6), N(row["m2"]));
+            Assert.Equal(vip, N(row["m3"]));
+            Assert.Equal(Math.Round(all / S.Records.Count, 6), N(row["m4"]));
+            Assert.Equal((vip - large * 1_000_000) / 2, N(row["m5"]));
+        }
+        // the totals are of every record: the formula over the totals (not the branches' rates added up), the whole's share one
+        decimal largeAll = S.Records.Count(Large);
+        Assert.Equal(largeAll, N(r.Totals!["m0"]));
+        Assert.Equal(Math.Round(largeAll / S.Records.Count, 6), N(r.Totals["m2"]));
+        Assert.Equal(1, N(r.Totals["m4"]));
+        // the columns say what they are: a rate and a share in percent, the amount in the currency of the amounts it reads
+        Assert.Equal(("percent", "percent", "currency", "ریال"), (r.Columns[3].Format, r.Columns[5].Format, r.Columns[6].Format, r.Columns[6].Unit));
+        Assert.Contains("تأیید شده", r.Columns[1].Label);
+        Assert.Contains("÷", r.Columns[3].Label);
+        Assert.Equal(("percent_of_total", (string?)null), (r.Columns[5].Window, r.Columns[1].Window));
+
+        // a pivot's subtotals of filtered counts and formulas are the queries by their groupings alone
+        var pivot = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Chart = "pivot", Dimensions = [new() { Field = "branch" }, new() { Field = "loanType" }],
+            Measures = [new() { Agg = "count", Filter = Cond(ApprovedLarge) }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m1 * 100" }],
+        };
+        var pr = await fx.Run(S.Admin, pivot, "pivot");
+        await SubtotalsAreTheQueriesByTheirGroupings(fx, S.Admin, pivot, pr);
+        Assert.Equal(Math.Round(largeAll / S.Records.Count * 100, 6), N(pr.Totals!["m2"]));
+        // and a share in a pivot is of its own grouping's total
+        pivot.Measures = [new() { Agg = "sum", Field = "amount", Window = "percent_of_total" }];
+        var shares = await fx.Run(S.Admin, pivot, "pivot");
+        var amount = S.Records.Sum(x => x.Amount);
+        Assert.Equal(1, N(shares.Totals!["m0"]));
+        foreach (var g in S.Records.GroupBy(x => x.Branch))
+            Assert.Equal(Math.Round(g.Sum(x => x.Amount) / amount, 6), N(shares.Pivot!.Totals.Single(t => By(t) == "d0" && t["d0"]!.ToString() == g.Key)["m0"]));
+        foreach (var g in S.Records.GroupBy(x => (x.Branch, x.LoanType)))
+            Assert.Equal(Math.Round(g.Sum(x => x.Amount) / amount, 6), N(shares.Rows.Single(x => x["d0"]!.ToString() == g.Key.Branch && x["d1"]!.ToString() == g.Key.LoanType)["m0"]));
+    }
+
+    [DbFact]
+    public async Task AFormulaDividedByZeroHasNoValueAndAMaskedFieldIsOnlyCounted()
+    {
+        // m1 counts Tehran's loans alone: the other branches divide by zero, which is no value — not an error, not infinity
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }],
+            Measures =
+            [
+                new() { Agg = "count" },
+                new() { Agg = "count", Filter = Cond("""{"field":"branch","op":"eq","value":"tehran"}""") },
+                new() { Agg = Aggregations.Formula, Formula = "m0 / m1" },
+                new() { Agg = Aggregations.Formula, Formula = "m0 / (m1 - m1)" },
+                new() { Agg = Aggregations.Formula, Formula = "-(m2 - 3) * 2" },
+                new() { Agg = Aggregations.Formula, Formula = "1 / 3" },
+            ],
+        };
+        var r = await fx.Run(S.Admin, spec);
+        foreach (var row in r.Rows)
+        {
+            var tehran = row["d0"]!.ToString() == "tehran";
+            Assert.Equal(tehran ? 1m : null, ReportEngine.Num(row["m2"]));
+            Assert.Null(row["m3"]);
+            // a formula over one without a value has none
+            Assert.Equal(tehran ? 4m : null, ReportEngine.Num(row["m4"]));
+            Assert.Equal(0.333333m, N(row["m5"]));
+        }
+        Assert.Equal(180m / 90, N(r.Totals!["m2"]));
+        Assert.Null(r.Totals["m3"]);
+
+        // the analyst does not read national codes: they are counted where filled, as anywhere, and a formula may read that count
+        var counted = await fx.Run(S.Analyst, new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "count", Field = "nationalCode" }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m1", Format = "percent" }],
+        });
+        Assert.Equal(3, counted.Rows.Count);
+        Assert.All(counted.Rows, row => Assert.Equal(1m, N(row["m2"])));
+        // never in a measure's condition (also deep in one), a share or any aggregate but counting
+        foreach (var bad in new MeasureSpec[]
+        {
+            new() { Agg = "count", Filter = Cond("""{"field":"nationalCode","op":"startsWith","value":"00"}""") },
+            new() { Agg = "count", Filter = Cond("""{"not":{"any":[{"field":"branch","op":"eq","value":"tehran"},{"field":"nationalCode","op":"empty"}]}}""") },
+            new() { Agg = "count_distinct", Field = "nationalCode" },
+            new() { Agg = "count_distinct", Field = "nationalCode", Window = "percent_of_total" },
+            new() { Agg = "max", Field = "nationalCode" },
+        })
+        {
+            var masked = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }], Measures = [bad, new() { Agg = Aggregations.Formula, Formula = "m0 * 2" }],
+            };
+            Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Analyst, masked))).Status);
+        }
+        // the admin reads them: the same condition counts what it says
+        var admin = await fx.Run(S.Admin, new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "count", Filter = Cond("""{"field":"nationalCode","op":"endsWith","value":"5"}""") }],
+        });
+        Assert.Equal(S.Records.Count(x => x.NationalCode.EndsWith('5')), N(admin.Totals!["m0"]));
+
+        // formula text is parsed, never SQL: what is not arithmetic over measures is refused, and numbers are parameters
+        foreach (var text in new[] { "m0); drop table forms.records; --", "m0 / count(*)", "m0 % 2", "m0 || 1", "'m0'", "m9", "m2", "m0 /", "(m0", "m0 m1" })
+        {
+            var bad = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }],
+                Measures = [new() { Agg = "count" }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = text }],
+            };
+            Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, bad))).Status);
+        }
+        var (ds, scope) = await fx.Engine.Resolve(fx.Engine.Context(ReportSeed.Who(S.Admin)), ReportSeed.Dataset);
+        var q = QueryCompiler.Compile(ds, spec, scope, new Raval.Core.Conditions.ConditionContext(), null, 1000);
+        Assert.DoesNotContain("1 / 3", q.Sql);
+        Assert.Contains(q.Params.Values.Values, v => v is decimal d && d == 3);
+        Assert.Contains("nullif(", q.Sql);
+    }
+
+    [DbFact]
+    public async Task SharesRunningTotalsAndConditionsOnMeasuresAreOfEveryGroup()
+    {
+        // each loan type's share of the loans and of the amount: they add up to the whole, and «سایر» is the rest of it
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "loanType" }],
+            Measures = [new() { Agg = "count", Window = "percent_of_total" }, new() { Agg = "sum", Field = "amount", Window = "percent_of_total" }],
+        };
+        var shares = await fx.Run(S.Admin, spec);
+        var amount = S.Records.Sum(x => x.Amount);
+        foreach (var g in S.Records.GroupBy(x => x.LoanType))
+        {
+            var row = shares.Rows.Single(x => x["d0"]!.ToString() == g.Key);
+            Assert.Equal(Math.Round((decimal)g.Count() / S.Records.Count, 6), N(row["m0"]));
+            Assert.Equal(Math.Round(g.Sum(x => x.Amount) / amount, 6), N(row["m1"]));
+        }
+        Assert.Equal(1m, shares.Rows.Sum(x => N(x["m1"])), 5);
+        spec.Limit = 2;
+        spec.Others = true;
+        spec.Sort = [new() { By = "m1", Dir = "desc" }];
+        var top = await fx.Run(S.Admin, spec);
+        Assert.Equal(3, top.Rows.Count);
+        Assert.Equal(1m, top.Rows.Sum(x => N(x["m1"])), 5);
+        Assert.True(top.Rows[^1]["isOther"]!.GetValue<bool>());
+
+        // the branches with more than forty loans; their total and their shares stay of every branch
+        var having = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "count" }, new() { Agg = "count", Window = "percent_of_total" }],
+            Having = Cond("""{"field":"m0","op":"gt","value":40}"""),
+        };
+        var big = await fx.Run(S.Admin, having);
+        Assert.Equal(S.Records.GroupBy(x => x.Branch).Where(g => g.Count() > 40).ToDictionary(g => g.Key, g => (decimal)g.Count()), ByKey(big));
+        Assert.Equal(180, N(big.Totals!["m0"]));
+        Assert.Equal(Math.Round(90m / 180, 6), N(big.Rows.Single(x => x["d0"]!.ToString() == "tehran")["m1"]));
+        // on a share, with «یا» and «بین»
+        having.Having = Cond("""{"any":[{"field":"m1","op":"lt","value":0.2},{"field":"m0","op":"between","value":[85,95]}]}""");
+        Assert.Equal(["mashhad", "tehran"], ByKey(await fx.Run(S.Admin, having)).Keys.Order(StringComparer.Ordinal));
+        // a rule on what is not one of its measures is refused
+        having.Having = Cond("""{"field":"branch","op":"eq","value":"tehran"}""");
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, having))).Status);
+        having.Having = Cond("""{"field":"m7","op":"gt","value":1}""");
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, having))).Status);
+
+        // compared with the previous period, a branch listed has its previous figures whether or not they met the condition then
+        var compares = 0;
+        foreach (var months in new[] { 2, 3, 4, 5 })
+        {
+            var compared = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }], Measures = [new() { Agg = "count" }],
+                TimeRange = new TimeRangeSpec { Preset = "last_n", Last = months, Unit = "month" }, Compare = "previous_period",
+            };
+            var plain = await fx.Run(S.Admin, compared);
+            var differs = plain.Rows.FirstOrDefault(x => N(x["m0"]) != N(x["m0Prev"]));
+            if (differs is null) continue;
+            var (now, before) = (N(differs["m0"]), N(differs["m0Prev"]));
+            compared.Having = Cond($$"""{"field":"m0","op":"{{(now > before ? "gt" : "lt")}}","value":{{before}}}""");
+            var kept = await fx.Run(S.Admin, compared);
+            var row = kept.Rows.Single(x => x["d0"]!.ToString() == differs["d0"]!.ToString());
+            Assert.Equal((now, before), (N(row["m0"]), N(row["m0Prev"])));
+            compares++;
+            break;
+        }
+        Assert.Equal(1, compares);
+
+        // a running total by day over the last twenty days: a day without loans keeps the total so far, a formula of its own reads
+        // the day's zero (no value of a division by it)
+        var running = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "createdAt", Bucket = "day" }],
+            TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 20, Unit = "day" },
+            Measures =
+            [
+                new() { Agg = "count" }, new() { Agg = "count", Window = "cumulative" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m0" },
+                new() { Agg = "sum", Field = "amount", Window = "cumulative" },
+            ],
+        };
+        var days = await fx.Run(S.Admin, running);
+        var period = Periods.Resolve(running.TimeRange, DateTime.UtcNow)!;
+        Assert.Contains(days.Rows, x => N(x["m0"]) == 0); // a loan every 47 hours: some days have none
+        decimal so = 0;
+        foreach (var row in days.Rows)
+        {
+            so += N(row["m0"]);
+            Assert.Equal(so, N(row["m1"]));
+            Assert.Equal(N(row["m0"]) == 0 ? null : 1m, ReportEngine.Num(row["m2"]));
+            var end = Buckets.Next("day", Buckets.StartOf("day", row["d0"]!.ToString())!.Value);
+            Assert.Equal(S.Records.Where(x => x.CreatedAt >= period.From && x.CreatedAt < end).Sum(x => x.Amount), N(row["m3"]));
+        }
+        Assert.Equal(S.Records.Count(x => x.CreatedAt >= period.From && x.CreatedAt < period.To), so);
+        // by month and branch: each branch's own running total
+        var byBranch = await fx.Run(S.Admin, new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "createdAt", Bucket = "jalali_month" }, new() { Field = "branch" }],
+            TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 6, Unit = "month" }, Measures = [new() { Agg = "count", Window = "cumulative" }],
+        }, "table");
+        var six = Periods.Resolve(new TimeRangeSpec { Preset = "last_n", Last = 6, Unit = "month" }, DateTime.UtcNow)!;
+        foreach (var row in byBranch.Rows)
+        {
+            var end = Buckets.Next("jalali_month", Buckets.StartOf("jalali_month", row["d0"]!.ToString())!.Value);
+            Assert.Equal(S.Records.Count(x => x.Branch == row["d1"]!.ToString() && x.CreatedAt >= six.From && x.CreatedAt < end), N(row["m0"]));
+        }
+        // a running total runs along time only
+        var notTime = ReportsFixture.Spec(ReportSeed.Dataset, "branch");
+        notTime.Measures[0].Window = "cumulative";
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Admin, notTime))).Status);
+    }
 }

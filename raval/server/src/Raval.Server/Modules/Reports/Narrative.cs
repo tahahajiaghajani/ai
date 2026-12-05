@@ -237,7 +237,7 @@ public static class Narrative
         }
 
         var total = D(r.Totals?[m.Key]);
-        var additive = Aggregations.Additive(m.Agg ?? "");
+        var additive = Aggregations.Additive(m);
         var timeIdx = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
         // a time dimension ranked by a measure («۵ روز با بیشترین …») is read as categories, not as a series
         if (timeIdx >= 0 && spec.Sort.Count > 0 && QueryCompiler.SortPosition(spec, spec.Sort[0].By) > spec.Dimensions.Count) timeIdx = -1;
@@ -250,11 +250,12 @@ public static class Narrative
             return facts;
         }
         var what = Subject(m);
-        if (total is not null && m.Format != "date")
+        // the whole's share of itself says nothing
+        if (total is not null && m.Format != "date" && m.Window != "percent_of_total")
             facts.Add(Of("total", m.Agg switch
             {
-                "count" => $"تعداد کل {what}{period}: {V(total.Value)}.",
-                "sum" => $"جمع کل {what}{period}: {V(total.Value)}.",
+                "count" when m.Window is null => $"تعداد کل {what}{period}: {V(total.Value)}.",
+                "sum" when m.Window is null => $"جمع کل {what}{period}: {V(total.Value)}.",
                 _ => $"{m.Label} در کل{period}: {V(total.Value)}.",
             }));
 
@@ -333,9 +334,10 @@ public static class Narrative
             (string, string)[] PairsOf(string[] named, params string[] values) => [.. named.SelectMany(l => values.Select(v => (l, v)))];
             if (items.Count > 0 && m.Format != "date")
             {
-                var share = additive && total is > 0 && items.Count > 1;
+                // a measure shown as its share of the total is its share already
+                var share = additive && m.Window is null && total is > 0 && items.Count > 1;
                 var max = items.MaxBy(x => x.Value);
-                var maxWhat = m.Agg is "count" or "sum" ? what : m.Label;
+                var maxWhat = m.Agg is "count" or "sum" && m.Window is null ? what : m.Label;
                 var (maxValue, maxShare) = (V(max.Value), share ? Fmt.Percent(max.Value / total!.Value) : null);
                 var maxNamed = Named(max.Label, max.Parts);
                 facts.Add(Of("max", $"بیشترین {maxWhat} مربوط به «{max.Label}» با {maxValue}{(maxShare is null ? "" : $" ({maxShare} از کل)")} است.", maxNamed,

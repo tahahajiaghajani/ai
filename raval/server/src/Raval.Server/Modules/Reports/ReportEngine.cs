@@ -174,7 +174,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             if (ChartAdvisor.Drawn(chart, spec, result) == "pivot")
             {
                 (result.Totals, result.Pivot) = await Pivot(ds, spec, scope, ctx, period, s, q.Columns, truncated ? result.Rows : null, ct);
-                if (!truncated && result.Pivot.Complete) GapTotals(result, result.Pivot);
+                if (!truncated && result.Pivot.Complete) GapTotals(result, result.Pivot, spec);
             }
             else result.Totals = await GrandTotal(ds, spec, scope, ctx, period, s, ct);
         }
@@ -188,14 +188,17 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 var cut = prevPeriod.From + (sc.NowUtc - period.From);
                 if (cut < prevPeriod.To) prevPeriod = new Period(prevPeriod.From, cut, prevPeriod.Label + " تا روز مشابه");
             }
-            var pq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows);
+            // the previous values of the groups listed, whether or not they met the condition on the measures then
+            var prevSpec = spec;
+            if (!Raval.Core.Conditions.Condition.IsEmpty(spec.Having)) { prevSpec = spec.Clone(); prevSpec.Having = null; }
+            var pq = QueryCompiler.Compile(ds, prevSpec, scope, ctx, prevPeriod, s.MaxRows);
             var prevRows = ToRows(pq, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
             var prev = new QueryResult { Columns = pq.Columns, Rows = prevRows };
-            GapFill(prev, spec, prevPeriod, sc.NowUtc);
+            GapFill(prev, prevSpec, prevPeriod, sc.NowUtc);
             MergePrevious(result, prev, spec, period, prevPeriod);
             if (spec.Dimensions.Count > 0)
             {
-                var ptq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows, grandTotal: true);
+                var ptq = QueryCompiler.Compile(ds, prevSpec, scope, ctx, prevPeriod, s.MaxRows, grandTotal: true);
                 var ptot = ToRows(ptq, (await Execute(ptq, s, ct)).Rows).FirstOrDefault();
                 if (ptot is not null && result.Totals is not null) Change(result.Totals, ptot, result.Measures);
             }
@@ -356,6 +359,13 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             log.LogWarning(e, "report query failed on a value cast");
             throw ApiException.BadRequest("مقدار یکی از فیلترها با نوع فیلد سازگار نیست.", "bad_value");
         }
+        catch (OverflowException e)
+        {
+            // a value past what a decimal holds (a formula multiplying large sums): no figure to show rather than a wrong one
+            log.LogWarning(e, "report query returned a value too large to read");
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["spec"] = ["مقدار یکی از سنجه‌ها بزرگ‌تر از آن است که نشان داده شود؛ فرمول یا سنجه را بازبینی کنید."] },
+                "تعریف گزارش کامل یا درست نیست.");
+        }
         catch (PostgresException e) when (e.SqlState is "42883" or "42804")
         {
             // an operator or comparison that does not fit a field's type (validation should have refused it): the
@@ -406,7 +416,8 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             for (var i = 0; i < cols.Count && i < values.Length; i++)
             {
                 var v = values[i];
-                if (cols[i].Role == "measure" && v is decimal d && cols[i].Agg is "avg" or "median" or "p90") v = Math.Round(d, 6);
+                if (cols[i].Role == "measure" && v is decimal d && (cols[i].Agg is "avg" or "median" or "p90" or Aggregations.Formula || cols[i].Window == "percent_of_total"))
+                    v = Math.Round(d, 6);
                 o[cols[i].Key] = Json(v);
             }
             foreach (var (index, key) in q.Masks)
@@ -518,10 +529,12 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             return translate is null ? v : translate(i, v);
         }));
 
-    /// <summary>Zero rows for time buckets without data (one continuous time dimension, optionally with one more dimension).</summary>
+    /// <summary>Zero rows for time buckets without data (one continuous time dimension, optionally with one more dimension): no
+    /// records counted or summed, a running total where the bucket before left it, formulas over those. Not of a report with a
+    /// condition on its measures (<see cref="QuerySpec.Having"/>): a bucket it does not list may be one whose records missed it.</summary>
     public static void GapFill(QueryResult res, QuerySpec spec, Period? period, DateTime nowUtc)
     {
-        if (spec.Measures.Count == 0) return;
+        if (spec.Measures.Count == 0 || !Raval.Core.Conditions.Condition.IsEmpty(spec.Having)) return;
         var dims = res.Dimensions.ToList();
         var ti = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
         if (ti < 0 || dims.Count > 2) return;
@@ -557,7 +570,12 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         var existing = new Dictionary<string, JsonObject>();
         foreach (var r in res.Rows) existing.TryAdd(RowKey(r, dims), r);
         var filled = new List<JsonObject>();
+        var measures = res.Measures.ToList();
+        var formulas = QueryCompiler.Formulas(spec);
         foreach (var combo in combos)
+        {
+            // the running totals of the combination so far (its buckets come in order)
+            var running = new Dictionary<string, JsonNode?>();
             foreach (var key in seq)
             {
                 var row = new JsonObject();
@@ -567,34 +585,69 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                     else { row[c.Key] = combo[c.Key]?.DeepClone(); row[c.Key + "Label"] = combo[c.Key + "Label"]?.DeepClone(); }
                 }
                 var k = RowKey(row, dims);
-                if (existing.TryGetValue(k, out var hit)) { filled.Add(hit); continue; }
-                foreach (var m in res.Measures) row[m.Key] = Nothing(m);
+                if (existing.TryGetValue(k, out var hit))
+                {
+                    foreach (var m in measures.Where(m => m.Window == "cumulative")) running[m.Key] = hit[m.Key]?.DeepClone();
+                    filled.Add(hit);
+                    continue;
+                }
+                Unrecorded(row, measures, formulas, running);
                 filled.Add(row);
             }
+        }
         // rows outside the period (should not exist) and null time keys are kept at the end
         var seen = filled.ToHashSet();
         filled.AddRange(res.Rows.Where(r => !seen.Contains(r)));
         res.Rows = filled;
     }
 
-    /// <summary>A measure of no records: zero for a count or a sum, else none.</summary>
+    /// <summary>A measure of no records: zero for a count or a sum (and its share of the total), else none.</summary>
     private static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+
+    /// <summary>The measures of a group without records: <see cref="Nothing"/>, a running total where the group before it left it
+    /// (<paramref name="running"/>, by measure key; zero before the first), formulas over those as the database computes them.</summary>
+    private static void Unrecorded(JsonObject row, List<ResultColumn> measures, IReadOnlyDictionary<int, FormulaNode> formulas, IReadOnlyDictionary<string, JsonNode?>? running)
+    {
+        foreach (var m in measures)
+            row[m.Key] = m.Window == "cumulative" ? running?.GetValueOrDefault(m.Key)?.DeepClone() ?? JsonValue.Create(0) : Nothing(m);
+        Formulas(row, formulas);
+    }
+
+    /// <summary>A row's formula measures (<see cref="QueryCompiler.Formulas"/>) over its other measures' values.</summary>
+    private static void Formulas(JsonObject row, IReadOnlyDictionary<int, FormulaNode> formulas)
+    {
+        if (formulas.Count == 0) return;
+        var known = new Dictionary<int, decimal?>();
+        decimal? Value(int i)
+        {
+            if (known.TryGetValue(i, out var v)) return v;
+            known[i] = null; // a formula reaching itself (validation refuses one) reads nothing
+            return known[i] = formulas.TryGetValue(i, out var node) ? Formula.Eval(node, Value) : Num(row[$"m{i}"]);
+        }
+        foreach (var j in formulas.Keys)
+            row[$"m{j}"] = Value(j) is { } v ? JsonValue.Create(Math.Round(v, 6)) : null;
+    }
 
     /// <summary>The subtotals of the time buckets a pivot's rows were filled with (<see cref="GapFill"/>: buckets without records,
     /// which no total of the database's is by): what their zero cells add up to, as the buckets with records have theirs.</summary>
-    private static void GapTotals(QueryResult res, PivotTotals pivot)
+    private static void GapTotals(QueryResult res, PivotTotals pivot, QuerySpec spec)
     {
         var dims = res.Dimensions.ToList();
         var time = dims.FirstOrDefault(c => Buckets.IsContinuous(c.Bucket));
         if (time is null || dims.Count != 2) return;
         var key = time.Key;
-        var have = pivot.Totals.Where(t => t["by"] is JsonArray { Count: 1 } by && by[0]?.ToString() == key && t[key] is not null)
-            .Select(t => ConditionStr(t[key]!)).ToHashSet();
+        var byTime = pivot.Totals.Where(t => t["by"] is JsonArray { Count: 1 } by && by[0]?.ToString() == key && t[key] is not null).ToList();
+        var have = byTime.Select(t => ConditionStr(t[key]!)).ToHashSet();
+        var measures = res.Measures.ToList();
+        var formulas = QueryCompiler.Formulas(spec);
         foreach (var row in res.Rows)
         {
             if (row[key] is not JsonNode value || !have.Add(ConditionStr(value))) continue;
             var total = new JsonObject { [key] = value.DeepClone(), [key + "Label"] = row[key + "Label"]?.DeepClone() };
-            foreach (var m in res.Measures) total[m.Key] = Nothing(m);
+            // a running total where the last bucket with records left it (bucket keys sort as their time does)
+            var at = ConditionStr(value);
+            var before = byTime.Where(t => string.CompareOrdinal(ConditionStr(t[key]!), at) < 0).MaxBy(t => ConditionStr(t[key]!), StringComparer.Ordinal);
+            Unrecorded(total, measures, formulas, before is null ? null : measures.Where(m => m.Window == "cumulative").ToDictionary(m => m.Key, m => before[m.Key]));
             total["by"] = new JsonArray((JsonNode)key);
             pivot.Totals.Add(total);
         }
@@ -605,7 +658,8 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     {
         var dims = res.Dimensions.ToList();
         if (dims.Count != 1 || dims[0].Bucket is not null || res.Totals is null) return;
-        if (!res.Measures.All(m => Aggregations.Additive(m.Agg ?? ""))) return;
+        // the rest of each total: counts, sums and shares of the total (the whole's share is 1); not a running total or a formula
+        if (!res.Measures.All(Aggregations.Additive)) return;
         var row = new JsonObject { [dims[0].Key] = null, [dims[0].Key + "Label"] = "سایر", ["isOther"] = true };
         var any = false;
         foreach (var m in res.Measures)

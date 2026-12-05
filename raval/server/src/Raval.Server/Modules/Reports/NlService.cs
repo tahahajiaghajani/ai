@@ -189,6 +189,8 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         prompt.Append("برای «به تفکیک/بر اساس/هر X» آن فیلد را در dimensions بگذار؛ برای تفکیک زمانی یک فیلد تاریخ با bucket (day، week، jalali_month، jalali_quarter، jalali_year، hour، weekday).").Append('\n');
         prompt.Append("برای «N تای اول/برتر» sort=desc و limit=N. فیلتر گزینه‌ای را با value گزینه بنویس، نه برچسب آن.").Append('\n');
         prompt.Append("برای «فهرست/لیست/ریز …» (خود ردیف‌ها، نه عددی دربارهٔ آن‌ها): list=true، ستون‌ها در columns و measures خالی؛ برای ترتیب ردیف‌ها sortField و sort.").Append('\n');
+        prompt.Append("سنجهٔ count یا sum با window=percent_of_total سهم هر گروه از کل است («سهم/درصد هر شعبه») و با window=cumulative جمع تجمعی در طول تفکیک زمانی («تجمعی»). filters یک سنجه فقط ردیف‌های همان سنجه را برمی‌گزیند.").Append('\n');
+        prompt.Append("برای «نرخ/درصد X» (سهم ردیف‌های دارای شرط X از همه): سه سنجه به این ترتیب — agg=formula با formula=\"m1 / m2\" و format=percent، سپس count با filters شرط X، سپس count بی‌شرط. فرمول فقط m0، m1 …، عدد و + - * / و پرانتز دارد.").Append('\n');
         prompt.Append("بازهٔ زمانی: timePreset (today، yesterday، this_week، last_week، this_month، last_month، this_quarter، last_quarter، this_year، last_year) یا lastN+lastUnit یا jalaliYear (+jalaliMonth).").Append('\n');
         prompt.Append("عملگرهای فیلتر: eq ne gt gte lt lte in nin contains between empty notEmpty isMe inMyUnit withinLastDays olderThanDays.").Append('\n');
         prompt.Append('\n');
@@ -247,8 +249,20 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             ["dataset"] = Enum(datasets.Select(d => d.Key)),
             ["measures"] = new JsonObject
             {
-                ["type"] = "array", ["minItems"] = 0, ["maxItems"] = 3,
-                ["items"] = Obj(new JsonObject { ["agg"] = Enum(Aggregations.All), ["field"] = Enum(fields.Append("none")) }, "agg"),
+                ["type"] = "array", ["minItems"] = 0, ["maxItems"] = 4,
+                ["items"] = Obj(new JsonObject
+                {
+                    ["agg"] = Enum(Aggregations.All.Append(Aggregations.Formula)), ["field"] = Enum(fields.Append("none")),
+                    ["window"] = Enum(Aggregations.Windows.Append("none")),
+                    // the measure's own condition (the rows it counts or sums), as the report's filters are written
+                    ["filters"] = new JsonObject
+                    {
+                        ["type"] = "array", ["maxItems"] = 3,
+                        ["items"] = Obj(new JsonObject { ["field"] = Enum(fields), ["op"] = Enum(Condition.Operators), ["value"] = new JsonObject() }, "field", "op"),
+                    },
+                    ["formula"] = new JsonObject { ["type"] = "string", ["maxLength"] = Formula.MaxLength },
+                    ["format"] = Enum(Aggregations.FormulaFormats),
+                }, "agg"),
             },
             // a list: the rows themselves, these columns
             ["list"] = new JsonObject { ["type"] = "boolean" },
@@ -286,14 +300,53 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         var scope = visible.First(v => v.Dataset.Key == ds.Key).Scope;
         FieldDef? F(string? key) => key is null or "none" ? null : ds.Field(key) is { Sensitive: false } f ? f : null;
         var spec = new QuerySpec { Dataset = ds.Key };
+        // the model's rules on the dataset's rows: option labels mapped to values, rules on unknown, sensitive or unfilterable fields
+        // and operators that cannot apply dropped
+        JsonObject? Rules(JsonNode? items)
+        {
+            var rules = new JsonArray();
+            foreach (var x in items as JsonArray ?? [])
+            {
+                var f = F(x.Str("field"));
+                var op = x.Str("op");
+                if (f is null || !f.Filterable || op is null || !Condition.Operators.Contains(op)) continue;
+                var value = x?["value"]?.DeepClone();
+                if (f.Options is { Count: > 0 } opts)
+                {
+                    JsonNode? Map(JsonNode? v)
+                    {
+                        var str = v is null ? null : ConditionEvaluator.Str(v);
+                        if (str is null) return v;
+                        var hit = opts.FirstOrDefault(p => p.Value == str) ?? opts.FirstOrDefault(p => PersianText.Normalize(p.Label) == PersianText.Normalize(str));
+                        return hit is null ? v : JsonValue.Create(hit.Value);
+                    }
+                    value = value is JsonArray arr ? new JsonArray(arr.Select(Map).ToArray()) : Map(value);
+                }
+                if (op is "in" or "nin" && value is not JsonArray) value = new JsonArray(value);
+                // «برچسب = قرارداد» on a list means «شامل قرارداد»; an operator that cannot apply is dropped
+                if (QueryCompiler.FitToField(f, new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value }) is { } fitted) rules.Add(fitted);
+            }
+            return rules.Count > 0 ? new JsonObject { ["all"] = rules } : null;
+        }
         foreach (var m in o["measures"] as JsonArray ?? [])
         {
             var agg = m.Str("agg") ?? "count";
+            if (agg == Aggregations.Formula)
+            {
+                // parsed when the spec is checked (never SQL text); one that does not parse fails it, and the rules answer
+                if (m.Str("formula") is { Length: > 0 } formula)
+                    spec.Measures.Add(new MeasureSpec { Agg = agg, Formula = formula, Format = m.Str("format") is { } fm && Aggregations.FormulaFormats.Contains(fm) ? fm : "decimal" });
+                continue;
+            }
             var f = F(m.Str("field"));
             if (!Aggregations.All.Contains(agg)) continue;
             if (f is null && agg != "count") continue;
             if (f is not null && !Aggregations.For(f, QueryCompiler.Masked(f, scope)).Contains(agg)) continue;
-            spec.Measures.Add(new MeasureSpec { Agg = agg, Field = agg == "count" && f?.Type != FieldType.Bool ? null : f?.Key });
+            spec.Measures.Add(new MeasureSpec
+            {
+                Agg = agg, Field = agg == "count" && f?.Type != FieldType.Bool ? null : f?.Key, Filter = Rules(m?["filters"]),
+                Window = m.Str("window") is { } w && Aggregations.Windows.Contains(w) && agg is "count" or "sum" ? w : null,
+            });
         }
         if (spec.Measures.Count == 0) spec.Measures.Add(new MeasureSpec { Agg = "count" });
         foreach (var d in o["dimensions"] as JsonArray ?? [])
@@ -306,29 +359,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             if (!f.Dimension && bucket is null) continue;
             spec.Dimensions.Add(new DimensionSpec { Field = f.Key, Bucket = bucket });
         }
-        var filters = new JsonArray();
-        foreach (var x in o["filters"] as JsonArray ?? [])
-        {
-            var f = F(x.Str("field"));
-            var op = x.Str("op");
-            if (f is null || !f.Filterable || op is null || !Condition.Operators.Contains(op)) continue;
-            var value = x?["value"]?.DeepClone();
-            if (f.Options is { Count: > 0 } opts)
-            {
-                JsonNode? Map(JsonNode? v)
-                {
-                    var str = v is null ? null : ConditionEvaluator.Str(v);
-                    if (str is null) return v;
-                    var hit = opts.FirstOrDefault(p => p.Value == str) ?? opts.FirstOrDefault(p => PersianText.Normalize(p.Label) == PersianText.Normalize(str));
-                    return hit is null ? v : JsonValue.Create(hit.Value);
-                }
-                value = value is JsonArray arr ? new JsonArray(arr.Select(Map).ToArray()) : Map(value);
-            }
-            if (op is "in" or "nin" && value is not JsonArray) value = new JsonArray(value);
-            // «برچسب = قرارداد» on a list means «شامل قرارداد»; an operator that cannot apply is dropped
-            if (QueryCompiler.FitToField(f, new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value }) is { } fitted) filters.Add(fitted);
-        }
-        if (filters.Count > 0) spec.Filters = new JsonObject { ["all"] = filters };
+        spec.Filters = Rules(o["filters"]);
         var tf = o.Str("timeField") is { } tfk && tfk != "none" && F(tfk) is { IsTime: true } tff ? tff.Key : null;
         TimeRangeSpec? tr = null;
         if (o["jalaliYear"] is JsonValue jyv && jyv.TryGetValue<int>(out var jy))
@@ -387,9 +418,12 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
     public static string Describe(DatasetDef ds, QuerySpec spec, IReadOnlyDictionary<string, string>? valueLabels = null)
     {
         var parts = new List<string>();
+        // the measures a formula reads are columns of its table; the question is the formula
+        var read = QueryCompiler.Formulas(spec).Values.SelectMany(Formula.Refs).ToHashSet();
+        var told = spec.Measures.Where((_, j) => !read.Contains(j)).ToList();
         var head = spec.Measures.Count == 0
             ? $"فهرست {ds.Label}"
-            : string.Join(" و ", spec.Measures.Select(m => QueryCompiler.MeasureLabel(ds, ds.Field(m.Field), m)));
+            : string.Join(" و ", (told.Count > 0 ? told : spec.Measures).Select(m => QueryCompiler.MeasureLabel(ds, ds.Field(m.Field), m, spec: spec)));
         if (spec.Measures.Count > 0 && !head.Contains(ds.Noun)) head += $" ({ds.Label})";
         var dims = spec.Dimensions.Select(d => ds.Field(d.Field) is { } f ? d.Bucket is null ? f.Label : Buckets.Name(d.Bucket) : d.Field).ToList();
         if (dims.Count > 0) head += (spec.Measures.Count == 0 ? " با ستون‌های " : " به تفکیک ") + string.Join(" و ", dims);
@@ -400,37 +434,9 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             parts.Add(p.Label + tf);
         }
         foreach (var leaf in Leaves(spec.Filters))
-        {
-            var f = ds.Field(leaf.Str("field"));
-            if (f is null) continue;
-            var op = leaf.Str("op") ?? "eq";
-            string Val(JsonNode? v)
-            {
-                var s = v is null ? "" : ConditionEvaluator.Str(v);
-                if (valueLabels?.TryGetValue(f.Key + "\u001f" + s, out var l) == true) return l;
-                if (f.OptionLabel(s) is { } ol) return ol;
-                if (f.Type == FieldType.Bool) return s == "true" ? "بله" : "خیر";
-                if (ConditionEvaluator.Num(v) is { } num && f.IsNumeric) return Fmt.Value((double)num, f.Format, f.Unit);
-                return PersianText.ToPersianDigits(s);
-            }
-            var text = op switch
-            {
-                "eq" => $"{f.Label}: {Val(leaf["value"])}",
-                "in" => $"{f.Label}: {string.Join(" یا ", (leaf["value"] as JsonArray ?? []).Select(Val))}",
-                "nin" => $"{f.Label}: به‌جز {string.Join(" و ", (leaf["value"] as JsonArray ?? []).Select(Val))}",
-                "between" when leaf["value"] is JsonArray { Count: 2 } bw => $"{f.Label} بین {Val(bw[0])} و {Val(bw[1])}",
-                "isMe" => $"{f.Label}: من",
-                "inMyUnit" => $"{f.Label}: واحد من",
-                "inMyUnitTree" => $"{f.Label}: واحد من و زیرمجموعه",
-                "inMyGroups" => $"{f.Label}: گروه‌های من",
-                "withinLastDays" => $"{f.Label} در {PersianText.ToPersianDigits(ConditionEvaluator.Str(leaf["value"]))} روز اخیر",
-                "olderThanDays" => $"{f.Label} قدیمی‌تر از {PersianText.ToPersianDigits(ConditionEvaluator.Str(leaf["value"]))} روز",
-                "empty" => $"{f.Label}: خالی",
-                "notEmpty" => $"{f.Label}: دارای مقدار",
-                _ => $"{f.Label} {OpWords.GetValueOrDefault(op, op)} {Val(leaf["value"])}",
-            };
-            parts.Add(text);
-        }
+            if (LeafText(ds, leaf, valueLabels) is { } text) parts.Add(text);
+        // the groups listed: those whose measures meet a condition
+        if (!Condition.IsEmpty(spec.Having) && ConditionText(ds, spec.Having, valueLabels, spec) is { Length: > 0 } having) parts.Add("فقط " + having);
         // the RQL text as written (it is parsed for each person who runs the report)
         if (spec.Rql?.Trim() is { Length: > 0 } rql) parts.Add("جستجو: " + (rql.Length > 200 ? rql[..200] + "…" : rql));
         if (spec.Limit is { } n && spec.Dimensions.Count > 0)
@@ -438,6 +444,74 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         if (spec.Compare is not null) parts.Add(spec.Compare == "previous_year" ? "در مقایسه با سال قبل" : "در مقایسه با دورهٔ قبل");
         if (spec.Chart is { } chart) parts.Add("نمودار " + ChartAdvisor.Name(chart));
         return string.Join(" · ", parts);
+    }
+
+    /// <summary>One rule of a condition in Persian («نتیجه بررسی: تأیید شده», «مبلغ وام بیشتر از ۱ میلیارد ریال»); of a condition on
+    /// measures (<paramref name="spec"/>'s, the rule's field a measure key), the measure's label. Null for a field that is not there.</summary>
+    public static string? LeafText(DatasetDef ds, JsonObject leaf, IReadOnlyDictionary<string, string>? valueLabels = null, QuerySpec? spec = null)
+    {
+        var key = leaf.Str("field");
+        var f = ds.Field(key);
+        string label;
+        string? format = null, unit = null;
+        if (spec is not null && QueryCompiler.MeasureIndex(spec, key) is int j)
+        {
+            var m = spec.Measures[j];
+            var mf = ds.Field(m.Field);
+            label = QueryCompiler.MeasureLabel(ds, mf, m, spec: spec);
+            (format, unit) = m.IsFormula ? (m.Format ?? "decimal", null) : m.Window == "percent_of_total" ? ("percent", null) : (mf?.Format, mf?.Unit);
+            if (m.Agg is "count" or "count_distinct" && m.Window is null) (format, unit) = ("integer", null);
+            f = null;
+        }
+        else if (f is null) return null;
+        else label = f.Label;
+        var op = leaf.Str("op") ?? "eq";
+        string Val(JsonNode? v)
+        {
+            var s = v is null ? "" : ConditionEvaluator.Str(v);
+            if (f is null) return ConditionEvaluator.Num(v) is { } mv ? Fmt.Value((double)mv, format, unit) : PersianText.ToPersianDigits(s);
+            if (valueLabels?.TryGetValue(f.Key + "\u001f" + s, out var l) == true) return l;
+            if (f.OptionLabel(s) is { } ol) return ol;
+            if (f.Type == FieldType.Bool) return s == "true" ? "بله" : "خیر";
+            if (ConditionEvaluator.Num(v) is { } num && f.IsNumeric) return Fmt.Value((double)num, f.Format, f.Unit);
+            return PersianText.ToPersianDigits(s);
+        }
+        return op switch
+        {
+            "eq" => $"{label}: {Val(leaf["value"])}",
+            "in" => $"{label}: {string.Join(" یا ", (leaf["value"] as JsonArray ?? []).Select(Val))}",
+            "nin" => $"{label}: به‌جز {string.Join(" و ", (leaf["value"] as JsonArray ?? []).Select(Val))}",
+            "between" when leaf["value"] is JsonArray { Count: 2 } bw => $"{label} بین {Val(bw[0])} و {Val(bw[1])}",
+            "isMe" => $"{label}: من",
+            "inMyUnit" => $"{label}: واحد من",
+            "inMyUnitTree" => $"{label}: واحد من و زیرمجموعه",
+            "inMyGroups" => $"{label}: گروه‌های من",
+            "withinLastDays" => $"{label} در {PersianText.ToPersianDigits(ConditionEvaluator.Str(leaf["value"]))} روز اخیر",
+            "olderThanDays" => $"{label} قدیمی‌تر از {PersianText.ToPersianDigits(ConditionEvaluator.Str(leaf["value"]))} روز",
+            "empty" => $"{label}: خالی",
+            "notEmpty" => $"{label}: دارای مقدار",
+            _ => $"{label} {OpWords.GetValueOrDefault(op, op)} {Val(leaf["value"])}",
+        };
+    }
+
+    /// <summary>A condition in Persian: its rules joined by «و» (all of them) or «یا» (any of them), «نه …» for a negation.</summary>
+    public static string ConditionText(DatasetDef ds, JsonNode? cond, IReadOnlyDictionary<string, string>? valueLabels = null, QuerySpec? spec = null)
+    {
+        string? Go(JsonNode? c)
+        {
+            if (c is not JsonObject o) return null;
+            if (o["all"] is JsonArray all) return Join(all, " و ");
+            if (o["any"] is JsonArray any) return Join(any, " یا ");
+            if (o.ContainsKey("not")) return Go(o["not"]) is { } inner ? $"نه ({inner})" : null;
+            return o.ContainsKey("field") ? LeafText(ds, o, valueLabels, spec) : null;
+        }
+        string? Join(JsonArray items, string sep)
+        {
+            var parts = items.Select(x => x is JsonObject io && (io["all"] is JsonArray || io["any"] is JsonArray) && Go(x) is { } inner ? $"({inner})" : Go(x))
+                .OfType<string>().ToList();
+            return parts.Count == 0 ? null : string.Join(sep, parts);
+        }
+        return Go(cond) ?? "";
     }
 
     private static IEnumerable<JsonObject> Leaves(JsonNode? c)

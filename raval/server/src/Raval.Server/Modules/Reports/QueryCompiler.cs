@@ -34,6 +34,10 @@ public sealed class QuerySpec
     /// <summary>RQL text kept with the spec (the report builder's «جستجوی پیشرفته»): every run parses it for the person who
     /// runs it and ANDs it to the filters (its ORDER BY becomes the sort), inside the dataset's row scope.</summary>
     public string? Rql { get; set; }
+    /// <summary>A condition on the measures' values (the shared condition language, its fields the measure keys m0, m1 …): the
+    /// groups the report lists («شعبه‌هایی با بیش از ۱۰ درخواست»). It chooses rows as a limit does — grand totals, subtotals,
+    /// shares and running totals stay those of every group the spec reads.</summary>
+    public JsonNode? Having { get; set; }
 
     /// <summary>A list («فهرست»): no measures, a row per record or case the dataset reads under the same row scope, masks and
     /// hidden fields as any report, its dimensions the columns (up to <see cref="QueryCompiler.MaxColumns"/>, a list field's values
@@ -63,11 +67,29 @@ public sealed class DimensionSpec
     public string? Label { get; set; }
 }
 
+/// <summary>
+/// A measure: an aggregation of a field (or of the rows), optionally of the rows that meet its own <see cref="Filter"/> («تعداد
+/// وام‌های تأییدشده»), shown as it is or as its share of every group's total or its running total (<see cref="Window"/>); or a
+/// <see cref="Formula"/> over the report's other measures (<see cref="Agg"/> «formula»).
+/// </summary>
 public sealed class MeasureSpec
 {
     public string? Field { get; set; }
     public string Agg { get; set; } = "count";
     public string? Label { get; set; }
+    /// <summary>A condition (the shared condition language) the rows this measure aggregates meet, besides the report's filters:
+    /// <c>agg(…) filter (where …)</c>, under the same rules as filters (no masked or unfilterable field).</summary>
+    public JsonNode? Filter { get; set; }
+    /// <summary>Of a formula measure: arithmetic over the other measures (m0, m1 …), numbers, + - * / and parentheses
+    /// (<see cref="Reports.Formula"/>).</summary>
+    public string? Formula { get; set; }
+    /// <summary>percent_of_total (the group's share of the total of every group) | cumulative (the running total along the
+    /// report's time grouping); of a count or a sum.</summary>
+    public string? Window { get; set; }
+    /// <summary>How a formula's value reads: integer | decimal | percent (a ratio, 0..1) | currency.</summary>
+    public string? Format { get; set; }
+
+    [JsonIgnore] public bool IsFormula => Agg == Aggregations.Formula;
 }
 
 public sealed class TimeRangeSpec
@@ -96,6 +118,11 @@ public sealed class SortSpec
 public static class Aggregations
 {
     public static readonly string[] All = ["count", "count_distinct", "sum", "avg", "min", "max", "median", "p90"];
+    /// <summary>A formula measure's «aggregation» (<see cref="MeasureSpec.Formula"/>).</summary>
+    public const string Formula = "formula";
+    public static readonly string[] Windows = ["percent_of_total", "cumulative"];
+    /// <summary>How a formula's value may read.</summary>
+    public static readonly string[] FormulaFormats = ["integer", "decimal", "percent", "currency"];
 
     public static string Name(string agg) => agg switch
     {
@@ -120,6 +147,12 @@ public static class Aggregations
 
     /// <summary>Values of groups add up to the total (zero-filled gaps, «سایر» rows).</summary>
     public static bool Additive(string agg) => agg is "count" or "sum";
+
+    /// <summary>A measure column's values of groups add up to its total: a count or a sum as it is, or the shares of the total (they
+    /// add up to the whole); not a running total or a formula.</summary>
+    public static bool Additive(ResultColumn m) => m.Window is null ? Additive(m.Agg ?? "") : m.Window == "percent_of_total";
+
+    public static string WindowName(string window) => window switch { "percent_of_total" => "سهم از کل", "cumulative" => "تجمعی", _ => window };
 }
 
 // ------------------------------------------------------------------------------------------------ result columns
@@ -138,6 +171,8 @@ public sealed class ResultColumn
     public bool Masked { get; init; }
     /// <summary>A list's column of a list field: each row's values in one cell (an array, labelled together).</summary>
     public bool Multi { get; init; }
+    /// <summary>A measure shown as its share of the total or its running total (<see cref="MeasureSpec.Window"/>).</summary>
+    public string? Window { get; init; }
     [JsonIgnore] public FieldDef? Def { get; init; }
 }
 
@@ -201,6 +236,8 @@ public static class QueryCompiler
         return spec.Dimensions.Any(d => Secret(d.Field) && (!raw || d.Bucket is not null))
             || spec.Measures.Any(m => ds.Field(m.Field) is { } f && scope.Secret(f) && !(m.Agg == "count" && f.Type != FieldType.Bool))
             || FilterFields(spec.Filters).Any(Secret)
+            // a measure's own condition decides which rows it counts
+            || spec.Measures.Any(m => FilterFields(m.Filter).Any(Secret))
             || timeField is not null && scope.Secret(timeField)
             || spec.Sort.Any(s => SortPosition(spec, s.By) is int p && p <= spec.Dimensions.Count && Secret(spec.Dimensions[p - 1].Field));
     }
@@ -251,9 +288,33 @@ public static class QueryCompiler
         }
         // a list's row holds a list field's values in one cell; a group is one value of it
         if (!raw && multi > 1) e.Add("فقط یک فیلد چندمقداری را می‌توان بُعد کرد.");
-        foreach (var m in spec.Measures)
+        var formulas = new Dictionary<int, FormulaNode>();
+        for (var j = 0; j < spec.Measures.Count; j++)
         {
+            var m = spec.Measures[j];
+            var key = $"m{j}";
+            if (m.IsFormula)
+            {
+                // a formula reads other measures: a field, a condition or a share of its own would be theirs
+                if (!string.IsNullOrEmpty(m.Field) || !Condition.IsEmpty(m.Filter) || m.Window is not null)
+                    e.Add($"سنجهٔ فرمولی ({key}) فیلد، شرط یا نمایش سهم و تجمعی ندارد؛ آن‌ها را روی سنجه‌هایی بگذارید که فرمول به کار می‌برد.");
+                if (m.Format is not null && !Aggregations.FormulaFormats.Contains(m.Format)) e.Add($"قالب «{m.Format}» برای فرمول ({key}) شناخته نیست.");
+                try { formulas[j] = Formula.Parse(m.Formula); }
+                catch (FormulaException x) { e.Add($"فرمول {key}: {x.Message}"); }
+                continue;
+            }
+            if (!string.IsNullOrEmpty(m.Formula)) e.Add($"فرمول فقط برای سنجهٔ فرمولی است ({key}).");
             if (!Aggregations.All.Contains(m.Agg)) { e.Add($"تجمیع «{m.Agg}» شناخته نیست."); continue; }
+            if (m.Window is { } w)
+            {
+                if (!Aggregations.Windows.Contains(w)) e.Add($"نمایش «{w}» شناخته نیست.");
+                else if (m.Agg is not ("count" or "sum")) e.Add($"«{Aggregations.WindowName(w)}» فقط برای تعداد و مجموع است ({key}).");
+                else if (raw || spec.Dimensions.Count == 0) e.Add($"«{Aggregations.WindowName(w)}» به تفکیک نیاز دارد ({key}).");
+                else if (w == "cumulative" && !spec.Dimensions.Any(d => Buckets.IsContinuous(d.Bucket)))
+                    e.Add($"جمع تجمعی ({key}) به یک تفکیک زمانی پیوسته (روز، هفته، ماه، فصل یا سال) نیاز دارد.");
+            }
+            if (!Condition.IsEmpty(m.Filter))
+                foreach (var msg in ConditionErrors(ds, m.Filter, scope)) e.Add($"شرط سنجهٔ {key}: {msg}");
             if (string.IsNullOrEmpty(m.Field))
             {
                 if (m.Agg != "count") e.Add($"«{Aggregations.Name(m.Agg)}» به یک فیلد نیاز دارد.");
@@ -266,17 +327,28 @@ public static class QueryCompiler
                     ? $"«{f.Label}» محرمانه است؛ فقط شمارش آن ممکن است."
                     : $"«{Aggregations.Name(m.Agg)}» برای «{f.Label}» معنا ندارد.");
         }
-        if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
+        foreach (var (j, node) in formulas)
+            foreach (var i in Formula.Refs(node))
+            {
+                if (i == j) e.Add($"فرمول m{j} نمی‌تواند خودش را به کار ببرد.");
+                else if (i >= spec.Measures.Count) e.Add($"فرمول m{j} سنجهٔ m{i} را به کار برده که در گزارش نیست.");
+                else if (spec.Measures[i].Window is not null) e.Add($"فرمول m{j} نمی‌تواند سنجهٔ سهم از کل یا تجمعی (m{i}) را به کار ببرد.");
+                else if (!spec.Measures[i].IsFormula && MeasureFormat(ds.Field(spec.Measures[i].Field), spec.Measures[i].Agg) == "date")
+                    e.Add($"فرمول m{j} فقط سنجه‌های عددی را می‌پذیرد؛ m{i} یک تاریخ است.");
+            }
+        if (formulas.Count > 0 && FormulaCycle(spec, formulas) is int c) e.Add($"فرمول m{c} از راه فرمول‌های دیگر به خودش می‌رسد.");
+        if (!Condition.IsEmpty(spec.Filters)) e.AddRange(ConditionErrors(ds, spec.Filters, scope).Where(msg => !e.Contains(msg)));
+        if (!Condition.IsEmpty(spec.Having))
         {
-            foreach (var msg in Condition.Validate(spec.Filters, name =>
-                     name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal) || ds.Field(name) is not null))
-                e.Add(msg);
-            foreach (var name in FilterFields(spec.Filters))
-                if (ds.Field(name) is { } f && (Masked(f, scope) || !f.Filterable))
-                    e.Add(Masked(f, scope) ? $"فیلتر روی فیلد محرمانهٔ «{f.Label}» مجاز نیست." : $"«{f.Label}» قابل فیلتر نیست.");
-            foreach (var leaf in FilterLeaves(spec.Filters))
-                if (ds.Field(leaf.Str("field")) is { } f && OperatorError(f, leaf.Str("op") ?? "eq") is { } msg && !e.Contains(msg))
-                    e.Add(msg);
+            if (raw || spec.Dimensions.Count == 0) e.Add("شرط روی سنجه‌ها گروه‌های گزارشی با تفکیک را برمی‌گزیند؛ این گزارش تفکیکی ندارد.");
+            else
+            {
+                e.AddRange(Condition.Validate(spec.Having, name => name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal)
+                    || MeasureIndex(spec, name) is not null));
+                foreach (var leaf in FilterLeaves(spec.Having))
+                    if (leaf.Str("op") is { } op && !HavingOperators.Contains(op))
+                        e.Add($"در شرط سنجه‌ها «{op}» به کار نمی‌رود؛ مقایسه (برابر، بیشتر، کمتر، بین) یا خالی بودن را به کار ببرید.");
+            }
         }
         if (spec.TimeRange is { } tr)
         {
@@ -302,6 +374,60 @@ public static class QueryCompiler
             if (SortPosition(spec, s.By) is null) e.Add($"مرتب‌سازی بر اساس «{s.By}» ممکن نیست.");
         }
         return e;
+    }
+
+    /// <summary>What is wrong with a condition on the dataset's rows (the report's filters, a measure's own): an unknown field, a
+    /// masked or unfilterable one, an operator that cannot apply.</summary>
+    private static List<string> ConditionErrors(DatasetDef ds, JsonNode? cond, Scope scope)
+    {
+        var e = new List<string>();
+        foreach (var msg in Condition.Validate(cond, name =>
+                 name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal) || ds.Field(name) is not null))
+            e.Add(msg);
+        foreach (var name in FilterFields(cond))
+            if (ds.Field(name) is { } f && (Masked(f, scope) || !f.Filterable))
+                e.Add(Masked(f, scope) ? $"فیلتر روی فیلد محرمانهٔ «{f.Label}» مجاز نیست." : $"«{f.Label}» قابل فیلتر نیست.");
+        foreach (var leaf in FilterLeaves(cond))
+            if (ds.Field(leaf.Str("field")) is { } f && OperatorError(f, leaf.Str("op") ?? "eq") is { } msg && !e.Contains(msg))
+                e.Add(msg);
+        return e;
+    }
+
+    /// <summary>Operators of a condition on measures' values (<see cref="QuerySpec.Having"/>).</summary>
+    public static readonly string[] HavingOperators = ["eq", "ne", "gt", "gte", "lt", "lte", "between", "empty", "notEmpty"];
+
+    /// <summary>The index of a measure key («m1» → 1) of the spec, or null.</summary>
+    public static int? MeasureIndex(QuerySpec spec, string? key) =>
+        key is { Length: >= 2 } && key[0] == 'm' && int.TryParse(key.AsSpan(1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var i)
+        && i < spec.Measures.Count && key == $"m{i}" ? i : null;
+
+    /// <summary>A formula measure that reaches itself through other formulas, or null.</summary>
+    private static int? FormulaCycle(QuerySpec spec, IReadOnlyDictionary<int, FormulaNode> formulas)
+    {
+        var state = new Dictionary<int, int>(); // 1 visiting, 2 done
+        int? Visit(int j)
+        {
+            if (state.TryGetValue(j, out var st)) return st == 1 ? j : null;
+            state[j] = 1;
+            foreach (var i in Formula.Refs(formulas[j]))
+                if (i != j && formulas.ContainsKey(i) && Visit(i) is int c) return c;
+            state[j] = 2;
+            return null;
+        }
+        foreach (var j in formulas.Keys)
+            if (Visit(j) is int c) return c;
+        return null;
+    }
+
+    /// <summary>The formulas of a spec's formula measures (a validated spec's), by measure index.</summary>
+    public static Dictionary<int, FormulaNode> Formulas(QuerySpec spec)
+    {
+        var d = new Dictionary<int, FormulaNode>();
+        for (var j = 0; j < spec.Measures.Count; j++)
+            if (spec.Measures[j].IsFormula)
+                try { d[j] = Formula.Parse(spec.Measures[j].Formula); }
+                catch (FormulaException) { }
+        return d;
     }
 
     /// <summary>Every field name a condition refers to.</summary>
@@ -380,11 +506,24 @@ public static class QueryCompiler
     public static string DimensionLabel(FieldDef f, DimensionSpec d) =>
         d.Label ?? (d.Bucket is null ? f.Label : $"{f.Label} ({Buckets.Name(d.Bucket)})");
 
-    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m, bool masked = false)
+    /// <summary>A measure's label: its own, else what it aggregates («مجموع مبلغ وام»), of the rows its condition keeps («… (نتیجه
+    /// بررسی: تأیید شده)») and how it is shown («… (سهم از کل)»); a formula's, its measures' labels with its arithmetic (of
+    /// <paramref name="spec"/>'s measures).</summary>
+    public static string MeasureLabel(DatasetDef ds, FieldDef? f, MeasureSpec m, bool masked = false, QuerySpec? spec = null)
     {
         if (!string.IsNullOrWhiteSpace(m.Label)) return m.Label!;
-        if (f is null) return $"تعداد {ds.Noun}";
-        return m.Agg switch
+        if (m.IsFormula)
+        {
+            FormulaNode node;
+            try { node = Formula.Parse(m.Formula); }
+            catch (FormulaException) { return "فرمول"; }
+            // each measure it reads by its own label (a formula it reads by its key: no label is built from another formula)
+            string Name(int i) => spec is not null && i < spec.Measures.Count && spec.Measures[i] is { IsFormula: false } x
+                ? $"«{MeasureLabel(ds, ds.Field(x.Field), x)}»"
+                : spec?.Measures.ElementAtOrDefault(i)?.Label is { Length: > 0 } own ? $"«{own}»" : $"m{i}";
+            return Formula.Text(node, Name, pretty: true);
+        }
+        var label = f is null ? $"تعداد {ds.Noun}" : m.Agg switch
         {
             // a masked yes/no or multi-valued field is counted where it has a value, not where it says «yes»
             "count" when masked && f.Type is FieldType.Bool or FieldType.Multi => $"تعداد مقدارهای ثبت‌شدهٔ {f.Label}",
@@ -398,6 +537,10 @@ public static class QueryCompiler
             "p90" => $"صدک ۹۰ {f.Label}",
             _ => f.Label,
         };
+        if (!Condition.IsEmpty(m.Filter) && NlService.ConditionText(ds, m.Filter) is { Length: > 0 } cond)
+            label += $" ({(cond.Length > 80 ? cond[..80] + "…" : cond)})";
+        if (m.Window is { } w && Aggregations.Windows.Contains(w)) label += $" ({Aggregations.WindowName(w)})";
+        return label;
     }
 
     private static string MeasureFormat(FieldDef? f, string agg) => (f, agg) switch
@@ -410,24 +553,28 @@ public static class QueryCompiler
         _ => f.Format ?? "decimal",
     };
 
-    private static string MeasureSql(FieldDef? f, string agg, bool masked)
+    /// <summary>An aggregate of a field (or of the rows), of the rows that meet <paramref name="filter"/> too when given (a measure's own
+    /// condition, compiled SQL).</summary>
+    private static string MeasureSql(FieldDef? f, string agg, bool masked, string? filter = null)
     {
-        if (f is null) return "count(*)";
+        string Of(string? own) => own is null && filter is null ? ""
+            : $" filter (where {string.Join(" and ", new[] { own, filter is null ? null : $"({filter})" }.OfType<string>())})";
+        if (f is null) return $"count(*){Of(null)}";
         var x = f.Type == FieldType.Bool && agg is "sum" or "avg" ? $"({f.Sql})::int" : f.Sql;
         return agg switch
         {
             // counting a masked flag where it is «yes» would be its value, record by record: count where it is filled
-            "count" when f.Type == FieldType.Bool && masked => $"count({f.Sql})",
-            "count" when f.Type == FieldType.Bool => $"count(*) filter (where {f.Sql})",
-            "count" when f.Type == FieldType.Multi => $"count(*) filter (where cardinality({f.Sql}) > 0)",
-            "count" => $"count({x})",
-            "count_distinct" => $"count(distinct {x})",
-            "sum" => $"sum({x})",
-            "avg" => $"avg({x})",
-            "min" => $"min({x})",
-            "max" => $"max({x})",
-            "median" => $"percentile_cont(0.5) within group (order by ({x})::double precision)",
-            "p90" => $"percentile_cont(0.9) within group (order by ({x})::double precision)",
+            "count" when f.Type == FieldType.Bool && masked => $"count({f.Sql}){Of(null)}",
+            "count" when f.Type == FieldType.Bool => $"count(*){Of($"({f.Sql})")}",
+            "count" when f.Type == FieldType.Multi => $"count(*){Of($"(cardinality({f.Sql}) > 0)")}",
+            "count" => $"count({x}){Of(null)}",
+            "count_distinct" => $"count(distinct {x}){Of(null)}",
+            "sum" => $"sum({x}){Of(null)}",
+            "avg" => $"avg({x}){Of(null)}",
+            "min" => $"min({x}){Of(null)}",
+            "max" => $"max({x}){Of(null)}",
+            "median" => $"percentile_cont(0.5) within group (order by ({x})::double precision){Of(null)}",
+            "p90" => $"percentile_cont(0.9) within group (order by ({x})::double precision){Of(null)}",
             _ => throw new ArgumentException(agg),
         };
     }
@@ -460,6 +607,8 @@ public static class QueryCompiler
         List<int> ids = sets is { Count: 1 } ? [.. sets[0].Distinct().Order()] : [.. Enumerable.Range(0, spec.Dimensions.Count)];
         var bySets = sets is { Count: > 1 };
         var (where, timeField, readableOnly) = Where(ds, spec, scope, ctx, period, ps);
+        // the dimensions grouped by a continuous time bucket (a running total runs along them)
+        var alongTime = new List<int>();
 
         foreach (var i in ids)
         {
@@ -492,6 +641,7 @@ public static class QueryCompiler
             }
             // masking wins over a time bucket: a bucket of a masked date would be its value
             var bucket = shown is null ? d.Bucket : null;
+            if (Buckets.IsContinuous(bucket)) alongTime.Add(i);
             if (shown == "false") expr = mask;
             else if (shown is not null)
             {
@@ -511,17 +661,73 @@ public static class QueryCompiler
                 Multi = cell,
             });
         }
+        // each measure's aggregate — of the rows its own condition keeps (a filtered aggregate) —, a formula's over theirs
+        var formulas = Formulas(spec);
+        var aggregates = new string?[spec.Measures.Count];
+        string Aggregate(int j)
+        {
+            if (aggregates[j] is { } done) return done;
+            var m = spec.Measures[j];
+            if (formulas.TryGetValue(j, out var node)) return aggregates[j] = Formula.Sql(node, Aggregate, ps);
+            var f = ds.Field(m.Field);
+            string? own = null;
+            if (!Condition.IsEmpty(m.Filter))
+            {
+                var dp = new DynamicParameters();
+                // the same fields as the report's filters: never a masked or unfilterable one (validation refuses them; here they hold for no row)
+                var compiler = new ConditionSql(name => ds.Field(name) is { } x && x.Filterable && !Masked(x, scope) ? (x.Sql, x.Kind) : null, ctx, dp, $"qm{j}_");
+                own = compiler.Compile(m.Filter);
+                ps.Merge(dp);
+            }
+            return aggregates[j] = MeasureSql(f, m.Agg, f is not null && Masked(f, scope), own);
+        }
+        // a share or a running total is over the groups of one set (a query by grouping sets has several): a running total along
+        // the time groupings, apart for each value of the others (and their masks)
+        string Over(bool running)
+        {
+            var partition = new List<string>();
+            if (bySets) partition.Add($"grouping({string.Join(", ", exprs)})");
+            var order = new List<string>();
+            if (running)
+                foreach (var i in ids)
+                {
+                    var k = ids.IndexOf(i);
+                    if (alongTime.Contains(i)) { order.Add($"{exprs[k]} asc"); continue; }
+                    partition.Add(exprs[k]);
+                    partition.AddRange(masks.Where(x => x.Dim == i).Select(x => x.Sql));
+                }
+            var parts = new List<string>();
+            if (partition.Count > 0) parts.Add("partition by " + string.Join(", ", partition));
+            if (order.Count > 0) parts.Add("order by " + string.Join(", ", order));
+            return string.Join(" ", parts);
+        }
         for (var j = 0; j < spec.Measures.Count; j++)
         {
             var m = spec.Measures[j];
-            var f = ds.Field(m.Field);
+            var f = m.IsFormula ? null : ds.Field(m.Field);
             var masked = f is not null && Masked(f, scope);
-            select.Add($"{MeasureSql(f, m.Agg, masked)} as m{j}");
-            var format = MeasureFormat(f, m.Agg);
+            // a ratio's digits stop at ten places (a decimal reads at most 28: a small share of a large total has more)
+            var expr = m.Window switch
+            {
+                // the group's part of every group's total (none when the total is zero)
+                "percent_of_total" => $"round(({Aggregate(j)})::numeric / nullif(sum(({Aggregate(j)})::numeric) over ({Over(false)}), 0), 10)",
+                "cumulative" => $"sum(({Aggregate(j)})::numeric) over ({Over(true)})",
+                _ when m.IsFormula => $"round({Aggregate(j)}, 10)",
+                _ => Aggregate(j),
+            };
+            select.Add($"{expr} as m{j}");
+            var format = m.IsFormula ? m.Format ?? "decimal" : m.Window == "percent_of_total" ? "percent" : MeasureFormat(f, m.Agg);
+            // an amount a formula works out is in the currency of the amounts it reads
+            var unit = m.IsFormula
+                ? format == "currency" && formulas.TryGetValue(j, out var node)
+                    ? Formula.Refs(node).Where(i => i < spec.Measures.Count && !spec.Measures[i].IsFormula).Select(i => ds.Field(spec.Measures[i].Field))
+                        .FirstOrDefault(x => x?.Format == "currency")?.Unit
+                    : null
+                : m.Window == "percent_of_total" || m.Agg is "count" or "count_distinct" || f?.Type == FieldType.Bool ? null : f?.Unit;
             cols.Add(new ResultColumn
             {
-                Key = $"m{j}", Label = MeasureLabel(ds, f, m, masked), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
-                Format = format, Unit = m.Agg is "count" or "count_distinct" || f?.Type == FieldType.Bool ? null : f?.Unit, Def = f,
+                Key = $"m{j}", Label = MeasureLabel(ds, f, m, masked, spec), Role = "measure", Type = format == "date" ? "date" : "number", Field = f?.Key, Agg = m.Agg,
+                Format = format, Unit = unit, Def = f, Window = m.Window,
             });
         }
 
@@ -557,6 +763,16 @@ public static class QueryCompiler
             sql.Append(" group by ").Append(bySets
                 ? "grouping sets (" + string.Join(", ", sets!.Select(set => "(" + string.Join(", ", Positions(set)) + ")")) + ")"
                 : string.Join(", ", Positions(ids)));
+        }
+        if (!raw && sets is null && !Condition.IsEmpty(spec.Having))
+        {
+            // the groups the report lists: those whose measures meet the condition, chosen after every group's shares and running
+            // totals are known (the query's own columns, m0 …, by name)
+            var dp = new DynamicParameters();
+            var having = new ConditionSql(name => MeasureIndex(spec, name) is int j ? ($"h.m{j}", cols[ids.Count + j].Type == "date" ? FieldKind.Date : FieldKind.Number) : null,
+                ctx, dp, "qh").Compile(spec.Having);
+            ps.Merge(dp);
+            sql.Insert(0, "select * from (").Append(") h where ").Append(having);
         }
 
         var limit = sets is not null ? (ids.Count == 0 ? 1 : maxRows)

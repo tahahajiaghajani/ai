@@ -292,7 +292,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   measure, select options → labels). Every dataset defines its **row security** (forms: `AccessService.Rows` +
   row filters + item ACLs; processes: monitor permission or participation) and masks sensitive fields.
 - **Query spec** (JSON): `{dataset, dimensions:[{field, bucket?: day|week|jalali_month|jalali_quarter|jalali_year|hour}],
-  measures:[{field?, agg: count|count_distinct|sum|avg|min|max|median|p90}], filters: Condition,
+  measures:[{field?, agg: count|count_distinct|sum|avg|min|max|median|p90|formula, filter?, window?, formula?,
+  format?}], filters: Condition, having?: Condition on m0…,
   timeRange?: {field, last?: n days | jalaliYear | thisMonth…}, sort, limit, compare?: previous_period}` compiled
   to parameterised SQL (never string-concatenated values; identifiers only from the catalogue), with statement
   timeout and row cap; results cached briefly per (spec, ACL set).
@@ -309,6 +310,27 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   else as text). The catalogue gives each dataset its `listFields`, the columns a list starts with. NL:
   «فهرست/لیست/ریز/جزئیات/اسامی» ask for a list unless the question asks for figures («تعداد/مجموع/…», «به تفکیک …»,
   «۵ شعبه برتر» is a ranking); «۱۰ وام …» keeps ten rows.
+- **Calculated measures:** a measure may count or aggregate only the rows its own `filter` keeps (a condition in the
+  shared language: `agg(…) filter (where …)`, under the report's rules — no masked or unfilterable field, the row scope
+  as always), be shown as its group's share of every group's total (`window: percent_of_total`) or as a running total
+  along the report's continuous time grouping, apart for each value of the other groupings (`window: cumulative`),
+  both of a count or a sum; or be a **formula** (`agg: formula`, `formula: "m1 / m0"`, `format: integer|decimal|
+  percent|currency`) over the report's other measures — `m0`, `m1` …, numbers, + - * / (× ÷), parentheses —, parsed
+  into a tree (`Formula.cs`, mirrored by web `formula.ts`) and never spliced as SQL text: each measure is its own
+  aggregate expression, each number a parameter, a division by zero no value. A formula reads no share or running
+  total and no date, and no measure reaches itself; a masked field is still only counted. `having` is a condition on
+  the measures' values (fields `m0` …, comparisons, «بین» and empty only): it chooses the groups listed as a limit
+  does — totals, subtotals, shares and running totals stay those of every group the spec reads. Filled-in gaps,
+  «سایر», comparisons and subtotals keep to them (a running total carries over an empty month, a formula is
+  worked out over the filled row, «سایر» only for measures whose groups add up). A value too long for a decimal (a
+  formula's) answers 422. NL: «نرخ/درصد X» (X a condition the question names: the rate of approvals, of overdue
+  cases) is a percent formula of two counts, the first counting what X keeps (a yes/no field: its average);
+  «سهم/درصد هر …» with nothing to rate is each group's share of the total; «تجمعی» a running total along time (by
+  month unless a bucket is named); «انباشته» (not «تجمعی») is a stacked chart. Builder: each measure's key, «شرط»
+  (its own condition), «نمایش» (مقدار/سهم از کل/تجمعی), «فرمول» with its format, «شرط روی سنجه‌ها» (a percentage
+  entered in percent); a measure a formula reads cannot be removed, one before it renumbers the formula, sort and
+  conditions. A saved report's goals and series follow its measures (`Visuals.Moves`): a measure by what it
+  aggregates, its condition and display; a formula by what it works out.
 - **NL → report:** Persian question → spec via LLM constrained by a JSON schema built from the catalogue
   (dataset/field enums), validated, executed; **rule-based Persian fallback** without AI (dataset/field
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
@@ -404,7 +426,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
 - **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, figures or a list of rows — «فهرست ردیف‌ها»: columns, their order, sorts and how many rows —, dimensions,
-  measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
+  measures with their own conditions, shares, running totals and formulas, a condition on measures, filters, chart
+  type), save; dashboards and infographic pages; «تحلیل فرایند»
   page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).
 
 ## 6. Identity, administration & notifications — owner: admin

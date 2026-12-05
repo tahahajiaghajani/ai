@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Raval.Core.Conditions;
 using Raval.Core.Persian;
 
 namespace Raval.Modules.Reports;
@@ -84,7 +85,7 @@ public static partial class NlParser
 
     // ------------------------------------------------------------------------------------------ vocabulary
     /// <summary>Restricted: the name of a sensitive field the person may not see (recognised only to say so).</summary>
-    internal enum K { Dataset, Field, Option, Agg, People, Distinct, Share, DimMarker, Which, Bucket, Trend, Time, TopDesc, TopAsc, SortDesc, SortAsc, Chart, Compare, Me, MyUnit, Negation, Comparator, Number, Currency, Restricted, List }
+    internal enum K { Dataset, Field, Option, Agg, People, Distinct, Share, DimMarker, Which, Bucket, Trend, Time, TopDesc, TopAsc, SortDesc, SortAsc, Chart, Compare, Me, MyUnit, Negation, Comparator, Number, Currency, Restricted, List, Cumulative }
 
     internal sealed record Phrase(string[] Stems, K Kind, object? Payload, int Priority = 0);
     internal sealed record Hit(int Start, int Len, K Kind, object? Payload, int Priority)
@@ -118,7 +119,13 @@ public static partial class NlParser
         v.AddRange(P(K.Agg, new AggWord("count_distinct", null), 1, "تعداد یکتا", "تعداد متمایز", "تعداد غیر تکراری"));
         v.AddRange(P(K.People, null, 1, "چند نفر", "تعداد افراد", "تعداد نفرات", "چه کسانی", "تعداد اشخاص", "چند کاربر"));
         v.AddRange(P(K.Distinct, null, 0, "مختلف", "متفاوت", "یکتا", "متمایز", "غیر تکراری"));
-        v.AddRange(P(K.Share, null, 0, "درصد", "سهم", "نسبت", "توزیع", "٪"));
+        // «درصد/نرخ X»: the rate of a condition among the rows (or each group's share of the total); «سهم»: the share
+        v.AddRange(P(K.Share, null, 0, "نسبت", "توزیع"));
+        v.AddRange(P(K.Share, "percent", 0, "درصد", "٪"));
+        v.AddRange(P(K.Share, "share", 0, "سهم"));
+        v.AddRange(P(K.Share, "rate", 0, "نرخ"));
+        // a running total along time («تعداد تجمعی وام‌ها به تفکیک ماه»)
+        v.AddRange(P(K.Cumulative, null, 1, "تجمعی", "تجمیعی", "به صورت تجمعی", "به شکل تجمعی"));
         v.AddRange(P(K.DimMarker, null, 0, "به تفکیک", "تفکیک", "بر اساس", "براساس", "بر حسب", "برحسب", "به ازای", "به ازای هر", "هر", "در هر",
             "برای هر", "گروه بندی", "گروه بندی بر اساس", "دسته بندی", "دسته بندی بر اساس", "per", "by", "به تفکیک هر", "تفکیک شده بر اساس"));
         v.AddRange(P(K.Which, null, 0, "کدام", "کدام یک", "کدامیک", "کدوم"));
@@ -158,7 +165,7 @@ public static partial class NlParser
         C("donut", "دونات", "حلقه ای", "حلقوی", "دوناتی");
         C("bar", "میله ای", "ستونی", "میله", "ستون", "نمودار ستونی", "نمودار میله ای", "باری");
         C("hbar", "میله ای افقی", "ستونی افقی", "افقی", "نمودار افقی");
-        C("stacked", "انباشته", "پشته ای", "روی هم", "ستونی انباشته", "تجمعی");
+        C("stacked", "انباشته", "پشته ای", "روی هم", "ستونی انباشته");
         C("line", "خطی", "نمودار خطی", "خط");
         C("area", "سطحی", "ناحیه ای", "مساحتی");
         C("scatter", "پراکندگی", "نقطه ای", "پراکنش", "نمودار پراکندگی");
@@ -567,7 +574,13 @@ public static partial class NlParser
         public bool PersonQuestion;
         public FieldDef? TimeField;
         public string? Bucket;
-        public bool Trend, Share, Ranking, Me, MyUnit;
+        public bool Trend, Share, Ranking, Me, MyUnit, Cumulative;
+        /// <summary>«درصد» (percent), «سهم» (share), «نرخ» (rate): the first such word and where it ends.</summary>
+        public string? ShareWord;
+        public int ShareAt = -1;
+        /// <summary>The conditions on options and yes/no fields the question names (their filters, where each begins): «نرخ/درصد X»
+        /// reads one as what is rated.</summary>
+        public readonly List<(JsonObject Filter, int At)> Flags = [];
         /// <summary>A list is asked for («فهرست», «لیست»); with a figure (<see cref="Totalled"/>) or a grouping (<see cref="Grouped"/>) asked
         /// for too, it is a table of those instead.</summary>
         public bool List, Totalled, Grouped;
@@ -616,9 +629,9 @@ public static partial class NlParser
             if (f.Type == FieldType.Multi && b.Dimensions.Any(d => ds.Field(d.Field)?.Type == FieldType.Multi)) return;
             b.Dimensions.Add(new DimensionSpec { Field = f.Key });
         }
-        void AddFilter(FieldDef f, string op, JsonNode? value)
+        JsonObject? AddFilter(FieldDef f, string op, JsonNode? value)
         {
-            if (!f.Filterable || QueryCompiler.Masked(f, scope)) return;
+            if (!f.Filterable || QueryCompiler.Masked(f, scope)) return null;
             var existing = b.Filters.FirstOrDefault(x => x.Str("field") == f.Key && x.Str("op") is "eq" or "in" && op is "eq");
             if (existing is not null)
             {
@@ -626,7 +639,7 @@ public static partial class NlParser
                 vals.Add(value?.DeepClone());
                 existing["op"] = "in";
                 existing["value"] = vals;
-                return;
+                return existing;
             }
             var ne = b.Filters.FirstOrDefault(x => x.Str("field") == f.Key && x.Str("op") is "ne" or "nin" && op is "ne");
             if (ne is not null)
@@ -635,9 +648,15 @@ public static partial class NlParser
                 vals.Add(value?.DeepClone());
                 ne["op"] = "nin";
                 ne["value"] = vals;
-                return;
+                return ne;
             }
-            b.Filters.Add(new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value });
+            var added = new JsonObject { ["field"] = f.Key, ["op"] = op, ["value"] = value };
+            b.Filters.Add(added);
+            return added;
+        }
+        void Flag(JsonObject? filter, int at)
+        {
+            if (filter is not null && b.Flags.All(x => x.Filter != filter)) b.Flags.Add((filter, at));
         }
         decimal Currency(int numberEnd, FieldDef? f)
         {
@@ -704,7 +723,11 @@ public static partial class NlParser
                         b.Candidates.Remove(lastField);
                     }
                     break;
-                case K.Share: b.Share = b.Grouped = true; break;
+                case K.Share:
+                    b.Share = b.Grouped = true;
+                    if (h.Payload is string word && b.ShareWord is null) (b.ShareWord, b.ShareAt) = (word, h.End);
+                    break;
+                case K.Cumulative: b.Cumulative = b.Grouped = true; break;
                 case K.DimMarker: pendingDimEnd = h.End; b.Grouped = true; break;
                 case K.Which: pendingDimEnd = h.End; b.Ranking = b.Grouped = true; if (h.Payload is "person") b.PersonQuestion = true; break;
                 case K.Bucket:
@@ -833,7 +856,7 @@ public static partial class NlParser
                     if (h.Start - pendingDimEnd <= 2) { AddDim(f); pendingDimEnd = -10; chainEnd = h.End; break; }
                     if (chainEnd >= 0 && h.Start == chainEnd + 1 && toks[chainEnd].Stem == "و" && (f.Dimension || f.IsTime)) { AddDim(f); chainEnd = h.End; break; }
                     if (next?.Kind is K.Comparator or K.Number && Near(next, 1) && f.IsNumeric) break;
-                    if (f.Type == FieldType.Bool) { AddFilter(f, "eq", !negated); break; }
+                    if (f.Type == FieldType.Bool) { Flag(AddFilter(f, "eq", !negated), h.Start); break; }
                     if (f.IsTime) { b.TimeField ??= f; break; }
                     if (f.IsNumeric) { b.Candidates.Add(f); break; }
                     if (next?.Kind == K.Option && Near(next) && ((OptionHit)next.Payload!).Field.Key == f.Key) break; // «وضعیت تأیید شده»
@@ -856,9 +879,14 @@ public static partial class NlParser
                     var negated = h.Start - negEnd <= 1;
                     result.ValueLabels[o.Field.Key + "\u001f" + o.Value] = o.Label;
                     JsonNode? value = o.Field.Type == FieldType.Bool ? JsonValue.Create(o.Value == "true") : JsonValue.Create(o.Value);
-                    if (o.Field.Type == FieldType.Bool) AddFilter(o.Field, "eq", negated ? !(o.Value == "true") : o.Value == "true");
-                    else if (o.Field.Type == FieldType.Multi) b.Filters.Add(new JsonObject { ["field"] = o.Field.Key, ["op"] = negated ? "ncontains" : "contains", ["value"] = o.Value });
-                    else AddFilter(o.Field, negated ? "ne" : "eq", value);
+                    if (o.Field.Type == FieldType.Bool) Flag(AddFilter(o.Field, "eq", negated ? !(o.Value == "true") : o.Value == "true"), h.Start);
+                    else if (o.Field.Type == FieldType.Multi)
+                    {
+                        var contains = new JsonObject { ["field"] = o.Field.Key, ["op"] = negated ? "ncontains" : "contains", ["value"] = o.Value };
+                        b.Filters.Add(contains);
+                        Flag(contains, h.Start);
+                    }
+                    else Flag(AddFilter(o.Field, negated ? "ne" : "eq", value), h.Start);
                     b.Candidates.Remove(o.Field);
                     break;
                 }
@@ -888,20 +916,34 @@ public static partial class NlParser
         // «فهرست تعداد … به تفکیک …»: a table of the figures
         if (b.List) b.Chart ??= "table";
 
-        if (b.Share && b.Dimensions.Count == 0 && b.Candidates.All(c => !c.Dimension || c.HighCardinality) && b.Measures.All(m => m.Agg == "count" && m.Field is null))
+        // «درصد کارهای معوق», «نرخ تأیید وام‌ها به تفکیک شعبه»: the rate of the condition the question names among the rows — of a
+        // yes/no field its average, else the rows that meet it over all of them (a formula over two counts, never a count of them)
+        var rated = false;
+        if (b.ShareWord is "percent" or "rate" && b.Measures.All(m => m.Agg == "count" && m.Field is null && Condition.IsEmpty(m.Filter)))
         {
-            // «درصد کارهای معوق» = the rate of a yes/no field, not a count
-            var flag = b.Filters.FirstOrDefault(x => ds.Field(x.Str("field"))?.Type == FieldType.Bool && x.Str("op") == "eq");
-            if (flag is not null && ds.Field(flag.Str("field")) is { } bf)
+            var live = b.Flags.Where(x => b.Filters.Contains(x.Filter)).ToList();
+            // the condition right after the word («نرخ تأیید وام‌های مسکن»), else the last one after it — the ones before it say which
+            // rows («درصد کارهای انجام شده به موقع») —, else the last one before the word («کارهای معوق چند درصدند»)
+            var rate = live.FirstOrDefault(x => x.At == b.ShareAt).Filter
+                ?? live.Where(x => x.At > b.ShareAt).OrderByDescending(x => x.At).Select(x => x.Filter).FirstOrDefault()
+                ?? live.Where(x => x.At < b.ShareAt).OrderByDescending(x => x.At).Select(x => x.Filter).FirstOrDefault();
+            if (rate is not null && ds.Field(rate.Str("field")) is { } rf)
             {
-                var positive = flag["value"] is JsonValue fv && fv.TryGetValue<bool>(out var bv) && bv;
-                var complement = !positive && NegatedRate.TryGetValue(bf.Key, out var ck) ? ds.Field(ck) : null;
-                if (positive || complement is not null)
+                var eq = rate.Str("op") == "eq" && rf.Type == FieldType.Bool;
+                var positive = eq && rate["value"] is JsonValue fv && fv.TryGetValue<bool>(out var bv) && bv;
+                var complement = eq && !positive && NegatedRate.TryGetValue(rf.Key, out var ck) ? ds.Field(ck) : null;
+                b.Filters.Remove(rate);
+                b.Measures.Clear();
+                if (positive) AddMeasure("avg", rf);
+                else if (complement is not null) AddMeasure("avg", complement);
+                else
                 {
-                    b.Filters.Remove(flag);
-                    b.Measures.Clear();
-                    if (complement is not null) AddMeasure("avg", complement); else AddMeasure("avg", bf);
+                    var what = RateSubject(ds, rf, rate, result.ValueLabels);
+                    b.Measures.Add(new MeasureSpec { Agg = Aggregations.Formula, Formula = "m1 / m2", Format = "percent", Label = $"{(b.ShareWord == "rate" ? "نرخ" : "درصد")} {what}" });
+                    b.Measures.Add(new MeasureSpec { Agg = "count", Filter = new JsonObject { ["all"] = new JsonArray(rate) } });
+                    b.Measures.Add(new MeasureSpec { Agg = "count" });
                 }
+                rated = true;
             }
         }
         if (b.Measures.Count == 0)
@@ -933,11 +975,20 @@ public static partial class NlParser
 
         var timeField = b.TimeField ?? ds.Field(ds.DefaultTime);
         if (b.Trend && b.Bucket is null) b.Bucket = AutoBucket(b.Time);
+        // a running total runs along a continuous time grouping (by the period's size unless the question names one)
+        var cumulative = b.Cumulative && !rated && timeField is not null && b.Measures.Any(m => m.Agg is "count" or "sum" && !m.IsFormula);
+        if (cumulative && b.Bucket is null) b.Bucket = AutoBucket(b.Time);
+        cumulative &= Buckets.IsContinuous(b.Bucket);
         if (b.Bucket is not null && timeField is not null)
             b.Dimensions.Insert(0, new DimensionSpec { Field = timeField.Key, Bucket = b.Bucket });
         if (b.Dimensions.Count > QueryCompiler.MaxDimensions) b.Dimensions.RemoveRange(QueryCompiler.MaxDimensions, b.Dimensions.Count - QueryCompiler.MaxDimensions);
 
-        var spec = new QuerySpec { Dataset = ds.Key, Measures = b.Measures, Dimensions = b.Dimensions, Chart = b.Chart ?? (b.Trend && b.Dimensions.Count > 0 ? "line" : null) };
+        var spec = new QuerySpec { Dataset = ds.Key, Measures = b.Measures, Dimensions = b.Dimensions, Chart = b.Chart ?? ((b.Trend || cumulative) && b.Dimensions.Count > 0 ? "line" : null) };
+        if (cumulative)
+            foreach (var m in spec.Measures.Where(m => m.Agg is "count" or "sum" && !m.IsFormula)) m.Window = "cumulative";
+        // «سهم/درصد … به تفکیک …» with no condition of its own to rate: each group's share of the total
+        else if (!rated && b.ShareWord is "share" or "percent" && spec.Dimensions.Count > 0 && spec.Measures is [{ Agg: "count" or "sum", IsFormula: false } only])
+            only.Window = "percent_of_total";
         if (b.Filters.Count > 0) spec.Filters = new JsonObject { ["all"] = new JsonArray(b.Filters.Select(x => (JsonNode)x).ToArray()) };
         if (b.Time is not null && timeField is not null)
         {
@@ -1024,6 +1075,16 @@ public static partial class NlParser
 
     /// <summary>Sum for amounts and counts, average for durations, rates and other measures.</summary>
     public static string DefaultAgg(FieldDef f) => f.Format is "currency" or "mb" || f.Key is "tokens" or "tokensIn" or "tokensOut" ? "sum" : "avg";
+
+    /// <summary>What a rate is of: «تأیید شده», «معوق», «نتیجه بررسی: …» (in guillemets).</summary>
+    private static string RateSubject(DatasetDef ds, FieldDef f, JsonObject leaf, IReadOnlyDictionary<string, string> valueLabels)
+    {
+        var op = leaf.Str("op");
+        if (f.Type == FieldType.Bool && op == "eq") return leaf["value"] is JsonValue v && v.TryGetValue<bool>(out var yes) && !yes ? $"«نه {f.Label}»" : $"«{f.Label}»";
+        if (op is "eq" or "contains" && leaf["value"] is JsonValue one && ConditionEvaluator.Str(one) is { } value)
+            return $"«{(valueLabels.TryGetValue(f.Key + "\u001f" + value, out var l) ? l : f.OptionLabel(value) ?? value)}»";
+        return $"«{NlService.LeafText(ds, leaf, valueLabels) ?? f.Label}»";
+    }
 
     private static string AutoBucket(TimeRangeSpec? tr)
     {

@@ -57,10 +57,25 @@ export interface TimeRange {
   jalaliQuarter?: number | null;
 }
 
+/** A measure: an aggregation of a field (or of the rows), of the rows its own `filter` keeps too, shown as it is or as its share of
+ * the total (`window: "percent_of_total"`) or its running total along time (`"cumulative"`); or (`agg: "formula"`) arithmetic over
+ * the report's other measures (`formula`: m0, m1 …, numbers, + - * / and parentheses; never SQL text), read as `format`. */
+export interface MeasureSpec {
+  field?: string | null;
+  agg: string;
+  label?: string | null;
+  /** a condition (the shared condition language) on the rows it aggregates */
+  filter?: any;
+  formula?: string | null;
+  window?: "percent_of_total" | "cumulative" | null;
+  /** a formula's: integer | decimal | percent (a ratio, 0..1) | currency */
+  format?: string | null;
+}
+
 export interface QuerySpec {
   dataset: string;
   dimensions: { field: string; bucket?: string | null; label?: string | null }[];
-  measures: { field?: string | null; agg: string; label?: string | null }[];
+  measures: MeasureSpec[];
   filters?: any;
   timeRange?: TimeRange | null;
   sort?: { by: string; dir: "asc" | "desc" }[];
@@ -70,6 +85,9 @@ export interface QuerySpec {
   chart?: string | null;
   /** RQL text kept with the report: parsed on every run for whoever runs it and AND-ed to the filters */
   rql?: string | null;
+  /** a condition on the measures' values (its fields the measure keys m0, m1 …): the groups the report lists — totals, shares
+   * and running totals stay those of every group */
+  having?: any;
 }
 
 export interface ResultColumn {
@@ -85,6 +103,8 @@ export interface ResultColumn {
   masked: boolean;
   /** a list's column of a list field: each row's values in one cell (an array; its label holds them all) */
   multi?: boolean;
+  /** a measure shown as its share of the total or its running total */
+  window?: string | null;
 }
 
 export type Row = Record<string, any>;

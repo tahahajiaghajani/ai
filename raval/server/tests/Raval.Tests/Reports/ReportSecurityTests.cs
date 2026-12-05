@@ -286,6 +286,75 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(2, (await fx.Run(S.Manager, listing)).Rows.Count);
     }
 
+    [DbFact]
+    public async Task CalculatedMeasuresAreOfTheRowsAndFieldsTheirReaderHas()
+    {
+        // the Tehran reader reads Tehran's loans but the one shared item-level: every rate, share and running total is of those —
+        // and a measure's own condition narrows its rows, never widens them past the reader's
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "loanType" }],
+            Measures =
+            [
+                new() { Agg = "count", Filter = JsonNode.Parse("""{"field":"decision","op":"eq","value":"approved"}""") },
+                new() { Agg = "count" },
+                new() { Agg = Aggregations.Formula, Formula = "m0 / m1", Format = "percent" },
+                new() { Agg = "count", Window = "percent_of_total" },
+                new() { Agg = "count", Filter = JsonNode.Parse("""{"any":[{"field":"branch","op":"eq","value":"isfahan"},{"field":"branch","op":"ne","value":"tehran"}]}""") },
+            ],
+        };
+        Fresh();
+        var r = await fx.Run(S.TehranReader, spec);
+        var seen = S.Records.Where(x => x.Branch == "tehran" && !x.Shared).ToList();
+        Assert.Equal(seen.Select(x => x.LoanType).Distinct().Count(), r.Rows.Count);
+        foreach (var g in seen.GroupBy(x => x.LoanType))
+        {
+            var row = r.Rows.Single(x => x["d0"]!.ToString() == g.Key);
+            decimal approved = g.Count(x => x.Status == "approved"), all = g.Count();
+            Assert.Equal((approved, all, Math.Round(approved / all, 6), Math.Round(all / seen.Count, 6), 0m),
+                (N(row["m0"]), N(row["m1"]), N(row["m2"]), N(row["m3"]), N(row["m4"])));
+        }
+        Assert.Equal((seen.Count, 1m), (N(r.Totals!["m1"]), N(r.Totals["m3"])));
+        // a running total of theirs, month by month
+        var running = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "createdAt", Bucket = "jalali_month" }], Measures = [new() { Agg = "count", Window = "cumulative" }],
+        };
+        var months = await fx.Run(S.TehranReader, running);
+        Assert.Equal(seen.Count, N(months.Rows.Where(x => x["d0"] is not null).Last()["m0"]));
+
+        // a field hidden from a person is in no measure's condition or formula of theirs; others use it as usual
+        var schema = JsonNode.Parse($$$"""
+            {"components":[
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"tehran","label":"تهران"},{"value":"isfahan","label":"اصفهان"}]},
+              {"type":"currency","key":"bonus","label":"پاداش","access":{"hiddenFor":[{"type":"user","id":"{{{S.Clerk1}}}"}]}}
+            ]}
+            """)!.AsObject();
+        var read = BuiltinLevels.ReadLevel.Id;
+        var (form, _) = await NewForm("rpt-bonus", schema, null, (S.Clerk1, read, null), (S.Clerk2, read, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["branch"] = "tehran", ["bonus"] = 30_000_000 }, "P-1");
+        await Record(form, S.Manager, S.UnitIsfahan, new JsonObject { ["branch"] = "isfahan", ["bonus"] = 10_000_000 }, "P-2");
+        await Record(form, S.Manager, S.UnitIsfahan, new JsonObject { ["branch"] = "isfahan" }, "P-3");
+        var dataset = FormDatasets.KeyOf("rpt-bonus");
+        Fresh();
+        var byBonus = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "count", Filter = JsonNode.Parse("""{"field":"bonus","op":"gt","value":20000000}""") }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m1" }],
+        };
+        var ofBonus = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "sum", Field = "bonus" }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m1" }],
+        };
+        foreach (var hidden in new[] { byBonus, ofBonus })
+            Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, hidden))).Status);
+        var clerk2 = await fx.Run(S.Clerk2, byBonus);
+        Assert.Equal((1m, 1m), (N(clerk2.Rows.Single(x => x["d0"]!.ToString() == "tehran")["m2"]), N(clerk2.Totals!["m0"])));
+        Assert.Equal(0m, N(clerk2.Rows.Single(x => x["d0"]!.ToString() == "isfahan")["m2"]));
+        Assert.Equal(Math.Round(40_000_000m / 3, 6), N((await fx.Run(S.Clerk2, ofBonus)).Totals!["m2"]));
+    }
+
     private static string Grades(string protect) => $$"""
         {"components":[
           {"type":"text","key":"fullName","label":"نام"},

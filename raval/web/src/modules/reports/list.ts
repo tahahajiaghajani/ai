@@ -23,11 +23,13 @@ export function defaultColumns(ds: DatasetInfo): string[] {
 }
 
 /** The same rows as a list: the spec's dataset, filters, period and RQL; its groupings by a field as the columns (else the
- * dataset's own); nothing of figures (comparison, «سایر», chart). */
+ * dataset's own); nothing of figures (comparison, «سایر», chart, a condition on measures). */
 export function toList(spec: QuerySpec, ds: DatasetInfo | undefined): QuerySpec {
   const own = spec.dimensions.filter((d) => !d.bucket).map((d) => d.field);
   const columns = own.length ? own : ds ? defaultColumns(ds) : [];
-  return { ...spec, measures: [], dimensions: columns.map((field) => ({ field })), sort: [], compare: null, others: false, chart: null };
+  // a condition on measures goes with them
+  const { having: _having, ...rest } = spec;
+  return { ...rest, measures: [], dimensions: columns.map((field) => ({ field })), sort: [], compare: null, others: false, chart: null };
 }
 
 /** The same rows counted: by the first column that groups (none when no column does). */

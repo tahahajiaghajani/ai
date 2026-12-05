@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Card, Col, Divider, InputNumber, Row, Segmented, Select, Space, Switch, Typography } from "antd";
-import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, PlayCircleOutlined, PlusOutlined } from "@ant-design/icons";
+import { Button, Card, Col, Divider, Input, InputNumber, Row, Segmented, Select, Space, Switch, Tag, Typography } from "antd";
+import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, FilterOutlined, PlayCircleOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQueries } from "@tanstack/react-query";
 import { ConditionBuilder, type FieldDef } from "@/components/ConditionBuilder";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { RqlInput } from "@/components/RqlInput";
-import { reportsApi, type Catalog, type DatasetInfo, type FieldInfo, type QuerySpec } from "./api";
+import { reportsApi, type Catalog, type DatasetInfo, type FieldInfo, type MeasureSpec, type QuerySpec } from "./api";
 import { AGG_NAMES, BUCKET_NAMES, CHART_NAMES, PRESETS } from "./format";
+import { FORMULA, FORMULA_FORMATS, formulaRefs, isFormula, parseFormula, readersOf, removeMeasure } from "./formula";
+import { HavingEditor } from "./HavingEditor";
 import { isList, MAX_COLUMNS, moveColumn, toAggregate, toList, withColumns } from "./list";
 
 const GROUPS: Record<string, string> = { form: "فرم‌ها و فهرست‌ها", process: "فرایندها", document: "اسناد", directory: "سازمان", admin: "مدیریت سامانه" };
@@ -54,6 +56,26 @@ function conditionFields(ds: DatasetInfo | undefined, lookups: Record<string, { 
 
 const emptySpec = (dataset: string): QuerySpec => ({ dataset, dimensions: [], measures: [{ agg: "count" }], sort: [] });
 const DIRS = [{ value: "asc", label: "صعودی" }, { value: "desc", label: "نزولی" }];
+/** Time buckets a running total runs along (the server's Buckets.Continuous). */
+const CONTINUOUS = ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"];
+const WINDOW_NAMES: Record<string, string> = { percent_of_total: "سهم از کل", cumulative: "تجمعی" };
+const hasCondition = (c: any) => !!c && typeof c === "object" && Object.keys(c).length > 0 && !(c.all?.length === 0 || c.any?.length === 0);
+
+/** What a formula's text is wrong in, as the server would say (null when nothing is): the grammar, then the measures it reads. */
+export function formulaProblem(spec: QuerySpec, j: number): string | null {
+  const m = spec.measures[j];
+  if (!(m.formula ?? "").trim()) return null;
+  try {
+    for (const i of formulaRefs(parseFormula(m.formula))) {
+      if (i === j) return `فرمول m${j} نمی‌تواند خودش را به کار ببرد.`;
+      if (i >= spec.measures.length) return `فرمول m${j} سنجهٔ m${i} را به کار برده که در گزارش نیست.`;
+      if (spec.measures[i].window) return `فرمول m${j} نمی‌تواند سنجهٔ سهم از کل یا تجمعی (m${i}) را به کار ببرد.`;
+    }
+    return null;
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
 
 /** The editable spec behind every report: what the question was turned into, changeable by hand — figures (measures by
  * groupings) or a list of the rows themselves («فهرست ردیف‌ها»: columns, their order, how the rows are ordered and how many). */
@@ -76,10 +98,18 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
   const tr = s.timeRange ?? null;
   const preset = tr ? tr.preset ?? (tr.jalaliYear ? "custom" : tr.last ? "last_n" : tr.from || tr.to ? "custom" : null) : null;
   const measureFields = (agg: string): FieldInfo[] => fields.filter((f) => f.aggs.includes(agg) && (agg !== "count" || f.type === "bool"));
+  // a measure as the builder names it: what it is (its key is shown beside it)
+  const measureName = (m: MeasureSpec) =>
+    m.label || (isFormula(m) ? `فرمول ${m.formula ?? ""}`.trim()
+      : `${AGG_NAMES[m.agg] ?? m.agg} ${field(m.field)?.label ?? ""}`.trim() + (hasCondition(m.filter) ? " (با شرط)" : "") + (m.window ? ` (${WINDOW_NAMES[m.window]})` : ""));
   const sortOptions = [
-    ...s.measures.map((m, i) => ({ value: `m${i}`, label: `${AGG_NAMES[m.agg]} ${field(m.field)?.label ?? ""}`.trim() })),
+    ...s.measures.map((m, i) => ({ value: `m${i}`, label: `m${i}: ${measureName(m)}` })),
     ...s.dimensions.map((d, i) => ({ value: `d${i}`, label: field(d.field)?.label ?? d.field })),
   ];
+  // the measures' own conditions open for editing (one with a condition shows it)
+  const [conditionsOpen, setConditionsOpen] = useState<Record<number, boolean>>({});
+  const setMeasure = (i: number, m: MeasureSpec) => set({ measures: s.measures.map((x, j) => (j === i ? m : x)) });
+  const overTime = s.dimensions.some((d) => CONTINUOUS.includes(d.bucket ?? ""));
 
   return (
     <Card size="small" title="ویرایش دستی گزارش" className="no-print">
@@ -150,20 +180,69 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
           )}
 
           <Divider titlePlacement="start" plain>سنجه‌ها</Divider>
-          {s.measures.map((m, i) => (
-            <Space key={i} wrap style={{ marginBottom: 6 }}>
-              <Select style={{ minWidth: 120 }} value={m.agg} options={Object.entries(AGG_NAMES).map(([value, label]) => ({ value, label }))}
-                onChange={(agg) => {
-                  const keep = m.field && field(m.field)?.aggs.includes(agg) ? m.field : agg === "count" ? null : measureFields(agg)[0]?.key ?? null;
-                  set({ measures: s.measures.map((x, j) => (j === i ? { agg, field: keep } : x)) });
-                }} />
-              <Select style={{ minWidth: 200 }} allowClear={m.agg === "count"} placeholder={m.agg === "count" ? "همهٔ ردیف‌ها" : "فیلد"} value={m.field ?? undefined}
-                options={measureFields(m.agg).map((f) => ({ value: f.key, label: f.label }))}
-                onChange={(v) => set({ measures: s.measures.map((x, j) => (j === i ? { ...x, field: v ?? null } : x)) })} />
-              <Button type="text" danger icon={<DeleteOutlined />} onClick={() => set({ measures: s.measures.filter((_, j) => j !== i), sort: [] })} />
-            </Space>
-          ))}
+          {s.measures.map((m, i) => {
+            const formula = isFormula(m);
+            const readers = readersOf(s, i).filter((j) => j !== i);
+            const conditioned = hasCondition(m.filter);
+            const conditionShown = !formula && (conditionsOpen[i] ?? conditioned);
+            const problem = formula ? formulaProblem(s, i) : null;
+            return (
+              <div key={i} style={{ marginBottom: 6 }}>
+                <Space wrap>
+                  <Tag className="ltr" title="نام سنجه در فرمول‌ها">m{i}</Tag>
+                  <Select style={{ minWidth: 120 }} value={m.agg} aria-label="نوع سنجه"
+                    options={[...Object.entries(AGG_NAMES).map(([value, label]) => ({ value, label })), { value: FORMULA, label: "فرمول" }]}
+                    onChange={(agg) => {
+                      if (agg === FORMULA) return setMeasure(i, { agg, formula: m.formula ?? "", format: "decimal", label: m.label ?? null });
+                      const keep = m.field && field(m.field)?.aggs.includes(agg) ? m.field : agg === "count" ? null : measureFields(agg)[0]?.key ?? null;
+                      // its condition stays; a share or a running total is of a count or a sum
+                      setMeasure(i, { agg, field: keep, filter: formula ? null : m.filter ?? null, window: agg === "count" || agg === "sum" ? m.window ?? null : null });
+                    }} />
+                  {formula ? (
+                    <>
+                      <Input style={{ width: 220 }} className="ltr" dir="ltr" aria-label="فرمول" placeholder="m1 / m0" value={m.formula ?? ""} status={problem ? "error" : undefined}
+                        onChange={(e) => setMeasure(i, { ...m, formula: e.target.value })} />
+                      <Select style={{ minWidth: 110 }} aria-label="قالب فرمول" value={m.format ?? "decimal"} options={FORMULA_FORMATS}
+                        onChange={(format) => setMeasure(i, { ...m, format })} />
+                    </>
+                  ) : (
+                    <>
+                      <Select style={{ minWidth: 200 }} allowClear={m.agg === "count"} placeholder={m.agg === "count" ? "همهٔ ردیف‌ها" : "فیلد"} value={m.field ?? undefined}
+                        options={measureFields(m.agg).map((f) => ({ value: f.key, label: f.label }))}
+                        onChange={(v) => setMeasure(i, { ...m, field: v ?? null })} />
+                      {(m.agg === "count" || m.agg === "sum") && s.dimensions.length > 0 && (
+                        <Select style={{ minWidth: 110 }} aria-label="نمایش سنجه" value={m.window ?? "value"}
+                          options={[{ value: "value", label: "مقدار" }, { value: "percent_of_total", label: "سهم از کل" },
+                            ...(overTime || m.window === "cumulative" ? [{ value: "cumulative", label: "تجمعی" }] : [])]}
+                          onChange={(w) => setMeasure(i, { ...m, window: w === "value" ? null : (w as MeasureSpec["window"]) })} />
+                      )}
+                      <Button type={conditioned ? "primary" : "default"} ghost={conditioned} icon={<FilterOutlined />} aria-label="شرط سنجه"
+                        title="فقط ردیف‌هایی که این شرط را دارند" onClick={() => setConditionsOpen((o) => ({ ...o, [i]: !conditionShown }))}>شرط</Button>
+                    </>
+                  )}
+                  <Button type="text" danger icon={<DeleteOutlined />} aria-label="حذف سنجه" disabled={readers.length > 0}
+                    title={readers.length ? `فرمول ${readers.map((j) => `m${j}`).join("، ")} این سنجه را به کار می‌برد` : undefined}
+                    onClick={() => { setConditionsOpen({}); setS((x) => removeMeasure(x, i)); }} />
+                </Space>
+                {problem && <div><Typography.Text type="danger">{problem}</Typography.Text></div>}
+                {conditionShown && (
+                  <div style={{ marginTop: 6, paddingInlineStart: 12, borderInlineStart: "2px solid #e5e7eb" }}>
+                    <ConditionBuilder fields={conditionFields(ds, lookups)} value={m.filter ?? null} onChange={(c) => setMeasure(i, { ...m, filter: c })} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
           {s.measures.length < 8 && <Button size="small" icon={<PlusOutlined />} onClick={() => set({ measures: [...s.measures, { agg: "count" }] })}>سنجه</Button>}
+
+          {s.dimensions.length > 0 && (
+            <>
+              <Divider titlePlacement="start" plain>شرط روی سنجه‌ها</Divider>
+              <HavingEditor value={s.having ?? null} onChange={(having) => set({ having })}
+                measures={s.measures.map((m, i) => ({ key: `m${i}`, label: measureName(m),
+                  percent: isFormula(m) ? m.format === "percent" : m.window === "percent_of_total" }))} />
+            </>
+          )}
         </>
       )}
 

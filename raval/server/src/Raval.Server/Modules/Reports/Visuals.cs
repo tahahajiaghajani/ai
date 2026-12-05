@@ -91,25 +91,53 @@ public static partial class Visuals
     }
 
     /// <summary>Where each measure column of <paramref name="from"/> is in <paramref name="to"/> (m1 → m0 …); a measure removed is
-    /// nowhere.</summary>
+    /// nowhere. A measure is its aggregation of its field, of the rows its condition keeps, shown as it is, as a share or a running
+    /// total; a formula is its arithmetic over the measures it reads (wherever they are now), so a formula whose measure went is
+    /// gone too. web/src/modules/reports/visual.ts (<c>measureMoves</c>) matches them alike.</summary>
     public static Dictionary<string, string> Moves(QuerySpec from, QuerySpec to)
     {
         var moves = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!string.Equals(from.Dataset, to.Dataset, StringComparison.Ordinal)) return moves;
         var taken = new bool[to.Measures.Count];
-        for (var i = 0; i < from.Measures.Count; i++)
+        var map = new Dictionary<int, int>();
+        bool Match(int i, Func<MeasureSpec, bool> same)
         {
-            var a = from.Measures[i];
             for (var j = 0; j < to.Measures.Count; j++)
             {
-                var b = to.Measures[j];
-                if (taken[j] || a.Agg != b.Agg || (a.Field ?? "") != (b.Field ?? "")) continue;
+                if (taken[j] || !same(to.Measures[j])) continue;
                 taken[j] = true;
+                map[i] = j;
                 moves[$"m{i}"] = $"m{j}";
-                break;
+                return true;
+            }
+            return false;
+        }
+        for (var i = 0; i < from.Measures.Count; i++)
+            if (!from.Measures[i].IsFormula && Identity(from.Measures[i]) is var key)
+                Match(i, b => !b.IsFormula && Identity(b) == key);
+        // formulas over the measures matched (a formula may read another: until no more match)
+        for (var more = true; more;)
+        {
+            more = false;
+            for (var i = 0; i < from.Measures.Count; i++)
+            {
+                if (!from.Measures[i].IsFormula || map.ContainsKey(i) || Parsed(from.Measures[i]) is not { } node) continue;
+                if (Formula.Refs(node).Any(r => !map.ContainsKey(r))) continue;
+                var text = Formula.Text(Formula.Renumber(node, r => map[r]));
+                more |= Match(i, b => b.IsFormula && Parsed(b) is { } other && Formula.Text(other) == text);
             }
         }
         return moves;
+    }
+
+    /// <summary>What a measure of a field is (its label and format aside).</summary>
+    private static string Identity(MeasureSpec m) =>
+        string.Join("\u001f", m.Agg, m.Field ?? "", m.Window ?? "", Raval.Core.Conditions.Condition.IsEmpty(m.Filter) ? "" : m.Filter!.ToJsonString());
+
+    private static FormulaNode? Parsed(MeasureSpec m)
+    {
+        try { return Formula.Parse(m.Formula); }
+        catch (FormulaException) { return null; }
     }
 
     private static (JsonObject Goal, string? Error) Goal(JsonObject g)

@@ -112,7 +112,73 @@ describe("the report builder", () => {
     });
     await page.unmount();
   });
+
+  it("works out calculated measures: a measure's own condition, a formula over others, a running total and a condition on measures", async () => {
+    fakeApi({ "GET /query/rql/fields": () => [], "GET /lookups/users": () => [] });
+    const runs: QuerySpec[] = [];
+    const tehran = { all: [{ field: "branch", op: "eq", value: "thr" }] };
+    const spec: QuerySpec = {
+      dataset: "form:loan", dimensions: [{ field: "createdAt", bucket: "jalali_month" }],
+      measures: [{ agg: "sum", field: "amount" }, { agg: "count", filter: tehran }, { agg: "count" }], sort: [{ by: "m0", dir: "desc" }],
+    };
+    const page = await renderRoutes([{ path: "/", element: <Builder catalog={catalog} spec={spec} onRun={(s) => runs.push(s)} /> }], "/");
+    const selects = (label: string) => [...page.div.querySelectorAll(`input[aria-label="${label}"]`)].map((x) => x.closest(".ant-select")!);
+    const labelled = (label: string) => [...page.div.querySelectorAll<HTMLButtonElement>(`button[aria-label="${label}"]`)];
+    const input = (label: string) => page.div.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    const has = (text: string) => page.div.textContent!.includes(text);
+    await waitFor(() => selects("نوع سنجه").length === 3, "the measures");
+    // each measure's key is what formulas read; the one with a condition shows it (the report's filters are the other editor)
+    expect([...page.div.querySelectorAll(".ant-tag")].map((t) => t.textContent)).toEqual(["m0", "m1", "m2"]);
+    expect([...page.div.querySelectorAll("button")].filter((b) => b.textContent === "گروه")).toHaveLength(2);
+
+    // a formula: the share of Tehran's loans, as a percentage
+    await click(button(page.div, "سنجه"));
+    await choose(selects("نوع سنجه")[3], "فرمول");
+    await act(async () => typeInto(input("فرمول"), "m1 ÷ m2"));
+    await choose(selects("قالب فرمول")[0], "درصد");
+    // checked as it is typed, as the server checks it
+    await act(async () => typeInto(input("فرمول"), "m1 ÷ m9"));
+    expect(has("فرمول m3 سنجهٔ m9 را به کار برده که در گزارش نیست.")).toBe(true);
+    await act(async () => typeInto(input("فرمول"), "m1 ÷ m2"));
+    // a running total along the months; a share of the total is no measure for a formula
+    await choose(selects("نمایش سنجه")[0], "تجمعی");
+    await choose(selects("نمایش سنجه")[2], "سهم از کل");
+    expect(has("فرمول m3 نمی‌تواند سنجهٔ سهم از کل یا تجمعی (m2) را به کار ببرد.")).toBe(true);
+    await choose(selects("نمایش سنجه")[2], "مقدار");
+
+    // the months whose share is above half, entered in percent
+    await click(button(page.div, "شرط روی سنجه"));
+    await choose(selects("سنجهٔ شرط")[0], "m3: فرمول m1 ÷ m2");
+    await act(async () => typeInto(input("مقدار سنجه"), "50"));
+
+    // the measures a formula reads stay; one before them goes, and the formula, the sort and the condition follow
+    expect(labelled("حذف سنجه").map((b) => b.disabled)).toEqual([false, true, true, false]);
+    await click(labelled("حذف سنجه")[0]);
+    await click(button(page.div, "اجرای گزارش"));
+    expect(runs.at(-1)).toMatchObject({
+      measures: [{ agg: "count", filter: tehran }, { agg: "count", window: null }, { agg: "formula", formula: "m0 / m1", format: "percent" }],
+      having: { all: [{ field: "m2", op: "gt", value: 0.5 }] },
+      sort: [],
+    });
+    await page.unmount();
+  });
 });
+
+/** Each select's dropdown, once it opened one. */
+const dropdowns = new WeakMap<Element, HTMLElement[]>();
+
+/** Opens this select and clicks the option with that label in its own dropdown (a page has several selects with the same options,
+ * and every select's id is the same under test: its dropdown is the one that appeared when it first opened). */
+async function choose(select: Element, label: string) {
+  const all = () => [...document.querySelectorAll<HTMLElement>(".ant-select-dropdown")];
+  const before = new Set(all());
+  await act(async () => { select.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+  const own = () => dropdowns.get(select) ?? all().filter((d) => !before.has(d));
+  const option = () => own().flatMap((d) => [...d.querySelectorAll<HTMLElement>(".ant-select-item-option")]).find((o) => o.title === label);
+  await waitFor(() => !!option(), `the option «${label}»`);
+  if (!dropdowns.has(select)) dropdowns.set(select, own());
+  await click(option()!);
+}
 
 /** Opens an AntD select (mousedown on its root, as a pointer does) and clicks the option with that label. */
 async function pick(select: Element, label: string) {

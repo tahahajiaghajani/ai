@@ -893,4 +893,204 @@ public class ReportPureTests
         // the same measures keep everything they had
         Assert.Equal(new Dictionary<string, string> { ["m0"] = "m0", ["m1"] = "m1" }, Visuals.Moves(countAndSum, countAndSum));
     }
+
+    // ------------------------------------------------------------------------------------------ calculated measures
+    [Fact]
+    public void FormulasAreParsedIntoATreeNeverIntoSqlText()
+    {
+        var f = Formula.Parse("(m0 - m1) * 100 / m2");
+        Assert.Equal(new FormulaBinary('/', new FormulaBinary('*', new FormulaBinary('-', new FormulaRef(0), new FormulaRef(1)), new FormulaNumber(100)), new FormulaRef(2)), f);
+        Assert.Equal([0, 1, 2], Formula.Refs(f));
+        Assert.Equal("(m0 - m1) * 100 / m2", Formula.Text(f));
+        // Persian digits and signs, as people type them; the text for people with them
+        var fa = Formula.Parse("m1 ÷ m0 × ۱۰۰ − ۲٫۵");
+        Assert.Equal(new FormulaBinary('-', new FormulaBinary('*', new FormulaBinary('/', new FormulaRef(1), new FormulaRef(0)), new FormulaNumber(100)), new FormulaNumber(2.5m)), fa);
+        Assert.Equal("«الف» ÷ «ب» × ۱۰۰ - ۲٫۵", Formula.Text(fa, i => i == 0 ? "«ب»" : "«الف»", pretty: true));
+        Assert.Equal("-m0 + 1.5", Formula.Text(Formula.Parse(" - m0 + 1.5 ")));
+        Assert.Equal("m0 - (m1 - m2)", Formula.Text(Formula.Parse("m0 - (m1 - m2)")));
+        Assert.Equal("m0 - m1 - m2", Formula.Text(Formula.Parse("(m0 - m1) - m2")));
+        Assert.Equal("m1 / m2", Formula.Text(Formula.Renumber(Formula.Parse("m0 / m1"), i => i + 1)));
+
+        // what is not arithmetic over measures is refused with a Persian message — nothing of it reaches SQL
+        foreach (var text in new[] { "", "   ", "m0 +", "m0 m1", "(m0", "m0)", "m0); drop table forms.records; --", "sum(m0)", "m0 % 2", "m0 ^ 2", "'m0'",
+                     "m123", "mx", "m", "1e5", "m0 || 1", "m0;", "x1", new string('1', 201), string.Concat(Enumerable.Repeat("(", 30)) + "m0" + new string(')', 30),
+                     string.Join(" + ", Enumerable.Repeat("m0", 40)) })
+        {
+            var e = Assert.Throws<FormulaException>(() => Formula.Parse(text));
+            Assert.Matches("[؀-ۿ]", e.Message);
+        }
+
+        // SQL: the measures' own expressions, numbers as parameters, a division by zero no value
+        var ps = new SqlParams("t");
+        var sql = Formula.Sql(Formula.Parse("m0 / (m1 - 12345.5)"), i => $"agg{i}", ps);
+        Assert.Equal("(((agg0)::numeric) / nullif((((agg1)::numeric) - (@t0)::numeric), 0))", sql);
+        Assert.Equal(12345.5m, ps.Values["t0"]);
+        Assert.DoesNotContain("12345", sql);
+
+        // in memory as the database computes it: no value of a division by zero or of a measure without one
+        Assert.Null(Formula.Eval(Formula.Parse("m0 / m1"), i => i == 0 ? 5 : 0));
+        Assert.Null(Formula.Eval(Formula.Parse("m0 + 1"), _ => null));
+        Assert.Equal(-2.5m, Formula.Eval(Formula.Parse("-(m0 + m1) / 2"), i => i == 0 ? 2 : 3));
+        Assert.Null(Formula.Eval(Formula.Parse("m0 * m0 * m0"), _ => decimal.MaxValue));
+    }
+
+    [Fact]
+    public void CalculatedMeasuresAreCheckedAgainstTheDataset()
+    {
+        static List<string> Errors(QuerySpec spec, Scope? scope = null) => QueryCompiler.Errors(Loan, spec, scope ?? Full, 5000);
+        static QuerySpec By(params MeasureSpec[] measures) => new() { Dataset = Loan.Key, Dimensions = [new() { Field = "branch" }], Measures = [.. measures] };
+        MeasureSpec count = new() { Agg = "count" }, sum = new() { Agg = "sum", Field = "amount" };
+        static MeasureSpec F(string text, string? format = null) => new() { Agg = Aggregations.Formula, Formula = text, Format = format };
+
+        Assert.Empty(Errors(By(count, sum, F("m1 / m0", "currency"), new MeasureSpec { Agg = "count", Window = "percent_of_total" })));
+        // a formula reads other measures (not itself, none missing, no share or running total, no date) and nothing of its own
+        Assert.Single(Errors(By(count, F("m1 * 2"))), e => e.Contains("خودش"));
+        Assert.Single(Errors(By(count, F("m5"))), e => e.Contains("m5"));
+        Assert.Single(Errors(By(new MeasureSpec { Agg = "count", Window = "percent_of_total" }, F("m0 * 100"))), e => e.Contains("سهم"));
+        Assert.Single(Errors(By(new MeasureSpec { Agg = "max", Field = "createdAt" }, F("m0 + 1"))), e => e.Contains("تاریخ"));
+        Assert.Single(Errors(By(F("m1 + 1"), F("m0 + 1"))), e => e.Contains("به خودش می‌رسد"));
+        Assert.NotEmpty(Errors(By(count, new MeasureSpec { Agg = Aggregations.Formula, Formula = "m0", Field = "amount" })));
+        Assert.NotEmpty(Errors(By(count, F("m0", "hours"))));
+        Assert.NotEmpty(Errors(By(count, F("m0 +"))));
+        Assert.NotEmpty(Errors(By(new MeasureSpec { Agg = "count", Formula = "m0" })));
+        // a share or a running total: of a count or a sum, by a grouping; a running total along a continuous time grouping
+        Assert.NotEmpty(Errors(By(new MeasureSpec { Agg = "avg", Field = "amount", Window = "percent_of_total" })));
+        Assert.NotEmpty(Errors(By(new MeasureSpec { Agg = "count", Window = "moving_average" })));
+        Assert.NotEmpty(Errors(By(new MeasureSpec { Agg = "count", Window = "cumulative" })));
+        Assert.NotEmpty(Errors(new QuerySpec { Dataset = Loan.Key, Measures = [new() { Agg = "count", Window = "percent_of_total" }] }));
+        Assert.Empty(Errors(new QuerySpec
+        {
+            Dataset = Loan.Key, Dimensions = [new() { Field = "createdAt", Bucket = "jalali_month" }, new() { Field = "branch" }],
+            Measures = [new() { Agg = "sum", Field = "amount", Window = "cumulative" }],
+        }));
+        Assert.NotEmpty(Errors(new QuerySpec
+        {
+            Dataset = Loan.Key, Dimensions = [new() { Field = "createdAt", Bucket = "weekday" }], Measures = [new() { Agg = "count", Window = "cumulative" }],
+        }));
+        // a measure's condition: the report's filter rules — known fields, operators that fit them, no masked one
+        Assert.Empty(Errors(By(new MeasureSpec { Agg = "count", Filter = JsonNode.Parse("""{"all":[{"field":"decision","op":"eq","value":"approved"},{"field":"vip","op":"eq","value":true}]}""") })));
+        Assert.Single(Errors(By(new MeasureSpec { Agg = "count", Filter = JsonNode.Parse("""{"field":"salary","op":"gt","value":1}""") })), e => e.StartsWith("شرط سنجهٔ m0", StringComparison.Ordinal));
+        Assert.NotEmpty(Errors(By(new MeasureSpec { Agg = "count", Filter = JsonNode.Parse("""{"field":"amount","op":"withinLastDays","value":3}""") })));
+        var masked = new Scope { ViewSensitive = false };
+        var byCode = By(new MeasureSpec { Agg = "count", Filter = JsonNode.Parse("""{"field":"nationalCode","op":"eq","value":"0012345678"}""") });
+        Assert.NotEmpty(Errors(byCode, masked));
+        Assert.Empty(Errors(byCode));
+        Assert.True(QueryCompiler.BySensitive(Loan, byCode, new Scope { ViewSensitive = true, SensitiveRows = "true", SensitiveKeys = new HashSet<string> { "nationalCode" } }, null));
+        // a condition on the measures: by a grouping, of its measures' keys, comparisons only
+        var having = By(count, sum);
+        having.Having = JsonNode.Parse("""{"all":[{"field":"m0","op":"gte","value":10},{"field":"m1","op":"between","value":[1,2]}]}""");
+        Assert.Empty(Errors(having));
+        having.Having = JsonNode.Parse("""{"field":"m0","op":"contains","value":"1"}""");
+        Assert.NotEmpty(Errors(having));
+        having.Having = JsonNode.Parse("""{"field":"amount","op":"gt","value":1}""");
+        Assert.NotEmpty(Errors(having));
+        having.Having = JsonNode.Parse("""{"field":"m2","op":"gt","value":1}""");
+        Assert.NotEmpty(Errors(having));
+        Assert.NotEmpty(Errors(new QuerySpec { Dataset = Loan.Key, Measures = [count], Having = JsonNode.Parse("""{"field":"m0","op":"gt","value":1}""") }));
+        Assert.Equal((0, 1, (int?)null, (int?)null), (QueryCompiler.MeasureIndex(having, "m0")!.Value, QueryCompiler.MeasureIndex(having, "m1")!.Value,
+            QueryCompiler.MeasureIndex(having, "m01"), QueryCompiler.MeasureIndex(having, "m2")));
+
+        // labels say what each measure is
+        var labelled = By(new MeasureSpec { Agg = "count", Filter = JsonNode.Parse("""{"field":"decision","op":"eq","value":"approved"}""") }, count, F("m0 / m1", "percent"),
+            new() { Agg = "sum", Field = "amount", Window = "percent_of_total" });
+        string Label(int j) => QueryCompiler.MeasureLabel(Loan, Loan.Field(labelled.Measures[j].Field), labelled.Measures[j], spec: labelled);
+        Assert.EndsWith("(نتیجه بررسی: تأیید شده)", Label(0));
+        Assert.Equal($"«{Label(0)}» ÷ «{Label(1)}»", Label(2));
+        Assert.Equal("مجموع مبلغ وام (سهم از کل)", Label(3));
+        Assert.StartsWith("«تعداد", NlService.Describe(Loan, labelled), StringComparison.Ordinal);
+        Assert.DoesNotContain(" و تعداد", NlService.Describe(Loan, labelled)); // the measures a formula reads are its columns, not the question
+    }
+
+    [Fact]
+    public void RatesSharesAndRunningTotalsInQuestions()
+    {
+        // «نرخ/درصد X»: the rows that meet X over every row — a formula over two counts, the condition the first count's own
+        var p = Parse("نرخ تأیید وام‌ها به تفکیک شعبه");
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal("branch", p.Spec.Dimensions.Single().Field);
+        Assert.Equal((Aggregations.Formula, "m1 / m2", "percent"), (p.Spec.Measures[0].Agg, p.Spec.Measures[0].Formula, p.Spec.Measures[0].Format));
+        Assert.Equal("approved", ((JsonObject)p.Spec.Measures[1].Filter!["all"]![0]!)["value"]!.ToString());
+        Assert.True(Raval.Core.Conditions.Condition.IsEmpty(p.Spec.Measures[2].Filter));
+        Assert.Null(Filter(p.Spec, "decision")); // what is rated is not a filter of the report
+        Assert.Equal("نرخ «تأیید شده»", p.Spec.Measures[0].Label);
+        Assert.Empty(QueryCompiler.Errors(Loan, p.Spec, Full, 5000));
+
+        p = Parse("درصد وام‌های رد شده به تفکیک نوع وام در سال ۱۴۰۴");
+        Assert.Equal(("loanType", "rejected", 1404), (p.Spec!.Dimensions.Single().Field, ((JsonObject)p.Spec.Measures[1].Filter!["all"]![0]!)["value"]!.ToString(), p.Spec.TimeRange!.JalaliYear));
+        Assert.Equal("درصد «رد شده»", p.Spec.Measures[0].Label);
+        // the other conditions stay the report's: the rate of approvals among home loans
+        p = Parse("نرخ تأیید وام‌های مسکن");
+        Assert.Equal("home", Filter(p.Spec!, "loanType")!["value"]!.ToString());
+        Assert.Equal("approved", ((JsonObject)p.Spec!.Measures[1].Filter!["all"]![0]!)["value"]!.ToString());
+        // of a yes/no field its rate, by a grouping too
+        p = Parse("درصد کارهای معوق به تفکیک مرحله");
+        Assert.Equal(("avg", "overdue", "step"), (p.Spec!.Measures.Single().Agg, p.Spec.Measures.Single().Field, p.Spec.Dimensions.Single().Field));
+        p = Parse("درصد وام‌های مشتری ویژه به تفکیک شعبه");
+        Assert.Equal(("avg", "vip"), (p.Spec!.Measures.Single().Agg, p.Spec.Measures.Single().Field));
+
+        // «سهم/درصد … به تفکیک …» with nothing to rate: each group's share of the total
+        p = Parse("سهم هر شعبه از وام‌ها");
+        Assert.Equal(("branch", "count", "percent_of_total"), (p.Spec!.Dimensions.Single().Field, p.Spec.Measures.Single().Agg, p.Spec.Measures.Single().Window));
+        p = Parse("سهم هر نوع وام از مجموع مبلغ وام");
+        Assert.Equal(("loanType", "sum", "amount", "percent_of_total"),
+            (p.Spec!.Dimensions.Single().Field, p.Spec.Measures.Single().Agg, p.Spec.Measures.Single().Field, p.Spec.Measures.Single().Window));
+        // «توزیع» stays the counts of each group
+        p = Parse("توزیع وام‌ها بر اساس نتیجه بررسی");
+        Assert.Equal(("decision", null), (p.Spec!.Dimensions.Single().Field, p.Spec.Measures.Single().Window));
+
+        // «تجمعی»: a running total along time, by month unless the question names a bucket
+        p = Parse("تعداد تجمعی وام‌ها");
+        Assert.Equal(("createdAt", "jalali_month"), (p.Spec!.Dimensions.Single().Field, p.Spec.Dimensions.Single().Bucket));
+        Assert.Equal(("cumulative", "line"), (p.Spec.Measures.Single().Window, p.Spec.Chart));
+        p = Parse("مجموع مبلغ وام‌ها به صورت تجمعی هفتگی به تفکیک شعبه");
+        Assert.Equal(["week", null], p.Spec!.Dimensions.Select(d => d.Bucket));
+        Assert.Equal(("sum", "cumulative"), (p.Spec.Measures.Single().Agg, p.Spec.Measures.Single().Window));
+        Assert.Empty(QueryCompiler.Errors(Loan, p.Spec, Full, 5000));
+        // a stacked chart is «انباشته», not a running total
+        p = Parse("تعداد وام‌ها به تفکیک نوع وام و شعبه به صورت انباشته");
+        Assert.Equal(("stacked", null), (p.Spec!.Chart, p.Spec.Measures.Single().Window));
+    }
+
+    [Fact]
+    public void AVisualFollowsCalculatedMeasuresWhenTheyChange()
+    {
+        static MeasureSpec C(string? filter = null, string? window = null) =>
+            new() { Agg = "count", Filter = filter is null ? null : JsonNode.Parse(filter), Window = window };
+        static MeasureSpec F(string text) => new() { Agg = Aggregations.Formula, Formula = text, Format = "percent" };
+        static QuerySpec Of(params MeasureSpec[] m) => new() { Dataset = "form:loan", Dimensions = [new() { Field = "branch" }], Measures = [.. m] };
+        const string approved = """{"field":"decision","op":"eq","value":"approved"}""";
+        var from = Of(C(approved), C(), F("m0 / m1"), C(window: "percent_of_total"));
+        // reordered: the rate follows its counts wherever they are
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m2", ["m1"] = "m0", ["m2"] = "m1", ["m3"] = "m3" },
+            Visuals.Moves(from, Of(C(), F("m2 / m0"), C(approved), C(window: "percent_of_total"))));
+        // a count of another condition, a share no more, a formula of other arithmetic: other measures
+        Assert.Equal(new Dictionary<string, string> { ["m1"] = "m1" },
+            Visuals.Moves(from, Of(C("""{"field":"decision","op":"eq","value":"rejected"}"""), C(), F("m0 / m1"), C())));
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m0", ["m1"] = "m1", ["m3"] = "m3" },
+            Visuals.Moves(from, Of(C(approved), C(), F("m1 / m0"), C(window: "percent_of_total"))));
+        // the count a formula reads removed: the formula goes too
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m0", ["m3"] = "m2" },
+            Visuals.Moves(from, Of(C(approved), F("m0 / m0"), C(window: "percent_of_total"))));
+    }
+
+    [Fact]
+    public void AdviceAndNarrativesOfSharesAndRates()
+    {
+        // shares add up to the whole: a donut, and the narrative states no total of a share
+        var share = Result(null, [("a", "الف", 0.5), ("b", "ب", 0.3), ("c", "ج", 0.2)], format: "percent", total: 1);
+        share.Columns[1] = new ResultColumn { Key = "m0", Label = "تعداد درخواست (سهم از کل)", Role = "measure", Agg = "count", Window = "percent_of_total", Format = "percent", Type = "number" };
+        var byGroup = new QuerySpec { Dataset = "x", Dimensions = [new() { Field = "g" }], Measures = [new() { Agg = "count", Window = "percent_of_total" }] };
+        Assert.Equal("donut", ChartAdvisor.Recommend(byGroup, share).Type);
+        var facts = Narrative.Facts(share, byGroup);
+        Assert.DoesNotContain(facts, f => f.Kind == "total");
+        Assert.Contains(facts, f => f.Kind == "max" && f.Text.Contains("۵۰٪") && !f.Text.Contains("٪ از کل"));
+
+        // a rate and its counts of a few branches: bars, not a radar of three axes; never a donut or stacked
+        var rate = Points(5, "number", "number", "number");
+        rate.Columns[1] = new ResultColumn { Key = "m0", Label = "نرخ «تأیید شده»", Role = "measure", Agg = Aggregations.Formula, Format = "percent", Type = "number" };
+        Assert.Equal("bar", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Measures = [new()] }, rate).Type);
+        rate.Totals = new JsonObject { ["m0"] = 0.45, ["m1"] = 100, ["m2"] = 220 };
+        var rateFacts = Narrative.Facts(rate, byGroup);
+        Assert.Contains(rateFacts, f => f.Kind == "total" && f.Text.StartsWith("نرخ «تأیید شده» در کل", StringComparison.Ordinal));
+    }
 }
