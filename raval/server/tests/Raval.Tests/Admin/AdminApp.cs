@@ -121,10 +121,13 @@ public sealed class AdminApp : IAsyncLifetime
         return c;
     }
 
-    /// <summary>A client that calls the API with "Authorization: Bearer rv_…".</summary>
-    public HttpClient TokenClient(string token)
+    /// <summary>A client that calls the API with "Authorization: Bearer rv_…" (from <paramref name="from"/>: the address the
+    /// server sees).</summary>
+    public HttpClient TokenClient(string token, IPAddress? from = null)
     {
-        var c = App.GetTestClient();
+        var c = from is null
+            ? App.GetTestClient()
+            : new HttpClient(App.GetTestServer().CreateHandler(ctx => ctx.Connection.RemoteIpAddress = from)) { BaseAddress = new Uri("http://localhost") };
         c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return c;
     }

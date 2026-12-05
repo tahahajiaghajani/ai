@@ -45,6 +45,8 @@ public sealed class IdentityModule : IModule
 
         services.AddJobHandler<IdentityHousekeepingJob>();
         services.AddDailyJob(IdentityHousekeepingJob.KindName, Lanes.System, _ => Task.FromResult<string?>("04:10"));
+        services.AddJobHandler<ApiTokenExpiryJob>();
+        services.AddDailyJob(ApiTokenExpiryJob.KindName, Lanes.System, _ => Task.FromResult<string?>("06:45"));
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)

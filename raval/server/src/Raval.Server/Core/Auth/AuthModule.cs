@@ -42,7 +42,7 @@ public sealed class AuthModule : IModule
         g.MapPost("/login", Login).AllowAnonymous().RequireRateLimiting("login");
         g.MapPost("/logout", async (HttpContext http, UserContext who, SessionStore sessions) =>
         {
-            if (who.User is { } u && !u.SessionId.StartsWith("api:", StringComparison.Ordinal)) await sessions.Revoke(u.SessionId);
+            if (who.User is { } u && !u.IsApiToken) await sessions.Revoke(u.SessionId);
             http.Response.Cookies.Delete(AppInfo.SessionCookie);
             return Results.Ok(new { ok = true });
         }).AllowAnonymous();
@@ -131,7 +131,7 @@ public sealed class AuthModule : IModule
 
         // multi-factor: required when enrolled; when the policy demands it and the person is not enrolled,
         // the session is created with mfa_passed = false and only the MFA setup endpoints answer
-        var mustHaveMfa = s.MfaRequired == "all" || (s.MfaRequired == "admins" && u!.IsSystemAdmin);
+        var mustHaveMfa = MfaPolicy.Demands(s, u!.IsSystemAdmin);
         var mfaPassed = !u!.MfaEnabled && !mustHaveMfa;
         if (u.MfaEnabled)
         {
@@ -148,7 +148,7 @@ public sealed class AuthModule : IModule
                 """, new { id = u.Id, days = s.PasswordMaxAgeDays }, ct) == 1)
             await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, mfaPassed, true, "") },
                 "auth.password_expired", "user", u.Id.ToString(), new { maxAgeDays = s.PasswordMaxAgeDays }, ct: ct);
-        var token = await sessions.Create(userId!.Value, mfaPassed, ip, http.Request.Headers.UserAgent.ToString(), ct);
+        var token = await sessions.Create(userId!.Value, mfaPassed, ip, http.Request.Headers.UserAgent.ToString(), ct, mfaVerified: u.MfaEnabled);
         http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
         await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "") },
             "auth.login", "user", u.Id.ToString(), new { method = u.Source }, ct: ct);
@@ -203,7 +203,7 @@ public sealed class AuthModule : IModule
             user = row,
             mfaPassed = u.MfaPassed,
             // the policy demands two-step sign-in of this person: the account page offers no switch-off
-            mfaRequired = security.MfaRequired == "all" || (security.MfaRequired == "admins" && u.IsSystemAdmin),
+            mfaRequired = MfaPolicy.Demands(security, u.IsSystemAdmin),
             passwordExpiresAt,
             permissions = Perms.Codes(global),
             org = new { name = general.OrgName },
@@ -328,7 +328,7 @@ public sealed class AuthModule : IModule
         var u = who.Require();
         if (!u.MfaPassed) throw ApiException.Forbidden("ابتدا ورود دومرحله‌ای را کامل کنید.");
         var s = await settings.Get<SecuritySettings>(ct);
-        if (s.MfaRequired == "all" || (s.MfaRequired == "admins" && u.IsSystemAdmin)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.");
+        if (MfaPolicy.Demands(s, u.IsSystemAdmin)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.");
         var row = await db.One<(string? Hash, string Source, string? Secret, bool Enabled, DateTime? LockedUntil)>(
             "select password_hash, source, mfa_secret, mfa_enabled, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
         if (!row.Enabled || row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
@@ -379,7 +379,7 @@ public sealed class AuthModule : IModule
             new { userId }, ct);
         if (u is null || u.Status != "active") throw ApiException.Forbidden("این حساب ویندوز در سامانه فعال نیست.");
         if (u.LockedUntil > DateTime.UtcNow) throw Locked();
-        var mustHaveMfa = s.MfaRequired == "all" || (s.MfaRequired == "admins" && u.IsSystemAdmin);
+        var mustHaveMfa = MfaPolicy.Demands(s, u.IsSystemAdmin);
         var mfaPassed = !u.MfaEnabled && !mustHaveMfa;
         var token = await sp.GetRequiredService<SessionStore>().Create(u.Id, mfaPassed, ip, userAgent, ct);
         await sp.GetRequiredService<AuditService>().Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, mfaPassed, false, "") },

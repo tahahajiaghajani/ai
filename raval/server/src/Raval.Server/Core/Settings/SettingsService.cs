@@ -257,6 +257,9 @@ public sealed class SecuritySettings : IValidatedSettings
     public int MaxSessionsPerUser { get; set; } = 5;
     /// <summary>none | admins | all</summary>
     public string MfaRequired { get; set; } = "none";
+    /// <summary>An API token made in a session that checked a second factor counts as having passed two-step sign-in for
+    /// an owner the policy demands it of; off: such owners' tokens are refused. A token made without one never counts.</summary>
+    public bool ApiTokensCarryMfa { get; set; } = true;
     /// <summary>System administrators manage structure and security but read business data only where granted.</summary>
     public bool SeparationOfDuties { get; set; } = false;
     /// <summary>CIDR or single addresses allowed to sign in (empty = any). A JSON null (an API client) is the list left

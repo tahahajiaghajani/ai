@@ -2,6 +2,10 @@ using Raval.Core.Http;
 
 namespace Raval.Core.Auth;
 
+/// <param name="MfaPassed">The session owes no two-step step (it passed one, or none is owed); for an API token: the policy
+/// demands none of its owner, or the token carries one (<see cref="SessionStore.ValidateApiToken"/>).</param>
+/// <param name="MfaVerified">A second factor was checked in this very session (a code at sign-in, verification or
+/// enrolment): what an API token made in it may carry. Never true for an API token.</param>
 public sealed record SessionUser(
     Guid Id,
     string Username,
@@ -10,7 +14,12 @@ public sealed record SessionUser(
     bool IsSystemAdmin,
     bool MfaPassed,
     bool MustChangePassword,
-    string SessionId);
+    string SessionId,
+    bool MfaVerified = false)
+{
+    /// <summary>The request was authenticated by an API token ("Authorization: Bearer rv_…"), not a session.</summary>
+    public bool IsApiToken => SessionId.StartsWith("api:", StringComparison.Ordinal);
+}
 
 /// <summary>The person behind the current request (scoped). Set by <see cref="SessionMiddleware"/>; jobs use
 /// <see cref="System(Guid?)"/>.</summary>

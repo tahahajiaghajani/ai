@@ -73,6 +73,10 @@ function Policy() {
         <Form.Item name="mfaRequired" label="ورود دومرحله‌ای (TOTP)">
           <Radio.Group options={[{ value: "none", label: "اختیاری" }, { value: "admins", label: "الزامی برای مدیران سامانه" }, { value: "all", label: "الزامی برای همه" }]} />
         </Form.Item>
+        <Form.Item name="apiTokensCarryMfa" valuePropName="checked"
+          extra="برای کسانی که ورود دومرحله‌ای برایشان الزامی است؛ توکنی که بدون آن ساخته شده هرگز پذیرفته نمی‌شود.">
+          <Checkbox>توکن API ساخته‌شده پس از ورود دومرحله‌ای پذیرفته شود</Checkbox>
+        </Form.Item>
         <Form.Item name="allowLocalLogin" valuePropName="checked" extra="با خاموش کردن، فقط حساب‌های دامنه و مدیران سامانه (برای اضطرار) وارد می‌شوند.">
           <Checkbox>ورود با حساب محلی مجاز است</Checkbox>
         </Form.Item>
@@ -89,8 +93,9 @@ function Policy() {
       <SettingsForm section="identity" title="درخواست دسترسی و توکن‌ها">
         <Form.Item name="accessRequestsEnabled" valuePropName="checked"><Checkbox>کاربران می‌توانند برای موارد درخواست دسترسی دهند</Checkbox></Form.Item>
         <Space wrap>
-          <Form.Item name="apiTokenDefaultDays" label="عمر پیش‌فرض توکن API (روز)"><InputNumber min={1} max={3650} /></Form.Item>
-          <Form.Item name="apiTokenMaxDays" label="بیشترین عمر توکن (روز، ۰ = بی‌پایان مجاز)"><InputNumber min={0} max={3650} /></Form.Item>
+          <Form.Item name="apiTokenDefaultDays" label="عمر پیش‌فرض توکن API (روز)"><InputNumber min={1} max={365} /></Form.Item>
+          <Form.Item name="apiTokenMaxDays" label="بیشترین عمر توکن (روز)"><InputNumber min={1} max={365} /></Form.Item>
+          <Form.Item name="apiTokenExpiryWarningDays" label="هشدار پیش از پایان عمر توکن (روز)"><InputNumber min={0} max={30} /></Form.Item>
         </Space>
       </SettingsForm>
     </>
@@ -310,12 +315,15 @@ function Sessions() {
 }
 
 // ------------------------------------------------------------------------------------------ API tokens
+const lines = (v: unknown) => String(v ?? "").split(/[\s,،]+/).map((s) => s.trim()).filter(Boolean);
+
 export function TokenForm({ admin, onCreated }: { admin?: boolean; onCreated: () => void }) {
   const [form] = Form.useForm();
   const scopes = useQuery({ queryKey: ["token-scopes"], queryFn: () => api.get<any[]>("/admin/api-tokens/scopes") });
   const submit = async (v: any) => {
     const r = await run(() => api.post<{ token: string }>(admin ? "/admin/api-tokens" : "/me/api-tokens", {
-      name: v.name, description: v.description, scopes: v.scopes ?? [], expiresAt: v.expiresAt ?? null, userId: admin ? (v.user as Principal | undefined)?.id : undefined,
+      name: v.name, description: v.description, scopes: v.scopes ?? [], expiresAt: v.expiresAt ?? null, allowedNetworks: lines(v.allowedNetworks),
+      userId: admin ? (v.user as Principal | undefined)?.id : undefined,
     }));
     if (r) {
       showSecret("توکن API ساخته شد", r.token, "این توکن را در سامانهٔ مقصد در سرآیند Authorization: Bearer قرار دهید.");
@@ -327,31 +335,56 @@ export function TokenForm({ admin, onCreated }: { admin?: boolean; onCreated: ()
     <Form form={form} layout="vertical" onFinish={submit} style={{ maxWidth: 640 }}>
       {admin && <Form.Item name="user" label="حساب سرویس" extra="توکن برای دیگران فقط روی «حساب سرویس» ساخته می‌شود؛ خالی = برای خودتان."><PrincipalPicker types={["user"]} /></Form.Item>}
       <Form.Item name="name" label="نام" rules={[{ required: true }]}><Input placeholder="همگام‌سازی منابع انسانی" /></Form.Item>
-      <Form.Item name="scopes" label="دامنه‌ها (خالی = همهٔ دسترسی‌های صاحب توکن)">
+      <Form.Item name="scopes" label="دامنه‌ها" rules={[{ required: true, message: "دست‌کم یک دامنه انتخاب کنید" }]}>
         <Select mode="multiple" options={(scopes.data ?? []).map((s) => ({ value: s.code, label: `${s.name} — ${s.description}` }))} />
       </Form.Item>
       <Form.Item name="expiresAt" label="انقضا (خالی = عمر پیش‌فرض)"><JalaliDateInput /></Form.Item>
+      <Form.Item name="allowedNetworks" label="نشانی‌های مجاز (هر سطر یک IP یا CIDR؛ خالی = هر جا که سیاست امنیتی اجازه دهد)">
+        <Input.TextArea rows={2} className="ltr" placeholder="10.20.0.0/16" />
+      </Form.Item>
       <Form.Item name="description" label="توضیح"><Input /></Form.Item>
       <Button type="primary" htmlType="submit">ساخت توکن</Button>
     </Form>
   );
 }
 
-export function TokensTable({ rows, loading, onRevoke }: { rows: any[]; loading?: boolean; onRevoke: (id: string) => void }) {
+/** A new secret for a token (the old one stops at once), shown once. */
+export async function rotateToken(url: string, after: () => unknown) {
+  const r = await run(() => api.post<{ token: string }>(url));
+  if (r) {
+    showSecret("کلید تازهٔ توکن", r.token, "کلید پیشین دیگر کار نمی‌کند؛ این کلید را در سامانهٔ مقصد جایگزین کنید.");
+    await after();
+  }
+}
+
+export function TokensTable({ rows, loading, onRevoke, onRotate }: {
+  rows: any[]; loading?: boolean; onRevoke: (id: string) => void; onRotate?: (id: string) => void;
+}) {
   const STATE: Record<string, { label: string; color: string }> = { active: { label: "فعال", color: "green" }, expired: { label: "منقضی", color: "orange" }, revoked: { label: "باطل", color: "red" } };
   return (
     <Table size="small" rowKey="id" loading={loading} dataSource={rows} pagination={{ pageSize: 20, hideOnSinglePage: true }} locale={{ emptyText: "توکنی نیست" }}
       columns={[
         { title: "نام", render: (_, t: any) => <>{t.name}{t.description && <div className="muted" style={{ fontSize: 12 }}>{t.description}</div>}</> },
         { title: "صاحب", render: (_, t: any) => <>{t.userName}{t.isService && <Tag color="cyan" style={{ marginInlineStart: 6 }}>سرویس</Tag>}</> },
-        { title: "دامنه", render: (_, t: any) => ((t.scopes as string[]).length ? (t.scopes as string[]).map((s) => <Tag key={s}>{s}</Tag>) : <Tag color="orange">همه</Tag>) },
-        { title: "انقضا", render: (_, t: any) => (t.expiresAt ? <When value={t.expiresAt} time={false} /> : "بی‌پایان") },
+        // a token made before scopes were required reaches nothing but its own state
+        { title: "دامنه", render: (_, t: any) => ((t.scopes as string[]).length ? (t.scopes as string[]).map((s) => <Tag key={s}>{s}</Tag>) : <Tag color="red">بی‌دامنه</Tag>) },
+        { title: "نشانی‌های مجاز", responsive: ["lg"], render: (_, t: any) => ((t.allowedNetworks as string[] | undefined)?.length
+          ? <span className="ltr">{(t.allowedNetworks as string[]).join("، ")}</span> : <span className="muted">سیاست امنیتی</span>) },
+        { title: "ورود دومرحله‌ای", responsive: ["xl"], render: (_, t: any) => (t.mfaVerified ? <Tag color="green">دارد</Tag> : <Tag>ندارد</Tag>) },
+        { title: "انقضا", render: (_, t: any) => <When value={t.expiresAt} time={false} /> },
         { title: "آخرین استفاده", render: (_, t: any) => <When value={t.lastUsedAt} /> },
         { title: "وضعیت", render: (_, t: any) => <Tag color={STATE[t.state]?.color}>{STATE[t.state]?.label}</Tag> },
-        { title: "", width: 90, render: (_, t: any) => t.state === "active" && (
-          <Popconfirm title="توکن باطل شود؟ سامانه‌هایی که از آن استفاده می‌کنند قطع می‌شوند." onConfirm={() => onRevoke(t.id)}>
-            <Button size="small" danger>ابطال</Button>
-          </Popconfirm>
+        { title: "", width: 170, render: (_, t: any) => t.state === "active" && (
+          <Space size={4}>
+            {onRotate && (t.scopes as string[]).length > 0 && (
+              <Popconfirm title="کلید تازه ساخته شود؟ کلید فعلی بی‌درنگ از کار می‌افتد." onConfirm={() => onRotate(t.id)}>
+                <Button size="small">کلید تازه</Button>
+              </Popconfirm>
+            )}
+            <Popconfirm title="توکن باطل شود؟ سامانه‌هایی که از آن استفاده می‌کنند قطع می‌شوند." onConfirm={() => onRevoke(t.id)}>
+              <Button size="small" danger>ابطال</Button>
+            </Popconfirm>
+          </Space>
         ) },
       ]} />
   );
@@ -368,7 +401,9 @@ function Tokens() {
           <TokenForm admin onCreated={() => refresh("admin-tokens")} />
         </Card>
       )}
-      <TokensTable rows={list.data ?? []} loading={list.isLoading} onRevoke={(id) => run(() => api.del(`/admin/api-tokens/${id}`), "توکن باطل شد.", () => refresh("admin-tokens"))} />
+      <TokensTable rows={list.data ?? []} loading={list.isLoading}
+        onRevoke={(id) => run(() => api.del(`/admin/api-tokens/${id}`), "توکن باطل شد.", () => refresh("admin-tokens"))}
+        onRotate={can("integrations") ? (id) => rotateToken(`/admin/api-tokens/${id}/rotate`, () => refresh("admin-tokens")) : undefined} />
     </>
   );
 }

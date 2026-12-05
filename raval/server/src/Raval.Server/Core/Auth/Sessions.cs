@@ -13,8 +13,11 @@ using Raval.Core.Settings;
 
 namespace Raval.Core.Auth;
 
+/// <summary>Whom an API token signs in as, and the networks it may be used from (empty: wherever the policy allows).</summary>
+public sealed record ApiTokenUser(SessionUser User, string[] Networks);
+
 /// <summary>
-/// Server-side sessions: the cookie holds a random token, the database its SHA-256 (iam.sessions), so sessions
+/// Server-side sessions:the cookie holds a random token, the database its SHA-256 (iam.sessions), so sessions
 /// can be listed and revoked. Idle and absolute timeouts come from the security settings. Validations are cached
 /// for 20 seconds; last_seen_at is written at most once a minute. A revocation or a change of what a session carries
 /// wins over a validation that read the session before it, however late that validation would keep what it read.
@@ -75,7 +78,8 @@ public sealed class SessionStore(Db db, SettingsService settings)
         db.AfterCommit(() => BumpUser(userId));
     }
 
-    public async Task<string> Create(Guid userId, bool mfaPassed, string? ip, string? userAgent, CancellationToken ct = default)
+    /// <param name="mfaVerified">A second factor was checked for this sign-in (not merely none owed).</param>
+    public async Task<string> Create(Guid userId, bool mfaPassed, string? ip, string? userAgent, CancellationToken ct = default, bool mfaVerified = false)
     {
         var s = await settings.Get<SecuritySettings>(ct);
         var token = Tokens.New();
@@ -91,9 +95,10 @@ public sealed class SessionStore(Db db, SettingsService settings)
                     """, new { userId }, ct)) == 0)
                 throw ApiException.Unauthorized("حساب کاربری فعال نیست.");
             await c.ExecuteAsync(tx.Cmd("""
-                insert into iam.sessions (id, user_id, expires_at, ip, user_agent, mfa_passed)
-                values (@id, @userId, now() + make_interval(hours => @hours), @ip, @ua, @mfaPassed)
-                """, new { id, userId, hours = s.SessionMaxHours, ip, ua = userAgent is { Length: > 300 } u ? u[..300] : userAgent, mfaPassed }, ct));
+                insert into iam.sessions (id, user_id, expires_at, ip, user_agent, mfa_passed, mfa_verified)
+                values (@id, @userId, now() + make_interval(hours => @hours), @ip, @ua, @mfaPassed, @mfaVerified)
+                """, new { id, userId, hours = s.SessionMaxHours, ip, ua = userAgent is { Length: > 300 } u ? u[..300] : userAgent, mfaPassed,
+                    mfaVerified = mfaPassed && mfaVerified }, ct));
             // keep at most N sessions per person: the oldest go first, cached or not
             var ended = await c.QueryAsync<string>(tx.Cmd("""
                 update iam.sessions set revoked_at = now()
@@ -120,7 +125,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
         var userChanges = Interlocked.Read(ref _userChanges);
         var s = await settings.Get<SecuritySettings>(ct);
         var row = await db.One<SessionRow>("""
-            select s.id, s.user_id, s.expires_at, s.last_seen_at, s.mfa_passed, s.revoked_at,
+            select s.id, s.user_id, s.expires_at, s.last_seen_at, s.mfa_passed, s.mfa_verified, s.revoked_at,
                    u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, u.must_change_password
             from iam.sessions s join iam.users u on u.id = s.user_id
             where s.id = @id
@@ -132,7 +137,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
             _cache.TryRemove(id, out _);
             return null;
         }
-        var user = new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, row.MfaPassed, row.MustChangePassword, id);
+        var user = new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, row.MfaPassed, row.MustChangePassword, id, row.MfaVerified);
         var lastWrite = hit?.LastSeenWrite ?? default;
         if (now - lastWrite > TimeSpan.FromMinutes(1))
         {
@@ -163,10 +168,12 @@ public sealed class SessionStore(Db db, SettingsService settings)
         UserChanged(userId);
     }
 
+    /// <summary>A second factor was checked in the session (verification or enrolment): it owes nothing more, and an API
+    /// token made in it may carry two-step sign-in.</summary>
     public async Task MarkMfaPassed(string sessionId, CancellationToken ct = default)
     {
         SessionChanged(sessionId);
-        await db.Exec("update iam.sessions set mfa_passed = true where id = @sessionId", new { sessionId }, ct);
+        await db.Exec("update iam.sessions set mfa_passed = true, mfa_verified = true where id = @sessionId", new { sessionId }, ct);
         SessionChanged(sessionId);
     }
 
@@ -187,19 +194,44 @@ public sealed class SessionStore(Db db, SettingsService settings)
         _cache.Clear();
     }
 
-    /// <summary>API tokens: "Authorization: Bearer rv_…" for integrations (scoped to the owner's permissions).</summary>
-    public async Task<SessionUser?> ValidateApiToken(string token, CancellationToken ct = default)
+    /// <summary>
+    /// API tokens: "Authorization: Bearer rv_…" for integrations (within their scopes and the owner's permissions), read
+    /// on every request. Two-step sign-in: when the policy demands it of the owner, the token counts as having passed it
+    /// only if it was made in a session that checked a second factor and the policy lets tokens carry it
+    /// (<see cref="SecuritySettings.ApiTokensCarryMfa"/>); otherwise the request guard refuses it ("mfa_required"), as
+    /// it refuses a session that still owes the code. The networks are the token's own (checked by the handler).
+    /// </summary>
+    public async Task<ApiTokenUser?> ValidateApiToken(string token, CancellationToken ct = default)
     {
         var hash = Tokens.Sha256(token);
-        var row = await db.One<SessionRow>("""
-            select t.id::text as id, t.user_id, coalesce(t.expires_at, 'infinity') as expires_at, now() as last_seen_at, true as mfa_passed, t.revoked_at,
-                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, false as must_change_password
+        var s = await settings.Get<SecuritySettings>(ct);
+        var row = await db.One<TokenRow>("""
+            select t.id, t.user_id, t.expires_at, t.revoked_at, t.allowed_networks, t.mfa_verified,
+                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at
             from iam.api_tokens t join iam.users u on u.id = t.user_id
             where t.token_hash = @hash
             """, new { hash }, ct);
         if (row is null || row.RevokedAt is not null || row.ExpiresAt <= DateTime.UtcNow || row.Status != "active" || row.DeletedAt is not null) return null;
         _ = db.Exec("update iam.api_tokens set last_used_at = now() where token_hash = @hash and (last_used_at is null or last_used_at < now() - interval '5 minutes')", new { hash });
-        return new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, true, false, "api:" + row.Id);
+        var passed = !MfaPolicy.Demands(s, row.IsSystemAdmin) || (row.MfaVerified && s.ApiTokensCarryMfa);
+        return new ApiTokenUser(new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, passed, false, "api:" + row.Id),
+            row.AllowedNetworks ?? []);
+    }
+
+    private sealed class TokenRow
+    {
+        public Guid Id { get; set; }
+        public Guid UserId { get; set; }
+        public DateTime ExpiresAt { get; set; }
+        public DateTime? RevokedAt { get; set; }
+        public string[]? AllowedNetworks { get; set; }
+        public bool MfaVerified { get; set; }
+        public string Username { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public Guid? OrgUnitId { get; set; }
+        public bool IsSystemAdmin { get; set; }
+        public string Status { get; set; } = "";
+        public DateTime? DeletedAt { get; set; }
     }
 
     private sealed class SessionRow
@@ -209,6 +241,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
         public DateTime ExpiresAt { get; set; }
         public DateTime LastSeenAt { get; set; }
         public bool MfaPassed { get; set; }
+        public bool MfaVerified { get; set; }
         public DateTime? RevokedAt { get; set; }
         public string Username { get; set; } = "";
         public string DisplayName { get; set; } = "";
@@ -225,18 +258,34 @@ public sealed class SessionAuthHandler(
     ILoggerFactory logger,
     UrlEncoder encoder,
     SessionStore sessions,
+    SettingsService settings,
     UserContext who) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
     public const string SchemeName = "RavalSession";
+    private const string RefusedKey = "raval.auth.refused";
+    private sealed record Refusal(string Code, string Title);
 
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
-        who.Ip = Context.Connection.RemoteIpAddress?.ToString();
+        var ip = Context.Connection.RemoteIpAddress;
+        who.Ip = ip?.ToString();
         who.UserAgent = Request.Headers.UserAgent.ToString();
         SessionUser? user = null;
         var auth = Request.Headers.Authorization.ToString();
         if (auth.StartsWith("Bearer rv_", StringComparison.Ordinal))
-            user = await sessions.ValidateApiToken(auth[7..], Context.RequestAborted);
+        {
+            if (await sessions.ValidateApiToken(auth[7..], Context.RequestAborted) is { } token)
+            {
+                // every request of a token comes from where the policy's allow list (as at sign-in) and the token's own
+                // networks allow: anywhere else it signs nobody in, and the answer says why (403, not a sign-in prompt)
+                if (!PasswordPolicy.IpAllowed(await settings.Get<SecuritySettings>(Context.RequestAborted), who.Ip) || !PasswordPolicy.InNetworks(token.Networks, ip))
+                {
+                    Logger.LogWarning("API token {Token} of {User} refused from {Ip}: outside the networks allowed", token.User.SessionId, token.User.Username, who.Ip);
+                    return Refuse("network_not_allowed", "استفاده از این توکن API از این نشانی شبکه مجاز نیست.");
+                }
+                user = token.User;
+            }
+        }
         else if (Request.Cookies.TryGetValue(AppInfo.SessionCookie, out var token) && !string.IsNullOrEmpty(token))
             user = await sessions.Validate(token, Context.RequestAborted);
         if (user is null) return AuthenticateResult.NoResult();
@@ -245,8 +294,23 @@ public sealed class SessionAuthHandler(
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName));
     }
 
+    /// <summary>A credential that is valid but may not be used for this request: nobody is signed in, and an endpoint that
+    /// needs someone answers 403 with the reason (anonymous ones, such as sign-in, still answer).</summary>
+    private AuthenticateResult Refuse(string code, string title)
+    {
+        Context.Items[RefusedKey] = new Refusal(code, title);
+        return AuthenticateResult.Fail(title);
+    }
+
     protected override async Task HandleChallengeAsync(AuthenticationProperties properties)
     {
+        if (Context.Items.TryGetValue(RefusedKey, out var item) && item is Refusal refused)
+        {
+            Response.StatusCode = 403;
+            Response.ContentType = "application/problem+json";
+            await Response.WriteAsJsonAsync(new { status = 403, code = refused.Code, title = refused.Title }, Json.Options);
+            return;
+        }
         Response.StatusCode = 401;
         Response.ContentType = "application/problem+json";
         await Response.WriteAsJsonAsync(new { status = 401, code = "unauthorized", title = "ابتدا وارد شوید." }, Json.Options);
@@ -284,7 +348,7 @@ public sealed class RequestGuardMiddleware(RequestDelegate next)
             // authenticated nobody (it is refused as not signed in). A cookie session needs the header whatever
             // Authorization says: the handler falls back to the cookie for a value that is not an API token.
             var bearer = who.User is { } signedIn
-                ? signedIn.SessionId.StartsWith("api:", StringComparison.Ordinal)
+                ? signedIn.IsApiToken
                 : ctx.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal);
             if (!safe && !bearer && !ctx.Request.Headers.ContainsKey(AppInfo.CsrfHeader))
             {
@@ -294,6 +358,18 @@ public sealed class RequestGuardMiddleware(RequestDelegate next)
             }
             if (who.User is { } u && !Under(path, Always))
             {
+                // an API token takes no two-step step: one that does not carry two-step sign-in the policy demands of its
+                // owner reaches nothing but its own state
+                if (!u.MfaPassed && u.IsApiToken)
+                {
+                    ctx.Response.StatusCode = 403;
+                    await ctx.Response.WriteAsJsonAsync(new
+                    {
+                        status = 403, code = "mfa_required",
+                        title = "ورود دومرحله‌ای برای صاحب این توکن الزامی است و توکن آن را همراه ندارد؛ پس از ورود دومرحله‌ای توکن تازه‌ای بسازید.",
+                    });
+                    return;
+                }
                 if (!u.MfaPassed && !Under(path, MfaStep))
                 {
                     ctx.Response.StatusCode = 403;
@@ -357,6 +433,18 @@ public static class PasswordPolicy
         if (IPAddress.IsLoopback(addr)) return true;
         foreach (var entry in s.IpAllowList)
             if (TryParseNetwork(entry, out var net) && net.Contains(addr)) return true;
+        return false;
+    }
+
+    /// <summary>Whether the address is in one of the networks: none listed allows every address; an unknown address, or a
+    /// loopback one that is not listed, is in none of them (unlike the policy's allow list, nothing is exempt).</summary>
+    public static bool InNetworks(IReadOnlyCollection<string> networks, IPAddress? ip)
+    {
+        if (networks.Count == 0) return true;
+        if (ip is null) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        foreach (var entry in networks)
+            if (TryParseNetwork(entry, out var net) && net.Contains(ip)) return true;
         return false;
     }
 
