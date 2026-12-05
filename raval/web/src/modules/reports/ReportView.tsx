@@ -3,8 +3,9 @@ import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Spin, Tag, Tool
 import { AimOutlined, BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
-import { downloadPost, reportsApi, saveBlob, type NarrativeResult, type PrintFormat, type QueryResult, type ReportOutput, type Visual } from "./api";
+import { downloadPost, reportsApi, saveBlob, type ListPage, type NarrativeResult, type PrintFormat, type QueryResult, type ReportOutput, type Visual } from "./api";
 import { CHART_NAMES, measures as measuresOf } from "./format";
+import { listPaging } from "./list";
 import { combines, fittingTypes, type ChartSettings } from "./charts/options";
 import { pivotModel } from "./charts/pivot";
 import { snapshotPng } from "./charts/snapshot";
@@ -46,7 +47,8 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
  * allowed and audited by the server first, and without the right the card prints as a notice only. The measures' goals
  * (`visual.goals`) colour the tiles, the gauge and the table's cells; whoever may change the visual sets them («هدف»). A
  * bar, line or area chart of one grouping draws every measure — two units on two value axes — each as bars or a line
- * («سری‌ها», `visual.series`), unless one measure is chosen.
+ * («سری‌ها», `visual.series`), unless one measure is chosen. A list («فهرست») is read a page at a time: its table's pager
+ * reads the page asked for again (the saved report's run, else the spec's query), and its Excel file has every row.
  */
 export function ReportView({ output, title, visual, onVisualChange, reportId, height }: {
   output: ReportOutput;
@@ -90,6 +92,21 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     again.then((o) => o.result, () => null).then((result) => { if (live) setFetched({ of: output, result }); });
     return () => { live = false; };
   }, [needsTotals, asked, output, reportId]);
+
+  // a list's other pages: read when its pager asks for them
+  const [page, setPage] = useState<{ of: ReportOutput; result: QueryResult } | null>(null);
+  const [turning, setTurning] = useState(false);
+  const turn = async (p: ListPage) => {
+    setTurning(true);
+    try {
+      const o = reportId ? await reportsApi.run(reportId, p) : await reportsApi.query(output.spec, p);
+      setPage({ of: output, result: o.result });
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setTurning(false);
+    }
+  };
 
   const ms = measuresOf(output.result.columns).filter((m) => m.type !== "date");
   const mixed = ms.some((m) => (m.format ?? "") !== (ms[0]?.format ?? ""));
@@ -139,7 +156,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     }
   };
 
-  const r = (fetched?.of === output ? fetched.result : null) ?? output.result;
+  const r = (page?.of === output ? page.result : null) ?? (fetched?.of === output ? fetched.result : null) ?? output.result;
   return (
     <>
       {!output.canExport && <div className="rpt-print-refused">{NOT_PRINTED}</div>}
@@ -193,15 +210,16 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         }
       >
         {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-        <Spin spinning={needsTotals && !asked}>
-          <ReportChart result={r} type={type} settings={settings} height={height} />
+        <Spin spinning={(needsTotals && !asked) || turning}>
+          <ReportChart result={r} type={type} settings={settings} height={height} onPage={listPaging(r) ? turn : undefined} />
         </Spin>
         <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
           {r.period && <Tag>{r.period.label}</Tag>}
           {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}
           <Tooltip title={output.chart.reason}><Tag>{CHART_NAMES[output.chart.type]}: {output.chart.reason}</Tag></Tooltip>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {faNum(r.rows.length)} ردیف{r.truncated ? " (بخشی از ردیف‌ها)" : ""} · {faNum(r.elapsedMs)} میلی‌ثانیه{r.cached ? " · از حافظه" : ""}
+            {r.total != null ? `${faNum(r.total)} ردیف` : `${faNum(r.rows.length)} ردیف${r.truncated ? " (بخشی از ردیف‌ها)" : ""}`}
+            {" · "}{faNum(r.elapsedMs)} میلی‌ثانیه{r.cached ? " · از حافظه" : ""}
           </Typography.Text>
         </Space>
         <NarrativeBox narrative={narrative} onPolish={polish} polishing={polishing} />

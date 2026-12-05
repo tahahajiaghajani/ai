@@ -296,6 +296,19 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   timeRange?: {field, last?: n days | jalaliYear | thisMonth…}, sort, limit, compare?: previous_period}` compiled
   to parameterised SQL (never string-concatenated values; identifiers only from the catalogue), with statement
   timeout and row cap; results cached briefly per (spec, ACL set).
+- **Lists («فهرست»):** a spec without measures reads the rows themselves (`QuerySpec.IsList`): its dimensions are
+  the columns (up to 20, any field the viewer sees; a list field's values one cell, its labels joined «، »; dates as
+  Jalali labels, with the time when the field has one), ordered by its `sort` (else newest first by its first date
+  column) and then by every column (a stable order: pages neither repeat nor skip a row), `limit` up to the row cap.
+  It is compiled with the same scope, filters, RQL, period and masks as figures, so it lists what the records list
+  shows its reader: a masked field may be a column (shown masked) but no filter, and a sort on it leaves out the
+  rows whose value the viewer may not read. On screen a list is read a page at a time: `POST /query` and `POST
+  /{id}/run` take `offset` and `pageSize` (50 by default, at most 500) and answer `total` (all pages' rows, no more
+  than the limit), `offset` and `pageSize`; a dashboard widget shows its first 10 rows and links to the report; the
+  Excel export and scheduled deliveries carry every row (a number as a number where its value is shown, everything
+  else as text). The catalogue gives each dataset its `listFields`, the columns a list starts with. NL:
+  «فهرست/لیست/ریز/جزئیات/اسامی» ask for a list unless the question asks for figures («تعداد/مجموع/…», «به تفکیک …»,
+  «۵ شعبه برتر» is a ranking); «۱۰ وام …» keeps ten rows.
 - **NL → report:** Persian question → spec via LLM constrained by a JSON schema built from the catalogue
   (dataset/field enums), validated, executed; **rule-based Persian fallback** without AI (dataset/field
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
@@ -390,7 +403,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   for narratives).
 - **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
-  dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
+  dataset, figures or a list of rows — «فهرست ردیف‌ها»: columns, their order, sorts and how many rows —, dimensions,
+  measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
   page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).
 
 ## 6. Identity, administration & notifications — owner: admin

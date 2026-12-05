@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Card, Col, Divider, InputNumber, Row, Select, Space, Switch, Typography } from "antd";
-import { DeleteOutlined, PlayCircleOutlined, PlusOutlined } from "@ant-design/icons";
+import { Button, Card, Col, Divider, InputNumber, Row, Segmented, Select, Space, Switch, Typography } from "antd";
+import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, PlayCircleOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQueries } from "@tanstack/react-query";
 import { ConditionBuilder, type FieldDef } from "@/components/ConditionBuilder";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { RqlInput } from "@/components/RqlInput";
 import { reportsApi, type Catalog, type DatasetInfo, type FieldInfo, type QuerySpec } from "./api";
 import { AGG_NAMES, BUCKET_NAMES, CHART_NAMES, PRESETS } from "./format";
+import { isList, MAX_COLUMNS, moveColumn, toAggregate, toList, withColumns } from "./list";
 
 const GROUPS: Record<string, string> = { form: "فرم‌ها و فهرست‌ها", process: "فرایندها", document: "اسناد", directory: "سازمان", admin: "مدیریت سامانه" };
 const LOOKUP_TYPES = ["user", "unit", "group", "process", "library", "workspace"];
@@ -52,8 +53,10 @@ function conditionFields(ds: DatasetInfo | undefined, lookups: Record<string, { 
 }
 
 const emptySpec = (dataset: string): QuerySpec => ({ dataset, dimensions: [], measures: [{ agg: "count" }], sort: [] });
+const DIRS = [{ value: "asc", label: "صعودی" }, { value: "desc", label: "نزولی" }];
 
-/** The editable spec behind every report: what the question was turned into, changeable by hand. */
+/** The editable spec behind every report: what the question was turned into, changeable by hand — figures (measures by
+ * groupings) or a list of the rows themselves («فهرست ردیف‌ها»: columns, their order, how the rows are ordered and how many). */
 export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; spec: QuerySpec | null; onRun: (spec: QuerySpec) => void; running?: boolean }) {
   const [s, setS] = useState<QuerySpec>(spec ?? emptySpec(catalog.datasets[0]?.key ?? ""));
   useEffect(() => { if (spec) setS(spec); }, [spec]);
@@ -65,6 +68,11 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
   // a masked (sensitive) date cannot bound a time range or be bucketed: that would reveal it
   const dateFields = fields.filter((f) => f.type === "date" && !f.masked);
   const set = (patch: Partial<QuerySpec>) => setS((x) => ({ ...x, ...patch }));
+  const list = isList(s);
+  const columns = s.dimensions.map((d) => d.field);
+  const setColumns = (keys: string[]) => setS((x) => withColumns(x, keys));
+  const columnOptions = [...new Set(columns)].map((k) => ({ value: k, label: field(k)?.label ?? k }));
+  const sorts = s.sort ?? [];
   const tr = s.timeRange ?? null;
   const preset = tr ? tr.preset ?? (tr.jalaliYear ? "custom" : tr.last ? "last_n" : tr.from || tr.to ? "custom" : null) : null;
   const measureFields = (agg: string): FieldInfo[] => fields.filter((f) => f.aggs.includes(agg) && (agg !== "count" || f.type === "bool"));
@@ -76,59 +84,88 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
   return (
     <Card size="small" title="ویرایش دستی گزارش" className="no-print">
       <Row gutter={[16, 12]}>
-        <Col xs={24} md={12}>
+        <Col xs={24} md={10}>
           <Typography.Text type="secondary">منبع داده</Typography.Text>
           <Select style={{ width: "100%" }} showSearch optionFilterProp="label" value={s.dataset} options={datasetOptions(catalog)}
-            onChange={(v) => setS(emptySpec(v))} />
+            onChange={(v) => setS(list ? toList(emptySpec(v), catalog.datasets.find((d) => d.key === v)) : emptySpec(v))} />
           {ds?.description && <Typography.Text type="secondary" style={{ fontSize: 12 }}>{ds.description}</Typography.Text>}
         </Col>
-        <Col xs={24} md={12}>
-          <Typography.Text type="secondary">نمودار</Typography.Text>
-          <Select style={{ width: "100%" }} allowClear placeholder="انتخاب خودکار" value={s.chart ?? undefined}
-            options={Object.entries(CHART_NAMES).map(([value, label]) => ({ value, label }))} onChange={(v) => set({ chart: v ?? null })} />
+        <Col xs={24} md={7}>
+          <Typography.Text type="secondary">خروجی</Typography.Text>
+          <Segmented block value={list ? "list" : "figures"} options={[{ value: "figures", label: "سنجه‌ها" }, { value: "list", label: "فهرست ردیف‌ها" }]}
+            onChange={(v) => setS(v === "list" ? toList(s, ds) : toAggregate(s, ds))} />
         </Col>
+        {!list && (
+          <Col xs={24} md={7}>
+            <Typography.Text type="secondary">نمودار</Typography.Text>
+            <Select style={{ width: "100%" }} allowClear placeholder="انتخاب خودکار" value={s.chart ?? undefined}
+              options={Object.entries(CHART_NAMES).map(([value, label]) => ({ value, label }))} onChange={(v) => set({ chart: v ?? null })} />
+          </Col>
+        )}
       </Row>
 
-      <Divider titlePlacement="start" plain>بُعدها (تفکیک)</Divider>
-      {s.dimensions.map((d, i) => {
-        const f = field(d.field);
-        return (
-          <Space key={i} wrap style={{ marginBottom: 6 }}>
-            <Select style={{ minWidth: 200 }} showSearch optionFilterProp="label" value={d.field}
-              options={dimFields.map((x) => ({ value: x.key, label: x.label + (x.masked ? " (محرمانه)" : "") }))}
-              onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { field: v, bucket: field(v)?.buckets.length ? "jalali_month" : null } : x)) })} />
-            {!!f?.buckets.length && (
-              <Select style={{ minWidth: 130 }} value={d.bucket ?? "jalali_month"} options={f.buckets.map((b) => ({ value: b, label: BUCKET_NAMES[b] ?? b }))}
-                onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { ...x, bucket: v } : x)) })} />
-            )}
-            <Button type="text" danger icon={<DeleteOutlined />} onClick={() => set({ dimensions: s.dimensions.filter((_, j) => j !== i), sort: [] })} />
-          </Space>
-        );
-      })}
-      {s.dimensions.length < 3 && (
-        <Button size="small" icon={<PlusOutlined />} disabled={!dimFields.length}
-          onClick={() => {
-            const f = dimFields.find((x) => !x.highCardinality && !s.dimensions.some((d) => d.field === x.key)) ?? dimFields[0];
-            set({ dimensions: [...s.dimensions, { field: f.key, bucket: f.buckets.length ? "jalali_month" : null }] });
-          }}>بُعد</Button>
-      )}
+      {list ? (
+        <>
+          <Divider titlePlacement="start" plain>ستون‌ها</Divider>
+          {columns.map((key, i) => (
+            <Space key={i} wrap style={{ marginBottom: 6 }}>
+              <Select style={{ minWidth: 220 }} showSearch optionFilterProp="label" value={key} aria-label="ستون"
+                options={fields.map((x) => ({ value: x.key, label: x.label + (x.masked ? " (محرمانه)" : "") }))}
+                onChange={(v) => setColumns(columns.map((c, j) => (j === i ? v : c)))} />
+              <Button type="text" icon={<ArrowUpOutlined />} aria-label="ستون قبل" title="ستون قبل" disabled={i === 0} onClick={() => setColumns(moveColumn(columns, i, -1))} />
+              <Button type="text" icon={<ArrowDownOutlined />} aria-label="ستون بعد" title="ستون بعد" disabled={i === columns.length - 1}
+                onClick={() => setColumns(moveColumn(columns, i, 1))} />
+              <Button type="text" danger icon={<DeleteOutlined />} aria-label="حذف ستون" onClick={() => setColumns(columns.filter((_, j) => j !== i))} />
+            </Space>
+          ))}
+          {columns.length < MAX_COLUMNS && (
+            <Button size="small" icon={<PlusOutlined />} disabled={!fields.length}
+              onClick={() => setColumns([...columns, (fields.find((f) => !columns.includes(f.key)) ?? fields[0]).key])}>ستون</Button>
+          )}
+        </>
+      ) : (
+        <>
+          <Divider titlePlacement="start" plain>بُعدها (تفکیک)</Divider>
+          {s.dimensions.map((d, i) => {
+            const f = field(d.field);
+            return (
+              <Space key={i} wrap style={{ marginBottom: 6 }}>
+                <Select style={{ minWidth: 200 }} showSearch optionFilterProp="label" value={d.field}
+                  options={dimFields.map((x) => ({ value: x.key, label: x.label + (x.masked ? " (محرمانه)" : "") }))}
+                  onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { field: v, bucket: field(v)?.buckets.length ? "jalali_month" : null } : x)) })} />
+                {!!f?.buckets.length && (
+                  <Select style={{ minWidth: 130 }} value={d.bucket ?? "jalali_month"} options={f.buckets.map((b) => ({ value: b, label: BUCKET_NAMES[b] ?? b }))}
+                    onChange={(v) => set({ dimensions: s.dimensions.map((x, j) => (j === i ? { ...x, bucket: v } : x)) })} />
+                )}
+                <Button type="text" danger icon={<DeleteOutlined />} onClick={() => set({ dimensions: s.dimensions.filter((_, j) => j !== i), sort: [] })} />
+              </Space>
+            );
+          })}
+          {s.dimensions.length < 3 && (
+            <Button size="small" icon={<PlusOutlined />} disabled={!dimFields.length}
+              onClick={() => {
+                const f = dimFields.find((x) => !x.highCardinality && !s.dimensions.some((d) => d.field === x.key)) ?? dimFields[0];
+                set({ dimensions: [...s.dimensions, { field: f.key, bucket: f.buckets.length ? "jalali_month" : null }] });
+              }}>بُعد</Button>
+          )}
 
-      <Divider titlePlacement="start" plain>سنجه‌ها</Divider>
-      {s.measures.map((m, i) => (
-        <Space key={i} wrap style={{ marginBottom: 6 }}>
-          <Select style={{ minWidth: 120 }} value={m.agg} options={Object.entries(AGG_NAMES).map(([value, label]) => ({ value, label }))}
-            onChange={(agg) => {
-              const keep = m.field && field(m.field)?.aggs.includes(agg) ? m.field : agg === "count" ? null : measureFields(agg)[0]?.key ?? null;
-              set({ measures: s.measures.map((x, j) => (j === i ? { agg, field: keep } : x)) });
-            }} />
-          <Select style={{ minWidth: 200 }} allowClear={m.agg === "count"} placeholder={m.agg === "count" ? "همهٔ ردیف‌ها" : "فیلد"} value={m.field ?? undefined}
-            options={measureFields(m.agg).map((f) => ({ value: f.key, label: f.label }))}
-            onChange={(v) => set({ measures: s.measures.map((x, j) => (j === i ? { ...x, field: v ?? null } : x)) })} />
-          <Button type="text" danger icon={<DeleteOutlined />} onClick={() => set({ measures: s.measures.filter((_, j) => j !== i), sort: [] })} />
-        </Space>
-      ))}
-      {s.measures.length < 8 && <Button size="small" icon={<PlusOutlined />} onClick={() => set({ measures: [...s.measures, { agg: "count" }] })}>سنجه</Button>}
-      {s.measures.length === 0 && <Typography.Text type="secondary" style={{ marginInlineStart: 8 }}>بدون سنجه، ردیف‌ها فهرست می‌شوند.</Typography.Text>}
+          <Divider titlePlacement="start" plain>سنجه‌ها</Divider>
+          {s.measures.map((m, i) => (
+            <Space key={i} wrap style={{ marginBottom: 6 }}>
+              <Select style={{ minWidth: 120 }} value={m.agg} options={Object.entries(AGG_NAMES).map(([value, label]) => ({ value, label }))}
+                onChange={(agg) => {
+                  const keep = m.field && field(m.field)?.aggs.includes(agg) ? m.field : agg === "count" ? null : measureFields(agg)[0]?.key ?? null;
+                  set({ measures: s.measures.map((x, j) => (j === i ? { agg, field: keep } : x)) });
+                }} />
+              <Select style={{ minWidth: 200 }} allowClear={m.agg === "count"} placeholder={m.agg === "count" ? "همهٔ ردیف‌ها" : "فیلد"} value={m.field ?? undefined}
+                options={measureFields(m.agg).map((f) => ({ value: f.key, label: f.label }))}
+                onChange={(v) => set({ measures: s.measures.map((x, j) => (j === i ? { ...x, field: v ?? null } : x)) })} />
+              <Button type="text" danger icon={<DeleteOutlined />} onClick={() => set({ measures: s.measures.filter((_, j) => j !== i), sort: [] })} />
+            </Space>
+          ))}
+          {s.measures.length < 8 && <Button size="small" icon={<PlusOutlined />} onClick={() => set({ measures: [...s.measures, { agg: "count" }] })}>سنجه</Button>}
+        </>
+      )}
 
       <Divider titlePlacement="start" plain>فیلترها</Divider>
       <ConditionBuilder fields={conditionFields(ds, lookups)} value={s.filters ?? null} onChange={(c) => set({ filters: c })} />
@@ -162,21 +199,43 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
             <div style={{ width: 150 }}><JalaliDateInput value={tr?.to ?? null} onChange={(v) => set({ timeRange: { ...tr, preset: "custom", to: v } })} /></div>
           </>
         )}
-        <Select style={{ minWidth: 180 }} allowClear placeholder="بدون مقایسه" disabled={!tr} value={s.compare ?? undefined}
-          options={[{ value: "previous_period", label: "مقایسه با دورهٔ قبل" }, { value: "previous_year", label: "مقایسه با سال قبل" }]}
-          onChange={(v) => set({ compare: v ?? null })} />
+        {!list && (
+          <Select style={{ minWidth: 180 }} allowClear placeholder="بدون مقایسه" disabled={!tr} value={s.compare ?? undefined}
+            options={[{ value: "previous_period", label: "مقایسه با دورهٔ قبل" }, { value: "previous_year", label: "مقایسه با سال قبل" }]}
+            onChange={(v) => set({ compare: v ?? null })} />
+        )}
       </Space>
 
-      <Divider titlePlacement="start" plain>مرتب‌سازی و تعداد</Divider>
-      <Space wrap>
-        <Select style={{ minWidth: 200 }} allowClear placeholder="مرتب‌سازی پیش‌فرض" value={s.sort?.[0]?.by}
-          options={sortOptions} onChange={(v) => set({ sort: v ? [{ by: v, dir: s.sort?.[0]?.dir ?? "desc" }] : [] })} />
-        <Select style={{ width: 110 }} disabled={!s.sort?.length} value={s.sort?.[0]?.dir ?? "desc"}
-          options={[{ value: "desc", label: "نزولی" }, { value: "asc", label: "صعودی" }]}
-          onChange={(v) => set({ sort: s.sort?.length ? [{ ...s.sort[0], dir: v }] : [] })} />
-        <InputNumber min={1} max={5000} placeholder="همهٔ ردیف‌ها" value={s.limit ?? undefined} onChange={(v) => set({ limit: v ?? null })} />
-        <Space size={4}><Switch size="small" checked={!!s.others} onChange={(v) => set({ others: v })} /><span>گروه «سایر» برای بقیه</span></Space>
-      </Space>
+      <Divider titlePlacement="start" plain>{list ? "ترتیب و تعداد ردیف‌ها" : "مرتب‌سازی و تعداد"}</Divider>
+      {list ? (
+        <>
+          {sorts.map((o, i) => (
+            <Space key={i} wrap style={{ marginBottom: 6 }}>
+              <Select style={{ minWidth: 200 }} value={o.by} options={columnOptions} aria-label="ترتیب بر اساس"
+                onChange={(v) => set({ sort: sorts.map((x, j) => (j === i ? { ...x, by: v } : x)) })} />
+              <Select style={{ width: 110 }} value={o.dir} options={DIRS} aria-label="جهت ترتیب" onChange={(v) => set({ sort: sorts.map((x, j) => (j === i ? { ...x, dir: v } : x)) })} />
+              <Button type="text" danger icon={<DeleteOutlined />} aria-label="حذف ترتیب" onClick={() => set({ sort: sorts.filter((_, j) => j !== i) })} />
+            </Space>
+          ))}
+          <Space wrap>
+            {sorts.length < 3 && columns.length > 0 && (
+              <Button size="small" icon={<PlusOutlined />}
+                onClick={() => set({ sort: [...sorts, { by: columns.find((c) => !sorts.some((o) => o.by === c)) ?? columns[0], dir: "asc" }] })}>ترتیب</Button>
+            )}
+            <InputNumber min={1} max={5000} placeholder="همهٔ ردیف‌ها" aria-label="حداکثر ردیف" value={s.limit ?? undefined} onChange={(v) => set({ limit: v ?? null })} />
+          </Space>
+        </>
+      ) : (
+        <Space wrap>
+          <Select style={{ minWidth: 200 }} allowClear placeholder="مرتب‌سازی پیش‌فرض" value={s.sort?.[0]?.by}
+            options={sortOptions} onChange={(v) => set({ sort: v ? [{ by: v, dir: s.sort?.[0]?.dir ?? "desc" }] : [] })} />
+          <Select style={{ width: 110 }} disabled={!s.sort?.length} value={s.sort?.[0]?.dir ?? "desc"}
+            options={[{ value: "desc", label: "نزولی" }, { value: "asc", label: "صعودی" }]}
+            onChange={(v) => set({ sort: s.sort?.length ? [{ ...s.sort[0], dir: v }] : [] })} />
+          <InputNumber min={1} max={5000} placeholder="همهٔ ردیف‌ها" value={s.limit ?? undefined} onChange={(v) => set({ limit: v ?? null })} />
+          <Space size={4}><Switch size="small" checked={!!s.others} onChange={(v) => set({ others: v })} /><span>گروه «سایر» برای بقیه</span></Space>
+        </Space>
+      )}
 
       <div style={{ marginTop: 16 }}>
         <Button type="primary" icon={<PlayCircleOutlined />} loading={running} disabled={!s.dataset} onClick={() => onRun({ ...s, rql: s.rql?.trim() || null })}>اجرای گزارش</Button>

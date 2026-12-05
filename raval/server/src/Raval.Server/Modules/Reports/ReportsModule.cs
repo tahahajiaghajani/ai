@@ -15,8 +15,9 @@ using Raval.Core.Storage;
 
 namespace Raval.Modules.Reports;
 
-/// <summary>A spec to run; <c>Rql</c> optionally narrows it (AND-ed with the filters, its ORDER BY becomes the sort).</summary>
-public sealed record QueryRequest(JsonNode? Spec, string? Rql = null);
+/// <summary>A spec to run; <c>Rql</c> optionally narrows it (AND-ed with the filters, its ORDER BY becomes the sort). A list is read a
+/// page at a time: from row <c>Offset</c>, <c>PageSize</c> rows (<see cref="ListPage"/>).</summary>
+public sealed record QueryRequest(JsonNode? Spec, string? Rql = null, int? Offset = null, int? PageSize = null);
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
 public sealed record ExportRequest(JsonNode? Spec, string? Title);
@@ -80,6 +81,12 @@ public sealed class ReportsModule : IModule
 
     private static string FileName(string title) => BlobStore.SafeName($"{title} {Jalali.Format(DateTime.UtcNow).Replace('/', '-')}.xlsx");
 
+    /// <summary>Rows of a list a dashboard widget shows (its report's page lists the rest).</summary>
+    public const int WidgetRows = 10;
+
+    /// <summary>The page of a list a screen reads (none for any other result).</summary>
+    private static ListPage? Page(QuerySpec spec, int? offset, int? size) => spec.IsList ? ListPage.Of(offset, size) : null;
+
     public void MapEndpoints(IEndpointRouteBuilder api)
     {
         var g = api.Group("/reports", "reports");
@@ -120,7 +127,7 @@ public sealed class ReportsModule : IModule
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
             if (!string.IsNullOrWhiteSpace(req.Rql)) spec = await RqlFilter.Apply(spec, ds, scope, req.Rql, sc, ct);
-            var result = await engine.Run(sc, spec, ct);
+            var result = await engine.Run(sc, spec, ct, page: Page(spec, req.Offset, req.PageSize));
             return Results.Ok(Present(ds, spec, result, scope.CanExport));
         });
 
@@ -132,8 +139,8 @@ public sealed class ReportsModule : IModule
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-            // facts only: drawn as nothing (no pivot's subtotals)
-            var result = await engine.Run(sc, spec, ct, chart: "table");
+            // facts only: drawn as nothing (no pivot's subtotals); of a list, how many rows it has
+            var result = await engine.Run(sc, spec, ct, chart: "table", page: spec.IsList ? new ListPage(0, 1) : null);
             var facts = Narrative.Facts(result, spec);
             var s = await settings.Get<ReportSettings>(ct);
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
@@ -217,8 +224,8 @@ public sealed class ReportsModule : IModule
             var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
             var warnings = new List<string>();
             var spec = ReportStore.Apply(r.Query, ds, input?.TimeRange, input?.Filters, warnings);
-            // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one)
-            var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart);
+            // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one); a list's page
+            var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart, page: Page(spec, input?.Offset, input?.PageSize));
             result.Warnings.AddRange(warnings);
             return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
         });
@@ -317,8 +324,9 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
-                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles)
-                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart);
+                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles); a list's first rows
+                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart,
+                        page: spec.IsList ? new ListPage(0, WidgetRows) : null);
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));

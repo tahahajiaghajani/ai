@@ -84,7 +84,7 @@ public static partial class NlParser
 
     // ------------------------------------------------------------------------------------------ vocabulary
     /// <summary>Restricted: the name of a sensitive field the person may not see (recognised only to say so).</summary>
-    internal enum K { Dataset, Field, Option, Agg, People, Distinct, Share, DimMarker, Which, Bucket, Trend, Time, TopDesc, TopAsc, SortDesc, SortAsc, Chart, Compare, Me, MyUnit, Negation, Comparator, Number, Currency, Restricted }
+    internal enum K { Dataset, Field, Option, Agg, People, Distinct, Share, DimMarker, Which, Bucket, Trend, Time, TopDesc, TopAsc, SortDesc, SortAsc, Chart, Compare, Me, MyUnit, Negation, Comparator, Number, Currency, Restricted, List }
 
     internal sealed record Phrase(string[] Stems, K Kind, object? Payload, int Priority = 0);
     internal sealed record Hit(int Start, int Len, K Kind, object? Payload, int Priority)
@@ -170,7 +170,9 @@ public static partial class NlParser
         C("treemap", "درختی", "نقشه درختی", "مستطیلی");
         C("sankey", "سنکی", "جریان", "جریانی", "نمودار جریان");
         C("radar", "راداری", "رادار", "عنکبوتی");
-        C("table", "جدول", "جدولی", "فهرست", "لیست");
+        C("table", "جدول", "جدولی");
+        // the rows themselves, not figures about them: a list («فهرست وام‌های بالای یک میلیارد با شعبه»)
+        v.AddRange(P(K.List, null, 2, "فهرست", "لیست", "ریز", "جزئیات", "اسامی"));
         C("pivot", "جدول محوری", "پیوت", "ماتریس", "جدول متقاطع");
         C("kpi", "کارت", "کارت عدد", "شاخص کلیدی");
         v.AddRange(P(K.Compare, "previous_period", 3, "مقایسه", "در مقایسه با دوره قبل", "مقایسه با دوره قبل", "نسبت به دوره قبل", "نسبت به ماه قبل",
@@ -560,10 +562,17 @@ public static partial class NlParser
         public readonly List<FieldDef> Candidates = [];
         public readonly List<TimeRangeSpec> Times = [];
         public int? PendingLimit;
+        /// <summary>«۱۰ وام …»: how many rows a list keeps.</summary>
+        public int? ListLimit;
         public bool PersonQuestion;
         public FieldDef? TimeField;
         public string? Bucket;
         public bool Trend, Share, Ranking, Me, MyUnit;
+        /// <summary>A list is asked for («فهرست», «لیست»); with a figure (<see cref="Totalled"/>) or a grouping (<see cref="Grouped"/>) asked
+        /// for too, it is a table of those instead.</summary>
+        public bool List, Totalled, Grouped;
+        /// <summary>«بیشترین/کمترین X» in a list: its rows ordered by X.</summary>
+        public (FieldDef Field, string Dir)? ListOrder;
         public TimeRangeSpec? Time => Times.Count == 0 ? null : Compare is not null && Times.Count > 1 ? Times[0] : Times[^1];
         public string? SortDir;
         public int? Limit;
@@ -673,15 +682,20 @@ public static partial class NlParser
                     }
                     pendingAgg = a.Agg;
                     pendingAggEnd = h.End;
+                    // a figure asked for: counted, summed, averaged (the largest or smallest may order a list instead)
+                    if (a.Agg is not ("max" or "min")) b.Totalled = true;
                     if (a.Agg == "count") AddMeasure("count", null);
                     else unknownMeasure ??= Unexplained(h.End);
                     break;
                 }
                 case K.People:
+                    b.Totalled = true;
                     if (ds.Field(ds.MeField) is { } person) AddMeasure("count_distinct", person);
                     else AddMeasure("count", null);
                     break;
+                case K.List: b.List = true; break;
                 case K.Distinct:
+                    b.Totalled = true;
                     if (lastField is not null && h.Start - lastFieldEnd <= 1 && b.Measures.Count > 0 && b.Measures[^1].Agg == "count")
                     {
                         b.Measures.RemoveAt(b.Measures.Count - 1);
@@ -690,14 +704,15 @@ public static partial class NlParser
                         b.Candidates.Remove(lastField);
                     }
                     break;
-                case K.Share: b.Share = true; break;
-                case K.DimMarker: pendingDimEnd = h.End; break;
-                case K.Which: pendingDimEnd = h.End; b.Ranking = true; if (h.Payload is "person") b.PersonQuestion = true; break;
+                case K.Share: b.Share = b.Grouped = true; break;
+                case K.DimMarker: pendingDimEnd = h.End; b.Grouped = true; break;
+                case K.Which: pendingDimEnd = h.End; b.Ranking = b.Grouped = true; if (h.Payload is "person") b.PersonQuestion = true; break;
                 case K.Bucket:
+                    b.Grouped = true;
                     b.Bucket = (string)h.Payload!;
                     if (next?.Kind == K.Field && ((FieldDef)next.Payload!).IsTime && Near(next, 2)) { b.TimeField = (FieldDef)next.Payload!; i++; }
                     break;
-                case K.Trend: b.Trend = true; break;
+                case K.Trend: b.Trend = b.Grouped = true; break;
                 case K.Time:
                     b.Times.Add((TimeRangeSpec)h.Payload!);
                     break;
@@ -720,7 +735,7 @@ public static partial class NlParser
                 case K.SortDesc: b.SortDir = "desc"; break;
                 case K.SortAsc: b.SortDir = "asc"; break;
                 case K.Chart: b.Chart = (string)h.Payload!; break;
-                case K.Compare: b.Compare = (string)h.Payload!; break;
+                case K.Compare: b.Compare = (string)h.Payload!; b.Grouped = true; break;
                 case K.Me: b.Me = true; break;
                 case K.MyUnit: b.MyUnit = true; break;
                 case K.Negation: negEnd = h.End; break;
@@ -770,7 +785,13 @@ public static partial class NlParser
                         break;
                     }
                     if (n is >= 1300 and <= 1500 && n == Math.Floor(n) && b.Times.Count == 0) { b.Times.Add(new TimeRangeSpec { JalaliYear = (int)n }); break; }
-                    if (n is >= 1 and <= 100 && n == Math.Floor(n) && next?.Kind == K.Field && Near(next)) b.PendingLimit = (int)n;
+                    if (n is >= 1 and <= 1000 && n == Math.Floor(n) && next?.Kind == K.Dataset && Near(next)) b.ListLimit ??= (int)n;
+                    if (n is >= 1 and <= 100 && n == Math.Floor(n) && next?.Kind == K.Field && Near(next))
+                    {
+                        b.PendingLimit = (int)n;
+                        // «۵ شعبه …»: rows that are values of a grouping, not records (a list of them is a ranking)
+                        if (((FieldDef)next.Payload!).Dimension) b.Grouped = true;
+                    }
                     break;
                 }
                 case K.Field:
@@ -786,6 +807,8 @@ public static partial class NlParser
                         if (f.IsNumeric || (f.IsTime && agg is "max" or "min") || (f.Type == FieldType.Bool && agg is "avg" or "sum"))
                         {
                             measureNamed = true;
+                            // «فهرست وام‌ها با بیشترین مبلغ»: a list ordered by it
+                            if (agg is "max" or "min" && f.Type != FieldType.Bool) b.ListOrder ??= (f, agg == "max" ? "desc" : "asc");
                             if (agg is "max" or "min" && f.IsNumeric && (b.Ranking || b.Dimensions.Count > 0 || pendingDimEnd >= 0))
                             {
                                 // «کدام شعبه بیشترین مبلغ را داشته» → rank groups by the total
@@ -855,6 +878,15 @@ public static partial class NlParser
             b.Filters.Add(new JsonObject { ["field"] = meField.Key, ["op"] = "isMe" });
         if (b.MyUnit && ds.Field(ds.UnitField) is { } unitField)
             b.Filters.Add(new JsonObject { ["field"] = unitField.Key, ["op"] = "inMyUnit" });
+
+        if (b.List && !b.Totalled && !b.Grouped)
+        {
+            // «فهرست …»: the rows themselves, with the fields the question names (else the dataset's own columns)
+            Finish(ListSpec(b, ds));
+            return;
+        }
+        // «فهرست تعداد … به تفکیک …»: a table of the figures
+        if (b.List) b.Chart ??= "table";
 
         if (b.Share && b.Dimensions.Count == 0 && b.Candidates.All(c => !c.Dimension || c.HighCardinality) && b.Measures.All(m => m.Agg == "count" && m.Field is null))
         {
@@ -927,22 +959,67 @@ public static partial class NlParser
             if (b.Chart is "pie" or "donut" or "treemap" || b.Share) spec.Others = spec.Limit is not null;
         }
 
-        // confidence: share of meaningful words understood
-        var meaningful = 0;
-        var understood = 0;
-        for (var k = 0; k < toks.Count; k++)
+        Finish(spec);
+
+        void Finish(QuerySpec spec)
         {
-            if (toks[k].Stem == "⟨n⟩") continue;
-            var stop = Stop.Contains(toks[k].Stem);
-            var covered = taken[k] || hits.Any(x => x.Start <= k && k < x.End);
-            if (stop && !covered) continue;
-            meaningful++;
-            if (covered) understood++;
-            else if (result.Unknown.Count < 8) result.Unknown.Add(toks[k].Stem);
+            if (b.Filters.Count > 0 && spec.Filters is null) spec.Filters = new JsonObject { ["all"] = new JsonArray(b.Filters.Select(x => (JsonNode)x).ToArray()) };
+            // confidence: share of meaningful words understood
+            var meaningful = 0;
+            var understood = 0;
+            for (var k = 0; k < toks.Count; k++)
+            {
+                if (toks[k].Stem == "⟨n⟩") continue;
+                var stop = Stop.Contains(toks[k].Stem);
+                var covered = taken[k] || hits.Any(x => x.Start <= k && k < x.End);
+                if (stop && !covered) continue;
+                meaningful++;
+                if (covered) understood++;
+                else if (result.Unknown.Count < 8) result.Unknown.Add(toks[k].Stem);
+            }
+            var coverage = meaningful == 0 ? 0 : (double)understood / meaningful;
+            result.Confidence = Math.Round(Math.Clamp((datasetNamed ? 0.35 : 0.2) + 0.65 * coverage, 0, 1), 2);
+            result.Spec = spec;
         }
-        var coverage = meaningful == 0 ? 0 : (double)understood / meaningful;
-        result.Confidence = Math.Round(Math.Clamp((datasetNamed ? 0.35 : 0.2) + 0.65 * coverage, 0, 1), 2);
-        result.Spec = spec;
+    }
+
+    /// <summary>
+    /// A list a question asks for («فهرست وام‌های بالای یک میلیارد با شعبه»): a column for what names each row, the fields the
+    /// question names — the ones it mentions, groups by, compares with a number or orders by — and the date the rows are listed
+    /// by; the dataset's own columns when it names none. Its filters and period are the question's; «بیشترین/کمترین X» orders the
+    /// rows by X, and «۱۰ تای اول» or «۱۰ وام …» keeps that many.
+    /// </summary>
+    private static QuerySpec ListSpec(Builder b, DatasetDef ds)
+    {
+        var timeField = b.TimeField ?? ds.Field(ds.DefaultTime);
+        var columns = new List<DimensionSpec>();
+        void Col(FieldDef? f)
+        {
+            if (f is not null && columns.Count < QueryCompiler.MaxColumns && columns.All(c => c.Field != f.Key)) columns.Add(new DimensionSpec { Field = f.Key });
+        }
+        var named = new List<FieldDef>();
+        named.AddRange(b.Dimensions.Select(d => ds.Field(d.Field)).OfType<FieldDef>());
+        named.AddRange(b.Candidates);
+        named.AddRange(b.Measures.Select(m => ds.Field(m.Field)).OfType<FieldDef>());
+        named.AddRange(b.Filters.Where(x => x.Str("op") is "gt" or "gte" or "lt" or "lte" or "between").Select(x => ds.Field(x.Str("field"))).OfType<FieldDef>());
+        var defaults = Catalog.ListFields(ds);
+        if (named.Count == 0) foreach (var k in defaults) Col(ds.Field(k));
+        else
+        {
+            Col(ds.Field(defaults.FirstOrDefault()));
+            foreach (var f in named) Col(f);
+            Col(timeField);
+        }
+        var spec = new QuerySpec { Dataset = ds.Key, Dimensions = columns, Chart = "table" };
+        if (b.Time is not null && timeField is not null)
+        {
+            spec.TimeRange = b.Time;
+            if (timeField.Key != ds.DefaultTime) spec.TimeRange.Field = timeField.Key;
+        }
+        if (b.ListOrder is { } order) spec.Sort = [new SortSpec { By = order.Field.Key, Dir = order.Dir }];
+        else if (b.SortDir is { } dir && named.FirstOrDefault(f => f.IsNumeric) is { } figure) spec.Sort = [new SortSpec { By = figure.Key, Dir = dir }];
+        spec.Limit = b.Limit ?? b.PendingLimit ?? b.ListLimit;
+        return spec;
     }
 
     /// <summary>Sum for amounts and counts, average for durations, rates and other measures.</summary>

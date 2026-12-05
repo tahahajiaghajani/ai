@@ -326,6 +326,47 @@ public class ReportPureTests
         Assert.Contains("نتیجه بررسی: تأیید شده", text);
     }
 
+    [Fact]
+    public void AListIsTheRowsTheQuestionAsksFor()
+    {
+        // «فهرست …»: the rows themselves — what names each, the fields the question names and their date —, filtered as it says
+        var p = Parse("فهرست وام‌های بالای ۱۰۰ میلیون تومان با شعبه");
+        Assert.True(p.Spec!.IsList);
+        Assert.Equal(ReportSeed.Dataset, p.Spec.Dataset);
+        Assert.Equal(["number", "branch", "amount", "createdAt"], p.Spec.Dimensions.Select(d => d.Field));
+        Assert.Equal(("gt", 1_000_000_000m), (Filter(p.Spec, "amount")!.Str("op"), Filter(p.Spec, "amount")!["value"]!.GetValue<decimal>()));
+        Assert.Equal(("table", (int?)null), (p.Spec.Chart, p.Spec.Limit));
+        Assert.StartsWith("فهرست درخواست وام با ستون‌های شماره و شعبه", NlService.Describe(Loan, p.Spec));
+
+        // ordered by the largest of a field, as many as asked
+        foreach (var q in new[] { "لیست ۱۰ وام اول با بیشترین مبلغ وام", "فهرست ۱۰ وام با بیشترین مبلغ وام" })
+        {
+            p = Parse(q);
+            Assert.True(p.Spec!.IsList);
+            Assert.Equal(("amount", "desc", (int?)10), (p.Spec.Sort.Single().By, p.Spec.Sort.Single().Dir, p.Spec.Limit));
+            Assert.Equal(["number", "amount", "createdAt"], p.Spec.Dimensions.Select(d => d.Field));
+        }
+
+        // no field named: the dataset's own columns
+        p = Parse("فهرست کارهای معوق من");
+        Assert.True(p.Spec!.IsList);
+        Assert.Equal("tasks", p.Spec.Dataset);
+        Assert.Equal(Raval.Modules.Reports.Catalog.ListFields(SystemDatasets.All.Single(d => d.Key == "tasks")), p.Spec.Dimensions.Select(d => d.Field));
+        Assert.Equal("true", Filter(p.Spec, "overdue")!["value"]!.ToJsonString());
+        Assert.Equal("isMe", Filter(p.Spec, "assignee")!.Str("op"));
+
+        // a figure or a grouping asked for: a table of those, not the rows
+        p = Parse("فهرست تعداد وام‌ها به تفکیک شعبه");
+        Assert.False(p.Spec!.IsList);
+        Assert.Equal(("count", "branch", "table"), (p.Spec.Measures.Single().Agg, p.Spec.Dimensions.Single().Field, p.Spec.Chart));
+        p = Parse("لیست ۵ شعبه برتر از نظر مبلغ وام");
+        Assert.False(p.Spec!.IsList);
+        Assert.Equal(("sum", "amount", "branch", (int?)5), (p.Spec.Measures.Single().Agg, p.Spec.Measures.Single().Field, p.Spec.Dimensions.Single().Field, p.Spec.Limit));
+        p = Parse("جدول وام‌ها بر اساس نوع وام");
+        Assert.False(p.Spec!.IsList);
+        Assert.Equal(("loanType", "table"), (p.Spec.Dimensions.Single().Field, p.Spec.Chart));
+    }
+
     // ------------------------------------------------------------------------------------------ charts & narratives
     private static QueryResult Result(string? bucket, (string Key, string Label, double Value)[] rows, string agg = "count", string? format = "integer", double? total = null,
         bool truncated = false)

@@ -180,6 +180,8 @@ public static class FormDatasets
         var createdAt = Column("createdAt");
         var createdBy = Column("createdBy");
         var orgUnit = Column("orgUnit");
+        // a list of the form's records starts with their number, their first few fields (none confidential), date and submitter
+        List<string> listFields = [Sys("number"), .. fields.Where(f => !f.Sensitive && (f.Dimension || f.IsNumeric)).Take(5).Select(f => f.Key), createdAt, createdBy];
         fields.AddRange(
         [
             Date(createdAt, "تاریخ ثبت", "r.created_at", ["تاریخ ایجاد", "زمان ثبت", "ثبت"]),
@@ -212,7 +214,7 @@ public static class FormDatasets
             Description = $"رکوردهای فرم «{form.Title}» (نسخهٔ {form.CurrentVersion}).",
             Synonyms = [.. synonyms.Distinct()],
             From = "forms.records r",
-            Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key,
+            Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key, ListFields = listFields,
             SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion, RqlNames = rqlNames,
             ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, masks, ct),
         };

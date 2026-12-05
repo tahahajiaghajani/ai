@@ -32,6 +32,8 @@ export interface DatasetInfo {
   defaultMeasureField?: string | null;
   workspaceId?: string | null;
   canExport: boolean;
+  /** the columns a list («فهرست») of it starts with */
+  listFields?: string[];
   fields: FieldInfo[];
 }
 
@@ -81,6 +83,8 @@ export interface ResultColumn {
   format?: string | null;
   unit?: string | null;
   masked: boolean;
+  /** a list's column of a list field: each row's values in one cell (an array; its label holds them all) */
+  multi?: boolean;
 }
 
 export type Row = Record<string, any>;
@@ -110,6 +114,17 @@ export interface QueryResult {
   /** the subtotals of two or three groupings with measures drawn as a pivot (none for a result drawn otherwise: drawn as one on
    * screen only, it is run again with `chart: "pivot"`) */
   pivot?: PivotTotals | null;
+  /** a list's rows in all — of every page, no more than its limit — (none for a report of figures) */
+  total?: number | null;
+  /** the page of a list read a page at a time: its first row (from 0) and its size */
+  offset?: number | null;
+  pageSize?: number | null;
+}
+
+/** A page of a list (a spec without measures): its first row (from 0) and how many rows. */
+export interface ListPage {
+  offset: number;
+  pageSize: number;
 }
 
 /** A pivot's subtotals, computed by the server over every row the result reads (exact for any aggregate, and for a cut
@@ -323,7 +338,8 @@ export interface Schedule {
 
 export const reportsApi = {
   catalog: () => api.get<Catalog>("/reports/catalog"),
-  query: (spec: QuerySpec) => api.post<ReportOutput>("/reports/query", { spec }),
+  /** `page`: the page of a list to read (the first fifty rows without one) */
+  query: (spec: QuerySpec, page?: ListPage) => api.post<ReportOutput>("/reports/query", { spec, ...page }),
   nl: (question: string, dataset?: string | null, ai = true) => api.post<NlAnswer>("/reports/nl", { question, dataset, ai }),
   narrative: (spec: QuerySpec, title?: string) => api.post<NarrativeResult>("/reports/narrative", { spec, title }),
   questions: () => api.get<{ question: string; dataset?: string; createdAt: string }[]>("/reports/questions"),
@@ -334,8 +350,10 @@ export const reportsApi = {
     api.post<{ id: string }>("/reports", body),
   update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: Visual }) => api.put(`/reports/${id}`, body),
   remove: (id: string) => api.del(`/reports/${id}`),
-  /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one) */
-  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any; chart?: string }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
+  /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one); `offset`
+   * and `pageSize`: the page of a list */
+  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any; chart?: string } & Partial<ListPage>) =>
+    api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
   schedules: (id: string) => api.get<Schedule[]>(`/reports/${id}/schedules`),
   addSchedule: (id: string, body: any) => api.post<{ id: string }>(`/reports/${id}/schedules`, body),
   dashboardSchedules: (id: string) => api.get<Schedule[]>(`/dashboards/${id}/schedules`),

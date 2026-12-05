@@ -24,7 +24,9 @@ public sealed class ReportsFixture : IAsyncLifetime
     public ReportEngine Engine => App.Services.GetRequiredService<ReportEngine>();
 
     /// <param name="chart">the chart it is drawn as (a pivot's subtotals come with a result drawn as one)</param>
-    public Task<QueryResult> Run(Guid user, QuerySpec spec, string? chart = null) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec, chart: chart);
+    /// <param name="page">the page of a list to read</param>
+    public Task<QueryResult> Run(Guid user, QuerySpec spec, string? chart = null, ListPage? page = null) =>
+        Engine.Run(Engine.Context(ReportSeed.Who(user)), spec, chart: chart, page: page);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<HttpClient>> _clients = new();
 
@@ -603,5 +605,67 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             Assert.Equal(["contains", "contains"], filters[1]!["any"]!.AsArray().Select(x => x!["op"]!.ToString()));
         }
         finally { fx.App.Ai.Responder = null; }
+    }
+
+    private string Number(SeedRecord r) => $"L-{S.Records.IndexOf(r):D4}";
+
+    [DbFact]
+    public async Task AListReadsItsRowsAPageAtATimeWithTheirTotal()
+    {
+        // the analyst's home loans with more columns than a report groups by, the largest first
+        string[] columns = ["number", "applicantName", "branch", "amount", "loanType", "decision", "installments", "requestDate", "vip", "createdAt"];
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [.. columns.Select(c => new DimensionSpec { Field = c })],
+            Filters = JsonNode.Parse("""{"field":"loanType","op":"eq","value":"home"}"""),
+            Sort = [new() { By = "amount", Dir = "desc" }, new() { By = "number", Dir = "asc" }],
+        };
+        var expected = S.Records.Where(x => !x.Shared && x.LoanType == "home").OrderByDescending(x => x.Amount).ThenBy(Number, StringComparer.Ordinal).ToList();
+        Assert.Equal(60, expected.Count);
+
+        var pages = new List<QueryResult>();
+        for (var offset = 0; offset < 85; offset += 25) pages.Add(await fx.Run(S.Analyst, spec, page: new ListPage(offset, 25)));
+        Assert.Equal([25, 25, 10, 0], pages.Select(p => p.Rows.Count));
+        Assert.All(pages, p => Assert.Equal(((long?)60, (int?)25), (p.Total, p.PageSize)));
+        Assert.Equal([0, 25, 50, 75], pages.Select(p => p.Offset ?? -1));
+        // the pages are the list in its order, each row once
+        Assert.Equal(expected.Select(Number), pages.SelectMany(p => p.Rows).Select(r => r["d0"]!.ToString()));
+
+        // its values as anywhere else: numbers, option labels, «بله/خیر», Jalali dates (with the time where it has one)
+        var top = expected[0];
+        var first = pages[0].Rows[0];
+        Assert.Equal(("number", top.Amount), (pages[0].Columns[3].Type, N(first["d3"])));
+        Assert.Equal(top.Branch switch { "tehran" => "تهران", "isfahan" => "اصفهان", _ => "مشهد" }, first["d2Label"]!.ToString());
+        Assert.Equal(("مسکن", top.Vip ? "بله" : "خیر"), (first["d4Label"]!.ToString(), first["d8Label"]!.ToString()));
+        Assert.Equal(Jalali.Format(Jalali.FromTehran(Jalali.ToTehran(top.CreatedAt).Date), persianDigits: true), first["d7Label"]!.ToString());
+        Assert.Equal(Jalali.Format(top.CreatedAt, withTime: true, persianDigits: true), first["d9Label"]!.ToString());
+
+        // read whole (an Excel file, a delivery): every row, as many as its limit
+        var whole = await fx.Run(S.Analyst, spec);
+        Assert.Equal((60, (long?)60, (int?)null, false), (whole.Rows.Count, whole.Total, whole.Offset, whole.Truncated));
+        spec.Limit = 30;
+        var limited = await fx.Run(S.Analyst, spec);
+        Assert.Equal((30, (long?)30, true), (limited.Rows.Count, limited.Total, limited.Truncated));
+        Assert.Equal(expected.Take(30).Select(Number), limited.Rows.Select(r => r["d0"]!.ToString()));
+        // a page reads no row past the limit
+        var last = await fx.Run(S.Analyst, spec, page: new ListPage(25, 25));
+        Assert.Equal((5, (long?)30), (last.Rows.Count, last.Total));
+        Assert.Equal(expected.Skip(25).Take(5).Select(Number), last.Rows.Select(r => r["d0"]!.ToString()));
+        var beyond = await fx.Run(S.Analyst, spec, page: new ListPage(50, 25));
+        Assert.Equal((0, (long?)30), (beyond.Rows.Count, beyond.Total));
+
+        // up to twenty columns; no comparison with the previous period (it compares figures)
+        var wide = new QuerySpec { Dataset = ReportSeed.Dataset, Dimensions = [.. Enumerable.Repeat("branch", 20).Select(f => new DimensionSpec { Field = f })] };
+        Assert.Equal(20, (await fx.Run(S.Analyst, wide, page: new ListPage(0, 5))).Columns.Count);
+        wide.Dimensions.Add(new DimensionSpec { Field = "amount" });
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Analyst, wide))).Status);
+        var compared = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "number" }], Compare = "previous_period", TimeRange = new TimeRangeSpec { Preset = "this_year" },
+        };
+        Assert.Equal(422, (await Assert.ThrowsAsync<ApiException>(() => fx.Run(S.Analyst, compared))).Status);
+        // a report of figures is never read a page at a time: the page is ignored
+        var grouped = await fx.Run(S.Analyst, ReportsFixture.Spec(ReportSeed.Dataset, "branch"), page: new ListPage(1, 1));
+        Assert.Equal((3, (long?)null), (grouped.Rows.Count, grouped.Total));
     }
 }

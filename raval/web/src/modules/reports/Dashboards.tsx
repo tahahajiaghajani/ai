@@ -5,7 +5,7 @@ import {
   PlusOutlined, PrinterOutlined, SaveOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
@@ -125,6 +125,9 @@ function WidgetView({ w, run, infographic, height, logImage }: {
         {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
         <ReportChart result={out.result} type={type} height={height}
           settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals, series: run.report?.visual?.series }} />
+        {out.result.total != null && out.result.total > out.result.rows.length && run.report && (
+          <Link className="no-print" to={`/reports/${run.report.id}`}>همهٔ ردیف‌ها</Link>
+        )}
         {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
       </Card>
     </>

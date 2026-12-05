@@ -114,6 +114,8 @@ public sealed class DatasetDef
     public string? UnitField { get; init; }
     /// <summary>Numeric field summed when a question asks «مجموع» without naming one.</summary>
     public string? DefaultMeasureField { get; init; }
+    /// <summary>The columns a list of the dataset starts with («فهرست پرونده‌ها» without naming any): what names a row first.</summary>
+    public IReadOnlyList<string> ListFields { get; init; } = [];
     /// <summary>Container securable (form, process) when the dataset belongs to one.</summary>
     public Guid? SecurableId { get; init; }
     public Guid? WorkspaceId { get; init; }
@@ -148,7 +150,7 @@ public sealed class DatasetDef
             Key = Key, Label = Label, Noun = Noun, Description = Description, Synonyms = Synonyms, Group = Group, From = From,
             Fields = Fields.Where(f => !hidden.Contains(f.Key)).Select(f => read is null ? f : read(f)).ToList(),
             DefaultTime = Keep(DefaultTime), MeField = Keep(MeField), UnitField = Keep(UnitField), DefaultMeasureField = Keep(DefaultMeasureField),
-            SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, RqlNames = RqlNames, ScopeOf = ScopeOf,
+            ListFields = [.. ListFields.Where(k => !hidden.Contains(k))], SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, RqlNames = RqlNames, ScopeOf = ScopeOf,
         };
     }
 }

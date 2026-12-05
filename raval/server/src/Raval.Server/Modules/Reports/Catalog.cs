@@ -78,9 +78,20 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
     public static object Describe(DatasetDef ds, Scope scope) => new
     {
         ds.Key, ds.Label, ds.Noun, ds.Group, ds.Description, ds.DefaultTime, ds.MeField, ds.UnitField, ds.DefaultMeasureField, ds.WorkspaceId,
-        canExport = scope.CanExport,
+        canExport = scope.CanExport, listFields = ListFields(ds),
         fields = ds.Fields.Select(f => DescribeField(f, scope)),
     };
+
+    /// <summary>The columns a list of the dataset starts with: its own (<see cref="DatasetDef.ListFields"/>) that exist for the person,
+    /// else its first fields that name or tell rows apart, and its date.</summary>
+    public static List<string> ListFields(DatasetDef ds)
+    {
+        var keys = ds.ListFields.Where(k => ds.Field(k) is not null).ToList();
+        if (keys.Count > 0) return keys;
+        keys = [.. ds.Fields.Where(f => f.Dimension && !f.IsTime && !f.Key.StartsWith('_')).Take(5).Select(f => f.Key)];
+        if (ds.DefaultTime is { } t && ds.Field(t) is not null && !keys.Contains(t)) keys.Add(t);
+        return keys;
+    }
 
     public static object DescribeField(FieldDef f, Scope scope)
     {

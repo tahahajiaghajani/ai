@@ -2,25 +2,27 @@ import { useMemo } from "react";
 import ReactECharts from "echarts-for-react";
 import { Empty, Table, Typography } from "antd";
 import { faNum } from "@/lib/persian";
-import type { Goal, QueryResult, ResultColumn, Row } from "../api";
+import type { Goal, ListPage, QueryResult, ResultColumn, Row } from "../api";
 import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
+import { listPaging, pageOf } from "../list";
 import { cellStatus, goalStatus } from "./goals";
 import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, STATUS, SURFACE, TEXT2, type ChartSettings } from "./options";
 import { pivotModel, type PivotLine } from "./pivot";
 
 /**
  * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart (canvas: an image of the card it is in takes
- * the chart from its instance, charts/snapshot.ts).
+ * the chart from its instance, charts/snapshot.ts). A list's table turns its pages with `onPage`.
  */
-export function ReportChart({ result, type, settings, height = 340 }: {
+export function ReportChart({ result, type, settings, height = 340, onPage }: {
   result: QueryResult;
   type: string;
   settings?: ChartSettings;
   height?: number;
+  onPage?: (page: ListPage) => void;
 }) {
   const option = useMemo(() => (type === "kpi" || type === "table" || type === "pivot" ? null : buildOption(result, type, settings)), [result, type, settings]);
   if (type === "kpi") return <KpiTiles result={result} goals={settings?.goals} />;
-  if (type === "table") return <ResultTable result={result} goals={settings?.goals} />;
+  if (type === "table") return <ResultTable result={result} goals={settings?.goals} onPage={onPage} />;
   if (type === "pivot") return <PivotTable result={result} goals={settings?.goals} />;
   if (!result.rows.length) return <Empty description="داده‌ای برای نمایش نیست" />;
   if (!option) return <Empty description="این نمودار برای این داده مناسب نیست؛ نوع دیگری را انتخاب کنید." />;
@@ -100,22 +102,39 @@ function Sparkline({ result, column, timeKey }: { result: QueryResult; column: R
 }
 
 // ---------------------------------------------------------------------------------------------- table
+/** A list's cell: a number formatted as its field is where its value is shown, else its label (a mask, «(خالی)», the values of a
+ * list field together). */
+export function listCell(row: Row, d: ResultColumn): string {
+  const v = row[d.key];
+  return d.type === "number" && typeof v !== "string" && num(v) !== null ? fmt(v, d.format ?? "decimal", d.unit) : cellLabel(row, d.key);
+}
+
 /** Rows with Persian labels and formatted numbers, the previous period next to each measure, and a grand-total row; a measure
- * with a goal colours its cells by their rules, else by where each stands against the target. */
-export function ResultTable({ result, pageSize = 20, size = "small", goals }: {
-  result: QueryResult; pageSize?: number; size?: "small" | "middle"; goals?: Record<string, Goal>;
+ * with a goal colours its cells by their rules, else by where each stands against the target. A list («فهرست», no measures) is
+ * in the order it was asked for (no sorting a page by itself) and says how many rows it has; read a page at a time, its pager
+ * asks for the others (`onPage`), else it shows the rows it has. */
+export function ResultTable({ result, pageSize = 20, size = "small", goals, onPage }: {
+  result: QueryResult; pageSize?: number; size?: "small" | "middle"; goals?: Record<string, Goal>; onPage?: (page: ListPage) => void;
 }) {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns);
+  const list = ms.length === 0;
+  const paging = listPaging(result);
   const compare = !!result.comparePeriod;
   const columns: any[] = [
-    ...ds.map((d) => ({
+    ...ds.map((d) => list ? {
+      key: d.key,
+      title: d.label,
+      dataIndex: d.key,
+      ...(d.type === "number" ? { align: "left" as const, className: "num" } : {}),
+      render: (_: any, row: Row) => listCell(row, d),
+    } : {
       key: d.key,
       title: d.label,
       dataIndex: d.key,
       render: (_: any, row: Row) => (row.isOther ? <Typography.Text type="secondary">{cellLabel(row, d.key)}</Typography.Text> : cellLabel(row, d.key)),
       sorter: (a: Row, b: Row) => cellLabel(a, d.key).localeCompare(cellLabel(b, d.key), "fa"),
-    })),
+    }),
     ...ms.flatMap((m) => [
       {
         key: m.key,
@@ -139,13 +158,23 @@ export function ResultTable({ result, pageSize = 20, size = "small", goals }: {
     ]),
   ];
   const showTotals = !!result.totals && ds.length > 0 && ms.length > 0;
+  // a list's page: its pager turns the list's pages; shown without one (a dashboard's widget), it is its first rows
+  const pagination = paging && onPage
+    ? { ...faPagination(paging.pageSize), current: paging.current, total: paging.total, onChange: (page: number) => onPage(pageOf(page, paging.pageSize)) }
+    : paging ? false as const : faPagination(pageSize);
+  const count = list && result.total != null
+    ? result.total > result.rows.length && !(paging && onPage)
+      ? `${faNum(result.rows.length)} ردیف از ${faNum(result.total)}`
+      : `${faNum(result.total)} ردیف`
+    : null;
   return (
     <Table
       size={size}
       rowKey={(_, i) => String(i)}
       columns={columns}
       dataSource={result.rows}
-      pagination={faPagination(pageSize)}
+      pagination={pagination}
+      footer={count ? () => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{count}</Typography.Text> : undefined}
       scroll={{ x: "max-content" }}
       summary={showTotals ? () => (
         <Table.Summary fixed>

@@ -190,7 +190,12 @@ public static class Narrative
         var measures = r.Measures.ToList();
         if (measures.Count == 0)
         {
-            facts.Add(new Fact("rows", $"{Periods.Fa(r.Rows.Count)} ردیف از «{r.DatasetLabel}» فهرست شد{(r.Truncated ? " (فقط بخشی از ردیف‌ها)" : "")}.") { Context = context });
+            // a list: how many rows it has in all (of every page), the database's count
+            var listed = r.Total ?? r.Rows.Count;
+            var cut = r.Total is null && r.Truncated || r.Total is long all && r.Offset is null && all > r.Rows.Count;
+            var count = Raval.Core.Persian.PersianText.ToPersianDigits(listed.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            facts.Add(new Fact("rows", $"{count} ردیف از «{r.DatasetLabel}» فهرست شد{(cut ? $" (در این خروجی {Periods.Fa(r.Rows.Count)} ردیف اول)" : "")}.")
+            { Context = context });
             return facts;
         }
         var m = measures[0];

@@ -46,6 +46,12 @@ public sealed class QueryResult
     /// <summary>The subtotals of a result with two or three groupings and measures drawn as a pivot (<see cref="PivotTotals"/>);
     /// null for any other.</summary>
     public PivotTotals? Pivot { get; set; }
+    /// <summary>A list's rows in all, of every page (no more than its limit): counted by the database when the rows read are not
+    /// all of them. Null for a result that is not a list.</summary>
+    public long? Total { get; set; }
+    /// <summary>The page of a list read a page at a time (<see cref="ListPage"/>): its first row (0-based) and its size.</summary>
+    public int? Offset { get; init; }
+    public int? PageSize { get; init; }
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
     public IEnumerable<ResultColumn> Measures => Columns.Where(c => c.Role == "measure");
@@ -129,7 +135,10 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     /// one on screen, an Excel sheet's): it if it fits the result, else the spec's or the advisor's (<see cref="ChartAdvisor.Drawn"/>).
     /// Only a result of two or three groupings drawn as a pivot gets its subtotals (<see cref="QueryResult.Pivot"/>); any other
     /// has its grand total alone.</param>
-    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default, string? chart = null)
+    /// <param name="page">The page of a list to read (<see cref="QuerySpec.IsList"/>; ignored for any other result): its rows and the
+    /// list's <see cref="QueryResult.Total"/>. Without one a list has its first rows, as many as its limit or the most a query
+    /// returns (an Excel file, a delivery).</param>
+    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default, string? chart = null, ListPage? page = null)
     {
         var s = await settings.Get<ReportSettings>(ct);
         var (ds, scope) = await catalog.Resolve(sc, spec.Dataset, ct);
@@ -137,6 +146,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         QueryCompiler.Validate(ds, spec, scope, s.MaxRows);
         var ctx = await sc.Condition(ct);
         var period = Periods.Resolve(spec.TimeRange, sc.NowUtc);
+        if (spec.IsList) return await List(ds, spec, scope, ctx, period, s, sc.NowUtc, page, ct);
         var q = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows);
         var raw = await Execute(q, s, ct);
         var truncated = raw.Rows.Count > q.Limit;
@@ -193,6 +203,36 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 foreach (var m in result.Measures) { result.Totals[m.Key + "Prev"] = r0[m.Key + "Prev"]?.DeepClone(); result.Totals[m.Key + "Change"] = r0[m.Key + "Change"]?.DeepClone(); }
             result.ComparePeriod = PeriodInfo.Of(prevPeriod);
         }
+        return result;
+    }
+
+    // ------------------------------------------------------------------------------------------ lists
+    /// <summary>A list's page (or its first rows): the rows the dataset reads under the person's scope, labelled, and how many it
+    /// has in all — counted by the database only when the rows read are not all of them — never more than its limit.</summary>
+    private async Task<QueryResult> List(DatasetDef ds, QuerySpec spec, Scope scope, Raval.Core.Conditions.ConditionContext ctx, Period? period,
+        ReportSettings s, DateTime nowUtc, ListPage? page, CancellationToken ct)
+    {
+        var offset = page?.Offset ?? 0;
+        // a page reads no row past the list's limit (none at all when it starts beyond it)
+        var size = page is null ? (int?)null : spec.Limit is int cap ? Math.Min(page.Size, cap - offset) : page.Size;
+        var q = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, page: page is null ? null : new ListPage(offset, Math.Max(1, size!.Value)));
+        var raw = size is <= 0 ? new RawRows([], 0, false) : await Execute(q, s, ct);
+        var truncated = raw.Rows.Count > q.Limit;
+        var rows = ToRows(q, raw.Rows.Take(q.Limit));
+        long total;
+        if (!truncated && (rows.Count > 0 || offset == 0)) total = offset + rows.Count;
+        else
+        {
+            var counted = (await Execute(QueryCompiler.CompileCount(ds, spec, scope, ctx, period), s, ct)).Rows;
+            total = counted.Count > 0 && counted[0][0] is { } n ? Convert.ToInt64(n, CultureInfo.InvariantCulture) : 0;
+        }
+        if (spec.Limit is int limit) total = Math.Min(total, limit);
+        var result = new QueryResult
+        {
+            Dataset = ds.Key, DatasetLabel = ds.Label, Noun = ds.Noun, Columns = q.Columns, Rows = rows, Period = PeriodInfo.Of(period), Truncated = truncated,
+            Cached = raw.Cached, ElapsedMs = raw.ElapsedMs, AsOf = nowUtc, Total = total, Offset = page is null ? null : offset, PageSize = page?.Size,
+        };
+        await Label(result.Columns, result.Rows, ct);
         return result;
     }
 
@@ -351,6 +391,8 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         int i => JsonValue.Create(i),
         bool b => JsonValue.Create(b),
         DateTime t => JsonValue.Create(t.ToString("O", CultureInfo.InvariantCulture)),
+        // a list's cell of a list field: its values
+        Array a => new JsonArray([.. a.Cast<object?>().Select(x => Json(x is null ? null : Plain(x)))]),
         _ => JsonValue.Create(Convert.ToString(v, CultureInfo.InvariantCulture)),
     };
 
@@ -377,7 +419,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     private static List<string>? Stages(CompiledQuery q, List<object?[]> raw, List<JsonObject> rows)
     {
         var dims = q.Columns.Where(c => c.Role == "dimension").ToList();
-        if (dims.Count != 1 || dims[0].Bucket is not null || dims[0].Masked) return null;
+        if (dims.Count != 1 || dims[0].Bucket is not null || dims[0].Masked || q.Columns.All(c => c.Role != "measure")) return null;
         var values = rows.Select(r => r[dims[0].Key] is JsonNode n ? ConditionStr(n) : null).ToList();
         IEnumerable<(string? Value, double Rank, int Index)> ranked;
         if (q.StageIndex is int si)
@@ -396,35 +438,49 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>
     private static bool IsMask(string s) => s.StartsWith("••••", StringComparison.Ordinal);
 
-    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names, «بله/خیر». A masked
-    /// column keeps the mask; the values it shows on rows the person reads them on are labelled as anywhere else.</summary>
+    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names and dates, «بله/خیر»; a
+    /// list's cell of a list field, its values' labels together. A masked column keeps the mask; the values it shows on rows the
+    /// person reads them on are labelled as anywhere else.</summary>
     public async Task Label(List<ResultColumn> cols, List<JsonObject> rows, CancellationToken ct)
     {
+        static IEnumerable<string> Values(JsonNode? n) => n switch
+        {
+            JsonArray a => a.OfType<JsonValue>().Select(ConditionStr),
+            JsonValue v => [ConditionStr(v)],
+            _ => [],
+        };
         foreach (var c in cols.Where(c => c.Role == "dimension"))
         {
             var f = c.Def;
             var type = f is null ? FieldType.Text : f.Type == FieldType.Multi ? f.ElementType : f.Type;
             Dictionary<string, string>? names = null;
             if (c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
-                names = await Names(type, rows.Select(r => r[c.Key] is JsonValue v ? ConditionStr(v) : null).Where(x => x is not null && !(c.Masked && IsMask(x)))!, ct);
+                names = await Names(type, rows.SelectMany(r => Values(r[c.Key])).Where(x => !(c.Masked && IsMask(x))), ct);
+            string One(string s) =>
+                type == FieldType.Bool ? (s == "true" ? "بله" : s == "false" ? "خیر" : s)
+                : names is not null ? names.GetValueOrDefault(s.ToLowerInvariant()) ?? s
+                : type == FieldType.Date && Periods.TryParseInstant(s, out var at, out _) ? DateLabel(at)
+                : f?.OptionLabel(s) ?? OptionLabelLoose(f, s) ?? (type == FieldType.Number ? Raval.Core.Persian.PersianText.ToPersianDigits(s) : s);
             foreach (var r in rows)
             {
                 var v = r[c.Key];
                 string label;
                 if (v is null) label = Empty;
+                else if (v is JsonArray values) label = values.Count == 0 ? Empty : string.Join("، ", values.Select(x => x is null ? Empty : One(ConditionStr(x))));
                 else if (c.Bucket is { } b) label = Buckets.KeyLabel(b, ScalarOf(v));
                 else
                 {
                     var s = ConditionStr(v);
-                    label = c.Masked && (IsMask(s) || s.Length == 0) ? s
-                        : type == FieldType.Bool ? (s == "true" ? "بله" : s == "false" ? "خیر" : s)
-                        : names is not null ? names.GetValueOrDefault(s.ToLowerInvariant()) ?? s
-                        : f?.OptionLabel(s) ?? OptionLabelLoose(f, s) ?? (type == FieldType.Number ? Raval.Core.Persian.PersianText.ToPersianDigits(s) : s);
+                    label = c.Masked && (IsMask(s) || s.Length == 0) ? s : One(s);
                 }
                 r[c.Key + "Label"] = label;
             }
         }
     }
+
+    /// <summary>A date as people read it: its Jalali day (Tehran), with the time when it has one («۱۴۰۴/۰۱/۱۵ ۱۰:۳۰»).</summary>
+    public static string DateLabel(DateTime utc) =>
+        Raval.Core.Persian.Jalali.Format(utc, withTime: Raval.Core.Persian.Jalali.ToTehran(utc).TimeOfDay != TimeSpan.Zero, persianDigits: true);
 
     private static string? OptionLabelLoose(FieldDef? f, string s) =>
         f?.Options?.FirstOrDefault(o => string.Equals(o.Value, s, StringComparison.OrdinalIgnoreCase))?.Label;

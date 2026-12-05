@@ -13,7 +13,8 @@ namespace Raval.Modules.Reports;
 // ------------------------------------------------------------------------------------------------ query spec
 /// <summary>
 /// A report question as data (never SQL): dataset, dimensions (with Jalali buckets), measures, filters in the
-/// shared condition language, time range, sort, limit and an optional comparison with the previous period.
+/// shared condition language, time range, sort, limit and an optional comparison with the previous period. A spec without
+/// measures is a list («فهرست», <see cref="IsList"/>): its dimensions are the columns of every row it reads.
 /// </summary>
 public sealed class QuerySpec
 {
@@ -34,9 +35,25 @@ public sealed class QuerySpec
     /// runs it and ANDs it to the filters (its ORDER BY becomes the sort), inside the dataset's row scope.</summary>
     public string? Rql { get; set; }
 
+    /// <summary>A list («فهرست»): no measures, a row per record or case the dataset reads under the same row scope, masks and
+    /// hidden fields as any report, its dimensions the columns (up to <see cref="QueryCompiler.MaxColumns"/>, a list field's values
+    /// in one cell), ordered by <see cref="Sort"/>; at most <see cref="Limit"/> rows (or the most a query returns), read a page at
+    /// a time on screen (<see cref="ListPage"/>).</summary>
+    [JsonIgnore] public bool IsList => Measures.Count == 0;
+
     public QuerySpec Clone() => JsonSerializer.Deserialize<QuerySpec>(JsonSerializer.Serialize(this, Json.Options), Json.Options)!;
     public JsonNode ToJson() => JsonSerializer.SerializeToNode(this, Json.Options)!;
     public static QuerySpec? From(JsonNode? n) => n is null ? null : n.Deserialize<QuerySpec>(Json.Options);
+}
+
+/// <summary>A page of a list: its rows from <paramref name="Offset"/> (0-based), at most <paramref name="Size"/> of them.</summary>
+public sealed record ListPage(int Offset, int Size)
+{
+    public const int DefaultSize = 50;
+    public const int MaxSize = 500;
+
+    /// <summary>The page a screen asks for (the first, of <see cref="DefaultSize"/> rows, when it names none).</summary>
+    public static ListPage Of(int? offset, int? size) => new(Math.Max(0, offset ?? 0), Math.Clamp(size ?? DefaultSize, 1, MaxSize));
 }
 
 public sealed class DimensionSpec
@@ -119,6 +136,8 @@ public sealed class ResultColumn
     public string? Format { get; init; }
     public string? Unit { get; init; }
     public bool Masked { get; init; }
+    /// <summary>A list's column of a list field: each row's values in one cell (an array, labelled together).</summary>
+    public bool Multi { get; init; }
     [JsonIgnore] public FieldDef? Def { get; init; }
 }
 
@@ -162,6 +181,8 @@ public static class QueryCompiler
 {
     public const int MaxDimensions = 3;
     public const int MaxMeasures = 8;
+    /// <summary>Columns of a list (<see cref="QuerySpec.IsList"/>).</summary>
+    public const int MaxColumns = 20;
     public static readonly string[] CompareModes = ["previous_period", "previous_year"];
 
     public static bool Masked(FieldDef f, Scope s) => f.Sensitive && !s.ViewSensitive;
@@ -208,10 +229,11 @@ public static class QueryCompiler
     public static List<string> Errors(DatasetDef ds, QuerySpec spec, Scope scope, int maxRows)
     {
         var e = new List<string>();
-        if (spec.Dimensions.Count > MaxDimensions) e.Add($"حداکثر {Periods.Fa(MaxDimensions)} بُعد مجاز است.");
+        var raw = spec.IsList;
+        if (raw && spec.Dimensions.Count > MaxColumns) e.Add($"فهرست حداکثر {Periods.Fa(MaxColumns)} ستون دارد.");
+        if (!raw && spec.Dimensions.Count > MaxDimensions) e.Add($"حداکثر {Periods.Fa(MaxDimensions)} بُعد مجاز است.");
         if (spec.Measures.Count > MaxMeasures) e.Add($"حداکثر {Periods.Fa(MaxMeasures)} سنجه مجاز است.");
         if (spec.Dimensions.Count == 0 && spec.Measures.Count == 0) e.Add("دست‌کم یک سنجه یا یک ستون لازم است.");
-        var raw = spec.Measures.Count == 0;
         var multi = 0;
         foreach (var d in spec.Dimensions)
         {
@@ -227,7 +249,8 @@ public static class QueryCompiler
             }
             else if (!raw && !f.Dimension && !f.IsTime) e.Add($"«{f.Label}» برای گروه‌بندی مناسب نیست؛ آن را سنجه کنید.");
         }
-        if (multi > 1) e.Add("فقط یک فیلد چندمقداری را می‌توان بُعد کرد.");
+        // a list's row holds a list field's values in one cell; a group is one value of it
+        if (!raw && multi > 1) e.Add("فقط یک فیلد چندمقداری را می‌توان بُعد کرد.");
         foreach (var m in spec.Measures)
         {
             if (!Aggregations.All.Contains(m.Agg)) { e.Add($"تجمیع «{m.Agg}» شناخته نیست."); continue; }
@@ -416,9 +439,11 @@ public static class QueryCompiler
     /// query by those grouping sets over every dimension, each row telling its set by <see cref="CompiledQuery.GroupingIndex"/>
     /// — a list's (multi-valued) dimension, whose values multiply the rows, must then be in every set. The totals come
     /// widest first. <paramref name="period"/> is the resolved time range (or the previous period when comparing).
+    /// <paramref name="page"/> is the page of a list (<see cref="QuerySpec.IsList"/>) to read; without one a list reads its
+    /// first rows, as many as its limit or the most a query returns.
     /// </summary>
     public static CompiledQuery Compile(DatasetDef ds, QuerySpec spec, Scope scope, ConditionContext ctx, Period? period, int maxRows, bool grandTotal = false,
-        IReadOnlyList<int[]>? sets = null)
+        IReadOnlyList<int[]>? sets = null, ListPage? page = null)
     {
         var ps = new SqlParams("q");
         ps.Merge(scope.Args);
@@ -427,28 +452,24 @@ public static class QueryCompiler
         var cols = new List<ResultColumn>();
         var masks = new List<(string Sql, string Key, int Dim)>();
         var exprs = new List<string>();
-        var raw = spec.Measures.Count == 0;
+        var raw = spec.IsList;
         if (grandTotal) sets = [[]];
         if (sets is not null && (raw || sets.Count == 0)) throw new ArgumentException("totals need measures and a set", nameof(sets));
+        if (page is not null && !raw) throw new ArgumentException("only a list is read a page at a time", nameof(page));
         // the dimensions selected (by their index in the spec): every one, or a single set's
         List<int> ids = sets is { Count: 1 } ? [.. sets[0].Distinct().Order()] : [.. Enumerable.Range(0, spec.Dimensions.Count)];
         var bySets = sets is { Count: > 1 };
-        FieldDef? timeField = null;
-        if (period is not null)
-        {
-            timeField = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
-            if (Masked(timeField, scope)) throw ApiException.BadRequest($"«{timeField.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
-        }
-        // rows whose sensitive values the person may not read take no part where sensitive values decide the result
-        var readableOnly = scope.ViewSensitive && scope.SensitiveRows is not null && BySensitive(ds, spec, scope, timeField);
+        var (where, timeField, readableOnly) = Where(ds, spec, scope, ctx, period, ps);
 
         foreach (var i in ids)
         {
             var d = spec.Dimensions[i];
             var f = ds.Field(d.Field)!;
             var shown = Shown(f, scope, readableOnly);
+            // a list's row is its record: a list field's values are one cell of it (labelled together), not a row each
+            var cell = raw && f.Type == FieldType.Multi;
             string expr, mask;
-            if (f.Type == FieldType.Multi)
+            if (f.Type == FieldType.Multi && !cell)
             {
                 // a row per value shown; a masked list is one mask, however many values it holds (the records list masks a list
                 // whole, RecordSecurity.Mask): only the lists of the rows that show them are unnested
@@ -457,6 +478,11 @@ public static class QueryCompiler
                 else if (shown != "false")
                     joins.Add($"left join lateral (select x.v from {(f.ArrayIsJsonb ? $"{f.ArraySql} x" : $"unnest({f.ArraySql}) as x(v)")} where {shown}) mv{i} on true");
                 expr = $"mv{i}.v";
+                mask = $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
+            }
+            else if (cell)
+            {
+                expr = f.Sql;
                 mask = $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
             }
             else
@@ -472,7 +498,7 @@ public static class QueryCompiler
                 // the rows that show the value keep it as it is (its type, order and labels); the others show the mask, selected
                 // apart and put in its place (ReportEngine) — a masked list has no value joined to it
                 masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}", i));
-                if (f.Type != FieldType.Multi) expr = $"(case when {shown} then {expr} end)";
+                if (f.Type != FieldType.Multi || cell) expr = $"(case when {shown} then {expr} end)";
             }
             else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             exprs.Add(expr);
@@ -482,6 +508,7 @@ public static class QueryCompiler
             {
                 Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = shown == "false" ? "text" : type, Field = f.Key, Bucket = bucket,
                 Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = shown is not null, Def = f,
+                Multi = cell,
             });
         }
         for (var j = 0; j < spec.Measures.Count; j++)
@@ -517,18 +544,6 @@ public static class QueryCompiler
             select.Add($"grouping({string.Join(", ", exprs)}) as g");
         }
 
-        var where = new List<string> { "(" + scope.Predicate + ")" };
-        if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
-        {
-            var dp = new DynamicParameters();
-            var compiler = new ConditionSql(name => ds.Field(name) is { } f && f.Filterable && !Masked(f, scope) ? (f.Sql, f.Kind) : null, ctx, dp, "qf");
-            where.Add(compiler.Compile(spec.Filters));
-            ps.Merge(dp);
-        }
-        if (period is not null && timeField is not null)
-            where.Add($"({timeField.Sql}) >= {ps.Add(period.From)} and ({timeField.Sql}) < {ps.Add(period.To)}");
-        if (readableOnly) where.Add($"({scope.SensitiveRows})");
-
         var sql = new StringBuilder("select ").Append(string.Join(", ", select))
             .Append(" from ").Append(ds.From);
         if (!string.IsNullOrEmpty(scope.Joins)) sql.Append(' ').Append(scope.Joins);
@@ -544,7 +559,9 @@ public static class QueryCompiler
                 : string.Join(", ", Positions(ids)));
         }
 
-        var limit = sets is not null ? (ids.Count == 0 ? 1 : maxRows) : Math.Clamp(spec.Limit ?? (raw ? 500 : ids.Count == 0 ? 1 : 1000), 1, maxRows);
+        var limit = sets is not null ? (ids.Count == 0 ? 1 : maxRows)
+            : raw ? Math.Clamp(page?.Size ?? spec.Limit ?? maxRows, 1, maxRows)
+            : Math.Clamp(spec.Limit ?? (ids.Count == 0 ? 1 : 1000), 1, maxRows);
         if (sets is not null && ids.Count > 0)
         {
             // totals: the widest first (the grand total heads a query by grouping sets), then by the groupings
@@ -572,10 +589,58 @@ public static class QueryCompiler
             sql.Append(" order by ").Append(string.Join(", ", order));
         }
         sql.Append(" limit ").Append(limit + 1);
+        // a page further down a list: its order is every column's, so the pages neither repeat nor skip a row that differs
+        if (page is { Offset: > 0 } p) sql.Append(" offset ").Append(p.Offset.ToString(System.Globalization.CultureInfo.InvariantCulture));
         return new CompiledQuery
         {
             Sql = sql.ToString(), Params = ps, Columns = cols, Limit = limit, Masks = masks.Select((m, k) => (firstMask - 1 + k, m.Key)).ToList(),
             StageIndex = stageIndex, Dimensions = ids, GroupingIndex = groupingIndex,
         };
+    }
+
+    /// <summary>The number of rows a list reads (of every page), under the same scope, filters, period and sensitive-value rule
+    /// as <see cref="Compile"/>: one row, one column.</summary>
+    public static CompiledQuery CompileCount(DatasetDef ds, QuerySpec spec, Scope scope, ConditionContext ctx, Period? period)
+    {
+        if (!spec.IsList) throw new ArgumentException("only a list is counted", nameof(spec));
+        var ps = new SqlParams("q");
+        ps.Merge(scope.Args);
+        var (where, _, _) = Where(ds, spec, scope, ctx, period, ps);
+        var sql = new StringBuilder("select count(*) as n from ").Append(ds.From);
+        if (!string.IsNullOrEmpty(scope.Joins)) sql.Append(' ').Append(scope.Joins);
+        sql.Append(" where ").Append(string.Join(" and ", where));
+        return new CompiledQuery
+        {
+            Sql = sql.ToString(), Params = ps, Limit = 1,
+            Columns = [new ResultColumn { Key = "n", Label = $"تعداد {ds.Noun}", Role = "measure", Type = "number", Agg = "count", Format = "integer" }],
+        };
+    }
+
+    /// <summary>The rows a spec reads, as SQL conditions: the dataset's row scope, the filters (no masked or unfilterable field),
+    /// the period on the time field and — where sensitive values decide the result (<see cref="BySensitive"/>) — only the rows
+    /// whose sensitive values the person reads.</summary>
+    private static (List<string> Where, FieldDef? TimeField, bool ReadableOnly) Where(DatasetDef ds, QuerySpec spec, Scope scope, ConditionContext ctx,
+        Period? period, SqlParams ps)
+    {
+        FieldDef? timeField = null;
+        if (period is not null)
+        {
+            timeField = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
+            if (Masked(timeField, scope)) throw ApiException.BadRequest($"«{timeField.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
+        }
+        // rows whose sensitive values the person may not read take no part where sensitive values decide the result
+        var readableOnly = scope.ViewSensitive && scope.SensitiveRows is not null && BySensitive(ds, spec, scope, timeField);
+        var where = new List<string> { "(" + scope.Predicate + ")" };
+        if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
+        {
+            var dp = new DynamicParameters();
+            var compiler = new ConditionSql(name => ds.Field(name) is { } f && f.Filterable && !Masked(f, scope) ? (f.Sql, f.Kind) : null, ctx, dp, "qf");
+            where.Add(compiler.Compile(spec.Filters));
+            ps.Merge(dp);
+        }
+        if (period is not null && timeField is not null)
+            where.Add($"({timeField.Sql}) >= {ps.Add(period.From)} and ({timeField.Sql}) < {ps.Add(period.To)}");
+        if (readableOnly) where.Add($"({scope.SensitiveRows})");
+        return (where, timeField, readableOnly);
     }
 }

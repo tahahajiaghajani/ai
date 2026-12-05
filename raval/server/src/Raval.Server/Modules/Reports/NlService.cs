@@ -90,13 +90,14 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         }
         var (ds, scope) = visible.First(v => v.Dataset.Key == spec.Dataset);
         QueryResult result;
-        try { result = await engine.Run(sc, spec, ct); }
+        // a list's first page (the screen reads the others)
+        try { result = await engine.Run(sc, spec, ct, page: spec.IsList ? ListPage.Of(0, null) : null); }
         catch (ApiException e) when (e.Status == 422 && source == "ai" && rules?.Spec is { } fallback)
         {
             notes.Add("پاسخ مدل قابل اجرا نبود؛ تحلیل‌گر قاعده‌محور به کار رفت.");
             spec = fallback;
             source = "rules";
-            result = await engine.Run(sc, spec, ct);
+            result = await engine.Run(sc, spec, ct, page: spec.IsList ? ListPage.Of(0, null) : null);
         }
         var chart = ChartAdvisor.Recommend(spec, result);
         var facts = Narrative.Facts(result, spec);
@@ -187,6 +188,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         prompt.Append("قواعد: فقط کلیدهای فهرست‌شده را به کار ببر. اگر سنجه‌ای گفته نشده، agg=count بدون field.").Append('\n');
         prompt.Append("برای «به تفکیک/بر اساس/هر X» آن فیلد را در dimensions بگذار؛ برای تفکیک زمانی یک فیلد تاریخ با bucket (day، week، jalali_month، jalali_quarter، jalali_year، hour، weekday).").Append('\n');
         prompt.Append("برای «N تای اول/برتر» sort=desc و limit=N. فیلتر گزینه‌ای را با value گزینه بنویس، نه برچسب آن.").Append('\n');
+        prompt.Append("برای «فهرست/لیست/ریز …» (خود ردیف‌ها، نه عددی دربارهٔ آن‌ها): list=true، ستون‌ها در columns و measures خالی؛ برای ترتیب ردیف‌ها sortField و sort.").Append('\n');
         prompt.Append("بازهٔ زمانی: timePreset (today، yesterday، this_week، last_week، this_month، last_month، this_quarter، last_quarter، this_year، last_year) یا lastN+lastUnit یا jalaliYear (+jalaliMonth).").Append('\n');
         prompt.Append("عملگرهای فیلتر: eq ne gt gte lt lte in nin contains between empty notEmpty isMe inMyUnit withinLastDays olderThanDays.").Append('\n');
         prompt.Append('\n');
@@ -245,9 +247,13 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
             ["dataset"] = Enum(datasets.Select(d => d.Key)),
             ["measures"] = new JsonObject
             {
-                ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 3,
+                ["type"] = "array", ["minItems"] = 0, ["maxItems"] = 3,
                 ["items"] = Obj(new JsonObject { ["agg"] = Enum(Aggregations.All), ["field"] = Enum(fields.Append("none")) }, "agg"),
             },
+            // a list: the rows themselves, these columns
+            ["list"] = new JsonObject { ["type"] = "boolean" },
+            ["columns"] = new JsonObject { ["type"] = "array", ["maxItems"] = 12, ["items"] = Enum(fields) },
+            ["sortField"] = Enum(fields.Append("none")),
             ["dimensions"] = new JsonObject
             {
                 ["type"] = "array", ["maxItems"] = 2,
@@ -341,7 +347,33 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         if (o["limit"] is JsonValue lv && lv.TryGetValue<int>(out var limit) && limit > 0 && spec.Dimensions.Count > 0) spec.Limit = Math.Min(limit, 1000);
         if (o.Str("chart") is { } chart && ChartAdvisor.Types.Contains(chart)) spec.Chart = chart;
         if (o.Str("compare") is "previous_period" or "previous_year" && spec.TimeRange is not null) spec.Compare = o.Str("compare");
+        if (o["list"] is JsonValue lv0 && lv0.TryGetValue<bool>(out var list) && list) ToList(spec, o, ds, F);
         return spec;
+    }
+
+    /// <summary>The model's list: its columns (the dataset's own when it names none) with the filters and period it read, ordered by
+    /// its sort field.</summary>
+    private static void ToList(QuerySpec spec, JsonObject o, DatasetDef ds, Func<string?, FieldDef?> field)
+    {
+        var columns = new List<DimensionSpec>();
+        void Col(FieldDef? f)
+        {
+            if (f is not null && columns.Count < QueryCompiler.MaxColumns && columns.All(c => c.Field != f.Key)) columns.Add(new DimensionSpec { Field = f.Key });
+        }
+        foreach (var c in o["columns"] as JsonArray ?? []) Col(field(c is JsonValue v && v.TryGetValue<string>(out var k) ? k : null));
+        if (columns.Count == 0) foreach (var k in Catalog.ListFields(ds)) Col(ds.Field(k));
+        spec.Measures.Clear();
+        spec.Dimensions = columns;
+        spec.Sort = [];
+        if (field(o.Str("sortField")) is { } by)
+        {
+            Col(by);
+            if (columns.Any(c => c.Field == by.Key)) spec.Sort = [new SortSpec { By = by.Key, Dir = o.Str("sort") == "asc" ? "asc" : "desc" }];
+        }
+        spec.Limit = o["limit"] is JsonValue lv && lv.TryGetValue<int>(out var limit) && limit > 0 ? Math.Min(limit, 1000) : null;
+        spec.Compare = null;
+        spec.Others = false;
+        spec.Chart = "table";
     }
 
     // ------------------------------------------------------------------------------------------ descriptions
