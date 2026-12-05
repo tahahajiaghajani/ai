@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button, Card, Form, Input, Modal, Space, Spin, Tag, Tooltip, TreeSelect, Typography, message, type FormInstance } from "antd";
 import { CopyOutlined, SaveOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -8,6 +8,7 @@ import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import type { FieldDef } from "@/components/ConditionBuilder";
 import { AccessDenied } from "@/components/AccessDenied";
+import { SettingsHistoryButton, fieldLabels } from "@/components/SettingsHistory";
 
 export const ROOT_SECURABLE = "00000000-0000-0000-0000-000000000001";
 
@@ -239,7 +240,8 @@ const MASK = "••••••••";
 
 /**
  * A runtime settings section (core: GET/PUT /api/admin/settings/{key}) as a form. Secrets come back masked; a masked
- * value is sent back unchanged and the server keeps the stored secret.
+ * value is sent back unchanged and the server keeps the stored secret. «تاریخچه» lists the section's versions, compares
+ * one with the section now and restores it (labels read from this form).
  */
 export function SettingsForm({ section, title, children, extra, onSaved, transformIn, transformOut, form: external }: {
   section: string;
@@ -257,9 +259,16 @@ export function SettingsForm({ section, title, children, extra, onSaved, transfo
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["settings", section], queryFn: () => api.get<any>(`/admin/settings/${section}`) });
   const [saving, setSaving] = useState(false);
+  const fields = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (q.data) form.setFieldsValue(transformIn ? transformIn(q.data) : q.data);
   }, [q.data]);
+  // the next save starts from what is stored now, not from the copy read when the form opened
+  const stored = (r: any) => {
+    qc.setQueryData(["settings", section], r);
+    form.setFieldsValue(transformIn ? transformIn(r) : r);
+    onSaved?.(r);
+  };
   const save = async (values: any) => {
     setSaving(true);
     try {
@@ -267,29 +276,29 @@ export function SettingsForm({ section, title, children, extra, onSaved, transfo
       const body = { ...q.data, ...(transformOut ? transformOut(values) : values) };
       const r = await api.put(`/admin/settings/${section}`, body);
       message.success("تنظیمات ذخیره شد.");
-      // the next save starts from what is stored now, not from the copy read when the form opened
-      qc.setQueryData(["settings", section], r);
-      form.setFieldsValue(transformIn ? transformIn(r) : r);
-      onSaved?.(r);
+      stored(r);
     } catch (e) {
       message.error(errorMessage(e));
     } finally {
       setSaving(false);
     }
   };
+  const history = <SettingsHistoryButton section={section} labels={() => fieldLabels(fields.current)} onRestored={stored} />;
   return (
-    <Card size="small" title={title} extra={extra} style={{ marginBottom: 16 }}>
-      <ErrorAlert error={q.error} />
-      {q.isLoading ? (
-        <Spin />
-      ) : (
-        <Form form={form} layout="vertical" onFinish={save} style={{ maxWidth: 760 }}>
-          {children}
-          <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
-            ذخیره
-          </Button>
-        </Form>
-      )}
+    <Card size="small" title={title} extra={extra ? <Space wrap>{extra}{history}</Space> : history} style={{ marginBottom: 16 }}>
+      <div ref={fields}>
+        <ErrorAlert error={q.error} />
+        {q.isLoading ? (
+          <Spin />
+        ) : (
+          <Form form={form} layout="vertical" onFinish={save} style={{ maxWidth: 760 }}>
+            {children}
+            <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
+              ذخیره
+            </Button>
+          </Form>
+        )}
+      </div>
     </Card>
   );
 }

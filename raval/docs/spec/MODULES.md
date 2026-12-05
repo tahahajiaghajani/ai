@@ -240,7 +240,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,
   storage, backup, retention, queue console (lanes, pause/resume, jobs, retry/cancel), resource monitor (live
   CPU/RAM/pressure, lanes, AI), audit log viewer with filters + chain verification, sessions, delegations,
-  access requests/reviews, reports of access, and a «راهنما» help page.
+  access requests/reviews, reports of access, and a «راهنما» help page. Every settings form has «تاریخچه»: the
+  section's versions (who changed which fields from what to what; secrets only as changed), compared with now and
+  restored.
 
 ## 7. Packaging, installer & CI — owner: packaging
 `server/src/Raval.Server/App/Cli/**` (install verbs, registered through `Cli.RegisterInstallCommands`),

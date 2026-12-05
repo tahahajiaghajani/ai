@@ -8,6 +8,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
+import { SettingChanges } from "@/components/SettingsHistory";
 import { ErrorAlert, JsonView, Ltr, When, run, useRefresh } from "../shared";
 
 /** Persian names of the common audit actions (others show their code). */
@@ -22,7 +23,7 @@ const ACTIONS: Record<string, string> = {
   "access_request.created": "درخواست دسترسی", "access_request.approved": "تأیید درخواست دسترسی", "access_request.rejected": "رد درخواست دسترسی",
   "access_review.created": "ساخت بازبینی", "access_review.completed": "پایان بازبینی", "delegation.created": "جانشینی", "delegation.revoked": "لغو جانشینی",
   "delegation.refused": "جانشینی ردشده",
-  "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "backup.completed": "پشتیبان‌گیری",
+  "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "settings.restored": "بازگردانی نسخهٔ تنظیمات", "backup.completed": "پشتیبان‌گیری",
   "backup.failed": "خطای پشتیبان‌گیری", "audit.verified": "بررسی زنجیره", "audit.exported": "خروجی رویدادنگار", "audit.pruned": "بایگانی رویدادنگار",
   "sod.warning": "هشدار تفکیک وظایف", "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
 };
@@ -124,6 +125,8 @@ export default function AuditPage() {
             <Typography.Paragraph><b>انجام‌دهنده:</b> {selected.actorName ?? "—"} <span className="ltr muted">{selected.actorId}</span></Typography.Paragraph>
             <Typography.Paragraph><b>مورد:</b> <span className="ltr">{selected.objectType} {selected.objectId}</span></Typography.Paragraph>
             <Typography.Paragraph><b>نشانی و مرورگر:</b> <span className="ltr">{selected.ip}</span> <span className="muted ltr" style={{ fontSize: 12 }}>{selected.userAgent}</span></Typography.Paragraph>
+            {/* a settings save: what changed, from what to what (a secret only as changed) */}
+            {Array.isArray(selected.details?.changes) && <div style={{ marginBottom: 12 }}><SettingChanges changes={selected.details.changes} /></div>}
             <JsonView value={selected.details} />
           </>
         )}

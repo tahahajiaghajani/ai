@@ -87,3 +87,9 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
 - Every grant, revoke, inheritance change and level change is audited.
+- **Settings changes** (security policy, directory, sharing, identity, AI and every other section the administration
+  pages save) are audited field by field in the transaction of the save — `settings.changed` with the values before
+  and after, a secret (`[Secret]`) only as changed — and kept as versions (`core.settings_history`, no secrets) that
+  the settings page compares with the section as it is now and restores (`settings.restored`). Reading or restoring a
+  section's history needs the right that saves it; a restore passes the section's save guards (the directory's rights
+  checks) and validation like a save, and leaves secrets as they are.
