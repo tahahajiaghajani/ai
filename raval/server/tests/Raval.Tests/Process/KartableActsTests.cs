@@ -394,6 +394,51 @@ public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
         await Kept(queue, null, "queue member's case page");
     }
 
+    /// <summary>
+    /// A forward recalled before its receiver saw it leaves them as they were: someone the forward brought into the case no
+    /// longer reads it (the case page, the task page, the printout, their case list), and the notice of the recall sends them
+    /// to their kartable; someone who did a step of the case before keeps reading it.
+    /// </summary>
+    [DbFact]
+    public async Task ARecalledForwardTakesTheCaseAwayFromAReceiverItBroughtIn()
+    {
+        var clerk = await app.CreateUser(Uniq("rl_clerk"));
+        var holder = await app.CreateUser(Uniq("rl_holder"));
+        var receiverName = Uniq("rl_rec");
+        var receiver = await app.CreateUser(receiverName);
+        var init = await app.CreateUser(Uniq("rl_init"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s0", B.UserTask(clerk), "ثبت")}}{{B.User("s1", B.UserTask(holder), "بررسی")}}{{B.End()}}{{B.Flows("start", "s0", "s1", "end")}}
+            """));
+        var r = await app.Start(p, init, new { customer = "حساب ۱۲۳" });
+        await app.Complete(clerk, (await app.OneTask(r.InstanceId, "s0")).Id);
+        var t = await app.OneTask(r.InstanceId, "s1");
+        var rc = await app.Login(receiverName);
+        var urls = new[] { $"/api/instances/{r.InstanceId}", $"/api/tasks/{t.Id}", $"/api/instances/{r.InstanceId}/print" };
+
+        // forwarded to the wrong person by mistake, taken back before they opened it
+        await app.Engine(e => e.Forward(Ctx(holder), t.Id, new ForwardInput(receiver, "user", null), default));
+        await app.Engine(e => e.Recall(Ctx(holder), t.Id, default));
+        Assert.Equal(holder, (await app.OneTask(r.InstanceId, "s1")).AssigneeId);
+        Assert.Equal("/kartable", await app.Database.Db.Scalar<string>("select link from core.notifications where user_id = @receiver and kind = 'task.recalled'", new { receiver }));
+        foreach (var url in urls)
+            Assert.Equal(HttpStatusCode.NotFound, (await rc.GetAsync(url)).StatusCode);
+        var mine = await rc.GetJson("/api/instances?mine=true");
+        Assert.DoesNotContain(mine["items"]!.AsArray(), x => x!["id"]!.GetValue<Guid>() == r.InstanceId);
+
+        // forwarded to the clerk, who did the case's first step: recalled, they still read the case
+        await app.Engine(e => e.Forward(Ctx(holder), t.Id, new ForwardInput(clerk, "user", null), default));
+        await app.Engine(e => e.Recall(Ctx(holder), t.Id, default));
+        await Q(q => q.InstanceDetail(Ctx(clerk), r.InstanceId, default));
+
+        // forwarded to the receiver again and opened this time: neither the task nor the case is taken from them
+        await app.Engine(e => e.Forward(Ctx(holder), t.Id, new ForwardInput(receiver, "user", null), default));
+        Assert.Equal(HttpStatusCode.OK, (await rc.GetAsync($"/api/tasks/{t.Id}")).StatusCode);
+        Assert.Equal("opened", (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Recall(Ctx(holder), t.Id, default)))).Code);
+        foreach (var url in urls)
+            Assert.Equal(HttpStatusCode.OK, (await rc.GetAsync(url)).StatusCode);
+    }
+
     [DbFact]
     public async Task ATaskReturnsToAnyEarlierStepOfTheCasesPath()
     {

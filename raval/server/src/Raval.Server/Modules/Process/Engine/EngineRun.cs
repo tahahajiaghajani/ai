@@ -923,9 +923,10 @@ public sealed partial class EngineRun
         return state;
     }
 
-    public async Task Participant(Guid instanceId, Guid userId, string role) =>
+    /// <summary>Makes a person a participant of the case in a role; true when they were not one in that role yet.</summary>
+    public async Task<bool> Participant(Guid instanceId, Guid userId, string role) =>
         await C.ExecuteAsync(Tx.Cmd("insert into bpm.participants (instance_id, user_id, role) values (@instanceId, @userId, @role) on conflict do nothing",
-            new { instanceId, userId, role }, Ct));
+            new { instanceId, userId, role }, Ct)) > 0;
 
     /// <summary>Due date and warning time of a {duration, businessTime, warnBefore} definition.</summary>
     public async Task<(DateTime? Due, DateTime? Warn)> DueAndWarn(JsonObject due, DateTime from)

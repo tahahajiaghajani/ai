@@ -172,6 +172,8 @@ public sealed partial class ProcessEngine
         if (task.Kind is "info" or "rework") throw ApiException.BadRequest("این کار قابل ارجاع نیست.");
         var type = input.TargetType ?? "user";
         string targetName;
+        // what the forward replaced is kept with it: the forwarder may recall it until the receiver opens the task (Recall)
+        var before = HolderState(task);
         switch (type)
         {
             case "user":
@@ -184,7 +186,8 @@ public sealed partial class ProcessEngine
                     update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, opened_at = null, opened_by = null, updated_at = now()
                     where id = @id
                     """, new { id = task.Id, target = input.TargetId, now = run.Now }, ct));
-                await run.Participant(inst.Row.Id, input.TargetId, "assignee");
+                // a receiver the forward brings into the case leaves it again when it is recalled
+                if (await run.Participant(inst.Row.Id, input.TargetId, "assignee")) before["receiverJoined"] = true;
                 await run.Notify(input.TargetId, "task.forwarded", $"ارجاع: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}", inst.Row.Id, task.Id);
                 break;
             }
@@ -213,9 +216,8 @@ public sealed partial class ProcessEngine
                 throw ApiException.BadRequest("نوع گیرندهٔ ارجاع درست نیست.");
         }
         await run.Participant(inst.Row.Id, me, "forwarder");
-        // what the forward replaced is kept with it: the forwarder may recall it until the receiver opens the task (Recall)
         await run.TaskAction(inst.Row.Id, task.Id, "forward", me, acting?.OnBehalfOf, type == "user" ? input.TargetId : null, input.Note?.Trim(),
-            new JsonObject { ["targetType"] = type, ["targetId"] = input.TargetId.ToString(), ["targetName"] = targetName, ["before"] = HolderState(task) });
+            new JsonObject { ["targetType"] = type, ["targetId"] = input.TargetId.ToString(), ["targetName"] = targetName, ["before"] = before });
         await AffectCandidates(run, task, ct);
         run.Affect(me, inst.Row.Id, task.Id);
         await audit.Write(who, "process.task_forwarded", "task", task.Id.ToString(), new { to = targetName, type, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);

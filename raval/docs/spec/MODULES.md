@@ -103,7 +103,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   checks as the single action, with a result per task (`process.tasks_bulk` audits the whole). **Recall** of a
   forward while its receiver (or a member of the queue it went to) has not opened, acted on (a bulk initial too)
   or claimed it, nor read the case (its page, printout or summary) or written in it (`bpm.tasks.opened_at`,
-  `ProcessEngine.MarkCaseOpened`), back to the holder it replaced. **Printable case file**: letterhead, Jalali dates, the
+  `ProcessEngine.MarkCaseOpened`), back to the holder it replaced; a receiver the forward brought into the case
+  leaves it (unless another step of it is or was theirs) and is told with a link to their kartable. **Printable case file**: letterhead, Jalali dates, the
   step's form, the steps, initials and signatures with their seals, the history and the files; every opening
   is audited (`process.case_printed`).
 - **SLA risk where the work is done:** each open task of the current and group folders, and the task page, carries

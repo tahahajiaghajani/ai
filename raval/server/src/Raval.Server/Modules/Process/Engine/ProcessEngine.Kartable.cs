@@ -285,7 +285,7 @@ public sealed partial class ProcessEngine
     /// <summary>
     /// The forwarder takes a forward back («بازپس‌گیری») while nobody it went to has opened, acted on or claimed the task, nor
     /// read or written in its case (<see cref="MarkCaseOpened"/>), and nobody has changed its holder since: the holders before
-    /// the forward get it again; the receiver is told.
+    /// the forward get it again; the receiver is told, and leaves the case when the forward brought them into it.
     /// </summary>
     public Task Recall(UserContext who, Guid taskId, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
@@ -327,7 +327,18 @@ public sealed partial class ProcessEngine
         await AffectCandidates(run, after, ct);
         var targetName = forward["targetName"].S();
         if (task.AssigneeId is { } receiver && receiver != me)
-            await run.Notify(receiver, "task.recalled", $"ارجاع پس گرفته شد: {task.Name}", ProcessText.Case(inst.Row.Number), $"/instances/{inst.Row.Id}", inst.Row.Id, task.Id);
+        {
+            // a receiver the forward brought into the case leaves it (unless another of its steps is or was theirs): the case
+            // page, the task page, the printout and the case lists are no longer theirs — a queue's members lose it with the task
+            var left = targetType == "user" && before["receiverJoined"].B()
+                && await run.C.ExecuteAsync(run.Tx.Cmd("""
+                    delete from bpm.participants where instance_id = @i and user_id = @receiver and role = 'assignee'
+                      and not exists (select 1 from bpm.tasks t where t.instance_id = @i and t.id <> @id
+                                        and @receiver in (t.assignee_id, t.delegated_from, t.completed_by, t.on_behalf_of))
+                    """, new { i = inst.Row.Id, receiver, id = task.Id }, ct)) > 0;
+            await run.Notify(receiver, "task.recalled", $"ارجاع پس گرفته شد: {task.Name}", ProcessText.Case(inst.Row.Number),
+                left ? "/kartable" : $"/instances/{inst.Row.Id}", inst.Row.Id, task.Id);
+        }
         await run.TaskAction(inst.Row.Id, task.Id, "recall", me, null, targetType == "user" ? task.AssigneeId : null, null,
             new JsonObject { ["targetType"] = targetType, ["targetName"] = targetName });
         run.Affect(me, inst.Row.Id, task.Id);
