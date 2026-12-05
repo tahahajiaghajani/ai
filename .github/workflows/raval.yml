@@ -1,5 +1,6 @@
 # Raval «روال» (raval/) — the server's build and tests against PostgreSQL 17 + pgvector and the web app's typecheck,
-# build and tests (Linux); then the Windows installer (raval/packaging) built from pinned, SHA-256-verified binaries
+# build and tests (Linux); then, side by side, the server's tests again on Windows (against the PostgreSQL and pgvector
+# the installer ships) and the Windows installer (raval/packaging) built from pinned, SHA-256-verified binaries
 # on a Windows runner, smoke-tested as a bank's administrator would install it (silent, port 443 held by another
 # program, no Internet: first run, upgrade in place, uninstall keeping data, reinstall, purge), uploaded as an
 # artifact and published on the Releases page: raval-v<version> from main, a pre-release raval-preview-<branch>
@@ -51,6 +52,8 @@ jobs:
           --health-retries 12
     env:
       RAVAL_TEST_PG: Host=127.0.0.1;Port=5432;Username=raval;Password=raval;Database=postgres
+      # a database test that cannot reach PostgreSQL fails instead of being skipped
+      RAVAL_TEST_PG_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-dotnet@v5
@@ -80,6 +83,56 @@ jobs:
         working-directory: raval/web
         # modules add their tests over time: the test script passes while there is no test file yet (--passWithNoTests)
         run: npm test
+
+  # The server's whole test suite on Windows (beside the installer job): paths, line endings, culture, processes and
+  # files held open behave differently there. PostgreSQL is the pinned build the installer ships (fetch-deps.ps1, the
+  # pgvector of build-pgvector.ps1, their cache) in a throwaway cluster set up as `raval setup` sets one up on Windows.
+  windows-tests:
+    needs: [linux]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RAVAL_TEST_PG_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      # restored only: the installer job saves this cache when its run succeeds (never a half-filled one from here)
+      - name: Restore the pinned binaries (PostgreSQL, pgvector build)
+        uses: actions/cache/restore@v4
+        with:
+          path: raval/packaging/.cache
+          key: raval-deps-${{ hashFiles('raval/packaging/deps.json') }}
+      - name: Fetch and verify the pinned binaries
+        run: ./raval/packaging/scripts/fetch-deps.ps1 -SkipInstaller
+      - name: Build pgvector with MSVC
+        run: ./raval/packaging/scripts/build-pgvector.ps1
+      - name: Test PostgreSQL (throwaway cluster on 127.0.0.1 as raval setup initialises one; sets RAVAL_TEST_PG)
+        run: ./raval/packaging/scripts/test-postgres.ps1
+      - name: Server build
+        working-directory: raval/server
+        run: dotnet build -c Release
+      - name: Server tests (Windows, PostgreSQL 17 + pgvector of the installer)
+        working-directory: raval/server
+        # a test that hangs ends the run after 15 minutes, named in Sequence_*.xml, instead of running into the job's timeout
+        run: dotnet test -c Release --no-build --logger "trx;LogFileName=raval-tests.trx" --results-directory "${{ runner.temp }}/raval-test-results" --blame-hang-timeout 15m --blame-hang-dump-type none
+      - name: Stop the test PostgreSQL
+        if: always()
+        run: ./raval/packaging/scripts/test-postgres.ps1 -Stop
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: raval-windows-test-logs
+          path: |
+            ${{ runner.temp }}/raval-test-pg/*.log
+            ${{ runner.temp }}/raval-test-results
+            raval/packaging/.cache/*.log
+          if-no-files-found: ignore
+          retention-days: 14
 
   windows:
     needs: [linux]
