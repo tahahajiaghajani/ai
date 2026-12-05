@@ -59,6 +59,8 @@ public sealed class ScheduleRow
     public JsonObject Schedule { get; set; } = new();
     public JsonArray Recipients { get; set; } = [];
     public string Format { get; set; } = "xlsx";
+    /// <summary>The file goes with the email (as the administrator's policy allows); else the email links to it.</summary>
+    public bool Attach { get; set; }
     public bool Enabled { get; set; }
     public DateTime? LastRunAt { get; set; }
     public DateTime? NextRunAt { get; set; }
@@ -71,7 +73,8 @@ public sealed class ScheduleRow
 
 public sealed record ReportInput(Guid? WorkspaceId, string? Title, string? Description, JsonNode? Spec, JsonNode? Visual, string? Source, string? Prompt);
 public sealed record DashboardInput(Guid? WorkspaceId, string? Title, string? Description, string? Kind, JsonNode? Layout, JsonNode? Filters, JsonNode? Settings);
-public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title);
+/// <param name="Attach">the file goes with the email (as the administrator's policy allows); missing = off</param>
+public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title, bool? Attach = null);
 /// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions. On a dashboard, a missing time
 /// range means the stored one and preset <c>all</c> means none (each widget's own report's range).
 /// <c>Chart</c>: the chart a saved report is drawn as on screen when it is not its own (a pivot's subtotals come with a result
@@ -498,13 +501,13 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     // ------------------------------------------------------------------------------------------ schedules
     public async Task<List<ScheduleRow>> Schedules(Guid? reportId, Guid? dashboardId, CancellationToken ct) =>
         (await db.Query<ScheduleRow>("""
-            select id, report_id, dashboard_id, schedule, recipients, format, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
+            select id, report_id, dashboard_id, schedule, recipients, format, attach, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
             from rpt.schedules where (report_id = @r or dashboard_id = @d) order by created_at
             """, new { r = reportId, d = dashboardId }, ct)).ToList();
 
     public Task<ScheduleRow?> Schedule(Guid id, CancellationToken ct) =>
         db.One<ScheduleRow>("""
-            select id, report_id, dashboard_id, schedule, recipients, format, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
+            select id, report_id, dashboard_id, schedule, recipients, format, attach, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
             from rpt.schedules where id = @id
             """, new { id }, ct);
 
@@ -528,12 +531,12 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                insert into rpt.schedules (id, report_id, dashboard_id, schedule, recipients, format, enabled, next_run_at, title, created_by)
-                values (@id, @rid, @did, @schedule, @recipients, 'xlsx', @enabled, @next, @title, @by)
-                """, new { id, rid = reportId, did = dashboardId, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, by = who.Id }, ct));
+                insert into rpt.schedules (id, report_id, dashboard_id, schedule, recipients, format, enabled, next_run_at, title, created_by, attach)
+                values (@id, @rid, @did, @schedule, @recipients, 'xlsx', @enabled, @next, @title, @by, @attach)
+                """, new { id, rid = reportId, did = dashboardId, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, by = who.Id, attach = input.Attach ?? false }, ct));
             if (input.Enabled ?? true) await EnqueueRun(id, next, tx, ct);
             await audit.Write(who, "report.schedule_created", reportId is null ? "dashboard" : "report", (reportId ?? dashboardId).ToString(),
-                new { schedule = id, when = ScheduleCalc.Describe(schedule), recipients = recipients.Count }, ws, tx, ct);
+                new { schedule = id, when = ScheduleCalc.Describe(schedule), recipients = recipients.Count, attach = input.Attach ?? false }, ws, tx, ct);
         }, ct);
         return id;
     }
@@ -554,10 +557,10 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                update rpt.schedules set schedule = @schedule, recipients = @recipients, enabled = @enabled, next_run_at = @next, title = @title where id = @id
-                """, new { id, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title }, ct));
+                update rpt.schedules set schedule = @schedule, recipients = @recipients, enabled = @enabled, next_run_at = @next, title = @title, attach = @attach where id = @id
+                """, new { id, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, attach = input.Attach ?? false }, ct));
             if (input.Enabled ?? true) await EnqueueRun(id, next, tx, ct);
-            await audit.Write(who, "report.schedule_updated", "schedule", id.ToString(), new { when = ScheduleCalc.Describe(schedule), enabled = input.Enabled ?? true }, null, tx, ct);
+            await audit.Write(who, "report.schedule_updated", "schedule", id.ToString(), new { when = ScheduleCalc.Describe(schedule), enabled = input.Enabled ?? true, attach = input.Attach ?? false }, null, tx, ct);
         }, ct);
     }
 
@@ -588,9 +591,11 @@ public sealed class ReportBlobAccess(Db db) : IBlobAccess
 /// <summary>
 /// Runs one scheduled delivery (lane reports): for every recipient (users, members of groups and units) the report
 /// or dashboard runs <b>as that person</b> — their own row security —, becomes an Excel file and arrives as a
-/// notification (in-app, and by email through the notify lane with the file as attachment). A delivered file is an
-/// export: recipients need the same rights as for «خروجی اکسل» (export on the report or dashboard and on each sheet's
-/// data), and every delivery is audited as one. Then the next run is queued.
+/// notification: in-app, and by email through the notify lane (<c>NotificationDeliverJob</c>) with the totals and the
+/// deterministic narrative of their own result (<see cref="Narrative.Summary"/>), a link to the file and — when the schedule
+/// chose it and the administrator's policy allows (link only, or attachments up to a size) — the file attached. A delivered
+/// file is an export: recipients need the same rights as for «خروجی اکسل» (export on the report or dashboard and on each
+/// sheet's data), and every delivery is audited as one. Then the next run is queued.
 /// </summary>
 public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine, AccessService access, BlobStore blobs,
     Notifier notifier, AuditService audit, ILogger<ScheduleRunJob> log) : IJobHandler
@@ -688,7 +693,11 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                     await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
                         $"{PersianText.ToPersianDigits(rows.ToString(CultureInfo.InvariantCulture))} ردیف · {ScheduleCalc.Describe(s.Schedule)}",
                         $"{link}?file={blob.Id}",
-                        new { blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } } }), ct);
+                        new
+                        {
+                            blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } },
+                            attachToEmail = s.Attach, summary = Narrative.Summary(built.Value.Sheets),
+                        }), ct);
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",
                         (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Value.Sheets.Count, schedule = s.Id, file = blob.Id }, workspaceId, tx, ct);

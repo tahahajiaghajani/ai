@@ -406,7 +406,7 @@ public sealed class ReportsModule : IModule
     {
         string when;
         try { when = ScheduleCalc.Describe(s.Schedule); } catch (ApiException) { when = "نامعتبر"; }
-        return new { s.Id, s.ReportId, s.DashboardId, s.Schedule, s.Recipients, s.Format, s.Enabled, s.LastRunAt, s.NextRunAt, s.Title, s.LastStatus, s.LastError, when };
+        return new { s.Id, s.ReportId, s.DashboardId, s.Schedule, s.Recipients, s.Format, s.Attach, s.Enabled, s.LastRunAt, s.NextRunAt, s.Title, s.LastStatus, s.LastError, when };
     }
 
     private static (TimeRangeSpec? Time, JsonArray Filters) Globals(DashboardRow dash, RunInput? input) => ReportStore.DashboardFilters(dash, input);

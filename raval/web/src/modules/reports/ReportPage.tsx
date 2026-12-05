@@ -29,7 +29,8 @@ export function DeliveredFile({ file }: { file: string | null }) {
   );
 }
 
-/** Deliveries of a report or dashboard: every recipient gets an Excel file computed under their own access. */
+/** Deliveries of a report or dashboard: every recipient gets an Excel file computed under their own access, by email too
+ * with the totals and narrative of their result and, when chosen and allowed, the file attached. */
 export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open: boolean; onClose: () => void; reportId?: string; dashboardId?: string }) {
   const qc = useQueryClient();
   const key = ["schedules", reportId ?? dashboardId];
@@ -46,6 +47,7 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
     const body = {
       title: v.title || null,
       enabled: v.enabled,
+      attach: !!v.attach,
       schedule: { every: v.every, at: v.at, weekday: v.weekday, jalaliDay: v.jalaliDay },
       recipients: (v.recipients ?? []).map((p: Principal) => ({ type: p.type, id: p.id, name: p.name })),
     };
@@ -64,8 +66,8 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
   const startEdit = (s: Schedule | "new") => {
     setEditing(s);
     form.setFieldsValue(s === "new"
-      ? { every: "week", at: "08:00", weekday: 0, jalaliDay: 1, enabled: true, recipients: [], title: "" }
-      : { ...s.schedule, enabled: s.enabled, title: s.title, recipients: s.recipients.map((r) => ({ type: r.type, id: r.id, name: r.name ?? r.id })) });
+      ? { every: "week", at: "08:00", weekday: 0, jalaliDay: 1, enabled: true, attach: false, recipients: [], title: "" }
+      : { ...s.schedule, enabled: s.enabled, attach: !!s.attach, title: s.title, recipients: s.recipients.map((r) => ({ type: r.type, id: r.id, name: r.name ?? r.id })) });
   };
   return (
     <Drawer title="ارسال زمان‌بندی‌شده" open={open} onClose={onClose} size="large" destroyOnHidden>
@@ -90,7 +92,13 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
             extra="هر گیرنده فقط داده‌هایی را می‌گیرد که خودش اجازهٔ دیدن آن را دارد.">
             <PrincipalPicker types={["user", "group", "org_unit"]} multiple />
           </Form.Item>
-          <Form.Item name="enabled" label="فعال" valuePropName="checked"><Switch /></Form.Item>
+          <Space size="large">
+            <Form.Item name="attach" label="پیوست فایل به ایمیل" valuePropName="checked"
+              tooltip="اگر سیاست سامانه اجازه دهد؛ وگرنه ایمیل فقط پیوند فایل را دارد. متن ایمیل جمع‌ها و شرح نتیجهٔ هر گیرنده را دارد.">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="enabled" label="فعال" valuePropName="checked"><Switch /></Form.Item>
+          </Space>
           <Space>
             <Button type="primary" htmlType="submit">ذخیره</Button>
             <Button onClick={() => setEditing(null)}>انصراف</Button>
@@ -114,7 +122,7 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
                 ]}
               >
                 <List.Item.Meta
-                  title={<Space>{s.title ?? s.when}{!s.enabled && <Tag>غیرفعال</Tag>}{s.lastStatus && <Tag color={STATUS[s.lastStatus]?.color}>{STATUS[s.lastStatus]?.label ?? s.lastStatus}</Tag>}</Space>}
+                  title={<Space>{s.title ?? s.when}{!s.enabled && <Tag>غیرفعال</Tag>}{s.attach && <Tag>پیوست ایمیل</Tag>}{s.lastStatus && <Tag color={STATUS[s.lastStatus]?.color}>{STATUS[s.lastStatus]?.label ?? s.lastStatus}</Tag>}</Space>}
                   description={
                     <>
                       <div>{s.when} · {s.recipients.map((r) => r.name ?? r.id).join("، ")}</div>

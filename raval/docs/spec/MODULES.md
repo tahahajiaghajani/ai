@@ -360,6 +360,15 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
+- **Scheduled delivery by email** (`ScheduleRunJob` → `report.scheduled` notification → `notify.deliver`): each
+  recipient's email carries the totals of each measure they may see (with its change against the comparison period)
+  and the deterministic narrative of **their own** result (`Narrative.Summary` → `data.summary`, laid out by
+  `TemplateText.Summary`, escaped), and a link to their file. A schedule may choose «پیوست فایل به ایمیل»
+  (`rpt.schedules.attach`, migration 0421, off by default): the file then goes with the email when the administrator's
+  policy allows (`notify_delivery`: `emailAttachments`, default on; `emailAttachmentMaxMb`, 1–50, default 10 — files
+  over it together stay behind the link), else the email says why. Only a file stored for that recipient and readable
+  by them (`IBlobAccess`, as its download) is attached (`data.attachments`, at most 5), audited as theirs
+  (`file.emailed`). Whatever file a delivery stores for the recipient goes the same way: `data.attachments`.
 - **Data alerts** (`rpt.alerts`, `Alerts.cs`, «هشدار» on the report page): a measure column of a saved report
   (`condition.measure` m0…) crossing a value (`op` gt|gte|lt|lte, in the measure's own unit, a percentage as its
   ratio) or changing by at least a share against the previous period (`rise`|`fall`, the change as a ratio; the
@@ -426,7 +435,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   implementation (bind as the user, create/refresh the user row, map groups), scheduled sync (users, groups,
   memberships, manager, department → org unit mapping), Windows SSO resolution (`DOMAIN\user`).
 - Notifications delivery: the `notify.deliver` job (email via MailKit from `NotificationSettings`, SMS via the
-  HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
+  HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables. A notification's
+  `data.summary` is laid out under the email's text and the files it asks to send (`data.attachToEmail`,
+  `data.attachments`) are attached as the `notify_delivery` policy allows (see «Scheduled delivery by email», §5).
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`), retention cleanup job (`RetentionSettings`), audit verify
   weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry).

@@ -312,6 +312,8 @@ export interface Schedule {
   dashboardId?: string;
   schedule: { every: "day" | "week" | "month"; at: string; weekday?: number; jalaliDay?: number };
   recipients: { type: string; id: string; name?: string }[];
+  /** the file goes with the email (as the administrator's policy allows); else the email links to it */
+  attach?: boolean;
   enabled: boolean;
   lastRunAt?: string;
   nextRunAt?: string;

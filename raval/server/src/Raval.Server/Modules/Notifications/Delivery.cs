@@ -34,6 +34,11 @@ public sealed class NotificationDeliverySettings
     /// <summary>Line added under every email.</summary>
     public string? EmailFooter { get; set; }
     public int TimeoutSeconds { get; set; } = 20;
+    /// <summary>The files a notification carries (a scheduled report's workbook) may go with its email as attachments, where
+    /// its sender asked for it (a schedule's «پیوست فایل به ایمیل»); off = the email links to them only.</summary>
+    public bool EmailAttachments { get; set; } = true;
+    /// <summary>The most the attachments of one email may weigh together (MB, 1–50); larger files stay behind their link.</summary>
+    public int EmailAttachmentMaxMb { get; set; } = 10;
 }
 
 /// <summary>A delivery failure; <see cref="Permanent"/> ones (bad address, rejected by the gateway) are not retried.</summary>
@@ -42,7 +47,10 @@ public sealed class DeliveryException(string message, bool permanent, Exception?
     public bool Permanent { get; } = permanent;
 }
 
-public sealed record EmailMessage(string To, string? ToName, string Subject, string Text, string Html);
+/// <summary>A file sent with an email (its name as people see it, its stored type).</summary>
+public sealed record EmailAttachment(string Name, string ContentType, byte[] Content);
+
+public sealed record EmailMessage(string To, string? ToName, string Subject, string Text, string Html, IReadOnlyList<EmailAttachment>? Attachments = null);
 
 public interface IEmailSender
 {
@@ -69,7 +77,11 @@ public sealed class MailKitEmailSender : IEmailSender
         }
         catch (Exception e) when (e is ParseException or ArgumentException) { throw new DeliveryException("نشانی ایمیل درست نیست.", true, e); }
         msg.Subject = m.Subject;
-        msg.Body = new BodyBuilder { TextBody = m.Text, HtmlBody = m.Html }.ToMessageBody();
+        var body = new BodyBuilder { TextBody = m.Text, HtmlBody = m.Html };
+        // a Persian file name is encoded by MimeKit (RFC 2231), so it arrives as it was named
+        foreach (var a in m.Attachments ?? [])
+            body.Attachments.Add(a.Name, a.Content, ContentType.TryParse(a.ContentType, out var type) ? type : new ContentType("application", "octet-stream"));
+        msg.Body = body.ToMessageBody();
         using var client = new SmtpClient { Timeout = Math.Clamp(d.TimeoutSeconds, 5, 120) * 1000 };
         var secure = s.SmtpSsl ? (s.SmtpPort == 465 ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls) : SecureSocketOptions.None;
         try
@@ -141,6 +153,27 @@ public sealed partial class HttpSmsSender(IHttpClientFactory http) : ISmsSender
     }
 }
 
+/// <summary>Whether the files a notification asks to send with its email go as attachments (the administrator's policy: link
+/// only, or attachments up to a size), and the line the email then says of them.</summary>
+public static class EmailFiles
+{
+    /// <summary>Most files one email carries.</summary>
+    public const int MaxFiles = 5;
+
+    /// <summary>The policy's cap in bytes (1–50 MB).</summary>
+    public static long Cap(NotificationDeliverySettings d) => (long)Math.Clamp(d.EmailAttachmentMaxMb, 1, 50) * 1024 * 1024;
+
+    /// <summary>All the files (named, with their sizes) go, or none: the policy forbids attachments, or together they weigh more
+    /// than its cap (they stay behind the email's link, as the line says).</summary>
+    public static (bool Attach, string Note) Decide(NotificationDeliverySettings d, IReadOnlyList<(string Name, long Size)> files)
+    {
+        if (!d.EmailAttachments) return (false, "بنا بر سیاست سامانه، فایل پیوست ایمیل نمی‌شود؛ آن را از پیوند دریافت کنید.");
+        if (files.Sum(f => f.Size) > Cap(d))
+            return (false, $"فایل از سقف پیوست ایمیل ({PersianText.ToPersianDigits(Math.Clamp(d.EmailAttachmentMaxMb, 1, 50).ToString(System.Globalization.CultureInfo.InvariantCulture))} مگابایت) بزرگ‌تر است؛ آن را از پیوند دریافت کنید.");
+        return (true, "پیوست: " + string.Join("، ", files.Select(f => f.Name)));
+    }
+}
+
 /// <summary>"{{title}}" style placeholders; unknown names become empty.</summary>
 public static class TemplateText
 {
@@ -180,11 +213,53 @@ public static class TemplateText
         return vars;
     }
 
-    /// <summary>The email body as a right-to-left HTML page (the text is escaped; line breaks kept).</summary>
-    public static string Html(string text, string? link, string? footer, string? org)
+    /// <summary>A notification's summary (<c>data.summary</c>: sections of a title, a period, label–value items and a text — a
+    /// scheduled report's totals and narrative, computed for its recipient) as lines under an email's text and as its HTML
+    /// tables (every value escaped). Empty when there is none.</summary>
+    public static (string Text, string Html) Summary(JsonNode? summary)
+    {
+        if (summary is not JsonArray sections || sections.Count == 0) return ("", "");
+        var enc = HtmlEncoder.Default;
+        static string? Str(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var x) && !string.IsNullOrWhiteSpace(x) ? x.Trim() : null;
+        var text = new StringBuilder();
+        var html = new StringBuilder();
+        foreach (var section in sections.OfType<JsonObject>().Take(10))
+        {
+            var title = Str(section["title"]);
+            var period = Str(section["period"]);
+            var heading = string.Join(" · ", new[] { title, period }.Where(x => x is not null));
+            var items = (section["items"] as JsonArray ?? []).OfType<JsonObject>().Take(12)
+                .Select(i => (Label: Str(i["label"]), Value: Str(i["value"]))).Where(i => i.Label is not null && i.Value is not null).ToList();
+            var note = Str(section["text"]);
+            if (note is { Length: > 2000 }) note = note[..2000] + "…";
+            if (heading.Length == 0 && items.Count == 0 && note is null) continue;
+            text.Append("\n\n");
+            if (heading.Length > 0) text.Append(heading).Append('\n');
+            foreach (var (label, value) in items) text.Append(label).Append(": ").Append(value).Append('\n');
+            if (note is not null) text.Append(note).Append('\n');
+            html.Append("<div style=\"margin:18px 0 0;border-top:1px solid #e5e7eb;padding-top:12px\">");
+            if (heading.Length > 0) html.Append("<div style=\"font-weight:bold;margin-bottom:8px\">").Append(enc.Encode(heading)).Append("</div>");
+            if (items.Count > 0)
+            {
+                html.Append("<table style=\"border-collapse:collapse;width:100%\">");
+                foreach (var (label, value) in items)
+                    html.Append("<tr><td style=\"padding:4px 0;color:#6b7280\">").Append(enc.Encode(label!)).Append("</td><td style=\"padding:4px 0;font-weight:bold;text-align:left\">")
+                        .Append(enc.Encode(value!)).Append("</td></tr>");
+                html.Append("</table>");
+            }
+            if (note is not null)
+                html.Append("<p style=\"margin:8px 0 0\">").Append(string.Join("<br>", note.Replace("\r", "").Split('\n').Select(l => enc.Encode(l)))).Append("</p>");
+            html.Append("</div>");
+        }
+        return (text.ToString().TrimEnd(), html.ToString());
+    }
+
+    /// <summary>The email body as a right-to-left HTML page (the text is escaped; line breaks kept); <paramref name="extra"/> is
+    /// HTML made here (<see cref="Summary"/>) put under the text.</summary>
+    public static string Html(string text, string? link, string? footer, string? org, string? extra = null)
     {
         var enc = HtmlEncoder.Default;
-        var body = string.Join("<br>", text.Replace("\r", "").Split('\n').Select(l => enc.Encode(l)));
+        var body = string.Join("<br>", text.Replace("\r", "").Split('\n').Select(l => enc.Encode(l))) + extra;
         var button = link is null ? "" :
             $"<p style=\"margin:24px 0\"><a href=\"{enc.Encode(link)}\" style=\"background:#1f4e8c;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none\">مشاهده</a></p>";
         var foot = string.Join(" · ", new[] { org, footer }.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => enc.Encode(x!)));
