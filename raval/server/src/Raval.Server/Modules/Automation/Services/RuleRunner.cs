@@ -125,6 +125,8 @@ public sealed class RuleRunner(
     {
         var run = await db.One<RunRow>($"select {RunRow.Columns} from auto.runs ru where ru.id = @runId", new { runId }, ct);
         if (run is null || run.Status is not ("queued" or "running")) return JobOutcome.Done();
+        // still waiting in its rule's line (the hourly cap): it runs when RunQueue.Release lets it through
+        if (run.Status == "queued" && run.RunAt is null) return JobOutcome.Done();
         if (run.Status == "running" && run.Actions.Count > 0)
         {
             // its record changes committed before the server stopped: never do them twice

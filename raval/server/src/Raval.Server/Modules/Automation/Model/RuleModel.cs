@@ -132,10 +132,12 @@ public sealed class RunRow
     public DateTime? StartedAt { get; set; }
     public DateTime? FinishedAt { get; set; }
     public int? DurationMs { get; set; }
+    /// <summary>When the run was let through to run (null while it waits in its rule's line: the hourly cap).</summary>
+    public DateTime? RunAt { get; set; }
 
     public const string Columns = """
         ru.id, ru.rule_id, ru.workspace_id, ru.form_id, ru.record_id, ru.event_key, ru.trigger, ru.event, ru.actor_id, ru.depth, ru.status,
-        ru.skip_code, ru.error, ru.actions, ru.created_at, ru.started_at, ru.finished_at, ru.duration_ms
+        ru.skip_code, ru.error, ru.actions, ru.created_at, ru.started_at, ru.finished_at, ru.duration_ms, ru.run_at
         """;
 }
 

@@ -16,8 +16,10 @@ public sealed class AutomationSettings
     public int MaxChainDepth { get; set; } = 3;
     /// <summary>Default «runs of one rule per record per hour» for new rules.</summary>
     public int DefaultRateLimit { get; set; } = 10;
-    /// <summary>Runs of one rule per hour over all records (slows loops through processes and imports down): runs over it
-    /// are not dropped, they wait for the next hours (this many an hour) and the rule's owner is told.</summary>
+    /// <summary>Runs of one rule in any hour over all records (slows loops through processes and imports down): runs over
+    /// it are not dropped, they wait in line, oldest first, and run as the trailing hour has room (never more than this
+    /// many in an hour); later events queue behind them and the rule's owner is told. Raised, it lets the waiting runs
+    /// through at once.</summary>
     public int MaxRunsPerRulePerHour { get; set; } = 1000;
     /// <summary>Records a schedule handles per round (the rest follow in the next minutes).</summary>
     public int ScheduleBatch { get; set; } = 500;

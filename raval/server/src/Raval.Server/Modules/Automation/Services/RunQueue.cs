@@ -19,27 +19,44 @@ public sealed record RunRequest(RuleRef Rule, Guid FormId, Guid RecordId, string
 /// Creates auto.runs rows and their automation.run jobs inside the caller's transaction. The unique index on
 /// (rule, event, record) makes it idempotent — an event runs a rule once however often the outbox is read — and
 /// the limits are applied here: chain depth and runs per record per hour skip (a skipped row tells people why, once
-/// per hour, instead of a flood of them); runs per rule per hour <b>defer</b>: a run over the rule's hourly cap is kept
-/// and waits until the hours after have room for it (a busy form never loses the records that came after the cap, a
-/// loop through processes slows down to the cap), and the rule's owner is told once an hour.
+/// per hour, instead of a flood of them); runs per rule per hour <b>wait in line</b>: a run over the rule's hourly cap
+/// is kept without a job, and <see cref="Release"/> (every dispatcher round) lets the rule's waiting runs through, oldest
+/// first, as far as the runs let through in the trailing hour leave room. No hour runs more than the cap, a later event
+/// queues behind the ones already waiting (a busy form never loses the records that came after the cap, a loop through
+/// processes slows down to the cap), a raised cap counts at once, and the rule's owner is told once an hour.
 /// </summary>
 public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<RunQueue> log)
 {
     public const string JobKind = "automation.run";
 
-    /// <summary>Per transaction: runs of each rule in the last hour (counted once, then kept up to date).</summary>
+    /// <summary>Runs let through per dispatcher round at most (the round after goes on at once).</summary>
+    public const int ReleaseBatch = 500;
+
+    /// <summary>One rule's line as a transaction sees it: runs let through in the trailing hour, runs waiting.</summary>
+    internal sealed class Line
+    {
+        public long Recent;
+        public long Waiting;
+        public bool Told;
+    }
+
+    /// <summary>Per transaction: each rule's line (read once, then kept up to date).</summary>
     public sealed class Counter
     {
-        internal readonly Dictionary<Guid, long> RuleHour = [];
+        internal readonly Dictionary<Guid, Line> Lines = [];
     }
 
     public sealed record Created(Guid RunId, bool Queued);
+
+    public static int Cap(AutomationSettings s) => Math.Max(1, s.MaxRunsPerRulePerHour);
 
     public async Task<Created?> Create(NpgsqlTransaction tx, RunRequest r, AutomationSettings s, Counter counter, CancellationToken ct)
     {
         var c = tx.Connection!;
         string? skip = null, error = null;
-        DateTime? deferTo = null;
+        Line? line = null;
+        var wait = false;
+        var cap = Cap(s);
         if (r.Depth > s.Depth)
         {
             skip = SkipCodes.Depth;
@@ -47,53 +64,105 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
         }
         else
         {
-            if (!counter.RuleHour.TryGetValue(r.Rule.Id, out var hour))
-                counter.RuleHour[r.Rule.Id] = hour = await c.ExecuteScalarAsync<long>(tx.Cmd(
-                    "select count(*) from auto.runs where rule_id = @rule and created_at > now() - interval '1 hour' and status <> 'skipped'", new { rule = r.Rule.Id }, ct));
-            var cap = Math.Max(1, s.MaxRunsPerRulePerHour);
-            if (hour >= cap)
+            var perRecord = await c.QueryFirstAsync<(long Runs, bool Logged)>(tx.Cmd("""
+                select count(*) filter (where status <> 'skipped'), coalesce(bool_or(skip_code = 'rate_limit'), false)
+                from auto.runs where rule_id = @rule and record_id = @record and created_at > now() - interval '1 hour'
+                """, new { rule = r.Rule.Id, record = r.RecordId }, ct));
+            if (perRecord.Runs >= r.Rule.RateLimit)
             {
-                // over the rule's hourly cap: the run waits for an hour with room (the cap's worth of runs per hour after
-                // this one), it is never dropped
-                var hours = Math.Ceiling((hour - cap + 1) / (double)cap);
-                deferTo = DateTime.UtcNow.AddHours(hours);
-                error = $"این قاعده در یک ساعت گذشته بیش از {Fa(cap)} بار اجرا شده است؛ این اجرا تا {Jalali.Format(deferTo.Value, true, persianDigits: true)} به تأخیر افتاد (سقف اجرای ساعتی قاعده).";
-                await TellOwner(tx, r.Rule, cap, ct);
+                if (perRecord.Logged) return null;
+                skip = SkipCodes.RateLimit;
+                error = $"سقف {Fa(r.Rule.RateLimit)} اجرا در ساعت برای این رکورد پر شده است.";
             }
             else
             {
-                var perRecord = await c.QueryFirstAsync<(long Runs, bool Logged)>(tx.Cmd("""
-                    select count(*) filter (where status <> 'skipped'), coalesce(bool_or(skip_code = 'rate_limit'), false)
-                    from auto.runs where rule_id = @rule and record_id = @record and created_at > now() - interval '1 hour'
-                    """, new { rule = r.Rule.Id, record = r.RecordId }, ct));
-                if (perRecord.Runs >= r.Rule.RateLimit)
-                {
-                    if (perRecord.Logged) return null;
-                    skip = SkipCodes.RateLimit;
-                    error = $"سقف {Fa(r.Rule.RateLimit)} اجرا در ساعت برای این رکورد پر شده است.";
-                }
+                line = await LineOf(tx, r.Rule.Id, counter, ct);
+                // over the rule's hourly cap, or runs of it already waiting: this one waits behind them, it is never dropped
+                wait = line.Waiting > 0 || line.Recent >= cap;
+                if (wait) error = Waiting(cap);
             }
         }
         var id = Guid.CreateVersion7();
         var inserted = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
-            insert into auto.runs (id, rule_id, workspace_id, form_id, record_id, event_key, trigger, event, actor_id, depth, status, skip_code, error, finished_at, duration_ms)
+            insert into auto.runs (id, rule_id, workspace_id, form_id, record_id, event_key, trigger, event, actor_id, depth, status, skip_code, error,
+                                   finished_at, duration_ms, run_at)
             values (@id, @rule, @ws, @form, @record, @key, @trigger, @ev, @actor, @depth,
                     case when @skip::text is null then 'queued' else 'skipped' end, @skip, @error,
-                    case when @skip::text is null then null else now() end, case when @skip::text is null then null else 0 end)
+                    case when @skip::text is null then null else now() end, case when @skip::text is null then null else 0 end,
+                    case when @skip::text is null and not @wait then now() end)
             on conflict (rule_id, event_key, record_id) do nothing
             returning id
             """, new
         {
             id, rule = r.Rule.Id, ws = r.Rule.WorkspaceId, form = r.FormId, record = r.RecordId, key = r.EventKey, trigger = r.Trigger,
-            ev = new Jsonb(r.Event), actor = r.ActorId, depth = r.Depth, skip, error,
+            ev = new Jsonb(r.Event), actor = r.ActorId, depth = r.Depth, skip, error, wait,
         }, ct));
         if (inserted is null) return null;
         if (skip is not null) return new Created(id, false);
-        counter.RuleHour[r.Rule.Id] = counter.RuleHour.GetValueOrDefault(r.Rule.Id) + 1;
-        await queue.Enqueue(Lanes.Engine, JobKind, new JsonObject { ["runId"] = id.ToString() },
-            new EnqueueOptions(Priority: 0, RunAt: deferTo, OwnerId: r.Rule.OwnerId, DedupeKey: $"{JobKind}:{r.Rule.Id}:{r.EventKey}:{r.RecordId}", MaxAttempts: 3), tx, ct);
+        if (wait)
+        {
+            line!.Waiting++;
+            if (!line.Told) await TellOwner(tx, r.Rule, cap, ct);
+            line.Told = true;
+            return new Created(id, true);
+        }
+        line!.Recent++;
+        await Enqueue(tx, r.Rule.Id, r.Rule.OwnerId, id, r.EventKey, r.RecordId, ct);
         return new Created(id, true);
     }
+
+    private static async Task<Line> LineOf(NpgsqlTransaction tx, Guid rule, Counter counter, CancellationToken ct)
+    {
+        if (counter.Lines.TryGetValue(rule, out var line)) return line;
+        var (recent, waiting) = await tx.Connection!.QueryFirstAsync<(long, long)>(tx.Cmd("""
+            select (select count(*) from auto.runs where rule_id = @rule and status <> 'skipped' and run_at > now() - interval '1 hour'),
+                   (select count(*) from auto.runs where rule_id = @rule and status = 'queued' and run_at is null)
+            """, new { rule }, ct));
+        return counter.Lines[rule] = new Line { Recent = recent, Waiting = waiting };
+    }
+
+    private Task<Guid> Enqueue(NpgsqlTransaction tx, Guid rule, Guid owner, Guid runId, string eventKey, Guid recordId, CancellationToken ct) =>
+        queue.Enqueue(Lanes.Engine, JobKind, new JsonObject { ["runId"] = runId.ToString() },
+            new EnqueueOptions(Priority: 0, OwnerId: owner, DedupeKey: $"{JobKind}:{rule}:{eventKey}:{recordId}", MaxAttempts: 3), tx, ct);
+
+    /// <summary>
+    /// Lets waiting runs through (every dispatcher round, inside its transaction): each rule's oldest first, as many as the
+    /// runs let through in its trailing hour leave room for under the cap as it is now, at most <see cref="ReleaseBatch"/>.
+    /// Returns how many were let through.
+    /// </summary>
+    public async Task<int> Release(NpgsqlTransaction tx, AutomationSettings s, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var lines = (await c.QueryAsync<(Guid Rule, Guid Owner, long Recent)>(tx.Cmd("""
+            select w.rule_id, r.owner_id,
+                   (select count(*) from auto.runs x where x.rule_id = w.rule_id and x.status <> 'skipped' and x.run_at > now() - interval '1 hour')
+            from (select distinct rule_id from auto.runs where status = 'queued' and run_at is null) w
+            join auto.rules r on r.id = w.rule_id
+            """, ct: ct))).ToList();
+        var cap = Cap(s);
+        var released = 0;
+        foreach (var (rule, owner, recent) in lines)
+        {
+            var room = (int)Math.Min(cap - recent, ReleaseBatch - released);
+            if (room <= 0) continue;
+            var through = await c.QueryAsync<(Guid Id, string EventKey, Guid RecordId)>(tx.Cmd("""
+                update auto.runs set run_at = now(), error = null
+                where id in (select id from auto.runs where rule_id = @rule and status = 'queued' and run_at is null order by line_seq limit @room)
+                returning id, event_key, record_id
+                """, new { rule, room }, ct));
+            foreach (var x in through)
+            {
+                await Enqueue(tx, rule, owner, x.Id, x.EventKey, x.RecordId, ct);
+                released++;
+            }
+        }
+        if (released > 0) log.LogDebug("automation: {Runs} waiting runs let through", released);
+        return released;
+    }
+
+    /// <summary>A waiting run's reason (the run log shows it until the run is let through).</summary>
+    private static string Waiting(int cap) =>
+        $"این قاعده به سقف اجرای ساعتی خود ({Fa(cap)} اجرا در ساعت) رسیده است؛ این اجرا حذف نمی‌شود و به نوبت، پس از اجراهای در نوبتِ پیش از خود، انجام می‌شود (سقف اجرای ساعتی قاعده).";
 
     public const string RuleLimitNotice = "automation.rule_limit";
 
@@ -107,10 +176,10 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
                 select exists(select 1 from core.notifications where user_id = @owner and kind = @kind and data->>'rule' = @rule and created_at > now() - interval '1 hour')
                 """, new { owner = rule.OwnerId, kind = RuleLimitNotice, rule = rule.Id.ToString() }, ct))) return;
         var title = (await c.ExecuteScalarAsync<string?>(tx.Cmd("select name from auto.rules where id = @id", new { id = rule.Id }, ct))) ?? "";
-        log.LogWarning("automation rule {Rule} reached {Cap} runs in an hour: further runs are deferred", rule.Id, cap);
+        log.LogWarning("automation rule {Rule} reached {Cap} runs in an hour: further runs wait in line", rule.Id, cap);
         var notifier = new Notifier(db, live, queue);
         await notifier.Add(tx, new NotificationInput(rule.OwnerId, RuleLimitNotice, $"قاعدهٔ «{title}» به سقف اجرای ساعتی رسید",
-            $"این قاعده در یک ساعت گذشته {Fa(cap)} بار اجرا شده است؛ اجراهای بعدی حذف نمی‌شوند و با تأخیر (هر ساعت تا {Fa(cap)} اجرا) انجام می‌شوند. اگر چرخه‌ای در کار نیست، سقف را در تنظیمات خودکارسازی بالا ببرید.",
+            $"این قاعده در یک ساعت گذشته {Fa(cap)} بار اجرا شده است؛ اجراهای بعدی حذف نمی‌شوند و به نوبت (هر ساعت تا {Fa(cap)} اجرا) انجام می‌شوند. اگر چرخه‌ای در کار نیست، سقف را در تنظیمات خودکارسازی بالا ببرید تا اجراهای در نوبت بی‌درنگ انجام شوند.",
             $"/automation/rules/{rule.Id}", new { rule = rule.Id.ToString(), cap }), ct);
         db.AfterCommit(() => _ = notifier.Flush());
     }

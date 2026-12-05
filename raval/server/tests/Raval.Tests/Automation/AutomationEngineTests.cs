@@ -89,15 +89,14 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
             var waiting = runs.Where(r => r.Status == "queued").ToList();
             Assert.Equal(3, waiting.Count);
             Assert.All(waiting, r => Assert.False(string.IsNullOrEmpty(r.Error))); // the run log says why
-            Assert.Equal(3, await app.Count("""
-                select count(*) from core.jobs where kind = 'automation.run' and status = 'queued' and run_at > now() + interval '50 minutes'
-                and payload->>'runId' = any(@ids)
-                """, new { ids = waiting.Select(r => r.Id.ToString()).ToArray() }));
+            // they wait in the rule's line, without a job, until the trailing hour has room
+            Assert.Equal(0, await app.Count("select count(*) from core.jobs where kind = 'automation.run' and payload->>'runId' = any(@ids)",
+                new { ids = waiting.Select(r => r.Id.ToString()).ToArray() }));
             // the rule's author hears about it once
             Assert.Equal(1, await app.Count("select count(*) from core.notifications where user_id = @u and kind = 'automation.rule_limit'", new { u = w.DesignerId }));
             // an hour later they run
-            await app.Database.Db.Exec("update core.jobs set run_at = now() where kind = 'automation.run' and status = 'queued' and payload->>'runId' = any(@ids)",
-                new { ids = waiting.Select(r => r.Id.ToString()).ToArray() });
+            await app.Database.Db.Exec("update auto.runs set created_at = created_at - interval '61 minutes', run_at = run_at - interval '61 minutes' where rule_id = @rule",
+                new { rule });
             await app.Automate();
             Assert.All(await app.Runs(rule), r => Assert.Equal("ok", r.Status));
             Assert.All(await app.Runs(rule), r => Assert.Null(r.Error));
