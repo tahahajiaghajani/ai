@@ -59,8 +59,23 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
             : null;
 
     /// <summary>Whether a scope entry names the process, as the engine matches them (<c>Assignment.Delegate</c>).</summary>
-    private static bool Names(string entry, (Guid Id, string Key) process) =>
+    private static bool Names(string entry, (Guid Id, string Key, Guid SecurableId) process) =>
         entry == process.Key || Guid.TryParse(entry, out var g) && g == process.Id;
+
+    /// <summary>
+    /// Of <paramref name="processes"/>, those the person recording the delegation may see or start — the processes the
+    /// pickers offer (the account page's, trimmed by BrowseStructure; the kartable's, by StartProcess). Any other process
+    /// counts as not found, so that naming a key does not tell whether a process the person may not see has it.
+    /// </summary>
+    private async Task<List<(Guid Id, string Key, Guid SecurableId)>> Visible(UserContext who, List<(Guid Id, string Key, Guid SecurableId)> processes,
+        CancellationToken ct)
+    {
+        var visible = new List<(Guid Id, string Key, Guid SecurableId)>();
+        foreach (var p in processes)
+            if ((await access.Effective(who, p.SecurableId, ct) & (Perm.BrowseStructure | Perm.StartProcess)) != Perm.None)
+                visible.Add(p);
+        return visible;
+    }
 
     /// <summary>
     /// Whether work delegated to <paramref name="to"/> from <paramref name="validFrom"/> to <paramref name="validTo"/>
@@ -192,12 +207,13 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
             if (!people.ContainsKey(from)) throw ApiException.BadRequest("کاربر اصلی پیدا نشد.");
             if (!people.TryGetValue(input.ToUserId, out var to)) throw ApiException.BadRequest("جانشین پیدا نشد.");
             if (to.Status != "active") throw ApiException.BadRequest("حساب جانشین غیرفعال است.");
-            List<(Guid Id, string Key)> processes = [];
+            List<(Guid Id, string Key, Guid SecurableId)> processes = [];
             if (!all)
             {
-                processes = (await c.QueryAsync<(Guid Id, string Key)>(tx.Cmd(
-                    "select id, key from bpm.processes where deleted_at is null and (id = any(@ids) or key = any(@named))",
-                    new { ids = named.Select(n => Guid.TryParse(n, out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray(), named = named.ToArray() }, ct))).ToList();
+                // a process the person may not see is not found, as one that does not exist (the same answer for both)
+                processes = await Visible(who, (await c.QueryAsync<(Guid Id, string Key, Guid SecurableId)>(tx.Cmd(
+                    "select id, key, securable_id from bpm.processes where deleted_at is null and (id = any(@ids) or key = any(@named))",
+                    new { ids = named.Select(n => Guid.TryParse(n, out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray(), named = named.ToArray() }, ct))).ToList(), ct);
                 if (named.Any(n => !processes.Any(p => Names(n, p)))) throw ApiException.BadRequest("بعضی از فرایندهای انتخاب‌شده پیدا نشدند.");
                 // kept by id: a key names whichever process holds it, also one created after this one is deleted
                 scope = new JsonObject { ["processes"] = new JsonArray([.. processes.Select(p => p.Id).Distinct().Select(pid => (JsonNode)pid.ToString())]) };

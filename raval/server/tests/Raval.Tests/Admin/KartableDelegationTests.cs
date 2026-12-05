@@ -11,8 +11,8 @@ namespace Raval.Tests.Admin;
 /// <summary>
 /// The kartable's «جانشین من» records the same delegations as the account page (iam.delegations) and so keeps its rules:
 /// one delegate per scope and time (the engine would otherwise pick one of two delegates by creation time), at most a
-/// year, an end in the future, and processes that exist. The kartable names processes by key and the account page by id
-/// (the engine follows both): they are one scope.
+/// year, an end in the future, and processes that exist and that the person may see. The kartable names processes by
+/// key and the account page by id (the engine follows both): they are one scope.
 /// </summary>
 public class KartableDelegationTests(AdminApp app) : IClassFixture<AdminApp>
 {
@@ -144,5 +144,44 @@ public class KartableDelegationTests(AdminApp app) : IClassFixture<AdminApp>
             new { toUserId = otherId, validFrom = now.AddDays(1), validTo = now.AddDays(2), scope = new { processes = new[] { loan } } }));
         Assert.Equal(200, await oldBoss.Status(HttpMethod.Post, "/api/me/delegations",
             new { toUserId = otherId, validFrom = now.AddDays(1), validTo = now.AddDays(2), scope = new { processes = new[] { leave } } }));
+    }
+
+    /// <summary>
+    /// Keys are chosen by people and can be guessed. A scope names only processes the person may see or start (what the
+    /// pickers offer): the key or id of any other process is answered as one no process has, on both pages, so that a
+    /// delegation does not tell which confidential processes exist.
+    /// </summary>
+    [DbFact]
+    public async Task AScopeNamesOnlyProcessesThePersonMaySee()
+    {
+        await app.User("kh_sys", admin: true);
+        var sys = await app.Login("kh_sys");
+        var hiddenWs = Guid.Parse((await sys.PostJson("/api/workspaces", new { key = "kh-hidden", name = "بازرسی ویژه (جانشین)" })).Str("id"));
+        var hiddenKey = "kh-fraud-" + Guid.NewGuid().ToString("N")[..6];
+        var hiddenId = (await sys.PostJson("/api/processes", new { workspaceId = hiddenWs, key = hiddenKey, name = "بررسی تخلف مدیر (جانشین)" })).Str("id");
+        var visibleKey = "kh-loan-" + Guid.NewGuid().ToString("N")[..6];
+        await sys.PostJson("/api/processes", new { workspaceId = Seeder.DefaultWorkspaceId, key = visibleKey, name = "وام (جانشین پنهان)" });
+        var bossId = await app.User("kh_boss");
+        var boss = await app.Login("kh_boss");
+        var deputyId = await app.User("kh_deputy");
+        var hiddenSecurable = await app.Db.Scalar<Guid>("select securable_id from bpm.processes where key = @hiddenKey", new { hiddenKey });
+        var bossRights = await app.Get<Raval.Core.Access.AccessService>().Effective(app.Ctx(bossId, "kh_boss"), hiddenSecurable);
+        Assert.Equal(Raval.Core.Access.Perm.None, bossRights & (Raval.Core.Access.Perm.BrowseStructure | Raval.Core.Access.Perm.StartProcess));
+        var now = DateTime.UtcNow;
+
+        var answers = new List<(string Case, int Status, string Title)>();
+        foreach (var (name, entry) in new[] { ("unknown key", "kh-no-such-process"), ("hidden key", hiddenKey), ("hidden id", hiddenId) })
+        {
+            var account = await boss.Send(HttpMethod.Post, "/api/me/delegations",
+                new { toUserId = deputyId, validFrom = now, validTo = now.AddDays(2), scope = new { processes = new[] { entry } } });
+            answers.Add(($"account page, {name}", account.Status, account.Body.Str("title")));
+            var kartable = await boss.Send(HttpMethod.Post, "/api/kartable/delegations", Body(deputyId, now, now.AddDays(2), [entry]));
+            answers.Add(($"kartable, {name}", kartable.Status, kartable.Body.Str("title")));
+        }
+        Assert.All(answers, a => Assert.True(a.Status == 400 && a.Title == answers[0].Title, $"{a.Case}: {a.Status} {a.Title}"));
+        Assert.Equal(0, await Live(bossId));
+
+        // a process they may start is named by its key as before
+        Assert.Equal(200, await boss.Status(HttpMethod.Post, "/api/kartable/delegations", Body(deputyId, now, now.AddDays(2), [visibleKey])));
     }
 }
