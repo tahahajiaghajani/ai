@@ -312,12 +312,13 @@ public sealed class ProcessTestApp : IAsyncLifetime
                 JobOutcomeKind.Retry when job.Attempts >= job.MaxAttempts => "dead",
                 _ => "queued",
             };
+            // as the real worker: a finished step (Continue) starts the attempts again, "not now" (Defer) gives back its own
             await Database.Db.Exec("""
                 update core.jobs set status = @status, last_error = @error, locked_by = null, locked_until = null,
                   run_at = case when @status = 'queued' then @next else run_at end, finished_at = case when @status <> 'queued' then now() end,
-                  attempts = case when @cont then greatest(attempts - 1, 0) else attempts end
+                  attempts = case when @cont and @giveBack then greatest(attempts - 1, 0) when @cont then 0 else attempts end
                 where id = @id
-                """, new { id = job.Id, status, error = outcome.Error, next = until + delay, cont = outcome.Kind == JobOutcomeKind.Continue });
+                """, new { id = job.Id, status, error = outcome.Error, next = until + delay, cont = outcome.Kind == JobOutcomeKind.Continue, giveBack = outcome.GivesBackAttempt });
             if (status is "failed" or "dead" && outcome.Error is { } err && !job.Kind.StartsWith("bpm.message"))
                 throw new InvalidOperationException($"job {job.Kind} {status}: {err}");
         }

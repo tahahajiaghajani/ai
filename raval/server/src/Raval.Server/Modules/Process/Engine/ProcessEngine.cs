@@ -578,8 +578,8 @@ public sealed partial class ProcessEngine(
         if (ExternalConnectors.IsExternal(s.Config["type"].S()))
             outcome = await connectors.Execute(new ConnectorCall(s.Config, s.Vars, instanceId, s.NodeId, s.NodeName, s.Initiator, s.Sensitive), ct);
         // the service is busy (the AI queue, memory pressure): the case keeps waiting at the task and the job comes back
-        // after the pause, without using up an attempt
-        if (outcome?.Defer is { } pause) return JobOutcome.Continue(pause);
+        // after the pause, without using up an attempt (the failed attempts before it still count)
+        if (outcome?.Defer is { } pause) return JobOutcome.Defer(pause);
         var final = await InRun(UserContext.System(), instanceId, async run =>
         {
             var inst = await run.Load(instanceId);

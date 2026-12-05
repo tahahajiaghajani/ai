@@ -114,6 +114,60 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 public class AiTaskWorkerTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 {
     [DbFact]
+    public async Task ABusyModelGivesBackOnlyItsOwnAttemptSoAFlappingTaskStillBecomesAnIncident()
+    {
+        // the real worker runs the AI lane
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var q = await settings.Get<QueueSettings>();
+        q.PausedLanes = ["engine"];
+        await settings.Set(q, null);
+        var worker = app.Services.GetRequiredService<JobWorker>();
+        var u = await app.CreateUser("aiflap_" + Guid.NewGuid().ToString("N")[..6]);
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.Service("ask", new { connector = new { type = "ai", prompt = "خلاصه", resultVariable = "summary", retries = 2, onUnavailable = "wait" } })}}
+            {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "ask", "next", "end")}}
+            """));
+        async Task<(int Attempts, string Status, double RunsIn)> Job(Guid id) =>
+            await app.Database.Db.One<(int, string, double)>("""
+                select attempts, status, extract(epoch from run_at - now())::float8 from core.jobs
+                where payload->>'instanceId' = @id and kind = 'bpm.service.ai'
+                """, new { id = id.ToString() });
+        async Task RunNow(Guid id)
+        {
+            await app.Database.Db.Exec("update core.jobs set run_at = now() where payload->>'instanceId' = @id and kind = 'bpm.service.ai' and status = 'queued'",
+                new { id = id.ToString() });
+            worker.Wake(Lanes.Ai);
+        }
+        try
+        {
+            // the model is down (its provider's circuit is open): with onUnavailable "wait" a try is a failed attempt, retried in 5 min
+            app.Ai.Available = false;
+            var r = await app.Start(p, u);
+            worker.Wake(Lanes.Ai);
+            await Raval.Tests.Ai.Wait.Until(() => Job(r.InstanceId).Result is { Status: "queued", RunsIn: > 120 }, 20_000, "a failed attempt");
+            Assert.Equal(1, (await Job(r.InstanceId)).Attempts);
+            // it is back but busy: "not now" gives back the attempt of that run, not the failure before it
+            app.Ai.Available = true;
+            app.Ai.Responder = _ => throw new AiBusyException(45, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+            await RunNow(r.InstanceId);
+            await Raval.Tests.Ai.Wait.Until(() => Job(r.InstanceId).Result is { Status: "queued", RunsIn: > 10 and < 60 }, 20_000, "deferred");
+            Assert.Equal(1, (await Job(r.InstanceId)).Attempts);
+            // down again: the second failure is the last of retries = 2, and the case gets an incident
+            app.Ai.Responder = null;
+            app.Ai.Available = false;
+            await RunNow(r.InstanceId);
+            await Raval.Tests.Ai.Wait.Until(() => app.Incidents(r.InstanceId).Result.Count > 0, 20_000, "an incident after two failed attempts");
+        }
+        finally
+        {
+            app.Ai.Available = true;
+            app.Ai.Responder = null;
+            q.PausedLanes = ["engine", "ai"];
+            await settings.Set(q, null);
+        }
+    }
+
+    [DbFact]
     public async Task TimersFireWhileAiTasksWaitForTheModel()
     {
         // the real worker runs this fixture's jobs, with two engine workers (the laptop sizing of the load test)

@@ -247,12 +247,13 @@ public sealed class JobWorker(
                     new { id = job.Id, r = new Jsonb(o.Result), w = _worker });
                 break;
             case JobOutcomeKind.Continue:
+                // a finished step starts the attempts again; "not now" (Defer) and a shutdown give back this run's attempt only
                 await db.Exec("""
                     update core.jobs set status = 'queued', run_at = now() + @delay, locked_by = null, locked_until = null,
-                      attempts = case when @count then 0 else greatest(attempts - 1, 0) end, payload = coalesce(@p, payload)
+                      attempts = case when @reset then 0 else greatest(attempts - 1, 0) end, payload = coalesce(@p, payload)
                     where id = @id
                     """ + guard,
-                    new { id = job.Id, delay = o.Delay ?? TimeSpan.Zero, p = new Jsonb(o.Payload), w = _worker, count = countAttempt });
+                    new { id = job.Id, delay = o.Delay ?? TimeSpan.Zero, p = new Jsonb(o.Payload), w = _worker, reset = countAttempt && !o.GivesBackAttempt });
                 break;
             case JobOutcomeKind.Retry when job.Attempts < job.MaxAttempts:
                 await db.Exec("update core.jobs set status = 'queued', run_at = now() + @delay, last_error = @e, locked_by = null, locked_until = null where id = @id" + guard,
