@@ -5,6 +5,8 @@ using Dapper;
 using Npgsql;
 using Raval.Core.Conditions;
 using Raval.Modules.Automation.Services;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
 using Raval.Tests.Infrastructure;
@@ -172,7 +174,9 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
     /// JSON, Persian letters escaped), its schedules and the record lists in SQL as RecordSecurity reads it (each row's jsonb
     /// text): rows compare as JSON values whatever the order of their cells, their spacing or the form of their numbers,
     /// numbers exactly as jsonb compares them, and a row jsonb cannot hold is held by none; an array equals, orders against
-    /// and dates no single value. Nothing fails in SQL.
+    /// and dates no single value. A process variable holding the same rows is read in memory as JSON
+    /// (ProcessEngine.InstanceField) and in SQL as its text (ProcessQueries.InstanceColumn): the cases that look for a row
+    /// select the same records there. Nothing fails in SQL.
     /// </summary>
     [DbFact]
     public async Task ArraysAndGridRowsAgreeInMemoryAndInSql()
@@ -198,6 +202,45 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
             if (memory != expected || sql != expected)
                 problems.Add($"{condition.ToJsonString(Readable)}: run (memory) {memory}, schedule (SQL) {sql}, expected {expected}");
 
+            if (condition["field"]!.GetValue<string>() != "items" || condition["op"]!.GetValue<string>() is not ("contains" or "ncontains")
+                || ConditionEvaluator.Row(condition["value"]) is null) continue;
+            var oneCase = "[" + string.Join(",", records.Select((r, i) => (r, i))
+                .Where(x => ConditionEvaluator.Evaluate(condition, n => ProcessEngine.InstanceField(new InstanceRow { Variables = x.r }, n), Ctx)).Select(x => x.i)) + "]";
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n, []), "variables");
+            if (oneCase != expected || caseLists != expected)
+                problems.Add($"{condition.ToJsonString(Readable)} over a process variable: one case (memory) {oneCase}, case lists (SQL) {caseLists}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>A text that is the JSON of an array holds rows as the array does — spacing, order of cells, escaped letters
+    /// and rows given as text alike — in memory and in SQL; other text, and JSON jsonb cannot hold, holds the row's text
+    /// as any text does. A process's variable holding such a text is read the same way.</summary>
+    [DbFact]
+    public async Task TextHoldingTheJsonOfAnArrayHoldsRowsAsTheArrayDoes()
+    {
+        string[] notes =
+        [
+            """[{"price": 1, "title": "قلم"}]""",
+            """[{"title":"قلم","price":1.0}]""",
+            """{"title":"قلم","price":1}""",
+            "قلم",
+            """[{"title":"قلم","price":1}]""",
+            """[{"title":"\u0000"}]""",
+            """["{\"title\":\"قلم\",\"price\":1}"]""",
+        ];
+        var records = notes.Select(n => new JsonObject { ["note"] = n }).ToArray();
+        var problems = new List<string>();
+        foreach (var (op, expected) in new[] { ("contains", "[0,1,4,6]"), ("ncontains", "[2,3,5]") })
+        {
+            JsonNode condition = new JsonObject { ["field"] = "note", ["op"] = op, ["value"] = new JsonObject { ["title"] = "قلم", ["price"] = 1 } };
+            var memory = "[" + string.Join(",", records.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(condition, k => x.r[k]?.DeepClone(), Ctx)).Select(x => x.i)) + "]";
+            var sql = await SelectInSql(condition, records, f => f == "note" ? (ConditionSql.JsonField("t.data", f, FieldKind.Text), FieldKind.Text) : null, "data");
+            var oneCase = "[" + string.Join(",", records.Select((r, i) => (r, i))
+                .Where(x => ConditionEvaluator.Evaluate(condition, n => ProcessEngine.InstanceField(new InstanceRow { Variables = x.r }, n), Ctx)).Select(x => x.i)) + "]";
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n, []), "variables");
+            if (memory != expected || sql != expected || oneCase != expected || caseLists != expected)
+                problems.Add($"{op}: memory {memory}, SQL {sql}, one case {oneCase}, case lists {caseLists}, expected {expected}");
         }
         Assert.True(problems.Count == 0, string.Join("\n", problems));
     }

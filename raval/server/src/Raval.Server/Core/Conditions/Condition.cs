@@ -20,9 +20,9 @@ namespace Raval.Core.Conditions;
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// Arrays (tags, multi-selects, a grid's rows): contains/ncontains ask what they hold — a row (an object, or its JSON text: a
-/// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none). An array
-/// is no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty
-/// one equals a blank value.
+/// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none); a text that
+/// is the JSON of an array (a process variable SQL reads as text) holds rows alike. An array is no single value: eq, in,
+/// ordering and the date operators never hold for it (ne and nin always), except that an empty one equals a blank value.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -150,9 +150,11 @@ public static class ConditionEvaluator
                 return Orderable(left, right) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
             case "contains":
                 if (left is JsonArray la) return Holds(la, right);
+                if (ArrayInText(left, right) is { } lt) return Holds(lt, right);
                 return Norm(left).Contains(Norm(right), StringComparison.Ordinal);
             case "ncontains":
                 if (left is JsonArray la2) return !Holds(la2, right);
+                if (ArrayInText(left, right) is { } lt2) return !Holds(lt2, right);
                 return !Norm(left).Contains(Norm(right), StringComparison.Ordinal);
             case "startsWith": return Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
             case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
@@ -247,9 +249,25 @@ public static class ConditionEvaluator
             : elements.Any(x => EqualsLoose(x, value));
 
     /// <summary>
+    /// The elements of a text that is the JSON of an array, when <paramref name="value"/> is a row: such a text holds rows
+    /// as the array does. A process's variables reach SQL as their JSON text (ProcessQueries.InstanceColumn) and memory as
+    /// JSON (ProcessEngine.InstanceField); ConditionSql reads the text alike. Null for any other text or value, and for JSON
+    /// jsonb cannot hold, which SQL reads as text.
+    /// </summary>
+    private static JsonArray? ArrayInText(JsonNode? text, JsonNode? value)
+    {
+        if (text is not JsonValue v || v.GetValueKind() != JsonValueKind.String || Row(value) is null) return null;
+        var normalized = PersianText.Normalize(v.GetValue<string>());
+        if (!normalized.AsSpan().TrimStart(" \t\r\n").StartsWith("[")) return null;
+        try { return JsonNode.Parse(normalized) is JsonArray a && Storable(a) ? a : null; }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException) { return null; }
+    }
+
+    /// <summary>
     /// A grid's row as conditions compare it: a JSON object, given as one or as its JSON text, with its names and texts
-    /// normalised (<see cref="PersianText.Normalize"/> — SQL normalises the text, then reads it as jsonb); null when the value
-    /// is not one. An empty object is a row too. A name given twice keeps its last value, as in jsonb.
+    /// normalised (<see cref="PersianText.Normalize"/> — SQL normalises the text, reads it as jsonb, and normalises the names
+    /// and texts that were escaped); null when the value is not one. An empty object is a row too. A name given twice keeps
+    /// its last value, as in jsonb.
     /// </summary>
     public static JsonObject? Row(JsonNode? n)
     {
@@ -525,11 +543,16 @@ public sealed class ConditionSql
                 string Held(string rows) => row is not null && ConditionEvaluator.Storable(row) ? $"{P(row.ToJsonString())}::jsonb = any({rows})" : "false";
                 string expr = kind switch
                 {
-                    FieldKind.TextArray when row is not null =>
-                        Held($"select case when pg_input_is_valid(e.n, 'jsonb') then e.n::jsonb end from (select core.fa_normalize(x) as n from unnest({col}) x) e"),
+                    FieldKind.TextArray when row is not null => Held($"select {RowOfText("x")} from unnest({col}) x"),
                     FieldKind.TextArray => $"core.fa_normalize({P(ConditionEvaluator.Str(right))}) = any(select core.fa_normalize(x) from unnest({col}) x)",
                     FieldKind.UuidArray when row is not null => "false",
                     FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",
+                    // a text that is the JSON of an array (a process variable, read as text) holds rows as the array does
+                    // (ConditionEvaluator.ArrayInText); other text holds the row's text, as any text
+                    FieldKind.Text or FieldKind.Json when row is not null =>
+                        $"(select case when jsonb_typeof(j.v) = 'array' then {Held($"select {RowOfElement("e")} from jsonb_array_elements(j.v) e")} " +
+                        $"else strpos(j.t, core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0 end " +
+                        $"from (select n.t, case when pg_input_is_valid(n.t, 'jsonb') then n.t::jsonb end as v from (select core.fa_normalize({col}::text) as t) n) j)",
                     _ => $"strpos(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0",
                 };
                 return op == "contains" ? $"({expr})" : $"(({expr}) is not true)";
@@ -553,6 +576,17 @@ public sealed class ConditionSql
             default: return "false";
         }
     }
+
+    /// <summary>The row a text holds, as <see cref="ConditionEvaluator.Row"/> reads it: the jsonb of its normalised text,
+    /// whose names and texts are normalised once more as jsonb writes them (unescaped, as the evaluator reads them); null
+    /// when the text is no JSON, or JSON jsonb cannot hold. Values other than objects never equal a row.</summary>
+    private static string RowOfText(string text) =>
+        $"(case when pg_input_is_valid(core.fa_normalize({text}), 'jsonb') then core.fa_normalize(core.fa_normalize({text})::jsonb::text)::jsonb end)";
+
+    /// <summary>The row an element of a jsonb array holds: an object (normalised again, as <see cref="RowOfText"/>), or the
+    /// JSON text of one.</summary>
+    private static string RowOfElement(string e) =>
+        $"(case jsonb_typeof({e}) when 'object' then core.fa_normalize({e}::text)::jsonb when 'string' then {RowOfText($"({e} #>> '{{}}')")} end)";
 
     /// <summary>SQL expression reading a jsonb field of the given kind, e.g. JsonField("r.data", "amount", Number).</summary>
     public static string JsonField(string column, string key, FieldKind kind)
