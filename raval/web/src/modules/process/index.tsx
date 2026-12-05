@@ -5,6 +5,7 @@ import { KartablePage } from "./KartablePage";
 import { TaskPage } from "./TaskPage";
 import { CasesPage } from "./CasesPage";
 import { InstancePage } from "./InstancePage";
+import { MinutesPage } from "./MinutesPage";
 import { ProcessList, ProcessPage } from "./ProcessesPage";
 import { StartPage } from "./StartPage";
 import { DesignerPage } from "./designer/DesignerPage";
@@ -25,6 +26,7 @@ export default {
     { path: "tasks/:id", element: <TaskPage /> },
     { path: "cases", element: <CasesPage /> },
     { path: "instances/:id", element: <InstancePage /> },
+    { path: "instances/:id/minutes/:mid", element: <MinutesPage /> },
     { path: "processes", element: <ProcessList /> },
     { path: "processes/:id", element: <ProcessPage /> },
     { path: "processes/:id/design", element: <DesignerPage /> },

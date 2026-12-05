@@ -56,7 +56,18 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   actions), service tasks (connectors below), script task (Jint), business-rule task (decision table key),
   gateways conditions (expression or ConditionBuilder), timers (ISO 8601 durations/dates, Jalali cron),
   messages/signals, call activity (process key + version binding latest/fixed), multi-instance
-  (collection, element variable, completion condition, parallel/sequential). A **simple designer** too:
+  (collection, element variable, completion condition, parallel/sequential; the condition also reads `results` —
+  every vote so far as {index, item, outcome, by, onBehalfOf, comment, at} — and `result`, the vote just cast), and
+  a **committee** on a user task (`committee` {members picked or a collection expression, chair = a member's id or an
+  expression, quorum = approvals needed (default more than half), chairMustApprove, vetoOutcome, approveOutcome
+  `approve`, rejectOutcome `reject`}; the panel writes the parallel multi-instance, element variable `member`, the
+  per-member assignment {rule variable} and `votes`). The vote ends as soon as it is decided (the chair's veto, enough
+  approvals with the chair's when required, or approval out of reach); the decision is the step's `outcome` (and
+  `tasks.<step>` {outcome, approved, reason, minutes}), the minutes («صورتجلسه», `bpm.committee_minutes`: the rule,
+  every member's vote, comment and time, who voted for whom, the members who did not vote) are kept with the case
+  and printed from the case page (`/instances/:id/minutes/:mid`), the history shows `committee_decision` and the audit
+  `process.committee_decided`. A committee whose chair is not a member, with no members or more approvals needed than
+  members raises a `committee` incident; the linter checks the same where it can. A **simple designer** too:
   a linear approval chain (steps + approvers + conditions) that generates BPMN with auto layout.
   **Lint** before publish: dead ends, missing default flow, user task without assignment, service task without
   error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts.
@@ -134,7 +145,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   fields hold in each case, also after such a form is deleted, for summaries and AI service tasks alike.
 - **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
-  history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
+  history, tasks, incidents, committee minutes; `GET /api/instances/{id}/minutes/{minutesId}` for those who may see
+  the case), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
   field states + data), task actions, decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
   sets or removes only variables they read.

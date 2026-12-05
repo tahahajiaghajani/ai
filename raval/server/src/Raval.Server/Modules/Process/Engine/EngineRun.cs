@@ -729,12 +729,19 @@ public sealed partial class EngineRun
             n = (int)(ConditionEvaluator.Num(v) ?? throw new EngineFault($"تعداد چندنمونه‌ای «{node.DisplayName}» عدد نیست."));
         }
         if (n > 1000) throw new EngineFault($"چندنمونه‌ای «{node.DisplayName}» بیش از ۱۰۰۰ نمونه دارد.");
+        var committee = CommitteeRule.Of(node.Obj("committee"));
+        var chair = committee is null ? null : CommitteeChair(node, committee, items, vars);
         body.Loop = new JsonObject
         {
             ["n"] = n, ["completed"] = 0, ["active"] = 0, ["next"] = 0, ["sequential"] = mi.Sequential,
             ["outcomes"] = new JsonObject(), ["results"] = new JsonArray(),
         };
         if (items is not null) body.L["items"] = items.DeepClone();
+        if (committee is not null)
+        {
+            body.L["startedAt"] = Now.ToString("O");
+            body.L["chair"] = chair;
+        }
         await Wait(inst, body, "mi");
         if (n <= 0)
         {
@@ -774,14 +781,26 @@ public sealed partial class EngineRun
         var outcomes = loop["outcomes"]?.DeepClone() as JsonObject ?? [];
         if (outcome is not null) outcomes[outcome] = (outcomes[outcome].I() ?? 0) + 1;
         var index = child.Loop?["index"].I() ?? 0;
+        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
+        var result = new JsonObject
+        {
+            ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(),
+            ["onBehalfOf"] = child.D["onBehalfOf"]?.DeepClone(), ["comment"] = child.D["comment"]?.DeepClone(), ["at"] = child.D["at"]?.DeepClone(),
+        };
+        var soFar = loop["results"]?.DeepClone() as JsonArray ?? [];
+        soFar.Add(result.DeepClone());
 
         // the completion condition is evaluated before anything is counted: when it fails (an incident on this child,
-        // retried later) the body's counters, outcomes and results must not already include the child
+        // retried later) the body's counters, outcomes and results must not already include the child. A committee
+        // ends as soon as its vote is decided (EngineRun.Committee); the condition sees who voted what so far
+        // (results: {index, item, outcome, by, onBehalfOf, comment, at}) and this child's vote (result)
         var done = completed >= n;
+        if (!done && CommitteeRule.Of(node.Obj("committee")) is { } rule)
+            done = Committee.Decide(rule, n, soFar.OfType<JsonObject>().ToList(), loop["chair"].S(), final: false).Decided;
         if (!done && !string.IsNullOrWhiteSpace(mi.CompletionCondition))
         {
             var vars = VarsFor(inst, body, ("nrOfInstances", n), ("nrOfCompletedInstances", completed), ("nrOfActiveInstances", active),
-                ("outcomes", outcomes.DeepClone()), ("loopCounter", index));
+                ("outcomes", outcomes.DeepClone()), ("loopCounter", index), ("results", soFar.DeepClone()), ("result", result.DeepClone()));
             done = EvalBool(mi.CompletionCondition, vars, $"شرط پایان چندنمونه‌ای «{node.DisplayName}»");
         }
 
@@ -789,9 +808,7 @@ public sealed partial class EngineRun
         loop["completed"] = completed;
         loop["active"] = active;
         loop["outcomes"] = outcomes;
-        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
-        if (loop["results"] is not JsonArray results) loop["results"] = results = [];
-        results.Add(new JsonObject { ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(), ["comment"] = child.D["comment"]?.DeepClone() });
+        loop["results"] = soFar;
         body.Dirty = true;
         if (done)
         {
@@ -802,7 +819,7 @@ public sealed partial class EngineRun
             StartMiChild(inst, body, node, loop["next"].I() ?? n);
     }
 
-    private Task FinishMultiInstance(InstanceState inst, TokenRow body)
+    private async Task FinishMultiInstance(InstanceState inst, TokenRow body)
     {
         var node = inst.Model.Node(body.NodeId);
         if (node.MultiInstance!.OutputCollection is { } oc && JsonVars.IsIdentifier(oc))
@@ -810,11 +827,11 @@ public sealed partial class EngineRun
             inst.Vars[oc] = body.L["results"]?.DeepClone() ?? new JsonArray();
             inst.Dirty = true;
         }
+        if (CommitteeRule.Of(node.Obj("committee")) is { } rule) await CommitteeDecided(inst, body, node, rule);
         body.Status = "active";
         body.WaitKind = null;
         body.Dirty = true;
         Leave(inst, body);
-        return Task.CompletedTask;
     }
 
     // ====================================================================================== call activity

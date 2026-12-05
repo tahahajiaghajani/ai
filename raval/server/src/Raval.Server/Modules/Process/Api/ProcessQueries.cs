@@ -629,6 +629,21 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             versions,
             timeline = await Timeline(id, ct),
             attachments = await Attachments(id, ct),
+            minutes = await db.Rows("""
+                select id, node_id, title, approved, outcome, reason, decided_at from bpm.committee_minutes where instance_id = @id order by decided_at, id
+                """, new { id }, ct),
         };
+    }
+
+    /// <summary>A committee's minutes («صورتجلسه») for the people who may see the case: its votes, comments and decision.</summary>
+    public async Task<JsonObject> Minutes(UserContext who, Guid instanceId, Guid minutesId, CancellationToken ct)
+    {
+        var (inst, p, _) = await Instance(who, instanceId, ct);
+        var row = await db.Row("""
+            select id, node_id, title, approved, outcome, reason, rules, votes, started_at, decided_at
+            from bpm.committee_minutes where id = @minutesId and instance_id = @instanceId
+            """, new { minutesId, instanceId }, ct) ?? throw ApiException.NotFound("صورتجلسه پیدا نشد.");
+        row["instance"] = new JsonObject { ["id"] = inst.Id.ToString(), ["number"] = inst.Number, ["title"] = inst.Title, ["processName"] = p.Name };
+        return row;
     }
 }

@@ -209,6 +209,44 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintChecksACommitteesMembersChairQuorumAndOutcomes()
+    {
+        var (a, b, c) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var members = System.Text.Json.JsonSerializer.Serialize(new[] { a, b, c }.Select(x => x.ToString()));
+        object Step(object committee, string? collection = null, bool approval = true) => new
+        {
+            assignment = new { rule = "variable", variable = "member" }, approval,
+            multiInstance = new { collection = collection ?? members, elementVariable = "member" }, committee,
+        };
+        var mi = B.Mi(false);
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("ok", Step(new { chair = c.ToString(), quorum = 2, chairMustApprove = true, vetoOutcome = "reject" }), null, mi)}}
+            {{B.User("fromForm", Step(new { chair = "form.chair", chairMustApprove = true }, "form.members"), null, mi)}}
+            {{B.User("noMi", new { assignment = B.ToUser(U), approval = true, committee = new { quorum = 2 } })}}
+            {{B.User("noChair", Step(new { vetoOutcome = "reject" }), null, mi)}}
+            {{B.User("tooMany", Step(new { quorum = 4 }), null, mi)}}
+            {{B.User("outsider", Step(new { chair = Guid.NewGuid().ToString(), chairMustApprove = true }), null, mi)}}
+            {{B.User("badOutcome", Step(new { chair = c.ToString(), vetoOutcome = "block" }), null, mi)}}
+            {{B.User("notApproval", Step(new { quorum = 2 }, approval: false), null, mi)}}
+            {{B.User("badChair", Step(new { chair = "form.chair ==" }, "form.members"), null, mi)}}
+            {{B.End()}}
+            {{B.Flows("start", "ok", "fromForm", "noMi", "noChair", "tooMany", "outsider", "badOutcome", "notApproval", "badChair", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        List<string> Committee(string id) => [.. r.Issues.Where(i => i.ElementId == id && i.Code == "committee").Select(i => i.Message)];
+        Assert.Empty(Committee("ok"));
+        Assert.Empty(Committee("fromForm"));
+        Assert.Contains(Committee("noMi"), m => m.Contains("چندنمونه‌ای"));
+        Assert.Contains(Committee("noChair"), m => m.Contains("رئیس کمیته"));
+        Assert.Contains(Committee("tooMany"), m => m.Contains("۴ رأی موافق") && m.Contains("۳ عضو"));
+        Assert.Contains(Committee("outsider"), m => m.Contains("در فهرست اعضای"));
+        Assert.Contains(Committee("badOutcome"), m => m.Contains("block"));
+        Assert.Contains(Committee("notApproval"), m => m.Contains("approve"));
+        Assert.Single(Committee("badChair"));
+    }
+
+    [Fact]
     public async Task ValidModelPublishesAndFieldStatesAreChecked()
     {
         var xml = B.Doc($$"""

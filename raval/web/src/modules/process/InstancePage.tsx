@@ -189,6 +189,17 @@ export function InstancePage() {
               ...(d.parent ? [{ key: "parent", label: "پروندهٔ مادر", children: <a onClick={() => nav(`/instances/${d.parent!.id}`)}>{d.parent.processName} · <CaseNumber value={d.parent.number} /></a> }] : []),
             ]} />
           </Card>
+          {(d.minutes?.length ?? 0) > 0 && (
+            <Card size="small" title="صورتجلسه‌ها" style={{ marginTop: 12 }}>
+              {d.minutes!.map((m) => (
+                <div key={m.id} style={{ marginBottom: 6 }}>
+                  <a onClick={() => nav(`/instances/${i.id}/minutes/${m.id}`)}>{m.title}</a>{" "}
+                  <Tag color={m.approved ? "green" : "red"}>{m.approved ? "تصویب" : "رد"}</Tag>
+                  <span className="muted" style={{ fontSize: 12 }}><DateText value={m.decidedAt} /></span>
+                </div>
+              ))}
+            </Card>
+          )}
           {d.children.length > 0 && (
             <Card size="small" title="پرونده‌های فرعی" style={{ marginTop: 12 }}>
               {d.children.map((c) => (

@@ -13,6 +13,7 @@ import { processApi, useReference } from "../api";
 import { AssignmentEditor, ConnectorEditor, DurationInput, Field, LazyInput, ListEditor } from "./editors";
 import { FIELD_STATE_COLORS, fieldStateLabel } from "./fieldStates";
 import { DueEditor, EscalationsEditor } from "./sla";
+import { CommitteeEditor } from "./committee";
 
 const ACTIONS = [
   { value: "forward", label: "ارجاع" },
@@ -167,7 +168,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
         </Field>
       )}
 
-      {isActivity && type !== "subProcess" && <MultiInstanceSection modeler={modeler} target={target} bo={bo} cfg={cfg} setCfg={setCfg} />}
+      {isActivity && type !== "subProcess" && <MultiInstanceSection modeler={modeler} target={target} bo={bo} cfg={cfg} setCfg={setCfg} userTask={type === "userTask"} />}
       {isActivity && (
         <Field label="اجرای ناهمگام پیش از شروع" help="پاسخ کاربر منتظر این مرحله نمی‌ماند">
           <Switch checked={!!cfg.asyncBefore} onChange={(asyncBefore) => setCfg({ asyncBefore })} />
@@ -466,15 +467,18 @@ function EventSection({ modeler, target, type, kind, def, cfg, setCfg }: { model
   return null;
 }
 
-function MultiInstanceSection({ modeler, target, bo, cfg, setCfg }: { modeler: any; target: any; bo: any; cfg: any; setCfg: (p: any) => void }) {
+const APPROVAL_OUTCOMES = [{ key: "approve", label: "تأیید" }, { key: "reject", label: "رد" }];
+
+function MultiInstanceSection({ modeler, target, bo, cfg, setCfg, userTask }: { modeler: any; target: any; bo: any; cfg: any; setCfg: (p: any) => void; userTask: boolean }) {
   const lc = bo.loopCharacteristics;
   const mode = !lc || lc.$type !== "bpmn:MultiInstanceLoopCharacteristics" ? "none" : lc.isSequential ? "sequential" : "parallel";
   const mi = cfg.multiInstance ?? {};
+  const committee = userTask && !!cfg.committee;
   const write = (m: string, cardinality?: string, completion?: string) => {
     const modeling = modeler.get("modeling");
     if (m === "none") {
       modeling.updateProperties(target, { loopCharacteristics: undefined });
-      setCfg({ multiInstance: undefined });
+      setCfg({ multiInstance: undefined, committee: undefined });
       return;
     }
     const moddle = modeler.get("moddle");
@@ -494,14 +498,26 @@ function MultiInstanceSection({ modeler, target, bo, cfg, setCfg }: { modeler: a
         <Radio value="parallel">موازی</Radio>
         <Radio value="sequential">ترتیبی</Radio>
       </Radio.Group>
+      {userTask && (
+        <CommitteeEditor cfg={cfg} outcomes={cfg.outcomes ?? APPROVAL_OUTCOMES}
+          onChange={(patch) => {
+            // a committee votes in parallel: turning it on makes the step multi-instance first
+            if (patch.committee && mode === "none") write("parallel");
+            setCfg(patch);
+          }} />
+      )}
       {mode !== "none" && (
         <>
-          <Row gutter={8}>
-            <Col span={12}><Field label="مجموعه" help="عبارتی که آرایه برمی‌گرداند، مثل committee"><LazyInput ltr value={mi.collection} onCommit={(collection) => setCfg({ multiInstance: { ...mi, collection } })} /></Field></Col>
-            <Col span={12}><Field label="متغیر عضو"><LazyInput ltr value={mi.elementVariable} onCommit={(elementVariable) => setCfg({ multiInstance: { ...mi, elementVariable } })} /></Field></Col>
-          </Row>
-          <Field label="یا تعداد"><LazyInput ltr value={lc?.loopCardinality?.body} onCommit={(c) => write(mode, c)} /></Field>
-          <Field label="شرط پایان" help="مثل outcomes.approve >= 2 (nrOfCompletedInstances، nrOfInstances هم هست)">
+          {!committee && (
+            <>
+              <Row gutter={8}>
+                <Col span={12}><Field label="مجموعه" help="عبارتی که آرایه برمی‌گرداند، مثل committee"><LazyInput ltr value={mi.collection} onCommit={(collection) => setCfg({ multiInstance: { ...mi, collection } })} /></Field></Col>
+                <Col span={12}><Field label="متغیر عضو"><LazyInput ltr value={mi.elementVariable} onCommit={(elementVariable) => setCfg({ multiInstance: { ...mi, elementVariable } })} /></Field></Col>
+              </Row>
+              <Field label="یا تعداد"><LazyInput ltr value={lc?.loopCardinality?.body} onCommit={(c) => write(mode, c)} /></Field>
+            </>
+          )}
+          <Field label="شرط پایان" help="مثل outcomes.approve >= 2؛ results (هر رأی با by، item و outcome) و result (همین رأی) هم هست">
             <LazyInput ltr value={lc?.completionCondition?.body} onCommit={(c) => write(mode, undefined, c)} />
           </Field>
           <Field label="متغیر نتیجه‌ها"><LazyInput ltr value={mi.outputCollection} onCommit={(outputCollection) => setCfg({ multiInstance: { ...mi, outputCollection } })} /></Field>

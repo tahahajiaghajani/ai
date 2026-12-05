@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Expressions;
+using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Engine;
 
 namespace Raval.Modules.Bpm.Model;
 
@@ -191,6 +193,7 @@ public static class Linter
                 if (!string.IsNullOrWhiteSpace(e) && expr.SyntaxError(e) is { } se) Err("mi_expr", $"{label} چندنمونه‌ای «{name}»: {se}");
             if (mi.ElementVariable is { } ev && !JsonVars.IsIdentifier(ev)) Err("mi_var", $"نام متغیر عضو در «{name}» باید شناسهٔ لاتین باشد.");
         }
+        if (n.Obj("committee") is { } committee) CheckCommittee(n, committee, expr, issues);
 
         // ---------------------------------------------------------------- gateways
         if (NodeTypes.IsGateway(n.Type))
@@ -252,6 +255,52 @@ public static class Linter
     }
 
     private static string? Text(JsonObject? o, string key) => o?[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
+
+    /// <summary>
+    /// A committee rule (<see cref="CommitteeRule"/>): a user task whose members come from a multi-instance collection, a
+    /// chair when the chair must approve or may veto, a positive quorum, and outcomes the step offers; a list of members
+    /// written out in the collection (as the designer writes it) is checked against the quorum and the chair.
+    /// </summary>
+    private static void CheckCommittee(FlowNode n, JsonObject cfg, ExpressionEngine expr, List<LintIssue> issues)
+    {
+        var name = n.DisplayName;
+        void Err(string message) => issues.Add(LintIssue.Error("committee", message, n.Id));
+        static string Fa(int x) => PersianText.ToPersianDigits(x.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (n.Type != NodeTypes.UserTask)
+        {
+            Err($"«{name}»: رأی‌گیری کمیته فقط روی کار کاربر ممکن است.");
+            return;
+        }
+        if (n.MultiInstance is not { } mi || string.IsNullOrWhiteSpace(mi.Collection))
+        {
+            Err($"اعضای کمیتهٔ «{name}» مشخص نیست: کمیته چندنمونه‌ای با مجموعهٔ اعضا لازم دارد.");
+            return;
+        }
+        var rule = CommitteeRule.Of(cfg)!;
+        if (cfg["quorum"] is { } quorum && quorum.I() is not > 0) Err($"شمار رأی موافق لازم در کمیتهٔ «{name}» باید عددی مثبت باشد.");
+        if ((rule.ChairMustApprove || rule.VetoOutcome is not null) && rule.Chair is null)
+            Err($"رئیس کمیتهٔ «{name}» تعیین نشده است؛ «موافقت رئیس لازم است» و «حق وتو» رئیس می‌خواهند.");
+        if (rule.Chair is { } chair && !Guid.TryParse(chair, out _) && expr.SyntaxError(chair) is { } se) Err($"رئیس کمیتهٔ «{name}»: {se}");
+        var keys = (n.Arr("outcomes") ?? EngineRun.DefaultOutcomes(n.Bool("approval"))).Select(o => o?["key"].S()).ToHashSet();
+        foreach (var (label, key) in new[] { ("موافقت", rule.ApproveOutcome), ("رد", rule.RejectOutcome), ("وتو", rule.VetoOutcome) })
+            if (key is not null && !keys.Contains(key)) Err($"نتیجهٔ «{key}» ({label}) در کمیتهٔ «{name}» از نتیجه‌های این کار نیست.");
+        if (rule.VetoOutcome is not null && rule.VetoOutcome == rule.ApproveOutcome) Err($"در کمیتهٔ «{name}» نتیجهٔ وتو همان نتیجهٔ موافقت است.");
+        if (FixedMembers(mi.Collection) is { } members)
+        {
+            if (members.Count == 0) Err($"کمیتهٔ «{name}» عضوی ندارد.");
+            else if (rule.Needed(members.Count) > members.Count) Err($"کمیتهٔ «{name}» {Fa(rule.Needed(members.Count))} رأی موافق لازم دارد اما {Fa(members.Count)} عضو دارد.");
+            if (rule.Chair is { } c && Guid.TryParse(c, out var chairId) && !members.Any(x => Guid.TryParse(x, out var g) && g == chairId))
+                Err($"رئیس کمیتهٔ «{name}» در فهرست اعضای آن نیست.");
+        }
+    }
+
+    /// <summary>The members when a collection is a list written out (["id", …], as the designer's committee writes it); null for any other expression.</summary>
+    public static List<string>? FixedMembers(string? collection)
+    {
+        if (string.IsNullOrWhiteSpace(collection) || !collection.TrimStart().StartsWith('[')) return null;
+        try { return JsonNode.Parse(collection) is JsonArray a ? [.. a.Select(x => x.S() ?? x?.ToJsonString() ?? "")] : null; }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
 
     /// <summary>
     /// A due definition (a task's, or the case's with <paramref name="id"/> null): its durations, the syntax of its

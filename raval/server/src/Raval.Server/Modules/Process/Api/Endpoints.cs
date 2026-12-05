@@ -251,6 +251,9 @@ public static class InstanceEndpoints
         g.MapGet("/{id:guid}", async (Guid id, UserContext who, ProcessQueries queries, CancellationToken ct) =>
             Results.Ok(await queries.InstanceDetail(who, id, ct)));
 
+        g.MapGet("/{id:guid}/minutes/{minutesId:guid}", async (Guid id, Guid minutesId, UserContext who, ProcessQueries queries, CancellationToken ct) =>
+            Results.Ok(await queries.Minutes(who, id, minutesId, ct)));
+
         g.MapPost("/{id:guid}/cancel", async (Guid id, ReasonRequest input, UserContext who, ProcessQueries queries, ProcessEngine engine, CancellationToken ct) =>
         {
             await Managed(who, id, queries, ct);

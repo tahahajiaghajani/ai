@@ -328,6 +328,9 @@ public sealed partial class EngineRun
         {
             token.D["outcome"] = outcome;
             token.D["by"] = actor.ToString();
+            // a multi-instance vote keeps who voted for whom and when (results, a committee's minutes)
+            if (onBehalfOf is { } behalf) token.D["onBehalfOf"] = behalf.ToString();
+            token.D["at"] = Now.ToString("O");
             if (comment is not null) token.D["comment"] = comment;
             token.Status = "active";
             token.Dirty = true;

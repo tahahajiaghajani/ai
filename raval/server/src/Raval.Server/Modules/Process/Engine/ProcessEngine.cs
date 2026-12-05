@@ -72,6 +72,7 @@ public sealed partial class ProcessEngine(
     internal AssignmentResolver Assignment => assignment;
     internal ProcessClock Clock => clock;
     internal ILogger Log => log;
+    internal AuditService Audit => audit;
 
     /// <summary>The forms module (optional: without it task forms are kept as task data only).</summary>
     public IFormRecords? Forms => services.GetService<IFormRecords>();
