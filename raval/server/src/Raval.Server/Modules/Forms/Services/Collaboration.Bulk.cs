@@ -91,17 +91,20 @@ public sealed partial class Collaboration
     /// notification is not sent yet — rows after the history the change is told up to — are taken out and kept for that
     /// notification with the record's watchers now (<paramref name="watchers"/>): an automation rule reacting to the change,
     /// or a quick edit after it, is told there, once for all the operation's records, instead of in a notification of its
-    /// own per record. Called by the digest under the record's lock; the operation's row is held until it commits, so its
-    /// notification, which claims that row, is sent with them. Returns whether any were kept.
+    /// own per record. Only for a record that notification names, one it leaves in the list: not after a bulk deletion (a
+    /// record brought back and changed is told on its own, with its return), nor for a record in the recycle bin (its
+    /// deletion is told on its own, with what came before it). Called by the digest under the record's lock; the
+    /// operation's row is held until it commits, so its notification, which claims that row, is sent with them. Returns
+    /// whether any were kept.
     /// </summary>
     private async Task<bool> HoldForBulk(NpgsqlTransaction tx, RecordRow row, List<HistoryRow> history, List<Watcher> watchers, CancellationToken ct)
     {
-        if (!history.Any(h => h.Action is "update" or "status")) return false;
+        if (row.DeletedAt is not null || !history.Any(h => h.Action is "update" or "status")) return false;
         var c = tx.Connection!;
         // the latest operation that changed the record before a row is the one it follows
         var holds = (await c.QueryAsync<(Guid BulkId, long HistoryId)>(tx.Cmd("""
             select i.bulk_id, i.history_id from forms.bulk_items i join forms.bulk_ops o on o.id = i.bulk_id
-            where i.record_id = @recordId and i.history_id is not null and o.noticed_at is null
+            where i.record_id = @recordId and i.history_id is not null and o.noticed_at is null and o.action <> 'delete'
             order by i.history_id desc
             for share of o
             """, new { recordId = row.Id }, ct))).ToList();
@@ -129,19 +132,20 @@ public sealed partial class Collaboration
 
     /// <summary>
     /// The notifications of bulk changes due at <paramref name="nowUtc"/>: operations that ended <see cref="Debounce"/> ago
-    /// and whose records have no later field change still waiting in the digest (it keeps them for the operation), or that
-    /// ended <see cref="MaxWait"/> ago. Run by <see cref="SendDue"/> after the records' own digests.
+    /// and whose records have no later field change still waiting in the digest (it keeps them for the operation; a
+    /// deletion waits for none), or that ended <see cref="MaxWait"/> ago. Run by <see cref="SendDue"/> after the records'
+    /// own digests.
     /// </summary>
     private async Task<(int Sent, bool More)> SendBulkNotices(Notifier notifier, DateTime nowUtc, CancellationToken ct)
     {
         var due = (await db.Query<Guid>("""
             select o.id from forms.bulk_ops o
             where o.noticed_at is null and o.finished_at is not null
-              and (o.finished_at <= @stale or (o.finished_at <= @quiet and not exists (
+              and (o.finished_at <= @stale or (o.finished_at <= @quiet and (o.action = 'delete' or not exists (
                 select 1 from forms.bulk_items i
                 join forms.watch_events e on e.record_id = i.record_id and e.history_id > i.history_id
                 join forms.record_history h on h.id = e.history_id and h.action in ('update', 'status')
-                where i.bulk_id = o.id and i.history_id is not null)))
+                where i.bulk_id = o.id and i.history_id is not null))))
             order by o.finished_at limit @n
             """, new { quiet = nowUtc - Debounce, stale = nowUtc - MaxWait, n = BulkPerPass + 1 }, ct)).ToList();
         var sent = 0;

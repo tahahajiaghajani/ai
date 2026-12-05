@@ -701,6 +701,34 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         Assert.Contains("«شمارنده»", notes[0].Body);
     }
 
+    [DbFact]
+    public async Task ARecordBroughtBackAndChangedAfterABulkDeletionIsToldOnItsOwn()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkbin");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یک", amount = 1 });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دو", amount = 2 });
+        foreach (var r in new[] { r1.Id, r2.Id }) (await w.Designer.PostAsync($"/api/forms/{form}/records/{r}/watch", null)).EnsureSuccessStatusCode();
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = any(@ids)", new { ids = new[] { r1.Id, r2.Id } });
+
+        var bulk = Id(await Start(w.Clerk, form, new { action = "delete", records = new[] { new { id = r1.Id, version = 1 }, new { id = r2.Id, version = 1 } } }));
+        await RunBulk();
+        Assert.Equal(2, Int((await Summary(w.Clerk, form, bulk))["succeeded"]));
+        // one is brought back and changed before the deletion's notification is sent, which names the records it deleted as
+        // they are now (in the recycle bin): the change is told on its own, with the record's return
+        (await w.Admin.PostAsJsonAsync($"/api/forms/{form}/records/{r1.Id}/restore", new { })).EnsureSuccessStatusCode();
+        await AutomationWorld.Update(w.Admin, form, r1.Id, new { customer = "یک", amount = 10 });
+        await Digest();
+        var notes = await WatchNotes(w.DesignerId, form);
+        var all = string.Join(" || ", notes.Select(n => n.Title + " :: " + n.Body));
+        Assert.True(notes.Count == 2, $"{notes.Count} notifications: {all}");
+        var deleted = Assert.Single(notes, n => n.Title.EndsWith("حذف شد"));
+        Assert.Contains(r2.Number!, deleted.Title + deleted.Body);
+        Assert.DoesNotContain(r1.Number!, deleted.Title + deleted.Body);
+        var back = Assert.Single(notes, n => (n.Title + n.Body).Contains(r1.Number!));
+        Assert.Contains("«مبلغ»", back.Body);
+    }
+
     // ------------------------------------------------------------------------------------------ a board's column
 
     [DbFact]

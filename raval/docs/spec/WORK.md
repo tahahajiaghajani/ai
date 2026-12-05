@@ -164,7 +164,9 @@ several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests
   quiet (2 minutes; 10 at the latest), whoever ended it, and tells what changed those records after it until then too
   (an automation rule reacting to the change, a quick edit: «سپس …», labels only) instead of a notification per record
   for each of those changes (`forms.bulk_follow_ups`, migration `0151_forms_bulk_notice.sql`); a change after it is sent
-  is told on its own. The person who started it gets one notification when it ends (or stops), linking to its report
+  is told on its own, and so is a change of a record in the recycle bin or brought back after a bulk deletion (the
+  operation's notification names its records as they are now). The person who started it gets one notification when it
+  ends (or stops), linking to its report
   (`/forms/{id}/records?bulk={bid}`).
 - **Web:** the records table chooses rows (kept across pages, with their versions) and, once a whole page is chosen,
   «انتخاب همهٔ N رکورد منطبق»; another view, filter, search or layout starts a new choice. «عملیات گروهی» offers what
