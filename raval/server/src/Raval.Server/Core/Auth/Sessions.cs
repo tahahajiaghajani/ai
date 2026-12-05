@@ -267,6 +267,7 @@ public sealed class SessionAuthHandler(
     UrlEncoder encoder,
     SessionStore sessions,
     NetworkPolicy network,
+    ProxyWatch proxies,
     UserContext who) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
     public const string SchemeName = "RavalSession";
@@ -278,7 +279,7 @@ public sealed class SessionAuthHandler(
 
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
-        var client = ClientAddress.Of(Context, Logger);
+        var client = ClientAddress.Of(Context, proxies);
         who.Client = client;
         who.Ip = client.Address?.ToString();
         who.UserAgent = Request.Headers.UserAgent.ToString();
@@ -307,6 +308,7 @@ public sealed class SessionAuthHandler(
             return Refuse("network_not_allowed", user.IsApiToken ? "استفاده از این توکن API از این نشانی شبکه مجاز نیست." : "دسترسی از این نشانی شبکه مجاز نیست.");
         }
         who.User = user;
+        proxies.Worked(client, user);
         var identity = new ClaimsIdentity([new Claim("sub", user.Id.ToString()), new Claim(ClaimTypes.Name, user.Username), new Claim("sid", user.SessionId)], SchemeName);
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName));
     }

@@ -37,6 +37,8 @@ public sealed class AuthModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<NetworkPolicy>();
+        services.AddSingleton<ProxyWatch>();
+        services.AddHostedService(sp => sp.GetRequiredService<ProxyWatch>());
         services.AddSingleton<BreakGlassAnnouncer>();
         services.AddSingleton<SessionListener>();
         services.AddHostedService(sp => sp.GetRequiredService<SessionListener>());

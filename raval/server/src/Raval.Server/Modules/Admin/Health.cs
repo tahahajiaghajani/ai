@@ -16,7 +16,9 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 /// <summary>
 /// Health of the installation for administrators: database latency and size, free disk on the data and backup
 /// folders, queue backlog and failures, AI availability, resource pressure, backup age, audit chain, directory
-/// sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message.
+/// sync, the HTTPS certificate's expiry and, when there is something to say, how clients reach the server (a reverse proxy
+/// on it that the network policy cannot tell from the console: <see cref="ProxyWatch"/>). Each check is ok / warning /
+/// critical with a Persian message.
 /// </summary>
 public sealed class HealthService(Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, IServiceProvider services)
 {
@@ -127,6 +129,10 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
 
         // HTTPS certificate
         checks.Add(Certificate());
+
+        // how clients reach the server: a reverse proxy on it that the network policy cannot tell from the console
+        if (services.GetService<ProxyWatch>()?.Problems() is { Count: > 0 } proxy)
+            checks.Add(new("clients", "نشانی کاربران", "warning", string.Join(" ", proxy)));
 
         var worst = checks.Any(c => c.Status == "critical") ? "critical" : checks.Any(c => c.Status == "warning") ? "warning" : "ok";
         return new

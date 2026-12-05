@@ -28,7 +28,7 @@ namespace Raval.Tests.Admin;
 /// The whole server on a fresh database (like <see cref="TestApp"/>) with a fake LDAP directory, plus helpers for
 /// users with given global permission levels, signed-in clients, API-token clients and waiting for jobs.
 /// </summary>
-public sealed class AdminApp : IAsyncLifetime
+public class AdminApp : IAsyncLifetime
 {
     public TestDb Database { get; } = new();
     public WebApplication App { get; private set; } = null!;
@@ -53,15 +53,23 @@ public sealed class AdminApp : IAsyncLifetime
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
         };
+        Configure(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(Ai);
             s.RemoveAll<ILdapGateway>();
             s.AddSingleton<ILdapGateway>(Ldap);
+            ConfigureServices(s);
         }, b => b.WebHost.UseTestServer());
         await App.StartAsync();
     }
+
+    /// <summary>What a fixture changes in raval.json before the server is built (nothing here).</summary>
+    protected virtual void Configure(RavalOptions options) { }
+
+    /// <summary>Services a fixture adds or replaces (none here).</summary>
+    protected virtual void ConfigureServices(IServiceCollection services) { }
 
     public async Task DisposeAsync()
     {

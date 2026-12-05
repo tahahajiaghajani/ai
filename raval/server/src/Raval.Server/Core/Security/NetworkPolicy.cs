@@ -7,31 +7,38 @@ namespace Raval.Core.Security;
 
 /// <summary>
 /// Where a request comes from, as the network policy reads it: the client's address (a configured reverse proxy's
-/// X-Forwarded-For already applied: server.trustedProxies), and whether it is the server's own console — a loopback
-/// connection that no proxy forwarded, or the in-process host (no address), which the allow list and the network rules
-/// let in so an administrator at the server cannot be shut out. A loopback connection carrying forwarding headers is a
-/// reverse proxy on the same machine that server.trustedProxies does not name: its requests are the proxy's, from the
-/// loopback address, and the policy checks that address (a warning in the log says what to configure); before, they
-/// all counted as the console and the lists let everyone in.
+/// X-Forwarded-For already applied: server.trustedProxies), and whether it is the server's own console — the in-process
+/// host (no address), or a loopback connection that no proxy forwarded — which the allow list and the network rules let in
+/// so an administrator at the server cannot be shut out. A loopback request is a proxy's, checked at its loopback address,
+/// when it carries forwarding headers (a proxy here that server.trustedProxies does not name, or one whose X-Forwarded-For
+/// named this server) and, while server.trustedProxies names a proxy on this server, also without them: that proxy,
+/// sending no client address, would otherwise let everyone in as the console. <see cref="ProxyWatch"/> says so in the log
+/// and on the health page, as it does what cannot be told from the console.
 /// </summary>
 public readonly record struct ClientAddress(IPAddress? Address, bool Console)
 {
-    private static int _warned;
+    /// <inheritdoc cref="Of(HttpContext, ProxyWatch?)"/>
+    public static ClientAddress Of(HttpContext http) => Of(http, http.RequestServices?.GetService<ProxyWatch>());
 
-    public static ClientAddress Of(HttpContext http, ILogger? log = null)
+    /// <summary>The client of <paramref name="http"/>, as <paramref name="proxies"/> reads a loopback one (none: no proxy here
+    /// is named, and nothing is said).</summary>
+    public static ClientAddress Of(HttpContext http, ProxyWatch? proxies)
     {
         var ip = http.Connection.RemoteIpAddress;
         if (ip is null) return new(null, true);
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
         if (!IPAddress.IsLoopback(ip)) return new(ip, false);
         var headers = http.Request.Headers;
-        if (!headers.ContainsKey("X-Forwarded-For") && !headers.ContainsKey("Forwarded") && !headers.ContainsKey("X-Real-IP")) return new(ip, true);
-        // X-Original-For: a configured proxy's X-Forwarded-For was applied (what is left, such as X-Real-IP, is no sign of
-        // a proxy missing from the list); either way the request is not the console's
-        if (log is not null && !headers.ContainsKey("X-Original-For") && Interlocked.Exchange(ref _warned, 1) == 0)
-            log.LogWarning("Requests arrive from {Address} through a reverse proxy on this server that server.trustedProxies does not name: " +
-                           "the network allow list and rules see the proxy's address, not the client's. Add the proxy's address to server.trustedProxies " +
-                           "in raval.json and have it send X-Forwarded-For.", ip);
+        // X-Original-For: a named proxy's X-Forwarded-For was applied, and named this server (what is left, such as
+        // X-Real-IP, is no sign of a proxy missing from the list); either way the request is not the console's
+        if (headers.ContainsKey("X-Original-For")) return new(ip, false);
+        if (headers.ContainsKey("X-Forwarded-For") || headers.ContainsKey("Forwarded") || headers.ContainsKey("X-Real-IP"))
+        {
+            proxies?.Unnamed(ip);
+            return new(ip, false);
+        }
+        if (proxies is not { ProxyHere: true }) return new(ip, true);
+        proxies.Silent(ip);
         return new(ip, false);
     }
 

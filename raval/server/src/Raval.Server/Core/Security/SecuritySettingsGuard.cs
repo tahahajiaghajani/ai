@@ -32,10 +32,12 @@ public sealed class SecuritySettingsGuard(IServiceProvider services) : ISettings
         if (!errors.ContainsKey("ipAllowList") && !errors.ContainsKey("networkRules") && who.User is { } me && !EmergencyAccess.Exempt(me)
             && await services.GetRequiredService<NetworkPolicy>().Refusal(incoming, me.Id, who.Client, ct) is { } refused)
         {
-            // a reverse proxy on this server that server.trustedProxies does not name: the address seen is the proxy's
-            var proxy = who.Client.Address is { } seen && IPAddress.IsLoopback(seen)
-                ? " درخواست‌ها از راه پراکسی‌ای روی همین کارگزار می‌رسند که در server.trustedProxies فایل raval.json نیامده؛ نشانی آن را آنجا بیفزایید."
-                : "";
+            // the address seen is this server's own: a reverse proxy here that server.trustedProxies does not name, or the
+            // named one sending no X-Forwarded-For (or someone at the server, who is not the console while one is named)
+            var proxy = who.Client.Address is not { } seen || !IPAddress.IsLoopback(seen) ? ""
+                : services.GetService<ProxyWatch>() is { ProxyHere: true }
+                    ? " این نشانی خود سرور است: پراکسی روی همین سرور که در server.trustedProxies آمده نشانی کاربر را در X-Forwarded-For نمی‌فرستد (آن را در پراکسی روشن کنید)، یا از خود سرور کار می‌کنید که تا پراکسی‌ای روی آن نام برده شده کنسول به شمار نمی‌آید."
+                    : " درخواست‌ها از راه پراکسی‌ای روی همین سرور می‌رسند که در server.trustedProxies فایل raval.json نیامده؛ نشانی آن را آنجا بیفزایید (پراکسی باید X-Forwarded-For بفرستد).";
             if (refused.Rule is null)
                 SettingsRules.Add(errors, "ipAllowList",
                     $"نشانی شما ({who.Ip}) در این فهرست نیست و با ذخیرهٔ آن خودتان هم بیرون می‌مانید؛ نشانی یا شبکهٔ خود را هم به فهرست بیفزایید.{proxy}");
