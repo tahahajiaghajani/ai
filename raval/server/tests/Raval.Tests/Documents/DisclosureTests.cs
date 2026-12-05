@@ -199,6 +199,55 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
         Assert.Empty(await Found("زعفران"));
     }
 
+    /// <summary>The list's search keeps finding a document by its own words (title, tags) for people who read another
+    /// version than the one its summary is of, also when the summary repeats them: an editor reading a newer draft, and
+    /// everyone once a newer version is published (summaries are made on request, so it stays of the first version).
+    /// The summary's other words find it only for those who read the summarised version.</summary>
+    [DbFact]
+    public async Task SearchFindsTheDocumentsOwnWordsWhateverVersionTheSummaryIsOf()
+    {
+        var (admin, ws) = await Setup("vown");
+        var lib = await Library(admin, ws, "vown-contracts", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("vown_reader");
+        await Grant(admin, libSec, readerId, Read);
+        var doc = (await Upload(admin, lib, "a.txt", TestFiles.Utf8("متن نخست"), query: "&publish=true",
+            fields: new() { ["title"] = "قرارداد اجاره", ["tags"] = "ونک" }))["documentId"].G();
+        await WaitJobs(app);
+        app.Ai.Responder = req => req.Messages[0].Content.Contains("خلاصه‌نویس") ? "این سند قرارداد اجارهٔ شعبهٔ ونک است." : "پاسخ";
+        try
+        {
+            await admin.PostJson($"/api/documents/{doc}/summarize", new { });
+            await WaitJobs(app);
+        }
+        finally { app.Ai.Responder = null; }
+        await using (var c = await app.Database.Db.OpenAsync())
+            Assert.Contains("شعبهٔ ونک", await c.ExecuteScalarAsync<string>("select summary from docs.documents where id = @doc", new { doc }));
+
+        async Task<string> Found(HttpClient c)
+        {
+            var found = new List<string>();
+            foreach (var q in new[] { "اجاره", "ونک", "شعبه" }) // a title word, a tag, a word only the summary has
+                if ((await c.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString(q)}"))["items"]!.AsArray().Any(x => x!["id"].G() == doc))
+                    found.Add(q);
+            return string.Join(" ", found);
+        }
+        // the summary is of the version both read
+        Assert.Equal("اجاره ونک شعبه", await Found(admin));
+        Assert.Equal("اجاره ونک شعبه", await Found(reader));
+
+        // a newer draft: the editor reads it, the reader still the summarised version
+        (await NewVersion(admin, doc, "a.txt", TestFiles.Utf8("متن دوم"))).EnsureSuccessStatusCode();
+        await WaitJobs(app);
+        Assert.Equal("اجاره ونک", await Found(admin));
+        Assert.Equal("اجاره ونک شعبه", await Found(reader));
+
+        // the draft is published: nobody reads the summarised version any more
+        await admin.PostJson($"/api/documents/{doc}/submit", new { versionId = await CurrentVersion(admin, doc) });
+        Assert.Equal("اجاره ونک", await Found(reader));
+        Assert.Equal("اجاره ونک", await Found(admin));
+    }
+
     /// <summary>The recycle bin lists a deleted document with the size of the version the person read, not its draft's.</summary>
     [DbFact]
     public async Task TheRecycleBinShowsTheSizeOfTheVersionThePersonRead()
