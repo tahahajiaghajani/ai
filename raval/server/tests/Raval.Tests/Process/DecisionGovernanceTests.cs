@@ -14,10 +14,11 @@ using Raval.Tests.Infrastructure;
 namespace Raval.Tests.Bpm;
 
 /// <summary>
-/// Decision tables under governance: a process version decides with the table versions it was published with (a running
-/// case keeps its rules however the table is edited), every decision records the table version and the rules that
-/// matched, a table the current version of a process decides with is not deleted (one only older versions decide with
-/// is kept for them), and a model's table keys are those of its own workspace.
+/// Decision tables under governance: an edit is a draft until the table is published, a process version decides with the
+/// table versions it was published with (a running case keeps its rules however the table is edited), every decision
+/// records the table version and the rules that matched, a table the current version of a process decides with is not
+/// deleted (one only older versions decide with is kept for them), and a model's table keys are those of its own
+/// workspace.
 /// </summary>
 public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 {
@@ -42,6 +43,13 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
 
     private static async Task<Guid> CreateTable(HttpClient c, Guid workspaceId, string key, JsonNode definition) =>
         (await c.PostJson("/api/decisions", new { workspaceId, key, name = "ماتریس اختیارات " + key, definition }))["id"]!.GetValue<Guid>();
+
+    /// <summary>Edits a table and publishes the edit: the table's next version, which processes take from their next publish on.</summary>
+    private static async Task Edit(HttpClient c, Guid id, string key, JsonNode definition, string? note = null)
+    {
+        Assert.True((await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition, note }))["draft"]!.GetValue<bool>());
+        await c.PostJson($"/api/decisions/{id}/publish", new { });
+    }
 
     /// <summary>start → «first» (a person) → the business rule → a DMN service task → «check» → end: a case started
     /// now decides only when «first» is done.</summary>
@@ -93,7 +101,7 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         var running = await app.Start(p, u, Loan);
 
         // the table is edited after the version was published: 2,000,000,000 now goes to the board
-        await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix(d => d.Rules[1].Outputs = ["\"board\""]), note = "سقف منطقه برداشته شد" });
+        await Edit(c, id, key, Matrix(d => d.Rules[1].Outputs = ["\"board\""]), "سقف منطقه برداشته شد");
         await app.Complete(u, (await app.OneTask(running.InstanceId, "first")).Id);
         Assert.Empty(await app.Incidents(running.InstanceId));
         Assert.Equal("region", await Level(running.InstanceId));
@@ -294,7 +302,7 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         Assert.Equal(1, (await Record(running.InstanceId))["version"]!.GetValue<int>());
 
         // from then on the version keeps that table version, however the table is edited
-        await c.PutJson($"/api/decisions/{back}", new { key, name = "ماتریس اختیارات", definition = Matrix() });
+        await Edit(c, back, key, Matrix());
         Assert.Equal("board", await Level(await Decided(p, u)));
     }
 
@@ -306,7 +314,7 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         var key = Uniq("authority");
         var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
         var p = await app.Deploy(RuleAfterAPerson(u, key));
-        await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix(d => d.Rules[1].Outputs = ["\"board\""]) });
+        await Edit(c, id, key, Matrix(d => d.Rules[1].Outputs = ["\"board\""]));
         // a version published before tables were pinned: until the upgrade its cases decided with the latest table
         var versionId = await app.Database.Db.Scalar<Guid>("select id from bpm.process_versions where process_id = @id", new { id = p.Id });
         await app.Database.Db.Exec("delete from bpm.process_decisions where version_id = @versionId", new { versionId });
@@ -318,5 +326,79 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         Assert.Equal(2, await app.Database.Db.Scalar<int>(
             "select decision_version from bpm.process_decisions where version_id = @versionId and decision_key = @key", new { versionId, key }));
         Assert.Equal("board", await Level(await Decided(p, u)));
+    }
+
+    private static IEnumerable<string> Codes(JsonNode? issues) => issues!.AsArray().Select(i => i!["code"]!.GetValue<string>());
+
+    /// <summary>
+    /// An edit of a table is a draft until the table is published: saving reaches no process — not a running case, not
+    /// the next publish of any process, which pins the table's published version and warns that a draft is left out.
+    /// Publishing the table makes the draft its next, immutable version (with the note); a process takes it when it is
+    /// published again, and its lint (before) and its publish (after) name the change: never silently.
+    /// </summary>
+    [DbFact]
+    public async Task ATableEditIsADraftThatNoProcessTakesUntilTheTableIsPublished()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_draft"));
+        var key = Uniq("authority");
+        var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
+        var p = await app.Deploy(RuleAfterAPerson(u, key));
+        var xml = RuleAfterAPerson(u, key);
+
+        // saved: a draft; the table's version (what processes take) stays 1 and its history has only that one
+        var saved = await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix(d => d.Rules[1].Outputs = ["\"board\""]), note = "سقف منطقه برداشته شد" });
+        Assert.Equal(1, saved["version"]!.GetValue<int>());
+        Assert.True(saved["draft"]!.GetValue<bool>());
+        var table = await c.GetJson($"/api/decisions/{id}");
+        Assert.Equal(1, table["version"]!.GetValue<int>());
+        Assert.Equal("\"region\"", table["definition"]!["rules"]![1]!["outputs"]![0]!.GetValue<string>());
+        Assert.Equal("\"board\"", table["draft"]!["rules"]![1]!["outputs"]![0]!.GetValue<string>());
+        Assert.Equal("سقف منطقه برداشته شد", table["draftNote"]!.GetValue<string>());
+        Assert.Single((await c.GetJson($"/api/decisions/{id}/versions")).AsArray());
+        Assert.True((await c.GetJson("/api/decisions")).AsArray().Single(x => x!["id"]!.GetValue<Guid>() == id)!["hasDraft"]!.GetValue<bool>());
+        Assert.Equal("region", (await c.PostJson($"/api/decisions/{id}/test", new { inputs = Loan }))["result"]!.GetValue<string>());
+
+        // the next publish of the process takes the published version, and says a draft is left out (its lint said so before)
+        Assert.Contains("decision_draft", Codes((await c.PostJson($"/api/processes/{p.Id}/lint", new { xml }))["issues"]));
+        var published = await c.PostJson($"/api/processes/{p.Id}/publish", new { xml });
+        Assert.Contains("decision_draft", Codes(published["warnings"]));
+        Assert.DoesNotContain("decision_changed", Codes(published["warnings"]));
+        Assert.Equal("region", await Level(await Decided(await Current(p.Id), u)));
+
+        // published, the draft is the table's version 2 (with its note); nothing is left to publish
+        Assert.Equal(2, (await c.PostJson($"/api/decisions/{id}/publish", new { }))["version"]!.GetValue<int>());
+        table = await c.GetJson($"/api/decisions/{id}");
+        Assert.Equal(2, table["version"]!.GetValue<int>());
+        Assert.Null(table["draft"]);
+        Assert.Equal("\"board\"", table["definition"]!["rules"]![1]!["outputs"]![0]!.GetValue<string>());
+        var versions = (await c.GetJson($"/api/decisions/{id}/versions")).AsArray();
+        Assert.Equal([2, 1], versions.Select(v => v!["version"]!.GetValue<int>()));
+        Assert.Equal("سقف منطقه برداشته شد", versions[0]!["note"]!.GetValue<string>());
+        var nothing = await c.PostAsJsonAsync($"/api/decisions/{id}/publish", new { });
+        Assert.Equal(HttpStatusCode.Conflict, nothing.StatusCode);
+        Assert.Equal(1, await app.Database.Db.Scalar<long>(
+            "select count(*) from core.audit_log where action = 'decision.published' and object_id = @id", new { id = id.ToString() }));
+        // … and still no process decides with it until one is published again
+        Assert.Equal("region", await Level(await Decided(await Current(p.Id), u)));
+
+        // the process's lint names the change before it is published, its publish warns of it, and then it decides with version 2
+        var change = (await c.PostJson($"/api/processes/{p.Id}/lint", new { xml }))["issues"]!.AsArray().Single(i => i!["code"]!.GetValue<string>() == "decision_changed")!;
+        Assert.Contains("نسخهٔ ۱ به نسخهٔ ۲", change["message"]!.GetValue<string>());
+        Assert.Equal("authority", change["elementId"]!.GetValue<string>());
+        published = await c.PostJson($"/api/processes/{p.Id}/publish", new { xml });
+        Assert.Contains("decision_changed", Codes(published["warnings"]));
+        Assert.DoesNotContain("decision_draft", Codes(published["warnings"]));
+        Assert.Equal("board", await Level(await Decided(await Current(p.Id), u)));
+        Assert.Empty(Codes((await c.PostJson($"/api/processes/{p.Id}/lint", new { xml }))["issues"]).Where(x => x.StartsWith("decision_")));
+
+        // a draft is dropped on request (a save equal to the published table leaves none)
+        await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix() });
+        Assert.NotNull((await c.GetJson($"/api/decisions/{id}"))["draft"]);
+        (await c.DeleteAsync($"/api/decisions/{id}/draft")).EnsureSuccessStatusCode();
+        Assert.Null((await c.GetJson($"/api/decisions/{id}"))["draft"]);
+        Assert.False((await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix(d => d.Rules[1].Outputs = ["\"board\""]) }))["draft"]!.GetValue<bool>());
+        Assert.Null((await c.GetJson($"/api/decisions/{id}"))["draft"]);
+        Assert.Equal(2, (await c.GetJson($"/api/decisions/{id}"))["version"]!.GetValue<int>());
     }
 }

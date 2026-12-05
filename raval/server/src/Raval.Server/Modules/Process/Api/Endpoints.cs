@@ -456,8 +456,9 @@ public static class DecisionEndpoints
 
         g.MapGet("/", async (Guid? workspaceId, UserContext who, Db db, AccessService access, CancellationToken ct) =>
         {
-            var rows = await db.Query<(Guid Id, Guid? WorkspaceId, string Key, string Name, string? Description, int Version, DateTime UpdatedAt, Guid? WsSecurable)>("""
-                select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.updated_at, w.securable_id
+            var rows = await db.Query<(Guid Id, Guid? WorkspaceId, string Key, string Name, string? Description, int Version, DateTime UpdatedAt, Guid? WsSecurable,
+                bool HasDraft)>("""
+                select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.updated_at, w.securable_id, d.draft is not null
                 from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id
                 where d.deleted_at is null and (@workspaceId::uuid is null and w.archived_at is null or d.workspace_id = @workspaceId) order by d.name
                 """, new { workspaceId }, ct);
@@ -468,17 +469,20 @@ public static class DecisionEndpoints
             {
                 var perms = r.WsSecurable is { } s ? await access.Effective(who, s, ct) : Perm.None;
                 if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.DesignProcess)) continue;
-                result.Add(new { r.Id, r.WorkspaceId, r.Key, r.Name, r.Description, r.Version, r.UpdatedAt, canEdit = !frozen && perms.Has(Perm.DesignProcess) });
+                result.Add(new { r.Id, r.WorkspaceId, r.Key, r.Name, r.Description, r.Version, r.UpdatedAt, r.HasDraft, canEdit = !frozen && perms.Has(Perm.DesignProcess) });
             }
             return Results.Ok(result);
         });
 
         g.MapGet("/{id:guid}", async (Guid id, UserContext who, Db db, AccessService access, CancellationToken ct) =>
         {
+            // version and definition are the published table (what processes take); draft the saved edit not published yet
             var row = await db.Row("""
                 select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.definition, d.updated_at, w.securable_id as workspace_securable,
-                       coalesce(w.archived_at is not null, false) as workspace_archived
-                from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id and d.deleted_at is null
+                       coalesce(w.archived_at is not null, false) as workspace_archived,
+                       d.draft, d.draft_note, d.draft_saved_at, u.display_name as draft_saved_by_name
+                from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id left join iam.users u on u.id = d.draft_saved_by
+                where d.id = @id and d.deleted_at is null
                 """, new { id }, ct) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             var ws = row["workspaceSecurable"]?.GetValue<Guid>();
             var perms = ws is { } s ? await access.Effective(who, s, ct) : Perm.None;
@@ -518,14 +522,28 @@ public static class DecisionEndpoints
         g.MapPost("/", async (DecisionInput input, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
             Results.Ok(new { id = await defs.CreateDecision(who, input, ct) }));
 
+        // saves the table's draft: version stays the published one until the draft is published
         g.MapPut("/{id:guid}", async (Guid id, DecisionInput input, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
-            Results.Ok(new { version = await defs.UpdateDecision(who, id, input, ct) }));
+        {
+            var saved = await defs.UpdateDecision(who, id, input, ct);
+            return Results.Ok(new { version = saved.Version, draft = saved.Draft });
+        });
+
+        // the draft becomes the table's next version, which processes take from their next publish on
+        g.MapPost("/{id:guid}/publish", async (Guid id, DecisionPublishInput input, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
+            Results.Ok(new { version = await defs.PublishDecision(who, id, input, ct) }));
+
+        g.MapDelete("/{id:guid}/draft", async (Guid id, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
+        {
+            await defs.DiscardDecisionDraft(who, id, ct);
+            return Results.Ok(new { ok = true });
+        });
 
         // keptFor: the older process versions the table is kept for (they go on deciding with it)
         g.MapDelete("/{id:guid}", async (Guid id, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
             Results.Ok(new { ok = true, keptFor = (await defs.DeleteDecision(who, id, ct)).KeptFor }));
 
-        // evaluate a table (unsaved from the editor, or a saved one) with sample inputs
+        // evaluate a table (unsaved from the editor, or a saved one at its published version) with sample inputs
         g.MapPost("/test", (DecisionTestRequest input, ProcessDefinitions defs, ExpressionEngine expressions) =>
             Results.Ok(Test(input.Definition ?? throw ApiException.BadRequest("جدول تصمیم ارسال نشده است."), input.Inputs, defs, expressions)));
 

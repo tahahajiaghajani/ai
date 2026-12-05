@@ -108,16 +108,51 @@ describe("decision governance", () => {
     await unused.unmount();
   }, 30_000);
 
-  it("saving a table processes decide with says they keep their version until published again", async () => {
+  it("saving keeps the edit as the table's draft, which no process takes until the table is published", async () => {
     // the toasts render through their own React root, which keeps working after the file ends: record them instead
     vi.spyOn(message, "success").mockImplementation((() => Promise.resolve(true)) as any);
-    const page = await openEditor(used, { "PUT /decisions/d1": () => ({ version: 3 }) });
+    const page = await openEditor(used, { "PUT /decisions/d1": () => ({ version: 2, draft: true }) });
+    // nothing to publish yet
+    expect(button(page.div, "انتشار").disabled).toBe(true);
     await click(button(page.div, "ذخیره"));
     await waitFor(() => !!document.querySelector(".ant-modal"), "the note dialog");
     await click(button(document.querySelector(".ant-modal")!, "ذخیره"));
     await waitFor(() => vi.mocked(message.success).mock.calls.length > 0, "the message");
-    expect(vi.mocked(message.success).mock.calls[0][0]).toBe("نسخهٔ ۳ ذخیره شد؛ فرایندهای منتشرشده تا انتشار دوباره با نسخه‌ای که با آن منتشر شده‌اند تصمیم می‌گیرند.");
+    expect(vi.mocked(message.success).mock.calls[0][0]).toBe("پیش‌نویس ذخیره شد؛ تا انتشار جدول، فرایندها با نسخهٔ ۲ آن تصمیم می‌گیرند.");
     expect(page.calls.find((c) => c.method === "PUT")!.body.key).toBe("loan-authority");
+    await page.unmount();
+  }, 30_000);
+
+  it("a draft opens in the editor, is published with a note, or is dropped", async () => {
+    vi.spyOn(message, "success").mockImplementation((() => Promise.resolve(true)) as any);
+    const draft = { ...AUTHORITY_MATRIX, rules: AUTHORITY_MATRIX.rules.map((r, i) => (i === 1 ? { ...r, outputs: ['"board"'] } : r)) };
+    const page = await openEditor({ ...used, draft, draftNote: "سقف منطقه برداشته شد" }, {
+      "POST /decisions/d1/publish": () => ({ version: 3 }),
+      "DELETE /decisions/d1/draft": () => ({ ok: true }),
+    });
+    // the editor shows the draft (not the published rules) and says it is not published
+    expect(page.div.textContent).toContain("پیش‌نویس منتشرنشده");
+    expect(page.div.textContent).toContain("نسخهٔ منتشرشده ۲");
+    const outputs = [...page.div.querySelectorAll<HTMLInputElement>(".raval-dmn-output input")].map((i) => i.value);
+    expect(outputs[1]).toBe('"board"');
+
+    await click(button(page.div, "انتشار"));
+    await waitFor(() => !!document.querySelector(".ant-modal"), "the note dialog");
+    await click(button(document.querySelector(".ant-modal")!, "انتشار"));
+    await waitFor(() => vi.mocked(message.success).mock.calls.length > 0, "the message");
+    expect(vi.mocked(message.success).mock.calls[0][0]).toBe("نسخهٔ ۳ جدول منتشر شد؛ هر فرایند از انتشار بعدی خود با آن تصمیم می‌گیرد.");
+    expect(page.calls.filter((c) => c.method === "POST" && c.path === "/decisions/d1/publish")).toHaveLength(1);
+
+    // «دور انداختن پیش‌نویس» from the header's menu (it opens on hover), then the confirmation
+    const more = [...page.div.querySelectorAll<HTMLElement>("button")].find((b) => b.querySelector(".anticon-more"))!;
+    await act(async () => { more.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+    const item = () => [...document.querySelectorAll<HTMLElement>(".ant-dropdown-menu-item")].find((i) => i.textContent!.includes("دور انداختن پیش‌نویس"));
+    await waitFor(() => !!item(), "the menu");
+    await click(item()!);
+    const confirm = () => [...document.querySelectorAll<HTMLElement>(".ant-modal-confirm button")].find((b) => b.textContent === "دور انداختن");
+    await waitFor(() => !!confirm(), "the confirmation");
+    await click(confirm()!);
+    await waitFor(() => page.calls.some((c) => c.method === "DELETE" && c.path === "/decisions/d1/draft"), "the draft dropped");
     await page.unmount();
   }, 30_000);
 

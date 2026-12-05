@@ -21,6 +21,7 @@ public sealed record ProcessInput(Guid? WorkspaceId, string Key, string Name, st
 public sealed record DraftInput(string Xml);
 public sealed record PublishInput(string? Xml, string? Note);
 public sealed record DecisionInput(Guid? WorkspaceId, string Key, string Name, string? Description, JsonNode Definition, string? Note);
+public sealed record DecisionPublishInput(string? Note);
 
 /// <summary>Forms, decision tables and processes as the linter sees them. Decision tables are those of the model's
 /// workspace (<paramref name="workspaceId"/>; null only where no process is involved, as for a generated draft).</summary>
@@ -195,7 +196,15 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task<Linter.LintResult> Lint(UserContext who, Guid id, string? xml, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
-        return await Linter.Run(xml ?? p.DraftXml, expressions, ReferencesIn(p.WorkspaceId), ct);
+        var lint = await Linter.Run(xml ?? p.DraftXml, expressions, ReferencesIn(p.WorkspaceId), ct);
+        // what a publish would do to the decision tables its cases decide with (DecisionPins.Notes), said before it
+        if (lint.Model is { } model && DecisionPins.Keys(model).Count > 0)
+        {
+            await using var c = await db.OpenAsync(ct);
+            lint.Issues.AddRange(DecisionPins.Notes(model, await DecisionPins.Tables(c, p.WorkspaceId, model, ct),
+                await DecisionPins.Of(c, null, p.Id, p.CurrentVersion, ct)));
+        }
+        return lint;
     }
 
     public sealed record PublishResult(int Version, IReadOnlyList<LintIssue> Warnings);
@@ -213,10 +222,12 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         // the publisher puts every call of the version into service: each connection it calls through must be theirs to use
         await connections.DemandUse(who, p, null, model, "publish", ct);
         var version = 0;
+        List<LintIssue> notes = [];
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, p.WorkspaceId, ct);
             await c.ExecuteAsync(tx.Cmd("select 1 from bpm.processes where id = @id for update", new { id }, ct));
+            var before = await DecisionPins.Of(c, tx, id, await c.ExecuteScalarAsync<int?>(tx.Cmd("select current_version from bpm.processes where id = @id", new { id }, ct)), ct);
             version = await c.ExecuteScalarAsync<int>(tx.Cmd("select coalesce(max(version), 0) + 1 from bpm.process_versions where process_id = @id", new { id }, ct));
             var versionId = Guid.CreateVersion7();
             await c.ExecuteAsync(tx.Cmd("""
@@ -224,6 +235,8 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
                 """, new { versionId, id, version, xml, model = new Jsonb(model.ToJson()), by = who.Id, note = input.Note }, ct));
             // the decision tables of the version, each at its version now: what the version's cases decide with
             var pins = await DecisionPins.Write(c, tx, versionId, p.WorkspaceId, model, ct);
+            // the tables taken at another version than the current version decides with, and drafts left out: never silent
+            notes = DecisionPins.Notes(model, pins, before);
             await c.ExecuteAsync(tx.Cmd("""
                 update bpm.processes set status = 'published', current_version = @version, draft_xml = @xml, updated_at = now() where id = @id
                 """, new { id, version, xml }, ct));
@@ -236,7 +249,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
                 decisions = pins.Select(x => new { key = x.Key, id = x.DecisionId, version = x.Version }),
             }, p.WorkspaceId, tx, ct);
         }, ct);
-        return new PublishResult(version, lint.Issues);
+        return new PublishResult(version, [.. lint.Issues, .. notes]);
     }
 
     // ------------------------------------------------------------------------------------------ decision tables
@@ -282,32 +295,104 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         return id;
     }
 
-    /// <summary>Saves a new version of a table. Process versions published before decide with the version they were
-    /// published with (<see cref="DecisionPins"/>): the new one reaches the versions published from now on.</summary>
-    public async Task<int> UpdateDecision(UserContext who, Guid id, DecisionInput input, CancellationToken ct)
+    /// <summary>A table a designer of its workspace changes, its workspace not archived: (its workspace_id, that workspace's id).</summary>
+    private async Task<(Guid? WorkspaceId, Guid WsId)> DecisionToDesign(UserContext who, Guid id, CancellationToken ct)
     {
         var row = await db.One<(Guid Id, Guid? WorkspaceId)>("select id, workspace_id from bpm.decisions where id = @id and deleted_at is null", new { id }, ct);
         if (row.Id == Guid.Empty) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
         var (wsId, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
         await access.Demand(who, wsSecurable, Perm.DesignProcess, ct);
         await RequireWritable(wsId, ct);
+        return (row.WorkspaceId, wsId);
+    }
+
+    /// <summary>What a save did: the table's (published) version, and whether the save left a draft.</summary>
+    public sealed record DecisionSaved(int Version, bool Draft);
+
+    /// <summary>
+    /// Saves an edit of a table as its draft (name and description apply at once): the table's version — the one process
+    /// versions are pinned to when they are published (<see cref="DecisionPins"/>) — stays as it is until
+    /// <see cref="PublishDecision"/> makes the draft its next version, so an edit reaches no process, running or published
+    /// later, until the table is published. Rules equal to the published version leave no draft.
+    /// </summary>
+    public async Task<DecisionSaved> UpdateDecision(UserContext who, Guid id, DecisionInput input, CancellationToken ct)
+    {
+        var (workspaceId, wsId) = await DecisionToDesign(who, id, ct);
         if (string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = ["نام لازم است."] });
         if (ValidateDecision(input.Definition) is { Count: > 0 } errs) throw ApiException.Validation(new Dictionary<string, string[]> { ["definition"] = [.. errs] });
         var def = DecisionDefinition.From(input.Definition).ToJson();
+        DecisionSaved saved = null!;
+        await db.Tx(async (c, tx) =>
+        {
+            await WorkspaceGuard.RequireWritable(tx, wsId, ct);
+            var rows = (await c.QueryAsync<(int Version, bool Draft)>(tx.Cmd("""
+                update bpm.decisions set name = @Name, description = @Description, updated_at = now(),
+                  draft = case when definition = @def then null else @def end,
+                  draft_saved_by = case when definition = @def then null else @by end,
+                  draft_saved_at = case when definition = @def then null else now() end,
+                  draft_note = case when definition = @def then null else @note end
+                where id = @id and deleted_at is null returning version, draft is not null
+                """, new { id, Name = input.Name.Trim(), input.Description, def = new Jsonb(def), by = who.Id, note = Note(input.Note) }, ct))).ToList();
+            if (rows.Count == 0) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
+            saved = new DecisionSaved(rows[0].Version, rows[0].Draft);
+            await audit.Write(who, "decision.updated", "decision", id.ToString(), new { version = saved.Version, draft = saved.Draft, input.Note }, workspaceId, tx, ct);
+        }, ct);
+        return saved;
+    }
+
+    /// <summary>
+    /// Publishes a table's draft: it becomes the table's next version, immutable in bpm.decision_versions (who drafted it,
+    /// who published it, the note — this one, or the draft's), which process versions are pinned to from their next
+    /// publish on; that publish names the change (<see cref="DecisionPins.Notes"/>). 409 <c>no_draft</c> without a draft.
+    /// The approval a publish waits for once deployments are governed is not built yet: a designer of the workspace
+    /// publishes.
+    /// </summary>
+    public async Task<int> PublishDecision(UserContext who, Guid id, DecisionPublishInput input, CancellationToken ct)
+    {
+        var (workspaceId, wsId) = await DecisionToDesign(who, id, ct);
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, wsId, ct);
-            version = await c.ExecuteScalarAsync<int?>(tx.Cmd("""
-                update bpm.decisions set name = @Name, description = @Description, definition = @def, version = version + 1, updated_at = now()
-                where id = @id and deleted_at is null returning version
-                """, new { id, Name = input.Name.Trim(), input.Description, def = new Jsonb(def) }, ct)) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
-            await c.ExecuteAsync(tx.Cmd("insert into bpm.decision_versions (decision_id, version, definition, saved_by, note) values (@id, @version, @def, @by, @note)",
-                new { id, version, def = new Jsonb(def), by = who.Id, note = input.Note }, ct));
-            await audit.Write(who, "decision.updated", "decision", id.ToString(), new { version, input.Note }, row.WorkspaceId, tx, ct);
+            // locked: a process version being published with the table takes it before or after, never half
+            var d = (await c.QueryAsync<(int Version, string? Draft, Guid? DraftedBy, string? DraftNote)>(tx.Cmd(
+                "select version, draft::text, draft_saved_by, draft_note from bpm.decisions where id = @id and deleted_at is null for update", new { id }, ct))).ToList();
+            if (d.Count == 0) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
+            if (d[0].Draft is not { } draft) throw ApiException.Conflict("این جدول پیش‌نویس منتشرنشده‌ای ندارد.", "no_draft");
+            if (ValidateDecision(JsonNode.Parse(draft)!) is { Count: > 0 } errs)
+                throw ApiException.Validation(new Dictionary<string, string[]> { ["definition"] = [.. errs] });
+            version = d[0].Version + 1;
+            var note = Note(input.Note) ?? d[0].DraftNote;
+            await c.ExecuteAsync(tx.Cmd("""
+                update bpm.decisions set definition = draft, version = @version, draft = null, draft_saved_by = null, draft_saved_at = null, draft_note = null,
+                  updated_at = now()
+                where id = @id
+                """, new { id, version }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.decision_versions (decision_id, version, definition, saved_by, note, drafted_by)
+                select id, version, definition, @by, @note, @draftedBy from bpm.decisions where id = @id
+                """, new { id, by = who.Id, note, draftedBy = d[0].DraftedBy }, ct));
+            await audit.Write(who, "decision.published", "decision", id.ToString(), new { version, note, draftedBy = d[0].DraftedBy }, workspaceId, tx, ct);
         }, ct);
         return version;
     }
+
+    /// <summary>Drops a table's draft (nothing to drop is no error); the published version stays as it is.</summary>
+    public async Task DiscardDecisionDraft(UserContext who, Guid id, CancellationToken ct)
+    {
+        var (workspaceId, wsId) = await DecisionToDesign(who, id, ct);
+        await db.Tx(async (c, tx) =>
+        {
+            await WorkspaceGuard.RequireWritable(tx, wsId, ct);
+            var dropped = await c.ExecuteAsync(tx.Cmd("""
+                update bpm.decisions set draft = null, draft_saved_by = null, draft_saved_at = null, draft_note = null
+                where id = @id and deleted_at is null and draft is not null
+                """, new { id }, ct));
+            if (dropped > 0) await audit.Write(who, "decision.draft_discarded", "decision", id.ToString(), null, workspaceId, tx, ct);
+        }, ct);
+    }
+
+    private static string? Note(string? note) => string.IsNullOrWhiteSpace(note) ? null : note.Trim();
 
     public sealed record DecisionDeleted(int KeptFor);
 

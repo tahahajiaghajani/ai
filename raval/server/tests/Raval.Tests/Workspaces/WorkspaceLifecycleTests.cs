@@ -200,6 +200,12 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         await Frozen(w.Clerk.PostAsJsonAsync($"/api/processes/{process}/start", new { data = new { } }), s, "process start");
         await Frozen(w.Designer.PostAsJsonAsync($"/api/processes/{process}/publish", new { xml = Review(w), note = "دوباره" }), s, "process publish");
         await Frozen(w.Designer.DeleteAsync($"/api/decisions/{decision}"), s, "decision removal");
+        await Frozen(w.Designer.PutAsJsonAsync($"/api/decisions/{decision}", new
+        {
+            key = decisionKey, name = "جدول " + s.Tag, definition = DmnTests.AuthorityMatrix().ToJson(),
+        }), s, "decision draft");
+        await Frozen(w.Designer.PostAsJsonAsync($"/api/decisions/{decision}/publish", new { }), s, "decision publish");
+        await Frozen(w.Designer.DeleteAsync($"/api/decisions/{decision}/draft"), s, "decision draft removal");
         // nothing was written
         Assert.Equal(1, await app.Count("select count(*) from forms.records where form_id = @form", new { form }));
         Assert.Equal(version, (await app.RecordMeta(record)).Version);

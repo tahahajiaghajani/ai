@@ -241,8 +241,14 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var (invalid, invalidBody) = await Send(c.PutAsJsonAsync($"/api/decisions/{id}", new { key, name = "x", definition = new { hitPolicy = "NOPE", inputs = Array.Empty<object>(), outputs = Array.Empty<object>() } }));
         Assert.Equal(HttpStatusCode.UnprocessableEntity, invalid);
         Assert.NotEmpty(invalidBody!["errors"]!["definition"]!.AsArray());
-        var v2 = await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس ۲", definition = def, note = "بازبینی" });
-        Assert.Equal(2, v2["version"]!.GetValue<int>());
+        // a save is the table's draft (the published rules again are none); publishing the draft makes version 2
+        Assert.False((await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس ۲", definition = def }))["draft"]!.GetValue<bool>());
+        def!["rules"]![0]!["outputs"]![0] = "\"region\"";
+        var draft = await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس ۲", definition = def, note = "بازبینی" });
+        Assert.Equal(1, draft["version"]!.GetValue<int>());
+        Assert.True(draft["draft"]!.GetValue<bool>());
+        Assert.Single((await c.GetJson($"/api/decisions/{id}/versions")).AsArray());
+        Assert.Equal(2, (await c.PostJson($"/api/decisions/{id}/publish", new { }))["version"]!.GetValue<int>());
         Assert.Equal(2, (await c.GetJson($"/api/decisions/{id}/versions")).AsArray().Count);
         // in use by a published process → cannot be deleted
         var u = await app.CreateUser(Uniq("dmn_u"));
