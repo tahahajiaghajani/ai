@@ -83,6 +83,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             ? await tx.Connection!.QueryFirstOrDefaultAsync<JsonObject>(tx.Cmd(sql, new { formId, version }, ct))
             : await db.One<JsonObject>(sql, new { formId, version }, ct);
         if (raw is null) return null;
+        // a version published before the server cleaned static HTML is served cleaned (the stored version stays as it was)
+        StaticHtml.CleanSchema(raw);
         var entry = SchemaCache.Entry(raw);
         // read inside a transaction it may be the version that transaction publishes: kept once committed
         db.AfterCommit(() => cache.Store(formId, version, entry));
@@ -149,6 +151,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["فرمی با این کلید وجود دارد."] });
         var schema = input.Schema ?? new JsonObject { ["components"] = new JsonArray() };
         if (schema["components"] is not JsonArray) schema["components"] = new JsonArray();
+        StaticHtml.CleanSchema(schema);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
@@ -182,6 +185,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         if (input.Kind is not (null or "form" or "list")) errors["kind"] = ["نوع باید فرم یا فهرست باشد."];
         if (input.Schema is { } s && s["components"] is not JsonArray) errors["schema"] = ["طرح فرم فهرست اجزا (components) ندارد."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
+        // static HTML is kept only as far as the allowlist goes, in the draft as in every version published from it
+        if (input.Schema is { } draft) StaticHtml.CleanSchema(draft);
 
         int rev = 0;
         await db.Tx(async (c, tx) =>
@@ -216,6 +221,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
                 Errors = issues.Where(i => i.Severity == "error").GroupBy(i => i.Key ?? "_form").ToDictionary(g => g.Key, g => g.Select(i => i.Message).ToArray()),
             };
         var schema = (JsonObject)form.DraftSchema.DeepClone();
+        // a draft saved before the server cleaned static HTML is cleaned here: no published version carries more than the allowlist
+        StaticHtml.CleanSchema(schema);
         var settings = schema["settings"] as JsonObject ?? new JsonObject();
         var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());
         // fields newly made sensitive or hidden: titles and search text of older records still hold their values
@@ -247,8 +254,11 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var form = await Require(id, ct);
         await access.Demand(who, form.SecurableId, Perm.ManageLists, ct);
         var v = await Version(id, version, ct) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
+        // the cached version is shared: the copy is cleaned (a version published before the server cleaned static HTML)
+        var raw = (JsonObject)v.Raw.DeepClone();
+        StaticHtml.CleanSchema(raw);
         var rev = await db.Scalar<int>("update forms.forms set draft_schema = @schema, draft_rev = draft_rev + 1, updated_at = now() where id = @id returning draft_rev",
-            new { id, schema = new Jsonb(v.Raw) }, ct);
+            new { id, schema = new Jsonb(raw) }, ct);
         await audit.Write(who, "form.version_restored", "form", id.ToString(), new { version }, form.WorkspaceId, ct: ct);
         return rev;
     }

@@ -763,30 +763,44 @@ function Grid({ f, v, onChange, disabled }: { f: FieldComponent; v: any[]; onCha
 
 // ---- static content
 
+// The same lists as the server's StaticHtml (Modules/Forms/Model/StaticHtml.cs), which cleans the content when a schema is
+// saved and published; the browser cleans it again before showing it.
 const ALLOWED_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "UL", "OL", "LI", "H1", "H2", "H3", "H4", "SPAN", "DIV", "A", "SMALL", "BLOCKQUOTE", "HR", "TABLE", "THEAD", "TBODY", "TR", "TD", "TH"]);
+/** Dropped with everything in them; any other tag that is not allowed is unwrapped (its cleaned content takes its place). */
+const DROPPED_TAGS = new Set(["SCRIPT", "STYLE", "IFRAME", "FRAME", "FRAMESET", "OBJECT", "EMBED", "APPLET", "TEMPLATE", "SVG", "MATH",
+  "NOSCRIPT", "NOEMBED", "NOFRAMES", "TEXTAREA", "TITLE", "XMP", "PLAINTEXT"]);
+const SAFE_HREF = /^(https?:|mailto:|\/)/i;
 
-/** Keeps a small set of formatting tags and safe links; scripts, styles, events and other attributes are dropped. */
+/**
+ * Keeps a small set of formatting tags and safe links; scripts, styles, events and every other attribute are dropped.
+ * The result is built afresh from the parsed content (never by editing it in place), so a tag that is not allowed is
+ * unwrapped with its content cleaned however deeply it is nested.
+ */
 export function sanitizeHtml(html: string): string {
   if (typeof DOMParser === "undefined") return html.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c]!);
-  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
-  const clean = (node: Element) => {
-    for (const child of Array.from(node.children)) {
-      if (!ALLOWED_TAGS.has(child.tagName)) {
-        if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "SVG", "MATH"].includes(child.tagName)) child.remove();
-        else child.replaceWith(...Array.from(child.childNodes));
-        continue;
+  // an inert document: nothing in it runs or loads
+  const source = new DOMParser().parseFromString(html, "text/html");
+  const out = document.implementation.createHTMLDocument("");
+  const root = out.createElement("div");
+  const copy = (from: Node, to: Node, depth: number) => {
+    for (const child of Array.from(from.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) { to.appendChild(out.createTextNode(child.nodeValue ?? "")); continue; }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue; // comments, processing instructions
+      const tag = (child as Element).tagName.toUpperCase();
+      if (DROPPED_TAGS.has(tag) || depth > 200) continue;
+      if (!ALLOWED_TAGS.has(tag)) { copy(child, to, depth + 1); continue; }
+      const el = out.createElement(tag.toLowerCase());
+      if (tag === "A") {
+        const href = (child as Element).getAttribute("href")?.trim();
+        if (href && SAFE_HREF.test(href)) el.setAttribute("href", href);
+        el.setAttribute("target", "_blank");
+        el.setAttribute("rel", "noopener noreferrer");
       }
-      for (const attr of Array.from(child.attributes)) {
-        const keep = child.tagName === "A" && attr.name === "href" && /^(https?:|mailto:|\/)/i.test(attr.value.trim());
-        if (!keep) child.removeAttribute(attr.name);
-      }
-      if (child.tagName === "A") { child.setAttribute("target", "_blank"); child.setAttribute("rel", "noopener noreferrer"); }
-      clean(child);
+      to.appendChild(el);
+      copy(child, el, depth + 1);
     }
   };
-  const root = doc.body.firstElementChild!;
-  // repeat until stable: unwrapping can expose nested disallowed tags
-  for (let i = 0; i < 5; i++) clean(root);
+  copy(source.body, root, 0);
   return root.innerHTML;
 }
 

@@ -24,6 +24,11 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   check, sensitive + mask, field access by principal, unique, indexed, width), live preview, JSON view,
   versions (draft → publish creates `forms.form_versions`; records keep their version), form settings
   (numbering prefix + Jalali-year reset, title template, drafts, item-level read/edit = SharePoint's "own items").
+  Static HTML («متن ثابت») keeps only an allowlist (a few formatting tags without attributes, links to http(s),
+  mailto or the app's own paths that open in a new tab; scripts, styles and embedded content dropped with their
+  content, any other tag unwrapped): the server cleans it when a schema is created, saved, restored and published
+  and serves older versions cleaned (`Model/StaticHtml.cs`); the browser cleans it again before it shows it
+  (`sanitizeHtml` in `FormRenderer.tsx`, the same lists).
 - **AI:** "generate a form from a Persian description" (LLM → schema JSON constrained by a JSON schema, then
   validated and normalised server-side; suggest validators from field names, e.g. «کد ملی» → nationalCode),
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive
