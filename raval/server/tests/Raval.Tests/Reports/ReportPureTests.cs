@@ -696,6 +696,24 @@ public class ReportPureTests
         Assert.False(Narrative.Verify("آبان با ۲۶۰ درخواست پایین‌ترین ماه بوده است.", rise));
     }
 
+    /// <summary>A number is its label's wherever the label is: in another clause («شیراز، با ۴۵۰ …») or in the next sentence
+    /// («… ۴۵۰ است. این مقدار مربوط به شیراز است.»).</summary>
+    [Fact]
+    public void VerifiedNumbersStayWithTheirLabelAcrossClausesAndSentences()
+    {
+        var branches = BranchFacts();
+        Assert.False(Narrative.Verify("شیراز، با ۴۵۰ درخواست، بیشترین درخواست را دارد.", branches));
+        Assert.True(Narrative.Verify("تهران، با ۴۵۰ درخواست، بیشترین درخواست را دارد.", branches));
+        Assert.False(Narrative.Verify("بیشترین تعداد درخواست ۴۵۰ است. این مقدار مربوط به شیراز است.", branches));
+        Assert.True(Narrative.Verify("بیشترین تعداد درخواست ۴۵۰ است. این مقدار مربوط به تهران است.", branches));
+        Assert.True(Narrative.Verify("تهران در صدر است. بیشترین تعداد درخواست ۴۵۰ است.", branches));
+        // a sentence that states its own numbers lends its labels to no other
+        Assert.True(Narrative.Verify("شیراز با ۴۰ درخواست کمترین را دارد. بیشترین تعداد درخواست ۴۵۰ است.", branches));
+        var rise = MonthlyFacts(i => 100.0 + i * 20);
+        Assert.False(Narrative.Verify("بیشترین مقدار ۲۶۰ بوده است. این مقدار در فروردین ثبت شده است.", rise));
+        Assert.True(Narrative.Verify("بیشترین مقدار ۲۶۰ بوده است. این مقدار در آبان ثبت شده است.", rise));
+    }
+
     /// <summary>A recommendation is advice: a change word there is a goal, but it keeps the insights' numbers, their process,
     /// step or day, and their directions as a narrative does.</summary>
     [Fact]

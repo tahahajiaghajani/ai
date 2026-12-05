@@ -12,8 +12,9 @@ namespace Raval.Modules.Reports;
 /// unit («٪», «برابر», ریال/تومان, ساعت/روز …), fraction words («نیمی», «یک سوم») too — is a number of a fact.</item>
 /// <item>A label (a grouping's value, a time bucket, a compared period, a quoted name) or a measure in a number's clause is
 /// tied to the nearest number there (on a tie, the one before it), and that number is the label's in a fact
-/// (<see cref="Fact.Pairs"/>, or the fact has both when it pairs nothing) or the measure's. A number tied to none, in a
-/// sentence that names labels, is one of theirs, unless a fact without labels has it.</item>
+/// (<see cref="Fact.Pairs"/>, or the fact has both when it pairs nothing) or the measure's. A number no label ties, that
+/// only facts with labels have, is one of the labels of its sentence — or, where its sentence names none, of a sentence
+/// next to it that names labels and states no number («بیشترین ۴۵۰ است. این مقدار از آنِ شیراز است.»).</item>
 /// <item>A word of change — «افزایش», «کاهش», «رشد», «افت», «کم/زیاد/بیشتر شده», «کاسته شده», «بالا رفته», «پایین آمده»,
 /// a comparative with a number or against an earlier time («۸٪ کمتر», «بیشتر از قبل», «کمتر از مهر») — with numbers is the
 /// direction of a fact one of them is of; none turns the change of the facts its clause is about or gives one to a fact
@@ -54,7 +55,7 @@ public static partial class FactCheck
         }
         // the period's numbers belong to nothing
         var bindable = doc.Quantities.Where(q => carriers[q].Any(k => !k.IsScope)).ToList();
-        var tied = new HashSet<Quantity>(); // numbers a label or a measure ties
+        var byLabel = new HashSet<Quantity>(); // numbers a label ties
         // a label (a measure) belongs to the nearest number of its clause, unless another label (measure) is nearer to that number
         static int Gap(Anchor a, Quantity q) => q.Start > a.End ? q.Start - a.End : a.Start - q.End;
         foreach (var clause in doc.Clause.Distinct())
@@ -66,18 +67,31 @@ public static partial class FactCheck
             {
                 var near = numbers.MinBy(q => (Gap(a, q), q.Start));
                 if (inClause.Any(b => b != a && IsLabel(b) == IsLabel(a) && Gap(b, near) < Gap(a, near))) continue;
-                tied.Add(near);
                 if (!carriers[near].Any(k => k.Ties(a.Keys, near)))
                     return $"«{doc.Text(near.Start, near.End)}» از آنِ «{doc.Text(a.Start, a.End)}» نیست.";
+                if (IsLabel(a)) byLabel.Add(near);
             }
         }
-        // a number tied to none, in a sentence that names labels, is one of theirs, unless a fact without labels has it
-        foreach (var q in bindable.Where(q => !tied.Contains(q)))
+        // a number no label ties, that only facts with labels have, is one of the labels of its sentence — or, where its
+        // sentence names none, of a sentence next to it that names labels and states no number of its own
+        var sentences = doc.Sentence.Distinct().ToList();
+        HashSet<string> Named(int s) =>
+            anchors.Where(a => doc.Sentence[a.Start] == s && IsLabel(a)).SelectMany(a => a.Keys).Where(labels.Contains).ToHashSet(StringComparer.Ordinal);
+        var stating = bindable.Select(q => doc.Sentence[q.Start]).ToHashSet();
+        foreach (var q in bindable.Where(q => !byLabel.Contains(q)))
         {
-            var named = anchors.Where(a => doc.Sentence[a.Start] == doc.Sentence[q.Start] && IsLabel(a)).SelectMany(a => a.Keys).Where(labels.Contains)
-                .ToHashSet(StringComparer.Ordinal);
-            if (named.Count > 0 && carriers[q].All(k => k.Labels.Count > 0) && !carriers[q].Any(k => k.Names(named, q)))
-                return $"«{doc.Text(q.Start, q.End)}» از آنِ برچسب‌های جمله‌اش نیست.";
+            if (!carriers[q].All(k => k.Labels.Count > 0)) continue;
+            var at = sentences.IndexOf(doc.Sentence[q.Start]);
+            var named = Named(sentences[at]);
+            if (named.Count > 0)
+            {
+                if (!carriers[q].Any(k => k.Names(named, q))) return $"«{doc.Text(q.Start, q.End)}» از آنِ برچسب‌های جمله‌اش نیست.";
+                continue;
+            }
+            foreach (var next in new[] { at - 1, at + 1 })
+                if (next >= 0 && next < sentences.Count && !stating.Contains(sentences[next])) named.UnionWith(Named(sentences[next]));
+            if (named.Count > 0 && !carriers[q].Any(k => k.Names(named, q)))
+                return $"«{doc.Text(q.Start, q.End)}» از آنِ برچسب‌های جمله‌های کنارش نیست.";
         }
         // directions, clause by clause: a word of change speaks to the facts' changes, one of level («بالا», «بیشترین») to the
         // levels they give
