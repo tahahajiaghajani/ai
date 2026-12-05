@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
 using Raval.Tests.Infrastructure;
 using static Raval.Tests.Documents.DocsApi;
 
@@ -342,6 +343,135 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         // moving the secret document out of the folder gives it the library's permissions again
         await admin.PostJson($"/api/documents/{secret}/move", new { folderId = (Guid?)null });
         Assert.Equal(200, (int)(await reader.GetAsync($"/api/documents/{secret}")).StatusCode);
+    }
+
+    private async Task<long> Audited(string action, Guid document, Guid actor)
+    {
+        await using var c = await app.Database.Db.OpenAsync();
+        return await c.ExecuteScalarAsync<long>("select count(*) from core.audit_log where action = @action and object_id = @id and actor_id = @actor",
+            new { action, id = document.ToString(), actor });
+    }
+
+    /// <summary>
+    /// Reading a document's extracted text (what the page shows for Office files and to readers without «خروجی و چاپ»)
+    /// is audited like showing its file: once per person, version and ten minutes, so a page's reloads and the PDF
+    /// viewer's requests are one read, not a row each.
+    /// </summary>
+    [DbFact]
+    public async Task ReadingADocumentIsAuditedOncePerPersonVersionAndTenMinutes()
+    {
+        var (admin, ws) = await Setup("viewed");
+        var lib = await Library(admin, ws, "rules");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (viewerId, viewer) = await Person("viewed_viewer");
+        var (readerId, reader) = await Person("viewed_reader");
+        var (outsiderId, outsider) = await Person("viewed_outsider");
+        await Grant(admin, libSec, viewerId, ViewOnly);
+        await Grant(admin, libSec, readerId, Read);
+        var doc = await UploadId(admin, lib, "بخشنامه.txt", "متن کامل بخشنامهٔ افتتاح حساب برای کارکنان شعب");
+        await WaitJobs(app);
+
+        Assert.Equal(200, (int)(await viewer.GetAsync($"/api/documents/{doc}/content")).StatusCode);
+        Assert.Equal(1, await Audited("documents.viewed", doc, viewerId));
+        await using (var c = await app.Database.Db.OpenAsync())
+        {
+            var details = JsonNode.Parse(await c.ExecuteScalarAsync<string>(
+                "select details::text from core.audit_log where action = 'documents.viewed' and object_id = @id", new { id = doc.ToString() }) ?? "null")!;
+            Assert.Equal(await CurrentVersion(admin, doc), details["versionId"].G());
+            Assert.Equal("1.0", details["version"].S());
+        }
+        // reloads within ten minutes are the same read
+        await viewer.GetAsync($"/api/documents/{doc}/content");
+        await viewer.GetAsync($"/api/documents/{doc}/content");
+        Assert.Equal(1, await Audited("documents.viewed", doc, viewerId));
+        // another person's read is theirs; a refused one records nothing
+        await reader.GetAsync($"/api/documents/{doc}/content");
+        Assert.Equal(1, await Audited("documents.viewed", doc, readerId));
+        Assert.Equal(404, (int)(await outsider.GetAsync($"/api/documents/{doc}/content")).StatusCode);
+        Assert.Equal(0, await Audited("documents.viewed", doc, outsiderId));
+
+        // a new version is another read
+        Assert.True((await NewVersion(admin, doc, "بخشنامه.txt", TestFiles.Utf8("متن اصلاح‌شدهٔ بخشنامهٔ افتتاح حساب"))).IsSuccessStatusCode);
+        await WaitJobs(app);
+        await viewer.GetAsync($"/api/documents/{doc}/content");
+        Assert.Equal(2, await Audited("documents.viewed", doc, viewerId));
+        // and so is the same read ten minutes later
+        await using (var c = await app.Database.Db.OpenAsync())
+            await c.ExecuteAsync("update core.audit_log set at = at - interval '11 minutes' where action = 'documents.viewed' and actor_id = @viewerId", new { viewerId });
+        await viewer.GetAsync($"/api/documents/{doc}/content");
+        Assert.Equal(3, await Audited("documents.viewed", doc, viewerId));
+
+        // the text file shown as text: one row for the page's reloads too
+        await reader.GetAsync($"/api/documents/{doc}/preview");
+        await reader.GetAsync($"/api/documents/{doc}/preview");
+        Assert.Equal(1, await Audited("documents.previewed", doc, readerId));
+    }
+
+    /// <summary>
+    /// A document's activity — who read it, took its file, changed it or its permissions, and when — is shown to those
+    /// who may audit it: «مشاهدهٔ ممیزی مورد» on the document (full control, or a level that has it) or the audit log's
+    /// readers who can see the document. Changed columns are named, never their values.
+    /// </summary>
+    [DbFact]
+    public async Task TheActivityOfADocumentIsForThoseWhoMayAuditIt()
+    {
+        var (admin, ws) = await Setup("act");
+        var lib = await Library(admin, ws, "contracts", new { columns = new object[] { new { key = "party", label = "طرف قرارداد", type = "text" } } });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("act_reader");
+        var (ownerId, owner) = await Person("act_owner");
+        var (checkerId, checker) = await Person("act_checker");
+        var (auditorId, auditor) = await Person("act_auditor");
+        var (_, outsider) = await Person("act_outsider");
+        await Grant(admin, libSec, readerId, Read);
+        await Grant(admin, libSec, ownerId, Full);
+        var level = (await admin.PostJson("/api/permission-levels", new { code = "act_audit", name = "ممیزی اسناد (آزمون)", permissions = new[] { "browse", "view", "audit" } }))["id"].G();
+        await Grant(admin, libSec, checkerId, level);
+        await Grant(admin, libSec, auditorId, Read);
+        await using (var c = await app.Database.Db.OpenAsync())
+            await c.ExecuteAsync("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @root, 'user', @auditorId, @lvl)",
+                new { root = Raval.Core.Access.WellKnown.SystemSecurable, auditorId, lvl = Raval.Core.Access.BuiltinLevels.Auditor.Id });
+        app.Services.GetRequiredService<Raval.Core.Access.AccessService>().InvalidatePrincipals();
+
+        var doc = (await Upload(admin, lib, "قرارداد پشتیبانی.txt", TestFiles.Utf8("قرارداد پشتیبانی سامانهٔ بانکداری متمرکز"),
+            fields: new() { ["metadata"] = """{"party":"شرکت البرز"}""" }))["documentId"].G();
+        await WaitJobs(app);
+        await reader.GetAsync($"/api/documents/{doc}/content");
+        Assert.Equal(200, (int)(await reader.GetAsync($"/api/documents/{doc}/download")).StatusCode);
+        await admin.PutJson($"/api/documents/{doc}", new { metadata = new { party = "شرکت دماوند" } });
+        var docSec = (await admin.PostJson($"/api/documents/{doc}/securable", new { }))["securableId"].G();
+        var (otherId, _) = await Person("act_other");
+        await Grant(admin, docSec, otherId, Read);
+
+        // readers do not see who else read it; others do not learn it exists
+        Assert.Equal(403, (int)(await reader.GetAsync($"/api/documents/{doc}/activity")).StatusCode);
+        Assert.Equal(404, (int)(await outsider.GetAsync($"/api/documents/{doc}/activity")).StatusCode);
+        Assert.DoesNotContain("audit", (await reader.GetJson($"/api/documents/{doc}"))["permissions"]!.AsArray().Select(p => p.S()));
+        Assert.Contains("audit", (await owner.GetJson($"/api/documents/{doc}"))["permissions"]!.AsArray().Select(p => p.S()));
+
+        var activity = await owner.GetJson($"/api/documents/{doc}/activity");
+        var items = activity["items"]!.AsArray();
+        var actions = items.Select(i => i!["action"].S()).ToList();
+        foreach (var a in new[] { "documents.uploaded", "documents.viewed", "documents.downloaded", "documents.updated", "documents.securable", "permissions.granted" })
+            Assert.Contains(a, actions);
+        Assert.Equal(readerId, items.Single(i => i!["action"].S() == "documents.viewed")!["actorId"].G());
+        Assert.Equal("1.0", items.Single(i => i!["action"].S() == "documents.downloaded")!["version"].S());
+        Assert.Equal(["طرف قرارداد"], items.Single(i => i!["action"].S() == "documents.updated")!["changed"]!.AsArray().Select(x => x.S()));
+        // newest first; no values, addresses or browsers
+        Assert.Equal(items.Select(i => i!["at"]!.GetValue<DateTime>()).OrderByDescending(x => x), items.Select(i => i!["at"]!.GetValue<DateTime>()));
+        var json = activity.ToJsonString(Web);
+        Assert.DoesNotContain("شرکت البرز", json);
+        Assert.DoesNotContain("شرکت دماوند", json);
+        Assert.DoesNotContain("userAgent", json);
+        Assert.DoesNotContain("\"ip\"", json);
+
+        // a level with «مشاهدهٔ ممیزی مورد», and the audit log's readers who see the document
+        Assert.Equal(actions.Count, (await checker.GetJson($"/api/documents/{doc}/activity"))["items"]!.AsArray().Count);
+        Assert.Equal(actions.Count, (await auditor.GetJson($"/api/documents/{doc}/activity"))["items"]!.AsArray().Count);
+        // pages
+        var page = await owner.GetJson($"/api/documents/{doc}/activity?page=2&pageSize=2");
+        Assert.Equal(actions.Count, page["total"]!.GetValue<long>());
+        Assert.Equal(items.Skip(2).Take(2).Select(i => i!["id"]!.GetValue<long>()), page["items"]!.AsArray().Select(i => i!["id"]!.GetValue<long>()));
     }
 }
 

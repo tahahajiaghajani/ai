@@ -310,9 +310,10 @@ internal static class DocumentEndpoints
 
         // inline view in the browser: PDF, images and text (other types: GET content for the extracted text). The browser
         // can save and print an original file it shows, so PDF and images need «خروجی و چاپ» like a download (text is
-        // what «content» shows anyway); every view of a file is audited (once, not per range request of the PDF viewer).
+        // what «content» shows anyway); a view of a file is audited once per person, version and ten minutes (not per
+        // range request of the PDF viewer, nor per reload of the page).
         g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
-            BlobStore blobs, AuditService audit, CancellationToken ct) =>
+            BlobStore blobs, DocumentActivity activity, CancellationToken ct) =>
         {
             var (d, lib, v) = await documents.OpenVersion(who, id, versionId, ct);
             var blob = await blobs.Get(v.BlobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
@@ -325,7 +326,7 @@ internal static class DocumentEndpoints
                 await docAccess.Demand(who, d, lib, Perm.ExportData, ct, "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد؛ متن استخراج‌شده را ببینید.");
             var range = http.Request.Headers.Range.ToString();
             if (range.Length == 0 || range.StartsWith("bytes=0-", StringComparison.OrdinalIgnoreCase))
-                await audit.Write(who, "documents.previewed", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
+                await activity.Read(who, DocumentActivity.Previewed, d, lib, v, new JsonObject { ["blob"] = blob.Id.ToString() }, ct);
             var h = http.Response.Headers;
             h.XFrameOptions = "SAMEORIGIN";
             h.CacheControl = "private, no-store";
@@ -357,12 +358,23 @@ internal static class DocumentEndpoints
             return Results.File(blobs.Open(blob), BlobStore.Mime(Path.GetExtension(v.FileName ?? blob.FileName).ToLowerInvariant()), d.Name, enableRangeProcessing: true);
         });
 
-        // extracted text by chunk (headings and pages) for formats the browser cannot show
-        g.MapGet("/{id:guid}/content", async (Guid id, Guid? versionId, UserContext who, DocumentService documents, Db db, CancellationToken ct) =>
+        // extracted text by chunk (headings and pages) for formats the browser cannot show, and for readers without
+        // «خروجی و چاپ»: the whole document's text, so a read is audited like a view of its file (once per person,
+        // version and ten minutes)
+        g.MapGet("/{id:guid}/content", async (Guid id, Guid? versionId, UserContext who, DocumentService documents, DocumentActivity activity, Db db, CancellationToken ct) =>
         {
-            var (_, _, v) = await documents.OpenVersion(who, id, versionId, ct);
+            var (d, lib, v) = await documents.OpenVersion(who, id, versionId, ct);
             var chunks = await db.Rows("select ord, heading, page, page_end, content from docs.chunks where version_id = @vid order by ord limit 2000", new { vid = v.Id }, ct);
+            if (chunks.Count > 0) await activity.Read(who, DocumentActivity.Viewed, d, lib, v, ct: ct);
             return Results.Ok(new { versionId = v.Id, v.Label, v.IndexStatus, v.IndexError, v.Pages, chunks });
+        });
+
+        // who read the document, took its file, changed it or its permissions, had the AI answer from it: for holders of
+        // «مشاهدهٔ ممیزی مورد» on it and of «مشاهدهٔ رویدادنگار» (a document they cannot see is not found)
+        g.MapGet("/{id:guid}/activity", async (Guid id, int? page, int? pageSize, UserContext who, DocumentService documents, DocumentActivity activity, CancellationToken ct) =>
+        {
+            var (d, lib, _) = await documents.LoadVisible(who, id, ct);
+            return Results.Ok(await activity.List(who, d, lib, new PageQuery(page ?? 1, pageSize ?? 50), ct));
         });
 
         g.MapPost("/{id:guid}/securable", async (Guid id, UserContext who, DocumentService documents, CancellationToken ct) =>

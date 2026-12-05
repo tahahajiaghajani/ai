@@ -690,7 +690,11 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای ساخت خلاصه دسترسی «ویرایش» لازم است.");
-        await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId, force = true }, new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: "docs.summarize:" + documentId), ct: ct);
+        await db.Tx(async (_, tx) =>
+        {
+            await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId, force = true }, new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: "docs.summarize:" + documentId), tx, ct);
+            await audit.Write(who, "documents.summary_requested", "document", documentId.ToString(), new { doc.Name, version = doc.VersionLabel }, lib.WorkspaceId, tx, ct);
+        }, ct);
     }
 
     // ------------------------------------------------------------------------------------------ metadata validation

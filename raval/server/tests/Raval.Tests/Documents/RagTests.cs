@@ -167,6 +167,34 @@ public class RagTests(TestApp app) : IClassFixture<TestApp>
         app.Ai.Responder = null;
     }
 
+    /// <summary>
+    /// The documents whose passages the model was given for an answer show it in their activity (who asked, which
+    /// version), once per person and ten minutes; passages shown as search results without a model are no AI use.
+    /// </summary>
+    [DbFact]
+    public async Task TheDocumentsAnAnswerWasWrittenFromShowItInTheirActivity()
+    {
+        var (admin, ws, lib, libSec) = await Setup("used");
+        var loan = await UploadId(admin, lib, "وام.txt", Loan);
+        var (readerId, reader) = await Reader(admin, libSec, "used_reader");
+        await WaitJobs(app);
+        app.Ai.Responder = req => req.JsonSchema is not null ? "{}" : "سقف تسهیلات ازدواج سیصد میلیون ریال است [1].";
+        try
+        {
+            Assert.Equal("ai", Final(await Sse(reader, "/api/rag/ask", new { question = "سقف تسهیلات ازدواج چقدر است؟", workspaceId = ws }))["mode"].S());
+            Final(await Sse(reader, "/api/rag/ask", new { question = "بازپرداخت تسهیلات ازدواج چند قسط است؟", documentId = loan }));
+        }
+        finally { app.Ai.Responder = null; }
+        app.Ai.Available = false;
+        try { Assert.Equal("search", Final(await Sse(admin, "/api/rag/ask", new { question = "سقف تسهیلات ازدواج چقدر است؟", workspaceId = ws }))["mode"].S()); }
+        finally { app.Ai.Available = true; }
+
+        var used = (await admin.GetJson($"/api/documents/{loan}/activity"))["items"]!.AsArray().Where(i => i!["action"].S() == "documents.ai_used").ToList();
+        var row = Assert.Single(used)!;
+        Assert.Equal(readerId, row["actorId"].G());
+        Assert.Equal((await admin.GetJson($"/api/documents/{loan}"))["versionLabel"].S(), row["version"].S());
+    }
+
     private async Task<Guid> UserIdOf(string username)
     {
         await using var c = await app.Database.Db.OpenAsync();

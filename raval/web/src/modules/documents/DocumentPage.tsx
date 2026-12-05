@@ -1,5 +1,5 @@
-// A document: preview (PDF/image/text in the browser, extracted text otherwise), metadata, versions, summary and
-// «پرسش از این سند», with check-out, approval and permissions.
+// A document: preview (PDF/image/text in the browser, extracted text otherwise), metadata, versions, summary,
+// «پرسش از این سند» and its activity, with check-out, approval and permissions.
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Descriptions, Divider, Dropdown, Empty, Form, Input, Popconfirm, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import type { MenuProps } from "antd";
@@ -13,6 +13,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
+import { ActivityTab } from "./Activity";
 import { CheckoutTag, IndexTag, StatusTag } from "./bits";
 import { DocChat, useRagStatus } from "./DocChat";
 import { MetadataEditor } from "./MetadataEditor";
@@ -224,7 +225,7 @@ export function DocumentPage() {
   const [sp] = useSearchParams();
   const nav = useNavigate();
   const qc = useQueryClient();
-  const { me } = useAuth();
+  const { me, can: canGlobal } = useAuth();
   const [tab, setTab] = useState("preview");
   const [previewVersion, setPreviewVersion] = useState<string | undefined>();
   const [dialog, setDialog] = useState<"version" | "checkin" | null>(null);
@@ -327,6 +328,7 @@ export function DocumentPage() {
         ...(can(p, "versions") ? [{ key: "versions", label: "نسخه‌ها", children: <VersionsTab doc={d} onChanged={refresh} onPreview={(v: string) => { setPreviewVersion(v); setTab("preview"); }} /> }] : []),
         { key: "summary", label: "خلاصه", children: <SummaryTab doc={d} onChanged={refresh} /> },
         { key: "ask", label: "پرسش از این سند", children: <AskTab doc={d} /> },
+        ...(can(p, "audit") || canGlobal("audit_log") ? [{ key: "activity", label: "فعالیت", children: <ActivityTab documentId={d.id} /> }] : []),
       ]} />
       {dialog && <VersionDialog doc={d} mode={dialog} minor={settings.versioning === "major_minor"} open onClose={() => setDialog(null)} onDone={refresh} />}
       {perm && <PermissionsPanel securableId={perm} open onClose={() => { setPerm(null); refresh(); }} title={`دسترسی‌های «${d.title || d.name}»`} />}

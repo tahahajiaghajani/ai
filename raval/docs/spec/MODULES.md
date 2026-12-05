@@ -170,6 +170,12 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   Upload (single/multi/zip), preview (PDF in browser, text, images),
   download (audited; `ExportData`). Document files are served only by the documents endpoints (`/preview`,
   `/download`, which apply the document's own access and audit), never through `/api/files`.
+  Every access is audited: a download each time; a read — the file shown (`/preview`, `documents.previewed`), the
+  extracted text (`/content`, `documents.viewed`), a model given its passages for an answer (`documents.ai_used`) —
+  once per person, version and ten minutes (`DocumentActivity`); changes and permission changes with the change. The
+  document's **activity** («فعالیت», `GET /api/documents/{id}/activity`, newest first, paged) lists them for holders of
+  «مشاهدهٔ ممیزی مورد» (`ViewAudit`) on the document and of «مشاهدهٔ رویدادنگار» who see it: who, when, what, which
+  version, the comment given and the names of the columns a change touched — never their values, addresses or browsers.
 - **Ingestion (lane `ingest`, job per document version):** text extraction — PDF (PdfPig; Persian RTL word order
   fixed per line), DOCX/XLSX/PPTX (OpenXml), TXT/MD/CSV/HTML, images (OCR is a later step, mark `skipped`);
   Persian normalisation for indexing only (display keeps the original; `DocText.IndexNormalize` ↔ `docs.index_text`:

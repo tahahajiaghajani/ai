@@ -124,6 +124,18 @@ export interface DocDetail extends DocItem {
   previewRestricted?: boolean;
 }
 
+/** A row of a document's activity (GET /documents/{id}/activity): the parts a change touched, never their values. */
+export interface ActivityRow {
+  id: number;
+  at: string;
+  actorId?: string | null;
+  actorName?: string | null;
+  action: string;
+  version?: string | null;
+  comment?: string | null;
+  changed?: string[] | null;
+}
+
 export interface VersionRow extends VersionInfo {
   major: number;
   minor: number;
