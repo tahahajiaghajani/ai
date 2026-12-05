@@ -89,6 +89,11 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
 
     private async Task<int> Version(Guid record) => await app.Database.Db.Scalar<int>("select version from forms.records where id = @record", new { record });
 
+    private async Task<Guid> JobOf(Guid bulk) => await app.Database.Db.Scalar<Guid>("select job_id from forms.bulk_ops where id = @bulk", new { bulk });
+
+    /// <summary>What forms.bulk.sweep does every minute: operations whose job ended without finishing them are finished.</summary>
+    private Task<int> Sweep() => app.WithScope(sp => sp.GetRequiredService<BulkOps>().FinishStopped(sp.GetRequiredService<Notifier>()));
+
     /// <summary>The watchers' debounced notifications as forms.watch.digest sends them, once everything is quiet.</summary>
     private Task<DigestResult> Digest() =>
         app.WithScope(sp => sp.GetRequiredService<Collaboration>().SendDue(sp.GetRequiredService<Notifier>(), DateTime.UtcNow.AddHours(1)));
@@ -411,6 +416,70 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
     }
 
     // ------------------------------------------------------------------------------------------ operations that stop
+
+    [DbFact]
+    public async Task AnOperationWhoseJobStopsIsFinishedAsStopped()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkstop");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یکم", amount = 100, branch = "A" });
+        (await w.Manager.PostAsync($"/api/forms/{form}/records/{r1.Id}/watch", null)).EnsureSuccessStatusCode();
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = @id", new { id = r1.Id });
+        var bulk = Id(await Start(w.Clerk, form, new { action = "set", records = FirstThenMissing(r1.Id), set = Set(("note", "گروهی")) }));
+        Assert.Equal(1, await RunBulk(runs: 1));
+        Assert.Equal("گروهی", Str((await Data(r1.Id))["note"]));                         // r1 changed in the first run
+
+        // the queue's operator cancels the job between two runs (Admin → صف → لغو): it never runs again
+        (await w.Admin.PostAsync($"/api/admin/queue/jobs/{await JobOf(bulk)}/cancel", null)).EnsureSuccessStatusCode();
+        Assert.Equal(0, await RunBulk());
+        Assert.Equal(1, await Sweep());
+        Assert.Equal(0, await Sweep());                                                  // once
+
+        var summary = await Summary(w.Clerk, form, bulk);
+        Assert.Equal("failed", Str(summary["status"]));
+        Assert.Equal(BulkOps.Stalled, Str(summary["error"]));
+        Assert.NotNull(summary["finishedAt"]);
+        Assert.Equal(Int(summary["total"]), Int(summary["processed"]));
+        Assert.Equal((1, BulkOps.Batch + 10 - Int(summary["failed"])), (Int(summary["succeeded"]), Int(summary["skipped"])));
+        // the rest are reported as not done, none left «در انتظار»
+        Assert.Empty(await Items(w.Clerk, form, bulk, "pending"));
+        var skipped = await Items(w.Clerk, form, bulk, "skipped");
+        Assert.Equal(Int(summary["skipped"]), skipped.Count);
+        Assert.All(skipped, s => Assert.Equal(BulkOps.StalledItem, Str(s["message"])));
+        // the stop is audited, the person who started it is told, the watcher of r1 hears of its change once
+        Assert.Equal(1, await Audited("records.bulk_failed", bulk));
+        var told = Assert.Single(await BulkNotes(w.ClerkId, bulk));
+        Assert.Contains("متوقف شد", told.Title);
+        Assert.Contains(BulkOps.Stalled, told.Body);
+        await Digest();
+        var note = Assert.Single(await WatchNotes(w.ManagerId, form));
+        Assert.Contains("«یادداشت»", note.Body);
+        // kept as long as every finished operation, then removed with its report
+        await app.Database.Db.Exec("update forms.bulk_ops set finished_at = now() - interval '31 days' where id = @bulk", new { bulk });
+        await app.WithScope(sp => sp.GetRequiredService<BulkCleanupJob>().Handle(new JobContext
+        {
+            Id = Guid.NewGuid(), Kind = BulkCleanupJob.KindName, Lane = Lanes.System, Payload = [], Attempt = 1, MaxAttempts = 1, Services = sp,
+        }, default));
+        Assert.Equal(0, await app.Count("select count(*) from forms.bulk_items where bulk_id = @bulk", new { bulk }));
+
+        // a job whose attempts ran out (dead): the same; a cancellation the person asked for stays theirs, without a notice
+        var r2 = await Rec(w.Clerk, form, new { customer = "دوم", amount = 200, branch = "A" });
+        var dead = Id(await Start(w.Clerk, form, new { action = "set", records = FirstThenMissing(r2.Id), set = Set(("note", "دوباره")) }));
+        await RunBulk(runs: 1);
+        await app.Database.Db.Exec("update core.jobs set status = 'dead', finished_at = now(), last_error = 'boom' where id = @job", new { job = await JobOf(dead) });
+        var asked = Id(await Start(w.Clerk, form, new { action = "unwatch", records = FirstThenMissing(r2.Id) }));
+        await app.Database.Db.Exec("update forms.bulk_ops set cancel_requested = true where id = @asked", new { asked });
+        await app.Database.Db.Exec("update core.jobs set status = 'failed', finished_at = now(), last_error = 'لغو شد.' where id = @job", new { job = await JobOf(asked) });
+        Assert.Equal(2, await Sweep());
+        var stopped = await Summary(w.Clerk, form, dead);
+        Assert.Equal(("failed", BulkOps.Stalled), (Str(stopped["status"]), Str(stopped["error"])));
+        Assert.Single(await BulkNotes(w.ClerkId, dead));
+        var cancelled = await Summary(w.Clerk, form, asked);
+        Assert.Equal("cancelled", Str(cancelled["status"]));
+        Assert.All(await Items(w.Clerk, form, asked, "skipped"), s => Assert.Equal(BulkOps.CancelledItem, Str(s["message"])));
+        Assert.Equal(1, await Audited("records.bulk_cancelled", asked));
+        Assert.Empty(await BulkNotes(w.ClerkId, asked));
+    }
 
     [DbFact]
     public async Task WhenThePersonIsDisabledMidwayTheWatchersOfTheChangedRecordsAreStillTold()

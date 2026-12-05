@@ -153,6 +153,9 @@ several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests
 - **Progress, cancel, report:** only the person who started an operation sees it (`GET …/bulk`, `…/bulk/{bid}`,
   `…/bulk/{bid}/items?status=`) and can cancel it (`POST …/bulk/{bid}/cancel`): the job stops before its next record and
   the rest are reported as not done. The report names (number, title, link) only the records the person can read now.
+  An operation whose job ends without finishing it (the queue's operator cancels or stops the job, its attempts run out)
+  is finished as stopped within a minute (`forms.bulk.sweep`, engine lane): the rest are reported as not done, the stop
+  is audited and notified like any end; a job given back to the queue before that carries the operation on.
   Finished operations are kept 30 days (`forms.bulk.cleanup`, daily).
 - **Notifications:** watchers hear of the operation once — one notification per watcher for all its records they can
   read now, with the debounced per-record notification of each of those changes taken out (§D) — telling the labels of

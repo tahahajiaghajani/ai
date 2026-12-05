@@ -19,6 +19,8 @@ public static class BulkEndpoints
     {
         services.AddSingleton<BulkOps>();
         services.AddJobHandler<BulkJob>();
+        services.AddJobHandler<BulkSweepJob>();
+        services.AddRecurringJob(BulkSweepJob.KindName, Lanes.Engine, TimeSpan.FromMinutes(1));
         services.AddJobHandler<BulkCleanupJob>();
         services.AddDailyJob(BulkCleanupJob.KindName, Lanes.System, _ => Task.FromResult<string?>("03:50"));
     }

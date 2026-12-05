@@ -79,6 +79,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     public const string PersonGone = "حساب کسی که این عملیات را آغاز کرد دیگر فعال نیست؛ بقیهٔ رکوردها تغییر نکردند.";
     public const string FormGone = "فرم حذف شده است؛ بقیهٔ رکوردها تغییر نکردند.";
     public const string Stalled = "کار گروهی متوقف شد؛ رکوردهای باقی‌مانده تغییر نکردند.";
+    public const string StalledItem = "کار گروهی پیش از رسیدن به این رکورد متوقف شد؛ این رکورد تغییر نکرد.";
 
     private static string Fa(long n) => PersianText.ToPersianDigits(n.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture)).Replace(",", "٬");
 
@@ -507,14 +508,21 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         for (var n = 0; n < Batch && (n == 0 || watch.Elapsed < StepTime); n++)
         {
             ct.ThrowIfCancellationRequested();
-            if (await db.Scalar<bool>("select cancel_requested from forms.bulk_ops where id = @bulkId", new { bulkId }, ct))
+            var state = (await db.Query<(string Status, bool CancelRequested)>("select status, cancel_requested from forms.bulk_ops where id = @bulkId",
+                new { bulkId }, ct)).FirstOrDefault();
+            // finished meanwhile (by the sweep of stopped operations, when its job was taken for stopped): not one more record
+            if (state.Status is not ("queued" or "running")) return false;
+            if (state.CancelRequested)
             {
                 await Finish(who, form, op, "cancelled", CancelledItem, null, notifier, ct);
                 return false;
             }
+            // the next record still pending — checked again on the row itself, so one a finish settled meanwhile (skipped) is
+            // never taken up
             var item = await db.One<ItemRow>("""
                 update forms.bulk_items set status = 'running', at = now()
-                where bulk_id = @bulkId and seq = (select seq from forms.bulk_items where bulk_id = @bulkId and status = 'pending' order by seq limit 1)
+                where bulk_id = @bulkId and status = 'pending'
+                  and seq = (select seq from forms.bulk_items where bulk_id = @bulkId and status = 'pending' order by seq limit 1)
                 returning seq, record_id, expected, status
                 """, new { bulkId }, ct);
             if (item is null)
@@ -624,24 +632,31 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     /// Ends an operation, once (whoever moves it out of queued/running): the records left are reported as not done, the
     /// outcome is audited by <paramref name="who"/> (the system when it ends without the person), the watchers get their one
     /// notification each — whoever ends it — and the person who started it, unless they cancelled it themselves or are
-    /// no longer active, one with the outcome and the way to the report.
+    /// no longer active, one with the outcome and the way to the report. With <paramref name="stoppedJob"/> (the state of
+    /// its job, for the audit) it ends the operation only while that job is still stopped: a job the queue's operator gave
+    /// back meanwhile («تلاش دوباره») carries the operation on instead. Returns whether it ended it.
     /// </summary>
-    private async Task Finish(UserContext who, FormRow? form, BulkRow op, string status, string? reason, string? error, Notifier notifier, CancellationToken ct)
+    private async Task<bool> Finish(UserContext who, FormRow? form, BulkRow op, string status, string? reason, string? error, Notifier notifier,
+        CancellationToken ct, string? stoppedJob = null)
     {
         var finished = await db.Tx(async (c, tx) =>
         {
             var won = await c.ExecuteScalarAsync<bool?>(tx.Cmd("""
-                update forms.bulk_ops set status = @status, error = @error, finished_at = now(), started_at = coalesce(started_at, now())
-                where id = @id and status in ('queued', 'running') returning true
-                """, new { id = op.Id, status, error }, ct));
+                update forms.bulk_ops o set status = @status, error = @error, finished_at = now(), started_at = coalesce(started_at, now())
+                where o.id = @id and o.status in ('queued', 'running')
+                  and (not @stopped or not exists (select 1 from core.jobs j where j.id = o.job_id and j.status in ('queued', 'running')))
+                returning true
+                """, new { id = op.Id, status, error, stopped = stoppedJob is not null }, ct));
             if (won != true) return false;
-            await Settle(op.Id, ["running"], "failed", Unknown, ct);
+            // the records still waiting first, then the one being changed: a run that takes up a record meanwhile finds it
+            // settled (Step checks the row it takes), and one it took before is of unknown outcome
             await Settle(op.Id, ["pending"], "skipped", reason ?? CancelledItem, ct);
+            await Settle(op.Id, ["running"], "failed", Unknown, ct);
             var o = await c.QueryFirstAsync<BulkRow>(tx.Cmd($"select {OpCols} where o.id = @id", new { id = op.Id }, ct));
             var auditAction = status switch { "done" => "records.bulk_finished", "cancelled" => "records.bulk_cancelled", _ => "records.bulk_failed" };
             await audit.Write(who, auditAction, "form", op.FormId.ToString(), new
             {
-                form = form?.Key, bulk = op.Id, action = op.Action, o.Total, o.Succeeded, o.Unchanged, o.Failed, o.Skipped, error,
+                form = form?.Key, bulk = op.Id, action = op.Action, o.Total, o.Succeeded, o.Unchanged, o.Failed, o.Skipped, error, job = stoppedJob,
             }, form?.WorkspaceId, tx, ct);
             if (form is null) return true;
             // whoever ends it — its job, the person cancelling it, the system when their account was disabled meanwhile — the
@@ -665,6 +680,40 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         if (finished)
             try { await notifier.Flush(); }
             catch (Exception e) { log.LogDebug(e, "bulk: live push failed"); }
+        return finished;
+    }
+
+    /// <summary>
+    /// Finishes the operations whose job ended without finishing them — the queue's operator cancelled it (Admin → صف →
+    /// لغو) or stopped it while it ran, its attempts ran out, it failed or it is gone — as stopped (cancelled when the
+    /// person had asked for that): the records left are reported as not done, the stop is audited (with the job's state),
+    /// the watchers hear of what was changed and the person who started it is told. Until then the operation is under way;
+    /// a job given back to the queue before this runs carries it on. Run every minute by <see cref="BulkSweepJob"/>; returns
+    /// how many it finished.
+    /// </summary>
+    public async Task<int> FinishStopped(Notifier notifier, CancellationToken ct = default)
+    {
+        var stopped = (await db.Query<BulkRow>($"""
+            select {OpCols} where o.status in ('queued', 'running') and (j.id is null or j.status not in ('queued', 'running'))
+            order by o.created_at limit 100
+            """, ct: ct)).ToList();
+        var n = 0;
+        foreach (var op in stopped)
+        {
+            var form = await forms.Get(op.FormId, ct);
+            var (status, reason, error) = form is null ? ("failed", FormGone, FormGone)
+                : op.CancelRequested ? ("cancelled", CancelledItem, (string?)null)
+                : ("failed", StalledItem, Stalled);
+            try
+            {
+                if (await Finish(UserContext.System(), form, op, status, reason, error, notifier, ct, op.JobStatus ?? "missing")) n++;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                log.LogWarning(e, "bulk {Bulk}: could not finish the stopped operation", op.Id);
+            }
+        }
+        return n;
     }
 
     /// <summary>«۴۸ رکورد انجام شد، ۲ ناموفق.»</summary>
@@ -695,6 +744,18 @@ public sealed class BulkJob(BulkOps bulk, Notifier notifier, ILogger<BulkJob> lo
         catch (Exception e) { log.LogDebug(e, "bulk: live push failed"); }
         return more ? JobOutcome.Continue(TimeSpan.Zero) : JobOutcome.Done();
     }
+}
+
+/// <summary>«forms.bulk.sweep» (every minute, lane engine): operations whose job ended without finishing them are finished as
+/// stopped (<see cref="BulkOps.FinishStopped"/>).</summary>
+public sealed class BulkSweepJob(BulkOps bulk, Notifier notifier) : IJobHandler
+{
+    public const string KindName = "forms.bulk.sweep";
+    public string Kind => KindName;
+    public string Lane => Lanes.Engine;
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct) =>
+        JobOutcome.Done(new JsonObject { ["finished"] = await bulk.FinishStopped(notifier, ct) });
 }
 
 /// <summary>«forms.bulk.cleanup» (daily, lane system): finished operations and their reports older than <see cref="BulkOps.KeepDays"/>.</summary>
