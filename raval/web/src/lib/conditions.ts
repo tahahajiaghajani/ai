@@ -131,8 +131,9 @@ const equal = (left: unknown, right: unknown) => {
   const o = dateOrder(left, right);
   return o !== null ? o === 0 : eq(left, right);
 };
-// ordering needs one value on each side, before any rule for numbers or dates (cmp)
-const orderable = (left: unknown, right: unknown) => !blank(left) && !blank(right) && !several(left);
+// ordering needs one value on each side — not blank, not several (the row's or the literal's) — before any rule for
+// numbers or dates (cmp)
+const orderable = (left: unknown, right: unknown) => !blank(left) && !blank(right) && !several(left) && !several(right);
 
 // ---------------------------------------------------------------- rows (ConditionEvaluator.Row, Holds, SameJson)
 
@@ -297,7 +298,7 @@ export function evaluate(c: Condition | null | undefined, field: (name: string) 
     case "olderThanDays": { const d = date(left), n = num(right); return d !== null && n !== null && d < now - n * 86400000; }
     case "in": return Array.isArray(right) && right.some((x) => equal(left, x));
     case "nin": return !Array.isArray(right) || !right.some((x) => equal(left, x));
-    case "between": return orderable(left, right) && Array.isArray(right) && right.length === 2 && !blank(right[0]) && !blank(right[1]) && cmp(left, right[0]) >= 0 && cmp(left, right[1]) <= 0;
+    case "between": return Array.isArray(right) && right.length === 2 && orderable(left, right[0]) && orderable(left, right[1]) && cmp(left, right[0]) >= 0 && cmp(left, right[1]) <= 0;
     case "contains":
     case "ncontains": {
       const inText = Array.isArray(left) ? left : arrayInText(left, right);

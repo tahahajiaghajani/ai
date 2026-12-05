@@ -42,6 +42,8 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         // a blank value among the values: a missing number, an empty text or one of spaces is one of them
         """{"field":"amount","op":"in","value":["",5]}""",
         """{"field":"city","op":"nin","value":["","شیراز"]}""",
+        // several values (an array) are no end of a range on either side
+        """{"field":"amount","op":"lt","value":[1000]}""",
     ];
 
     [Theory]

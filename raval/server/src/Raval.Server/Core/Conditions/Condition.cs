@@ -24,7 +24,8 @@ namespace Raval.Core.Conditions;
 /// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none). An array is
 /// no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty one
 /// equals a blank value. A text that is the JSON of an array (a process variable SQL reads as text) holds rows as the array
-/// does and, when the array is not empty, is no single value either.
+/// does and, when the array is not empty, is no single value either. Several values given as the value (an array literal
+/// or ref, or such a text) are no end of a range either: nothing orders against them.
 /// Dates: a value stored as an ISO date or instant (2025-09-23, 2025-09-23T08:00:00Z) compares with a date literal — ISO,
 /// or Jalali as people type it (1404/07/01, ۱۴۰۴/۰۷/۰۱, 1404/07/01 08:30) — as instants, a Jalali day being its Tehran day
 /// from midnight to midnight ("&lt;= 1404/07/01" holds all through that day); a Date-kind column the same way in SQL.
@@ -166,7 +167,7 @@ public static class ConditionEvaluator
             case "in": return right is JsonArray ra && ra.Any(x => Equal(left, x));
             case "nin": return right is not JsonArray rn || !rn.Any(x => Equal(left, x));
             case "between":
-                return Orderable(left, right) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
+                return right is JsonArray { Count: 2 } b && Orderable(left, b[0]) && Orderable(left, b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
             case "contains":
                 if (left is JsonArray la) return Holds(la, right);
                 if (ArrayInText(left, right) is { } lt) return Holds(lt, right);
@@ -180,7 +181,7 @@ public static class ConditionEvaluator
             case "eq": return Equal(left, right);
             case "ne": return !Equal(left, right);
             // ordering needs one value on each side: a missing or empty value, or several (an array, or the JSON text of
-            // one), is neither smaller nor larger (as in SQL and the browser)
+            // one) — the row's or the literal's — is neither smaller nor larger (as in SQL and the browser)
             case "gt": return Orderable(left, right) && Compare(left, right) > 0;
             case "gte": return Orderable(left, right) && Compare(left, right) >= 0;
             case "lt": return Orderable(left, right) && Compare(left, right) < 0;
@@ -298,14 +299,15 @@ public static class ConditionEvaluator
     private static bool Equal(JsonNode? left, JsonNode? right) =>
         !Several(left) && (DateOrder(left, right) is { } c ? c == 0 : EqualsLoose(left, right));
 
-    /// <summary>Ordering (gt, gte, lt, lte, between) needs one value on each side: a missing or blank value, or several
-    /// (<see cref="Several"/>), is neither smaller nor larger — before any rule for numbers or dates (<see cref="Compare"/>).</summary>
-    private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && !Several(left);
+    /// <summary>Ordering (gt, gte, lt, lte, and each end of between) needs one value on each side: a missing or blank value,
+    /// or several (<see cref="Several"/>) — the row's, or the literal's or ref's — is neither smaller nor larger, before any
+    /// rule for numbers or dates (<see cref="Compare"/>). SQL could not order a typed column against an array at all.</summary>
+    private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && !Several(left) && !Several(right);
 
     /// <summary>Several values: a non-empty array, or a text that is the JSON of one (<see cref="ArrayText"/>). A process's
     /// variable holding an array reaches memory as the array (ProcessEngine.InstanceField) and SQL as its JSON text
-    /// (ProcessQueries.InstanceColumn); both are several values.</summary>
-    private static bool Several(JsonNode? n) => n is JsonArray { Count: > 0 } || ArrayText(n) is { Count: > 0 };
+    /// (ProcessQueries.InstanceColumn); both are several values. ConditionSql asks it of literals.</summary>
+    internal static bool Several(JsonNode? n) => n is JsonArray { Count: > 0 } || ArrayText(n) is { Count: > 0 };
 
     /// <summary>
     /// Whether an array holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element is the
@@ -601,12 +603,13 @@ public sealed class ConditionSql
         var stored = $"core.try_timestamptz(case when length({asText}) = 10 then {asText} || 'T00:00:00Z' else {asText} end)";
         var isStored = $"({asText} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' and {asText} !~ '^1([2-5][0-9][0-9]|600)' and {stored} is not null)";
         // ordering as the evaluator does it (ConditionEvaluator.Orderable, then Compare): a blank value on either side, an
-        // array column or a text that is the JSON of a non-empty array never compares; then text holding numbers compares as
-        // numbers, a stored date against a date literal as instants, other text by code points (collate "C" is the
-        // evaluator's ordinal order, whatever the database's collation)
+        // array column or a text that is the JSON of a non-empty array never compares, nor does a literal that is several
+        // values (an array, or such a text); then text holding numbers compares as numbers, a stored date against a date
+        // literal as instants, other text by code points (collate "C" is the evaluator's ordinal order, whatever the
+        // database's collation)
         string Ordered(string cmp, JsonNode? v)
         {
-            if (ConditionEvaluator.IsBlank(v) || isArray) return "false";
+            if (ConditionEvaluator.IsBlank(v) || ConditionEvaluator.Several(v) || isArray) return "false";
             if (kind == FieldKind.Date && ConditionEvaluator.DateLiteral(v) is { } date) return Dated(col, cmp, date);
             if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
             var present = $"(coalesce({col}::text ~ '[^[:space:]]', false) and {NotSeveral()})";
@@ -701,7 +704,7 @@ public sealed class ConditionSql
             }
             case "between":
             {
-                if (right is not JsonArray { Count: 2 } b || ConditionEvaluator.IsBlank(b[0]) || ConditionEvaluator.IsBlank(b[1]) || isArray) return "false";
+                if (right is not JsonArray { Count: 2 } b || isArray || b.Any(x => ConditionEvaluator.IsBlank(x) || ConditionEvaluator.Several(x))) return "false";
                 return kind is FieldKind.Text or FieldKind.Date ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
             }
             case "contains":
