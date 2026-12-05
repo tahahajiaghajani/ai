@@ -79,8 +79,9 @@ function Policy() {
           extra="گذرواژه‌های رایج، الگوهای صفحه‌کلید و واژه‌های فارسیِ تایپ‌شده با صفحه‌کلید لاتین همیشه پذیرفته نمی‌شوند.">
           <Input.TextArea rows={2} placeholder={"mellat\nملت"} />
         </Form.Item>
-        <Form.Item name="mfaRequired" label="ورود دومرحله‌ای (TOTP)">
-          <Radio.Group options={[{ value: "none", label: "اختیاری" }, { value: "admins", label: "الزامی برای مدیران سامانه" }, { value: "all", label: "الزامی برای همه" }]} />
+        <Form.Item name="mfaRequired" label="ورود دومرحله‌ای (TOTP)"
+          extra="«مدیران» یعنی مدیران سامانه و هر کس، مستقیم یا از راه گروه و نقش، حقی برای مدیریت سامانه، کاربران یا امنیت یا دیدن رویدادنگار دارد (مثل مدیر امنیت، پشتیبان کاربران و حسابرس).">
+          <Radio.Group options={[{ value: "none", label: "اختیاری" }, { value: "admins", label: "الزامی برای مدیران" }, { value: "all", label: "الزامی برای همه" }]} />
         </Form.Item>
         <Form.Item name="apiTokensCarryMfa" valuePropName="checked"
           extra="برای کسانی که ورود دومرحله‌ای برایشان الزامی است؛ توکنی که بدون آن ساخته شده هرگز پذیرفته نمی‌شود.">

@@ -234,6 +234,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   past the network policy and closed local sign-in, for short sessions without API tokens, and every sign-in is
   audited and alerted (`ISecurityAlerts`, implemented here by `SecurityAlerts`). `raval reset-admin` and
   `raval reset-security` are announced the same way (`BreakGlassAnnouncer`).
+- **Two-step sign-in (`Core/Auth/AuthModule.cs`, `MfaPolicy`, `RecoveryCodes`):** TOTP enrolment, verification and
+  switch-off; the «admins» policy covers everyone `Administrators.Is` counts. Ten one-time recovery codes are shown at
+  enrolment and on request (`/api/auth/mfa/recovery-codes`, with a code) and kept only hashed; with one and the
+  password a person replaces a lost authenticator app (`/api/auth/mfa/replace/start`, `/api/auth/mfa/replace`) on the
+  account page, without a help-desk reset.
 - Notifications delivery: the `notify.deliver` job (email via MailKit from `NotificationSettings`, SMS via the
   HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +

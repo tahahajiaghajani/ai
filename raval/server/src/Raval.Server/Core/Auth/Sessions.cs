@@ -23,7 +23,7 @@ public sealed record ApiTokenUser(SessionUser User, string[] Networks);
 /// wins over a validation that read the session before it, however late that validation would keep what it read.
 /// Changes written outside this process reach the cache through <see cref="SessionListener"/>.
 /// </summary>
-public sealed class SessionStore(Db db, SettingsService settings)
+public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Access.AccessService access)
 {
     private static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(20);
     private sealed record Entry(SessionUser User, DateTime CachedAt, DateTime LastSeenWrite, long SessionGen, long UserGen, long Epoch);
@@ -219,7 +219,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
         // an emergency account works only in its short, alerted sessions (its tokens end when it becomes one, and it makes none)
         if (row.Emergency) return null;
         _ = db.Exec("update iam.api_tokens set last_used_at = now() where token_hash = @hash and (last_used_at is null or last_used_at < now() - interval '5 minutes')", new { hash });
-        var passed = !MfaPolicy.Demands(s, row.IsSystemAdmin) || (row.MfaVerified && s.ApiTokensCarryMfa);
+        var passed = !await MfaPolicy.Demands(s, access, row.UserId, ct) || (row.MfaVerified && s.ApiTokensCarryMfa);
         return new ApiTokenUser(new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, passed, false, "api:" + row.Id),
             row.AllowedNetworks ?? []);
     }

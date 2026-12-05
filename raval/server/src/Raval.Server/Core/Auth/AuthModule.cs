@@ -8,17 +8,24 @@ using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
+using Raval.Core.Realtime;
 using Raval.Core.Security;
 using Raval.Core.Settings;
 
 namespace Raval.Core.Auth;
 
+/// <param name="MfaCode">A current code of the authenticator app, or one of the person's recovery codes.</param>
 public sealed record LoginRequest(string? Username, string? Password, string? MfaCode);
 public sealed record ChangePasswordRequest(string? Current, string? New);
+/// <param name="Code">A current code of the authenticator app (or, where a second factor is proven, a recovery code).</param>
 public sealed record MfaCodeRequest(string? Code);
 /// <param name="Password">The account's password (local accounts); <paramref name="Current"/> is its older name.</param>
-/// <param name="Code">A current code of the authenticator app.</param>
+/// <param name="Code">A current code of the authenticator app, or one of the person's recovery codes.</param>
 public sealed record MfaDisableRequest(string? Password, string? Current, string? Code);
+/// <param name="Code">A current code of the new authenticator app.</param>
+/// <param name="Proof">A current code of the old app, or one of the person's recovery codes.</param>
+/// <param name="Password">The account's password (local accounts).</param>
+public sealed record MfaReplaceRequest(string? Code, string? Proof, string? Password);
 public sealed record FirstAdminRequest(string? Token, string? Username, string? DisplayName, string? Password, string? OrgName);
 
 public sealed class AuthModule : IModule
@@ -54,6 +61,14 @@ public sealed class AuthModule : IModule
         g.MapPost("/mfa/enable", MfaEnable).RequireAuthorization().RequireRateLimiting("login");
         g.MapPost("/mfa/verify", MfaVerify).RequireAuthorization().RequireRateLimiting("mfa");
         g.MapPost("/mfa/disable", MfaDisable).RequireAuthorization().RequireRateLimiting("login");
+        g.MapGet("/mfa/recovery-codes", async (UserContext who, Db db, CancellationToken ct) =>
+        {
+            var (remaining, total, createdAt) = await RecoveryCodes.Status(db, who.Require().Id, ct);
+            return Results.Ok(new { remaining, total, createdAt });
+        }).RequireAuthorization();
+        g.MapPost("/mfa/recovery-codes", NewRecoveryCodes).RequireAuthorization().RequireRateLimiting("login");
+        g.MapPost("/mfa/replace/start", MfaReplaceStart).RequireAuthorization();
+        g.MapPost("/mfa/replace", MfaReplace).RequireAuthorization().RequireRateLimiting("login");
         // sessions that still work: not revoked, not expired, not idle past the policy (as SessionStore.Validate decides)
         g.MapGet("/sessions", async (UserContext who, Db db, SettingsService settings, CancellationToken ct) =>
             Results.Ok(await db.Rows("""
@@ -153,13 +168,14 @@ public sealed class AuthModule : IModule
 
         // multi-factor: required when enrolled; when the policy demands it and the person is not enrolled,
         // the session is created with mfa_passed = false and only the MFA setup endpoints answer
-        var mustHaveMfa = MfaPolicy.Demands(s, u!.IsSystemAdmin);
+        var mustHaveMfa = await MfaPolicy.Demands(s, sp.GetRequiredService<AccessService>(), u!.Id, ct);
         var mfaPassed = !u!.MfaEnabled && !mustHaveMfa;
+        SecondFactor? proof = null;
         if (u.MfaEnabled)
         {
             if (string.IsNullOrWhiteSpace(req.MfaCode)) return Results.Ok(new { status = "mfa_code_required" });
-            if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ct))
-                return await Fail("bad_mfa_code", u.Id, "کد ورود دومرحله‌ای درست نیست.");
+            proof = await ProveSecondFactor(db, sp.GetRequiredService<SecretProtector>(), u.Id, u.MfaSecret!, req.MfaCode, ip, ct);
+            if (proof is null) return await Fail(WrongCodeReason(req.MfaCode), u.Id, "کد ورود دومرحله‌ای درست نیست.");
             mfaPassed = true;
         }
         // the policy's password age (local accounts; Active Directory keeps its own): an older password must be changed
@@ -177,7 +193,8 @@ public sealed class AuthModule : IModule
             User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "", Emergency: emergency) };
         await audit.Write(signedIn, "auth.login", "user", u.Id.ToString(), new { method = u.Source }, ct: ct);
         if (emergency) await EmergencyAccess.SignedIn(sp, signedIn, ct);
-        return Results.Ok(new { status = mfaPassed ? "ok" : "mfa_setup_required" });
+        if (proof is { Recovery: true }) await RecoveryCodeUsed(sp, signedIn, u.Id, proof.Remaining, "login", ct);
+        return Results.Ok(new { status = mfaPassed ? "ok" : "mfa_setup_required", recoveryCodesLeft = proof?.Left });
     }
 
     private static ApiException Locked() => new(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
@@ -190,6 +207,51 @@ public sealed class AuthModule : IModule
         Totp.MatchStep(protector.Unprotect(storedSecret), code, DateTime.UtcNow) is { } step
         && await db.Exec("update iam.users set mfa_last_step = @step where id = @userId and (mfa_last_step is null or mfa_last_step < @step)",
             new { userId, step }, ct) == 1;
+
+    /// <summary>What proved the second factor: a code of the authenticator app, or a recovery code (and how many are left).</summary>
+    private sealed record SecondFactor(bool Recovery, int Remaining)
+    {
+        public string Kind => Recovery ? "recovery_code" : "app_code";
+        /// <summary>Recovery codes left after this one (null: the app's code was used).</summary>
+        public int? Left => Recovery ? Remaining : null;
+    }
+
+    /// <summary>
+    /// The second factor: a current code of the authenticator app (each time step once, <see cref="AcceptCode"/>) or one
+    /// of the person's unused recovery codes, which this uses up (<see cref="RecoveryCodes"/>). Null when it is neither.
+    /// </summary>
+    private static async Task<SecondFactor?> ProveSecondFactor(Db db, SecretProtector protector, Guid userId, string storedSecret, string? code, string? ip, CancellationToken ct)
+    {
+        if (RecoveryCodes.Normalize(code) is { } recovery)
+            return await RecoveryCodes.Use(db, userId, recovery, ip, ct) is { } left ? new SecondFactor(true, left) : null;
+        return await AcceptCode(db, protector, userId, storedSecret, code, ct) ? new SecondFactor(false, 0) : null;
+    }
+
+    private static string WrongCodeReason(string? code) => RecoveryCodes.Normalize(code) is null ? "bad_mfa_code" : "bad_recovery_code";
+
+    /// <summary>The person hears, in the app and by email («security.two_step», mandatory), of what was done with their
+    /// second factor: a recovery code or a new app they did not use does not pass unseen.</summary>
+    private static async Task TellOwner(IServiceProvider sp, Guid userId, string title, string body, CancellationToken ct) =>
+        await sp.GetRequiredService<Notifier>().Send(new NotificationInput(userId, RecoveryCodes.NoticeKind, title, body, "/me"), ct);
+
+    private static async Task RecoveryCodeUsed(IServiceProvider sp, UserContext who, Guid userId, int remaining, string step, CancellationToken ct)
+    {
+        await sp.GetRequiredService<AuditService>().Write(who, "auth.mfa_recovery_code_used", "user", userId.ToString(), new { step, remaining, ip = who.Ip }, ct: ct);
+        await TellOwner(sp, userId, "یک کد بازیابی حساب شما به کار رفت",
+            $"برای ورود دومرحله‌ای حساب شما از نشانی {who.Ip ?? "نامعلوم"} یک کد بازیابی به کار رفت؛ " +
+            (remaining > 0 ? $"{PersianText.ToPersianDigits(remaining.ToString())} کد دیگر مانده است. " : "دیگر کدی نمانده است. ") +
+            "اگر این کار شما نبود، بی‌درنگ به واحد امنیت خبر دهید؛ اگر بود، در «حساب من» برنامهٔ احراز هویت را جایگزین کنید و کدهای تازه بسازید.", ct);
+    }
+
+    /// <summary>The person's own session, past two-step sign-in: their second factor is managed nowhere else (not with an
+    /// API token, nor from a session that still owes the code).</summary>
+    private static SessionUser OwnFinishedSession(UserContext who)
+    {
+        var u = who.Require();
+        if (u.IsApiToken) throw ApiException.Forbidden("این کار فقط در نشست خود شخص انجام می‌شود.");
+        if (!u.MfaPassed) throw ApiException.Forbidden("ابتدا ورود دومرحله‌ای را کامل کنید.");
+        return u;
+    }
 
     /// <summary>
     /// Counts a failed sign-in step (password or two-step code). At the threshold the account locks for the policy's
@@ -228,7 +290,7 @@ public sealed class AuthModule : IModule
             user = row,
             mfaPassed = u.MfaPassed,
             // the policy demands two-step sign-in of this person: the account page offers no switch-off
-            mfaRequired = MfaPolicy.Demands(security, u.IsSystemAdmin),
+            mfaRequired = await MfaPolicy.Demands(security, access, u.Id, ct),
             passwordExpiresAt,
             permissions = Perms.Codes(global),
             org = new { name = general.OrgName },
@@ -302,7 +364,8 @@ public sealed class AuthModule : IModule
         return Results.Ok(new { secret, uri = Totp.ProvisioningUri(secret, u.Username, $"{AppInfo.NameEn} ({org})") });
     }
 
-    /// <summary>Enrolment only (an enrolled person proves the code through /mfa/verify, whose wrong codes lock the account).</summary>
+    /// <summary>Enrolment only (an enrolled person proves the code through /mfa/verify, whose wrong codes lock the account).
+    /// It makes the person's first recovery codes, which the answer carries to be shown once.</summary>
     private static async Task<IResult> MfaEnable(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions, SettingsService settings,
         AuditService audit, CancellationToken ct)
     {
@@ -316,44 +379,141 @@ public sealed class AuthModule : IModule
             await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
-        await db.Exec("update iam.users set mfa_enabled = true, failed_logins = 0 where id = @id and not mfa_enabled", new { id = u.Id }, ct);
+        string[] recoveryCodes = [];
+        await db.Tx(async (c, tx) =>
+        {
+            if (await c.ExecuteAsync(tx.Cmd("update iam.users set mfa_enabled = true, failed_logins = 0 where id = @id and not mfa_enabled", new { id = u.Id }, ct)) == 1)
+                recoveryCodes = await RecoveryCodes.Replace(c, tx, u.Id, ct);
+        }, ct);
         await sessions.MarkMfaPassed(u.SessionId, ct);
-        await audit.Write(who, "auth.mfa_enabled", "user", u.Id.ToString(), ct: ct);
-        return Results.Ok(new { ok = true });
+        await audit.Write(who, "auth.mfa_enabled", "user", u.Id.ToString(), new { recoveryCodes = recoveryCodes.Length }, ct: ct);
+        return Results.Ok(new { ok = true, recoveryCodes });
     }
 
-    /// <summary>The code a session still owes (Windows sign-in of an enrolled person). Wrong codes count like wrong
-    /// passwords, so the code cannot be guessed past the lockout threshold.</summary>
+    /// <summary>The code a session still owes (Windows sign-in of an enrolled person): a code of the app or a recovery code.
+    /// Wrong codes count like wrong passwords, so the code cannot be guessed past the lockout threshold.</summary>
     private static async Task<IResult> MfaVerify(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions,
-        SettingsService settings, AuditService audit, CancellationToken ct)
+        SettingsService settings, AuditService audit, IServiceProvider sp, CancellationToken ct)
     {
         var u = who.Require();
         var row = await db.One<(string? Secret, DateTime? LockedUntil)>("select mfa_secret, locked_until from iam.users where id = @id and mfa_enabled", new { id = u.Id }, ct);
         if (row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
         if (row.LockedUntil > DateTime.UtcNow) throw Locked();
-        if (!await AcceptCode(db, protector, u.Id, row.Secret, req.Code, ct))
+        var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Code, who.Ip, ct);
+        if (proof is null)
         {
             var s = await settings.Get<SecuritySettings>(ct);
             if (await CountFailure(db, s, u.Id, ct)) await audit.Write(who, "auth.locked", "user", u.Id.ToString(), new { username = u.Username, ip = who.Ip }, ct: ct);
-            await audit.Write(who, "auth.login_failed", "user", u.Id.ToString(), new { username = u.Username, reason = "bad_mfa_code", ip = who.Ip }, ct: ct);
+            await audit.Write(who, "auth.login_failed", "user", u.Id.ToString(), new { username = u.Username, reason = WrongCodeReason(req.Code), ip = who.Ip }, ct: ct);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
         await db.Exec("update iam.users set failed_logins = 0 where id = @id", new { id = u.Id }, ct);
         await sessions.MarkMfaPassed(u.SessionId, ct);
+        if (proof.Recovery) await RecoveryCodeUsed(sp, who, u.Id, proof.Remaining, "verify", ct);
+        return Results.Ok(new { ok = true, recoveryCodesLeft = proof.Left });
+    }
+
+    /// <summary>
+    /// A new set of recovery codes in place of the old one, shown once: from the person's own session past two-step
+    /// sign-in, with a current code of the app or one of the old recovery codes. Wrong codes count toward the lockout.
+    /// </summary>
+    private static async Task<IResult> NewRecoveryCodes(MfaCodeRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions,
+        SettingsService settings, AuditService audit, IServiceProvider sp, CancellationToken ct)
+    {
+        var u = OwnFinishedSession(who);
+        var row = await db.One<(string? Secret, DateTime? LockedUntil)>("select mfa_secret, locked_until from iam.users where id = @id and mfa_enabled", new { id = u.Id }, ct);
+        if (row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.", "mfa_not_enabled");
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        if (string.IsNullOrWhiteSpace(req.Code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت یا یک کد بازیابی را وارد کنید.", "code_required");
+        var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Code, who.Ip, ct);
+        if (proof is null)
+        {
+            await FailedCheck(who, WrongCodeReason(req.Code), db, settings, sessions, audit, ct);
+            throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+        }
+        string[] codes = [];
+        await db.Tx(async (c, tx) => codes = await RecoveryCodes.Replace(c, tx, u.Id, ct), ct);
+        await audit.Write(who, "auth.mfa_recovery_codes_created", "user", u.Id.ToString(), new { count = codes.Length, proof = proof.Kind }, ct: ct);
+        await TellOwner(sp, u.Id, "کدهای بازیابی تازه برای حساب شما ساخته شد",
+            "کدهای بازیابی پیشین ورود دومرحله‌ای حساب شما دیگر کار نمی‌کنند. اگر این کار شما نبود، بی‌درنگ به واحد امنیت خبر دهید.", ct);
+        return Results.Ok(new { codes });
+    }
+
+    /// <summary>A new authenticator app for an enrolled person (a lost or changed phone): its secret waits beside the
+    /// current one, which keeps working, until <see cref="MfaReplace"/> proves both.</summary>
+    private static async Task<IResult> MfaReplaceStart(UserContext who, Db db, SecretProtector protector, SettingsService settings, CancellationToken ct)
+    {
+        var u = OwnFinishedSession(who);
+        var secret = Totp.NewSecret();
+        if (await db.Exec("update iam.users set mfa_pending_secret = @s where id = @id and mfa_enabled", new { id = u.Id, s = protector.Protect(secret) }, ct) == 0)
+            throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.", "mfa_not_enabled");
+        var org = (await settings.Get<GeneralSettings>(ct)).OrgNameEn ?? AppInfo.NameEn;
+        return Results.Ok(new { secret, uri = Totp.ProvisioningUri(secret, u.Username, $"{AppInfo.NameEn} ({org})") });
+    }
+
+    /// <summary>
+    /// Replaces the authenticator app: from the person's own session past two-step sign-in, with a code of the new app,
+    /// a code of the old app or one recovery code, and for a local account the password, as switching it off asks — a
+    /// stolen session cannot bind an app of its own. The person's other sessions end. Wrong answers count toward the
+    /// lockout; a wrong code of the new app uses up no recovery code.
+    /// </summary>
+    private static async Task<IResult> MfaReplace(MfaReplaceRequest req, UserContext who, Db db, SecretProtector protector, SessionStore sessions,
+        SettingsService settings, AuditService audit, IServiceProvider sp, CancellationToken ct)
+    {
+        var u = OwnFinishedSession(who);
+        var row = await db.One<(string? Hash, string Source, string? Secret, string? Pending, bool Enabled, DateTime? LockedUntil)>(
+            "select password_hash, source, mfa_secret, mfa_pending_secret, mfa_enabled, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
+        if (!row.Enabled || row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.", "mfa_not_enabled");
+        if (row.Pending is null) throw ApiException.BadRequest("ابتدا کد QR برنامهٔ تازه را دریافت کنید.", "replace_not_started");
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        if (row.Source == "local")
+        {
+            if (string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("گذرواژهٔ حساب را وارد کنید.", "password_required");
+            if (!await PasswordHasher.VerifyAsync(req.Password, row.Hash, ct))
+            {
+                await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+                throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
+            }
+        }
+        if (string.IsNullOrWhiteSpace(req.Code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ تازه را وارد کنید.", "code_required");
+        if (string.IsNullOrWhiteSpace(req.Proof)) throw ApiException.BadRequest("کد برنامهٔ پیشین یا یک کد بازیابی را وارد کنید.", "proof_required");
+        if (Totp.MatchStep(protector.Unprotect(row.Pending), req.Code, DateTime.UtcNow) is not { } step)
+        {
+            await FailedCheck(who, "bad_new_mfa_code", db, settings, sessions, audit, ct);
+            throw ApiException.BadRequest("کد برنامهٔ تازه درست نیست.", "bad_code");
+        }
+        var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Proof, who.Ip, ct);
+        if (proof is null)
+        {
+            await FailedCheck(who, WrongCodeReason(req.Proof), db, settings, sessions, audit, ct);
+            throw ApiException.BadRequest("کد برنامهٔ پیشین یا کد بازیابی درست نیست.", "bad_proof");
+        }
+        // the new app's code just used is not accepted again
+        if (await db.Exec("""
+                update iam.users set mfa_secret = mfa_pending_secret, mfa_pending_secret = null, mfa_last_step = @step, failed_logins = 0
+                where id = @id and mfa_enabled and mfa_pending_secret = @pending
+                """, new { id = u.Id, step, pending = row.Pending }, ct) == 0)
+            throw ApiException.Conflict("برنامهٔ تازه در این میان عوض شد؛ دوباره کد QR را دریافت کنید.", "replace_changed");
+        await sessions.RevokeAll(u.Id, u.SessionId, ct);
+        await audit.Write(who, "auth.mfa_replaced", "user", u.Id.ToString(), new { proof = proof.Kind, recoveryCodesLeft = proof.Left }, ct: ct);
+        await TellOwner(sp, u.Id, "برنامهٔ احراز هویت حساب شما عوض شد",
+            $"از نشانی {who.Ip ?? "نامعلوم"} برنامهٔ احراز هویت تازه‌ای برای ورود دومرحله‌ای حساب شما ثبت شد و برنامهٔ پیشین دیگر کار نمی‌کند؛ " +
+            "نشست‌های دیگر حساب پایان یافت. اگر این کار شما نبود، بی‌درنگ به واحد امنیت خبر دهید.", ct);
         return Results.Ok(new { ok = true });
     }
 
     /// <summary>
-    /// Switching two-step sign-in off: only from a session that passed it, with a current code, and for a local account
-    /// its password as well (a directory account has none here). Wrong answers count toward the lockout.
+    /// Switching two-step sign-in off: only from a session that passed it, with a current code or a recovery code, and
+    /// for a local account its password as well (a directory account has none here). Wrong answers count toward the
+    /// lockout. The recovery codes go with it (0523's trigger).
     /// </summary>
     private static async Task<IResult> MfaDisable(MfaDisableRequest req, UserContext who, Db db, SettingsService settings, SecretProtector protector,
-        SessionStore sessions, AuditService audit, CancellationToken ct)
+        SessionStore sessions, AuditService audit, AccessService access, CancellationToken ct)
     {
         var u = who.Require();
         if (!u.MfaPassed) throw ApiException.Forbidden("ابتدا ورود دومرحله‌ای را کامل کنید.");
         var s = await settings.Get<SecuritySettings>(ct);
-        if (MfaPolicy.Demands(s, u.IsSystemAdmin)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.");
+        if (await MfaPolicy.Demands(s, access, u.Id, ct)) throw ApiException.BadRequest("سیاست امنیتی ورود دومرحله‌ای را الزامی کرده است.", "mfa_required_by_policy");
         var row = await db.One<(string? Hash, string Source, string? Secret, bool Enabled, DateTime? LockedUntil)>(
             "select password_hash, source, mfa_secret, mfa_enabled, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
         if (!row.Enabled || row.Secret is null) throw ApiException.BadRequest("ورود دومرحله‌ای فعال نیست.");
@@ -368,14 +528,15 @@ public sealed class AuthModule : IModule
                 throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
             }
         }
-        if (string.IsNullOrWhiteSpace(req.Code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.", "code_required");
-        if (!await AcceptCode(db, protector, u.Id, row.Secret, req.Code, ct))
+        if (string.IsNullOrWhiteSpace(req.Code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت یا یک کد بازیابی را وارد کنید.", "code_required");
+        var proof = await ProveSecondFactor(db, protector, u.Id, row.Secret, req.Code, who.Ip, ct);
+        if (proof is null)
         {
-            await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
+            await FailedCheck(who, WrongCodeReason(req.Code), db, settings, sessions, audit, ct);
             throw ApiException.BadRequest("کد درست نیست.", "bad_code");
         }
         await db.Exec("update iam.users set mfa_enabled = false, mfa_secret = null, mfa_last_step = null, failed_logins = 0 where id = @id", new { id = u.Id }, ct);
-        await audit.Write(who, "auth.mfa_disabled", "user", u.Id.ToString(), ct: ct);
+        await audit.Write(who, "auth.mfa_disabled", "user", u.Id.ToString(), new { proof = proof.Kind }, ct: ct);
         return Results.Ok(new { ok = true });
     }
 
@@ -413,7 +574,7 @@ public sealed class AuthModule : IModule
         if (u is null || u.Status != "active") throw ApiException.Forbidden("این حساب ویندوز در سامانه فعال نیست.");
         if (await sp.GetRequiredService<NetworkPolicy>().Refusal(s, u.Id, client, ct) is { } refused) throw await NetworkRefused(u.Id, u.Username, refused);
         if (u.LockedUntil > DateTime.UtcNow) throw Locked();
-        var mustHaveMfa = MfaPolicy.Demands(s, u.IsSystemAdmin);
+        var mustHaveMfa = await MfaPolicy.Demands(s, sp.GetRequiredService<AccessService>(), u.Id, ct);
         var mfaPassed = !u.MfaEnabled && !mustHaveMfa;
         var token = await sp.GetRequiredService<SessionStore>().Create(u.Id, mfaPassed, ip, userAgent, ct);
         await sp.GetRequiredService<AuditService>().Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, mfaPassed, false, "") },

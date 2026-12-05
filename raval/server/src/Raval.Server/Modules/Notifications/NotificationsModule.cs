@@ -40,6 +40,7 @@ public sealed class NotificationsModule : IModule
         ["delegation.revoked"] = "لغو جانشینی",
         ["security.password_reset"] = "بازنشانی گذرواژهٔ من",
         ["security.mfa_reset"] = "بازنشانی ورود دومرحله‌ای من",
+        ["security.two_step"] = "ورود دومرحله‌ای حساب من (کد بازیابی، برنامهٔ تازه)",
         ["security.password_expiry"] = "پایان نزدیک عمر گذرواژهٔ من",
         ["security.api_token_expiry"] = "پایان نزدیک عمر توکن API",
         ["security.emergency_access"] = "دسترسی اضطراری و فرمان‌های اضطراری سرور",
