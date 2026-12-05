@@ -39,16 +39,30 @@ public sealed partial class EngineRun
         Leave(inst, t);
     }
 
+    /// <summary>Queues the call of a service task. The token keeps the job's id (<see cref="ServiceJobKey"/>): only that job
+    /// calls the service for it — a job queued earlier for the same wait (a deferred AI task when the case was suspended
+    /// and resumed) finds itself replaced and calls nothing.</summary>
     public async Task EnqueueService(InstanceState inst, TokenRow t, FlowNode node)
     {
         var connector = node.Obj("connector");
         var retries = connector?["retries"].I() ?? (await _e.Settings.Get<ProcessSettings>(Ct)).ConnectorRetries;
         // a model call waits in the AI queue (behind people at the assistant; not at all under memory pressure): it runs in
         // the AI lane, so the engine lane's few workers stay free for timers, SLA, continuations and automations
-        if (connector?["type"].S() == "ai")
-            await _e.Enqueue(Tx, AiServiceTaskJob.KindName, new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20), Lanes.Ai);
-        else
-            await _e.Enqueue(Tx, "bpm.service", new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20));
+        var job = connector?["type"].S() == "ai"
+            ? await _e.Enqueue(Tx, AiServiceTaskJob.KindName, new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20), Lanes.Ai)
+            : await _e.Enqueue(Tx, "bpm.service", new { instanceId = inst.Row.Id, tokenId = t.Id }, Now, null, Ct, Math.Clamp(retries, 1, 20));
+        t.D[ServiceJobKey] = job.ToString();
+        t.Dirty = true;
+    }
+
+    /// <summary>Token data: the job that calls the service the token waits for.</summary>
+    public const string ServiceJobKey = "serviceJob";
+
+    /// <summary>Withdraws the queued call of a service task (a suspended case: Resume queues it again).</summary>
+    public async Task CancelServiceJob(TokenRow t)
+    {
+        if (t.Data?[ServiceJobKey].G() is { } job)
+            await C.ExecuteAsync(Tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where id = @job and status = 'queued'", new { job }, Ct));
     }
 
     /// <summary>Connectors that run inside the transaction: set variables, decision table, notification, form record.</summary>

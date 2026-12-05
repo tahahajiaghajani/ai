@@ -38,7 +38,7 @@ public sealed class ServiceTaskJob(ProcessEngine engine) : IJobHandler
     public string Kind => "bpm.service";
     public string Lane => Lanes.Engine;
     public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) =>
-        engine.RunService(job.Payload["instanceId"].G() ?? Guid.Empty, job.Payload["tokenId"].G() ?? Guid.Empty, job.Attempt, job.MaxAttempts, ct);
+        engine.RunService(job.Payload["instanceId"].G() ?? Guid.Empty, job.Payload["tokenId"].G() ?? Guid.Empty, job.Id, job.Attempt, job.MaxAttempts, ct);
 }
 
 /// <summary>
@@ -52,7 +52,7 @@ public sealed class AiServiceTaskJob(ProcessEngine engine) : IJobHandler
     public string Kind => KindName;
     public string Lane => Lanes.Ai;
     public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) =>
-        engine.RunService(job.Payload["instanceId"].G() ?? Guid.Empty, job.Payload["tokenId"].G() ?? Guid.Empty, job.Attempt, job.MaxAttempts, ct);
+        engine.RunService(job.Payload["instanceId"].G() ?? Guid.Empty, job.Payload["tokenId"].G() ?? Guid.Empty, job.Id, job.Attempt, job.MaxAttempts, ct);
 }
 
 /// <summary>Messages thrown by processes (intermediate/end message events, send tasks).</summary>

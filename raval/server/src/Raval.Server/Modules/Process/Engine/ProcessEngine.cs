@@ -562,14 +562,18 @@ public sealed partial class ProcessEngine(
 
     private readonly record struct ServiceSnapshot(JsonObject Config, Dictionary<string, JsonNode?> Vars, string NodeId, string NodeName, Guid? Initiator, HashSet<string> Sensitive);
 
+    /// <summary>Whether this job is the one that calls the service for the token (jobs queued before the token kept its
+    /// job's id call for it as before).</summary>
+    private static bool CallsFor(TokenRow t, Guid jobId) => t.Data?[EngineRun.ServiceJobKey].G() is not { } owner || owner == jobId;
+
     /// <summary>A service task's call: the connector runs outside any transaction, the result is applied under the case lock.</summary>
-    public async Task<JobOutcome> RunService(Guid instanceId, Guid tokenId, int attempt, int maxAttempts, CancellationToken ct)
+    public async Task<JobOutcome> RunService(Guid instanceId, Guid tokenId, Guid jobId, int attempt, int maxAttempts, CancellationToken ct)
     {
         var snap = await db.Tx(async (_, tx) =>
         {
             var run = new EngineRun(this, tx, UserContext.System(), clock.UtcNow, ct);
             var inst = await run.Load(instanceId);
-            if (inst.Row.Status != "active" || !inst.Tokens.TryGetValue(tokenId, out var t) || t.WaitKind != "service") return (ServiceSnapshot?)null;
+            if (inst.Row.Status != "active" || !inst.Tokens.TryGetValue(tokenId, out var t) || t.WaitKind != "service" || !CallsFor(t, jobId)) return (ServiceSnapshot?)null;
             var node = inst.Model.Node(t.NodeId);
             return new ServiceSnapshot(node.Obj("connector") ?? [], run.VarsFor(inst, t), node.Id, node.DisplayName, inst.Row.InitiatorId, await SensitiveKeys(inst, ct));
         }, ct);
@@ -583,7 +587,8 @@ public sealed partial class ProcessEngine(
         var final = await InRun(UserContext.System(), instanceId, async run =>
         {
             var inst = await run.Load(instanceId);
-            if (inst.Row.Status != "active" || !inst.Tokens.TryGetValue(tokenId, out var t) || !t.Live || t.WaitKind != "service" || t.NodeId != s.NodeId) return "stale";
+            if (inst.Row.Status != "active" || !inst.Tokens.TryGetValue(tokenId, out var t) || !t.Live || t.WaitKind != "service" || t.NodeId != s.NodeId
+                || !CallsFor(t, jobId)) return "stale";
             var node = inst.Model.Node(t.NodeId);
             if (outcome is null)
             {

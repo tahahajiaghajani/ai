@@ -58,6 +58,65 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task SuspendingAndResumingACaseWhoseAiTaskWaitsForTheModelAsksItOnce()
+    {
+        var u = await User("airesume");
+        var p = await app.Deploy(AiProcess(u, retries: 3));
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        var asked = 0;
+        app.Ai.Responder = _ => throw new AiBusyException(45, "صف هوش مصنوعی پر است؛ کمی بعد دوباره تلاش کنید.");
+        try
+        {
+            var r = await app.Start(p, u);
+            await app.RunJobs(); // busy: the task's job comes back in 45 s
+            await app.Engine(e => e.Suspend(admin, r.InstanceId, "بررسی", default));
+            await app.Engine(e => e.Resume(admin, r.InstanceId, default));
+            app.Ai.Responder = _ =>
+            {
+                // two AI-lane workers: while the model answers one job, a second job of the task (if any) runs too
+                if (Interlocked.Increment(ref asked) == 1) app.RunJobs().GetAwaiter().GetResult();
+                return "پرونده کامل است.";
+            };
+            await app.RunJobs(TimeSpan.FromMinutes(1));
+            Assert.NotNull(await app.OneTask(r.InstanceId, "next"));
+            Assert.Equal(1, asked);
+            // the job deferred before the suspension was withdrawn; the one Resume queued asked the model
+            var jobs = await app.Database.Db.Query<string>(
+                "select status from core.jobs where payload->>'instanceId' = @id and kind = 'bpm.service.ai' order by created_at, id", new { id = r.InstanceId.ToString() });
+            Assert.Equal(["cancelled", "done"], jobs);
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
+    public async Task OnlyTheJobAnAiTaskWaitsForCallsTheModel()
+    {
+        var u = await User("aiowner");
+        var p = await app.Deploy(AiProcess(u));
+        var asked = 0;
+        app.Ai.Responder = _ =>
+        {
+            // two AI-lane workers: while the model answers one job, the other runs too
+            if (Interlocked.Increment(ref asked) == 1) app.RunJobs().GetAwaiter().GetResult();
+            return "پاسخ";
+        };
+        try
+        {
+            var r = await app.Start(p, u);
+            // a second job for the same wait (one queued before the case was resumed, a job copied by hand …)
+            await app.Database.Db.Exec("""
+                insert into core.jobs (id, lane, kind, payload, priority, run_at, max_attempts)
+                select gen_random_uuid(), lane, kind, payload, priority, run_at - interval '1 second', max_attempts from core.jobs
+                where payload->>'instanceId' = @id and kind = 'bpm.service.ai'
+                """, new { id = r.InstanceId.ToString() });
+            await app.RunJobs();
+            Assert.Equal(1, asked);
+            Assert.NotNull(await app.OneTask(r.InstanceId, "next"));
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task AModelThatWorksOnTheTaskUntilItsDeadlineUsesUpItsAttempts()
     {
         var u = await User("aideadline");
