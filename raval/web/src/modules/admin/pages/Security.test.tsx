@@ -1,5 +1,6 @@
 // «امنیت و ورود»: the password policy (banned words, history, minimum age, expiry warning, lower case) and the address
-// allow list are sent as the server reads them; API tokens need a scope, take their networks and are rotated; emergency
+// allow list are sent as the server reads them; API tokens are a service account's, need a scope, take their networks
+// and are rotated; emergency
 // accounts show whether their password is still sealed, and only a system administrator designates, seals and releases them.
 // Run: npx vitest run src/modules/admin/pages/Security.test.tsx
 import { act } from "react";
@@ -173,12 +174,13 @@ describe("API tokens", () => {
     document.body.innerHTML = "";
   });
 
-  it("need a scope, send their networks as a list, and get a new key when rotated", async () => {
+  it("are a service account's, need a scope, send their networks as a list, and get a new key when rotated", async () => {
     const created: any[] = [];
     const calls = fakeApi({
       "GET /meta": () => meta,
       "GET /auth/me": () => ({ ...me, permissions: ["manage_security", "integrations"] }),
       "GET /admin/api-tokens/scopes": () => [{ code: "reports", name: "گزارش‌ها", description: "گزارش و داشبورد" }],
+      "GET /directory/search": () => [{ type: "user", id: "svc1", name: "سامانهٔ گزارش", detail: "svc.reports" }],
       "GET /admin/api-tokens": () => [
         { id: "t1", name: "گزارش شبانه", userName: "مدیر امنیت", scopes: ["reports"], allowedNetworks: ["10.20.0.0/16"], mfaVerified: true, expiresAt: "2026-12-20T08:00:00Z", state: "active" },
         { id: "t2", name: "قدیمی", userName: "مدیر امنیت", scopes: [], allowedNetworks: [], mfaVerified: false, expiresAt: "2027-01-20T08:00:00Z", state: "active" },
@@ -192,13 +194,16 @@ describe("API tokens", () => {
     typeInto(page.div.querySelector<HTMLInputElement>("input#name")!, "همگام‌سازی");
     await click(button(page.div, "ساخت توکن"));
     await waitFor(() => page.div.textContent!.includes("دست‌کم یک دامنه انتخاب کنید"), "the scope rule");
+    expect(page.div.textContent).toContain("حساب سرویسی را که توکن از آن اوست انتخاب کنید");
     expect(created).toHaveLength(0);
 
+    const account = [...page.div.querySelectorAll(".ant-form-item")].find((i) => i.querySelector("label")?.textContent === "حساب سرویس")!;
+    await pickText(account.querySelector(".ant-select")!, "سامانهٔ گزارش");
     await pick(page.div.querySelector("#scopes")!.closest(".ant-select")!, "گزارش‌ها — گزارش و داشبورد");
     typeInto(page.div.querySelector<HTMLTextAreaElement>("textarea#allowedNetworks")!, "10.20.0.0/16\n 10.30.1.7 ");
     await click(button(page.div, "ساخت توکن"));
     await waitFor(() => created.length === 1 && secretShown("rv_made"), "the new token shown once");
-    expect(created[0]).toMatchObject({ name: "همگام‌سازی", scopes: ["reports"], allowedNetworks: ["10.20.0.0/16", "10.30.1.7"] });
+    expect(created[0]).toMatchObject({ name: "همگام‌سازی", userId: "svc1", scopes: ["reports"], allowedNetworks: ["10.20.0.0/16", "10.30.1.7"] });
 
     // a token without scopes reaches nothing: it says so, and is made anew rather than given a new key
     const rows = [...page.div.querySelectorAll<HTMLElement>(".ant-table-tbody tr.ant-table-row")];

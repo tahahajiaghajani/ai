@@ -155,8 +155,9 @@ internal sealed class ApiTokenScopeStartupFilter : IStartupFilter
 /// <summary>
 /// API tokens for integrations ("Authorization: Bearer rv_…"): shown once, only the SHA-256 is stored, with explicit
 /// scopes, an expiry within the policy's cap, optionally the networks they may be used from, revocable and rotatable.
-/// A token acts as its owner; tokens for someone else are only made for service accounts. A token carries two-step
-/// sign-in only when the session that made it checked a second factor (<see cref="SessionStore.ValidateApiToken"/>).
+/// A token acts as its owner: a service account (a personal token only for someone without any privileged right), and
+/// only a session makes it or gives it a new key — never another token. A token carries two-step sign-in only when the
+/// session that made it checked a second factor (<see cref="SessionStore.ValidateApiToken"/>).
 /// </summary>
 public sealed class ApiTokenService(Db db, AccessService access, AuditService audit, SettingsService settings, ApiTokenScopeCache cache)
 {
@@ -192,8 +193,12 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
         return new Checked(name!, scopes, [.. networks.Distinct()], expires, IdentityText.Trim(input.Description));
     }
 
-    /// <summary>Whose token it may be: the caller's own, or a service account's for someone who manages users and holds
-    /// at least the account's global rights.</summary>
+    /// <summary>
+    /// Whose token it may be: a service account's, for someone who manages users and holds at least the account's global
+    /// rights; the caller's own only while they hold — and may come to hold — no privileged right
+    /// (<see cref="Administrators.Is"/>). A person's token would be a credential of their rights for up to a year apart from
+    /// their sign-in, and making one takes «manage integrations», itself such a right: tokens are service accounts'.
+    /// </summary>
     private async Task DemandOwner(UserContext who, Guid target, CancellationToken ct)
     {
         var owner = await db.One<(Guid Id, bool IsService, string Status, bool Emergency)>(
@@ -202,10 +207,26 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
         if (owner.Status != "active") throw ApiException.BadRequest("حساب غیرفعال است.");
         // break-glass access is its short, alerted sessions only (EmergencyAccess): a token would outlive them
         if (owner.Emergency) throw ApiException.BadRequest("حساب اضطراری توکن API ندارد؛ دسترسی اضطراری فقط با نشست کوتاه خود آن است.", "emergency_account");
-        if (target == who.Require().Id) return;
+        if (target == who.Require().Id)
+        {
+            if (await Administrators.Is(access, await access.Principals(target, ct), ct))
+                throw new ApiException(403, "service_account_required",
+                    "توکن API شخصی برای کسی که دسترسی مدیریتی دارد ساخته یا تازه نمی‌شود؛ برای یکپارچه‌سازی یک «حساب سرویس» با دسترسی‌های لازم بسازید و توکن را برای آن بگیرید.");
+            return;
+        }
         if (!owner.IsService) throw ApiException.Forbidden("توکن برای دیگران فقط روی حساب‌های سرویس ساخته می‌شود.");
         await access.DemandGlobal(who, Perm.ManageUsers, ct);
         await access.DemandContains(who, target, ct);
+    }
+
+    /// <summary>Tokens are made and given new keys in a session only: a token that could make or renew one — itself
+    /// included — would never expire.</summary>
+    private static SessionUser DemandSession(UserContext who)
+    {
+        var me = who.Require();
+        if (me.IsApiToken)
+            throw new ApiException(403, "session_required", "توکن API فقط در نشست ورود ساخته یا تازه می‌شود؛ هیچ توکنی توکن نمی‌سازد و خود را تازه نمی‌کند.");
+        return me;
     }
 
     /// <summary>Two-step sign-in a token made now carries: checked in the very session making it (another token never).</summary>
@@ -219,7 +240,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
 
     public async Task<(Guid Id, string Token)> Create(UserContext who, ApiTokenInput input, CancellationToken ct)
     {
-        var me = who.Require();
+        var me = DemandSession(who);
         var target = input.UserId ?? me.Id;
         await DemandOwner(who, target, ct);
         var t = Check(input, await settings.Get<IdentitySettings>(ct));
@@ -242,7 +263,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
     /// </summary>
     public async Task<(Guid Id, string Token)> Rotate(UserContext who, Guid id, bool admin, CancellationToken ct)
     {
-        var me = who.Require();
+        var me = DemandSession(who);
         var old = await db.One<OldToken>("""
             select user_id, name, description, scopes, allowed_networks, created_at, expires_at, revoked_at from iam.api_tokens where id = @id
             """, new { id }, ct) ?? throw ApiException.NotFound();
@@ -353,8 +374,9 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
 
 /// <summary>
 /// Every morning (Tehran time) whoever looks after a token that expires within the warning days
-/// (<see cref="IdentitySettings.ApiTokenExpiryWarningDays"/>) is told so once: its owner, or for a service account's token
-/// the person who made it (or rotated it last). The notice points at the page where the token is rotated.
+/// (<see cref="IdentitySettings.ApiTokenExpiryWarningDays"/>) is told so once: for a service account's token the person who
+/// made it (or rotated it last), pointed at the page where it is rotated; for a personal token made before tokens became
+/// service accounts' (it is not renewed: <see cref="ApiTokenService"/>) its owner, told to move its systems to one.
 /// </summary>
 public sealed class ApiTokenExpiryJob(Db db, SettingsService settings, Notifier notifier) : IJobHandler
 {
@@ -382,9 +404,12 @@ public sealed class ApiTokenExpiryJob(Db db, SettingsService settings, Notifier 
                 """, new { warn = s.ApiTokenExpiryWarningDays }, ct))).ToList();
             foreach (var t in due.Where(t => t.Recipient is not null))
             {
-                var whose = t.IsService ? $" (حساب سرویس «{t.Owner}»)" : "";
-                await notifier.Add(tx, new NotificationInput(t.Recipient!.Value, NoticeKind, $"توکن API «{t.Name}» به‌زودی منقضی می‌شود",
-                    $"توکن «{t.Name}»{whose} {Jalali.Format(t.ExpiresAt, true, true)} منقضی می‌شود؛ پیش از آن کلید تازه بگیرید تا سامانه‌هایی که از آن استفاده می‌کنند قطع نشوند.",
+                var when = Jalali.Format(t.ExpiresAt, true, true);
+                var body = t.IsService
+                    ? $"توکن «{t.Name}» (حساب سرویس «{t.Owner}») {when} منقضی می‌شود؛ پیش از آن کلید تازه بگیرید تا سامانه‌هایی که از آن استفاده می‌کنند قطع نشوند."
+                    : $"توکن شخصی «{t.Name}» {when} منقضی می‌شود و توکن شخصی دیگر تازه نمی‌شود؛ پیش از آن برای سامانه‌هایی که از آن استفاده می‌کنند " +
+                      "توکنی روی یک حساب سرویس بگیرید (امنیت و ورود ← توکن‌های API) تا قطع نشوند.";
+                await notifier.Add(tx, new NotificationInput(t.Recipient!.Value, NoticeKind, $"توکن API «{t.Name}» به‌زودی منقضی می‌شود", body,
                     t.IsService ? "/admin/security?tab=tokens" : "/my-access?tab=tokens"), ct);
                 told++;
             }

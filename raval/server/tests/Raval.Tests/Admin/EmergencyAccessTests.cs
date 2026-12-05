@@ -228,13 +228,19 @@ public class EmergencyAccessTests(AdminApp app) : IClassFixture<AdminApp>
         await app.User("eg_sys3", admin: true);
         var glass = await app.User("eg_glass3", admin: true);
         var sys = await app.Login("eg_sys3", from: Office);
-        // an API token, even a system administrator's with every scope, never designates
-        var adminToken = (await sys.PostJson("/api/me/api-tokens", new { name = "eg-admin", scopes = new[] { "admin" } })).Str("token");
+        // an API token, even a service account's with every global right and every scope, never designates
+        var svc = await app.User("eg.svc3", admin: true);
+        await app.Db.Exec("update iam.users set is_service = true, password_hash = null where id = @svc", new { svc });
+        var adminToken = (await sys.PostJson("/api/admin/api-tokens", new { name = "eg-admin", userId = svc, scopes = new[] { "admin" } })).Str("token");
         Assert.Equal(403, await app.TokenClient(adminToken, Office).Status(HttpMethod.Post, "/api/admin/emergency", new { userId = glass }));
 
-        // the session and the token it had before end when it becomes an emergency account
+        // the session and the personal token (made before they ended) it had before end when it becomes an emergency account
         var earlier = await app.Login("eg_glass3", from: Office);
-        var token = (await earlier.PostJson("/api/me/api-tokens", new { name = "eg", scopes = new[] { "read" } })).Str("token");
+        var token = "rv_" + Raval.Core.Security.Tokens.New();
+        await app.Db.Exec("""
+            insert into iam.api_tokens (id, user_id, name, token_hash, scopes, expires_at, created_by)
+            values (gen_random_uuid(), @glass, 'eg', @hash, array['read'], now() + interval '30 days', @glass)
+            """, new { glass, hash = Raval.Core.Security.Tokens.Sha256(token) });
         Assert.Equal(200, await app.TokenClient(token, Office).Status(HttpMethod.Get, "/api/auth/me"));
         Assert.Equal(200, await sys.Status(HttpMethod.Post, "/api/admin/emergency", new { userId = glass }));
         Assert.Equal(401, await earlier.Status(HttpMethod.Get, "/api/auth/me"));

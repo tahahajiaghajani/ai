@@ -525,13 +525,15 @@ function Sessions() {
 // ------------------------------------------------------------------------------------------ API tokens
 const lines = (v: unknown) => String(v ?? "").split(/[\s,،]+/).map((s) => s.trim()).filter(Boolean);
 
-export function TokenForm({ admin, onCreated }: { admin?: boolean; onCreated: () => void }) {
+/** A new token, always a service account's: a person's own token would be a credential of their rights apart from their
+ * sign-in, and whoever may make one holds a privileged right (the server refuses it). */
+function TokenForm({ onCreated }: { onCreated: () => void }) {
   const [form] = Form.useForm();
   const scopes = useQuery({ queryKey: ["token-scopes"], queryFn: () => api.get<any[]>("/admin/api-tokens/scopes") });
   const submit = async (v: any) => {
-    const r = await run(() => api.post<{ token: string }>(admin ? "/admin/api-tokens" : "/me/api-tokens", {
+    const r = await run(() => api.post<{ token: string }>("/admin/api-tokens", {
       name: v.name, description: v.description, scopes: v.scopes ?? [], expiresAt: v.expiresAt ?? null, allowedNetworks: lines(v.allowedNetworks),
-      userId: admin ? (v.user as Principal | undefined)?.id : undefined,
+      userId: (v.user as Principal | undefined)?.id,
     }));
     if (r) {
       showSecret("توکن API ساخته شد", r.token, "این توکن را در سامانهٔ مقصد در سرآیند Authorization: Bearer قرار دهید.");
@@ -541,7 +543,8 @@ export function TokenForm({ admin, onCreated }: { admin?: boolean; onCreated: ()
   };
   return (
     <Form form={form} layout="vertical" onFinish={submit} style={{ maxWidth: 640 }}>
-      {admin && <Form.Item name="user" label="حساب سرویس" extra="توکن برای دیگران فقط روی «حساب سرویس» ساخته می‌شود؛ خالی = برای خودتان."><PrincipalPicker types={["user"]} /></Form.Item>}
+      <Form.Item name="user" label="حساب سرویس" rules={[{ required: true, message: "حساب سرویسی را که توکن از آن اوست انتخاب کنید" }]}
+        extra="توکن API فقط برای «حساب سرویس» ساخته می‌شود، نه برای اشخاص."><PrincipalPicker types={["user"]} /></Form.Item>
       <Form.Item name="name" label="نام" rules={[{ required: true }]}><Input placeholder="همگام‌سازی منابع انسانی" /></Form.Item>
       <Form.Item name="scopes" label="دامنه‌ها" rules={[{ required: true, message: "دست‌کم یک دامنه انتخاب کنید" }]}>
         <Select mode="multiple" options={(scopes.data ?? []).map((s) => ({ value: s.code, label: `${s.name} — ${s.description}` }))} />
@@ -606,7 +609,7 @@ function Tokens() {
     <>
       {can("integrations") && (
         <Card size="small" title="توکن تازه" style={{ marginBottom: 16 }}>
-          <TokenForm admin onCreated={() => refresh("admin-tokens")} />
+          <TokenForm onCreated={() => refresh("admin-tokens")} />
         </Card>
       )}
       <TokensTable rows={list.data ?? []} loading={list.isLoading}
