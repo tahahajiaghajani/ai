@@ -232,7 +232,11 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
   per open task (empirical remaining-time distribution per process+node, by business time) shown in the kartable
   via an API the process module can call; workload per person/unit and assignment suggestion (least loaded,
-  fastest historical handler); anomaly detection (robust z-score/MAD) on daily metrics; an `insights` job
+  fastest historical handler); anomaly detection (robust z-score/MAD against the same weekday, and a Poisson tail)
+  on daily metrics by the business calendar (`core.holidays`, working weekdays): an official holiday is neither an
+  unusual day nor a day to compare with, the first working day after a holiday on a working weekday (the work it
+  held back) only a drop, and with less than four weeks of history a working day is compared with working days and a
+  day off with days off — in `/api/analytics/anomalies` and the daily insights alike; an `insights` job
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
   (Background priority).
 - **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.

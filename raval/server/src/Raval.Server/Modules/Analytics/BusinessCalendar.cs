@@ -63,8 +63,13 @@ public sealed class BusinessCalendar
             holidays.Select(DateOnly.FromDateTime));
     }
 
-    public bool IsWorkDay(DateTime localDate) =>
-        WorkDays.Contains(((int)localDate.DayOfWeek + 1) % 7) && !Holidays.Contains(DateOnly.FromDateTime(localDate));
+    /// <summary>A working weekday that is no holiday.</summary>
+    public bool IsWorkDay(DateTime localDate) => IsWorkWeekday(localDate) && !IsHoliday(localDate);
+
+    /// <summary>One of the working weekdays, a holiday or not.</summary>
+    public bool IsWorkWeekday(DateTime localDate) => WorkDays.Contains(((int)localDate.DayOfWeek + 1) % 7);
+
+    public bool IsHoliday(DateTime localDate) => Holidays.Contains(DateOnly.FromDateTime(localDate));
 
     /// <summary>Working minutes between two instants (0 when <paramref name="toUtc"/> is not after <paramref name="fromUtc"/>).</summary>
     public double WorkingMinutes(DateTime fromUtc, DateTime toUtc) => WorkingTime(fromUtc, toUtc).TotalMinutes;

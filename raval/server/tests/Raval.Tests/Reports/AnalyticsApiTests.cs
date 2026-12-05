@@ -347,6 +347,81 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         }
     }
 
+    /// <summary>
+    /// A busy process and a busy form — twenty cases and records a day for ten weeks — with none yesterday, an official
+    /// holiday: no unusual day, neither among the process's anomalies nor in the daily insights (a holiday read against its
+    /// weekday's twenty was a critical «کاهش غیرعادی» of every busy process and form). The process had none the day before
+    /// either, a working day: that drop is still found, in both.
+    /// </summary>
+    [DbFact]
+    public async Task AHolidayIsNoUnusualDay()
+    {
+        var db = fx.App.Database.Db;
+        var local = Raval.Modules.Reports.Periods.LocalToday(DateTime.UtcNow);
+        var today = Raval.Modules.Reports.Periods.Utc(local);
+        var (yesterday, before) = (DateOnly.FromDateTime(local.AddDays(-1)), DateOnly.FromDateTime(local.AddDays(-2)));
+        var (process, version, form) = (Guid.CreateVersion7(), Guid.CreateVersion7(), Guid.CreateVersion7());
+        var securables = fx.App.Services.GetRequiredService<Raval.Core.Access.Securables>();
+        var schema = new Jsonb(JsonNode.Parse("""{"components":[{"type":"text","key":"subject","label":"موضوع"}]}"""));
+        await db.Tx(async (c, tx) =>
+        {
+            var psec = await securables.Create(tx, "process", S.WorkspaceSec, "ثبت روزانه", S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.processes (id, workspace_id, securable_id, key, name, status, current_version) values (@process, @ws, @psec, 'daily-cases', 'ثبت روزانه', 'published', 1);
+                insert into bpm.process_versions (id, process_id, version, bpmn_xml, model) values (@version, @process, 1, '<definitions/>', @model);
+                -- twenty cases a day, none yesterday nor the day before
+                insert into bpm.instances (id, process_id, version_id, number, title, status, initiator_id, started_at)
+                select gen_random_uuid(), @process, @version, 'DC-' || d || '-' || n, 'ثبت روزانه', 'active', @who, @today - make_interval(days => d) + make_interval(hours => 8 + n % 6)
+                from generate_series(3, 70) d, generate_series(1, 20) n;
+                """, new { process, version, ws = S.Workspace, psec, model = new Jsonb(ReportSeed.Model), who = S.Submitter, today }));
+            var fsec = await securables.Create(tx, "form", S.WorkspaceSec, "ثبت روزانه", S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.forms (id, workspace_id, securable_id, key, title, kind, status, current_version, draft_schema, settings)
+                values (@form, @ws, @fsec, 'daily-records', 'ثبت روزانه', 'form', 'published', 1, @schema, '{}'::jsonb);
+                insert into forms.form_versions (form_id, version, schema) values (@form, 1, @schema);
+                -- twenty records a day, none yesterday
+                insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+                select gen_random_uuid(), @form, 1, 'DR-' || d || '-' || n, '{}'::jsonb, 'submitted', @who, @who, @today - make_interval(days => d) + make_interval(hours => 8 + n % 6), now()
+                from generate_series(2, 70) d, generate_series(1, 20) n;
+                """, new { form, ws = S.Workspace, fsec, schema, who = S.Submitter, today }));
+        });
+        // yesterday an official holiday, the day before a working day, whatever the seeded calendar says of them
+        var seeded = (await db.Query<(DateTime Day, string Title, string Kind)>("select day::timestamp, title, kind from core.holidays where day = any(@days)",
+            new { days = new[] { yesterday, before } })).ToList();
+        await db.Exec("delete from core.holidays where day = any(@days); insert into core.holidays (day, title, kind) values (@yesterday, 'تعطیل آزمایشی', 'official')",
+            new { days = new[] { yesterday, before }, yesterday });
+        fx.App.Services.GetRequiredService<Raval.Core.Access.AccessService>().InvalidateSecurables();
+        fx.App.Services.GetRequiredService<Raval.Modules.Reports.Catalog>().Invalidate();
+        fx.App.Services.GetRequiredService<Raval.Modules.Reports.ReportCache>().Clear();
+        try
+        {
+            var analyst = await fx.Client("rpt_analyst");
+            var drop = Assert.Single((await analyst.GetJson($"/api/analytics/anomalies?processId={process}&days=2")).AsArray())!;
+            var beforeUtc = Raval.Modules.Reports.Periods.Utc(local.AddDays(-2));
+            Assert.Equal(("cases", "down", beforeUtc, 0.0), (drop["metric"]!.ToString(), drop["direction"]!.ToString(), drop["day"]!.GetValue<DateTime>(), drop["value"]!.GetValue<double>()));
+
+            using (var scope = fx.App.Services.CreateScope())
+                await scope.ServiceProvider.GetRequiredService<InsightsJob>().Handle(new JobContext
+                {
+                    Id = Guid.NewGuid(), Kind = InsightsJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject { ["force"] = true }, Attempt = 1, MaxAttempts = 3,
+                    Services = scope.ServiceProvider,
+                }, CancellationToken.None);
+            var unusual = (await analyst.GetJson("/api/analytics/insights?kind=anomaly&limit=200")).AsArray().Select(i => i!).ToList();
+            var ofProcess = Assert.Single(unusual, i => i["scope"]?["processId"]?.ToString() == process.ToString());
+            Assert.Equal(("cases", beforeUtc), (ofProcess["data"]!["metric"]!.ToString(), ofProcess["data"]!["day"]!.GetValue<DateTime>()));
+            Assert.DoesNotContain(unusual, i => i["scope"]?["formId"]?.ToString() == form.ToString());
+        }
+        finally
+        {
+            await db.Exec("delete from core.holidays where day = @yesterday and title = 'تعطیل آزمایشی'", new { yesterday });
+            foreach (var (day, title, kind) in seeded)
+                await db.Exec("insert into core.holidays (day, title, kind) values (@day, @title, @kind) on conflict (day) do nothing", new { day = DateOnly.FromDateTime(day), title, kind });
+            // no process or form left for the daily insights of the class's other tests
+            await db.Exec("update bpm.processes set deleted_at = now() where id = @process; update forms.forms set deleted_at = now() where id = @form", new { process, form });
+            fx.App.Services.GetRequiredService<Raval.Modules.Reports.Catalog>().Invalidate();
+        }
+    }
+
     [DbFact]
     public async Task DailyInsightsWithVerifiedRecommendations()
     {

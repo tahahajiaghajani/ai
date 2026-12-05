@@ -139,25 +139,27 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
             order by p.name limit 200
             """, ct: ct);
         var today = Periods.Utc(Periods.LocalToday(DateTime.UtcNow));
+        // official holidays are no unusual days
+        var calendar = await BusinessCalendar.Load(settings, db, DateTime.UtcNow, ct);
         foreach (var p in processes)
         {
-            try { drafts.AddRange(await ForProcess(sc, p, today, ct)); }
+            try { drafts.AddRange(await ForProcess(sc, p, today, calendar, ct)); }
             catch (Exception e) when (e is not OperationCanceledException) { log.LogWarning(e, "insights for process {Process} failed", p.Id); }
         }
         foreach (var ds in (await catalog.All(ct)).Where(d => d.Group == "form" && d.SecurableId is not null))
         {
-            try { drafts.AddRange(await ForForm(sc, ds, today, ct)); }
+            try { drafts.AddRange(await ForForm(sc, ds, today, calendar, ct)); }
             catch (Exception e) when (e is not OperationCanceledException) { log.LogWarning(e, "insights for form {Form} failed", ds.Key); }
         }
         return drafts;
     }
 
-    private async Task<List<InsightDraft>> ForProcess(ScopeContext sc, ProcessRow p, DateTime today, CancellationToken ct)
+    private async Task<List<InsightDraft>> ForProcess(ScopeContext sc, ProcessRow p, DateTime today, BusinessCalendar calendar, CancellationToken ct)
     {
         var list = new List<InsightDraft>();
         var name = p.Name;
         // unusual days (yesterday and the day before)
-        foreach (var a in (await analytics.Anomalies(sc, p.Id, 2, ct)).Take(3))
+        foreach (var a in (await analytics.Anomalies(sc, p.Id, 2, ct, calendar: calendar)).Take(3))
         {
             var label = AnalyticsService.Metrics[a.Metric];
             list.Add(new InsightDraft("anomaly", $"anomaly:{p.Id}:{a.Metric}:{a.Day:yyyyMMdd}", ScopeOf(p), p.SecurableId,
@@ -214,7 +216,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         return list;
     }
 
-    private async Task<List<InsightDraft>> ForForm(ScopeContext sc, DatasetDef ds, DateTime today, CancellationToken ct)
+    private async Task<List<InsightDraft>> ForForm(ScopeContext sc, DatasetDef ds, DateTime today, BusinessCalendar calendar, CancellationToken ct)
     {
         var spec = new QuerySpec
         {
@@ -224,7 +226,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         var r = await engine.Run(sc, spec, ct);
         var series = r.Rows.Select(x => (Day: Buckets.StartOf("day", x["d0"]?.ToString()) ?? today, Value: (double)(ReportEngine.Num(x["m0"]) ?? 0))).ToList();
         var list = new List<InsightDraft>();
-        foreach (var a in AnomalyDetector.Scan("records", series, 2).Take(1))
+        foreach (var a in AnomalyDetector.Scan("records", series, 2, calendar).Take(1))
             list.Add(new InsightDraft("anomaly", $"anomaly:{ds.Key}:{a.Day:yyyyMMdd}", new JsonObject { ["formId"] = ds.FormId?.ToString(), ["dataset"] = ds.Key, ["formName"] = ds.Label },
                 ds.SecurableId, $"{(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی ثبت «{ds.Label}»",
                 $"{Fmt.Number(a.Value, 0)} مورد در {Jalali.Format(a.Day, persianDigits: true)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} در روزهای مشابه.",
