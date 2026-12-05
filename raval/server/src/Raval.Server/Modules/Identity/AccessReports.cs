@@ -59,6 +59,15 @@ public sealed class AccessReportService(Db db, AccessService access, PrincipalDi
         """;
 
     // ------------------------------------------------------------------------------------------ principal report
+    /// <summary>
+    /// The person or group a principal report is about, read after the permission check: the endpoints take both as
+    /// optional so that someone without permission is refused (403) before anything they sent is read.
+    /// </summary>
+    public static (string Type, Guid Id) Subject(string? type, Guid? id) =>
+        string.IsNullOrWhiteSpace(type) || id is not { } i || i == Guid.Empty
+            ? throw ApiException.BadRequest("نوع و شناسهٔ گیرنده را بدهید.")
+            : (type, i);
+
     public async Task<object> Principal(string type, Guid id, CancellationToken ct)
     {
         List<GrantRow> grants;
@@ -290,10 +299,11 @@ public sealed class AccessReportService(Db db, AccessService access, PrincipalDi
     public static void Map(IEndpointRouteBuilder api)
     {
         var g = api.Group("/admin/access", "identity");
-        g.MapGet("/principal", async (string type, Guid id, UserContext who, AccessService access, AccessReportService reports, CancellationToken ct) =>
+        g.MapGet("/principal", async (string? type, Guid? id, UserContext who, AccessService access, AccessReportService reports, CancellationToken ct) =>
         {
             await access.DemandAny(who, ct, Perm.ManageSecurity, Perm.ViewAuditLog);
-            return Results.Ok(await reports.Principal(type, id, ct));
+            var (t, i) = AccessReportService.Subject(type, id);
+            return Results.Ok(await reports.Principal(t, i, ct));
         });
         g.MapGet("/oversharing", async (int? largeGroup, int? uniqueLimit, UserContext who, AccessService access, AccessReportService reports, CancellationToken ct) =>
         {

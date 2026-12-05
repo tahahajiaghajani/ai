@@ -236,10 +236,11 @@ public sealed class EntitlementExport(AccessReportService reports, SodService so
         static Task Demand(UserContext who, AccessService access, CancellationToken ct) => access.DemandAny(who, ct, Perm.ManageSecurity, Perm.ViewAuditLog);
         static IResult File(TableExport.Result f) => Results.File(f.Content, f.Type, f.Name);
         var g = api.Group("/admin", "identity");
-        g.MapGet("/access/principal/export", async (string type, Guid id, UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
+        g.MapGet("/access/principal/export", async (string? type, Guid? id, UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
         {
             await Demand(who, access, ct);
-            return File(await export.Principal(who, type, id, ct));
+            var (t, i) = AccessReportService.Subject(type, id);
+            return File(await export.Principal(who, t, i, ct));
         });
         g.MapGet("/access/oversharing/export", async (int? largeGroup, int? uniqueLimit, UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
         {

@@ -47,9 +47,8 @@ public class EndpointPermissionTests(AdminApp app) : IClassFixture<AdminApp>
         foreach (var (method, pattern) in routes)
         {
             var key = $"{method} {pattern.TrimEnd('/')}";
-            // required query parameters, so the request reaches the handler's permission check
-            var query = pattern.EndsWith("/access/principal") ? $"?type=user&id={Guid.NewGuid()}" : "";
-            using var req = new HttpRequestMessage(new HttpMethod(method), Fill(pattern) + query);
+            // no query string: a handler checks permission before it reads what it was sent
+            using var req = new HttpRequestMessage(new HttpMethod(method), Fill(pattern));
             if (method is "POST" or "PUT" or "PATCH") req.Content = JsonContent.Create(new { });
             using var r = await plain.SendAsync(req);
             var status = (int)r.StatusCode;
