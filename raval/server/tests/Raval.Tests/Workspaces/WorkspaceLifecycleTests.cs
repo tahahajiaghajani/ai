@@ -111,14 +111,24 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Equal(s.Id.ToString(), audit["workspaceId"]!.GetValue<string>());
         Assert.Equal("اعتبارات شرکتی", audit["details"]!["name"]!.GetValue<string>());
 
-        // a name is needed, and a key stays the workspace's own
+        // a name is needed, and the key stays what it was made with (MODULES.md §0): another one, free or taken, is refused
         var nameless = await w.Admin.PutAsJsonAsync($"/api/workspaces/{s.Id}", new { key = s.Key, name = " " });
         Assert.Equal(HttpStatusCode.UnprocessableEntity, nameless.StatusCode);
         Assert.NotNull((await FormsKit.ErrorBody(nameless))["errors"]!["name"]);
         var other = await NewSpace(w, "settings");
-        Assert.Equal(HttpStatusCode.Conflict, (await w.Admin.PutAsJsonAsync($"/api/workspaces/{s.Id}", new { key = other.Key, name = "دیگر" })).StatusCode);
-        Assert.Equal("اعتبارات شرکتی", (await w.Admin.GetJson($"/api/workspaces/{s.Id}"))["name"]!.GetValue<string>());
+        foreach (var key in new[] { other.Key, "renamed_" + s.Tag })
+        {
+            var rekeyed = await w.Admin.PutAsJsonAsync($"/api/workspaces/{s.Id}", new { key, name = "دیگر" });
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, rekeyed.StatusCode);
+            Assert.NotNull((await FormsKit.ErrorBody(rekeyed))["errors"]!["key"]);
+        }
+        var kept = await w.Admin.GetJson($"/api/workspaces/{s.Id}");
+        Assert.Equal((s.Key, "اعتبارات شرکتی"), (kept["key"]!.GetValue<string>(), kept["name"]!.GetValue<string>()));
         Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'workspace.updated' and object_id = @id", new { id = s.Id.ToString() }));
+        // the settings need not send the key at all
+        await w.Admin.PutJson($"/api/workspaces/{s.Id}", new { name = "اعتبارات شرکت‌ها" });
+        kept = await w.Admin.GetJson($"/api/workspaces/{s.Id}");
+        Assert.Equal((s.Key, "اعتبارات شرکت‌ها"), (kept["key"]!.GetValue<string>(), kept["name"]!.GetValue<string>()));
     }
 
     // ------------------------------------------------------------------------------------------ archive

@@ -16,7 +16,7 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
 
 - Created by holders of `create_workspaces` (the creator gets full control). «تنظیمات» on the workspace page
   (`manage_workspace`) changes the name and description (`PUT /api/workspaces/{id}`, trimmed, the securable renamed,
-  audited `workspace.updated`; the key stays) and archives or restores the workspace after a confirmation
+  audited `workspace.updated`; the key stays: another one is refused, 422 on `key`) and archives or restores the workspace after a confirmation
   (`POST /api/workspaces/{id}/archive[?restore=true]`: idempotent, answers `archivedAt`, audited
   `workspace.archived` / `workspace.restored`). The list has a «بایگانی‌شده» filter (`GET /api/workspaces?archived=true`).
 - **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records and

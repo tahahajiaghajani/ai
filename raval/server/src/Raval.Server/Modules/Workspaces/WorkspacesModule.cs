@@ -82,17 +82,21 @@ public sealed class WorkspacesModule : IModule
             return Results.Ok(new { id });
         });
 
-        // settings («تنظیمات» on the workspace page): name, description, key, icon and colour, archived or not
+        // settings («تنظیمات» on the workspace page): name, description, icon and colour. The key stays what the workspace
+        // was made with (others name it by its key); sent, it must be that one.
         g.MapPut("/{id:guid}", async (Guid id, WorkspaceInput input, UserContext who, Db db, AccessService access, Securables securables, AuditService audit, CancellationToken ct) =>
         {
             var w = await db.One<WorkspaceRow>("select * from core.workspaces where id = @id", new { id }, ct) ?? throw ApiException.NotFound();
             await access.Demand(who, w.SecurableId, Perm.ManageWorkspace, ct);
+            if (!string.IsNullOrWhiteSpace(input.Key) && input.Key != w.Key)
+                throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["کلید فضای کاری پس از ساخت آن تغییر نمی‌کند."] });
+            input = input with { Key = w.Key };
             Validate(input);
             var clean = input with { Name = input.Name.Trim(), Description = string.IsNullOrWhiteSpace(input.Description) ? null : input.Description.Trim() };
             await db.Tx(async (c, tx) =>
             {
-                await c.ExecuteAsync(tx.Cmd("update core.workspaces set key = @Key, name = @Name, description = @Description, icon = @Icon, color = @Color where id = @id",
-                    new { id, clean.Key, clean.Name, clean.Description, clean.Icon, clean.Color }, ct));
+                await c.ExecuteAsync(tx.Cmd("update core.workspaces set name = @Name, description = @Description, icon = @Icon, color = @Color where id = @id",
+                    new { id, clean.Name, clean.Description, clean.Icon, clean.Color }, ct));
                 await securables.Rename(tx, w.SecurableId, clean.Name, ct);
                 await audit.Write(who, "workspace.updated", "workspace", id.ToString(), clean, id, tx, ct);
             }, ct);
