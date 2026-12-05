@@ -236,6 +236,55 @@ public class IncidentOpsTests(ProcessTestApp app) : IClassFixture<ProcessTestApp
         Assert.Equal(2, (await Notices(mon)).Count);
     }
 
+    /// <summary>
+    /// The usual bank set-up: each branch's monitor is granted Monitor on the process for their own branch's cases, the head
+    /// office's team for every case. The notice is limited to <see cref="IncidentNoticeJob.MaxRecipients"/> people after
+    /// weighing who monitors the failed case, not before: the case's branch monitor is told however many other branches'
+    /// monitors there are, and before the head office's team when more than that many monitor it.
+    /// </summary>
+    [DbFact]
+    public async Task TheBranchMonitorOfTheCaseIsToldHoweverManyOtherMonitorsTheProcessHas()
+    {
+        var worker = await app.CreateUser(Uniq("n50_w"));
+        var init = await app.CreateUser(Uniq("n50_init"));
+        var p = await FailingProcess(worker);
+        // people who never sign in here: no password to hash
+        async Task<Guid> Person(string name)
+        {
+            var id = Guid.CreateVersion7();
+            var username = Uniq(name);
+            await app.Database.Db.Exec("insert into iam.users (id, username, display_name, status, email) values (@id, @username, @username, 'active', @email)",
+                new { id, username, email = username + "@bank.test" });
+            return id;
+        }
+        var others = new List<Guid>();
+        for (var i = 0; i < 55; i++)
+        {
+            var other = await Person($"n50_b{i}");
+            others.Add(other);
+            await app.Grant(p.SecurableId, "user", other, BuiltinLevels.Monitor.Id, JsonNode.Parse($$"""{"field":"branch","op":"eq","value":"b{{i}}"}"""));
+        }
+        var tehran = await Person("n50_teh");
+        await app.Grant(p.SecurableId, "user", tehran, BuiltinLevels.Monitor.Id, JsonNode.Parse("""{"field":"branch","op":"eq","value":"tehran"}"""));
+        Task<long> Told(Guid user) => app.Database.Db.Scalar<long>("select count(*) from core.notifications where user_id = @user and kind = 'process.incident'", new { user });
+        Task<long> Notices() => app.Database.Db.Scalar<long>("select count(*) from core.notifications where kind = 'process.incident' and data->>'processId' = @pid", new { pid = p.Id.ToString() });
+
+        await app.Start(p, init, new { branch = "tehran" });
+        await app.RunJobs();
+        Assert.Equal(1L, await Told(tehran));
+        Assert.Equal(1L, await Notices());
+
+        // the head office's team monitors every case: with the branch's monitor, more than one notice may go to
+        var hq = new List<Guid>();
+        for (var i = 0; i < IncidentNoticeJob.MaxRecipients; i++) hq.Add(await Person($"n50_hq{i}"));
+        await app.Grant(p.SecurableId, "group", await app.CreateGroup(Uniq("n50_hq"), [.. hq]), BuiltinLevels.Monitor.Id);
+        await app.Start(p, init, new { branch = "tehran" });
+        await app.RunJobs(TimeSpan.FromMinutes(31));
+        Assert.Equal(2L, await Told(tehran));
+        Assert.Equal(1L + IncidentNoticeJob.MaxRecipients, await Notices());
+        foreach (var other in others) Assert.Equal(0L, await Told(other));
+    }
+
     [DbFact]
     public async Task AnIncidentWhoseNoticeWasNotQueuedIsToldByTheSweep()
     {

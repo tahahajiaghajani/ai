@@ -65,7 +65,13 @@ public sealed partial class ProcessEngine
         if (who.IsSystem) return true;
         if (who.User is null) return false;
         if (i.SecurableId is { } sid) return await access.Has(who, sid, perm, ct);
-        var rows = await access.Rows(who, p.SecurableId, perm, ct);
+        return Reaches(who, await access.Rows(who, p.SecurableId, perm, ct), i);
+    }
+
+    /// <summary>Whether a person's row access on the process (<see cref="AccessService.Rows"/>) reaches one of its cases that
+    /// has no permissions of its own: <see cref="RowGrant"/> without reading the access again, for many cases at once.</summary>
+    public static bool Reaches(UserContext who, RowAccess rows, InstanceRow i)
+    {
         if (!rows.Allowed) return false;
         if (rows.All) return true;
         var ctx = rows.Principals!.Context(who.Ip);

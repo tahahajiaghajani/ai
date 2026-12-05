@@ -116,14 +116,19 @@ public static class IncidentEndpoints
 /// notice per process every half hour (<c>bpm.incident_notices</c>);
 /// each incident is told once (<c>bpm.incidents.noticed_at</c>). The monitors are the people granted MonitorInstances on
 /// the process (named on its permissions); each hears only of the incidents of cases they monitor (row filters, unique
-/// permissions). The notice names no error text — it may go out by email or SMS — and links to the incidents list.
+/// permissions). Every monitor is weighed before the notice is limited to <see cref="MaxRecipients"/> of those who monitor
+/// a case of the incidents — the ones whose grant is limited to some cases (a branch's monitor) before those who see every
+/// case. The notice names no error text — it may go out by email or SMS — and links to the incidents list.
 /// </summary>
-public sealed class IncidentNoticeJob(Db db, ProcessEngine engine, PrincipalDirectory directory, Notifier notifier, ProcessClock clock) : IJobHandler
+public sealed class IncidentNoticeJob(Db db, ProcessEngine engine, AccessService access, PrincipalDirectory directory, Notifier notifier, ProcessClock clock,
+    ILogger<IncidentNoticeJob> log) : IJobHandler
 {
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(30);
     public const string NotificationKind = "process.incident";
-    /// <summary>Most monitors one notice goes to.</summary>
+    /// <summary>Most monitors one notice goes to (of those who monitor a case of its incidents).</summary>
     public const int MaxRecipients = 50;
+    /// <summary>Most monitors of a process weighed for a notice (the directory's own bound on the people of a grant).</summary>
+    public const int MaxMonitors = 1000;
     public string Kind => EngineRun.IncidentNoticeKind;
     public string Lane => Lanes.Engine;
 
@@ -156,17 +161,32 @@ public sealed class IncidentNoticeJob(Db db, ProcessEngine engine, PrincipalDire
         var cases = new Dictionary<Guid, InstanceRow?>();
         foreach (var id in fresh.Select(x => x.InstanceId).Distinct())
             cases[id] = await db.One<InstanceRow>($"select {InstanceRow.Columns} from bpm.instances where id = @id", new { id }, ct);
-        var notices = new List<NotificationInput>();
-        foreach (var userId in await directory.UsersWith(p.SecurableId, Perm.MonitorInstances, MaxRecipients, ct))
+        var byCase = fresh.GroupBy(x => x.InstanceId).ToList();
+        // every monitor is weighed, not only the first MaxRecipients: most of them may monitor other cases (each branch's
+        // monitor its own branch's, row filters), and the case's own monitor must not be crowded out by them
+        var monitors = await directory.UsersWith(p.SecurableId, Perm.MonitorInstances, MaxMonitors, ct);
+        if (monitors.Count >= MaxMonitors)
+            log.LogWarning("process {Process} has more than {Max} monitors; its incident notices weigh {Max} of them", p.Id, MaxMonitors, MaxMonitors);
+        var people = await ContextsOf(monitors, ct);
+        var told = new List<(Guid UserId, List<Fresh> Seen, bool All)>();
+        foreach (var userId in monitors)
         {
-            if (await ContextOf(userId, ct) is not { } who) continue;
+            if (!people.TryGetValue(userId, out var who)) continue;
+            // the person's access on the process is read once, then held against each case (unique permissions apart)
+            var rows = await access.Rows(who, p.SecurableId, Perm.MonitorInstances, ct);
             var seen = new List<Fresh>();
-            foreach (var group in fresh.GroupBy(x => x.InstanceId))
-                if (cases[group.Key] is { } row && await engine.RowGrant(who, row, p, Perm.MonitorInstances, ct)) seen.AddRange(group);
-            if (seen.Count == 0) continue;
-            notices.Add(new NotificationInput(userId, NotificationKind, $"خطا در فرایند {p.Name}", Body(seen.Count, seen[^1].Number, seen[^1].NodeName ?? seen[^1].NodeId),
-                $"/cases/incidents?process={p.Id}", new { processId = p.Id, count = seen.Count, instanceId = seen[^1].InstanceId }));
+            foreach (var group in byCase)
+                if (cases[group.Key] is { } row
+                    && (row.SecurableId is null ? ProcessEngine.Reaches(who, rows, row) : await engine.RowGrant(who, row, p, Perm.MonitorInstances, ct)))
+                    seen.AddRange(group);
+            if (seen.Count > 0) told.Add((userId, seen, rows.All));
         }
+        // at most MaxRecipients of them: those who monitor only some cases (these among them) before those who see every case
+        var notices = told.OrderBy(x => x.All).ThenBy(x => x.UserId).Take(MaxRecipients)
+            .Select(x => new NotificationInput(x.UserId, NotificationKind, $"خطا در فرایند {p.Name}",
+                Body(x.Seen.Count, x.Seen[^1].Number, x.Seen[^1].NodeName ?? x.Seen[^1].NodeId),
+                $"/cases/incidents?process={p.Id}", new { processId = p.Id, count = x.Seen.Count, instanceId = x.Seen[^1].InstanceId }))
+            .ToList();
         await db.Tx(async (c, tx) =>
         {
             foreach (var n in notices) await notifier.Add(tx, n, ct);
@@ -194,14 +214,12 @@ public sealed class IncidentNoticeJob(Db db, ProcessEngine engine, PrincipalDire
         queue.Enqueue(Lanes.Engine, EngineRun.IncidentNoticeKind, new { processId },
             new EnqueueOptions(Priority: 10, RunAt: runAt, DedupeKey: EngineRun.IncidentNoticeKey(processId), MaxAttempts: 3), ct: ct);
 
-    /// <summary>The person behind a user id, as the access checks see them (null when gone or disabled).</summary>
-    private async Task<UserContext?> ContextOf(Guid userId, CancellationToken ct)
-    {
-        var u = await db.One<(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin)>("""
-            select id, username::text, display_name, org_unit_id, is_system_admin from iam.users where id = @userId and deleted_at is null and status = 'active'
-            """, new { userId }, ct);
-        return u.Id == Guid.Empty ? null : UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, "incident-notice"));
-    }
+    /// <summary>The people behind user ids, as the access checks see them (those gone or disabled left out).</summary>
+    private async Task<Dictionary<Guid, UserContext>> ContextsOf(IReadOnlyCollection<Guid> userIds, CancellationToken ct) =>
+        (await db.Query<(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin)>("""
+            select id, username::text, display_name, org_unit_id, is_system_admin from iam.users where id = any(@ids) and deleted_at is null and status = 'active'
+            """, new { ids = userIds.ToArray() }, ct))
+        .ToDictionary(u => u.Id, u => UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, "incident-notice")));
 }
 
 /// <summary>

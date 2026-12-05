@@ -125,8 +125,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
   audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
   queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every
-  half hour queues what that missed): the people granted `MonitorInstances` on the process (at most 50) hear of the new
-  incidents of the cases they monitor (`process.incident`), at most once every half hour per process
+  half hour queues what that missed): the people granted `MonitorInstances` on the process hear of the new incidents of
+  the cases they monitor (`process.incident`) — every monitor is weighed (up to 1000) before the notice is limited to 50
+  of those who monitor a case of them, the ones granted only some cases (a branch's monitor) first —, at most once every half hour per process
   (`bpm.incident_notices`), each incident once (`bpm.incidents.noticed_at`), with the count and the latest case and
   step — never the error text, which may go out by email or SMS.
 - **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
