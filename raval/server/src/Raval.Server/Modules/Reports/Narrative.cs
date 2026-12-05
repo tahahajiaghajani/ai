@@ -18,6 +18,10 @@ public sealed record Fact(string Kind, string Text)
     /// <summary>Each number of the fact, as written in it, with the label it belongs to.</summary>
     [JsonIgnore] public IReadOnlyList<(string Label, string Value)> Pairs { get; init; } = [];
 
+    /// <summary>Of a change: the labels it is measured from (the earlier month, the compared period); its other labels are where
+    /// it got to. «X بیشتر از Y» compares X with Y: from Y to X the fact's change, the other way round its opposite.</summary>
+    [JsonIgnore] public IReadOnlyList<string> Since { get; init; } = [];
+
     /// <summary>The scope every fact shares (the report's period): its words and numbers may be written; they belong to no value.</summary>
     [JsonIgnore] public IReadOnlyList<string> Context { get; init; } = [];
 
@@ -197,11 +201,12 @@ public static class Narrative
         var compare = r.ComparePeriod?.Label;
         string[] everyValue = [.. rows.SelectMany(x => dims.Select(d => x[d.Key + "Label"]?.ToString() ?? "")).Where(x => x.Length > 0).Distinct().Take(MaxValues)];
         // a fact about the first measure: what it is of, and which label each of its numbers belongs to
-        Fact Of(string kind, string text, string[]? labels = null, (string, string)[]? pairs = null, ResultColumn? measure = null, string? term = null, bool flat = false) =>
+        Fact Of(string kind, string text, string[]? labels = null, (string, string)[]? pairs = null, ResultColumn? measure = null, string? term = null, bool flat = false,
+            string? since = null) =>
             new(kind, text)
             {
                 Labels = labels ?? [], Pairs = pairs ?? [], Terms = term is null ? TermsOf(measure ?? m) : [.. TermsOf(measure ?? m), term],
-                Context = context, Values = everyValue, Flat = flat,
+                Context = context, Values = everyValue, Flat = flat, Since = since is null ? [] : [since],
             };
 
         if (dims.Count == 0)
@@ -219,7 +224,7 @@ public static class Narrative
                     else
                     {
                         var (was, change) = (Fmt.Value(prev.Value, mm.Format, mm.Unit), Fmt.Change((v.Value - prev.Value) / Math.Abs(prev.Value)));
-                        facts.Add(Of("compare", $"نسبت به {compare} ({was})، {change} داشته است.", [compare], [(compare, was), (compare, change)], mm));
+                        facts.Add(Of("compare", $"نسبت به {compare} ({was})، {change} داشته است.", [compare], [(compare, was), (compare, change)], mm, since: compare));
                     }
                 }
             }
@@ -277,7 +282,7 @@ public static class Narrative
                 {
                     var (from, to, change) = (V(first.Value), V(last.Value), Fmt.Change((last.Value - first.Value) / Math.Abs(first.Value)));
                     facts.Add(Of("change", $"از {from} در {first.Label} به {to} در {last.Label} رسیده است ({change}).", [first.Label, last.Label],
-                        [(first.Label, from), (last.Label, to), (first.Label, change), (last.Label, change)]));
+                        [(first.Label, from), (last.Label, to), (first.Label, change), (last.Label, change)], since: first.Label));
                 }
                 var (slope, _, r2) = Stats.Trend(series.Select(x => x.Value).ToList());
                 var mean = series.Average(x => x.Value);
@@ -291,7 +296,7 @@ public static class Narrative
                 if (prev.Value != 0)
                 {
                     var change = Fmt.Change((last.Value - prev.Value) / Math.Abs(prev.Value));
-                    facts.Add(Of("last", $"{last.Label} نسبت به {prev.Label} {change} داشته است.", [last.Label, prev.Label], [(last.Label, change), (prev.Label, change)]));
+                    facts.Add(Of("last", $"{last.Label} نسبت به {prev.Label} {change} داشته است.", [last.Label, prev.Label], [(last.Label, change), (prev.Label, change)], since: prev.Label));
                 }
                 if (series.Count >= 8)
                 {
@@ -363,12 +368,12 @@ public static class Narrative
                         if (up.Change > 0)
                         {
                             var (named, change) = (Named(up.Label, up.Parts), Fmt.Change(up.Change!.Value));
-                            facts.Add(Of("compare", $"بیشترین رشد نسبت به {compare}: «{up.Label}» ({change}).", [.. named, compare], PairsOf([.. named, compare], change)));
+                            facts.Add(Of("compare", $"بیشترین رشد نسبت به {compare}: «{up.Label}» ({change}).", [.. named, compare], PairsOf([.. named, compare], change), since: compare));
                         }
                         if (down.Change < 0 && down.Label != up.Label)
                         {
                             var (named, change) = (Named(down.Label, down.Parts), Fmt.Change(down.Change!.Value));
-                            facts.Add(Of("compare", $"بیشترین افت: «{down.Label}» ({change}).", [.. named, compare], PairsOf([.. named, compare], change)));
+                            facts.Add(Of("compare", $"بیشترین افت: «{down.Label}» ({change}).", [.. named, compare], PairsOf([.. named, compare], change), since: compare));
                         }
                     }
                 }
@@ -378,7 +383,7 @@ public static class Narrative
         if (compare is not null && D(r.Totals?[m.Key]) is { } t && D(r.Totals?[m.Key + "Prev"]) is { } p && p != 0)
         {
             var change = Fmt.Change((t - p) / Math.Abs(p));
-            facts.Add(Of("compare", $"کل دوره نسبت به {compare} {change} داشته است.", [compare], [(compare, change)]));
+            facts.Add(Of("compare", $"کل دوره نسبت به {compare} {change} داشته است.", [compare], [(compare, change)], since: compare));
         }
         return facts.Take(MaxFacts).ToList();
     }

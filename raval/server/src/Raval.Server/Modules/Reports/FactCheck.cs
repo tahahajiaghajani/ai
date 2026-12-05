@@ -14,11 +14,15 @@ namespace Raval.Modules.Reports;
 /// tied to the nearest number there (on a tie, the one before it), and that number is the label's in a fact
 /// (<see cref="Fact.Pairs"/>, or the fact has both when it pairs nothing) or the measure's. A number tied to none, in a
 /// sentence that names labels, is one of theirs, unless a fact without labels has it.</item>
-/// <item>A change word («افزایش», «کاهش», «رشد», «افت» …) with numbers is the direction of a fact one of them is of; none
-/// turns the change of the facts its clause is about or gives one to a trend that has none, and where no fact changes, a
-/// text claims no change. A word of level («بالا», «پایین») does not turn a level a fact calls unusual. In advice (the
-/// recommendations) a change word that no fact gives a direction to is a goal, not a claim. «کاهش دهید», «افزایش یابد» and
-/// the like state no direction.</item>
+/// <item>A word of change — «افزایش», «کاهش», «رشد», «افت», «کم/زیاد/بیشتر شده», «کاسته شده», «بالا رفته», «پایین آمده»,
+/// a comparative with a number or against an earlier time («۸٪ کمتر», «بیشتر از قبل», «کمتر از مهر») — with numbers is the
+/// direction of a fact one of them is of; none turns the change of the facts its clause is about or gives one to a fact
+/// that has none, and where no fact changes, a text claims no change. «X نسبت به Y» measures from Y: from where the fact
+/// starts (<see cref="Fact.Since"/>) it is the fact's direction, from where it ends the opposite one. A word denied
+/// («کاهش نداشته», «بدون افزایش», «بالا نرفته») is not a direction a fact states. A word of level — «بالا», «پایین», a
+/// superlative («بیشترین», «کمترین», «در صدر») or a comparison with the others («بالاتر از بقیه», «کمتر از تهران») — does
+/// not turn the level a fact gives (unusual, the highest, the lowest). In advice (the recommendations) a change word that no
+/// fact gives a direction to is a goal, not a claim. «کاهش دهید», «افزایش یابد» and the like state no direction.</item>
 /// </list>
 /// The report's period (<see cref="Fact.Context"/>) may be named anywhere. A number it cannot read is no fact.
 /// </summary>
@@ -40,53 +44,79 @@ public static partial class FactCheck
         if (doc.Unread is { } unread) return $"عدد «{unread}» خوانده نشد.";
         // the period alone names nothing a number belongs to
         var anchors = doc.Anchors.Where(a => a.Keys.Any(k => labels.Contains(k) || terms.Contains(k))).ToList();
-        foreach (var sentence in doc.Sentence.Distinct())
+        bool IsLabel(Anchor a) => a.Keys.Any(labels.Contains);
+        var carriers = new Dictionary<Quantity, List<Known>>();
+        foreach (var q in doc.Quantities)
         {
-            var inSentence = anchors.Where(a => doc.Sentence[a.Start] == sentence).ToList();
-            var named = inSentence.SelectMany(a => a.Keys).Where(labels.Contains).ToHashSet(StringComparer.Ordinal);
-            var clauses = Enumerable.Range(0, doc.Words.Count).Where(i => doc.Sentence[i] == sentence).Select(i => doc.Clause[i]).Distinct();
-            foreach (var clause in clauses)
+            var with = known.Where(k => k.Has(q)).ToList();
+            if (with.Count == 0) return $"عدد «{doc.Text(q.Start, q.End)}» در واقعیت‌ها نیست.";
+            carriers[q] = with;
+        }
+        // the period's numbers belong to nothing
+        var bindable = doc.Quantities.Where(q => carriers[q].Any(k => !k.IsScope)).ToList();
+        var tied = new HashSet<Quantity>(); // numbers a label or a measure ties
+        // a label (a measure) belongs to the nearest number of its clause, unless another label (measure) is nearer to that number
+        static int Gap(Anchor a, Quantity q) => q.Start > a.End ? q.Start - a.End : a.Start - q.End;
+        foreach (var clause in doc.Clause.Distinct())
+        {
+            var numbers = bindable.Where(q => doc.Clause[q.Start] == clause).ToList();
+            if (numbers.Count == 0) continue;
+            var inClause = anchors.Where(a => doc.Clause[a.Start] == clause).ToList();
+            foreach (var a in inClause)
             {
-                var quantities = doc.Quantities.Where(q => doc.Clause[q.Start] == clause).ToList();
-                var inClause = inSentence.Where(a => doc.Clause[a.Start] == clause).ToList();
-                var carriers = new Dictionary<Quantity, List<Known>>();
-                foreach (var q in quantities)
+                var near = numbers.MinBy(q => (Gap(a, q), q.Start));
+                if (inClause.Any(b => b != a && IsLabel(b) == IsLabel(a) && Gap(b, near) < Gap(a, near))) continue;
+                tied.Add(near);
+                if (!carriers[near].Any(k => k.Ties(a.Keys, near)))
+                    return $"«{doc.Text(near.Start, near.End)}» از آنِ «{doc.Text(a.Start, a.End)}» نیست.";
+            }
+        }
+        // a number tied to none, in a sentence that names labels, is one of theirs, unless a fact without labels has it
+        foreach (var q in bindable.Where(q => !tied.Contains(q)))
+        {
+            var named = anchors.Where(a => doc.Sentence[a.Start] == doc.Sentence[q.Start] && IsLabel(a)).SelectMany(a => a.Keys).Where(labels.Contains)
+                .ToHashSet(StringComparer.Ordinal);
+            if (named.Count > 0 && carriers[q].All(k => k.Labels.Count > 0) && !carriers[q].Any(k => k.Names(named, q)))
+                return $"«{doc.Text(q.Start, q.End)}» از آنِ برچسب‌های جمله‌اش نیست.";
+        }
+        // directions, clause by clause: a word of change speaks to the facts' changes, one of level («بالا», «بیشترین») to the
+        // levels they give
+        foreach (var clause in doc.Clause.Distinct())
+        {
+            var ways = doc.Directions.Where(d => doc.Clause[d.At] == clause).ToList();
+            if (ways.Count == 0) continue;
+            var sentence = doc.Sentence[ways[0].At];
+            var quantities = doc.Quantities.Where(q => doc.Clause[q.Start] == clause).ToList();
+            var inSentence = anchors.Where(a => doc.Sentence[a.Start] == sentence).ToList();
+            var inClause = inSentence.Where(a => doc.Clause[a.Start] == clause).ToList();
+            var spoken = inSentence.SelectMany(a => a.Keys).ToHashSet(StringComparer.Ordinal);
+            // «X نسبت به Y», «X کمتر از Y»: the clause speaks of X, not of what it is compared with
+            var compared = ways.Where(w => w.Compares && w.Ref is not null).SelectMany(w => w.Ref!.Keys).ToHashSet(StringComparer.Ordinal);
+            var about = quantities.Count > 0
+                ? quantities.SelectMany(q => carriers[q]).Distinct().ToList()
+                : About(known, (inClause.Count > 0 ? inClause : inSentence).SelectMany(a => a.Keys).Where(k => !compared.Contains(k)).ToHashSet(StringComparer.Ordinal));
+            // a comparison with a label is a change when it is with where a fact starts or ends (a month before), else a level
+            // («کمتر از تهران»)
+            bool Measures(Known k, Anchor r) => k.Since.Count > 0 && (k.Since.Overlaps(r.Keys) || (k.Labels.Overlaps(r.Keys) && k.Since.Overlaps(spoken)));
+            Sense SenseOf(Way w) => w.Sense != Sense.Compare ? w.Sense : known.Any(k => Measures(k, w.Ref!)) ? Sense.Change : Sense.Level;
+            foreach (var sense in new[] { Sense.Change, Sense.Level })
+            {
+                var these = ways.Where(w => SenseOf(w) == sense).ToList();
+                if (these.Count == 0) continue;
+                var directed = about.Where(k => sense == Sense.Change ? k.Change != 0 || k.Flat : k.Level != 0).ToList();
+                // measured from where the fact ends («مهر نسبت به آبان»), its change is the other way round
+                int Expected(Known k, Way w) => sense == Sense.Level ? k.Level
+                    : w.Ref is { } r && Measures(k, r) && !k.Since.Overlaps(r.Keys) ? -k.Change : k.Change;
+                var claims = these.Where(w => !w.Negated).ToList();
+                // a clause that goes both ways has nothing to hold to
+                if (claims.Count > 0 && claims.All(w => w.Sign == claims[0].Sign) && !claims.Any(w => directed.Any(k => Expected(k, w) == w.Sign)))
                 {
-                    var with = known.Where(k => k.Quantities.Any(x => Same(q, x))).ToList();
-                    if (with.Count == 0) return $"عدد «{doc.Text(q.Start, q.End)}» در واقعیت‌ها نیست.";
-                    carriers[q] = with;
+                    var word = doc.Text(claims[0].At, claims[0].End);
+                    if (directed.Count > 0) return $"جهت «{word}» با واقعیت‌ها نمی‌خواند.";
+                    if (sense == Sense.Change && !advice && (quantities.Count > 0 || !anyChange)) return $"«{word}» در واقعیت‌ها نیست.";
                 }
-                // a label (a measure) belongs to the nearest number of its clause, unless another label (measure) is nearer to
-                // that number; the period's numbers belong to nothing
-                var bindable = quantities.Where(q => carriers[q].Any(k => !k.IsScope)).ToList();
-                var tied = new HashSet<Quantity>();
-                static int Gap(Anchor a, Quantity q) => q.Start > a.End ? q.Start - a.End : a.Start - q.End;
-                bool IsLabel(Anchor a) => a.Keys.Any(labels.Contains);
-                if (bindable.Count > 0)
-                    foreach (var a in inClause)
-                    {
-                        var near = bindable.MinBy(q => (Gap(a, q), q.Start));
-                        if (inClause.Any(b => b != a && IsLabel(b) == IsLabel(a) && Gap(b, near) < Gap(a, near))) continue;
-                        tied.Add(near);
-                        if (!carriers[near].Any(k => k.Ties(a.Keys, near)))
-                            return $"«{doc.Text(near.Start, near.End)}» از آنِ «{doc.Text(a.Start, a.End)}» نیست.";
-                    }
-                if (named.Count > 0)
-                    foreach (var q in bindable.Where(q => !tied.Contains(q)))
-                        if (carriers[q].All(k => k.Labels.Count > 0) && !carriers[q].Any(k => k.Names(named, q)))
-                            return $"«{doc.Text(q.Start, q.End)}» از آنِ برچسب‌های جمله‌اش نیست.";
-                // directions: a clause that goes both ways has nothing to hold to; a change word speaks to the facts' changes,
-                // a word of level («بالا», «پایین‌ترین») only to the levels they call unusual
-                var ways = doc.Directions.Where(d => doc.Clause[d.At] == clause).ToList();
-                if (ways.Count == 0 || ways.Any(d => d.Sign != ways[0].Sign)) continue;
-                var (sign, change, word) = (ways[0].Sign, ways.Any(d => d.Change), doc.Words[ways[0].At]);
-                var about = quantities.Count > 0
-                    ? quantities.SelectMany(q => carriers[q]).Distinct().ToList()
-                    : About(known, (inClause.Count > 0 ? inClause : inSentence).SelectMany(a => a.Keys).ToHashSet(StringComparer.Ordinal));
-                var directed = about.Where(k => change ? k.Change != 0 || k.Flat : k.Level != 0).ToList();
-                if (directed.Any(k => (change ? k.Change : k.Level) == sign)) continue;
-                if (directed.Count > 0) return $"جهت «{word}» با واقعیت‌ها نمی‌خواند.";
-                if (change && !advice && (quantities.Count > 0 || !anyChange)) return $"«{word}» در واقعیت‌ها نیست.";
+                foreach (var w in these.Where(w => w.Negated))
+                    if (directed.Any(k => Expected(k, w) == w.Sign)) return $"نفیِ «{doc.Text(w.At, w.End)}» با واقعیت‌ها نمی‌خواند.";
             }
         }
         return null;
@@ -139,18 +169,71 @@ public static partial class FactCheck
     private static readonly Dictionary<string, decimal> Ordinals = new(StringComparer.Ordinal) { ["سوم"] = 3, ["چهارم"] = 4, ["پنجم"] = 5, ["دهم"] = 10 };
 
     // ------------------------------------------------------------------------------------------ directions
-    private readonly record struct Way(int Sign, bool Change, int At);
+    /// <summary>What a word of direction speaks of: a change, a level, or — a comparison with a label — whichever the facts
+    /// make of that label (<see cref="Problem"/>).</summary>
+    private enum Sense { Change, Level, Compare }
 
-    private static readonly Dictionary<string, (int Sign, bool Change)> DirectionWords = new(StringComparer.Ordinal)
+    private enum WordKind { Change, Level, Comparative, Superlative, Amount, Participle }
+
+    private enum RefKind { None, Label, Earlier, Others }
+
+    /// <summary>A word of direction (from <paramref name="At"/> to <paramref name="End"/>): its sign and sense, whether it is
+    /// denied, and the label it is measured or compared from (<paramref name="Compares"/>: by «نسبت به», «در مقایسه با» or a
+    /// comparative's «از», not by «از … تا»).</summary>
+    private readonly record struct Way(int Sign, Sense Sense, int At, int End, bool Negated, Anchor? Ref, bool Compares);
+
+    private static readonly Dictionary<string, (int Sign, WordKind Kind)> DirectionWords = new(StringComparer.Ordinal)
     {
-        ["افزایش"] = (1, true), ["افزایشی"] = (1, true), ["رشد"] = (1, true), ["صعود"] = (1, true), ["صعودی"] = (1, true), ["جهش"] = (1, true),
-        ["بالا"] = (1, false), ["بالاتر"] = (1, false),
-        ["کاهش"] = (-1, true), ["کاهشی"] = (-1, true), ["افت"] = (-1, true), ["نزول"] = (-1, true), ["نزولی"] = (-1, true), ["سقوط"] = (-1, true),
-        ["پایین"] = (-1, false), ["پائین"] = (-1, false),
+        ["افزایش"] = (1, WordKind.Change), ["افزایشی"] = (1, WordKind.Change), ["رشد"] = (1, WordKind.Change), ["صعود"] = (1, WordKind.Change),
+        ["صعودی"] = (1, WordKind.Change), ["جهش"] = (1, WordKind.Change), ["فزونی"] = (1, WordKind.Change), ["ترقی"] = (1, WordKind.Change),
+        ["کاهش"] = (-1, WordKind.Change), ["کاهشی"] = (-1, WordKind.Change), ["افت"] = (-1, WordKind.Change), ["نزول"] = (-1, WordKind.Change),
+        ["نزولی"] = (-1, WordKind.Change), ["سقوط"] = (-1, WordKind.Change), ["تنزل"] = (-1, WordKind.Change),
+        ["بالا"] = (1, WordKind.Level), ["پایین"] = (-1, WordKind.Level), ["پائین"] = (-1, WordKind.Level),
+        ["بیشتر"] = (1, WordKind.Comparative), ["زیادتر"] = (1, WordKind.Comparative), ["بالاتر"] = (1, WordKind.Comparative),
+        ["کمتر"] = (-1, WordKind.Comparative), ["پایینتر"] = (-1, WordKind.Comparative), ["پائینتر"] = (-1, WordKind.Comparative),
+        ["بیشترین"] = (1, WordKind.Superlative), ["بالاترین"] = (1, WordKind.Superlative), ["بیشینه"] = (1, WordKind.Superlative),
+        ["صدر"] = (1, WordKind.Superlative), ["کمترین"] = (-1, WordKind.Superlative), ["پایینترین"] = (-1, WordKind.Superlative),
+        ["پائینترین"] = (-1, WordKind.Superlative), ["کمینه"] = (-1, WordKind.Superlative),
+        ["زیاد"] = (1, WordKind.Amount), ["بیش"] = (1, WordKind.Amount), ["کم"] = (-1, WordKind.Amount),
+        ["افزوده"] = (1, WordKind.Participle), ["کاسته"] = (-1, WordKind.Participle), ["کاهیده"] = (-1, WordKind.Participle),
     };
 
     /// <summary>Verbs that make a word of direction advice, not a statement about the data («کاهش دهید», «افزایش یابد»).</summary>
     private static readonly HashSet<string> Advice = ["دهید", "بدهید", "دهیم", "بدهیم", "دهند", "بدهند", "دهد", "بدهد", "دادن", "یابد", "بیابد"];
+
+    /// <summary>«شدن» and its kin: «کم شده», «بیشتر شد», «کاسته می‌شود» tell a change.</summary>
+    private static readonly HashSet<string> Becoming = ["شده", "شد", "شود", "شوند", "شدند", "شدن", "گشته", "گشت", "گردیده", "گردید", "گردد"];
+
+    /// <summary>«رفتن» and «آمدن»: «بالا رفته», «پایین آمده» tell a change («آ» is read as «ا»).</summary>
+    private static readonly HashSet<string> Moving = ["رفته", "رفت", "رود", "روند", "رفتند", "رفتن", "امده", "امد", "اید", "ایند", "امدند", "امدن"];
+
+    /// <summary>Verbs that, with «ن», deny the word of direction before them («کاهش نداشته», «افزایش نیافته»).</summary>
+    private static readonly HashSet<string> Verbs =
+    [
+        "داشته", "داشت", "دارد", "دارند", "داشتند", "یافته", "یافت", "یابد", "یافتند", "بوده", "بود", "کرده", "کرد", "کند", "کنند", "کردند",
+        "رسیده", "رسید", "رسد", "گرفته", "گرفت", "داده", "داد", "دهد", .. Becoming, .. Moving,
+    ];
+
+    /// <summary>Words before one of direction that deny it («بدون افزایش», «عدم کاهش», «نه افزایش»).</summary>
+    private static readonly HashSet<string> Denying = ["بدون", "عدم", "نه"];
+
+    /// <summary>Words of an earlier time a comparison is against («بیشتر از قبل», «نسبت به ماه گذشته»).</summary>
+    private static readonly HashSet<string> Earlier = ["قبل", "پیش", "گذشته", "سابق", "قبلی", "پیشین", "قبلش"];
+
+    /// <summary>Words of the others a comparison is against («بالاتر از بقیه», «کمتر از میانگین»).</summary>
+    private static readonly HashSet<string> Others = ["بقیه", "سایر", "دیگر", "دیگران", "میانگین", "میانه", "متوسط", "معمول", "همه"];
+
+    /// <summary>A negative verb: «نداشته», «نشده», «نیست», «نیامده», «نمی …».</summary>
+    private static bool Negative(string w) =>
+        w is "نیست" or "نیستند" or "نمی" || (w.Length > 2 && w[0] == 'ن' && (Verbs.Contains(w[1..]) || (w[1] == 'ی' && Verbs.Contains(w[2..]))));
+
+    /// <summary>Whether <paramref name="w"/> is one of <paramref name="verbs"/>, and whether denied («نشده», «نرفته», «نیامده»).</summary>
+    private static (bool Is, bool Not) VerbOf(string? w, HashSet<string> verbs)
+    {
+        if (w is null) return (false, false);
+        if (verbs.Contains(w)) return (true, false);
+        return w.Length > 2 && w[0] == 'ن' && (verbs.Contains(w[1..]) || (w[1] == 'ی' && verbs.Contains(w[2..]))) ? (true, true) : (false, false);
+    }
 
     /// <summary>Words that start a new clause unless they join a number's or a name's words.</summary>
     private static readonly HashSet<string> Joins = ["و", "اما", "ولی", "که"];
@@ -238,13 +321,15 @@ public static partial class FactCheck
     }
 
     /// <summary>What a fact says, read as a text is: its numbers, labels and measures, the label each pair ties to its number,
-    /// the direction it changes in and the level it calls unusual (each 0 for none or both ways).</summary>
+    /// the labels its change is measured from, the direction it changes in and the level it gives (each 0 for none or both
+    /// ways).</summary>
     private sealed class Known
     {
         public List<Quantity> Quantities { get; private init; } = [];
         public HashSet<string> Labels { get; private init; } = new(StringComparer.Ordinal);
         public HashSet<string> Terms { get; private init; } = new(StringComparer.Ordinal);
         public HashSet<string> Anchors { get; private init; } = new(StringComparer.Ordinal);
+        public HashSet<string> Since { get; private init; } = new(StringComparer.Ordinal);
         public List<(string Label, Quantity Value)> Pairs { get; private init; } = [];
         public int Change { get; private init; }
         public int Level { get; private init; }
@@ -256,17 +341,19 @@ public static partial class FactCheck
             var own = new Vocabulary();
             own.Add(f);
             var read = Reading.Of(f.Text, own);
-            int One(bool change) => read.Directions.Where(d => d.Change == change).Select(d => d.Sign).Distinct().ToList() is [var only] ? only : 0;
+            int One(Sense sense) => read.Directions.Where(d => !d.Negated && (d.Sense == Sense.Compare ? Sense.Level : d.Sense) == sense)
+                .Select(d => d.Sign).Distinct().ToList() is [var only] ? only : 0;
             var labels = LabelsOf(f).Select(KeyOf).Where(k => k.Length > 0).ToHashSet(StringComparer.Ordinal);
             var terms = f.Terms.Select(KeyOf).Where(k => k.Length > 0).ToHashSet(StringComparer.Ordinal);
             return new Known
             {
                 Quantities = read.Quantities, Labels = labels, Terms = terms,
                 Anchors = new HashSet<string>(labels.Concat(terms), StringComparer.Ordinal),
+                Since = f.Since.Select(KeyOf).Where(k => k.Length > 0).ToHashSet(StringComparer.Ordinal),
                 Pairs = [.. f.Pairs.Select(p => (Label: KeyOf(p.Label), Value: Reading.Of(p.Value, own).Quantities.Select(q => (Quantity?)q).FirstOrDefault()))
                     .Where(p => p.Label.Length > 0 && p.Value is not null).Select(p => (p.Label, p.Value!.Value))],
-                Change = f.Flat ? 0 : One(change: true),
-                Level = One(change: false),
+                Change = f.Flat ? 0 : One(Sense.Change),
+                Level = One(Sense.Level),
                 Flat = f.Flat,
             };
         }
@@ -274,6 +361,9 @@ public static partial class FactCheck
         /// <summary>The numbers of the report's period («۳۰ روز اخیر» written «سی روز اخیر»): they may be written and belong to no label.</summary>
         public static Known Scope(IEnumerable<string> context) =>
             new() { Quantities = Reading.Of(string.Join("\n", context), new Vocabulary()).Quantities, IsScope = true };
+
+        /// <summary>Whether <paramref name="q"/> is one of the fact's numbers.</summary>
+        public bool Has(Quantity q) => Quantities.Any(x => Same(q, x));
 
         /// <summary>Whether <paramref name="keys"/> (a label or a measure) may own <paramref name="q"/> here: the fact is of the
         /// measure, or a pair ties the label to it, or the fact pairs nothing and has the label.</summary>
@@ -396,14 +486,113 @@ public static partial class FactCheck
                 if (i > 0 && (run[i] != run[i - 1] || (!used[i] && Joins.Contains(r.Words[i])))) clause++;
                 r.Clause.Add(clause);
             }
+            r.ReadDirections(run, used);
+            return r;
+        }
+
+        /// <summary>The words of direction, each read with the words around it: «تر»/«ترین» after it, the verb after it (advice,
+        /// «شده», «رفته», denied), a denial before or soon after it, and what it is measured or compared from.</summary>
+        private void ReadDirections(List<int> run, bool[] used)
+        {
+            var n = Words.Count;
+            var ways = new List<Way>();
             for (var i = 0; i < n; i++)
             {
-                if (used[i] || !DirectionWords.TryGetValue(r.Words[i], out var d)) continue;
-                var verb = i + 1 < n && r.Words[i + 1] is "می" or "نمی" ? i + 2 : i + 1;
-                if (verb < n && Advice.Contains(r.Words[verb])) continue;
-                r.Directions.Add(new Way(d.Sign, d.Change, i));
+                if (used[i] || !DirectionWords.TryGetValue(Words[i], out var d)) continue;
+                var at = i;
+                string? Word(int k) => k >= 0 && k < n && run[k] == run[at] ? Words[k] : null;
+                var (kind, end) = (d.Kind, i);
+                if (kind is WordKind.Level or WordKind.Amount && Word(i + 1) is "تر" or "ترین")
+                    (kind, end) = (Word(i + 1) == "تر" ? WordKind.Comparative : WordKind.Superlative, i + 1);
+                var v = end + 1;
+                var negated = false;
+                if (Word(v) == "می") v++;
+                else if (Word(v) == "نمی") (v, negated) = (v + 1, true);
+                var verb = Word(v);
+                if (verb is not null && Advice.Contains(verb)) continue;
+                var (becomes, notBecoming) = VerbOf(verb, Becoming);
+                var (moves, notMoving) = VerbOf(verb, Moving);
+                if (moves && verb is "روند" && v == end + 1) moves = false; // «روند» alone is a trend
+                negated |= (becomes && notBecoming) || (moves && notMoving);
+                if (Word(i - 1) is { } before && Denying.Contains(before)) negated = true;
+                for (var k = end + 1; !negated && k <= end + 4 && Word(k) is { } w; k++)
+                {
+                    if (Joins.Contains(w) || DirectionWords.ContainsKey(w)) break;
+                    negated = Negative(w);
+                }
+                var (reference, refKind, compares) = Reference(i, end, kind == WordKind.Comparative);
+                Sense? sense = kind switch
+                {
+                    WordKind.Change => Sense.Change,
+                    WordKind.Level => moves ? Sense.Change : Sense.Level,
+                    WordKind.Superlative => Sense.Level,
+                    WordKind.Amount or WordKind.Participle => becomes ? Sense.Change : null,
+                    // a comparative: against an earlier time or with a number («۸٪ کمتر») a change, against the others a level,
+                    // against a label what the facts make of it; else a quantifier («بیشتر درخواست‌ها»)
+                    _ => becomes || refKind == RefKind.Earlier ? Sense.Change
+                        : refKind == RefKind.Others ? Sense.Level
+                        : refKind == RefKind.Label ? Sense.Compare
+                        : Quantities.Any(q => q.End < i && q.End >= i - 2 && run[q.End] == run[i]) ? Sense.Change : null,
+                };
+                if (sense is null) continue;
+                ways.Add(new Way(d.Sign, sense.Value, i, end, negated, refKind == RefKind.Label ? reference : null, compares));
+                i = end;
             }
-            return r;
+            // «افزایش یا کاهشی دیده نمی‌شود», «نه افزایش و نه کاهش»: a denial covers the words joined to the denied one
+            for (var k = ways.Count - 2; k >= 0; k--)
+            {
+                var (a, b) = (ways[k], ways[k + 1]);
+                if (!b.Negated || a.Negated || run[a.End] != run[b.At]) continue;
+                var joined = true;
+                for (var j = a.End + 1; j < b.At && joined; j++) joined = Words[j] is "یا" or "و" or "نه";
+                if (joined) ways[k] = a with { Negated = true };
+            }
+            Directions.AddRange(ways);
+        }
+
+        /// <summary>What the word of direction at <paramref name="i"/>..<paramref name="end"/> is measured or compared from: what
+        /// follows «از» right after a comparative, else «نسبت به», «در مقایسه با», «در قیاس با» in its clause (the nearest), else
+        /// before it in its sentence, else «از» before a comparative in its clause («آبان از مهر کمتر») or, for a change, a label
+        /// after «از» in its clause («از فروردین تا آبان»).</summary>
+        private (Anchor? Label, RefKind Kind, bool Compares) Reference(int i, int end, bool comparative)
+        {
+            var n = Words.Count;
+            (Anchor? Label, RefKind Kind) Read(int p)
+            {
+                if (p >= n || Sentence[p] != Sentence[i]) return (null, RefKind.None);
+                if (Anchors.FirstOrDefault(a => a.Start == p) is { } anchor) return (anchor, RefKind.Label);
+                for (var k = p; k < n && k < p + 3 && Sentence[k] == Sentence[i]; k++)
+                    if (Earlier.Contains(Words[k])) return (null, RefKind.Earlier);
+                for (var k = p; k < n && k < p + 2 && Sentence[k] == Sentence[i]; k++)
+                    if (Others.Contains(Words[k])) return (null, RefKind.Others);
+                return (null, RefKind.None);
+            }
+            if (comparative && end + 1 < n && Words[end + 1] == "از" && Clause[end + 1] == Clause[i])
+            {
+                var (than, kind) = Read(end + 2);
+                if (kind != RefKind.None) return (than, kind, true);
+            }
+            int? Marker(int k) =>
+                k + 2 < n && Sentence[k + 2] == Sentence[i] && ((Words[k] == "نسبت" && Words[k + 1] == "به") || (Words[k] is "مقایسه" or "قیاس" && Words[k + 1] == "با"))
+                    ? k + 2 : null;
+            var markers = Enumerable.Range(0, n).Where(k => Sentence[k] == Sentence[i] && k != i).Select(k => (At: k, Ref: Marker(k))).Where(m => m.Ref is not null).ToList();
+            foreach (var m in markers.Where(m => Clause[m.At] == Clause[i]).OrderBy(m => Math.Abs(m.At - i)).Concat(markers.Where(m => m.At < i).OrderByDescending(m => m.At)))
+            {
+                var (of, kind) = Read(m.Ref!.Value);
+                if (kind != RefKind.None) return (of, kind, true);
+            }
+            // «از Y» of its clause: before a comparative («X از Y کمتر»), or where a change starts («از فروردین تا آبان»)
+            var froms = Enumerable.Range(0, n).Where(k => Clause[k] == Clause[i] && Words[k] == "از").ToList();
+            if (comparative)
+                foreach (var k in froms.Where(k => k < i).OrderByDescending(k => k))
+                {
+                    var (than, kind) = Read(k + 1);
+                    if (kind != RefKind.None) return (than, kind, true);
+                }
+            else
+                foreach (var k in froms)
+                    if (Anchors.FirstOrDefault(a => a.Start == k + 1) is { } from) return (from, RefKind.Label, false);
+            return (null, RefKind.None, false);
         }
 
         /// <summary>The number that starts at <paramref name="j"/> of <paramref name="words"/>, positions within them.</summary>

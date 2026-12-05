@@ -631,6 +631,71 @@ public class ReportPureTests
         Assert.False(Narrative.Verify("میانگین مبلغ ۴۵۰ ریال و تعداد درخواست‌ها ۱۲۰ میلیون است.", tf));
     }
 
+    private static readonly QuerySpec ByBranch = new() { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "branch" }] };
+
+    /// <summary>Tehran 450 (45% of 1,000, the most), Isfahan 300, Mashhad 150, Tabriz 60, Shiraz 40 (the least).</summary>
+    private static List<Fact> BranchFacts(PeriodInfo? period = null)
+    {
+        var r = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]);
+        return Narrative.Facts(period is null ? r : new QueryResult
+        {
+            Dataset = r.Dataset, DatasetLabel = r.DatasetLabel, Noun = r.Noun, Columns = r.Columns, Rows = r.Rows, Totals = r.Totals, AsOf = Now, Period = period,
+        }, ByBranch);
+    }
+
+    /// <summary>Farvardin to Aban 1405, month by month.</summary>
+    private static List<Fact> MonthlyFacts(Func<int, double> value) =>
+        Narrative.Facts(Result("jalali_month", Enumerable.Range(1, 8).Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), value(i))).ToArray()),
+            new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+
+    /// <summary>A direction is read however it is written — a comparative with a number or against an earlier time, «کم/زیاد
+    /// شده», «کاسته شده», «بالا رفته», denied («کاهش نداشته») — and measured from the later month it is the other way round;
+    /// a share is no rise, and a superlative keeps the highest and the lowest.</summary>
+    [Fact]
+    public void VerifiedDirectionsReadComparativesChangeVerbsAndDenials()
+    {
+        var rise = MonthlyFacts(i => 100.0 + i * 20);
+        var fall = MonthlyFacts(i => 300.0 - i * 20);
+        Assert.Contains(rise, f => f.Kind == "last" && f.Text.Contains("۸٫۳٪ افزایش"));
+        Assert.Contains(fall, f => f.Kind == "last" && f.Text.Contains("۱۲٫۵٪ کاهش"));
+        // comparatives: from Mehr to Aban the change, from Aban to Mehr the other way round
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ کمتر بوده است.", rise));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ بیشتر بوده است.", rise));
+        Assert.False(Narrative.Verify("آبان از مهر کمتر بوده است.", rise));
+        Assert.False(Narrative.Verify("آبان، نسبت به مهر، ۸٫۳٪ کمتر بوده است.", rise));
+        Assert.True(Narrative.Verify("مهر نسبت به آبان کمتر بوده است.", rise));
+        Assert.False(Narrative.Verify("مهر نسبت به آبان ۸٫۳٪ بیشتر بوده است.", rise));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ کمتر بوده است.", fall));
+        // verbs of change
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ کاسته شده است.", rise));
+        Assert.False(Narrative.Verify("درخواست‌ها از فروردین تا آبان ۱۱۷٪ کم شده‌اند.", rise));
+        Assert.True(Narrative.Verify("درخواست‌ها از فروردین تا آبان ۱۱۷٪ زیاد شده‌اند.", rise));
+        Assert.False(Narrative.Verify("درخواست‌ها از آبان تا فروردین ۱۱۷٪ افزایش یافته‌اند.", rise));
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ بالا رفته است.", fall));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ پایین آمده است.", fall));
+        Assert.False(Narrative.Verify("درخواست‌ها رو به فزونی است.", fall));
+        // a denied direction is not one the facts state
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۱۲٫۵٪ کاهش نداشته است.", fall));
+        Assert.False(Narrative.Verify("درخواست‌ها در آبان نسبت به مهر ۱۲٫۵٪ کمتر نشده‌اند.", fall));
+        Assert.True(Narrative.Verify("درخواست‌ها افزایش نداشته‌اند و روند کاهشی است.", fall));
+        var flat = Narrative.Facts(Result("jalali_month", new[] { 100.0, 102, 98, 101, 99, 100, 300, 101 }
+            .Select((v, i) => ($"1405-{i + 1:00}", Buckets.KeyLabel("jalali_month", $"1405-{i + 1:00}"), v)).ToArray()),
+            new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.True(Narrative.Verify("روند مشخص افزایشی یا کاهشی دیده نمی‌شود.", flat));
+        Assert.True(Narrative.Verify("روند نه افزایشی است و نه کاهشی.", flat));
+        // a share is no rise: branches have no change to tell, against the others they keep their level
+        var branches = BranchFacts();
+        Assert.False(Narrative.Verify("تهران ۴۵٪ بیشتر از قبل درخواست داشته است.", branches));
+        Assert.False(Narrative.Verify("تهران ۴۵٪ بیشتر درخواست داشته است.", branches));
+        Assert.True(Narrative.Verify("تهران با ۴۵٪ بیشتر از بقیه درخواست دارد.", branches));
+        Assert.True(Narrative.Verify("اصفهان از تهران کمتر درخواست دارد.", branches));
+        Assert.False(Narrative.Verify("تهران با ۴۵۰ درخواست کمتر از اصفهان دارد.", branches));
+        // superlatives
+        Assert.False(Narrative.Verify("شیراز با ۴۰ درخواست بیشترین درخواست را دارد.", branches));
+        Assert.True(Narrative.Verify("شیراز با ۴۰ درخواست کمترین درخواست را دارد.", branches));
+        Assert.False(Narrative.Verify("آبان با ۲۶۰ درخواست پایین‌ترین ماه بوده است.", rise));
+    }
+
     /// <summary>A recommendation is advice: a change word there is a goal, but it keeps the insights' numbers, their process,
     /// step or day, and their directions as a narrative does.</summary>
     [Fact]
