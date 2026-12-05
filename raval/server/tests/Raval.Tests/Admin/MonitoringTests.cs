@@ -175,6 +175,17 @@ public class HealthRuleTests
         Assert.Contains("متوقف", AlertRules.Queue("ingest", 3 * 3600, paused: true, s).Message);
         Assert.Equal("ok", AlertRules.Queue("ingest", null, paused: false, s).Severity);
     }
+
+    [Fact]
+    public void AJobGivenUpAfterItsTimeLimitIsToldToTheQueueOperators()
+    {
+        Assert.Equal("ok", AlertRules.Abandoned([], "M").Severity);
+        var now = DateTime.UtcNow;
+        var a = AlertRules.Abandoned([new Raval.Core.Jobs.AbandonedRun(Guid.NewGuid(), "connector.sync", "system", now.AddHours(-3), now.AddMinutes(-50), "M")], "M");
+        Assert.Equal(("warning", "jobs:abandoned@M", Perm.ManageQueue), (a.Severity, a.Key, a.Audience));
+        Assert.Contains("connector.sync", a.Message);
+        Assert.Contains("دوباره راه‌اندازی", a.Message);
+    }
 }
 
 /// <summary>Alerts reach the people who can act on them, once, in the app and by email, and are listed for operators.</summary>

@@ -121,15 +121,23 @@ public static class AlertRules
                 : $"اعتبار تا {Jalali.Format(end, false, true)} ({PersianText.ToPersianDigits(((int)days).ToString())} روز دیگر)؛ گواهی تازه را جایگزین کنید.",
             Perm.ManageSystem);
     }
+
+    /// <summary>Handlers of this server given up after their time limit that still run (<see cref="JobWorker.Abandoned"/>).</summary>
+    public static AlertSignal Abandoned(IReadOnlyList<AbandonedRun> runs, string machine) =>
+        new($"jobs:abandoned@{machine}", "jobs", runs.Count > 0 ? HealthRules.Warning : HealthRules.Ok, $"کارهای بی‌پاسخ روی {machine}",
+            runs.Count == 0 ? "همهٔ کارها در مهلت خود تمام یا متوقف شدند."
+                : $"{PersianText.ToPersianDigits(runs.Count.ToString())} کار پس از مهلت اجرای خود به توقف پاسخ نداد و هنوز اجرا می‌شود ("
+                  + string.Join("، ", runs.Take(5).Select(r => r.Kind)) + ")؛ برای پایان دادن به آن، سرویس روال را دوباره راه‌اندازی کنید.",
+            Perm.ManageQueue);
 }
 
 /// <summary>
 /// Health alerts: every server checks its rules every minute (disks, memory, its AI runtime and the certificate it
-/// serves, and the queue the servers share) and tells the people who can act on a problem — in the app and, as
-/// the notification template «system.alert» and their preferences allow, by email — once, again when it gets worse
-/// or after the repeat hours, and when it is resolved (<see cref="AlertPolicy"/>). It runs beside the queue, not in
-/// it: a stuck queue must not silence the alert about it. The state of each key is one row of core.health_alerts,
-/// updated under a row lock, so servers checking the same key at once send one notice.
+/// serves, its job handlers that did not stop, and the queue the servers share) and tells the people who can act on
+/// a problem — in the app and, as the notification template «system.alert» and their preferences allow, by email —
+/// once, again when it gets worse or after the repeat hours, and when it is resolved (<see cref="AlertPolicy"/>). It
+/// runs beside the queue, not in it: a stuck queue must not silence the alert about it. The state of each key is one
+/// row of core.health_alerts, updated under a row lock, so servers checking the same key at once send one notice.
 /// </summary>
 public sealed class HealthAlertService(
     Db db,
@@ -137,6 +145,7 @@ public sealed class HealthAlertService(
     SettingsService settings,
     IAiGateway ai,
     ResourceGovernor governor,
+    JobWorker worker,
     PrincipalDirectory directory,
     IServiceScopeFactory scopes,
     IServiceProvider services,
@@ -203,6 +212,7 @@ public sealed class HealthAlertService(
         list.Add(AlertRules.Memory(governor.Current, s, _machine));
         list.Add(AlertRules.Ai(ai.Status(), s, _machine));
         list.Add(AlertRules.Certificate(ServedCertificateExpiry(), now, s, _machine));
+        list.Add(AlertRules.Abandoned(worker.Abandoned(), _machine));
         return list;
     }
 

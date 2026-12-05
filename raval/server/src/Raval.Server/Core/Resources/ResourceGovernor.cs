@@ -21,7 +21,7 @@ public sealed record ResourceSnapshot(
     int ActiveRequests);
 
 [SettingsSection("queue", Perm.ManageQueue)]
-public sealed class QueueSettings
+public sealed class QueueSettings : IValidatedSettings
 {
     /// <summary>Overrides of the per-lane worker count chosen from the hardware profile (lane → workers).</summary>
     public Dictionary<string, int> LaneConcurrency { get; set; } = [];
@@ -32,6 +32,19 @@ public sealed class QueueSettings
     public string OffPeakEnd { get; set; } = "07:00";
     /// <summary>Under this CPU percent (and normal memory) bulk work may also run during working hours.</summary>
     public int IdleCpuPercent { get; set; } = 35;
+    /// <summary>Time limits of one run in minutes, by job kind or by lane (a kind's wins; <see cref="Jobs.JobLimits"/>).</summary>
+    public Dictionary<string, int> TimeLimitMinutes { get; set; } = [];
+
+    public Dictionary<string, string[]> Validate()
+    {
+        var e = new Dictionary<string, string[]>();
+        var limits = TimeLimitMinutes.Where(x => string.IsNullOrWhiteSpace(x.Key) || x.Value < 1 || x.Value > Jobs.JobLimits.MaxMinutes).Select(x => x.Key).ToList();
+        if (limits.Count > 0)
+            e["timeLimitMinutes"] = [$"مهلت اجرا باید بین ۱ و {PersianText.ToPersianDigits(Jobs.JobLimits.MaxMinutes.ToString())} دقیقه باشد: {string.Join("، ", limits)}"];
+        var lanes = LaneConcurrency.Where(x => x.Value < 0 || x.Value > 64).Select(x => x.Key).ToList();
+        if (lanes.Count > 0) e["laneConcurrency"] = [$"کارگر هم‌زمان هر خط باید بین ۱ و ۶۴ باشد: {string.Join("، ", lanes)}"];
+        return e;
+    }
 }
 
 /// <summary>

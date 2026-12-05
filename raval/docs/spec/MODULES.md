@@ -241,7 +241,7 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,
-  storage, backup, retention, queue console (lanes, pause/resume, jobs, retry/cancel), resource monitor (live
+  storage, backup, retention, queue console (lanes, pause/resume, jobs, retry/cancel, time limits per lane and kind), resource monitor (live
   CPU/RAM/pressure, lanes, AI), audit log viewer with filters + chain verification, sessions, delegations,
   access requests/reviews, reports of access, and a «راهنما» help page.
 

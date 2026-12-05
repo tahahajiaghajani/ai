@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Alert, Button, Card, Col, Form, Input, InputNumber, Popconfirm, Row, Select, Space, Table, Tabs, Tag, Tooltip, Typography } from "antd";
 import { PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from "@ant-design/icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -91,7 +91,7 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
           { title: "اولویت", dataIndex: "priority", render: (v) => faNum(v) },
           { title: "تلاش", render: (_, j: any) => `${faNum(j.attempts)}/${faNum(j.maxAttempts)}` },
           { title: "ساخت", render: (_, j: any) => <When value={j.createdAt} /> },
-          { title: "زمان اجرا", render: (_, j: any) => <When value={j.status === "queued" ? j.runAt : j.finishedAt ?? j.startedAt} /> },
+          { title: "زمان اجرا", render: (_, j: any) => <When value={j.status === "queued" ? j.runAt : j.status === "running" ? j.runStartedAt ?? j.startedAt : j.finishedAt ?? j.startedAt} /> },
           {
             title: "",
             width: 110,
@@ -108,20 +108,75 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
   );
 }
 
+/** Where a kind's time limit comes from (server: JobLimits.For). */
+const LIMIT_SOURCE: Record<string, string> = { kind: "تنظیم همین نوع", handler: "پیش‌فرض همین نوع", lane: "تنظیم خط", default: "پیش‌فرض خط" };
+const MAX_LIMIT_MINUTES = 7 * 24 * 60;
+
+type Limits = {
+  lanes: { lane: string; defaultMinutes: number; minutes?: number | null }[];
+  kinds: { kind: string; lane: string; handlerMinutes?: number | null; minutes: number; source: string }[];
+};
+
 function QueueSettingsForm() {
+  const qc = useQueryClient();
+  const refresh = useRefresh();
+  const limits = useQuery({ queryKey: ["queue-limits"], queryFn: () => api.get<Limits>("/admin/queue/limits") });
+  const lane = (name: string) => limits.data?.lanes.find((l) => l.lane === name);
   return (
     <SettingsForm section="queue" title="ظرفیت خط‌ها و ساعت کم‌باری"
+      onSaved={() => refresh("queue-limits")}
       transformIn={(v) => ({ ...v, laneConcurrency: Object.fromEntries(Object.keys(LANES).map((l) => [l, v.laneConcurrency?.[l] ?? null])) })}
-      transformOut={(v) => ({
-        ...v,
-        laneConcurrency: Object.fromEntries(Object.entries(v.laneConcurrency ?? {}).filter(([, n]) => typeof n === "number" && (n as number) > 0)),
-      })}>
+      transformOut={(v) => {
+        // limits of kinds the form does not list (a module no longer installed) stay as stored; a cleared box removes its own
+        const timeLimitMinutes: Record<string, number> = { ...(qc.getQueryData<any>(["settings", "queue"])?.timeLimitMinutes ?? {}) };
+        for (const [key, n] of Object.entries(v.timeLimitMinutes ?? {})) {
+          if (typeof n === "number" && n > 0) timeLimitMinutes[key] = n;
+          else delete timeLimitMinutes[key];
+        }
+        return {
+          ...v,
+          laneConcurrency: Object.fromEntries(Object.entries(v.laneConcurrency ?? {}).filter(([, n]) => typeof n === "number" && (n as number) > 0)),
+          timeLimitMinutes,
+        };
+      }}>
       <Card size="small" type="inner" title="کارگر هم‌زمان هر خط (خالی = از روی سخت‌افزار)" style={{ marginBottom: 16 }}>
         <Row gutter={12}>
           {Object.entries(LANES).map(([l, label]) => (
             <Col key={l} xs={12} md={8}><Form.Item name={["laneConcurrency", l]} label={label}><InputNumber min={1} max={64} /></Form.Item></Col>
           ))}
         </Row>
+      </Card>
+      <Card size="small" type="inner" title="مهلت اجرای هر کار به دقیقه (خالی = پیش‌فرض)" style={{ marginBottom: 16 }}>
+        <ErrorAlert error={limits.error} />
+        <Typography.Paragraph type="secondary">
+          کاری که از مهلت خود بگذرد متوقف می‌شود و تا پایان تلاش‌هایش دوباره اجرا می‌شود. مهلت یک نوع کار بر مهلت خط آن مقدم است.
+        </Typography.Paragraph>
+        <Row gutter={12}>
+          {Object.entries(LANES).map(([l, label]) => (
+            <Col key={l} xs={12} md={8}>
+              <Form.Item name={["timeLimitMinutes", l]} label={label}>
+                <InputNumber min={1} max={MAX_LIMIT_MINUTES} placeholder={faNum(lane(l)?.defaultMinutes)} />
+              </Form.Item>
+            </Col>
+          ))}
+        </Row>
+        <Table size="small" rowKey="kind" loading={limits.isLoading} dataSource={limits.data?.kinds ?? []} pagination={{ pageSize: 10, hideOnSinglePage: true }}
+          columns={[
+            { title: "نوع کار", dataIndex: "kind", render: (v) => <Ltr>{v}</Ltr> },
+            { title: "خط", dataIndex: "lane", render: (v) => LANES[v] ?? v },
+            { title: "مهلت کنونی", render: (_, k) => <>{faNum(k.minutes)} دقیقه <Tag>{LIMIT_SOURCE[k.source] ?? k.source}</Tag></> },
+            {
+              title: "مهلت ویژه",
+              width: 140,
+              render: (_, k) => (
+                <Form.Item name={["timeLimitMinutes", k.kind]} noStyle>
+                  {/* without a limit of its own: its handler's, else its lane's */}
+                  <InputNumber min={1} max={MAX_LIMIT_MINUTES} aria-label={`مهلت ${k.kind}`}
+                    placeholder={faNum(k.handlerMinutes ?? lane(k.lane)?.minutes ?? lane(k.lane)?.defaultMinutes ?? k.minutes)} />
+                </Form.Item>
+              ),
+            },
+          ]} />
       </Card>
       <Space wrap>
         <Form.Item name="offPeakStart" label="آغاز ساعت کم‌باری" rules={[timeRule]}><TimeInput /></Form.Item>

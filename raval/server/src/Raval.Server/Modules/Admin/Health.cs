@@ -4,6 +4,7 @@ using Raval.App;
 using Raval.Core.Ai;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
+using Raval.Core.Jobs;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Security;
@@ -21,8 +22,45 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 /// queue's wait and the certificate use the thresholds of the monitoring settings (<see cref="HealthRules"/>), which
 /// the alerts share.
 /// </summary>
-public sealed class HealthService(Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, IServiceProvider services)
+public sealed class HealthService(
+    Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, JobWorker worker, JobRegistry registry, IServiceProvider services)
 {
+    /// <summary>
+    /// Runs past their time limit (<see cref="JobLimits"/>): those the database still shows running beyond the limit and
+    /// its grace (whichever server runs them: a worker that cannot finish them), and this server's handlers that were
+    /// given up but have not returned (they hold what they hold until the service restarts).
+    /// </summary>
+    public async Task<HealthCheck> JobLimitsCheck(CancellationToken ct)
+    {
+        var q = await settings.Get<QueueSettings>(ct);
+        var own = registry.Limits.ToDictionary(x => x.Kind, x => x.TimeLimit);
+        var running = await db.Query<(Guid Id, string Kind, string Lane, DateTime Started, string? LockedBy)>("""
+            select id, kind, lane, coalesce(run_started_at, started_at, now()), locked_by from core.jobs where status = 'running'
+            """, ct: ct);
+        var now = DateTime.UtcNow;
+        var over = running
+            .Select(r => (Run: r, Limit: JobLimits.For(r.Kind, r.Lane, own.GetValueOrDefault(r.Kind), q).Limit))
+            .Where(x => now - x.Run.Started > x.Limit + JobLimits.Grace(x.Limit))
+            .OrderBy(x => x.Run.Started).ToList();
+        var abandoned = worker.Abandoned();
+        if (over.Count == 0 && abandoned.Count == 0)
+            return new("job_limits", "مهلت اجرای کارها", HealthRules.Ok, "هیچ کاری از مهلت اجرای خود نگذشته است.");
+        string Fa(int n) => PersianText.ToPersianDigits(n.ToString());
+        string Minutes(DateTime from) => Fa((int)(now - from).TotalMinutes);
+        var parts = new List<string>();
+        if (over.Count > 0)
+            parts.Add($"{Fa(over.Count)} کار بیش از مهلت خود در حال اجراست: "
+                + string.Join("، ", over.Take(5).Select(x => $"{x.Run.Kind} ({Minutes(x.Run.Started)} دقیقه، مهلت {JobLimits.Describe(x.Limit)})")));
+        if (abandoned.Count > 0)
+            parts.Add($"{Fa(abandoned.Count)} کار روی {Environment.MachineName} پس از مهلت خود به توقف پاسخ نداد و هنوز اجرا می‌شود ("
+                + string.Join("، ", abandoned.Take(5).Select(a => a.Kind)) + ")؛ برای پایان دادن به آن، سرویس را دوباره راه‌اندازی کنید.");
+        return new("job_limits", "مهلت اجرای کارها", HealthRules.Warning, string.Join(" ", parts), new
+        {
+            overrun = over.Select(x => new { x.Run.Id, x.Run.Kind, x.Run.Lane, startedAt = x.Run.Started, x.Run.LockedBy, limitMinutes = x.Limit.TotalMinutes }),
+            abandoned,
+        });
+    }
+
     private static readonly DateTime Started = DateTime.UtcNow;
 
     public async Task<object> Check(CancellationToken ct)
@@ -83,6 +121,8 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         checks.Add(new("queue", "صف کارها", HealthRules.Worst([HealthRules.QueueWait(oldest, monitoring), failed > 20 ? HealthRules.Warning : HealthRules.Ok]),
             $"{Fa(due)} کار در انتظار، قدیمی‌ترین {Fa(oldest / 60)} دقیقه؛ {Fa(failed)} کار ناموفق در ۲۴ ساعت",
             new { due, oldestSeconds = Math.Round(oldest), failedLastDay = failed, lanes = q.Select(x => new { x.Lane, x.Due, x.OldestSeconds, x.Failed }) }));
+
+        checks.Add(await JobLimitsCheck(ct));
 
         // resources
         var snap = governor.Current;

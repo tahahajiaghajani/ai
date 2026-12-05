@@ -344,13 +344,33 @@ public sealed class CoreModule : IModule
                 """, ct: ct);
             return Results.Ok(new { counts, lastHour = hour, lanes = worker.States() });
         });
+        // the time limit of one run per lane and per kind (Core/Jobs/JobLimits.cs), for the queue page's settings
+        g.MapGet("/queue/limits", async (UserContext who, AccessService access, SettingsService settings, JobRegistry registry, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageQueue, ct);
+            var q = await settings.Get<QueueSettings>(ct);
+            return Results.Ok(new
+            {
+                lanes = Lanes.All.Select(l => new
+                {
+                    lane = l,
+                    defaultMinutes = JobLimits.LaneDefault(l).TotalMinutes,
+                    minutes = q.TimeLimitMinutes.TryGetValue(l, out var m) && m > 0 ? m : (int?)null,
+                }),
+                kinds = registry.Limits.OrderBy(k => k.Lane).ThenBy(k => k.Kind).Select(k =>
+                {
+                    var (limit, source) = JobLimits.For(k.Kind, k.Lane, k.TimeLimit, q);
+                    return new { kind = k.Kind, lane = k.Lane, handlerMinutes = k.TimeLimit?.TotalMinutes, minutes = limit.TotalMinutes, source };
+                }),
+            });
+        });
         g.MapGet("/queue/jobs", async (string? lane, string? status, string? kind, int? page, int? pageSize, UserContext who, AccessService access, Db db, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
             var p = new PageQuery(page ?? 1, pageSize ?? 50);
             var where = "where (@lane::text is null or lane = @lane) and (@status::text is null or status = @status) and (@kind::text is null or kind = @kind)";
             var args = new { lane, status, kind, p.SafeSize, p.Offset };
-            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
+            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
             var total = await db.Scalar<long>($"select count(*) from core.jobs {where}", args, ct);
             return Results.Ok(new Paged<JobRow>(items, total, p.SafePage, p.SafeSize));
         });

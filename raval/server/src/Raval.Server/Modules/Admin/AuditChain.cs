@@ -251,6 +251,8 @@ public sealed class AuditVerifyJob(AuditChainService chain) : IJobHandler
     public const string KindName = "admin.audit_verify";
     public string Kind => KindName;
     public string Lane => Lanes.System;
+    /// <summary>The whole chain is read again: millions of rows on an old installation.</summary>
+    public TimeSpan? TimeLimit => TimeSpan.FromHours(4);
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {

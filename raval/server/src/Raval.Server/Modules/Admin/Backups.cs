@@ -244,6 +244,8 @@ public sealed class BackupJob(BackupService backups, SettingsService settings, D
     public const string KindName = "admin.backup";
     public string Kind => KindName;
     public string Lane => Lanes.System;
+    /// <summary>A large database and the first copy of the files to a network share take hours.</summary>
+    public TimeSpan? TimeLimit => TimeSpan.FromHours(12);
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {

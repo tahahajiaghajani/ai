@@ -14,6 +14,9 @@ namespace Raval.Core.Jobs;
 
 public sealed record LaneState(string Lane, int Concurrency, int Running, bool Paused, bool Throttled, long Completed, long Failed, double AvgMs);
 
+/// <summary>A handler given up after its time limit (or an abort) that has not returned yet.</summary>
+public sealed record AbandonedRun(Guid Id, string Kind, string Lane, DateTime StartedAt, DateTime GivenUpAt, string Machine);
+
 /// <summary>
 /// Runs queued jobs: per lane a loop that claims up to its free worker slots with FOR UPDATE SKIP LOCKED,
 /// fair across owners (one job per owner per round before a second one), highest priority first. Jobs with
@@ -36,7 +39,8 @@ public sealed class JobWorker(
     private readonly string _worker = $"{Environment.MachineName}:{Environment.ProcessId}";
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _wake = new();
     private readonly ConcurrentDictionary<string, int> _running = new();
-    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _inflight = new();
+    private readonly ConcurrentDictionary<Guid, Running> _inflight = new();
+    private readonly ConcurrentDictionary<Guid, AbandonedRun> _abandoned = new();
     private readonly ConcurrentDictionary<string, (long Done, long Failed, double TotalMs)> _stats = new();
 
     public IReadOnlyList<LaneState> States()
@@ -56,7 +60,11 @@ public sealed class JobWorker(
     public void Wake(string lane) { if (_wake.TryGetValue(lane, out var s) && s.CurrentCount == 0) s.Release(); }
 
     /// <summary>Cancels a running job of this process (the handler sees its token cancelled).</summary>
-    public bool Abort(Guid id) { if (_inflight.TryGetValue(id, out var cts)) { cts.Cancel(); return true; } return false; }
+    public bool Abort(Guid id) { if (_inflight.TryGetValue(id, out var run)) { run.Stop(StopReason.Abort); return true; } return false; }
+
+    /// <summary>Handlers of this process that did not stop after their time limit (or an abort) and were given up:
+    /// they still run, holding what they hold, until they return (a restart of the service ends them).</summary>
+    public IReadOnlyList<AbandonedRun> Abandoned() => _abandoned.Values.OrderBy(a => a.GivenUpAt).ToList();
 
     /// <summary>
     /// Runs the lanes until the server stops. Jobs stop first: as soon as the stop begins (ApplicationStopping, before any
@@ -73,7 +81,7 @@ public sealed class JobWorker(
         {
             using var scope = scopes.CreateScope();
             var h = (IJobHandler)scope.ServiceProvider.GetRequiredService(reg.Type);
-            registry.Add(h.Kind, h.Lane, reg.Type);
+            registry.Add(h.Kind, h.Lane, reg.Type, h.TimeLimit);
         }
         foreach (var l in Lanes.All) _wake[l] = new SemaphoreSlim(0);
         await ReleaseOwnClaims(stop);
@@ -182,36 +190,71 @@ public sealed class JobWorker(
             )
             update core.jobs j
                set status = 'running', locked_by = @worker, locked_until = now() + @lease, attempts = j.attempts + 1,
-                   started_at = coalesce(j.started_at, now())
+                   started_at = coalesce(j.started_at, now()), run_started_at = now()
               from pick where j.id = pick.id and j.status = 'queued'
             returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.owner_id
             """, new { lane, n, bulk, worker = _worker, lease = Lease }, cancellationToken: ct))).ToList();
     }
 
+    private enum StopReason { None = 0, TimeLimit = 1, Abort = 2 }
+
+    /// <summary>
+    /// A run of this process: the handler's token (cancelled at the time limit, by an abort and when the server stops)
+    /// and <see cref="GiveUp"/>, cancelled when the worker stops waiting for a handler that does not stop: the grace
+    /// after the limit or the abort (<see cref="JobLimits.Grace"/>).
+    /// </summary>
+    private sealed class Running(CancellationTokenSource cts) : IDisposable
+    {
+        private int _reason;
+        private Timer? _clock;
+        public CancellationTokenSource Cts { get; } = cts;
+        public CancellationTokenSource GiveUp { get; } = new();
+        public TimeSpan Limit { get; private set; } = JobLimits.OtherLanes;
+        public DateTime StartedAt { get; } = DateTime.UtcNow;
+        public StopReason Reason => (StopReason)Volatile.Read(ref _reason);
+
+        public void Start(TimeSpan limit)
+        {
+            Limit = limit;
+            _clock = new Timer(_ => Stop(StopReason.TimeLimit), null, limit, Timeout.InfiniteTimeSpan);
+        }
+
+        public void Stop(StopReason reason)
+        {
+            if (Interlocked.CompareExchange(ref _reason, (int)reason, 0) != 0) return;
+            try
+            {
+                Cts.Cancel();
+                GiveUp.CancelAfter(JobLimits.Grace(Limit));
+            }
+            catch (ObjectDisposedException) { /* the run ended meanwhile */ }
+        }
+
+        public void Dispose()
+        {
+            _clock?.Dispose();
+            GiveUp.Dispose();
+        }
+    }
+
+    /// <summary>The handler did not return after its time limit (or an abort) and its grace.</summary>
+    private sealed class GivenUpException : Exception;
+
     private async Task Run(Claimed job, CancellationToken stop)
     {
         _running.AddOrUpdate(job.Lane, 1, (_, v) => v + 1);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        _inflight[job.Id] = cts;
+        using var run = new Running(cts);
+        _inflight[job.Id] = run;
         var sw = Stopwatch.StartNew();
         using var heartbeat = new Timer(_ => _ = Renew(job.Id), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
         JobOutcome outcome;
         try
         {
-            if (!registry.TryGet(job.Kind, out var h)) outcome = JobOutcome.Fail($"no handler for job kind '{job.Kind}'");
-            else
-            {
-                await using var scope = scopes.CreateAsyncScope();
-                var handler = (IJobHandler)(scope.ServiceProvider.GetService(h.Type) ?? ActivatorUtilities.CreateInstance(scope.ServiceProvider, h.Type));
-                var ctx = new JobContext
-                {
-                    Id = job.Id, Kind = job.Kind, Lane = job.Lane, Payload = job.Payload ?? new JsonObject(), Attempt = job.Attempts,
-                    MaxAttempts = job.MaxAttempts, OwnerId = job.OwnerId, Services = scope.ServiceProvider,
-                    ProgressWriter = p => db.Exec("update core.jobs set progress = @p where id = @id",
-                        new { id = job.Id, p = new Jsonb(JsonSerializer.SerializeToNode(p, Json.Options)) }),
-                };
-                outcome = await handler.Handle(ctx, cts.Token);
-            }
+            outcome = await Execute(job, run, stop);
+            // a handler that caught the cancellation of its time limit and failed: the limit is why
+            if (run.Reason == StopReason.TimeLimit && outcome.Kind is JobOutcomeKind.Retry or JobOutcomeKind.Fail)
+                outcome = JobOutcome.Retry(JobLimits.TimedOut(run.Limit));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -219,6 +262,20 @@ public sealed class JobWorker(
             await Finish(job, outcome, sw.Elapsed, countAttempt: false);
             Done(job, sw, ok: true);
             return;
+        }
+        catch (GivenUpException)
+        {
+            log.LogError("job {Kind} {Id} did not stop after its time limit ({Limit}) or abort; its worker takes the next job and the handler is left running",
+                job.Kind, job.Id, run.Limit);
+            // the handler may still be at work: it runs again no sooner than another limit later
+            outcome = run.Reason == StopReason.Abort
+                ? JobOutcome.Fail("لغو شد.")
+                : JobOutcome.Retry(JobLimits.GivenUp(run.Limit), Backoff(job.Attempts) > run.Limit ? null : run.Limit);
+        }
+        catch (OperationCanceledException) when (run.Reason == StopReason.TimeLimit)
+        {
+            log.LogWarning("job {Kind} {Id} reached its time limit ({Limit}, attempt {Attempt}/{Max})", job.Kind, job.Id, run.Limit, job.Attempts, job.MaxAttempts);
+            outcome = JobOutcome.Retry(JobLimits.TimedOut(run.Limit));
         }
         catch (OperationCanceledException)
         {
@@ -232,6 +289,53 @@ public sealed class JobWorker(
         try { await Finish(job, outcome, sw.Elapsed, countAttempt: true); }
         catch (Exception e) { log.LogError(e, "could not record outcome of job {Id}", job.Id); }
         Done(job, sw, outcome.Kind is JobOutcomeKind.Done or JobOutcomeKind.Continue);
+    }
+
+    /// <summary>
+    /// Runs the handler (on the thread pool, so even one that blocks its thread cannot hold the worker) under its time
+    /// limit, and waits for it until the limit's grace (<see cref="Running"/>). A handler given up keeps its scope until
+    /// it returns, and is listed in <see cref="Abandoned"/> meanwhile; what it returns then is not recorded (the
+    /// outcome was, and the lease guard of <see cref="Finish"/> refuses a late one).
+    /// </summary>
+    private async Task<JobOutcome> Execute(Claimed job, Running run, CancellationToken stop)
+    {
+        if (!registry.TryGet(job.Kind, out var h)) return JobOutcome.Fail($"no handler for job kind '{job.Kind}'");
+        var scope = scopes.CreateAsyncScope();
+        Task<JobOutcome> work;
+        try
+        {
+            var handler = (IJobHandler)(scope.ServiceProvider.GetService(h.Type) ?? ActivatorUtilities.CreateInstance(scope.ServiceProvider, h.Type));
+            run.Start(JobLimits.For(job.Kind, job.Lane, handler.TimeLimit, await settings.Get<QueueSettings>(stop)).Limit);
+            var ctx = new JobContext
+            {
+                Id = job.Id, Kind = job.Kind, Lane = job.Lane, Payload = job.Payload ?? new JsonObject(), Attempt = job.Attempts,
+                MaxAttempts = job.MaxAttempts, OwnerId = job.OwnerId, Services = scope.ServiceProvider,
+                ProgressWriter = p => db.Exec("update core.jobs set progress = @p where id = @id",
+                    new { id = job.Id, p = new Jsonb(JsonSerializer.SerializeToNode(p, Json.Options)) }),
+            };
+            var token = run.Cts.Token;
+            work = Task.Run(() => handler.Handle(ctx, token), CancellationToken.None);
+        }
+        catch
+        {
+            await scope.DisposeAsync();
+            throw;
+        }
+        var givenUp = Task.Delay(Timeout.Infinite, run.GiveUp.Token);
+        if (await Task.WhenAny(work, givenUp) == work)
+        {
+            await scope.DisposeAsync();
+            return await work;
+        }
+        var abandoned = new AbandonedRun(job.Id, job.Kind, job.Lane, run.StartedAt, DateTime.UtcNow, Environment.MachineName);
+        _abandoned[job.Id] = abandoned;
+        _ = work.ContinueWith(async t =>
+        {
+            _abandoned.TryRemove(job.Id, out _);
+            log.LogWarning(t.Exception?.GetBaseException(), "job {Kind} {Id}, given up at {GivenUpAt:O}, ended at last ({Status})", job.Kind, job.Id, abandoned.GivenUpAt, t.Status);
+            await scope.DisposeAsync();
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
+        throw new GivenUpException();
     }
 
     private void Done(Claimed job, Stopwatch sw, bool ok)

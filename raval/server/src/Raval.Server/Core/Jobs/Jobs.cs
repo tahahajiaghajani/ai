@@ -72,6 +72,9 @@ public interface IJobHandler
 {
     string Kind { get; }
     string Lane { get; }
+    /// <summary>How long one run may take when the queue settings name no limit for the kind (null = the lane's;
+    /// <see cref="JobLimits"/>). At the limit the token is cancelled.</summary>
+    TimeSpan? TimeLimit => null;
     Task<JobOutcome> Handle(JobContext job, CancellationToken ct);
 }
 
@@ -90,6 +93,8 @@ public sealed class JobRow
     public string? LastError { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime? StartedAt { get; set; }
+    /// <summary>When the current (or last) run started; <see cref="StartedAt"/> is the first.</summary>
+    public DateTime? RunStartedAt { get; set; }
     public DateTime? FinishedAt { get; set; }
     public JsonNode? Progress { get; set; }
     public JsonNode? Payload { get; set; }
@@ -142,16 +147,18 @@ public sealed class JobQueue(Db db)
         db.Exec("update core.jobs set status = 'queued', run_at = now(), attempts = 0, last_error = null, finished_at = null where id = @id and status in ('failed','dead','cancelled')", new { id }, ct);
 
     public Task<JobRow?> Get(Guid id, CancellationToken ct = default) =>
-        db.One<JobRow>("select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, finished_at, progress, payload, result from core.jobs where id = @id", new { id }, ct);
+        db.One<JobRow>("select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress, payload, result from core.jobs where id = @id", new { id }, ct);
 }
 
-/// <summary>Registry of handlers by kind.</summary>
+/// <summary>Registry of handlers by kind (with the handler's own time limit, for the queue page and the health check;
+/// a run reads it from the handler itself).</summary>
 public sealed class JobRegistry
 {
-    private readonly ConcurrentDictionary<string, (Type Type, string Lane)> _kinds = new();
-    public void Add(string kind, string lane, Type type) => _kinds[kind] = (type, lane);
-    public bool TryGet(string kind, out (Type Type, string Lane) h) => _kinds.TryGetValue(kind, out h);
+    private readonly ConcurrentDictionary<string, (Type Type, string Lane, TimeSpan? TimeLimit)> _kinds = new();
+    public void Add(string kind, string lane, Type type, TimeSpan? timeLimit = null) => _kinds[kind] = (type, lane, timeLimit);
+    public bool TryGet(string kind, out (Type Type, string Lane, TimeSpan? TimeLimit) h) => _kinds.TryGetValue(kind, out h);
     public IEnumerable<(string Kind, string Lane)> Kinds => _kinds.Select(k => (k.Key, k.Value.Lane));
+    public IEnumerable<(string Kind, string Lane, TimeSpan? TimeLimit)> Limits => _kinds.Select(k => (k.Key, k.Value.Lane, k.Value.TimeLimit));
 }
 
 public static class JobServiceExtensions
