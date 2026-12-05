@@ -33,7 +33,7 @@ public class AccessRequestStepsTests(AdminApp app) : IClassFixture<AdminApp>
     private Task<bool> Notified(Guid user, string request, string kind = "access.request") => app.Db.Scalar<bool>(
         "select exists(select 1 from core.notifications where user_id = @user and kind = @kind and data->>'request' = @request)", new { user, request, kind });
 
-    private Task<string> Status(string request) => app.Db.Scalar<string>("select status from iam.access_requests where id = @request::uuid", new { request });
+    private Task<string?> Status(string request) => app.Db.Scalar<string>("select status from iam.access_requests where id = @request::uuid", new { request });
 
     [DbFact]
     public async Task RefusalsNameWhatToRequestAccessTo()

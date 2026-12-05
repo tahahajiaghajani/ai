@@ -45,8 +45,8 @@ public class EntitlementExportTests(AdminApp app) : IClassFixture<AdminApp>
         book.Worksheet("مشخصات").RowsUsed().ToDictionary(r => r.Cell(1).GetString(), r => r.Cell(2).GetFormattedString());
 
     /// <summary>The details of the auditor's latest event of <paramref name="action"/>.</summary>
-    private async Task<JsonObject> Audited(string action) => JsonNode.Parse(await app.Db.Scalar<string>(
-        "select details::text from core.audit_log where action = @action and actor_name = 'ممیز داخلی' order by id desc limit 1", new { action }))!.AsObject();
+    private async Task<JsonObject> Audited(string action) => JsonNode.Parse((await app.Db.Scalar<string>(
+        "select details::text from core.audit_log where action = @action and actor_name = 'ممیز داخلی' order by id desc limit 1", new { action }))!)!.AsObject();
 
     [DbFact]
     public async Task AuditorsTakeAwayWhoHasAccessToWhat()

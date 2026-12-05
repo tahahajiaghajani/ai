@@ -52,7 +52,7 @@ public sealed class EntitlementExport(AccessReportService reports, SodService so
 
     private static DateTime? Time(JsonNode? n) => n is JsonValue v && v.TryGetValue<DateTime>(out var d) ? d : null;
 
-    private static IEnumerable<JsonNode> Items(JsonNode? n) => n is JsonArray a ? a.Where(x => x is not null)! : [];
+    private static IEnumerable<JsonNode> Items(JsonNode? n) => n is JsonArray a ? a.OfType<JsonNode>() : [];
 
     private static string PermText(JsonNode? codes) => string.Join("، ", Items(codes).Select(c => Name(PermNames, Str(c)) ?? ""));
 

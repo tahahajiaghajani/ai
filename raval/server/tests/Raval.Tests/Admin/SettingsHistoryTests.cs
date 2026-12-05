@@ -17,8 +17,8 @@ public class SettingsHistoryTests(AdminApp app) : IClassFixture<AdminApp>
 
     private static async Task<JsonArray> History(HttpClient c, string section) => (await c.GetJson($"/api/admin/settings/{section}/history")).AsArray();
 
-    private async Task<JsonObject> LastAudit(string action, string objectId) => JsonNode.Parse(await app.Db.Scalar<string>(
-        "select details::text from core.audit_log where action = @action and object_id = @objectId order by id desc limit 1", new { action, objectId }))!.AsObject();
+    private async Task<JsonObject> LastAudit(string action, string objectId) => JsonNode.Parse((await app.Db.Scalar<string>(
+        "select details::text from core.audit_log where action = @action and object_id = @objectId order by id desc limit 1", new { action, objectId }))!)!.AsObject();
 
     private static JsonObject? Change(JsonObject details, string field) =>
         details["changes"]!.AsArray().FirstOrDefault(c => c!["field"]!.GetValue<string>() == field)?.AsObject();
