@@ -241,10 +241,23 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
     public enum UpsertKind { Created, Updated, Unchanged, Skipped }
     public sealed record UpsertResult(Guid? Id, UpsertKind Kind, string? Problem = null);
 
-    /// <summary>The unit with the department's name or code (the shallowest one), for departments without a mapping.</summary>
+    /// <summary>
+    /// The unit with the department's name or code (the shallowest one, the oldest of equally deep ones), for departments
+    /// without a mapping. <see cref="UnitsNamedSql"/> answers the same for many departments at once.
+    /// </summary>
     internal const string UnitNamedSql = """
         select id from iam.org_units where deleted_at is null and (core.fa_normalize(name) = core.fa_normalize(@department) or code = @department)
-        order by cardinality(path) limit 1
+        order by cardinality(path), id limit 1
+        """;
+
+    /// <summary><see cref="UnitNamedSql"/> for every department of <c>@departments</c> (text[]): rows (department, id).</summary>
+    internal const string UnitsNamedSql = """
+        with k as (select d, core.fa_normalize(d) as n from unnest(@departments::text[]) d),
+             u as (select id, path, core.fa_normalize(name) as n, code from iam.org_units where deleted_at is null),
+             m as (select k.d, u.id, u.path from k join u on u.n = k.n
+                   union all
+                   select k.d, u.id, u.path from k join u on u.code = k.d)
+        select distinct on (d) d as department, id from m order by d, cardinality(path), id
         """;
 
     /// <summary>The explicit mapping of a department (compared as Persian text), if any.</summary>
