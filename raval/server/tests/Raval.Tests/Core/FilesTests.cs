@@ -139,6 +139,12 @@ public class BlobNameTests
     [InlineData("tab\tname\".txt", "tab_name_.txt")]
     [InlineData("", "file")]
     [InlineData("folder/", "file")]
+    // Windows drops a name's trailing dots and spaces when it saves the file: «setup.exe.» is setup.exe
+    [InlineData("setup.exe.", "setup.exe")]
+    [InlineData("setup.exe ", "setup.exe")]
+    [InlineData("setup.exe . .", "setup.exe")]
+    [InlineData("نامهٔ نهایی.pdf..", "نامهٔ نهایی.pdf")]
+    [InlineData(". .", "file")]
     public void Stored_names_are_the_same_on_every_system(string uploaded, string stored) =>
         Assert.Equal(stored, Raval.Core.Storage.BlobStore.SafeName(uploaded));
 }

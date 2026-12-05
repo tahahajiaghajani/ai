@@ -344,6 +344,38 @@ public class AttachmentTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ABlockedTypeStaysBlockedWithATrailingDotOrSpace()
+    {
+        var s = await Init();
+        var rid = await Request(s, "وام نوع مسدود");
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        await settings.Set(new StorageSettings(), null);
+        Assert.Contains(".exe", (await settings.Get<StorageSettings>()).BlockedExtensions);
+        // Windows saves «setup.exe.» or «setup.exe » as setup.exe: refused like it, under the name Windows gives it
+        foreach (var name in new[] { "setup.exe", "setup.exe.", "setup.exe ", "setup.exe . .", "SETUP.EXE.." })
+        {
+            using var content = new MultipartFormDataContent();
+            content.Add(new ByteArrayContent("MZ"u8.ToArray()), "file", name);
+            var r = await s.Clerk.PostAsync("/api/files", content);
+            Assert.True((int)r.StatusCode == 400, $"«{name}»: {(int)r.StatusCode} {await r.Content.ReadAsStringAsync()}");
+            Assert.Equal("بارگذاری فایل‌های «.exe» مجاز نیست.", await Title(r));
+        }
+        // a file stored under such a name before is not attached either, to the record nor by a comment
+        var old = await Upload(s.Clerk, "setup.pdf");
+        await app.Database.Db.Exec("update core.blobs set file_name = 'setup.exe. ' where id = @old", new { old });
+        var refused = await Attach(s.Clerk, s, rid, old);
+        Assert.Equal(400, (int)refused.StatusCode);
+        Assert.Equal("پیوست فایل‌های «.exe» مجاز نیست: «setup.exe. ».", await Title(refused));
+        Assert.Equal(400, await s.Clerk.PostAsJsonAsync(Url(s, rid, "/comments"), new { body = "", attachments = new[] { old } }).Status());
+        Assert.Empty((await Attachments(s.Clerk, s, rid)).AsArray());
+        Assert.Empty((await s.Clerk.GetJson(Url(s, rid, "/comments"))).AsArray());
+        // a name with its dots inside is the type its last one says
+        var report = await Upload(s.Clerk, "گزارش.exe.pdf. ");
+        Assert.Equal("گزارش.exe.pdf", await app.Database.Db.Scalar<string>("select file_name from core.blobs where id = @report", new { report }));
+        Assert.Equal(200, await Attach(s.Clerk, s, rid, report).Status());
+    }
+
+    [DbFact]
     public async Task AFileAttachedSinceIsNoEventOfARule()
     {
         var s = await Init();

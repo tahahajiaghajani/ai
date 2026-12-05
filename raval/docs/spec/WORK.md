@@ -154,7 +154,8 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     (`DELETE …/attachments/{aid}`) by whoever attached it while they may still attach, or by someone who may edit the
     record; a comment's files go only with the comment.
   - *Checks:* only the person's own uploads, each passing `BlobStore.Attachable` again under today's storage settings
-    (blocked extensions in any case/with or without the dot, the size limit, an infected scan) — all or none; at most
+    (blocked extensions in any case/with or without the dot, of the name as Windows saves it — trailing dots and spaces
+    dropped, so «setup.exe.» is an .exe; `SafeName` stores names so —, the size limit, an infected scan) — all or none; at most
     20 files per request or comment and 500 live files per record (its comments' included); a file already attached
     stays once.
   - *Reading:* `GET …/attachments` lists the record's files and those of the comments the person reads (none of a
