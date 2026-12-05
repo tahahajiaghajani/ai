@@ -236,6 +236,46 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'workspace.restored' and object_id = @id", new { id = s.Id.ToString() }));
     }
 
+    /// <summary>A form's key is unique across workspaces, so another workspace's process may show it at a step or save
+    /// records in it: archiving waits for those cases too, or they would be left with a step nobody may complete.</summary>
+    [DbFact]
+    public async Task AWorkspaceIsArchivedOnlyOnceOtherWorkspacesCasesThatWorkWithItsFormsHaveEnded()
+    {
+        var w = await AutomationWorld.Of(app);
+        var forms = await NewSpace(w, "shared");
+        var caller = await NewSpace(w, "caller");
+        var stepForm = "sharedstep_" + forms.Tag;
+        var recordForm = "sharedrec_" + forms.Tag;
+        await FormsKit.Form(w.Admin, forms.Id, stepForm, Schema);
+        var target = await FormsKit.Form(w.Admin, forms.Id, recordForm, Schema);
+        // one case of the other workspace waits at a step that shows the form …
+        var fills = await Process(w, caller.Id, "callfill_" + caller.Tag, B.Doc($$"""
+            {{B.Start()}}{{B.User("fill", B.UserTask(w.AdminId, new { form = new { key = stepForm } }))}}{{B.End()}}{{B.Flows("start", "fill", "end")}}
+            """));
+        var fill = (await w.Admin.PostJson($"/api/processes/{fills}/start", new { data = new { } }))["taskId"]!.GetValue<string>();
+        // … another one will save a record in the other form once its step without a form is done
+        var saves = await Process(w, caller.Id, "callsave_" + caller.Tag, B.Doc($$"""
+            {{B.Start()}}{{B.User("review", B.UserTask(w.AdminId))}}{{B.Service("save", new { connector = new { type = "formRecord", formKey = recordForm, mapping = new { customer = "'شرکت بتا'" } } })}}{{B.End()}}{{B.Flows("start", "review", "save", "end")}}
+            """));
+        var review = (await w.Admin.PostJson($"/api/processes/{saves}/start", new { data = new { } }))["taskId"]!.GetValue<string>();
+
+        var refused = await Archive(w.Admin, forms.Id);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        var body = await FormsKit.ErrorBody(refused);
+        Assert.Equal("in_use", body["code"]!.GetValue<string>());
+        Assert.Contains("۲ پروندهٔ در جریان", body["title"]!.GetValue<string>());
+        Assert.Contains("فضاهای کاری دیگر", body["title"]!.GetValue<string>());
+        Assert.Null(await app.Database.Db.Scalar<DateTime?>("select archived_at from core.workspaces where id = @id", new { id = forms.Id }));
+
+        // the step is completed into the form's workspace, which is not frozen
+        await w.Admin.PostJson($"/api/tasks/{fill}/complete", new { data = new { customer = "شرکت آلفا" } });
+        var still = await FormsKit.ErrorBody(await Archive(w.Admin, forms.Id));
+        Assert.Contains("۱ پروندهٔ در جریان", still["title"]!.GetValue<string>());
+        await w.Admin.PostJson($"/api/tasks/{review}/complete", new { data = new { } });
+        Assert.Equal(1, await app.Count("select count(*) from forms.records where form_id = @target and data->>'customer' = 'شرکت بتا'", new { target }));
+        (await Archive(w.Admin, forms.Id)).EnsureSuccessStatusCode();
+    }
+
     [DbFact]
     public async Task AnArchivedWorkspacesProcessesStartNoCaseByMessageTimerOrCallAndDoAgainOnceRestored()
     {

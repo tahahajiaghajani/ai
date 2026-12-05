@@ -31,13 +31,17 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   answers `form.archived` and no edit, delete or comment rights, list items `editable: false`, form summaries
   `workspaceArchived`, decision tables `canEdit: false`); global lists — workspaces, `/api/forms`, `/api/forms/mine`,
   `/api/processes`, startable processes, `/api/decisions` — leave it out.
-- Archiving is refused (409 `in_use`) while cases of its processes are active or suspended. While it is archived a
+- Archiving is refused (409 `in_use`) while cases of its processes are active or suspended, and while cases of other
+  workspaces' processes that work with its forms are (a form key is unique across workspaces: their version shows one
+  at a start or a step or saves records in one, their case record is in one, or an open step shows one). While it is archived a
   timer start's occurrences pass without a case (the next one stays queued, so the timer starts cases again once it is
   restored), a call activity of another workspace's process into one of its processes stops as an incident (retried
   after the restore), automation runs are skipped with `workspace_archived` and a schedule's occurrence passes with
   the reason on the rule (`last_error`); its rules are not created, changed, switched or deleted.
-- Not covered yet: document libraries (their uploads and edits do not ask `WorkspaceGuard`), and new reports in an
-  archived workspace are refused as «not found» (`Reports/Saved.cs`).
+- Not covered yet: document libraries (their uploads and edits do not ask `WorkspaceGuard`), new reports in an
+  archived workspace are refused as «not found» (`Reports/Saved.cs`), and a case another workspace's process starts
+  after the archive still reaches the archived workspace's forms (the step is refused with `workspace_archived`, a record
+  task stops as an incident) until it is restored.
 
 ---
 

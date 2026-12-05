@@ -99,8 +99,9 @@ public sealed class WorkspacesModule : IModule
             return Results.Ok(new { ok = true });
         });
 
-        // archive (frozen: WorkspaceGuard) or restore. Refused while cases of the workspace's processes run: they would be
-        // left with steps nobody may complete. Asking for the state the workspace is in changes nothing.
+        // archive (frozen: WorkspaceGuard) or restore. Refused while cases of the workspace's processes, or of other
+        // workspaces' processes that work with its forms, run (RunningCases): they would be left with steps nobody may
+        // complete. Asking for the state the workspace is in changes nothing.
         g.MapPost("/{id:guid}/archive", async (Guid id, bool? restore, UserContext who, Db db, AccessService access, AuditService audit, CancellationToken ct) =>
         {
             var w = await db.One<WorkspaceRow>("select * from core.workspaces where id = @id", new { id }, ct) ?? throw ApiException.NotFound();
@@ -114,12 +115,11 @@ public sealed class WorkspacesModule : IModule
                 if (back == (was is null)) { archivedAt = was; return; }
                 if (!back)
                 {
-                    var running = await c.ExecuteScalarAsync<long>(tx.Cmd("""
-                        select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id
-                        where p.workspace_id = @id and i.status in ('active', 'suspended')
-                        """, new { id }, ct));
-                    if (running > 0)
-                        throw ApiException.Conflict($"در فرایندهای این فضای کاری {PersianText.ToPersianDigits(running.ToString(CultureInfo.InvariantCulture))} پروندهٔ در جریان هست؛ نخست آن‌ها را به پایان برسانید یا لغو کنید، سپس فضای کاری را بایگانی کنید.", "in_use");
+                    var (own, others) = await c.QueryFirstAsync<(long, long)>(tx.Cmd(RunningCases, new { id }, ct));
+                    if (own > 0)
+                        throw ApiException.Conflict($"در فرایندهای این فضای کاری {Fa(own)} پروندهٔ در جریان هست؛ نخست آن‌ها را به پایان برسانید یا لغو کنید، سپس فضای کاری را بایگانی کنید.", "in_use");
+                    if (others > 0)
+                        throw ApiException.Conflict($"{Fa(others)} پروندهٔ در جریان از فرایندهای فضاهای کاری دیگر با فرم‌های این فضای کاری کار می‌کند؛ نخست آن‌ها را به پایان برسانید یا لغو کنید، سپس فضای کاری را بایگانی کنید.", "in_use");
                 }
                 archivedAt = await c.ExecuteScalarAsync<DateTime?>(tx.Cmd("update core.workspaces set archived_at = case when @back then null else now() end where id = @id returning archived_at",
                     new { id, back }, ct));
@@ -129,6 +129,35 @@ public sealed class WorkspacesModule : IModule
             return Results.Ok(new { ok = true, archivedAt });
         });
     }
+
+    private static string Fa(long n) => PersianText.ToPersianDigits(n.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// The active and suspended cases an archive would leave with steps nobody may complete: those of the workspace's own
+    /// processes, and those of other workspaces' processes that work with its forms (a form's key is unique across
+    /// workspaces) — their version shows one at a start or a step or saves records in one (a «formRecord» task), their
+    /// case record is in one, or an open step shows one. The same forms <c>ProcessEngine.RulesOf</c> reads a case through.
+    /// </summary>
+    private const string RunningCases = """
+        with keys as (
+          select key from forms.forms where workspace_id = @id and deleted_at is null
+        ), versions as (
+          select v.id from bpm.process_versions v
+          where v.id in (select version_id from bpm.instances where status in ('active', 'suspended'))
+            and exists (
+              select 1 from jsonb_each(case when jsonb_typeof(v.model->'nodes') = 'object' then v.model->'nodes' else '{}'::jsonb end) n(node_id, node)
+              where node #>> '{config,form,key}' in (select key from keys)
+                 or (node #>> '{config,connector,type}' = 'formRecord' and node #>> '{config,connector,formKey}' in (select key from keys)))
+        )
+        select count(*) filter (where p.workspace_id = @id), count(*) filter (where p.workspace_id <> @id)
+        from bpm.instances i join bpm.processes p on p.id = i.process_id
+        where i.status in ('active', 'suspended')
+          and (p.workspace_id = @id
+               or i.version_id in (select id from versions)
+               or i.case_form_key in (select key from keys)
+               or exists (select 1 from bpm.tasks t join forms.forms f on f.id = t.form_id
+                          where t.instance_id = i.id and t.status in ('open', 'waiting') and f.workspace_id = @id))
+        """;
 
     private static void Validate(WorkspaceInput i)
     {
