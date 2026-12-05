@@ -184,10 +184,11 @@ public sealed class ExpressionEngine
         e.SetValue("isEmpty", new Func<JsValue, bool>(v => v.IsNull() || v.IsUndefined() || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
         e.SetValue("coalesce", new Func<JsValue[], JsValue>(a => a.FirstOrDefault(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == "")) ?? JsValue.Null));
         e.SetValue("iif", new Func<JsValue, JsValue, JsValue, JsValue>((c, a, b) => !Missing(c) && TypeConverter.ToBoolean(c) ? a ?? JsValue.Undefined : b ?? JsValue.Undefined));
-        e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd")));
+        // invariant: a fa-IR culture would write the days with .NET's PersianCalendar
+        e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
         e.SetValue("now", new Func<string>(() => DateTime.UtcNow.ToString("O")));
         e.SetValue("addDays", new Func<JsValue, JsValue, string>((d, n) =>
-            ParseDate(d) is { } dt ? dt.AddDays(Num(n)).ToString(d.ToString().Length <= 10 ? "yyyy-MM-dd" : "O") : ""));
+            ParseDate(d) is { } dt ? dt.AddDays(Num(n)).ToString(d.ToString().Length <= 10 ? "yyyy-MM-dd" : "O", CultureInfo.InvariantCulture) : ""));
         e.SetValue("diffDays", new Func<JsValue, JsValue, double>((a, b) =>
             ParseDate(a) is { } x && ParseDate(b) is { } y ? Math.Round((x - y).TotalDays, 2) : 0));
         e.SetValue("jalali", new Func<JsValue, string>(d => ParseDate(d) is { } dt ? Jalali.Format(dt.Kind == DateTimeKind.Utc ? dt : Jalali.FromTehran(dt)) : ""));

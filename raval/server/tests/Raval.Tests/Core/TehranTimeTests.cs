@@ -435,6 +435,33 @@ public class TehranSystemZoneTests
         }
     }
 
+    /// <summary>A server whose culture is fa-IR (Persian regional settings) — whose calendar is .NET's PersianCalendar, so that
+    /// "yyyy-MM-dd" writes 1403-01-01 for 20 March 2024 — writes and reads the same days.</summary>
+    [Fact]
+    public void APersianCultureChangesNoDay()
+    {
+        var culture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("fa-IR");
+            Assert.IsType<PersianCalendar>(CultureInfo.CurrentCulture.Calendar); // the simulation holds
+            var now = DateTime.UtcNow;
+            var today = Jalali.ToTehran(now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var engine = new Raval.Core.Expressions.ExpressionEngine();
+            var vars = new Dictionary<string, JsonNode?>();
+            Assert.Equal(today, engine.Evaluate("today()", vars)!.GetValue<string>());
+            Assert.Equal("2124-03-21", engine.Evaluate("addDays('2124-03-20', 1)", vars)!.GetValue<string>());
+            Assert.Equal(today, new Raval.Core.Conditions.ConditionContext { UserId = Guid.NewGuid(), NowUtc = now }.Ref("env.today")!.GetValue<string>());
+            Assert.Equal("1502/12/30 12:00", Jalali.Format(Jalali.ToUtc(1502, 12, 30, 12), withTime: true));
+            Assert.True(Jalali.TryParse("1403/01/01", out var nowruz));
+            Assert.Equal(new DateTime(2024, 3, 19, 20, 30, 0, DateTimeKind.Utc), nowruz);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = culture;
+        }
+    }
+
     /// <summary>A TZif (version 1) Asia/Tehran as an unpatched Windows keeps it: +03:30, and +04:30 every summer of 1970–2037
     /// (from 1 Farvardin 24:00 to 30 Shahrivar 24:00, as the rule before 1401 had it) — no local mean time, no 1977–1978.</summary>
     private static byte[] WindowsLikeTehran()

@@ -190,7 +190,7 @@ public static class Jalali
         var l = ToTehran(utc);
         var (y, m, d) = ToJalali(l);
         var s = $"{y:0000}/{m:00}/{d:00}";
-        if (withTime) s += $" {l:HH:mm}";
+        if (withTime) s += " " + l.ToString("HH:mm", CultureInfo.InvariantCulture);
         return persianDigits ? PersianText.ToPersianDigits(s) : s;
     }
 

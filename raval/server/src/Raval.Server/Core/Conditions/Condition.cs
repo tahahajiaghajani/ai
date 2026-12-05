@@ -121,7 +121,7 @@ public sealed class ConditionContext
             "user.groups" => new JsonArray(Groups.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
             "user.roles" => new JsonArray(Roles.Select(g => (JsonNode?)JsonValue.Create(g.ToString())).ToArray()),
             "env.now" => JsonValue.Create(NowUtc.ToString("O")),
-            "env.today" => JsonValue.Create(Jalali.ToTehran(NowUtc).Date.ToString("yyyy-MM-dd")),
+            "env.today" => JsonValue.Create(Jalali.ToTehran(NowUtc).Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
             "env.hour" => JsonValue.Create(Jalali.ToTehran(NowUtc).Hour),
             "env.weekday" => JsonValue.Create(((int)Jalali.ToTehran(NowUtc).DayOfWeek + 1) % 7),
             "env.ip" => Ip is null ? null : JsonValue.Create(Ip),

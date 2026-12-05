@@ -107,7 +107,7 @@ public sealed class AdminModule : IModule
             return Results.Ok(new
             {
                 year = jy,
-                items = rows.Select(r => new { day = r.Day.ToString("yyyy-MM-dd"), jalali = JalaliOf(r.Day), r.Title, r.Kind, weekday = Jalali.WeekDayNames[(int)r.Day.DayOfWeek] }),
+                items = rows.Select(r => new { day = Iso(r.Day), jalali = JalaliOf(r.Day), r.Title, r.Kind, weekday = Jalali.WeekDayNames[(int)r.Day.DayOfWeek] }),
             });
         });
         h.MapPost("/", async (HolidayInput input, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
@@ -119,13 +119,13 @@ public sealed class AdminModule : IModule
             var kind = input.Kind is "official" or "religious" or "organizational" ? input.Kind : "official";
             await db.Exec("insert into core.holidays (day, title, kind) values (@day, @title, @kind) on conflict (day) do update set title = excluded.title, kind = excluded.kind",
                 new { day, title, kind }, ct);
-            await audit.Log(who, "calendar.holiday_saved", "holiday", day.ToString("yyyy-MM-dd"), new { title, kind }, ct: ct);
-            return Results.Ok(new { ok = true, day = day.ToString("yyyy-MM-dd") });
+            await audit.Log(who, "calendar.holiday_saved", "holiday", Iso(day), new { title, kind }, ct: ct);
+            return Results.Ok(new { ok = true, day = Iso(day) });
         });
         h.MapDelete("/{day}", async (string day, UserContext who, AccessService access, Db db, AuditService audit, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageSystem, ct);
-            if (!DateOnly.TryParse(day, out var d)) throw ApiException.BadRequest("تاریخ درست نیست.");
+            if (!DateOnly.TryParse(day, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)) throw ApiException.BadRequest("تاریخ درست نیست.");
             var n = await db.Exec("delete from core.holidays where day = @d", new { d }, ct);
             if (n == 0) throw ApiException.NotFound();
             await audit.Log(who, "calendar.holiday_deleted", "holiday", day, ct: ct);
@@ -190,6 +190,9 @@ public sealed class AdminModule : IModule
     ];
 
     private static string JalaliOf(DateOnly day) => Jalali.Format(Jalali.FromTehran(day.ToDateTime(new TimeOnly(12, 0))));
+
+    /// <summary>The Gregorian day as ISO (a fa-IR culture would write it with .NET's PersianCalendar).</summary>
+    private static string Iso(DateOnly day) => day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
 
     private static DateOnly ParseDay(HolidayInput input)
     {
