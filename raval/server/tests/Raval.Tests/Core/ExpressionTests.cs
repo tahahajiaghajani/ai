@@ -37,7 +37,7 @@ public class ExpressionTests
     }
 
     /// <summary>The text helpers read null and undefined as no text, as the browser's String(v ?? "") does
-    /// (web/src/lib/expr.ts; the same cases in web/src/lib/expr.test.ts), not as the words "null" and "undefined": an empty
+    /// (web/src/lib/expr.ts; the same cases in web/src/lib/expr.parity.test.ts), not as the words "null" and "undefined": an empty
     /// field that is not text-like (hidden, number, checkbox, user, calc …) is null in expressions, a null-safe member read
     /// of a missing property undefined.</summary>
     [Theory]

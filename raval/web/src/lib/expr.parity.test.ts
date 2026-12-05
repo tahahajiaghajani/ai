@@ -1,6 +1,6 @@
 // Browser side of the expression helpers' parity: the same cases as the server's tests/Raval.Tests/Core/ExpressionTests.cs
 // (Jint, which re-checks what the browser computed) must give the same answers here.
-// Run: npx vitest run src/lib/expr.test.ts
+// Run: npx vitest run src/lib/expr.parity.test.ts
 import { describe, expect, it } from "vitest";
 import { evaluateExpr } from "./expr";
 
