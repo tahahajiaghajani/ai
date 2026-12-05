@@ -6,6 +6,7 @@ using Raval.Core.Jobs;
 using Raval.Core.Persian;
 using Raval.Core.Seed;
 using Raval.Modules.Identity;
+using Raval.Modules.Identity.Directory;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Admin;
@@ -452,6 +453,31 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(1, (await LastAudit("sod.rule_changed", rule))["exceptionsRevoked"]!.GetValue<int>());
     }
 
+    /// <summary>
+    /// <see cref="SodService.Reporting"/>, for a change that must not be refused (a sync from a system of record): let
+    /// through, with each rule it breaks audited «sod.violation_found» in its transaction, naming the change. The
+    /// directory's sync does not run through it yet: the watch finds what it brings (<see cref="TheWatchReportsWhatNobodyChecked"/>).
+    /// </summary>
+    [DbFact]
+    public async Task AChangeThatMustNotBeRefusedReportsWhatItBreaks()
+    {
+        await app.User("sr_admin", admin: true);
+        var admin = await app.Login("sr_admin");
+        var clerkId = await app.User("sr_clerk", displayName: "کارمند همگام‌سازی");
+        var enter = (await admin.PostJson("/api/admin/groups", new { name = "ثبت (همگام‌سازی)" })).Str("id");
+        var approve = (await admin.PostJson("/api/admin/groups", new { name = "تأیید (همگام‌سازی)" })).Str("id");
+        await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید (همگام‌سازی)", leftType = "group", leftId = enter, rightType = "group", rightId = approve });
+        await admin.PostJson($"/api/admin/groups/{enter}/members", new { userIds = new[] { clerkId } });
+        await app.Get<SodService>().Reporting(app.Ctx(Guid.Empty, "sync"), "hr.sync", async (c, tx, check) =>
+        {
+            await check.Before([clerkId], default);
+            await c.ExecuteAsync("insert into iam.group_members (group_id, user_id) values (@approve::uuid, @clerkId)", new { approve, clerkId }, tx);
+        }, default);
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_members where group_id = @approve::uuid and user_id = @clerkId)", new { approve, clerkId }));
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'sod.violation_found' and object_id = @id and details->>'change' = 'hr.sync')",
+            new { id = clerkId.ToString() }));
+    }
+
     [DbFact]
     public async Task TheWatchReportsWhatNobodyChecked()
     {
@@ -464,19 +490,20 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         var rule = (await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید (دایرکتوری)", leftType = "group", leftId = enter, rightType = "group", rightId = approve })).Str("id");
         await admin.PostJson($"/api/admin/groups/{enter}/members", new { userIds = new[] { clerkId } });
 
-        // what the directory brings is not refused: reported in its own transaction
-        await app.Get<SodService>().Reporting(app.Ctx(Guid.Empty, "directory"), "directory.sync", async (c, tx, check) =>
-        {
-            await check.Before([clerkId], default);
-            await c.ExecuteAsync("insert into iam.group_members (group_id, user_id, source) values (@approve::uuid, @clerkId, 'ldap')", new { approve, clerkId }, tx);
-        }, default);
-        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'sod.violation_found' and object_id = @id and details->>'change' = 'directory.sync')",
-            new { id = clerkId.ToString() }));
+        // the directory's sync is not refused, and nothing checks it in its transaction: the clerk's directory group,
+        // mapped to the approvers' group, makes them a member as at sign-in and in the scheduled sync
+        const string approvers = "CN=Payment Approvers,OU=Groups,DC=bank,DC=local";
+        var directory = new DirectorySettings { GroupMappings = [new DirectoryGroupMapping { DirectoryGroup = approvers, GroupId = Guid.Parse(approve) }] };
+        await app.Get<DirectoryService>().SyncUserGroups(clerkId, [approvers], directory, default);
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_members where group_id = @approve::uuid and user_id = @clerkId and source = 'ldap')",
+            new { approve, clerkId }));
 
-        // the watch records it and tells the security officers once, and again when an exception for it ends
+        // the watch finds it: records and audits it, and tells the security officers once, and again when an exception
+        // for it ends
         var before = await Notices(officerId);
         await Watch();
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_findings where rule_id = @rule::uuid and user_id = @clerkId and resolved_at is null)", new { rule, clerkId }));
+        Assert.True(await Audited("sod.violation_found", clerkId));
         Assert.Equal(before + 1, await Notices(officerId));
         Assert.Equal("/admin/access?tab=sod", await app.Db.Scalar<string>("select link from core.notifications where user_id = @officerId and kind = 'sod.violation' order by created_at desc limit 1", new { officerId }));
         Assert.NotNull(Violation(await admin.GetJson("/api/admin/sod/violations"), "ثبت و تأیید (دایرکتوری)", clerkId)!["foundAt"]);

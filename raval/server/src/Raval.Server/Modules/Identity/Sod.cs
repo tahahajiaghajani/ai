@@ -181,9 +181,10 @@ public sealed class SodCheck
 /// (<see cref="IAclChangeGuard"/>), and what takes something away, since a deny it carried may have withheld a level and
 /// a dynamic group may read it (a membership or a holding removed or ended, a nested group taken out, a group or a role
 /// deleted, an access review's removals): a blocking rule refuses it, a warning rule lets it through audited, a documented
-/// exception in force (with an expiry) lets it through. What the directory brings runs through <see cref="Reporting"/>
-/// (warn and report), and the watch (<see cref="SodWatchJob"/>) reports to the security officers what was made where
-/// nobody checks.
+/// exception in force (with an expiry) lets it through. A change that must not be refused can run through
+/// <see cref="Reporting"/> (warn and report). The directory's sync does not: nothing checks what it brings (memberships
+/// of directory and mapped groups, profiles, units) in its transaction, and the watch (<see cref="SodWatchJob"/>, every
+/// 15 minutes) reports it to the security officers with everything else made where nobody checks.
 /// </summary>
 public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
 {
@@ -216,9 +217,10 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
         Run(who, change, report: false, body, ct);
 
     /// <summary>
-    /// <see cref="Guard"/> for changes that are not refused — what the directory brings (its groups, members and their
-    /// nesting): each rule they break is audited «sod.violation_found» in their transaction, and the watch tells the
-    /// security officers (warn and report).
+    /// <see cref="Guard"/> for changes that must not be refused (a sync from a system of record): each rule they break is
+    /// audited «sod.violation_found» in their transaction, naming the change, and the watch tells the security officers
+    /// (warn and report). The directory's sync (<c>DirectoryService</c>) does not call it yet: what it brings is found
+    /// only by the watch, up to 15 minutes later.
     /// </summary>
     public Task Reporting(UserContext who, string change, Func<NpgsqlConnection, NpgsqlTransaction, SodCheck, Task> body, CancellationToken ct) =>
         Run(who, change, report: true, body, ct);
@@ -621,8 +623,8 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
 }
 
 /// <summary>
-/// Every 15 minutes, with the directory's sync: the violations made where nobody checks (what the directory brings, a
-/// permission level's rights edited, items moved under other permissions) and the exceptions that ended, told once to
+/// Every 15 minutes: the violations made where nobody checks (what the directory's sync brings, a permission level's
+/// rights edited, items moved under other permissions) and the exceptions that ended, told once to
 /// the holders of «مدیریت امنیت» (<see cref="SodService.Watch"/>; notification «sod.violation»).
 /// </summary>
 public sealed class SodWatchJob(SodService sod, PrincipalDirectory directory, Notifier notifier) : IJobHandler

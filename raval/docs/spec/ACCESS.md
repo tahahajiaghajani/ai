@@ -107,9 +107,11 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   level and a dynamic group may read it: a membership or a role holding removed or ended (also by a group's owner), a
   group taken out of another, a group or a role deleted, an access review's removals (completing it by hand is
   refused; a review that applies itself leaves the lines behind the conflict unapplied, noted, and applies the rest).
-  Changes that must not be refused (the directory's sync) report instead
-  (`SodService.Reporting`: `sod.violation_found`), and the `identity.sod_watch` job (every 15 minutes) finds what no
-  check saw (the sync, a level's rights edited, rows written directly): it records findings (`iam.sod_findings`,
+  A change that must not be refused can report instead (`SodService.Reporting`: `sod.violation_found` in its
+  transaction, naming the change); the directory's sync does not yet — nothing checks what it brings (memberships of
+  directory and mapped groups, profiles, units) in its transaction —, and the `identity.sod_watch` job (every 15
+  minutes) finds what no check saw (the sync, a level's rights edited, items moved under other permissions, rows
+  written directly): it records findings (`iam.sod_findings`,
   `sod.violation_found` / `sod.violation_resolved`) and tells the security administrators once per new violation
   (notification `sod.violation`, again when an exception for it ends). Rules are edited in place (`PUT /rules/{id}`,
   `sod.rule_changed` with `[{field, before, after}]`); other sides make another rule, so its exceptions in force are
