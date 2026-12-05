@@ -558,8 +558,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Step($"safety backup before {pending} migration(s): {folder}");
         try
         {
-            Backups.Dump(_cfg, null, Path.Combine(folder, Backups.DumpFile), log);
-            File.Copy(ConfigFile, Path.Combine(folder, _names.ConfigFile), overwrite: true);
+            var dump = Path.Combine(folder, Backups.DumpFile);
+            Backups.Dump(_cfg, null, dump, log);
+            // like every backup: raval.json without its secrets, and a manifest naming the master key (`raval restore`
+            // keeps the server's key for it without a key file)
+            Backups.CopyConfigWithoutSecrets(ConfigFile, Path.Combine(folder, _names.ConfigFile));
+            Backups.WriteManifest(folder, Backups.Manifest(_cfg, _names, "pre-upgrade", dump));
             Backups.Prune(_cfg.BackupsDir, "pre-upgrade-", 3, log);
         }
         catch (SetupException e) when (o.Dev)

@@ -15,7 +15,7 @@ namespace Raval;
 ///   raval reset-admin <username>  new random password for a local account (break-glass)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
-/// Installation commands (setup, uninstall, backup, restore, status, models) live in App/Cli.
+/// Installation commands (setup, uninstall, backup, restore, key, status, models) live in App/Cli.
 /// </summary>
 public static class Program
 {

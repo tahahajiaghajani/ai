@@ -9,6 +9,7 @@ using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Seed;
 using Raval.Core.Security;
+using Raval.Modules.Admin;
 
 namespace Raval.App.Install;
 
@@ -102,16 +103,150 @@ internal static class Backups
         if (Directory.Exists(logs)) log.Open(Path.Combine(logs, name + ".log"), header);
         return log;
     }
+
+    /// <summary>The secrets of raval.json a backup's copy leaves out: the master key (its escrow is kept apart, `raval key
+    /// export`) and the passwords. The copy keeps the rest (host name, ports, paths, profile) to rebuild a server from.</summary>
+    private static readonly (string Section, string Key)[] ConfigSecrets =
+        [("security", "masterKey"), ("security", "setupToken"), ("db", "password"), ("db", "adminPassword"), ("server", "certificatePassword")];
+
+    /// <summary>raval.json without <see cref="ConfigSecrets"/> (names compared ignoring case, as a hand-edited file may write them).</summary>
+    public static void CopyConfigWithoutSecrets(string from, string to)
+    {
+        var raw = JsonNode.Parse(File.ReadAllText(from), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })
+            as JsonObject ?? throw new SetupException($"{from} is not a JSON object");
+        static JsonObject? Section(JsonObject o, string name) =>
+            o.FirstOrDefault(p => p.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Value as JsonObject;
+        foreach (var (section, key) in ConfigSecrets)
+            if (Section(raw, section) is { } s)
+                foreach (var name in s.Select(p => p.Key).Where(k => k.Equals(key, StringComparison.OrdinalIgnoreCase)).ToList())
+                    s.Remove(name);
+        File.WriteAllText(to, raw.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }),
+            new UTF8Encoding(false));
+    }
+
+    /// <summary>What every backup folder says of itself (manifest.json): product, version, time, machine, database, the dump
+    /// and the master key its stored secrets need (<see cref="MasterKeyEscrow.KeyIdOf"/>, never the key).</summary>
+    public static JsonObject Manifest(RavalOptions o, InstallNames names, string kind, string dump) => new()
+    {
+        ["product"] = names.Product,
+        ["kind"] = kind,
+        ["version"] = AppInfo.Version,
+        ["createdUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+        ["machine"] = Environment.MachineName,
+        ["database"] = o.Db.Database,
+        ["keyId"] = MasterKeyEscrow.KeyIdOf(o.Security.MasterKey),
+        ["dump"] = new JsonObject { ["file"] = Path.GetFileName(dump), ["bytes"] = new FileInfo(dump).Length, ["sha256"] = ModelFiles.Sha256Of(dump) },
+        ["config"] = names.ConfigFile,
+    };
+
+    public static void WriteManifest(string folder, JsonObject manifest) =>
+        File.WriteAllText(Path.Combine(folder, ManifestFile), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+
+    /// <summary>The manifest of the backup a restore reads: manifest.json of a `raval backup` folder, else the .json the
+    /// nightly backup writes beside its dump (it names the dump's file); null for a dump without one.</summary>
+    public static JsonNode? ReadManifest(string folder, string dump)
+    {
+        static JsonNode? Read(string file)
+        {
+            try { return File.Exists(file) ? JsonNode.Parse(File.ReadAllText(file)) : null; }
+            catch (JsonException) { return null; }
+        }
+        if (Read(Path.Combine(folder, ManifestFile)) is { } manifest) return manifest;
+        var beside = Read(Path.ChangeExtension(dump, ".json"));
+        return beside?["file"] is JsonValue f && f.TryGetValue<string>(out var name) && name.Equals(Path.GetFileName(dump), StringComparison.OrdinalIgnoreCase)
+            ? beside : null;
+    }
+
+    /// <summary>
+    /// Up to five secrets stored in a restored database (settings, two-step sign-in, AI providers) and how many of them
+    /// open with <paramref name="masterKey"/>: a restore says whether the key now in raval.json reads what the backup
+    /// holds. Null when the database cannot be asked (a backup of a version without those tables).
+    /// </summary>
+    public static async Task<(int Samples, int Opened)?> ProbeSecrets(NpgsqlConnection c, string? masterKey)
+    {
+        List<string> samples;
+        try
+        {
+            samples = (await c.QueryAsync<string>("""
+                select v from (
+                  (select s #>> '{}' as v from core.settings, jsonb_path_query(value, 'strict $.** ? (@.type() == "string" && @ starts with "v1:")') s limit 5)
+                  union all (select mfa_secret from iam.users where mfa_secret like 'v1:%' limit 5)
+                  union all (select api_key from ai.providers where api_key like 'v1:%' limit 5)
+                ) x limit 5
+                """)).ToList();
+        }
+        catch (PostgresException) { return null; }
+        if (samples.Count == 0 || MasterKeyEscrow.KeyIdOf(masterKey) is null) return (samples.Count, 0);
+        var protector = new SecretProtector(Convert.FromBase64String(masterKey!.Trim()));
+        var opened = samples.Count(s =>
+        {
+            try { protector.Unprotect(s); return true; }
+            catch (Exception e) when (e is System.Security.Cryptography.CryptographicException or FormatException or ArgumentException) { return false; }
+        });
+        return (samples.Count, opened);
+    }
 }
 
-/// <summary>`raval backup`: pg_dump -Fc of the database, a copy of the attachment store (blobs), raval.json (it holds the
-/// master key that decrypts the secrets stored in the database) and the data-protection keys, with a manifest.</summary>
+/// <summary>The master key a restore leaves in raval.json, decided before anything is replaced: <see cref="Adopt"/> (null =
+/// keep the server's), or <see cref="Refusal"/> (nothing is done); <see cref="Reason"/> and <see cref="Warning"/> for the log.</summary>
+internal sealed record RestoreKeyPlan(string? Adopt, string? Refusal, string? Warning, string Reason);
+
+internal static class RestoreKeys
+{
+    /// <summary>
+    /// The key the restored database needs. <paramref name="backupKeyId"/> is the key its manifest names (null for a
+    /// backup of an earlier version or a dump without its manifest), <paramref name="escrowKey"/> the key of --key-file,
+    /// <paramref name="legacyKey"/> the key of the backup's copy of raval.json (backups of earlier versions held it).
+    /// The escrow wins when it is the backup's key; a backup of the server's own key keeps it; a legacy backup's key is
+    /// adopted; otherwise the restore is refused unless --keep-key accepts that the stored secrets stay unreadable.
+    /// </summary>
+    public static RestoreKeyPlan Decide(string? currentKey, string? backupKeyId, string? escrowKey, string? legacyKey, bool keepKey)
+    {
+        var currentId = MasterKeyEscrow.KeyIdOf(currentKey);
+        var legacyId = MasterKeyEscrow.KeyIdOf(legacyKey);
+        const string Secrets = "the secrets stored in it (two-step sign-in, directory, mail, SMS, AI and webhook passwords)";
+        if (escrowKey is not null)
+        {
+            var escrowId = MasterKeyEscrow.KeyIdOf(escrowKey);
+            if (keepKey) return new(null, "--key-file and --keep-key exclude each other", null, "");
+            if (escrowId is null) return new(null, "the key file does not hold a 32-byte master key", null, "");
+            if (backupKeyId is not null && backupKeyId != escrowId)
+                return new(null, $"the key file holds master key {escrowId}, but the backup was written with master key {backupKeyId}: give the escrow of {backupKeyId}", null, "");
+            return escrowId == currentId
+                ? new(null, null, null, $"the key file holds this server's master key {escrowId}")
+                : new(escrowKey, null, null, $"the master key of the key file ({escrowId}) is adopted");
+        }
+        var backupId = backupKeyId ?? legacyId;
+        if (keepKey)
+            return backupId is not null && backupId == currentId
+                ? new(null, null, null, $"the backup was written with this server's master key {currentId}")
+                : new(null, null,
+                    $"--keep-key: {Secrets} were encrypted with {(backupId is null ? "the master key of the server it comes from" : $"master key {backupId}")} " +
+                    $"and do not open with this server's ({currentId ?? "none"}); they must be entered again (people sign in with two-step codes again after a reset of theirs)",
+                    $"this server's master key {currentId ?? "(none)"} is kept (--keep-key)");
+        if (backupId is not null && backupId == currentId) return new(null, null, null, $"the backup was written with this server's master key {currentId}");
+        if (legacyId is not null && (backupKeyId is null || backupKeyId == legacyId))
+            return new(legacyKey, null, null, $"the master key of the backup's raval.json ({legacyId}) is adopted (a backup of an earlier version)");
+        const string Escrow = "give the escrow of that key with --key-file FILE (written by `raval key export` or the «کلید اصلی» tab of the Operations page on the " +
+                              "server the backup comes from)";
+        return backupId is not null
+            ? new(null, $"the backup was written with master key {backupId} and this server's is {currentId ?? "(none)"}: {Secrets} open only with that key. " +
+                        $"{char.ToUpperInvariant(Escrow[0])}{Escrow[1..]}, or add --keep-key to restore anyway (those secrets must then be entered again)", null, "")
+            : new(null, "the backup does not name the master key it was written with (a backup of an earlier version, or a dump without its .json): " +
+                        $"{Escrow}, or add --keep-key when it was written on this server with its current master key", null, "");
+    }
+}
+
+/// <summary>`raval backup`: pg_dump -Fc of the database, a copy of the attachment store (blobs), raval.json without its
+/// secrets and the data-protection keys, with a manifest that names the master key the stored secrets need. The key
+/// itself never goes into a backup: its escrow (`raval key export`) is kept apart.</summary>
 internal static class BackupCommand
 {
     public const string Usage = """
         raval backup [--out DIR] [--no-blobs] [--label NAME] [--data-dir DIR] [--pg-bin DIR]
-          Writes <out>\raval-backup-<label>-<time>\ (default <data>\backups): raval.dump (pg_dump -Fc), blobs\, raval.json,
-          keys\ and manifest.json. The folder holds the master key: keep it as safe as the server.
+          Writes <out>\raval-backup-<label>-<time>\ (default <data>\backups): raval.dump (pg_dump -Fc), blobs\, raval.json
+          without its secrets, keys\ and manifest.json. The folder holds all the data: keep it as safe as the server. It
+          holds no master key: to restore on other hardware keep the key's escrow (raval key export) apart from it.
         """;
 
     public static Task<int> Run(string[] args)
@@ -130,7 +265,7 @@ internal static class BackupCommand
             Directory.CreateDirectory(folder);
             if (OperatingSystem.IsWindows() && !folder.StartsWith(dataDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
-                // outside the data folder: the copy of raval.json (master key) is for administrators only
+                // outside the data folder: the dump holds all the data, for administrators only
                 try { WinAcl.LockFolder(folder, log); } catch (SetupException e) { log.Warn($"permissions of {folder} not restricted: {e.Message}"); }
             }
             log.Step($"backup into {folder}");
@@ -143,21 +278,14 @@ internal static class BackupCommand
                 blobs = Backups.CopyTree(o.BlobsDir, Path.Combine(folder, "blobs"), onlyMissing: false);
                 log.Info($"{blobs.Files} files, {ModelFiles.FormatSize(blobs.Bytes)}");
             }
-            File.Copy(o.ConfigFile, Path.Combine(folder, names.ConfigFile), overwrite: true);
+            Backups.CopyConfigWithoutSecrets(o.ConfigFile, Path.Combine(folder, names.ConfigFile));
             Backups.CopyTree(Path.Combine(dataDir, "keys"), Path.Combine(folder, "keys"), onlyMissing: false);
-            var manifest = new JsonObject
-            {
-                ["product"] = names.Product,
-                ["version"] = AppInfo.Version,
-                ["createdUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-                ["machine"] = Environment.MachineName,
-                ["database"] = o.Db.Database,
-                ["dump"] = new JsonObject { ["file"] = Backups.DumpFile, ["bytes"] = new FileInfo(dump).Length, ["sha256"] = ModelFiles.Sha256Of(dump) },
-                ["blobs"] = new JsonObject { ["files"] = blobs.Files, ["bytes"] = blobs.Bytes, ["included"] = !Cli.Flag(args, "--no-blobs") },
-                ["config"] = names.ConfigFile,
-            };
-            File.WriteAllText(Path.Combine(folder, Backups.ManifestFile), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            var manifest = Backups.Manifest(o, names, "manual", dump);
+            manifest["blobs"] = new JsonObject { ["files"] = blobs.Files, ["bytes"] = blobs.Bytes, ["included"] = !Cli.Flag(args, "--no-blobs") };
+            Backups.WriteManifest(folder, manifest);
             log.Step($"backup written: {folder} ({ModelFiles.FormatSize(Backups.Size(folder))})");
+            if (MasterKeyEscrow.KeyIdOf(o.Security.MasterKey) is { } keyId)
+                log.Info($"the backup holds no master key: on other hardware `raval restore` needs the escrow of master key {keyId} (raval key export)");
             Console.WriteLine(folder);
             return Task.FromResult(0);
         }
@@ -174,9 +302,14 @@ internal static class BackupCommand
 internal static class RestoreCommand
 {
     public const string Usage = """
-        raval restore <backup-folder | file.dump> [--yes] [--keep-key] [--no-blobs] [--data-dir DIR] [--pg-bin DIR]
+        raval restore <backup-folder | file.dump> [--yes] [--key-file FILE [--passphrase-file FILE]] [--keep-key] [--no-blobs]
+                      [--data-dir DIR] [--pg-bin DIR]
           Replaces the database with the backup (everything written since is lost), copies the backup's missing
-          attachment files and applies this version's migrations. The backup's master key is adopted unless --keep-key.
+          attachment files and applies this version's migrations. The secrets stored in the database open only with the
+          master key the backup was written with (its manifest names it): a backup of this server's key keeps it; on other
+          hardware give that key's escrow with --key-file (written by `raval key export`; the passphrase is asked, or the
+          first line of --passphrase-file) and it is adopted. Without it the restore is refused before anything is
+          replaced, unless --keep-key (the stored secrets must then be entered again).
         """;
 
     public static async Task<int> Run(string[] args)
@@ -192,6 +325,37 @@ internal static class RestoreCommand
         var folder = Directory.Exists(source) ? source : Path.GetDirectoryName(source)!;
         var dump = Directory.Exists(source) ? Path.Combine(source, Backups.DumpFile) : source;
         if (!File.Exists(dump)) { Console.Error.WriteLine($"error: no database dump at {dump}"); return 1; }
+
+        // the master key, decided before anything is replaced
+        var manifest = Backups.ReadManifest(folder, dump);
+        var backupKeyId = manifest?["keyId"] is JsonValue k && k.TryGetValue<string>(out var id) ? id : null;
+        OpenedEscrow? escrow = null;
+        if (Cli.Option(args, "--key-file") is { Length: > 0 } keyFile)
+        {
+            try
+            {
+                var passphrase = KeyCommand.ReadPassphrase(args, confirm: false);
+                if (passphrase is null) { Console.Error.WriteLine("error: give the key file's passphrase with --passphrase-file FILE (input is redirected)"); return 2; }
+                escrow = MasterKeyEscrow.Open(File.ReadAllText(Path.GetFullPath(keyFile)), passphrase);
+            }
+            catch (Exception e) when (e is KeyEscrowException or IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"error: {keyFile}: {e.Message}");
+                return 2;
+            }
+        }
+        // backups of earlier versions held a copy of raval.json with the key (never the data folder's own raval.json)
+        string? legacyKey = null;
+        var backupConfig = Path.Combine(folder, names.ConfigFile);
+        if (File.Exists(backupConfig) && !Path.GetFullPath(backupConfig).Equals(Path.GetFullPath(o.ConfigFile),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            try { legacyKey = ConfigMerge.ReadExisting(backupConfig).Options?.Security.MasterKey; }
+            catch (SetupException e) { Console.Error.WriteLine($"warning: {e.Message}"); }
+        }
+        var plan = RestoreKeys.Decide(o.Security.MasterKey, backupKeyId, escrow?.MasterKey, legacyKey, Cli.Flag(args, "--keep-key"));
+        if (plan.Refusal is not null) { Console.Error.WriteLine($"error: {plan.Refusal}. Nothing was changed."); return 2; }
+
         if (!Cli.Flag(args, "--yes"))
         {
             if (Console.IsInputRedirected) { Console.Error.WriteLine("error: restore replaces the whole database: add --yes to confirm"); return 2; }
@@ -205,14 +369,15 @@ internal static class RestoreCommand
         try
         {
             if (OperatingSystem.IsWindows() && !WinMachine.IsElevated()) throw new SetupException("run `raval restore` from an elevated prompt");
-            if (File.Exists(Path.Combine(folder, Backups.ManifestFile)))
+            if (manifest is not null)
             {
-                var m = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, Backups.ManifestFile)));
-                var v = m?["version"]?.GetValue<string>();
-                log.Info($"backup of {m?["createdUtc"]} (version {v}, machine {m?["machine"]})");
+                var v = manifest["version"] is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : null;
+                log.Info($"backup of {manifest["createdUtc"] ?? manifest["createdAt"]} (version {v}, machine {manifest["machine"]})");
                 if (v is not null && Version.TryParse(v, out var bv) && Version.TryParse(AppInfo.Version, out var cv) && bv > cv)
                     log.Warn($"the backup comes from a newer version ({v}) than this one ({AppInfo.Version}): install that version first");
             }
+            log.Info("master key: " + plan.Reason);
+            if (plan.Warning is not null) log.Warn(plan.Warning);
             if (serviceMode && OperatingSystem.IsWindows())
             {
                 appWasRunning = WinServices.Status(names.AppService) == System.ServiceProcess.ServiceControllerStatus.Running;
@@ -268,8 +433,21 @@ internal static class RestoreCommand
                 }
             }
 
-            var options = o;
-            if (!Cli.Flag(args, "--keep-key")) options = AdoptKey(o, folder, names, log);
+            var options = plan.Adopt is { } adopt ? AdoptKey(o, adopt, log) : o;
+            await using (var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, user, password)))
+            {
+                await c.OpenAsync();
+                var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey) ?? "(none)";
+                var probe = await Backups.ProbeSecrets(c, options.Security.MasterKey);
+                if (probe is not { } p) log.Info("the stored secrets were not checked (the backup's version keeps them elsewhere)");
+                else if (p.Samples == 0) log.Info("the backup holds no stored secrets to check");
+                else if (p.Opened == p.Samples) log.Info($"the stored secrets open with the master key {keyId} ({p.Samples} checked)");
+                else
+                    log.Warn($"{p.Samples - p.Opened} of {p.Samples} stored secrets do not open with the master key {keyId} now in raval.json: two-step " +
+                             "sign-in, directory, mail, SMS, AI and webhook passwords stored before the backup must be entered again, or restore again with " +
+                             "--key-file and the escrow of the key the backup was written with");
+            }
+            NpgsqlConnection.ClearAllPools();
 
             log.Step("migrations of this version");
             var profile = HardwareProfile.From(HardwareInfo.Detect(dataDir), options);
@@ -278,6 +456,12 @@ internal static class RestoreCommand
                 var applied = await Migrator.MigrateAsync(db.Source, m => log.Info(m));
                 await Seeder.Run(db, new InstallLogger(log));
                 log.Info($"{applied.Count} migration(s) applied");
+                // the escrow this restore opened is known to work: recorded as tested (the restored database may predate it)
+                if (escrow is not null && escrow.KeyId == MasterKeyEscrow.KeyIdOf(options.Security.MasterKey))
+                {
+                    await using var c = await db.OpenAsync();
+                    await KeyCommand.RecordTested(c, escrow, "raval restore --key-file");
+                }
             }
             NpgsqlConnection.ClearAllPools();
 
@@ -316,18 +500,15 @@ internal static class RestoreCommand
     private static bool IsOptionValue(string[] args, string value)
     {
         var i = Array.IndexOf(args, value);
-        return i > 0 && args[i - 1] is "--data-dir" or "--pg-bin";
+        return i > 0 && args[i - 1] is "--data-dir" or "--pg-bin" or "--key-file" or "--passphrase-file";
     }
 
-    /// <summary>The backup's master key, when it differs: secrets stored in the restored database were encrypted with
-    /// it. The certificate and superuser passwords of raval.json are re-encrypted with it.</summary>
-    private static RavalOptions AdoptKey(RavalOptions current, string backupFolder, InstallNames names, InstallLog log)
+    /// <summary>The key the backup's stored secrets were encrypted with (<see cref="RestoreKeys"/>) replaces raval.json's;
+    /// the certificate and superuser passwords of raval.json are re-encrypted with it.</summary>
+    private static RavalOptions AdoptKey(RavalOptions current, string key, InstallLog log)
     {
-        var backupConfig = Path.Combine(backupFolder, names.ConfigFile);
-        if (!File.Exists(backupConfig)) return current;
-        var (backup, _) = ConfigMerge.ReadExisting(backupConfig);
         var (file, raw) = ConfigMerge.ReadExisting(current.ConfigFile);
-        if (backup?.Security.MasterKey is not { Length: > 0 } key || file is null || key == file.Security.MasterKey) return current;
+        if (file is null || key == file.Security.MasterKey) return current;
         var certPassword = ConfigMerge.Reveal(file, file.Server.CertificatePassword);
         var adminPassword = ConfigMerge.Reveal(file, file.Db.AdminPassword);
         file.Security.MasterKey = key;
@@ -338,7 +519,8 @@ internal static class RestoreCommand
         file.ConfigFile = current.ConfigFile;
         File.Copy(current.ConfigFile, current.ConfigFile + ".before-restore", overwrite: true);
         ConfigMerge.Write(file, raw);
-        log.Info("the backup's master key was adopted (secrets stored in the database stay readable); the previous raval.json was kept as raval.json.before-restore");
+        log.Info($"master key {MasterKeyEscrow.KeyIdOf(key)} adopted (the secrets stored in the database stay readable); the previous raval.json was kept as " +
+                 "raval.json.before-restore");
         return RavalConfig.Load(current.DataDir);
     }
 }

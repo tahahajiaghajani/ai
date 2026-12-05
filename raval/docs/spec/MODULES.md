@@ -232,8 +232,14 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Notifications delivery: the `notify.deliver` job (email via MailKit from `NotificationSettings`, SMS via the
   HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
-  blobs mirror, retention from `BackupSettings`), retention cleanup job (`RetentionSettings`), audit verify
-  weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry),
+  blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
+  stored secrets need, never the key), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
+  system administrator in the browser, never by an API token, the file downloaded and never stored, audited
+  `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told
+  `system.key_exported`; health check `key_escrow` warns until the key in use has one), retention cleanup job
+  (`RetentionSettings`), audit verify weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup
+  age, key escrow, certificate expiry),
   health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / jobs out of attempts / lasting
   memory pressure / AI down / certificate expiry, throttled per key in `core.health_alerts`, notification kind
   `system.alert`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
@@ -243,7 +249,7 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,
-  storage, backup, retention, database statement limits by path, queue console (lanes, pause/resume, jobs, retry/cancel, failed and dead jobs by group, a job's data, time limits per lane and kind), resource monitor (live
+  storage, backup, the master key's escrow («کلید اصلی»), retention, database statement limits by path, queue console (lanes, pause/resume, jobs, retry/cancel, failed and dead jobs by group, a job's data, time limits per lane and kind), resource monitor (live
   CPU/RAM/pressure, lanes, AI), audit log viewer with filters + chain verification, sessions, delegations,
   access requests/reviews, reports of access, and a «راهنما» help page.
 
@@ -262,7 +268,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
-  `raval backup [--out]`, `raval restore <file>` (stops the service), `raval models list|import`.
+  `raval backup [--out]` (raval.json copied without its secrets: no backup holds the master key), `raval restore
+  <file>` (stops the service; keeps the server's key for a backup of it, adopts the escrowed key of `--key-file` on
+  other hardware, refuses before replacing anything otherwise unless `--keep-key`), `raval key status|export|verify`
+  (the master key's escrow), `raval models list|import`.
   Linux/macOS: the same verbs print what they would do or support a `--dev` mode where it makes sense.
 - `packaging/deps.json`: pinned URLs + SHA-256 of PostgreSQL 17 Windows binaries (EDB zip), pgvector tag +
   commit (built with MSVC on the runner), llama.cpp Windows release zips (cpu, vulkan), Inno Setup; optional

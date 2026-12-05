@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Alert, Button, Card, Checkbox, Col, Form, Input, InputNumber, Popconfirm, Row, Select, Space, Table, Tabs, Tag, Typography } from "antd";
-import { ReloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Checkbox, Col, Form, Input, InputNumber, Popconfirm, Row, Select, Space, Table, Tabs, Tag, Typography, Upload } from "antd";
+import { ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
@@ -17,6 +17,8 @@ export default function OperationsPage() {
     // settings section «monitoring» (server: MonitoringSettings, Perm.ManageSystem)
     ...(can("manage_system") ? [{ key: "monitoring", label: "پایش و هشدار", children: <Monitoring /> }] : []),
     ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
+    // the master key's escrow (server: KeyEscrowService): its status for manage_system and health, taking and testing for system administrators
+    ...(canAny(["manage_system", "health"]) ? [{ key: "key", label: "کلید اصلی", children: <MasterKey /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
     // the settings sections «storage», «general», «documents», «reports» and «database» (server: Perm.ManageSystem)
     ...(can("manage_system") ? [
@@ -153,6 +155,8 @@ function Backups() {
         <Card size="small" title="بازیابی">
           <Typography.Paragraph>بازیابی روی سرور و با خط فرمان انجام می‌شود (سرویس روال متوقف می‌شود):</Typography.Paragraph>
           <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval restore "&lt;backup.dump&gt;"</pre>
+          <Typography.Paragraph>روی سرور دیگر، با نسخهٔ امانی کلید اصلی (زبانهٔ «کلید اصلی»):</Typography.Paragraph>
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval restore "&lt;backup.dump&gt;" --key-file "&lt;raval-master-key.json&gt;"</pre>
           <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>کنار هر فایل پشتیبان یک فایل json با مشخصات آن است. فایل‌های پیوست در پوشهٔ blobs کنار پشتیبان‌ها نگهداری می‌شوند.</Typography.Paragraph>
         </Card>
       </Col>
@@ -165,6 +169,11 @@ function Backups() {
           )}>
           <ErrorAlert error={q.error} />
           {d && <Typography.Paragraph type="secondary">پوشه: <Ltr>{d.folder}</Ltr> · فضای آزاد: {bytes(d.freeBytes)} · <Ltr>{d.pgDump}</Ltr></Typography.Paragraph>}
+          {d?.keyId && d.keyEscrowed === false && (
+            <Alert type="warning" showIcon style={{ marginBottom: 8 }}
+              title="از کلید اصلی نسخهٔ امانی گرفته نشده است: پشتیبان‌ها کلید را ندارند و روی سرور دیگری رمزهای ذخیره‌شده را بدون آن باز نمی‌کنند."
+              action={<Link to="/admin/ops?tab=key">کلید اصلی</Link>} />
+          )}
           {jobId && <Alert type="info" showIcon closable onClose={() => setJobId(null)} title="پشتیبان‌گیری آغاز شد؛ وضعیت در فهرست زیر به‌روز می‌شود." style={{ marginBottom: 8 }} />}
           <Table size="small" rowKey="id" loading={q.isLoading} dataSource={d?.items ?? []} pagination={{ pageSize: 15, hideOnSinglePage: true }}
             expandable={{ rowExpandable: (b: any) => !!b.error, expandedRowRender: (b: any) => <Alert type="error" title={b.error} /> }}
@@ -189,6 +198,167 @@ function Backups() {
         </Card>
       </Col>
     </Row>
+  );
+}
+
+/** Saves text as a file in the browser's downloads. */
+function saveText(name: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/**
+ * The master key's escrow (server: KeyEscrowService). Backups never hold the key that opens the secrets stored in the
+ * database; its escrow is the key encrypted with a passphrase, kept apart from them and given to `raval restore
+ * --key-file` on other hardware. Everyone with the tab sees the status; a system administrator signed in here
+ * (mayHold) takes and tests escrows. The server never keeps the file.
+ */
+function MasterKey() {
+  const q = useQuery({ queryKey: ["key-escrow"], queryFn: () => api.get<any>("/admin/key-escrow") });
+  const refresh = useRefresh();
+  const d = q.data;
+  const items: any[] = d?.items ?? [];
+  const escrowed = items.some((e) => e.current);
+  const done = () => refresh("key-escrow", "admin-health", "admin-backups");
+  return (
+    <Row gutter={16}>
+      <Col xs={24} xl={14}>
+        <ErrorAlert error={q.error} />
+        {d && (
+          <Card size="small" title="کلید اصلی" style={{ marginBottom: 12 }}>
+            <Typography.Paragraph>شناسهٔ کلید فعلی: <Ltr>{d.keyId ?? "—"}</Ltr> · سرور <Ltr>{d.machine}</Ltr></Typography.Paragraph>
+            {escrowed ? (
+              <Alert type="success" showIcon title="از کلید فعلی نسخهٔ امانی گرفته شده است." />
+            ) : (
+              <Alert type="warning" showIcon title="از کلید فعلی نسخهٔ امانی گرفته نشده است."
+                description="پشتیبان‌ها کلید اصلی را ندارند: بازیابی روی سرور دیگری رمزهای ذخیره‌شده (ورود دومرحله‌ای، Active Directory، ایمیل، پیامک و هوش مصنوعی) را فقط با نسخهٔ امانی باز می‌کند." />
+            )}
+          </Card>
+        )}
+        <Card size="small" title="نسخه‌های امانی">
+          <Table size="small" rowKey="id" loading={q.isLoading} dataSource={items} pagination={{ pageSize: 10, hideOnSinglePage: true }}
+            columns={[
+              { title: "زمان", render: (_, e: any) => <When value={e.createdAt} /> },
+              { title: "گیرنده", render: (_, e: any) => e.createdByName ?? "—" },
+              { title: "از", render: (_, e: any) => (e.source === "web" ? "صفحهٔ مدیریت" : "خط فرمان") },
+              { title: "سرور", render: (_, e: any) => (e.machine ? <Ltr>{e.machine}</Ltr> : "—") },
+              { title: "یادداشت", render: (_, e: any) => e.note ?? "—" },
+              { title: "کلید", render: (_, e: any) => (e.current ? <Tag color="green">کلید فعلی</Tag> : <Tag>کلید پیشین <Ltr>{e.keyId}</Ltr></Tag>) },
+              {
+                title: "آزمون",
+                render: (_, e: any) => (e.verifiedAt
+                  ? <><When value={e.verifiedAt} /> {e.verifiedByName && <span className="muted">({e.verifiedByName})</span>}</>
+                  : <span className="muted">آزموده نشده</span>),
+              },
+            ]} />
+        </Card>
+      </Col>
+      <Col xs={24} xl={10}>
+        {d?.mayHold ? (
+          <>
+            <ExportEscrow min={d.minPassphrase} onDone={done} />
+            <VerifyEscrow onDone={done} />
+          </>
+        ) : d && (
+          <Alert type="info" showIcon style={{ marginBottom: 12 }} title="گرفتن و آزمودن نسخهٔ امانی فقط برای مدیر سامانه، با ورود از مرورگر، است." />
+        )}
+        <Card size="small" title="خط فرمان سرور">
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, marginBottom: 0 }}>
+            {"raval key export --out E:\\Vault\\raval-master-key.json\nraval key verify E:\\Vault\\raval-master-key.json\n"}
+            {"raval restore <backup> --key-file E:\\Vault\\raval-master-key.json"}
+          </pre>
+        </Card>
+      </Col>
+    </Row>
+  );
+}
+
+/** A new escrow of the key in use: the passphrase twice and a note on where the file is kept; the file is downloaded. */
+function ExportEscrow({ min, onDone }: { min: number; onDone: () => unknown }) {
+  const [form] = Form.useForm();
+  const [busy, setBusy] = useState(false);
+  const submit = async (v: { passphrase: string; note?: string }) => {
+    setBusy(true);
+    const r = await run(() => api.post<any>("/admin/key-escrow/export", { passphrase: v.passphrase, note: v.note }),
+      "نسخهٔ امانی ساخته شد؛ فایل و گذرواژه را جدا از پشتیبان‌ها نگه دارید.", onDone);
+    setBusy(false);
+    if (r) {
+      saveText(r.fileName, JSON.stringify(r.file, null, 2));
+      form.resetFields();
+    }
+  };
+  return (
+    <Card size="small" title="گرفتن نسخهٔ امانی" style={{ marginBottom: 12 }}>
+      <Form form={form} name="escrowExport" layout="vertical" onFinish={submit}>
+        <Form.Item name="passphrase" label="گذرواژهٔ فایل"
+          rules={[{ required: true, message: "گذرواژه را وارد کنید." }, { min, message: `گذرواژه باید دست‌کم ${faNum(min)} نویسه باشد.` }]}>
+          <Input.Password autoComplete="new-password" />
+        </Form.Item>
+        <Form.Item name="repeat" label="تکرار گذرواژه" dependencies={["passphrase"]}
+          rules={[
+            { required: true, message: "گذرواژه را دوباره وارد کنید." },
+            ({ getFieldValue }) => ({
+              validator: (_, v) => (!v || v === getFieldValue("passphrase") ? Promise.resolve() : Promise.reject(new Error("دو گذرواژه یکی نیستند."))),
+            }),
+          ]}>
+          <Input.Password autoComplete="new-password" />
+        </Form.Item>
+        <Form.Item name="note" label="یادداشت (جای نگهداری فایل)"><Input maxLength={200} /></Form.Item>
+        <Button type="primary" htmlType="submit" loading={busy}>گرفتن و دریافت فایل</Button>
+      </Form>
+    </Card>
+  );
+}
+
+/** Opens an escrow file with its passphrase on the server: one of the key in use is recorded as tested. */
+function VerifyEscrow({ onDone }: { onDone: () => unknown }) {
+  const [form] = Form.useForm();
+  const [file, setFile] = useState<{ name: string; text: string } | null>(null);
+  const [result, setResult] = useState<any>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async (v: { passphrase: string }) => {
+    if (!file) return;
+    setBusy(true);
+    const r = await run(() => api.post<any>("/admin/key-escrow/verify", { file: file.text, passphrase: v.passphrase }), undefined, onDone);
+    setBusy(false);
+    if (r) {
+      setResult(r);
+      form.resetFields();
+    }
+  };
+  return (
+    <Card size="small" title="آزمودن فایل نسخهٔ امانی" style={{ marginBottom: 12 }}>
+      <Form form={form} name="escrowVerify" layout="vertical" onFinish={submit}>
+        <Form.Item label="فایل" required>
+          <Space>
+            <Upload accept=".json,application/json" maxCount={1} showUploadList={false}
+              beforeUpload={(f) => {
+                f.text().then((text) => { setFile({ name: f.name, text }); setResult(null); });
+                return false;
+              }}>
+              <Button icon={<UploadOutlined />}>انتخاب فایل</Button>
+            </Upload>
+            {file && <Ltr>{file.name}</Ltr>}
+          </Space>
+        </Form.Item>
+        <Form.Item name="passphrase" label="گذرواژهٔ فایل" rules={[{ required: true, message: "گذرواژه را وارد کنید." }]}>
+          <Input.Password autoComplete="off" />
+        </Form.Item>
+        <Button htmlType="submit" loading={busy} disabled={!file}>آزمودن</Button>
+      </Form>
+      {result && (result.current ? (
+        <Alert type="success" showIcon style={{ marginTop: 12 }} title="فایل با این گذرواژه باز شد و کلید اصلی همین سرور را نگه می‌دارد." />
+      ) : (
+        <Alert type="warning" showIcon style={{ marginTop: 12 }}
+          title={<>فایل باز شد اما کلید دیگری (شناسهٔ <Ltr>{result.keyId}</Ltr>) را نگه می‌دارد؛ پشتیبان‌هایی را باز می‌کند که با آن کلید گرفته شده‌اند.</>} />
+      ))}
+    </Card>
   );
 }
 

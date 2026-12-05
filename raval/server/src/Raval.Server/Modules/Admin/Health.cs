@@ -17,13 +17,14 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 
 /// <summary>
 /// Health of the installation for administrators: database latency and size, free disk on the data and backup
-/// folders, queue backlog and failures, AI availability, resource pressure, backup age, audit chain, directory
-/// sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message; disks, the
+/// folders, queue backlog and failures, AI availability, resource pressure, backup age, the master key's escrow, audit
+/// chain, directory sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message; disks, the
 /// queue's wait and the certificate use the thresholds of the monitoring settings (<see cref="HealthRules"/>), which
 /// the alerts share.
 /// </summary>
 public sealed class HealthService(
-    Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, JobWorker worker, JobRegistry registry, IServiceProvider services)
+    Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, JobWorker worker, JobRegistry registry,
+    KeyEscrowService escrows, IServiceProvider services)
 {
     /// <summary>
     /// Runs past their time limit (<see cref="JobLimits"/>): those the database still shows running beyond the limit and
@@ -149,6 +150,9 @@ public sealed class HealthService(
                 $"آخرین پشتیبان موفق {Fa(hours)} ساعت پیش" + (lastFailed > last.At ? "؛ پشتیبان بعدی ناموفق بود" : ""),
                 new { lastAt = last.At, ageHours = Math.Round(hours, 1), lastFailedAt = lastFailed }));
         }
+
+        // the master key's escrow: without it a backup restored on other hardware does not open its stored secrets
+        checks.Add(await escrows.Check(ct));
 
         // audit chain
         var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc limit 1", ct: ct);

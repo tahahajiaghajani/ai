@@ -21,7 +21,9 @@ namespace Raval.Modules.Admin;
 /// Backups: a custom-format dump of the database (pg_dump -Fc from raval.json db.pgBinDir, else pg_dump on PATH,
 /// password through PGPASSWORD) plus an add-only mirror of the content-addressed file store, a manifest per dump,
 /// retention of old dumps (BackupSettings.KeepDays, the newest good one always stays) and a status row per run.
-/// Restore is the installer's `raval restore &lt;file&gt;` (it stops the service).
+/// Restore is the installer's `raval restore &lt;file&gt;` (it stops the service). A dump holds the stored secrets
+/// encrypted and never the master key: the manifest and the row name the key (<see cref="MasterKeyEscrow.KeyIdOf"/>),
+/// and on other hardware the restore needs that key's escrow (<see cref="KeyEscrowService"/>).
 /// </summary>
 public sealed class BackupService(Db db, RavalOptions options, SettingsService settings, AuditService audit, PrincipalDirectory directory,
     IServiceScopeFactory scopes, ILogger<BackupService> log)
@@ -42,8 +44,11 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         var name = $"raval-{jy:0000}{jm:00}{jd:00}-{local:HHmmss}.dump";
         var path = Path.Combine(folder, name);
         var partial = path + ".partial";
-        await db.Exec("insert into core.backups (id, kind, status, file_name, directory, created_by, job_id) values (@id, @kind, 'running', @name, @folder, @by, @jobId)",
-            new { id, kind, name, folder, by, jobId }, ct);
+        var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
+        await db.Exec("""
+            insert into core.backups (id, kind, status, file_name, directory, created_by, job_id, key_id)
+            values (@id, @kind, 'running', @name, @folder, @by, @jobId, @keyId)
+            """, new { id, kind, name, folder, by, jobId, keyId }, ct);
         var sw = Stopwatch.StartNew();
         try
         {
@@ -55,6 +60,8 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
             {
                 ["app"] = AppInfo.NameEn, ["version"] = AppInfo.Version, ["database"] = options.Db.Database, ["file"] = name, ["size"] = size,
                 ["createdAt"] = DateTime.UtcNow.ToString("O"), ["jalali"] = Jalali.Format(DateTime.UtcNow, true), ["blobs"] = total, ["kind"] = kind,
+                // the master key its stored secrets need: `raval restore` compares it with the server's and with an escrow's
+                ["keyId"] = keyId,
                 ["restore"] = $"raval restore \"{path}\"",
             };
             await File.WriteAllTextAsync(Path.ChangeExtension(path, ".json"), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct);
@@ -217,7 +224,10 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
                 i["exists"] = i["fileName"] is { } f && i["directory"] is { } d && File.Exists(Path.Combine(d.GetValue<string>(), f.GetValue<string>()));
             long? free = null;
             try { Directory.CreateDirectory(folder); free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; } catch { }
-            return Results.Ok(new { folder, freeBytes = free, pgDump = PgDumpPath(options), items });
+            // the key the backups need on other hardware, and whether it has an escrow
+            var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
+            var keyEscrowed = keyId is not null && await db.Scalar<bool>("select exists(select 1 from core.key_escrows where key_id = @keyId)", new { keyId }, ct);
+            return Results.Ok(new { folder, freeBytes = free, pgDump = PgDumpPath(options), keyId, keyEscrowed, items });
         });
         g.MapPost("/run", async (UserContext who, AccessService access, JobQueue queue, AuditService audit, CancellationToken ct) =>
         {

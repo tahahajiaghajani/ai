@@ -1,6 +1,7 @@
 // «عملیات و پشتیبان» edits the documents and reports settings sections (permission manage_system, as the server's
 // DocumentSettings and ReportSettings require): before these tabs they could only be changed through the API.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
 import { message } from "antd";
 import OperationsPage from "./Operations";
 import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
@@ -125,6 +126,141 @@ describe("database limits", () => {
     const put = calls.find((c) => c.method === "PUT")!;
     expect(put.path).toBe("/admin/settings/database");
     expect(put.body).toEqual({ requestSeconds: 45, requestLockSeconds: 5, exportSeconds: 900, jobSeconds: 600, backgroundLockSeconds: 30 });
+    await page.unmount();
+  });
+});
+
+// «کلید اصلی»: backups never hold the master key, so a system administrator takes its escrow here (a file of the key
+// encrypted with a passphrase, downloaded and never kept by the server) and tests a file; others only see the status.
+describe("master key escrow", () => {
+  const keyId = "3f5a91c2d0e47b18";
+  const escrowFile = { format: "raval-master-key-escrow", version: 1, id: "0193a5e1-0000-7000-8000-000000000001", keyId, source: "web" };
+  let downloads: { name: string; blob: Blob }[] = [];
+
+  function escrowApi(mayHold = true, extra: Record<string, (body: any) => unknown> = {}) {
+    const state = { items: [] as any[] };
+    const calls = fakeApi({
+      ...extra,
+      "GET /admin/key-escrow": () => ({ keyId, machine: "SRV-APP1", mayHold, minPassphrase: 12, items: state.items }),
+      "POST /admin/key-escrow/export": (body) => {
+        state.items = [{
+          id: escrowFile.id, keyId, source: "web", createdAt: "2026-12-01T08:00:00Z", createdByName: "مدیر سامانه", machine: "SRV-APP1",
+          note: body.note ?? null, verifiedAt: null, current: true,
+        }];
+        return { fileName: `raval-master-key-${keyId}.json`, file: escrowFile };
+      },
+      "POST /admin/key-escrow/verify": (body) => (body.file.includes("other-key")
+        ? { keyId: "0123456789abcdef", current: false, currentKeyId: keyId }
+        : { keyId, current: true, currentKeyId: keyId, escrowId: escrowFile.id }),
+    });
+    return { state, calls };
+  }
+
+  beforeEach(() => {
+    downloads = [];
+    let last: Blob | undefined;
+    Object.assign(URL, { createObjectURL: (b: Blob) => { last = b; return "blob:escrow"; }, revokeObjectURL: () => {} });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push({ name: this.download, blob: last! });
+    });
+    vi.spyOn(message, "success");
+    vi.spyOn(message, "error");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+    auth.codes.clear();
+  });
+
+  async function choose(root: ParentNode, name: string, text: string) {
+    const picker = root.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!picker) throw new Error("no file input");
+    Object.defineProperty(picker, "files", { value: [new File([text], name, { type: "application/json" })], configurable: true });
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+  }
+
+  it("takes an escrow with the passphrase given twice and downloads the file", async () => {
+    auth.codes.add("manage_system");
+    const { calls } = escrowApi();
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=key");
+    await waitFor(() => !!page.div.querySelector("input#escrowExport_passphrase"), "the export form");
+    expect(page.div.textContent).toContain(keyId);
+    expect(page.div.textContent).toContain("از کلید فعلی نسخهٔ امانی گرفته نشده است.");
+
+    typeInto(input(page.div, "escrowExport_passphrase"), "a long passphrase 1403");
+    typeInto(input(page.div, "escrowExport_repeat"), "a long passphrase 1404");
+    await click(button(page.div, "گرفتن و دریافت فایل"));
+    await waitFor(() => !!page.div.textContent?.includes("دو گذرواژه یکی نیستند."), "the mismatch");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+
+    typeInto(input(page.div, "escrowExport_repeat"), "a long passphrase 1403");
+    typeInto(input(page.div, "escrowExport_note"), "گاوصندوق شعبهٔ ۱۲");
+    await click(button(page.div, "گرفتن و دریافت فایل"));
+    await waitFor(() => downloads.length > 0, "the download");
+    const post = calls.find((c) => c.method === "POST")!;
+    expect(post.path).toBe("/admin/key-escrow/export");
+    expect(post.body).toEqual({ passphrase: "a long passphrase 1403", note: "گاوصندوق شعبهٔ ۱۲" });
+    expect(downloads[0].name).toBe(`raval-master-key-${keyId}.json`);
+    expect(JSON.parse(await downloads[0].blob.text())).toEqual(escrowFile);
+    expect(message.success).toHaveBeenCalledWith("نسخهٔ امانی ساخته شد؛ فایل و گذرواژه را جدا از پشتیبان‌ها نگه دارید.");
+    await waitFor(() => !!page.div.textContent?.includes("از کلید فعلی نسخهٔ امانی گرفته شده است."), "the escrowed status");
+    expect(page.div.textContent).toContain("گاوصندوق شعبهٔ ۱۲");
+    expect(page.div.textContent).toContain("آزموده نشده");
+    expect(input(page.div, "escrowExport_passphrase").value).toBe("");
+    await page.unmount();
+  });
+
+  it("tests a file with its passphrase and tells a file of another key apart", async () => {
+    auth.codes.add("manage_system");
+    const { calls } = escrowApi();
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=key");
+    await waitFor(() => !!page.div.querySelector("input#escrowVerify_passphrase"), "the test form");
+    expect(button(page.div, "آزمودن").disabled).toBe(true);
+
+    await choose(page.div, "raval-master-key.json", JSON.stringify(escrowFile));
+    await waitFor(() => !!page.div.textContent?.includes("raval-master-key.json"), "the chosen file");
+    typeInto(input(page.div, "escrowVerify_passphrase"), "a long passphrase 1403");
+    await click(button(page.div, "آزمودن"));
+    await waitFor(() => !!page.div.textContent?.includes("کلید اصلی همین سرور را نگه می‌دارد"), "the result");
+    const post = calls.find((c) => c.path === "/admin/key-escrow/verify")!;
+    expect(post.body).toEqual({ file: JSON.stringify(escrowFile), passphrase: "a long passphrase 1403" });
+
+    await choose(page.div, "old-server.json", JSON.stringify({ ...escrowFile, note: "other-key" }));
+    await waitFor(() => !!page.div.textContent?.includes("old-server.json"), "the second file");
+    typeInto(input(page.div, "escrowVerify_passphrase"), "a long passphrase 1403");
+    await click(button(page.div, "آزمودن"));
+    await waitFor(() => !!page.div.textContent?.includes("کلید دیگری"), "the other key");
+    expect(page.div.textContent).toContain("0123456789abcdef");
+    await page.unmount();
+  });
+
+  it("shows the status but neither form to whoever may not hold the key", async () => {
+    auth.codes.add("health");
+    escrowApi(false, {
+      "GET /admin/health": () => ({ status: "ok", version: "1.0.0", machine: "SRV", uptimeSeconds: 3600, checks: [] }),
+      "GET /admin/alerts": () => ({ items: [] }),
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=key");
+    await waitFor(() => !!page.div.textContent?.includes("فقط برای مدیر سامانه"), "the notice");
+    expect(tabs(page.div)).toContain("کلید اصلی");
+    expect(page.div.querySelector("input#escrowExport_passphrase")).toBeNull();
+    expect(page.div.querySelector("input#escrowVerify_passphrase")).toBeNull();
+    expect(page.div.textContent).toContain(keyId);
+    await page.unmount();
+  });
+
+  it("warns on the backups tab while the key has no escrow", async () => {
+    auth.codes.add("backups");
+    fakeApi({
+      "GET /admin/backups": () => ({ folder: "D:\\RavalData\\backups", freeBytes: 1e11, pgDump: "pg_dump", keyId, keyEscrowed: false, items: [] }),
+      "GET /admin/settings/backup": () => ({ enabled: true, at: "02:00", keepDays: 14, path: null }),
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=backup");
+    await waitFor(() => !!page.div.textContent?.includes("از کلید اصلی نسخهٔ امانی گرفته نشده است"), "the warning");
+    expect(page.div.querySelector('a[href="/admin/ops?tab=key"]')).not.toBeNull();
+    expect(page.div.textContent).toContain("--key-file");
     await page.unmount();
   });
 });
