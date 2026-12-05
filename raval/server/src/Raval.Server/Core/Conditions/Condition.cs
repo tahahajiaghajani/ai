@@ -21,6 +21,9 @@ namespace Raval.Core.Conditions;
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// "contains" on an array with a row (an object, or its JSON text — a grid's row) compares rows as JSON values.
+/// Dates: a value stored as an ISO date or instant (2025-09-23, 2025-09-23T08:00:00Z) compares with a date literal — ISO,
+/// or Jalali as people type it (1404/07/01, ۱۴۰۴/۰۷/۰۱, 1404/07/01 08:30) — as instants, a Jalali day being its Tehran day
+/// from midnight to midnight ("&lt;= 1404/07/01" holds all through that day); a Date-kind column the same way in SQL.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -151,8 +154,8 @@ public static class ConditionEvaluator
                 return AsDate(left) is { } d1 && Num(right) is { } n1 && d1 >= ctx.NowUtc.AddDays(-(double)n1);
             case "olderThanDays":
                 return AsDate(left) is { } d2 && Num(right) is { } n2 && d2 < ctx.NowUtc.AddDays(-(double)n2);
-            case "in": return right is JsonArray ra && ra.Any(x => EqualsLoose(left, x));
-            case "nin": return right is not JsonArray rn || !rn.Any(x => EqualsLoose(left, x));
+            case "in": return right is JsonArray ra && ra.Any(x => Same(left, x));
+            case "nin": return right is not JsonArray rn || !rn.Any(x => Same(left, x));
             case "between":
                 return !IsBlank(left) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
             case "contains":
@@ -163,8 +166,8 @@ public static class ConditionEvaluator
                 return !Norm(left).Contains(Norm(right), StringComparison.Ordinal);
             case "startsWith": return Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
             case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
-            case "eq": return EqualsLoose(left, right);
-            case "ne": return !EqualsLoose(left, right);
+            case "eq": return Same(left, right);
+            case "ne": return !Same(left, right);
             // ordering needs a value on both sides: a missing or empty value is neither smaller nor larger (as in SQL and the browser)
             case "gt": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) > 0;
             case "gte": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) >= 0;
@@ -359,17 +362,50 @@ public static class ConditionEvaluator
 
     private static bool IsNumber(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.Number;
 
-    private static readonly System.Text.RegularExpressions.Regex IsoDay = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly Regex IsoDay = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}", RegexOptions.CultureInvariant);
 
-    /// <summary>A value written as an ISO date or instant (2025-10-07, 2025-10-07T10:00:00Z), as date fields store them.</summary>
-    private static bool IsIsoDate(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.String && IsoDay.IsMatch(v.GetValue<string>());
+    /// <summary>
+    /// A value as date fields store it — written as an ISO date or instant (2025-10-07, 2025-10-07T10:00:00Z) of the
+    /// Gregorian calendar, not with a Jalali year (1200–1600) — as its instant (a date alone is UTC midnight); null for other
+    /// values. <see cref="ConditionSql"/> recognises text holding one the same way (<c>isStored</c>), web/src/lib/conditions.ts too.
+    /// </summary>
+    public static DateTime? StoredDate(JsonNode? n)
+    {
+        if (n is not JsonValue v || v.GetValueKind() != JsonValueKind.String) return null;
+        var s = v.GetValue<string>();
+        if (!IsoDay.IsMatch(s) || JalaliYear(s)) return null;
+        return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
+    }
 
-    /// <summary>Ordering: numbers (or text of numbers) as numbers, ISO dates as instants, other text by code points — as a
-    /// text column orders in SQL and as web/src/lib/conditions.ts does (1404/7/5 or 10/2/2025 in a text field are text).</summary>
+    /// <summary>A literal (or a ref's value) as a date: a Jalali day or time (<see cref="JalaliDate"/>), or an ISO date or
+    /// instant (<see cref="StoredDate"/>; a date alone is its UTC midnight, as date fields read it); null when it is no date.</summary>
+    public static ConditionDate? DateLiteral(JsonNode? n)
+    {
+        if (n is not JsonValue v || v.GetValueKind() != JsonValueKind.String) return null;
+        if (JalaliDate(v.GetValue<string>()) is { } j) return j;
+        return StoredDate(n) is { } t ? new ConditionDate(t, null) : null;
+    }
+
+    /// <summary>
+    /// A stored date (the row's value) against a date literal, as instants: before (-1), within the literal's Jalali day or on
+    /// its instant (0), after it (1) — so «&lt;= ۱۴۰۴/۰۷/۰۱» holds all through that Tehran day, for an instant and for the date
+    /// 2025-09-23 alike. Null when the two are not a stored date and a date.
+    /// </summary>
+    private static int? DateOrder(JsonNode? value, JsonNode? literal) =>
+        StoredDate(value) is { } t && DateLiteral(literal) is { } d ? d.Order(t) : null;
+
+    /// <summary>Equality of eq/ne/in/nin: a stored date equals a date literal on its instant or within its Jalali day
+    /// (<see cref="DateOrder"/>), other values as <see cref="EqualsLoose"/> has it.</summary>
+    private static bool Same(JsonNode? value, JsonNode? literal) =>
+        DateOrder(value, literal) is { } c ? c == 0 : EqualsLoose(value, literal);
+
+    /// <summary>Ordering of the row's value against a literal: numbers (or text of numbers) as numbers, a stored date against
+    /// a date literal as instants (<see cref="DateOrder"/>), other text by code points — as a text column orders in SQL and as
+    /// web/src/lib/conditions.ts does (1404/7/5 or 10/2/2025 in a text field are text).</summary>
     private static int Compare(JsonNode? a, JsonNode? b)
     {
         if (Num(a) is { } x && Num(b) is { } y) return x.CompareTo(y);
-        if (IsIsoDate(a) && IsIsoDate(b) && AsDate(a) is { } d1 && AsDate(b) is { } d2) return d1.CompareTo(d2);
+        if (DateOrder(a, b) is { } c) return c;
         return string.CompareOrdinal(Norm(a), Norm(b));
     }
 }
@@ -427,17 +463,53 @@ public sealed class ConditionSql
             _ => "core.fa_normalize(" + P(ConditionEvaluator.Str(v)) + ")",
         };
         var lhs = kind is FieldKind.Text ? $"core.fa_normalize({col})" : col;
+        // a date literal (ConditionEvaluator.DateLiteral) against an instant: a Jalali day is its Tehran day, from its midnight
+        // to the next ("> day" is from the next midnight on, "<= day" up to it, "= day" within it), as the evaluator's DateOrder
+        string Dated(string ts, string cmp, ConditionDate d)
+        {
+            var at = P(d.Start) + "::timestamptz";
+            if (d.End is not { } end) return $"({ts} {cmp} {at})";
+            var next = P(end) + "::timestamptz";
+            return cmp switch
+            {
+                ">" => $"({ts} >= {next})",
+                ">=" => $"({ts} >= {at})",
+                "<" => $"({ts} < {at})",
+                "<=" => $"({ts} < {next})",
+                _ => $"({ts} >= {at} and {ts} < {next})",
+            };
+        }
+        // text holding a stored date (ConditionEvaluator.StoredDate: ISO, a Gregorian year) is compared with a date literal
+        // as that instant (a date alone at UTC midnight), other text as text
+        var asText = $"{col}::text";
+        var stored = $"core.try_timestamptz(case when length({asText}) = 10 then {asText} || 'T00:00:00Z' else {asText} end)";
+        var isStored = $"({asText} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' and {asText} !~ '^1([2-5][0-9][0-9]|600)' and {stored} is not null)";
         // ordering as the evaluator does it: a blank value on either side never compares; text holding numbers compares
         // as numbers, other text by code points (collate "C" is the evaluator's ordinal order, whatever the database's collation)
         string Ordered(string cmp, JsonNode? v)
         {
             if (ConditionEvaluator.IsBlank(v)) return "false";
+            if (kind == FieldKind.Date && ConditionEvaluator.DateLiteral(v) is { } date) return Dated(col, cmp, date);
             if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
             var present = $"coalesce({col}::text ~ '[^[:space:]]', false)";
             var text = $"(core.fa_normalize({col}) collate \"C\" {cmp} core.fa_normalize({P(ConditionEvaluator.Str(v))}) collate \"C\")";
-            return ConditionEvaluator.Num(v) is { } n
-                ? $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)"
-                : $"({present} and {text})";
+            if (ConditionEvaluator.Num(v) is { } n)
+                return $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)";
+            if (ConditionEvaluator.DateLiteral(v) is { } d)
+                return $"({present} and case when {isStored} then {Dated(stored, cmp, d)} else {text} end)";
+            return $"({present} and {text})";
+        }
+        // equality of eq/ne/in/nin as the evaluator's Same: a blank value is IS EMPTY, a date literal as above
+        bool Special(JsonNode? v) =>
+            !ConditionEvaluator.IsBlank(v) && (kind == FieldKind.Date || kind == FieldKind.Text) && ConditionEvaluator.DateLiteral(v) is not null;
+        string Equal(JsonNode? v)
+        {
+            if (ConditionEvaluator.IsBlank(v)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
+            var d = ConditionEvaluator.DateLiteral(v);
+            if (kind == FieldKind.Date && d is { } date) return Dated(col, "=", date);
+            if (kind == FieldKind.Text && d is { } dt)
+                return $"(case when {isStored} then {Dated(stored, "=", dt)} else {lhs} = {Typed(v)} end)";
+            return $"({lhs} = {Typed(v)})";
         }
 
         switch (op)
@@ -473,6 +545,12 @@ public sealed class ConditionSql
             case "nin":
             {
                 var items = right as JsonArray ?? [];
+                // a date column, or a date literal among the values: each value as eq compares it (a Jalali day is its Tehran day)
+                if (kind == FieldKind.Date || items.Any(Special))
+                {
+                    var anyOf = items.Count == 0 ? "false" : "(" + string.Join(" or ", items.Select(Equal)) + ")";
+                    return op == "in" ? anyOf : $"(({anyOf}) is not true)";
+                }
                 string list = kind switch
                 {
                     FieldKind.Number => P(items.Select(ConditionEvaluator.Num).Where(x => x is not null).Select(x => x!.Value).ToArray()) + "::numeric[]",
@@ -485,7 +563,7 @@ public sealed class ConditionSql
             case "between":
             {
                 if (right is not JsonArray { Count: 2 } b || ConditionEvaluator.IsBlank(b[0]) || ConditionEvaluator.IsBlank(b[1])) return "false";
-                return kind == FieldKind.Text ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
+                return kind is FieldKind.Text or FieldKind.Date ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
             }
             case "contains":
             case "ncontains":
@@ -509,10 +587,10 @@ public sealed class ConditionSql
             case "endsWith":
                 return $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "eq":
-                if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
-                return $"({lhs} = {Typed(right)})";
+                return Equal(right);
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
+                if (Special(right)) return $"(({Equal(right)}) is not true)";
                 return $"({lhs} is distinct from {Typed(right)})";
             case "gt": return Ordered(">", right);
             case "gte": return Ordered(">=", right);
