@@ -8,17 +8,18 @@ public sealed record ChartChoice(string Type, string Reason, string[] Alternativ
 /// <summary>
 /// Chart recommendation from the shape of the spec and its result: KPI/gauge for single values, line/area for time,
 /// calendar heatmap for long daily series, donut for a few shares, bars for rankings, heatmaps and stacked bars for
-/// two dimensions, radar for several measures, scatter for two measures, tables when nothing else reads well.
+/// two dimensions, radar for several measures, scatter for two measures and bubbles for three (the third as the bubble's
+/// size), tables when nothing else reads well.
 /// </summary>
 public static class ChartAdvisor
 {
     public static readonly string[] Types =
-        ["kpi", "gauge", "table", "pivot", "bar", "hbar", "stacked", "line", "area", "pie", "donut", "scatter", "heatmap", "calendar", "funnel", "treemap", "sankey", "radar"];
+        ["kpi", "gauge", "table", "pivot", "bar", "hbar", "stacked", "line", "area", "pie", "donut", "scatter", "bubble", "heatmap", "calendar", "funnel", "treemap", "sankey", "radar"];
 
     public static string Name(string type) => type switch
     {
         "kpi" => "کارت عدد", "gauge" => "عقربه‌ای", "table" => "جدول", "pivot" => "جدول محوری", "bar" => "ستونی", "hbar" => "میله‌ای افقی",
-        "stacked" => "ستونی انباشته", "line" => "خطی", "area" => "سطحی", "pie" => "دایره‌ای", "donut" => "حلقه‌ای", "scatter" => "پراکندگی",
+        "stacked" => "ستونی انباشته", "line" => "خطی", "area" => "سطحی", "pie" => "دایره‌ای", "donut" => "حلقه‌ای", "scatter" => "پراکندگی", "bubble" => "حبابی",
         "heatmap" => "نقشهٔ حرارتی", "calendar" => "تقویم حرارتی", "funnel" => "قیفی", "treemap" => "درختی", "sankey" => "جریان (سنکی)",
         "radar" => "راداری", _ => type,
     };
@@ -33,6 +34,8 @@ public static class ChartAdvisor
     {
         var nd = r.Dimensions.Count();
         var nm = r.Measures.Count();
+        // points take their place from numbers: a date measure (the latest date of a group) is no axis of them
+        var numeric = r.Measures.Count(m => m.Type != "date");
         var first = r.Dimensions.FirstOrDefault();
         return type switch
         {
@@ -45,11 +48,12 @@ public static class ChartAdvisor
             "pie" or "donut" => nd == 1 && nm >= 1,
             "funnel" => nd == 1 && nm >= 1 && !r.Truncated && r.Rows.Count(x => x["isOther"] is null) is >= 2 and <= MaxFunnelStages,
             "treemap" => nd is 1 or 2 && nm >= 1,
-            "scatter" => nm >= 2 && nd <= 1,
+            "scatter" => numeric >= 2 && nd <= 1,
+            "bubble" => numeric >= 3 && nd <= 1,
             "heatmap" => nd == 2 && nm >= 1,
             "calendar" => nd == 1 && nm >= 1 && first?.Bucket == "day",
             "sankey" => nd == 2 && nm >= 1,
-            "radar" => nm >= 1 && ((nd == 1 && nm >= 3) || nd == 2),
+            "radar" => numeric >= 1 && ((nd == 1 && numeric >= 3) || nd == 2),
             _ => false,
         };
     }
@@ -93,8 +97,10 @@ public static class ChartAdvisor
                 return new ChartChoice("bar", "مقایسهٔ دوره‌ها", Alt("bar"));
             }
             if (Cyclic.Contains(d.Bucket)) return new ChartChoice("bar", "الگوی تکرارشونده در زمان", Alt("bar"));
-            if (measures.Count >= 3 && n is >= 3 and <= 12) return new ChartChoice("radar", "مقایسهٔ چند سنجه", Alt("radar"));
-            if (measures.Count == 2 && n >= 8) return new ChartChoice("scatter", "رابطهٔ دو سنجه", Alt("scatter"));
+            var numeric = measures.Count(m => m.Type != "date");
+            if (numeric >= 3 && n is >= 3 and <= 12) return new ChartChoice("radar", "مقایسهٔ چند سنجه", Alt("radar"));
+            if (measures.Count == 2 && numeric == 2 && n >= 8) return new ChartChoice("scatter", "رابطهٔ دو سنجه", Alt("scatter"));
+            if (measures.Count == 3 && numeric == 3 && n > 12) return new ChartChoice("bubble", "رابطهٔ سه سنجه", Alt("bubble"));
             var negative = rows.Any(x => (ReportEngine.Num(x[measures[0].Key]) ?? 0) < 0);
             // shares need the whole: the top groups of a ranking without a «سایر» row are not it
             var whole = !r.Truncated || r.Rows.Count > rows.Count;

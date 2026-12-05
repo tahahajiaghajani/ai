@@ -472,23 +472,59 @@ function radar(result: QueryResult): EChartsOption | null {
   } as EChartsOption;
 }
 
-function scatter(result: QueryResult): EChartsOption | null {
+/** A bubble's diameter in pixels: its area grows with the value (the square root of its share of the largest), between
+ * BUBBLE_MIN and BUBBLE_MAX so that the smallest stays visible and the largest does not cover the rest; none below zero. */
+export const BUBBLE_MIN = 6;
+export const BUBBLE_MAX = 48;
+export function bubbleSize(value: number | null, largest: number): number {
+  if (value === null || !(value > 0) || !(largest > 0)) return BUBBLE_MIN;
+  return Math.max(BUBBLE_MIN, Math.min(BUBBLE_MAX, BUBBLE_MAX * Math.sqrt(value / largest)));
+}
+
+/** One point per group, the first two measures on the axes. A bubble chart takes the third as the point's size and colours
+ * its groups (of more than eight the seven largest, the rest grey as «سایر»), the largest drawn first so that none hides a
+ * smaller one. The tooltip gives every value in its own format. */
+function scatter(result: QueryResult, bubble: boolean): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns).filter((m) => m.type !== "date");
-  if (ms.length < 2) return null;
-  const [mx, my] = ms;
-  const data = result.rows.filter((r) => !r.isOther).map((r) => ({ name: ds[0] ? cellLabel(r, ds[0].key) : "", value: [num(r[mx.key]), num(r[my.key])] }));
+  if (ms.length < (bubble ? 3 : 2)) return null;
+  const shown = ms.slice(0, bubble ? 3 : 2);
+  const [mx, my, mz] = shown;
+  const points = result.rows.filter((r) => !r.isOther).map((r) => ({ name: ds[0] ? cellLabel(r, ds[0].key) : "", value: shown.map((m) => num(r[m.key])) }));
+  const mark = { borderColor: SURFACE, borderWidth: 2, opacity: 0.9 };
+  let series: any[];
+  if (!bubble) series = [{ type: "scatter", symbolSize: 10, data: points, itemStyle: { color: SERIES[0], ...mark } }];
+  else {
+    const largest = Math.max(0, ...points.map((p) => p.value[2] ?? 0));
+    const sized = points
+      .map((p) => ({ ...p, symbolSize: bubbleSize(p.value[2], largest) }))
+      .sort((a, b) => (b.value[2] ?? 0) - (a.value[2] ?? 0));
+    const bubbles = { ...mark, opacity: 0.8 };
+    if (!ds.length) series = [{ type: "scatter", data: sized, itemStyle: { color: SERIES[0], ...bubbles } }];
+    else {
+      const keep = sized.length > MAX_SLOTS ? MAX_SLOTS - 1 : sized.length;
+      series = sized.slice(0, keep).map((p, i) => ({ type: "scatter", name: p.name, data: [p], itemStyle: { color: SERIES[i], ...bubbles } }));
+      if (sized.length > keep) series.push({ type: "scatter", name: OTHER, data: sized.slice(keep), z: 1, itemStyle: { color: MUTED, ...bubbles } });
+    }
+    series = series.map((x) => ({ ...x, emphasis: { focus: "series" } }));
+  }
+  const axisName = { nameTextStyle: { color: TEXT2, fontFamily: FONT } };
+  const many = series.length > 1;
   return {
     ...base(),
-    grid: { left: 16, right: 16, top: 24, bottom: 36, ...CONTAIN_LABELS },
+    legend: legend(many),
+    // the value axis's name stands above it: under the legend, not on it
+    grid: { left: 16, right: 16, top: many ? 56 : 24, bottom: bubble ? 56 : 36, ...CONTAIN_LABELS },
     tooltip: {
       ...(base().tooltip as object),
       trigger: "item",
-      formatter: (p: any) => `${p.name ? esc(p.name) + "<br/>" : ""}${esc(mx.label)}: ${fmt(p.value[0], mx.format, mx.unit)}<br/>${esc(my.label)}: ${fmt(p.value[1], my.format, my.unit)}`,
+      formatter: (p: any) => (p.name ? esc(p.name) + "<br/>" : "") + shown.map((m, i) => `${esc(m.label)}: ${fmt(p.value[i], m.format, m.unit)}`).join("<br/>"),
     },
-    xAxis: valueAxis(mx.format, { name: mx.label, nameLocation: "middle", nameGap: 30, nameTextStyle: { color: TEXT2, fontFamily: FONT } }),
-    yAxis: valueAxis(my.format, { name: my.label, nameTextStyle: { color: TEXT2, fontFamily: FONT } }),
-    series: [{ type: "scatter", symbolSize: 10, data, itemStyle: { color: SERIES[0], borderColor: SURFACE, borderWidth: 2, opacity: 0.9 } }],
+    xAxis: valueAxis(mx.format, { name: mx.label, nameLocation: "middle", nameGap: 30, ...axisName }),
+    yAxis: valueAxis(my.format, { name: my.label, ...axisName }),
+    // what a bubble's size stands for, on a printed chart too
+    graphic: bubble ? [{ type: "text", right: 16, bottom: 0, style: { text: `اندازهٔ حباب: ${mz.label}`, fill: TEXT2, fontFamily: FONT, fontSize: 12 } }] : undefined,
+    series,
   } as EChartsOption;
 }
 
@@ -638,7 +674,9 @@ export function buildOption(result: QueryResult, type: string, s: ChartSettings 
     case "radar":
       return radar(result);
     case "scatter":
-      return scatter(result);
+      return scatter(result, false);
+    case "bubble":
+      return scatter(result, true);
     case "gauge":
       return gauge(result, s);
     case "calendar":
@@ -652,6 +690,8 @@ export function buildOption(result: QueryResult, type: string, s: ChartSettings 
 export function fittingTypes(result: QueryResult): string[] {
   const nd = dimsOf(result.columns).length;
   const nm = measuresOf(result.columns).length;
+  // points take their place from numbers: a date measure (the latest date of a group) is no axis of them
+  const numeric = measuresOf(result.columns).filter((m) => m.type !== "date").length;
   const first = dimsOf(result.columns)[0];
   const ok: Record<string, boolean> = {
     table: true,
@@ -667,11 +707,12 @@ export function fittingTypes(result: QueryResult): string[] {
     donut: nd === 1 && nm >= 1,
     funnel: nd === 1 && nm >= 1 && funnelRows(result) !== null,
     treemap: (nd === 1 || nd === 2) && nm >= 1,
-    scatter: nm >= 2 && nd <= 1,
+    scatter: numeric >= 2 && nd <= 1,
+    bubble: numeric >= 3 && nd <= 1,
     heatmap: nd === 2 && nm >= 1,
     calendar: nd === 1 && nm >= 1 && first?.bucket === "day",
     sankey: nd === 2 && nm >= 1,
-    radar: nm >= 1 && ((nd === 1 && nm >= 3) || nd === 2),
+    radar: numeric >= 1 && ((nd === 1 && numeric >= 3) || nd === 2),
   };
   return Object.keys(ok).filter((k) => ok[k]);
 }

@@ -1,8 +1,8 @@
-// Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals.
+// Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals, bubbles their sizes.
 // Run: npx vitest run src/modules/reports
 import { describe, expect, it } from "vitest";
 import type { QueryResult } from "../api";
-import { buildOption, CONTAIN_LABELS, fittingTypes, STATUS, STATUS_SOFT } from "./options";
+import { BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, CONTAIN_LABELS, fittingTypes, MUTED, SERIES, STATUS, STATUS_SOFT } from "./options";
 
 const months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر"];
 const monthly: QueryResult = {
@@ -140,5 +140,82 @@ describe("a gauge", () => {
     expect(o.series[0].min).toBe(0.5);
     expect(o.series[0].axisLine.lineStyle.color).toEqual([[1, "#e3edf9"]]);
     expect(o.series[0].data[0].name).toBe("انجام در مهلت");
+  });
+});
+
+// branches by their number of loans (x), approval rate (y) and the loans' total amount (size): 400, 100, 25, 0 and −5
+// million, then a few million each
+const AMOUNTS = [400, 100, 25, 0, -5];
+const branches = (n: number, third: "currency" | "date" = "currency"): QueryResult => ({
+  dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+  columns: [
+    { key: "d0", label: "شعبه", role: "dimension", type: "unit", field: "branch", masked: false },
+    { key: "m0", label: "تعداد", role: "measure", type: "number", agg: "count", format: "integer", masked: false },
+    { key: "m1", label: "نرخ تأیید", role: "measure", type: "number", agg: "avg", format: "percent", masked: false },
+    third === "date"
+      ? { key: "m2", label: "آخرین ثبت", role: "measure", type: "date", agg: "max", format: "date", masked: false }
+      : { key: "m2", label: "مجموع مبلغ", role: "measure", type: "number", agg: "sum", format: "currency", masked: false },
+  ],
+  rows: Array.from({ length: n }, (_, i) => ({
+    d0: `b${i}`, d0Label: `شعبهٔ ${i + 1}`, m0: 10 + i, m1: 0.5 + i / 100,
+    m2: third === "date" ? "1405-01-01" : (AMOUNTS[i] ?? 1 + (i % 3)) * 1e6,
+  })),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+
+describe("a bubble chart", () => {
+  it("draws the third measure as the bubble's area: its diameter by the square root, kept between the smallest and largest size", () => {
+    expect(bubbleSize(400, 400)).toBe(BUBBLE_MAX);
+    expect(bubbleSize(100, 400)).toBe(BUBBLE_MAX / 2);
+    expect(bubbleSize(25, 400)).toBe(BUBBLE_MAX / 4);
+    expect(bubbleSize(1, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(0, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(-5, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(null, 400)).toBe(BUBBLE_MIN);
+    expect(bubbleSize(3, 0)).toBe(BUBBLE_MIN);
+  });
+
+  it("puts the first two measures on the axes and colours each branch, the largest first", () => {
+    const o: any = buildOption(branches(5), "bubble");
+    expect(o.xAxis.name).toBe("تعداد");
+    expect(o.yAxis.name).toBe("نرخ تأیید");
+    expect(o.series.map((s: any) => s.name)).toEqual(["شعبهٔ 1", "شعبهٔ 2", "شعبهٔ 3", "شعبهٔ 4", "شعبهٔ 5"]);
+    expect(o.series.map((s: any) => s.itemStyle.color)).toEqual(SERIES.slice(0, 5));
+    expect(o.series.map((s: any) => s.data[0].symbolSize)).toEqual([BUBBLE_MAX, BUBBLE_MAX / 2, BUBBLE_MAX / 4, BUBBLE_MIN, BUBBLE_MIN]);
+    expect(o.series[1].data[0].value).toEqual([11, 0.51, 100e6]);
+    expect(o.legend.show).not.toBe(false);
+    // what the size stands for, on a printed chart too
+    expect(o.graphic[0].style.text).toBe("اندازهٔ حباب: مجموع مبلغ");
+  });
+
+  it("shows all three values in the tooltip, each in its own format", () => {
+    const o: any = buildOption(branches(5), "bubble");
+    const d = o.series[1].data[0];
+    expect(o.tooltip.formatter({ name: d.name, value: d.value })).toBe("شعبهٔ 2<br/>تعداد: ۱۱<br/>نرخ تأیید: ۵۱٪<br/>مجموع مبلغ: ۱۰۰٬۰۰۰٬۰۰۰ ریال");
+  });
+
+  it("of more than eight branches colours the seven largest and draws the rest grey as «سایر», under them", () => {
+    const o: any = buildOption(branches(12), "bubble");
+    expect(o.series).toHaveLength(8);
+    expect(o.series.slice(0, 7).map((s: any) => s.itemStyle.color)).toEqual(SERIES.slice(0, 7));
+    const rest = o.series[7];
+    expect(rest.name).toBe("سایر");
+    expect(rest.itemStyle.color).toBe(MUTED);
+    expect(rest.data).toHaveLength(5);
+    expect(rest.z).toBeLessThan(2);
+  });
+
+  it("needs three numeric measures and at most one grouping (as the server's advisor)", () => {
+    expect(fittingTypes(branches(5))).toEqual(expect.arrayContaining(["bubble", "scatter", "radar"]));
+    // the latest date of a branch is no axis of a point
+    const dated = branches(5, "date");
+    expect(fittingTypes(dated)).not.toContain("bubble");
+    expect(fittingTypes(dated)).not.toContain("radar");
+    expect(fittingTypes(dated)).toContain("scatter");
+    expect(buildOption(dated, "bubble")).toBeNull();
+    const two = { ...branches(5), columns: branches(5).columns.slice(0, 3) };
+    expect(fittingTypes(two)).not.toContain("bubble");
+    const grouped = { ...branches(5), columns: [{ key: "d1", label: "نوع وام", role: "dimension" as const, type: "select", masked: false }, ...branches(5).columns] };
+    expect(fittingTypes(grouped)).not.toContain("bubble");
   });
 });

@@ -204,9 +204,13 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   direction or give one to a flat trend, and «بالا/پایین» may not turn a level a fact calls unusual. The report's period
   may be named freely. The insights' AI recommendations pass the same check as advice (a change word no insight gives a
   direction to is a goal there) and are dropped otherwise.
-- **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter,
+- **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter, bubble,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
-  RTL legends. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  RTL legends. A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
+  the axes, the third as the bubble's area (its diameter by the square root, 6–48 px) —, colours each group (the
+  seven largest of more than eight, the rest grey as «سایر») and names the size measure under the chart; the advisor
+  picks it for exactly three measures over more than twelve groups (radar for fewer). Points (scatter, bubble) and
+  radars count only numeric measures: a date measure is no axis of them. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
   from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
   `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when

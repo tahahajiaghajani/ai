@@ -238,7 +238,8 @@ public class ReportPureTests
         p = Parse("نمودار دایره‌ای وام‌ها بر اساس نوع وام");
         Assert.Equal(("pie", "loanType"), (p.Spec!.Chart, p.Spec.Dimensions.Single().Field));
         foreach (var (q, chart) in new[] { ("روند ماهانه پرونده‌ها به صورت خطی", "line"), ("نقشه حرارتی کارها بر اساس روز هفته و ساعت", "heatmap"),
-                     ("نمودار قیفی وضعیت پرونده‌ها", "funnel"), ("جدول محوری وام‌ها", "pivot"), ("نمودار راداری وام‌ها", "radar") })
+                     ("نمودار قیفی وضعیت پرونده‌ها", "funnel"), ("جدول محوری وام‌ها", "pivot"), ("نمودار راداری وام‌ها", "radar"),
+                     ("نمودار حبابی وام‌ها به تفکیک شعبه", "bubble") })
             Assert.Equal(chart, Parse(q).Spec!.Chart);
         Assert.Null(NlParser.ChooseDataset("هوای فردا چطور است", Catalog));
     }
@@ -359,6 +360,53 @@ public class ReportPureTests
         Assert.Contains("line", ChartAdvisor.Recommend(spec, months).Alternatives);
         // a requested chart that cannot show the data is ignored
         Assert.NotEqual("heatmap", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "heatmap" }, cats).Type);
+
+        // three measures of many branches: two on the axes, the third as the bubble's size
+        var three = Points(20, "number", "number", "number");
+        var bubble = ChartAdvisor.Recommend(spec, three);
+        Assert.Equal(("bubble", "رابطهٔ سه سنجه"), (bubble.Type, bubble.Reason));
+        Assert.Contains("scatter", bubble.Alternatives);
+        Assert.Equal("حبابی", ChartAdvisor.Name("bubble"));
+        // a few of them compare as profiles, but a bubble chart asked for is drawn, also of more measures (the first three)
+        var few = Points(6, "number", "number", "number");
+        Assert.Equal("radar", ChartAdvisor.Recommend(spec, few).Type);
+        Assert.Contains("bubble", ChartAdvisor.Recommend(spec, few).Alternatives);
+        Assert.Equal("bubble", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "bubble" }, few).Type);
+        Assert.True(ChartAdvisor.Fits("bubble", spec, Points(1, "number", "number", "number", "number")));
+        // two measures, or a date as the third (the latest date of a branch is no axis of a point), make no bubbles
+        Assert.False(ChartAdvisor.Fits("bubble", spec, Points(20, "number", "number")));
+        var dated = Points(20, "number", "number", "date");
+        Assert.False(ChartAdvisor.Fits("bubble", spec, dated));
+        Assert.True(ChartAdvisor.Fits("scatter", spec, dated));
+        Assert.NotEqual("bubble", ChartAdvisor.Recommend(spec, dated).Type);
+        Assert.False(ChartAdvisor.Fits("scatter", spec, Points(20, "number", "date")));
+        var radarless = Points(6, "number", "number", "date");
+        Assert.NotEqual("radar", ChartAdvisor.Recommend(spec, radarless).Type);
+        Assert.False(ChartAdvisor.Fits("radar", spec, radarless));
+        // nor do two groupings
+        three.Columns.Insert(1, new ResultColumn { Key = "d1", Label = "نوع وام", Role = "dimension" });
+        Assert.False(ChartAdvisor.Fits("bubble", spec, three));
+        Assert.NotEqual("bubble", ChartAdvisor.Recommend(new QuerySpec { Dataset = "x", Chart = "bubble" }, three).Type);
+    }
+
+    /// <summary>One measure column of each type per branch (a sum, or a date's latest).</summary>
+    private static QueryResult Points(int branches, params string[] types)
+    {
+        var cols = new List<ResultColumn> { new() { Key = "d0", Label = "شعبه", Role = "dimension" } };
+        cols.AddRange(types.Select((t, j) => new ResultColumn
+        {
+            Key = $"m{j}", Label = $"سنجه {j}", Role = "measure", Agg = t == "date" ? "max" : "sum", Format = t == "date" ? "date" : "currency", Type = t,
+        }));
+        return new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "وام‌ها", Noun = "وام", Columns = cols, AsOf = Now,
+            Rows = [.. Enumerable.Range(0, branches).Select(i =>
+            {
+                var row = new JsonObject { ["d0"] = $"b{i}", ["d0Label"] = $"شعبه {i}" };
+                for (var j = 0; j < types.Length; j++) row[$"m{j}"] = types[j] == "date" ? "1405-01-01" : (i + 1) * 10 + j;
+                return row;
+            })],
+        };
     }
 
     [Fact]
