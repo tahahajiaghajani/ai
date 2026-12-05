@@ -650,11 +650,10 @@ public sealed class RuleRunner(
     {
         var body = ctx.Render(Js.Str(a, "body"), 4000, reading: true);
         if (string.IsNullOrWhiteSpace(body)) throw ApiException.BadRequest("متن نظر پس از جای‌گذاری خالی ماند.");
-        if (!ctx.Who.IsSystem)
-        {
-            var perms = await forms.RecordPerms(ctx.Who, ctx.Form, ctx.Record.SecurableId, ct);
-            if (!perms.Has(Perm.Comment) && ctx.OwnerId != ctx.Who.User?.Id) throw ApiException.Forbidden("نویسندهٔ قاعده اجازهٔ نوشتن نظر روی این رکورد را ندارد.");
-        }
+        // as on the record page: Comment on this record (a right granted for some records only is none on the others), or
+        // owning it
+        if (!ctx.Who.IsSystem && !await forms.CanComment(ctx.Who, ctx.Form, ctx.Current, ctx.Record.Id, ctx.OwnerId, tx, ct))
+            throw ApiException.Forbidden("نویسندهٔ قاعده اجازهٔ نوشتن نظر روی این رکورد را ندارد.");
         if (!x.Dry)
         {
             var id = Guid.CreateVersion7();

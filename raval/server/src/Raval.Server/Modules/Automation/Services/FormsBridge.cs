@@ -54,6 +54,12 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
         return row.ProcessInstanceId is null || who.IsSystem || (await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists);
     }
 
+    /// <summary>Whether the person may comment on the record, as the record page decides it (permissions.comment): owning it
+    /// (<paramref name="ownerId"/>: the owner as the run left it), or Comment on it with the row filters of the assignments
+    /// that grant it (inside <paramref name="tx"/>, on the record as the run left it).</summary>
+    public Task<bool> CanComment(UserContext who, FormRow form, ParsedSchema current, Guid recordId, Guid? ownerId, NpgsqlTransaction? tx, CancellationToken ct) =>
+        security.CanComment(who, form, current, recordId, ownerId, tx, ct);
+
     /// <summary>A record is readable: ViewItems while it exists, DeleteItems once it is in the recycle bin (as the records page).</summary>
     public Task<bool> CanRead(UserContext who, FormRow form, ParsedSchema current, RecordRow row, NpgsqlTransaction? tx, CancellationToken ct) =>
         security.Can(who, form, current, row.Id, row.DeletedAt is null ? Perm.ViewItems : Perm.DeleteItems, tx, ct);

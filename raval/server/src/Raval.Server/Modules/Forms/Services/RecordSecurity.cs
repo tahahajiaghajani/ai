@@ -33,7 +33,8 @@ public sealed class RecordSecurity(Db db, AccessService access)
 
     private static int _seq;
 
-    /// <summary>SQL boolean over r (forms.records) and rs (its securable) for <paramref name="perm"/> (ViewItems, EditItems, DeleteItems).</summary>
+    /// <summary>SQL boolean over r (forms.records) and rs (its securable) for <paramref name="perm"/> (ViewItems, EditItems,
+    /// DeleteItems; Comment for <see cref="CanComment"/>, which adds the record's owner).</summary>
     public Task<string> Predicate(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, CancellationToken ct = default) =>
         Build(who, form, schema, perm, args, throughPermissions: false, ct);
 
@@ -76,7 +77,7 @@ public sealed class RecordSecurity(Db db, AccessService access)
         if (!throughPermissions && formPerms.Has(Perm.AddItems))
         {
             if (perm == Perm.ViewItems) ownerPart = own;
-            else if (manage || settings.ItemEdit != "none") ownerPart = $"({own} and r.status = 'draft')";
+            else if ((perm is Perm.EditItems or Perm.DeleteItems) && (manage || settings.ItemEdit != "none")) ownerPart = $"({own} and r.status = 'draft')";
         }
         var unique = await UniquePart(who, form, schema, perm, args, ctx, p, ct);
         var inherit = $"(({container}){(ownerPart is null ? "" : " or " + ownerPart)})";
@@ -124,6 +125,23 @@ public sealed class RecordSecurity(Db db, AccessService access)
         var args = new DynamicParameters();
         return await Holds(await Predicate(who, form, schema, perm, args, ct), args, form, recordId, tx, ct);
     }
+
+    /// <summary>
+    /// Whether the person may comment on one record — and so attach files to it, name people in its comments and be
+    /// suggested them: its owner, or Comment on it through the same predicate as every list. The row filters of the
+    /// assignments that grant Comment apply (those of the record's own ACL when it has unique permissions), so Comment
+    /// granted on some records — a branch's, say — is none on the others the person merely views (AccessService.Effective
+    /// ORs the bits of every matching assignment whatever its row filter, so RecordPerms cannot decide this). Checked
+    /// inside <paramref name="tx"/> on the record as that transaction left it. Callers check the record is readable and
+    /// not in the recycle bin.
+    /// </summary>
+    public async Task<bool> CanComment(UserContext who, FormRow form, ParsedSchema schema, Guid recordId, Guid? ownerId, NpgsqlTransaction? tx = null,
+        CancellationToken ct = default) =>
+        who.IsSystem || (who.User is { } u && ownerId == u.Id) || await Can(who, form, schema, recordId, Perm.Comment, tx, ct);
+
+    /// <inheritdoc cref="CanComment(UserContext, FormRow, ParsedSchema, Guid, Guid?, NpgsqlTransaction?, CancellationToken)"/>
+    public Task<bool> CanComment(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default) =>
+        CanComment(who, form, schema, row.Id, row.OwnerId, tx, ct);
 
     /// <summary>Whether the person reads one record through its permissions (<see cref="InternalPredicate"/>): reads and
     /// writes its internal comments.</summary>

@@ -785,6 +785,8 @@ public sealed partial class RecordStore(
         var canDelete = !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
         var mine = who.User is { } u && row.OwnerId == u.Id;
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
+        // Comment on this record (its row filters applied), or owning it
+        var comment = !deleted && await security.CanComment(who, form, current, row, ct: ct);
         var attach = await MayAttach(who, form, current, row, ct);
         return new JsonObject
         {
@@ -798,7 +800,7 @@ public sealed partial class RecordStore(
                 ["edit"] = canEdit,
                 ["delete"] = canDelete,
                 ["restore"] = deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
-                ["comment"] = !deleted && (perms.Has(Perm.Comment) || mine),
+                ["comment"] = comment,
                 // reads (and, with comment, writes) internal comments: reads the record through its permissions
                 ["internalComments"] = staff,
                 // attaches files to the record (its «پیوست‌ها» tab): what a comment needs, or EditItems
@@ -953,11 +955,11 @@ public sealed partial class RecordStore(
         return body;
     }
 
-    /// <summary>Commenting on the record: Comment, or owning it.</summary>
-    private async Task DemandComment(UserContext who, FormRow form, RecordRow row, CancellationToken ct)
+    /// <summary>Commenting on the record: owning it, or Comment on this record — the row filters of the assignments that
+    /// grant it applied (<see cref="RecordSecurity.CanComment"/>).</summary>
+    private async Task DemandComment(UserContext who, FormRow form, ParsedSchema current, RecordRow row, CancellationToken ct)
     {
-        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        if (!perms.Has(Perm.Comment) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
+        if (!await security.CanComment(who, form, current, row, ct: ct)) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
     }
 
     private const string InternalOnly = "نظر داخلی را کسانی می‌نویسند که این رکورد را با دسترسی خود می‌بینند، نه فقط به‌عنوان ثبت‌کنندهٔ آن.";
@@ -972,14 +974,14 @@ public sealed partial class RecordStore(
     {
         var me = who.Require().Id;
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
-        await DemandComment(who, form, row, ct);
+        var current = (await forms.Current(form, ct)).Parsed;
+        await DemandComment(who, form, current, row, ct);
         var @internal = input.Visibility switch
         {
             null or "" or "public" => false,
             "internal" => true,
             _ => throw Invalid("visibility", "نظر باید «عمومی» یا «داخلی» باشد."),
         };
-        var current = (await forms.Current(form, ct)).Parsed;
         if (@internal && !await security.CanReadInternal(who, form, current, recordId, ct: ct)) throw ApiException.Forbidden(InternalOnly);
         var fileIds = FileIds(input.Attachments, "attachments", required: false);
         var body = CommentBody(input.Body, withFiles: fileIds.Count > 0);
@@ -1028,7 +1030,7 @@ public sealed partial class RecordStore(
             "select author_id, visibility from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null", new { commentId, recordId }, ct);
         if (found.AuthorId == Guid.Empty || (found.Visibility == "internal" && !staff && found.AuthorId != me)) throw ApiException.NotFound("نظر پیدا نشد.");
         if (found.AuthorId != me) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را ویرایش کند.");
-        await DemandComment(who, form, row, ct);
+        await DemandComment(who, form, current, row, ct);
         if (found.Visibility == "internal" && !staff) throw ApiException.Forbidden(InternalOnly);
         if (minutes <= 0) throw ApiException.Forbidden("ویرایش نظرها در این سامانه بسته است.");
         var withFiles = await db.Scalar<bool>("select exists(select 1 from forms.record_attachments where comment_id = @commentId and removed_at is null)",

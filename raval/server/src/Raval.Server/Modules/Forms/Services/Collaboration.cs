@@ -483,10 +483,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     {
         var me = who.Require().Id;
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
-        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        if (!perms.Has(Perm.Comment) && row.OwnerId != me) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
-        if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی همکاران برای شما باز نیست؛ نام کاربری را کامل بنویسید.");
         var current = (await forms.Current(form, ct)).Parsed;
+        if (!await security.CanComment(who, form, current, row, ct: ct)) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
+        if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی همکاران برای شما باز نیست؛ نام کاربری را کامل بنویسید.");
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
         if (internalComment && !staff) throw ApiException.Forbidden("نظر داخلی را کسانی می‌نویسند که این رکورد را با دسترسی خود می‌بینند.");
         var text = (q ?? "").Trim().TrimStart('@');
@@ -538,10 +537,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// </summary>
     public async Task<List<JsonObject>> GroupSuggestions(UserContext who, FormRow form, Guid recordId, string? q, CancellationToken ct)
     {
-        var me = who.Require().Id;
+        who.Require();
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
-        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        if (!perms.Has(Perm.Comment) && row.OwnerId != me) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
+        if (!await security.CanComment(who, form, (await forms.Current(form, ct)).Parsed, row, ct: ct)) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
         if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی گروه‌ها و واحدها برای شما باز نیست.");
         var text = (q ?? "").Trim().TrimStart('@').Trim('«', '»', ' ');
         var term = text.Length == 0 ? null : "%" + PersianText.Normalize(text) + "%";

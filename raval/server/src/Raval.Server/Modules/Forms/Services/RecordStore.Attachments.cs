@@ -37,12 +37,12 @@ public sealed partial class RecordStore
     /// <summary>At most this many files attached to one record, its comments' included.</summary>
     public const int MaxRecordAttachments = 500;
 
-    /// <summary>Attaching files to the record (not deleted): Comment or owning it, as for a comment, or EditItems.</summary>
+    /// <summary>Attaching files to the record (not deleted): what a comment needs (<see cref="RecordSecurity.CanComment"/>:
+    /// owning it, or Comment on this record with its row filters), or EditItems on it.</summary>
     private async Task<bool> MayAttach(UserContext who, FormRow form, ParsedSchema current, RecordRow row, CancellationToken ct)
     {
         if (row.DeletedAt is not null) return false;
-        if (who.User is { } u && row.OwnerId == u.Id) return true;
-        return (await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.Comment)
+        return await security.CanComment(who, form, current, row, ct: ct)
             || await security.Can(who, form, current, row.Id, Perm.EditItems, ct: ct);
     }
 

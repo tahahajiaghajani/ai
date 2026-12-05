@@ -37,7 +37,8 @@ public class AttachmentTests(TestApp app) : IClassFixture<TestApp>
         var admin = await app.Login("at_admin");
         var ws = await FormsKit.Workspace(admin, "attachments");
         var formId = await FormsKit.Form(admin, ws, "at_loans", """
-            {"components":[{"type":"text","key":"customer","label":"مشتری","required":true}],"settings":{"titleTemplate":"{{customer}}"}}
+            {"components":[{"type":"text","key":"customer","label":"مشتری","required":true},{"type":"text","key":"branch","label":"شعبه"}],
+             "settings":{"titleTemplate":"{{customer}}"}}
             """);
         var sid = await FormsKit.SecurableOf(admin, formId);
         await FormsKit.Grant(admin, sid, clerkId, BuiltinLevels.ContributeLevel.Id);
@@ -172,6 +173,77 @@ public class AttachmentTests(TestApp app) : IClassFixture<TestApp>
         var owner = Assert.Single(await Notes(s.SubId, rid));
         Assert.Equal("پیوست تازه در «وام خرید مسکن»", owner.Title);
         Assert.Equal($"کارشناس اعتبارات {Q("screenshot.png")} را پیوست کرد.", owner.Body);
+    }
+
+    [DbFact]
+    public async Task ACommentRightForSomeRecordsIsNoneOnTheOthers()
+    {
+        var s = await Init();
+        var sid = await FormsKit.SecurableOf(s.Admin, s.FormId);
+        // a branch employee views every request, and reads and comments on those of their own branch only (Read: a row filter)
+        var branchId = await app.CreateUser("at_branch", displayName: "کارمند شعبهٔ شمال");
+        await FormsKit.Grant(s.Admin, sid, branchId, BuiltinLevels.ViewOnly.Id);
+        await FormsKit.Grant(s.Admin, sid, branchId, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"شمال"}""");
+        var branch = await app.Login("at_branch");
+        var north = (await FormsKit.Create(s.Clerk, s.FormId, new { customer = "مشتری شمال", branch = "شمال" }))["id"]!.GetValue<string>();
+        var south = (await FormsKit.Create(s.Clerk, s.FormId, new { customer = "مشتری جنوب", branch = "جنوب" }))["id"]!.GetValue<string>();
+
+        // their branch's request: they comment (with a file), attach, remove their own file, are suggested colleagues
+        var permissions = (await branch.GetJson(Url(s, north)))["permissions"]!;
+        Assert.True(permissions["comment"]!.GetValue<bool>());
+        Assert.True(permissions["attach"]!.GetValue<bool>());
+        Assert.Equal(200, await Attach(branch, s, north, await Upload(branch, "مدارک شمال.pdf")).Status());
+        var cid = (await branch.PostJson(Url(s, north, "/comments"), new { body = "مدارک کامل است", attachments = new[] { await Upload(branch, "رسید.pdf") } }))["id"]!.GetValue<string>();
+        Assert.True(Named(await Attachments(branch, s, north), "مدارک شمال.pdf")["canRemove"]!.GetValue<bool>());
+        Assert.Equal(200, await branch.GetAsync(Url(s, north, "/mentions?q=")).Status());
+        Assert.Equal(200, await branch.GetAsync(Url(s, north, "/mention-groups?q=")).Status());
+
+        // another branch's request, which they only view: nothing is written, and the page offers nothing
+        permissions = (await branch.GetJson(Url(s, south)))["permissions"]!;
+        Assert.False(permissions["edit"]!.GetValue<bool>());
+        Assert.False(permissions["comment"]!.GetValue<bool>());
+        Assert.False(permissions["attach"]!.GetValue<bool>());
+        var r = await Attach(branch, s, south, await Upload(branch, "مدارک جنوب.pdf"));
+        Assert.Equal(403, (int)r.StatusCode);
+        Assert.Equal("اجازهٔ پیوست فایل به این رکورد را ندارید.", await Title(r));
+        r = await branch.PostAsJsonAsync(Url(s, south, "/comments"), new { body = "نظر بیرون از شعبه" });
+        Assert.Equal(403, (int)r.StatusCode);
+        Assert.Equal("اجازهٔ نوشتن نظر را ندارید.", await Title(r));
+        Assert.Equal(403, await branch.PostAsJsonAsync(Url(s, south, "/comments"), new { body = "", attachments = new[] { await Upload(branch, "تصویر.png", "png", "image/png") } }).Status());
+        Assert.Equal(403, await branch.GetAsync(Url(s, south, "/mentions?q=")).Status());
+        Assert.Equal(403, await branch.GetAsync(Url(s, south, "/mention-groups?q=")).Status());
+        Assert.Empty((await Attachments(s.Clerk, s, south)).AsArray());
+        Assert.Empty((await s.Clerk.GetJson(Url(s, south, "/comments"))).AsArray());
+
+        // the north request moves to the south: what they wrote stays, but they no longer change their comment nor remove
+        // their file
+        Assert.Equal(200, await s.Clerk.PutAsJsonAsync(Url(s, north), new { data = new { customer = "مشتری شمال", branch = "جنوب" }, version = 1 }).Status());
+        Assert.False((await branch.GetJson(Url(s, north)))["permissions"]!["comment"]!.GetValue<bool>());
+        Assert.Equal(403, await branch.PutAsJsonAsync(Url(s, north, $"/comments/{cid}"), new { body = "مدارک کامل نیست" }).Status());
+        var theirs = Named(await Attachments(branch, s, north), "مدارک شمال.pdf");
+        Assert.False(theirs["canRemove"]!.GetValue<bool>());
+        Assert.Equal(403, await branch.DeleteAsync(Url(s, north, $"/attachments/{theirs["id"]!.GetValue<string>()}")).Status());
+        Assert.Equal(["مدارک شمال.pdf", "رسید.pdf"], Names(await Attachments(s.Clerk, s, north)));
+
+        // a rule its author writes comments with comments only where the author may: Comment on that record, row filters and all
+        var levels = (await s.Admin.PostJson("/api/permission-levels", new { code = "at_rules_only", name = "طراحی قاعده بدون نظر (آزمون)", permissions = new[] { "browse", "manage_lists" } }))["id"]!;
+        var designerId = await app.CreateUser("at_rules", displayName: "طراح قاعده‌های شعبه");
+        await FormsKit.Grant(s.Admin, sid, designerId, Guid.Parse(levels.GetValue<string>()));
+        await FormsKit.Grant(s.Admin, sid, designerId, BuiltinLevels.ViewOnly.Id);
+        await FormsKit.Grant(s.Admin, sid, designerId, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"شمال"}""");
+        var designer = await app.Login("at_rules");
+        var northAgain = (await FormsKit.Create(s.Clerk, s.FormId, new { customer = "مشتری دیگر شمال", branch = "شمال" }))["id"]!.GetValue<string>();
+        var rule = new
+        {
+            workspaceId = s.WorkspaceId, formId = s.FormId, name = "یادآوری مدارک",
+            trigger = new { type = "record.created" },
+            actions = new object[] { new { type = "comment", body = "مدارک را بفرستید" } },
+        };
+        var dry = await designer.PostJson("/api/automation/dry-run", new { rule, recordId = northAgain });
+        Assert.True(dry["valid"]!.GetValue<bool>());
+        Assert.Null(dry["error"]);
+        dry = await designer.PostJson("/api/automation/dry-run", new { rule, recordId = south });
+        Assert.Equal("با این خطا هیچ تغییری ذخیره نمی‌شد: نویسندهٔ قاعده اجازهٔ نوشتن نظر روی این رکورد را ندارد.", dry["error"]!.GetValue<string>());
     }
 
     // ------------------------------------------------------------------ removing
