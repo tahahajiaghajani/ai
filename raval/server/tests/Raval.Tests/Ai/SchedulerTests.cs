@@ -675,6 +675,42 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task TheWaitEstimateOfAModelCountsTheOtherModelsOfItsProvider()
+    {
+        // one server hosts the large and the normal chat model and takes two requests at once; the large model has ten calls
+        // waiting behind the two it runs
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target("large", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 },
+            Target("chat", capacity: 2) with { ProviderId = "gpu", ProviderCapacity = 2 });
+        var large = Enumerable.Range(0, 12).Select(i => Chat(i % 10, target: "large")).ToList();
+        foreach (var w in large)
+        {
+            _s.Enqueue(w);
+            _time.Advance(TimeSpan.FromMilliseconds(10));
+        }
+        await Wait.Until(() => _exec.RunningCount == 2, what: "the provider is busy");
+        // a call of the normal model waits for the provider's slots behind those ten: it is told so, not "position 1, 0 s"
+        var statuses = new List<AiQueueStatus>();
+        var waiting = Chat(9, target: "chat", statuses: statuses);
+        _s.Enqueue(waiting);
+        lock (statuses) Assert.True(statuses.Last().EstimatedWaitSeconds >= 60, $"told {statuses.Last()}");
+        // a person who may wait 30 s at most is refused at once (and goes the non-AI way), with a Retry-After that fits
+        _s.Policy = _s.Policy with { MaxInteractiveWaitSeconds = 30 };
+        var e = Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(8, target: "chat")));
+        Assert.True(e.RetryAfterSeconds >= 60, $"Retry-After {e.RetryAfterSeconds}");
+        // the estimate is right: the ten calls of the large model run first
+        var before = 0;
+        while (!_exec.IsRunning(waiting))
+        {
+            _exec.Finish(large.First(_exec.IsRunning));
+            await Wait.Until(() => _exec.RunningCount == 2, what: "the next call takes the slot");
+            if (!_exec.IsRunning(waiting)) before++;
+        }
+        Assert.InRange(before, 9, 10);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task AProviderServingFewerThanItsSlotsIsNotHammeredWithRetries()
     {
         // the provider was registered with two slots but serves one call at a time now: a second call gets 429 with
