@@ -291,16 +291,24 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         "user" => a.PrincipalId == p.UserId,
         "group" => a.PrincipalId is { } g && p.Groups.Contains(g),
         "org_unit" => a.PrincipalId is { } u && (p.OrgUnitId == u || (a.IncludeDescendants && p.OrgUnitPath.Contains(u))),
-        "role" => a.PrincipalId is { } r && p.Roles.Any(h => h.RoleId == r &&
-            (a.ScopeUnitId is null || h.UnitId is null || h.UnitId == a.ScopeUnitId || (a.IncludeDescendants && h.UnitPath.Contains(a.ScopeUnitId.Value)))),
+        "role" => a.PrincipalId is { } r && p.Roles.Any(h => h.RoleId == r && HoldingInScope(a, h)),
         _ => false,
     };
+
+    /// <summary>
+    /// A role holding counts for a role grant when the grant has no unit scope, or the holding is in the scope unit (or
+    /// under it with «and sub-units»). A holding without a unit is the role with no unit: it counts only for grants
+    /// without a unit scope, never for one scoped to a unit (least privilege; <c>PrincipalDirectory.UsersOf</c> agrees).
+    /// </summary>
+    public static bool HoldingInScope(AssignmentRow a, PrincipalSet.RoleHolding h) =>
+        a.ScopeUnitId is not { } scope || h.UnitId == scope || (a.IncludeDescendants && h.UnitId is not null && h.UnitPath.Contains(scope));
 
     private static (bool Matched, string Why) Matches(AssignmentRow a, PrincipalSet p, ConditionContext ctx)
     {
         if (a.ValidFrom is { } f && f > ctx.NowUtc) return (false, "هنوز آغاز نشده");
         if (a.ValidTo is { } t && t <= ctx.NowUtc) return (false, "منقضی شده");
-        if (!PrincipalMatches(a, p)) return (false, "شامل این شخص نیست");
+        if (!PrincipalMatches(a, p))
+            return (false, a.PrincipalType == "role" && p.Roles.Any(h => h.RoleId == a.PrincipalId) ? "این سمت را در واحد این دسترسی ندارد" : "شامل این شخص نیست");
         if (a.Condition is not null && !ConditionEvaluator.Evaluate(a.Condition, _ => null, ctx)) return (false, "شرط برقرار نیست");
         return (true, "اعمال می‌شود");
     }
@@ -347,8 +355,16 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task Demand(UserContext who, Guid securableId, Perm required, CancellationToken ct = default, string? message = null)
     {
         who.Require();
-        if (!await Has(who, securableId, required, ct)) throw ApiException.Forbidden(message ?? "دسترسی لازم برای این کار را ندارید.");
+        if (!await Has(who, securableId, required, ct)) throw Refusal(securableId, message);
     }
+
+    /// <summary>
+    /// The refusal of a right on a securable: 403 naming the securable in <c>extra.securableId</c>, so that the page showing
+    /// it offers «درخواست دسترسی» for it (<c>/access/request?securable=</c>; the request page shows its title only to
+    /// someone who may browse it). Global rights are refused on the system root, where global levels are requested.
+    /// </summary>
+    public static ApiException Refusal(Guid securableId, string? message = null) =>
+        new(403, "forbidden", message ?? "دسترسی لازم برای این کار را ندارید.") { Extra = new { securableId } };
 
     public async Task<Perm> Global(UserContext who, CancellationToken ct = default)
     {
@@ -360,7 +376,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task DemandGlobal(UserContext who, Perm required, CancellationToken ct = default)
     {
         who.Require();
-        if (!(await Global(who, ct)).Has(required)) throw ApiException.Forbidden();
+        if (!(await Global(who, ct)).Has(required)) throw Refusal(WellKnown.SystemSecurable);
     }
 
     /// <summary>

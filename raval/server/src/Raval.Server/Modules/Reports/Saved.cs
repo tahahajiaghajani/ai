@@ -152,7 +152,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var r = await Report(id, ct) ?? throw ApiException.NotFound("گزارش پیدا نشد.");
         var p = await access.Effective(who, r.SecurableId, ct);
         if (!p.Has(Perm.ViewReports) && !p.Has(Perm.ManageReports)) throw ApiException.NotFound("گزارش پیدا نشد.");
-        if (!p.Has(required)) throw ApiException.Forbidden();
+        if (!p.Has(required)) throw AccessService.Refusal(r.SecurableId);
         return (r, p);
     }
 
@@ -161,7 +161,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var d = await Dashboard(id, ct) ?? throw ApiException.NotFound("داشبورد پیدا نشد.");
         var p = await access.Effective(who, d.SecurableId, ct);
         if (!p.Has(Perm.ViewReports) && !p.Has(Perm.ManageReports)) throw ApiException.NotFound("داشبورد پیدا نشد.");
-        if (!p.Has(required)) throw ApiException.Forbidden();
+        if (!p.Has(required)) throw AccessService.Refusal(d.SecurableId);
         return (d, p);
     }
 

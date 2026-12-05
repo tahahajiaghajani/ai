@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Alert, AutoComplete, Button, Card, Col, Drawer, Dropdown, Input, Row, Space, Table, Tag, Typography } from "antd";
-import { DownloadOutlined, SafetyOutlined } from "@ant-design/icons";
+import { Alert, AutoComplete, Button, Card, Col, Drawer, Dropdown, Input, Row, Space, Table, Tag, Typography, Upload, message } from "antd";
+import { DownloadOutlined, FileProtectOutlined, SafetyOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, type Paged } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -8,6 +8,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
+import { SettingChanges } from "@/components/SettingsHistory";
 import { ErrorAlert, JsonView, Ltr, When, run, useRefresh } from "../shared";
 
 /** Persian names of the common audit actions (others show their code). */
@@ -18,13 +19,35 @@ const ACTIONS: Record<string, string> = {
   "user.imported": "ورود گروهی کاربران", "user.exported": "خروجی کاربران",
   "group.created": "ساخت گروه", "group.members_added": "افزودن عضو", "group.member_removed": "حذف عضو", "group.deleted": "حذف گروه",
   "permissions.granted": "دادن دسترسی", "permissions.revoked": "گرفتن دسترسی", "permissions.inheritance_broken": "قطع وراثت", "permissions.inheritance_restored": "بازگرداندن وراثت",
+  "permissions.shared": "اشتراک‌گذاری مورد", "permissions.share_revoked": "لغو اشتراک", "permissions.sensitivity_changed": "تغییر طبقه‌بندی",
   "access_request.created": "درخواست دسترسی", "access_request.approved": "تأیید درخواست دسترسی", "access_request.rejected": "رد درخواست دسترسی",
   "access_review.created": "ساخت بازبینی", "access_review.completed": "پایان بازبینی", "delegation.created": "جانشینی", "delegation.revoked": "لغو جانشینی",
   "delegation.refused": "جانشینی ردشده",
-  "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "backup.completed": "پشتیبان‌گیری",
+  "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "settings.restored": "بازگردانی نسخهٔ تنظیمات", "backup.completed": "پشتیبان‌گیری",
   "backup.failed": "خطای پشتیبان‌گیری", "audit.verified": "بررسی زنجیره", "audit.exported": "خروجی رویدادنگار", "audit.pruned": "بایگانی رویدادنگار",
-  "sod.warning": "هشدار تفکیک وظایف", "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
+  "audit.keyed": "آغاز زنجیرهٔ کلیددار", "audit.head_exported": "دریافت سرآیند زنجیره", "audit.heads_set_aside": "کنار گذاشتن سرآیندهای پیشین",
+  "sod.warning": "هشدار تفکیک وظایف", "sod.exported": "خروجی نقض تفکیک وظایف", "access_report.exported": "خروجی گزارش دسترسی",
+  "sod.blocked": "جلوگیری تفکیک وظایف", "sod.excepted": "گذر با استثنای تفکیک وظایف", "sod.violation_found": "نقض تازهٔ تفکیک وظایف",
+  "sod.violation_resolved": "رفع نقض تفکیک وظایف", "sod.rule_created": "ساخت قاعدهٔ تفکیک وظایف", "sod.rule_changed": "ویرایش قاعدهٔ تفکیک وظایف",
+  "sod.rule_deleted": "حذف قاعدهٔ تفکیک وظایف", "sod.exception_created": "پذیرش استثنای تفکیک وظایف", "sod.exception_revoked": "لغو استثنای تفکیک وظایف",
+  "access_review.exported": "خروجی بازبینی دسترسی", "access_request.endorsed": "تأیید مدیرِ درخواست‌دهنده", "access_request.expired": "انقضای درخواست دسترسی",
+  "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
 };
+
+/** What a chain check found, in one line (a check against a kept head names it). */
+function verdict(v: any) {
+  if (!v.ok) return `زنجیره سالم نیست: ${v.message}${v.brokenAtSeq ? ` (ردیف ${faNum(v.brokenAtSeq)})` : ""}`;
+  const against = v.head ? ` و با سرآیند ردیف ${faNum(v.head.seq)} (${formatJalali(v.head.at, true)}) می‌خواند` : "";
+  return `زنجیره سالم است${against}: ${faNum(v.checked)} رویداد بررسی شد${v.fromSeq ? ` (از نقطهٔ بایگانی ${faNum(v.fromSeq)})` : ""}.`;
+}
+
+/** Checks the log against a chain head file someone kept (POST /admin/audit/chain/head/verify). */
+async function checkHead(file: File): Promise<any | undefined> {
+  let head: unknown;
+  try { head = JSON.parse(await file.text()); }
+  catch { message.error("این فایل سرآیند زنجیرهٔ رویدادنگار نیست."); return undefined; }
+  return run(() => api.post("/admin/audit/chain/head/verify", head));
+}
 
 export default function AuditPage() {
   const [filters, setFilters] = useState<{ q?: string; action?: string; actor?: Principal | null; objectType?: string; objectId?: string; from?: string | null; to?: string | null }>({});
@@ -62,8 +85,7 @@ export default function AuditPage() {
           </>
         } />
       {verify && (
-        <Alert closable onClose={() => setVerify(null)} style={{ marginBottom: 12 }} showIcon type={verify.ok ? "success" : "error"}
-          title={verify.ok ? `زنجیره سالم است: ${faNum(verify.checked)} رویداد بررسی شد${verify.fromSeq ? ` (از نقطهٔ بازرسی ${faNum(verify.fromSeq)})` : ""}.` : `زنجیره سالم نیست: ${verify.message}${verify.brokenAtSeq ? ` (ردیف ${faNum(verify.brokenAtSeq)})` : ""}`} />
+        <Alert closable onClose={() => setVerify(null)} style={{ marginBottom: 12 }} showIcon type={verify.ok ? "success" : "error"} title={verdict(verify)} />
       )}
       <Row gutter={16}>
         <Col xs={24} xl={18}>
@@ -97,7 +119,27 @@ export default function AuditPage() {
               <>
                 <Typography.Paragraph>
                   {faNum(history.data.total)} رویداد · {history.data.unsealed > 0 ? <Tag color="orange">{faNum(history.data.unsealed)} مهر نشده</Tag> : <Tag color="green">همه مهر شده</Tag>}
+                  {" "}{history.data.keyed && history.data.switch
+                    ? <Tag color="green" title={`از ردیف ${faNum(history.data.switch.seq)}`}>کلیددار</Tag>
+                    : <Tag color="orange">بی‌کلید</Tag>}
                 </Typography.Paragraph>
+                {history.data.blocked && <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={history.data.blocked} />}
+                {history.data.keyed && (
+                  <Space wrap style={{ marginBottom: 8 }}>
+                    <Button size="small" icon={<DownloadOutlined />} href="/api/admin/audit/chain/head" onClick={() => setTimeout(() => refresh("audit-chain"), 1000)}>دریافت سرآیند</Button>
+                    <Upload accept=".json,application/json" showUploadList={false} beforeUpload={(f) => {
+                      void checkHead(f).then((r) => { if (r) { setVerify(r); refresh("audit-chain"); } });
+                      return false;
+                    }}>
+                      <Button size="small" icon={<FileProtectOutlined />}>بررسی با فایل سرآیند</Button>
+                    </Upload>
+                  </Space>
+                )}
+                {(history.data.heads as any[] | undefined)?.[0] && (
+                  <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+                    آخرین سرآیند: ردیف {faNum(history.data.heads[0].seq)} · <When value={history.data.heads[0].at} /> · {history.data.heads[0].createdByName ?? ""}
+                  </Typography.Paragraph>
+                )}
                 {(history.data.verifications as any[]).slice(0, 8).map((v) => (
                   <div key={v.id} style={{ marginBottom: 4 }}>
                     <Tag color={v.ok ? "green" : "red"}>{v.ok ? "سالم" : "شکسته"}</Tag>
@@ -112,7 +154,7 @@ export default function AuditPage() {
               </>
             )}
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
-              هر رویداد هش رویداد قبلی را دارد؛ تغییر یا حذف هر ردیف در بررسی آشکار می‌شود. بررسی خودکار هفتگی است و در صورت خطا به ممیزان اعلان می‌دهد.
+              هر رویداد با کلیدی بیرون از پایگاه داده به رویداد قبلی گره خورده است؛ تغییر، حذف یا بازنویسی هر ردیف در بررسی آشکار می‌شود. سرآیند زنجیره هر شب امضا و نگه داشته می‌شود؛ نسخه‌ای از آن را بیرون از سرور نگه دارید. بررسی خودکار هفتگی است و در صورت خطا به ممیزان اعلان می‌دهد.
             </Typography.Paragraph>
           </Card>
         </Col>
@@ -123,6 +165,8 @@ export default function AuditPage() {
             <Typography.Paragraph><b>انجام‌دهنده:</b> {selected.actorName ?? "—"} <span className="ltr muted">{selected.actorId}</span></Typography.Paragraph>
             <Typography.Paragraph><b>مورد:</b> <span className="ltr">{selected.objectType} {selected.objectId}</span></Typography.Paragraph>
             <Typography.Paragraph><b>نشانی و مرورگر:</b> <span className="ltr">{selected.ip}</span> <span className="muted ltr" style={{ fontSize: 12 }}>{selected.userAgent}</span></Typography.Paragraph>
+            {/* a settings save: what changed, from what to what (a secret only as changed) */}
+            {Array.isArray(selected.details?.changes) && <div style={{ marginBottom: 12 }}><SettingChanges changes={selected.details.changes} /></div>}
             <JsonView value={selected.details} />
           </>
         )}

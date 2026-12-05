@@ -36,6 +36,7 @@ public sealed class NotificationsModule : IModule
         ["access.request"] = "درخواست‌های دسترسی برای تصمیم",
         ["access.request_decided"] = "نتیجهٔ درخواست دسترسی من",
         ["access.review"] = "بازبینی‌های دسترسی",
+        ["sod.violation"] = "نقض تفکیک وظایف",
         ["delegation.created"] = "جانشینی",
         ["delegation.revoked"] = "لغو جانشینی",
         ["security.password_reset"] = "بازنشانی گذرواژهٔ من",

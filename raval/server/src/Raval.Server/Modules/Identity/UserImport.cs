@@ -595,8 +595,10 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
 
         int created = 0, updated = 0;
         var touched = new List<Guid>();
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "user.imported", async (c, tx, check) =>
         {
+            // separation of duties: the people the file changes (profiles, managers, groups) and those it creates
+            await check.Before([.. ok.Where(r => r.Action != "create").Select(r => lookup.Users[r.Data.Username!].Id)], ct);
             var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in ok)
             {
@@ -628,6 +630,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                     ids[p.Username] = id;
                     created++;
                     touched.Add(id);
+                    check.Include([id]);
                 }
                 else
                 {
@@ -684,7 +687,6 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 foreach (var g in GroupNames(r.Data.Groups))
                 {
                     var gid = lookup.Groups[PersianText.Normalize(g)];
-                    await sod.Enforce(who, id, "group", gid, tx, ct);
                     var n = await c.ExecuteAsync(tx.Cmd("""
                         insert into iam.group_members (group_id, user_id, added_by, source) values (@gid, @id, @by, 'manual') on conflict do nothing
                         """, new { gid, id, by = who.User?.Id }, ct));
@@ -728,43 +730,15 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             """, new { term, status, unit = orgUnitId, subtree }, ct)).ToList();
         var attrKeys = rows.SelectMany(r => (r.Attributes ?? new JsonObject()).Select(kv => kv.Key)).Where(k => !UserService.ProfileAttributes.Contains(k)).Distinct().OrderBy(k => k).ToList();
         string[] headers = [.. Columns.Where(c => c.Key != "password").Select(c => c.Header), .. attrKeys.Select(k => "ویژگی:" + k), "منبع", "آخرین ورود"];
-        IEnumerable<string?[]> Data() => rows.Select(r => new string?[]
+        // every cell text (the importer reads the file back): codes keep their leading zeros
+        var data = rows.Select(r => new object?[]
         {
             r.Username, r.DisplayName, r.Email, r.Mobile, r.NationalCode, r.EmployeeNo, r.Title, r.OrgUnit, r.Manager, r.Groups,
             r.Status == "active" ? "فعال" : "غیرفعال",
         }.Concat(attrKeys.Select(k => AttributeText(r.Attributes?[k])))
          .Concat([r.Source == "ldap" ? "Active Directory" : "محلی", r.LastLoginAt is { } l ? Jalali.Format(l, true) : null]).ToArray());
-        var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
-        if (format == "csv")
-        {
-            // CRLF line ends (RFC 4180) on every system, not the OS's NewLine: the file the Windows service writes is the one tests read
-            var sb = new StringBuilder();
-            static string Esc(string? s) => s is null ? "" : s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
-            sb.Append(string.Join(',', headers.Select(Esc))).Append("\r\n");
-            foreach (var row in Data()) sb.Append(string.Join(',', row.Select(Esc))).Append("\r\n");
-            return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"users-{stamp}.csv");
-        }
-        using var wb = new XLWorkbook();
-        var ws = wb.Worksheets.Add("کاربران");
-        ws.RightToLeft = true;
-        for (var i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
-        ws.Row(1).Style.Font.Bold = true;
-        var rowNo = 2;
-        foreach (var row in Data())
-        {
-            for (var i = 0; i < row.Length; i++)
-            {
-                var cell = ws.Cell(rowNo, i + 1);
-                cell.Value = row[i] ?? "";
-                cell.Style.NumberFormat.Format = "@"; // codes stay text (leading zeros of national codes)
-            }
-            rowNo++;
-        }
-        ws.Columns().AdjustToContents(1, Math.Min(rowNo, 200));
-        ws.SheetView.FreezeRows(1);
-        using var ms = new MemoryStream();
-        wb.SaveAs(ms);
-        return (ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"users-{stamp}.xlsx");
+        var file = TableExport.Write(format, "users", new TableExport.Sheet("کاربران", headers, data));
+        return (file.Content, file.Type, file.Name);
     }
 
     private sealed class ExportRow

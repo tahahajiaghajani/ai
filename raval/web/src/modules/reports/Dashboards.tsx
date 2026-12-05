@@ -8,6 +8,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
@@ -204,7 +205,7 @@ export function DashboardPage() {
   const reports = useQuery({ queryKey: ["reports", d?.workspaceId ?? "all", ""], queryFn: () => reportsApi.list(d?.workspaceId), enabled: editing && !!d });
 
   if (dash.isLoading) return <div className="page"><Spin /></div>;
-  if (!d) return <div className="page"><Alert type="error" title={errorMessage(dash.error)} /></div>;
+  if (!d) return <div className="page">{refusedSecurable(dash.error) ? <AccessDenied error={dash.error} /> : <Alert type="error" title={errorMessage(dash.error)} />}</div>;
   const manage = d.permissions.includes("manage_reports");
   const infographic = d.kind === "infographic";
   const runs = new Map((run.data?.widgets ?? []).map((w) => [w.id, w]));
@@ -267,6 +268,7 @@ export function DashboardPage() {
               {canExport && <Button icon={<FileExcelOutlined />} loading={exporting} onClick={exportExcel}>اکسل</Button>}
               {manage && !editing && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)} />}
               {d.permissions.includes("manage_permissions") && !editing && <Button icon={<LockOutlined />} onClick={() => setPerm(true)} />}
+              {!d.permissions.includes("manage_permissions") && <RequestAccessButton securableId={d.securableId} compact />}
               {manage && !editing && (
                 <Popconfirm title="این داشبورد حذف شود؟" onConfirm={async () => { await reportsApi.removeDashboard(d.id); nav("/dashboards"); }}>
                   <Button danger icon={<DeleteOutlined />} />

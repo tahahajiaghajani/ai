@@ -17,7 +17,7 @@ export default function RequestAccessPage() {
   const [params] = useSearchParams();
   const nav = useNavigate();
   const [picked, setPicked] = useState<string | null>(params.get("securable"));
-  const [done, setDone] = useState(false);
+  const [done, setDone] = useState<"manager" | "owners" | null>(null);
   const workspaces = useQuery({ queryKey: ["workspaces"], queryFn: () => api.get<Workspace[]>("/workspaces"), enabled: !params.get("securable") });
   const target = useQuery({ queryKey: ["request-target", picked], queryFn: () => api.get<any>(`/access-requests/target/${picked}`), enabled: !!picked });
   const [form] = Form.useForm();
@@ -25,7 +25,10 @@ export default function RequestAccessPage() {
   if (done)
     return (
       <div className="page">
-        <Result status="success" title="درخواست شما فرستاده شد" subTitle="مدیران دسترسی این مورد باخبر شدند؛ نتیجه را با اعلان دریافت می‌کنید."
+        <Result status="success" title="درخواست شما فرستاده شد"
+          subTitle={done === "manager"
+            ? "نخست مدیرتان آن را تأیید می‌کند و سپس مدیران دسترسی این مورد تصمیم می‌گیرند؛ نتیجه را با اعلان دریافت می‌کنید."
+            : "مدیران دسترسی این مورد باخبر شدند؛ نتیجه را با اعلان دریافت می‌کنید."}
           extra={<Button type="primary" onClick={() => nav("/my-access?tab=requests")}>درخواست‌های من</Button>} />
       </div>
     );
@@ -41,7 +44,8 @@ export default function RequestAccessPage() {
         )}
         <ErrorAlert error={target.error} />
         {target.isLoading && <Spin />}
-        {t && (
+        {t && t.enabled === false && <Alert type="warning" showIcon title="درخواست دسترسی در این سامانه خاموش است؛ با مدیر دسترسی‌ها تماس بگیرید." />}
+        {t && t.enabled !== false && (
           <>
             <Typography.Paragraph>
               <Tag>{SECURABLE_TYPES[t.securable.type] ?? t.securable.type}</Tag>
@@ -49,16 +53,19 @@ export default function RequestAccessPage() {
             </Typography.Paragraph>
             {(t.mine as string[]).length > 0 && <Typography.Paragraph type="secondary">اکنون بخشی از دسترسی‌ها را دارید ({faNum((t.mine as string[]).length)} مجوز).</Typography.Paragraph>}
             {(t.pending as any[]).length > 0 && (
-              <Alert type="info" showIcon style={{ marginBottom: 12 }} title={`درخواست «${t.pending[0].levelName}» شما در انتظار تصمیم است.`} />
+              <Alert type="info" showIcon style={{ marginBottom: 12 }}
+                title={`درخواست «${t.pending[0].levelName}» شما در انتظار ${t.pending[0].status === "manager" ? "تأیید مدیرتان" : "تصمیم"} است.`} />
             )}
             <Form form={form} layout="vertical" onFinish={async (v) => {
-              if (await run(() => api.post("/access-requests", { securableId: picked, permissionLevelId: v.level, reason: v.reason, validTo: v.validTo ?? null }))) setDone(true);
+              if (await run(() => api.post("/access-requests", { securableId: picked, permissionLevelId: v.level, reason: v.reason, validTo: v.validTo ?? null })))
+                setDone(t.manager ? "manager" : "owners");
             }}>
               <Form.Item name="level" label="سطح دسترسی" rules={[{ required: true, message: "سطح را انتخاب کنید" }]}>
                 <Select options={(t.levels as any[]).map((l) => ({ value: l.id, label: `${l.name}${l.description ? ` — ${l.description}` : ""}` }))} />
               </Form.Item>
               <Form.Item name="reason" label="دلیل" rules={[{ required: true, message: "دلیل را بنویسید" }]}><Input.TextArea rows={3} /></Form.Item>
               <Form.Item name="validTo" label="تا چه تاریخی لازم است؟ (اختیاری)"><JalaliDateInput /></Form.Item>
+              {t.manager && <Typography.Paragraph type="secondary">نخست مدیرتان، {t.manager.name}، درخواست را تأیید می‌کند.</Typography.Paragraph>}
               <Space>
                 <Button type="primary" htmlType="submit">فرستادن درخواست</Button>
                 <Button onClick={() => nav(-1)}>انصراف</Button>

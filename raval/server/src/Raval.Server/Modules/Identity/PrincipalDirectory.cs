@@ -126,7 +126,7 @@ public sealed class PrincipalDirectory(Db db, AccessService access, ILogger<Prin
                     join iam.users u on u.id = ur.user_id and u.deleted_at is null and u.status = 'active'
                     left join iam.org_units ou on ou.id = ur.org_unit_id
                     where ur.role_id = @role and (ur.valid_to is null or ur.valid_to > now())
-                      and (@scope::uuid is null or ur.org_unit_id is null or ur.org_unit_id = @scope or (@desc and @scope = any(ou.path)))
+                      and (@scope::uuid is null or ur.org_unit_id = @scope or (@desc and @scope = any(ou.path)))
                     """, new { role, scope = scopeUnitId, desc = includeDescendants }, ct)).ToHashSet();
             case "everyone":
                 return (await db.Query<Guid>("select id from iam.users where deleted_at is null and status = 'active'", ct: ct)).ToHashSet();

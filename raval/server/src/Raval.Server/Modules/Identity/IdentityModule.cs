@@ -24,6 +24,8 @@ public sealed class IdentityModule : IModule
     {
         services.AddSingleton<PrincipalDirectory>();
         services.AddSingleton<SodService>();
+        services.AddSingleton<Core.Access.IAclChangeGuard>(sp => sp.GetRequiredService<SodService>());
+        services.AddSingleton<Core.Access.ISharingPolicy, SharingPolicy>();
         services.AddScoped<UserService>();
         services.AddScoped<UserImportService>();
         services.AddScoped<GroupService>();
@@ -32,6 +34,7 @@ public sealed class IdentityModule : IModule
         services.AddScoped<AccessRequestService>();
         services.AddScoped<AccessReviewService>();
         services.AddScoped<AccessReportService>();
+        services.AddScoped<EntitlementExport>();
         services.AddScoped<ApiTokenService>();
         services.AddSingleton<ApiTokenScopeCache>();
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
@@ -42,6 +45,10 @@ public sealed class IdentityModule : IModule
         services.AddScoped<Core.Security.ISettingsSaveGuard, DirectorySettingsGuard>();
         services.AddJobHandler<DirectorySyncJob>();
         services.AddRecurringJob(DirectorySyncJob.KindName, Lanes.System, TimeSpan.FromMinutes(15));
+
+        // separation of duties made where nobody checks (the directory's sync, a level's rights edited): as often as the sync
+        services.AddJobHandler<SodWatchJob>();
+        services.AddRecurringJob(SodWatchJob.KindName, Lanes.System, TimeSpan.FromMinutes(15));
 
         services.AddJobHandler<IdentityHousekeepingJob>();
         services.AddDailyJob(IdentityHousekeepingJob.KindName, Lanes.System, _ => Task.FromResult<string?>("04:10"));
@@ -57,15 +64,17 @@ public sealed class IdentityModule : IModule
         AccessRequestService.Map(api);
         AccessReviewService.Map(api);
         AccessReportService.Map(api);
+        EntitlementExport.Map(api);
         ApiTokenService.Map(api);
         SessionAdmin.Map(api);
         SodService.Map(api);
+        SharingPolicy.Map(api);
         DirectoryService.Map(api);
     }
 }
 
-/// <summary>Daily: access-review reminders and auto-apply, clean-up of long-expired memberships and role holdings.</summary>
-public sealed class IdentityHousekeepingJob(AccessReviewService reviews, Db db, AuditService audit) : IJobHandler
+/// <summary>Daily: access-review reminders and auto-apply, expiry of access requests nobody decided, clean-up of long-expired memberships and role holdings.</summary>
+public sealed class IdentityHousekeepingJob(AccessReviewService reviews, AccessRequestService requests, Db db, AuditService audit) : IJobHandler
 {
     public const string KindName = "identity.housekeeping";
     public string Kind => KindName;
@@ -74,6 +83,7 @@ public sealed class IdentityHousekeepingJob(AccessReviewService reviews, Db db, 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
         var r = await reviews.Housekeeping(ct);
+        var expiredRequests = await requests.Expire(ct);
         var memberships = await db.Exec("delete from iam.group_members where expires_at < now() - interval '30 days'", ct: ct);
         var holdings = await db.Exec("delete from iam.user_roles where valid_to < now() - interval '90 days'", ct: ct);
         if (memberships + holdings > 0)
@@ -83,6 +93,7 @@ public sealed class IdentityHousekeepingJob(AccessReviewService reviews, Db db, 
             ["reviews"] = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(r, Core.Http.Json.Options)),
             ["expiredMemberships"] = memberships,
             ["expiredHoldings"] = holdings,
+            ["expiredRequests"] = expiredRequests,
         });
     }
 }

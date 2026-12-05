@@ -10,6 +10,7 @@ import { ApartmentOutlined, EditOutlined, LockOutlined, MoreOutlined, PlayCircle
 import { api, errorMessage } from "@/app/api";
 import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import type { FieldDef } from "@/components/ConditionBuilder";
 import { faNum } from "@/lib/persian";
@@ -150,12 +151,14 @@ export function ProcessPage() {
   const [view, setView] = useState<number | null>(null);
   const { modal } = App.useApp();
   if (proc.isLoading) return <div className="page"><Spin /></div>;
+  if (refusedSecurable(proc.error)) return <div className="page"><AccessDenied error={proc.error} /></div>;
   if (proc.error || !proc.data) return <div className="page"><Result status="404" title="فرایند پیدا نشد" subTitle={errorMessage(proc.error)} /></div>;
   const p = proc.data;
   const can = (code: string) => p.permissions.includes(code);
   const more: any[] = [];
   if (can("design_process")) more.push({ key: "simple", label: "طراح ساده (زنجیرهٔ تأیید)", onClick: () => nav(`/processes/${id}/simple`) });
   if (can("manage_permissions")) more.push({ key: "perm", icon: <LockOutlined />, label: "دسترسی‌ها", onClick: () => setPerm(true) });
+  else more.push(requestAccessItem(p.securableId, nav)!);
   if (can("design_process") && p.status !== "archived")
     more.push({
       key: "archive", danger: true, label: "بایگانی فرایند",

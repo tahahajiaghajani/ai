@@ -38,7 +38,7 @@ public static class AdminGuard
     {
         who.Require();
         var g = await access.Global(who, ct);
-        if (!perms.Any(p => g.Has(p))) throw ApiException.Forbidden();
+        if (!perms.Any(p => g.Has(p))) throw AccessService.Refusal(WellKnown.SystemSecurable);
         return g;
     }
 

@@ -10,6 +10,7 @@ import { api, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { useLiveEvent } from "@/app/live";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -241,7 +242,7 @@ export function DocumentPage() {
   useLiveEvent("documents.changed", refresh);
 
   if (doc.isLoading) return <div className="page"><Spin /></div>;
-  if (!doc.data) return <div className="page"><Alert type="error" title={errorMessage(doc.error)} /></div>;
+  if (!doc.data) return <div className="page">{refusedSecurable(doc.error) ? <AccessDenied error={doc.error} /> : <Alert type="error" title={errorMessage(doc.error)} />}</div>;
   const d = doc.data;
   const p = d.permissions;
   const mine = d.checkedOutBy === me.user.id;
@@ -277,6 +278,9 @@ export function DocumentPage() {
   if (d.checkedOutBy && (mine || can(p, "approve") || can(p, "manage_lists")))
     menu.push({ key: "discard", label: "لغو قفل", onClick: () => run(() => api.post(`/documents/${d.id}/discard-checkout`), "قفل لغو شد") });
   if (can(p, "manage_permissions") || can(p, "share")) menu.push({ key: "perm", icon: <TeamOutlined />, label: "دسترسی‌ها", onClick: permissions });
+  // the securable that decides for the document (its own, its folder's or the library's)
+  const request = !can(p, "manage_permissions") && requestAccessItem(d.effectiveSecurableId, nav);
+  if (request) menu.push(request);
   if (can(p, "delete"))
     menu.push({ type: "divider" }, {
       key: "delete", danger: true, label: "حذف (انتقال به سطل بازیافت)",

@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Col, Collapse, Divider, Form, Input, InputNumber, Modal, Row, Select, Space, Spin, Switch, Table, Tag, Typography, message } from "antd";
 import { EditOutlined, SaveOutlined, UndoOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali } from "@/lib/jalali";
+import { SettingsHistoryButton, fieldLabels } from "@/components/SettingsHistory";
 import { FEATURE_LABELS, featureOn } from "../labels";
 import type { AiSettings, PromptInfo } from "../types";
 import { settingsBody } from "./settingsBody";
@@ -30,6 +31,7 @@ export function SettingsTab() {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState<string[]>([]);
+  const fields = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (settings.data) form.setFieldsValue({ ...settings.data, extraArgs: settings.data.extraArgs.join(" ") });
@@ -67,7 +69,15 @@ export function SettingsTab() {
   const features = Object.keys(FEATURE_LABELS);
   return (
     <Space orientation="vertical" size={16} style={{ width: "100%" }}>
-      <Card size="small" title="تنظیمات هوش مصنوعی" extra={<Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={save}>ذخیره</Button>}>
+      <Card size="small" title="تنظیمات هوش مصنوعی" extra={
+        <Space wrap>
+          <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={save}>ذخیره</Button>
+          {/* a restored version replaces the form's values like a save does */}
+          <SettingsHistoryButton section="ai" labels={() => ({ features: "قابلیت‌ها", ...fieldLabels(fields.current) })}
+            onRestored={() => qc.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("ai-") })} />
+        </Space>
+      }>
+        <div ref={fields}>
         <Form form={form} layout="vertical">
           <Row gutter={16}>
             <Col xs={24} md={8}>
@@ -171,6 +181,7 @@ export function SettingsTab() {
             ]}
           />
         </Form>
+        </div>
       </Card>
       <PromptsCard />
     </Space>

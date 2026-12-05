@@ -22,7 +22,8 @@ public sealed record ReviewDecisionInput(string? Decision, string? Note);
 /// the removals (audited). Undecided lines take the review's default decision when it is completed or, with
 /// auto-apply, when it is overdue. Nobody certifies their own access.
 /// </summary>
-public sealed class AccessReviewService(Db db, AccessService access, Securables securables, AuditService audit, Notifier notifier, PrincipalDirectory directory)
+public sealed class AccessReviewService(Db db, AccessService access, Securables securables, AuditService audit, Notifier notifier, PrincipalDirectory directory,
+    SodService sod)
 {
     private sealed class ReviewRow
     {
@@ -266,7 +267,13 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
             """, new { id, decision, by = who.Id, ids = ids.ToArray() }, ct);
     }
 
-    /// <summary>Applies the decisions (undecided lines take the default decision) and closes the review.</summary>
+    /// <summary>
+    /// Applies the decisions (undecided lines take the default decision) and closes the review. The removals are held to
+    /// separation of duties as the same removals on the permissions panel and the group page are (taking back a deny, or
+    /// a membership that carried one, gives what it withheld): a completion that would give someone both sides of a
+    /// blocking rule is refused (<see cref="SodConflict"/>); a review that applies itself leaves the lines behind it
+    /// unapplied, noted, and applies the rest.
+    /// </summary>
     public async Task<object> Complete(UserContext who, Guid id, bool auto, CancellationToken ct)
     {
         var r = await Load(id, ct);
@@ -298,18 +305,66 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
             throw ApiException.Forbidden($"{PersianText.ToPersianDigits(refused.Count.ToString())} مورد را نه شما و نه تصمیم‌گیرنده‌اش نمی‌توانید مستقیم حذف کنید؛ " +
                                          "آن‌ها را «نگه‌داشتن» کنید یا مدیری با همان دسترسی بازبینی را کامل کند.");
 
+        // lines a review that applies itself leaves because of separation of duties, with why
+        var held = new Dictionary<Guid, string>();
+        while (true)
+        {
+            try { return await Apply(who, r, auto, fallback, undecided, refused, held, ct); }
+            catch (SodConflict e) when (auto)
+            {
+                var pending = (await db.Query<ItemRow>($"""
+                    select {ItemColumns} from iam.access_review_items where review_id = @id and (decision = 'remove' or (decision is null and @fallback = 'remove'))
+                    """, new { id, fallback }, ct)).Where(l => !refused.Contains(l.Id) && !held.ContainsKey(l.Id)).ToList();
+                var behind = await LinesBehind(r, pending, e.UserId, ct);
+                // whatever the culprit, every attempt leaves at least one more line: the loop ends
+                foreach (var line in behind.Count > 0 ? behind : pending)
+                    held[line.Id] = $"اعمال نشد: با این حذف «{e.Person}» هر دو سوی قاعدهٔ تفکیک وظایف «{e.RuleName}» را می‌داشت";
+            }
+        }
+    }
+
+    /// <summary>
+    /// The removals behind a separation-of-duties conflict of <paramref name="userId"/>: their membership (a group's
+    /// review), or a deny that includes them (a securable's review: only a deny taken back gives rights).
+    /// </summary>
+    private async Task<List<ItemRow>> LinesBehind(ReviewRow r, List<ItemRow> lines, Guid userId, CancellationToken ct)
+    {
+        if (r.Kind == "group") return [.. lines.Where(l => l.PrincipalId == userId)];
+        var aids = lines.Where(l => l.AssignmentId is not null).Select(l => l.AssignmentId!.Value).ToArray();
+        var denies = (await db.Query<AssignmentRow>("""
+            select id, securable_id, principal_type, principal_id, scope_unit_id, include_descendants, effect from iam.role_assignments
+            where id = any(@aids) and effect = 'deny'
+            """, new { aids }, ct)).ToDictionary(a => a.Id);
+        if (denies.Count == 0) return [];
+        var person = await access.Principals(userId, ct);
+        return [.. lines.Where(l => l.AssignmentId is { } aid && denies.TryGetValue(aid, out var a) && AccessService.PrincipalMatches(a, person))];
+    }
+
+    private async Task<object> Apply(UserContext who, ReviewRow r, bool auto, string? fallback, int undecided, HashSet<Guid> refused, Dictionary<Guid, string> held,
+        CancellationToken ct)
+    {
+        var id = r.Id;
         var removed = 0;
         var affectedUsers = new HashSet<Guid>();
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "access_review.completed", async (c, tx, check) =>
         {
+            var lines = (await c.QueryAsync<ItemRow>(tx.Cmd($"""
+                select {ItemColumns} from iam.access_review_items where review_id = @id and (decision = 'remove' or (decision is null and @fallback = 'remove'))
+                """, new { id, fallback }, ct))).Where(l => !refused.Contains(l.Id) && !held.ContainsKey(l.Id)).ToList();
+            // separation of duties: what the removals may give, read before they are made (the people of a group's
+            // review; everyone, under the rules on levels held where the reviewed ACL is read)
+            if (r.Kind == "group")
+                await check.Before([.. lines.Where(l => l.PrincipalId is not null).Select(l => l.PrincipalId!.Value).Distinct()], ct);
+            else if (lines.Where(l => l.AssignmentId is not null).Select(l => l.AssignmentId!.Value).ToArray() is { Length: > 0 } aids)
+                await check.BeforeAcls([.. await c.QueryAsync<Guid>(tx.Cmd("select distinct securable_id from iam.role_assignments where id = any(@aids)", new { aids }, ct))], ct);
             if (undecided > 0)
                 await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set decision = @fallback, decided_at = now(), note = coalesce(note, 'تصمیم پیش‌فرض') where review_id = @id and decision is null",
                     new { id, fallback }, ct));
             if (refused.Count > 0)
                 await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set note = 'اعمال نشد: تصمیم‌گیرنده دسترسی حذف مستقیم آن را نداشت' where id = any(@refused)",
                     new { refused = refused.ToArray() }, ct));
-            var lines = (await c.QueryAsync<ItemRow>(tx.Cmd($"select {ItemColumns} from iam.access_review_items where review_id = @id and decision = 'remove'",
-                new { id }, ct))).Where(l => !refused.Contains(l.Id)).ToList();
+            foreach (var (lid, note) in held)
+                await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set note = @note where id = @lid", new { lid, note }, ct));
             foreach (var line in lines)
             {
                 if (r.Kind == "securable" && line.AssignmentId is { } aid)
@@ -332,7 +387,8 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
                 await c.ExecuteAsync(tx.Cmd("update iam.access_review_items set applied_at = now() where id = @lid", new { lid = line.Id }, ct));
             }
             await c.ExecuteAsync(tx.Cmd("update iam.access_reviews set status = 'completed', completed_at = now(), applied_at = now() where id = @id", new { id }, ct));
-            await audit.Log(who, "access_review.completed", "access_review", id.ToString(), new { r.Name, removed, defaulted = undecided, auto, notApplied = refused.Count }, tx: tx, ct: ct);
+            await audit.Log(who, "access_review.completed", "access_review", id.ToString(),
+                new { r.Name, removed, defaulted = undecided, auto, notApplied = refused.Count + held.Count, separationOfDuties = held.Count }, tx: tx, ct: ct);
             if (r.CreatedBy is { } creator && creator != who.User?.Id)
                 await notifier.Add(tx, Notice.Of(creator, "access.review", "بازبینی دسترسی کامل شد",
                     $"«{r.Name}» بسته شد؛ {PersianText.ToPersianDigits(removed.ToString())} دسترسی حذف شد.", "/admin/access?tab=reviews"), ct);

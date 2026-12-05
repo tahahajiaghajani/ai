@@ -13,8 +13,10 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { faNum } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
+import { SecurablePicker } from "../components/SecurablePicker";
+import { Sod } from "../components/Sod";
 import { DelegationForm, DelegationList, RequestsTable, ReviewDrawer, ReviewsTable } from "../components/Workflows";
-import { ErrorAlert, PRINCIPAL_TYPES, ROOT_SECURABLE, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
+import { ErrorAlert, ExportButton, PRINCIPAL_TYPES, ROOT_SECURABLE, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
 
 export default function AccessPage() {
   const { can, canAny } = useAuth();
@@ -162,7 +164,10 @@ function AllRequests() {
   return (
     <>
       <Radio.Group value={status} onChange={(e) => setStatus(e.target.value)} optionType="button" style={{ marginBottom: 12 }}
-        options={[{ value: "pending", label: "در انتظار" }, { value: "approved", label: "تأییدشده" }, { value: "rejected", label: "ردشده" }, { value: "", label: "همه" }]} />
+        options={[
+          { value: "manager", label: "در انتظار مدیر" }, { value: "pending", label: "در انتظار" }, { value: "approved", label: "تأییدشده" },
+          { value: "rejected", label: "ردشده" }, { value: "expired", label: "منقضی" }, { value: "", label: "همه" },
+        ]} />
       <ErrorAlert error={q.error} />
       <RequestsTable rows={q.data ?? []} loading={q.isLoading} mode="all" onChanged={() => refresh("access-requests")} />
       <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>تصمیم دربارهٔ هر درخواست با مدیران دسترسی همان مورد است (صفحهٔ «دسترسی و جانشینی» آن‌ها).</Typography.Paragraph>
@@ -183,25 +188,13 @@ function Reviews() {
         {can("manage_security") && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>بازبینی جدید</Button>}
         <Radio.Group value={status} onChange={(e) => setStatus(e.target.value)} optionType="button"
           options={[{ value: "open", label: "باز" }, { value: "completed", label: "کامل‌شده" }, { value: "", label: "همه" }]} />
+        <ExportButton path="/admin/access-reviews/export" query={{ status }} />
       </Space>
       <ReviewsTable rows={q.data ?? []} loading={q.isLoading} onOpen={setOpen}
         onCancel={can("manage_security") ? (id) => run(() => api.post(`/admin/access-reviews/${id}/cancel`), "لغو شد.", () => refresh("admin-access-reviews")) : undefined} />
       <ReviewDrawer id={open} onClose={() => setOpen(null)} />
       <CreateReview open={creating} onClose={() => setCreating(false)} onCreated={(id) => { setCreating(false); refresh("admin-access-reviews"); setOpen(id); }} />
     </>
-  );
-}
-
-export function SecurablePicker({ value, onChange }: { value?: string; onChange?: (v: string) => void }) {
-  const [q, setQ] = useState("");
-  const list = useQuery({ queryKey: ["admin-securables", q], queryFn: () => api.get<any[]>("/admin/access/securables", { q }) });
-  return (
-    <Select showSearch filterOption={false} onSearch={setQ} value={value} onChange={onChange} placeholder="جستجوی فضای کاری، فرم، فرایند…" style={{ minWidth: 320 }}
-      loading={list.isFetching}
-      options={(list.data ?? []).map((s) => ({
-        value: s.id,
-        label: `${SECURABLE_TYPES[s.type] ?? s.type}: ${s.title ?? "—"}${s.workspaceName && s.type !== "workspace" ? ` (${s.workspaceName})` : ""}${s.inherits ? " — ارث‌بر" : ""}`,
-      }))} />
   );
 }
 
@@ -283,6 +276,7 @@ function Oversharing() {
       <Space wrap style={{ marginBottom: 12 }}>
         <span>گروه بزرگ از</span><InputNumber min={1} value={largeGroup} onChange={(v) => setLargeGroup(v ?? 100)} /><span>نفر</span>
         <span>سقف دسترسی اختصاصی هر فضای کاری</span><InputNumber min={1} value={uniqueLimit} onChange={(v) => setUniqueLimit(v ?? 50)} />
+        <ExportButton path="/admin/access/oversharing/export" query={{ largeGroup, uniqueLimit }} />
       </Space>
       <ErrorAlert error={q.error} />
       {d && (
@@ -353,7 +347,8 @@ function Oversharing() {
 function UniqueDrawer({ workspace, onClose, onOpen }: { workspace: any | null; onClose: () => void; onOpen: (id: string, title: string) => void }) {
   const q = useQuery({ queryKey: ["unique", workspace?.workspaceId], queryFn: () => api.get<any[]>("/admin/access/unique", { workspaceId: workspace?.workspaceId }), enabled: !!workspace });
   return (
-    <Drawer title={`دسترسی‌های اختصاصی ${workspace?.workspaceName ? `«${workspace.workspaceName}»` : ""}`} open={!!workspace} onClose={onClose} size={860} destroyOnHidden>
+    <Drawer title={`دسترسی‌های اختصاصی ${workspace?.workspaceName ? `«${workspace.workspaceName}»` : ""}`} open={!!workspace} onClose={onClose} size={860} destroyOnHidden
+      extra={<ExportButton path="/admin/access/unique/export" query={{ workspaceId: workspace?.workspaceId }} />}>
       <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data ?? []} pagination={{ pageSize: 30 }}
         onRow={(r: any) => ({ onClick: () => onOpen(r.id, r.title ?? ""), style: { cursor: "pointer" } })}
         columns={[
@@ -364,57 +359,6 @@ function UniqueDrawer({ workspace, onClose, onOpen }: { workspace: any | null; o
           { title: "ارث‌بران", dataIndex: "inheritedBy", render: (v) => faNum(v) },
         ]} />
     </Drawer>
-  );
-}
-
-// ------------------------------------------------------------------------------------------ separation of duties
-function Sod() {
-  const { can } = useAuth();
-  const rules = useQuery({ queryKey: ["sod-rules"], queryFn: () => api.get<any[]>("/admin/sod/rules") });
-  const violations = useQuery({ queryKey: ["sod-violations"], queryFn: () => api.get<any[]>("/admin/sod/violations") });
-  const refresh = useRefresh();
-  const [form] = Form.useForm();
-  const after = () => refresh("sod-rules", "sod-violations");
-  const side = (p?: Principal) => (p ? { type: p.type, id: p.id } : null);
-  return (
-    <>
-      {can("manage_security") && (
-        <Card size="small" title="قاعدهٔ تازه" style={{ marginBottom: 16 }}>
-          <Form form={form} layout="vertical" initialValues={{ enforcement: "block" }} onFinish={async (v) => {
-            const l = side(v.left), r = side(v.right);
-            const ok = await run(() => api.post("/admin/sod/rules", { name: v.name, leftType: l?.type, leftId: l?.id, rightType: r?.type, rightId: r?.id, enforcement: v.enforcement, description: v.description }), "قاعده ثبت شد.", after);
-            if (ok) form.resetFields();
-          }}>
-            <Form.Item name="name" label="نام قاعده" rules={[{ required: true }]}><Input placeholder="ثبت و تأیید پرداخت" /></Form.Item>
-            <Space wrap>
-              <Form.Item name="left" label="سوی اول (سمت یا گروه)" rules={[{ required: true }]}><PrincipalPicker types={["role", "group"]} /></Form.Item>
-              <Form.Item name="right" label="سوی دوم (سمت یا گروه)" rules={[{ required: true }]}><PrincipalPicker types={["role", "group"]} /></Form.Item>
-            </Space>
-            <Form.Item name="enforcement" label="اجرا">
-              <Radio.Group options={[{ value: "block", label: "جلوگیری" }, { value: "warn", label: "فقط هشدار (ثبت در رویدادنگار)" }]} />
-            </Form.Item>
-            <Form.Item name="description" label="توضیح"><Input /></Form.Item>
-            <Button type="primary" htmlType="submit">ثبت قاعده</Button>
-          </Form>
-        </Card>
-      )}
-      <Table size="small" rowKey="id" loading={rules.isLoading} dataSource={rules.data ?? []} pagination={false} locale={{ emptyText: "قاعده‌ای تعریف نشده است" }}
-        columns={[
-          { title: "قاعده", dataIndex: "name" },
-          { title: "دو سو", render: (_, r: any) => <>{PRINCIPAL_TYPES[r.leftType]} «{r.leftName}» × {PRINCIPAL_TYPES[r.rightType]} «{r.rightName}»</> },
-          { title: "اجرا", dataIndex: "enforcement", render: (e) => (e === "block" ? <Tag color="red">جلوگیری</Tag> : <Tag color="orange">هشدار</Tag>) },
-          { title: "", width: 70, render: (_, r: any) => can("manage_security") && <Popconfirm title="قاعده حذف شود؟" onConfirm={() => run(() => api.del(`/admin/sod/rules/${r.id}`), "حذف شد.", after)}><Button size="small" type="link" danger>حذف</Button></Popconfirm> },
-        ]} />
-      <Typography.Title level={5} style={{ marginTop: 16 }}>نقض‌های کنونی</Typography.Title>
-      {(violations.data ?? []).length === 0 ? (
-        <Empty description="کسی هم‌زمان هر دو سوی یک قاعده را ندارد" />
-      ) : (
-        (violations.data as any[]).map((v) => (
-          <Alert key={v.rule.id} type={v.rule.enforcement === "block" ? "error" : "warning"} showIcon style={{ marginBottom: 8 }}
-            title={`«${v.rule.name}»: ${(v.users as any[]).map((u) => u.displayName).join("، ")}`} />
-        ))
-      )}
-    </>
   );
 }
 

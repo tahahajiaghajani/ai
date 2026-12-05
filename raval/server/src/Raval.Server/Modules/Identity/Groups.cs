@@ -264,10 +264,13 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         await CheckName(name, id, ct);
         // a new rule changes who is in the group, and so who holds what the group carries (the actor too, when the
         // rule answers differently for them, today or after their next directory sign-in)
-        if (g.Kind == "dynamic" && !JsonNode.DeepEquals(g.Rule, input.Rule))
+        var ruleChanged = g.Kind == "dynamic" && !JsonNode.DeepEquals(g.Rule, input.Rule);
+        if (ruleChanged)
             await access.DemandGrantable(who, "group", id, ct, self: await RuleFlipsForActor(who, g.Rule, input.Rule, ct));
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.updated", async (c, tx, check) =>
         {
+            // separation of duties: whoever the new rule takes in now holds the group (and what it is given)
+            if (ruleChanged) await check.BeforeGroups([id], ct);
             await c.ExecuteAsync(tx.Cmd("update iam.groups set name = @name, description = @d, rule = @rule, updated_at = now() where id = @id",
                 new { id, name, d = IdentityText.Trim(input.Description), rule = new Jsonb(g.Kind == "dynamic" ? input.Rule : null) }, ct));
             if (input.Owners is not null) await ReplaceOwners(c, tx, id, input.Owners, ct);
@@ -299,12 +302,26 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         }, ct);
     }
 
+    /// <summary>The people of a group and of the groups nested in it, enabled or not (unexpired memberships).</summary>
+    private static async Task<Guid[]> PeopleUnder(Npgsql.NpgsqlConnection c, Npgsql.NpgsqlTransaction tx, Guid groupId, CancellationToken ct) =>
+    [
+        .. await c.QueryAsync<Guid>(tx.Cmd("""
+            with recursive sub(id) as (select @groupId::uuid union select gg.child_id from iam.group_groups gg join sub on gg.parent_id = sub.id)
+            select distinct gm.user_id from iam.group_members gm join sub on sub.id = gm.group_id
+            where gm.expires_at is null or gm.expires_at > now()
+            """, new { groupId }, ct)),
+    ];
+
     public async Task Delete(UserContext who, Guid id, CancellationToken ct)
     {
         var g = await Load(id, ct);
         await access.DemandGrantable(who, "group", id, ct, self: await ConcernsActor(who, id, ct));
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.deleted", async (c, tx, check) =>
         {
+            // separation of duties: its people lose the group, the groups above it and what they are given; a deny among
+            // that withheld a level, and a dynamic group may read their groups (a dynamic group's people: anyone its rule takes in)
+            if (g.Kind == "dynamic") await check.BeforeGroups([id], ct);
+            else await check.Before(await PeopleUnder(c, tx, id, ct), ct);
             var grants = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where principal_type = 'group' and principal_id = @id", new { id }, ct));
             await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = @id or child_id = @id", new { id }, ct));
             await c.ExecuteAsync(tx.Cmd("delete from iam.group_owners where group_id = @id", new { id }, ct));
@@ -326,13 +343,14 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         var ids = userIds.Distinct().ToArray();
         if (ids.Length == 0) throw ApiException.BadRequest("کاربری انتخاب نشده است.");
         await access.DemandGrantable(who, "group", id, ct, self: who.User is { } me && ids.Contains(me.Id));
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.members_added", async (c, tx, check) =>
         {
             var found = (await c.QueryAsync<Guid>(tx.Cmd("select id from iam.users where id = any(@ids) and deleted_at is null", new { ids }, ct))).ToHashSet();
             if (found.Count != ids.Length) throw ApiException.BadRequest("بعضی از کاربران پیدا نشدند.");
+            // separation of duties: adding someone again renews their membership, which counts as gaining it
+            await check.Before(ids, ct, SodWithout.Membership(id));
             foreach (var u in ids)
             {
-                await sod.Enforce(who, u, "group", id, tx, ct);
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.group_members (group_id, user_id, expires_at, added_by, source) values (@id, @u, @expires, @by, 'manual')
                     on conflict (group_id, user_id) do update set expires_at = excluded.expires_at, added_by = excluded.added_by
@@ -349,10 +367,11 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (g.Kind != "local") throw ApiException.Conflict("اعضای این گروه فقط‌خواندنی است.", "read_only");
         var expires = Dates.Utc(expiresAt, endOfDay: true);
         await access.DemandGrantable(who, "group", id, ct, self: userId == who.User?.Id);
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.member_changed", async (c, tx, check) =>
         {
-            // renewing or extending a membership is holding the group again: the same separation-of-duties check as adding
-            if (expires is null || expires > DateTime.UtcNow) await sod.Enforce(who, userId, "group", id, tx, ct);
+            // renewing or extending a membership is holding the group again: the same separation-of-duties check as adding;
+            // ending it is held as removing it is
+            await check.Before([userId], ct, expires is { } end && end <= DateTime.UtcNow ? null : SodWithout.Membership(id));
             var n = await c.ExecuteAsync(tx.Cmd("update iam.group_members set expires_at = @expires where group_id = @id and user_id = @userId", new { id, userId, expires }, ct));
             if (n == 0) throw ApiException.NotFound("این کاربر عضو گروه نیست.");
             await audit.Log(who, "group.member_changed", "group", id.ToString(), new { user = userId, expiresAt = expires }, tx: tx, ct: ct);
@@ -365,8 +384,11 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         var g = await Load(id, ct);
         if (g.Kind != "local") throw ApiException.Conflict("اعضای این گروه فقط‌خواندنی است.", "read_only");
         await access.DemandGrantable(who, "group", id, ct, self: userId == who.User?.Id);
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.member_removed", async (c, tx, check) =>
         {
+            // separation of duties: leaving a group gives what a deny on it (or on a group above it) withheld, and a
+            // dynamic group may read the person's groups
+            await check.Before([userId], ct);
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where group_id = @id and user_id = @userId", new { id, userId }, ct));
             if (n == 0) throw ApiException.NotFound("این کاربر عضو گروه نیست.");
             await audit.Log(who, "group.member_removed", "group", id.ToString(), new { group = g.Name, user = userId }, tx: tx, ct: ct);
@@ -384,7 +406,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         // every member of the child becomes a member of the parent and of the groups above it (the actor too when
         // they are, or the directory may make them, one of the child's people)
         await access.DemandGrantable(who, "group", parentId, ct, self: await ConcernsActor(who, childId, ct));
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.child_added", async (c, tx, check) =>
         {
             // cycle: the parent must not already be inside the child's subtree
             var cycle = await c.ExecuteScalarAsync<bool>(tx.Cmd("""
@@ -392,8 +414,8 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
                 select exists(select 1 from d where id = @parentId)
                 """, new { childId, parentId }, ct));
             if (cycle) throw ApiException.BadRequest($"«{parent.Name}» خودش زیرمجموعهٔ «{child.Name}» است؛ این کار حلقه می‌سازد.");
-            // separation of duties: each of the child's people now also holds the parent and the groups above it
-            await sod.EnforceMany(who, await directory.GroupMembers(childId, ct), "group", parentId, tx, ct);
+            // separation of duties: each of the child's people (enabled or not) now also holds the parent and the groups above it
+            await check.Before(await PeopleUnder(c, tx, childId, ct), ct);
             await c.ExecuteAsync(tx.Cmd("insert into iam.group_groups (parent_id, child_id) values (@parentId, @childId) on conflict do nothing", new { parentId, childId }, ct));
             await audit.Log(who, "group.child_added", "group", parentId.ToString(), new { parent = parent.Name, child = child.Name, childId }, tx: tx, ct: ct);
         }, ct);
@@ -405,8 +427,10 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         var parent = await Load(parentId, ct);
         if (parent.Kind == "ldap") throw ApiException.Conflict("ساختار گروه‌های Active Directory از دامنه همگام می‌شود.", "read_only");
         await access.DemandGrantable(who, "group", parentId, ct, self: await ConcernsActor(who, childId, ct));
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "group.child_removed", async (c, tx, check) =>
         {
+            // separation of duties: the child's people leave the parent and the groups above it, and what a deny there withheld comes back
+            await check.Before(await PeopleUnder(c, tx, childId, ct), ct);
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = @parentId and child_id = @childId", new { parentId, childId }, ct));
             if (n == 0) throw ApiException.NotFound();
             await audit.Log(who, "group.child_removed", "group", parentId.ToString(), new { parent = parent.Name, childId }, tx: tx, ct: ct);

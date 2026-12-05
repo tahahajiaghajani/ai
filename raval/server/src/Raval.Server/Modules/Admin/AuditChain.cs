@@ -3,7 +3,6 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using ClosedXML.Excel;
 using Dapper;
 using Raval.App;
 using Raval.Core.Access;
@@ -15,58 +14,50 @@ using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
 using Raval.Core.Realtime;
+using Raval.Core.Settings;
 using Raval.Modules.Identity;
 
 namespace Raval.Modules.Admin;
 
 /// <summary>
 /// The tamper-evident audit chain over its whole life: verification from the latest retention checkpoint (rows before
-/// it were archived to a compressed file and removed, the checkpoint keeps the hash the chain continues from),
-/// weekly scheduled verification with an alert to auditors on failure, and export for inspectors.
+/// it were archived to a compressed file and removed, the signed checkpoint keeps the hash the chain continues from)
+/// and against the signed chain heads kept outside the database, weekly scheduled verification with an alert to
+/// auditors on failure, a nightly signed head, and export for inspectors. The chain itself is
+/// <see cref="AuditService"/>'s (keyed with the server's master key).
 /// </summary>
 public sealed class AuditChainService(Db db, RavalOptions options, AuditService audit, PrincipalDirectory directory, IServiceScopeFactory scopes, ILogger<AuditChainService> log)
 {
-    public sealed record ChainResult(bool Ok, long Checked, long FromSeq, long? BrokenAtSeq, string? Message, long DurationMs);
+    /// <summary><paramref name="Keyed"/>: the chain runs under the server's key; <paramref name="HeadsChecked"/>: kept
+    /// chain heads the database matched.</summary>
+    public sealed record ChainResult(bool Ok, long Checked, long FromSeq, long? BrokenAtSeq, string? Message, long DurationMs, bool Keyed = false, int HeadsChecked = 0);
 
-    public async Task<ChainResult> Verify(CancellationToken ct)
+    /// <summary>The chain (<see cref="AuditService.Verify(Npgsql.NpgsqlConnection, IReadOnlyList{AuditService.KeptHead}, CancellationToken)"/>,
+    /// with <paramref name="heads"/> besides those the server kept) and events left unsealed too long, on one connection.</summary>
+    public async Task<ChainResult> Verify(CancellationToken ct, IReadOnlyList<AuditService.KeptHead>? heads = null)
     {
         var sw = Stopwatch.StartNew();
-        var cp = await db.One<(long Seq, byte[]? Hash)>("select seq, hash from core.audit_checkpoints order by seq desc limit 1", ct: ct);
-        long last = cp.Seq, count = 0;
-        var prev = cp.Seq == 0 ? null : cp.Hash;
         await using var c = await db.OpenAsync(ct);
-        while (true)
-        {
-            var rows = (await c.QueryAsync<AuditService.AuditRow>(new CommandDefinition(
-                $"select {AuditService.ChainColumns} from core.audit_log where seq > @last order by seq limit 5000",
-                new { last }, cancellationToken: ct))).ToList();
-            if (rows.Count == 0) break;
-            foreach (var r in rows)
-            {
-                if (r.Seq != last + 1) return new(false, count, cp.Seq, r.Seq, $"ردیف {PersianText.ToPersianDigits((last + 1).ToString())} حذف شده است.", sw.ElapsedMilliseconds);
-                if (!(r.PrevHash ?? []).AsSpan().SequenceEqual(prev ?? [])) return new(false, count, cp.Seq, r.Seq, "پیوند زنجیره شکسته است.", sw.ElapsedMilliseconds);
-                var h = AuditService.ComputeHash(r, r.Seq, r.PrevHash);
-                if (!h.AsSpan().SequenceEqual(r.Hash ?? [])) return new(false, count, cp.Seq, r.Seq, "محتوای رویداد تغییر کرده است.", sw.ElapsedMilliseconds);
-                prev = r.Hash; last = r.Seq; count++;
-            }
-        }
+        var r = await audit.Verify(c, heads, ct);
+        if (!r.Ok) return new(false, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked);
         // rows that should have been sealed long ago point at a stopped sealer (counted on the connection this method
         // already holds, not on a second one from the pool)
         var stale = await c.ExecuteScalarAsync<long>(new CommandDefinition(
             "select count(*) from core.audit_log where seq is null and at < now() - interval '10 minutes'", cancellationToken: ct));
-        if (stale > 0) return new(false, count, cp.Seq, null, $"{PersianText.ToPersianDigits(stale.ToString())} رویداد هنوز در زنجیره ثبت نشده است.", sw.ElapsedMilliseconds);
-        return new(true, count, cp.Seq, null, null, sw.ElapsedMilliseconds);
+        if (stale > 0)
+            return new(false, r.Checked, r.FromSeq, null, $"{PersianText.ToPersianDigits(stale.ToString())} رویداد هنوز در زنجیره ثبت نشده است.", sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked);
+        return new(true, r.Checked, r.FromSeq, null, null, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked);
     }
 
-    /// <summary>Verifies, records the result and alerts the auditors when the chain is broken.</summary>
-    public async Task<ChainResult> VerifyAndRecord(UserContext who, string trigger, CancellationToken ct)
+    /// <summary>Verifies (against <paramref name="heads"/> too), records the result and alerts the auditors when the chain is broken.</summary>
+    public async Task<ChainResult> VerifyAndRecord(UserContext who, string trigger, CancellationToken ct, IReadOnlyList<AuditService.KeptHead>? heads = null)
     {
-        var r = await Verify(ct);
+        var r = await Verify(ct, heads);
         await db.Exec("""
             insert into core.audit_verifications (ok, checked, from_seq, broken_at_seq, message, trigger, actor_id, duration_ms)
             values (@Ok, @Checked, @FromSeq, @BrokenAtSeq, @Message, @trigger, @actor, @ms)
             """, new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger, actor = who.User?.Id, ms = (int)r.DurationMs }, ct);
-        await audit.Log(who, "audit.verified", null, null, new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger }, ct: ct);
+        await audit.Log(who, "audit.verified", null, null, new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger, r.Keyed, r.HeadsChecked }, ct: ct);
         if (!r.Ok)
         {
             try
@@ -100,6 +91,9 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             """, new { cutoff }, ct);
         var from = await db.Scalar<long?>("select max(seq) from core.audit_checkpoints", ct: ct) ?? 0;
         if (last is null || last <= from) return new JsonObject { ["removed"] = 0 };
+        // a checkpoint signed before the keyed chain starts would stop it from starting (the sealer starts it within a second)
+        if (audit.Key is not null && !await db.Scalar<bool>("select exists(select 1 from core.audit_anchors where kind = 'switch')", ct: ct))
+            return new JsonObject { ["skipped"] = "the keyed audit chain has not started yet" };
         // the chain must be intact before anything is removed
         var check = await Verify(ct);
         if (!check.Ok) throw new InvalidOperationException("زنجیرهٔ رویدادنگار سالم نیست؛ بایگانی انجام نشد.");
@@ -127,7 +121,8 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
         await db.Tx(async (c, tx) =>
         {
             var hash = await c.ExecuteScalarAsync<byte[]>(tx.Cmd("select hash from core.audit_log where seq = @last", new { last }, ct));
-            await c.ExecuteAsync(tx.Cmd("insert into core.audit_checkpoints (seq, hash, rows_removed, archive_file) values (@last, @hash, @rows, @file)", new { last, hash, rows, file }, ct));
+            // signed under the chain key; the table's guard lets only events a checkpoint covers be deleted
+            await audit.AddCheckpoint(c, tx, last.Value, hash!, rows, file, ct);
             await c.ExecuteAsync(tx.Cmd("delete from core.audit_log where seq is not null and seq <= @last", new { last }, ct));
             await audit.Log(UserContext.System(), "audit.pruned", null, null, new { fromSeq = from + 1, toSeq = last, rows, file, years }, tx: tx, ct: ct);
         }, ct);
@@ -148,33 +143,9 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
         var rows = (await db.Query<ExportRow>(
             $"select id, seq, at, actor_name, action, object_type, object_id, ip, details::text as details from core.audit_log {Where} order by id desc limit 100000", args, ct)).ToList();
         string[] headers = ["شماره", "زنجیره", "زمان", "کاربر", "رویداد", "نوع", "شناسه", "نشانی", "جزئیات"];
-        IEnumerable<string?[]> Data() => rows.Select(r => new string?[]
-            { r.Id.ToString(), r.Seq?.ToString(), Jalali.Format(r.At, true), r.ActorName, r.Action, r.ObjectType, r.ObjectId, r.Ip, r.Details });
-        var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
-        if (format == "csv")
-        {
-            // CRLF line ends (RFC 4180) on every system, not the OS's NewLine
-            var sb = new StringBuilder();
-            static string Esc(string? s) => s is null ? "" : s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
-            sb.Append(string.Join(',', headers)).Append("\r\n");
-            foreach (var r in Data()) sb.Append(string.Join(',', r.Select(Esc))).Append("\r\n");
-            return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"audit-{stamp}.csv", rows.Count);
-        }
-        using var wb = new XLWorkbook();
-        var ws = wb.Worksheets.Add("رویدادنگار");
-        ws.RightToLeft = true;
-        for (var i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
-        ws.Row(1).Style.Font.Bold = true;
-        var n = 2;
-        foreach (var r in Data())
-        {
-            for (var i = 0; i < r.Length; i++) ws.Cell(n, i + 1).Value = r[i] ?? "";
-            n++;
-        }
-        ws.SheetView.FreezeRows(1);
-        using var ms = new MemoryStream();
-        wb.SaveAs(ms);
-        return (ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"audit-{stamp}.xlsx", rows.Count);
+        var file = TableExport.Write(format, "audit", new TableExport.Sheet("رویدادنگار", headers,
+            rows.Select(r => new object?[] { r.Id, r.Seq, r.At, r.ActorName, r.Action, r.ObjectType, r.ObjectId, r.Ip, r.Details })));
+        return (file.Content, file.Type, file.Name, rows.Count);
     }
 
     private sealed class ExportRow
@@ -219,7 +190,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             await access.DemandGlobal(who, Perm.ViewAuditLog, ct);
             return Results.Ok(await chain.VerifyAndRecord(who, "manual", ct));
         });
-        g.MapGet("/chain/history", async (UserContext who, AccessService access, Db db, CancellationToken ct) =>
+        g.MapGet("/chain/history", async (UserContext who, AccessService access, Db db, AuditService audit, AuditSealer sealer, CancellationToken ct) =>
         {
             await access.DemandAny(who, ct, Perm.ViewAuditLog, Perm.ViewSystemHealth);
             return Results.Ok(new
@@ -228,10 +199,31 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
                     select v.id, v.at, v.ok, v.checked, v.from_seq, v.broken_at_seq, v.message, v.trigger, v.duration_ms, u.display_name as actor_name
                     from core.audit_verifications v left join iam.users u on u.id = v.actor_id order by v.at desc limit 50
                     """, ct: ct),
-                checkpoints = await db.Rows("select seq, rows_removed, archive_file, created_at from core.audit_checkpoints order by seq desc", ct: ct),
+                checkpoints = await db.Rows("select seq, rows_removed, archive_file, created_at, signature is not null as signed from core.audit_checkpoints order by seq desc", ct: ct),
                 total = await db.Scalar<long>("select count(*) from core.audit_log", ct: ct),
                 unsealed = await db.Scalar<long>("select count(*) from core.audit_log where seq is null", ct: ct),
+                // the key: whether the server has one, where the chain switched to it, and the heads given out since
+                keyed = audit.Key is not null,
+                keyId = audit.Key?.Id,
+                @switch = await db.Row("select seq, at from core.audit_anchors where kind = 'switch'", ct: ct),
+                heads = await db.Rows("select seq, at, created_by_name, file from core.audit_anchors where kind = 'head' order by at desc limit 10", ct: ct),
+                blocked = sealer.Blocked,
             });
+        });
+        // the chain head: a signed file to keep away from the server and check the database against later
+        g.MapGet("/chain/head", async (UserContext who, AccessService access, AuditService audit, SettingsService settings, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewAuditLog, ct);
+            var (head, json, _) = await audit.WriteHead(who, (await settings.Get<GeneralSettings>()).OrgName, "download", ct);
+            return Results.File(Encoding.UTF8.GetBytes(json.ToJsonString(AuditService.HeadJson)), "application/json",
+                $"raval-audit-head-{head.Seq}-{TableExport.Stamp(head.At)}.json");
+        });
+        g.MapPost("/chain/head/verify", async (JsonNode body, UserContext who, AccessService access, AuditChainService chain, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ViewAuditLog, ct);
+            var head = ChainHead.Parse(body, out var error) ?? throw ApiException.BadRequest($"این فایل سرآیند زنجیرهٔ رویدادنگار نیست: {error}");
+            var r = await chain.VerifyAndRecord(who, "head", ct, [new(head, $"سرآیند ردیف {PersianText.ToPersianDigits(head.Seq.ToString())} ({Jalali.Format(head.At, true, true)})")]);
+            return Results.Ok(new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, r.DurationMs, r.Keyed, r.HeadsChecked, head = new { head.Seq, head.At } });
         });
         g.MapGet("/export", async (string? format, string? action, Guid? actorId, string? objectType, string? objectId, DateTime? from, DateTime? to, string? q,
             UserContext who, AccessService access, AuditChainService chain, AuditService audit, CancellationToken ct) =>
@@ -242,6 +234,26 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             await audit.Log(who, "audit.exported", null, null, new { format, action, actorId, objectType, objectId, from, to, q, rows }, ct: ct);
             return Results.File(content, type, name);
         });
+    }
+}
+
+/// <summary>Every night a signed chain head into &lt;data&gt;\audit\heads: every verification checks the database
+/// against all the heads kept there, so events removed from its end or rewritten show.</summary>
+public sealed class AuditHeadJob(AuditService audit, SettingsService settings) : IJobHandler
+{
+    public const string KindName = "admin.audit_head";
+    public string Kind => KindName;
+    public string Lane => Lanes.System;
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        if (audit.Key is null) return JobOutcome.Done(new JsonObject { ["skipped"] = "no master key" });
+        try
+        {
+            var (head, _, file) = await audit.WriteHead(UserContext.System(), (await settings.Get<GeneralSettings>()).OrgName, "nightly", ct);
+            return JobOutcome.Done(new JsonObject { ["seq"] = head.Seq, ["file"] = file });
+        }
+        catch (ApiException e) { return JobOutcome.Retry(e.Message, TimeSpan.FromMinutes(5)); } // the keyed chain has not started (yet)
     }
 }
 

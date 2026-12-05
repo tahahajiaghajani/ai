@@ -5,6 +5,7 @@ import { FileSearchOutlined, InboxOutlined, SaveOutlined, SendOutlined } from "@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import { fieldByKey, type FieldStates, type FormSchema } from "@/components/forms/schema";
@@ -39,7 +40,7 @@ export function FillPage() {
   const settings = d.schema.settings ?? {};
 
   if (!d.canSubmit)
-    return <div className="page"><Result status="403" title={d.form.title} subTitle="اجازهٔ ثبت در این فرم را ندارید." extra={<Button onClick={() => nav(-1)}>بازگشت</Button>} /></div>;
+    return <div className="page"><AccessDenied securableId={d.form.securableId} title={d.form.title} subTitle="اجازهٔ ثبت در این فرم را ندارید." extra={<Button onClick={() => nav(-1)}>بازگشت</Button>} /></div>;
 
   if (done)
     return (

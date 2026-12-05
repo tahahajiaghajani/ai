@@ -121,7 +121,7 @@ public sealed class RecordSecurity(Db db, AccessService access)
     {
         who.Require();
         var p = await access.Effective(who, form.SecurableId, ct);
-        if (!p.Has(Perm.AddItems)) throw ApiException.Forbidden("اجازهٔ ثبت در این فرم را ندارید.");
+        if (!p.Has(Perm.AddItems)) throw AccessService.Refusal(form.SecurableId, "اجازهٔ ثبت در این فرم را ندارید.");
         if (form.LiveSettings.ItemEdit == "none" && !p.Has(Perm.ManageLists)) throw ApiException.Forbidden("ثبت مورد جدید در این فهرست بسته است.");
     }
 

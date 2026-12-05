@@ -12,6 +12,7 @@ import { api, errorMessage, type Paged } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { useLiveEvent } from "@/app/live";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
@@ -204,6 +205,7 @@ function RecycleBin({ library, open, onClose, onChanged }: { library: Library; o
 
 export function LibraryPage() {
   const { id } = useParams();
+  const nav = useNavigate();
   const qc = useQueryClient();
   const [sp, setSp] = useSearchParams();
   const folderId = sp.get("folder");
@@ -237,7 +239,7 @@ export function LibraryPage() {
   const currentFolder = folders.data?.find((f) => f.id === folderId);
 
   if (lib.isLoading) return <div className="page"><Spin /></div>;
-  if (!lib.data) return <div className="page"><Alert type="error" title={errorMessage(lib.error)} /></div>;
+  if (!lib.data) return <div className="page">{refusedSecurable(lib.error) ? <AccessDenied error={lib.error} /> : <Alert type="error" title={errorMessage(lib.error)} />}</div>;
   const l = lib.data;
   const p = l.permissions;
   const columns = l.settings.columns.filter((c) => c.showInList !== false);
@@ -295,7 +297,7 @@ export function LibraryPage() {
 
   const more: MenuProps["items"] = [
     { key: "bin", icon: <RestOutlined />, label: "سطل بازیافت", onClick: () => setBinOpen(true) },
-    ...(can(p, "manage_permissions") ? [{ key: "perm", icon: <TeamOutlined />, label: "دسترسی‌های کتابخانه", onClick: () => setPerm({ id: l.securableId, title: `دسترسی‌های «${l.name}»` }) }] : []),
+    ...(can(p, "manage_permissions") ? [{ key: "perm", icon: <TeamOutlined />, label: "دسترسی‌های کتابخانه", onClick: () => setPerm({ id: l.securableId, title: `دسترسی‌های «${l.name}»` }) }] : [requestAccessItem(l.securableId, nav)!]),
     ...(can(p, "manage_lists") ? [{ key: "settings", icon: <SettingOutlined />, label: "تنظیمات کتابخانه", onClick: () => setSettingsOpen(true) }] : []),
   ];
 

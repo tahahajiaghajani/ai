@@ -2,10 +2,11 @@ import { useState } from "react";
 import { Alert, Button, Drawer, Form, Input, Modal, Popconfirm, Radio, Select, Space, Spin, Table, Tag, Typography } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
+import { useAuth } from "@/app/auth";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "./DateInput";
 import { faNum } from "@/lib/persian";
-import { ErrorAlert, PRINCIPAL_TYPES, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
+import { ErrorAlert, ExportButton, PRINCIPAL_TYPES, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
 
 // ------------------------------------------------------------------------------------------ delegations
 const STATES: Record<string, { label: string; color: string }> = {
@@ -80,11 +81,16 @@ export function DelegationForm({ admin, onSaved }: { admin?: boolean; onSaved: (
 
 // ------------------------------------------------------------------------------------------ access requests
 export const REQUEST_STATUS: Record<string, { label: string; color: string }> = {
+  manager: { label: "در انتظار مدیر", color: "gold" },
   pending: { label: "در انتظار", color: "blue" },
   approved: { label: "تأییدشده", color: "green" },
   rejected: { label: "ردشده", color: "red" },
   cancelled: { label: "لغوشده", color: "default" },
+  expired: { label: "منقضی", color: "default" },
 };
+
+/** Waiting for a decision: at the requester's manager (manager-first policy) or at the item's managers. */
+const open = (r: any) => r.status === "pending" || r.status === "manager";
 
 export function RequestsTable({ rows, loading, mode, onChanged }: { rows: any[]; loading?: boolean; mode: "mine" | "approvals" | "all"; onChanged: () => void }) {
   const [deciding, setDeciding] = useState<any | null>(null);
@@ -110,8 +116,11 @@ export function RequestsTable({ rows, loading, mode, onChanged }: { rows: any[];
             title: "وضعیت",
             render: (_, r: any) => (
               <>
-                <Tag color={REQUEST_STATUS[r.status]?.color}>{REQUEST_STATUS[r.status]?.label}</Tag>
+                <Tag color={REQUEST_STATUS[r.status]?.color}>{REQUEST_STATUS[r.status]?.label ?? r.status}</Tag>
+                {r.status === "manager" && r.managerName && <div className="muted" style={{ fontSize: 12 }}>{r.managerName}</div>}
+                {open(r) && r.expiresAt && <div className="muted" style={{ fontSize: 12 }}>مهلت تا <When value={r.expiresAt} time={false} /></div>}
                 {r.validTo && r.status === "approved" && <div className="muted" style={{ fontSize: 12 }}>تا <When value={r.validTo} time={false} /></div>}
+                {r.endorsedByName && <div className="muted" style={{ fontSize: 12 }}>تأیید مدیر: {r.endorsedByName}{r.endorseNote ? ` — ${r.endorseNote}` : ""}</div>}
                 {r.decisionNote && <div className="muted" style={{ fontSize: 12 }}>{r.decidedByName}: {r.decisionNote}</div>}
               </>
             ),
@@ -120,12 +129,12 @@ export function RequestsTable({ rows, loading, mode, onChanged }: { rows: any[];
             title: "",
             width: 140,
             render: (_, r: any) =>
-              r.status !== "pending" ? null : mode === "mine" ? (
+              !open(r) ? null : mode === "mine" ? (
                 <Popconfirm title="درخواست لغو شود؟" onConfirm={() => run(() => api.post(`/access-requests/${r.id}/cancel`), "لغو شد.", onChanged)}>
                   <Button size="small" type="link">لغو</Button>
                 </Popconfirm>
               ) : mode === "approvals" ? (
-                <Button size="small" type="primary" onClick={() => setDeciding(r)}>تصمیم</Button>
+                <Button size="small" type="primary" onClick={() => setDeciding(r)}>{r.step === "manager" ? "تأیید مدیر" : "تصمیم"}</Button>
               ) : null,
           },
         ]} />
@@ -136,7 +145,8 @@ export function RequestsTable({ rows, loading, mode, onChanged }: { rows: any[];
 
 function DecideRequest({ request, onClose, onDone }: { request: any | null; onClose: () => void; onDone: () => void }) {
   const [form] = Form.useForm();
-  const levels = useQuery({ queryKey: ["permission-levels"], queryFn: () => api.get<any[]>("/permission-levels"), enabled: !!request });
+  const levels = useQuery({ queryKey: ["permission-levels"], queryFn: () => api.get<any[]>("/permission-levels"), enabled: !!request && request.step !== "manager" });
+  if (request?.step === "manager") return <ConfirmAsManager request={request} onClose={onClose} onDone={onDone} />;
   const scope = request?.securableType === "system" ? "global" : "object";
   const decide = async (approve: boolean) => {
     const v = form.getFieldsValue();
@@ -168,6 +178,35 @@ function DecideRequest({ request, onClose, onDone }: { request: any | null; onCl
           <Form.Item name="note" label="یادداشت برای درخواست‌کننده"><Input.TextArea rows={2} /></Form.Item>
         </Form>
       )}
+    </Modal>
+  );
+}
+
+/**
+ * The requester's manager confirms (it goes on to the people who manage the item, who decide the level and the end) or
+ * turns it down. The item's title shows only when the manager may browse it.
+ */
+function ConfirmAsManager({ request, onClose, onDone }: { request: any; onClose: () => void; onDone: () => void }) {
+  const [form] = Form.useForm();
+  const decide = async (approve: boolean) => {
+    const note = form.getFieldValue("note");
+    const ok = approve
+      ? await run(() => api.post(`/access-requests/${request.id}/approve`, { note }), "برای مدیران دسترسی این مورد فرستاده شد.")
+      : await run(() => api.post(`/access-requests/${request.id}/reject`, { note }), "درخواست رد شد.");
+    if (ok) { form.resetFields(); onDone(); }
+  };
+  return (
+    <Modal title="تأیید مدیر برای درخواست دسترسی" open onCancel={onClose} destroyOnHidden width={520}
+      footer={[
+        <Button key="r" danger onClick={() => decide(false)}>رد درخواست</Button>,
+        <Button key="a" type="primary" onClick={() => decide(true)}>تأیید و فرستادن برای مدیران دسترسی</Button>,
+      ]}>
+      <Form form={form} layout="vertical">
+        <Typography.Paragraph>
+          «{request.requesterName}» برای {request.securableTitle ? `«${request.securableTitle}»` : "موردی که به آن دسترسی ندارید"} سطح «{request.levelName}» را خواسته است: {request.reason}
+        </Typography.Paragraph>
+        <Form.Item name="note" label="یادداشت"><Input.TextArea rows={2} /></Form.Item>
+      </Form>
     </Modal>
   );
 }
@@ -206,12 +245,14 @@ export function ReviewsTable({ rows, loading, onOpen, onCancel }: { rows: any[];
 export function ReviewDrawer({ id, onClose }: { id: string | null; onClose: () => void }) {
   const q = useQuery({ queryKey: ["access-review", id], queryFn: () => api.get<any>(`/access-reviews/${id}`), enabled: !!id });
   const refresh = useRefresh();
+  const { canAny } = useAuth();
   const r = q.data;
   const after = () => refresh("access-review", "access-reviews", "admin-access-reviews");
   const decide = (itemId: string, decision: string | null, note?: string) =>
     run(() => api.put(`/access-reviews/${id}/items/${itemId}`, { decision, note }), undefined, after);
   return (
-    <Drawer open={!!id} onClose={onClose} size={980} destroyOnHidden title={r?.name ?? "بازبینی دسترسی"}>
+    <Drawer open={!!id} onClose={onClose} size={980} destroyOnHidden title={r?.name ?? "بازبینی دسترسی"}
+      extra={id && canAny(["manage_security", "audit_log"]) && <ExportButton path="/admin/access-reviews/export" query={{ id }} />}>
       <ErrorAlert error={q.error} />
       {q.isLoading && <Spin />}
       {r && (

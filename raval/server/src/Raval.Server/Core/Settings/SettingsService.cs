@@ -27,9 +27,19 @@ public sealed class SecretAttribute : Attribute;
 public sealed class KeptOnSaveAttribute : Attribute;
 
 
+/// <summary>One field a save changed: its value before and after (as stored), or for a [Secret] only that it changed.</summary>
+public sealed record SettingChange(string Field, JsonNode? Before, JsonNode? After, bool Secret = false);
+
+/// <summary>What a save did: the version it recorded in core.settings_history (null: nothing changed) and the changes.</summary>
+public sealed record SettingsSaved(Guid? Version, IReadOnlyList<SettingChange> Changes);
+
 /// <summary>
 /// Runtime settings: one jsonb row per section in core.settings; defaults are the record's initial values.
 /// Sections are plain classes with [SettingsSection]; modules declare their own (e.g. AiSettings).
+/// Every save that changes a section — from the browser, an action of its own (a paused queue lane), the first run or a
+/// restore — records a version in core.settings_history in the same transaction: the section as saved (secrets never
+/// kept: only whether they changed) and the field-by-field changes, which the saving endpoint also writes into its
+/// audit event. The history starts with the section as it was before its first recorded change (no changes, no author).
 /// </summary>
 public sealed class SettingsService(Db db, IServiceProvider services)
 {
@@ -63,19 +73,77 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         return value;
     }
 
-    public Task Set<T>(T value, Guid? by, CancellationToken ct = default) where T : class, new() => Save(typeof(T), value, by, ct);
+    /// <summary>Replaces a section (a copy of <paramref name="value"/> is stored), recording the version like every save.</summary>
+    public Task<SettingsSaved> Set<T>(T value, Guid? by, CancellationToken ct = default) where T : class, new() =>
+        ReadChangeWrite(typeof(T), _ => value, by, null, ct);
 
-    private async Task Save(Type t, object value, Guid? by, CancellationToken ct)
+    /// <param name="before">the section as it was (secrets decrypted): the changes are counted against it</param>
+    private async Task<SettingsSaved> Save(Type t, object value, object before, Guid? by, Guid? restoredFrom, CancellationToken ct)
     {
+        var key = KeyOf(t);
+        var changes = Changes(t, before, value);
         var copy = JsonSerializer.Deserialize(JsonSerializer.Serialize(value, t, Json.Options), t, Json.Options)!;
         EncryptSecrets(copy);
+        Guid? version = null;
+        if (changes.Count > 0)
+        {
+            // the history starts with the section as it was before its first recorded change
+            await db.Exec("""
+                insert into core.settings_history (id, key, value, changed_at)
+                select @id, @key, @value, coalesce((select updated_at from core.settings where key = @key), now())
+                where not exists (select 1 from core.settings_history where key = @key)
+                """, new { id = Guid.CreateVersion7(), key, value = new Jsonb(HistoryJson(t, before)) }, ct);
+            version = Guid.CreateVersion7();
+            await db.Exec("""
+                insert into core.settings_history (id, key, value, changed_at, changed_by, restored_from, changes)
+                values (@version, @key, @value, now(), @by, @restoredFrom, @changes)
+                """, new
+            {
+                version, key, by, restoredFrom, value = new Jsonb(HistoryJson(t, value)),
+                changes = new Jsonb(JsonSerializer.Serialize(changes, Json.Options)),
+            }, ct);
+        }
         await db.Exec("""
             insert into core.settings(key, value, updated_at, updated_by) values (@k, @v, now(), @by)
             on conflict (key) do update set value = excluded.value, updated_at = now(), updated_by = excluded.updated_by
-            """, new { k = KeyOf(t), v = new Jsonb(JsonSerializer.Serialize(copy, t, Json.Options)), by }, ct);
+            """, new { k = key, v = new Jsonb(JsonSerializer.Serialize(copy, t, Json.Options)), by }, ct);
         Invalidate(t);
         // written inside a transaction: until it commits other requests still read the old value and may cache it
         db.AfterCommit(() => Invalidate(t));
+        return new SettingsSaved(version, changes);
+    }
+
+    private static string JsonName(PropertyInfo p) => JsonNamingPolicy.CamelCase.ConvertName(p.Name);
+
+    /// <summary>The section as the history keeps it: every value but the secrets (null), which are never kept.</summary>
+    private static string HistoryJson(Type t, object value)
+    {
+        var node = JsonSerializer.SerializeToNode(value, t, Json.Options)!.AsObject();
+        foreach (var p in SecretProps(t)) node[JsonName(p)] = null;
+        return node.ToJsonString(Json.Options);
+    }
+
+    /// <summary>
+    /// The fields <paramref name="after"/> changes against <paramref name="before"/> (both plain, secrets decrypted): the
+    /// values before and after as stored, and for a secret only that it changed.
+    /// </summary>
+    public static List<SettingChange> Changes(Type t, object before, object after)
+    {
+        var secrets = SecretProps(t).ToDictionary(JsonName);
+        var a = JsonSerializer.SerializeToNode(before, t, Json.Options)!.AsObject();
+        var b = JsonSerializer.SerializeToNode(after, t, Json.Options)!.AsObject();
+        var changes = new List<SettingChange>();
+        foreach (var name in a.Select(x => x.Key).Union(b.Select(x => x.Key)))
+        {
+            if (secrets.TryGetValue(name, out var secret))
+            {
+                if ((secret.GetValue(before) as string ?? "") != (secret.GetValue(after) as string ?? "")) changes.Add(new(name, null, null, Secret: true));
+                continue;
+            }
+            var (x, y) = (a[name], b[name]);
+            if (!JsonNode.DeepEquals(x, y)) changes.Add(new(name, x?.DeepClone(), y?.DeepClone()));
+        }
+        return changes;
     }
 
     /// <summary>Drops the cached section and counts a save, so that a read that started before it is not cached.</summary>
@@ -89,12 +157,12 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     }
 
     /// <summary>Changes a copy of the stored section and saves it (never the instance <see cref="Get{T}"/> shares).</summary>
-    public Task Update<T>(Action<T> change, Guid? by, CancellationToken ct = default) where T : class, new() =>
+    public Task<SettingsSaved> Update<T>(Action<T> change, Guid? by, CancellationToken ct = default) where T : class, new() =>
         ReadChangeWrite(typeof(T), current =>
         {
             change((T)current);
             return current;
-        }, by, ct);
+        }, by, null, ct);
 
     /// <summary>
     /// Read-change-write of one section (<see cref="Update{T}"/>, <see cref="SetFromClient"/>) that never loses a change
@@ -103,9 +171,9 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     /// rolls back (a change released before the commit would let another read the older section and overwrite this one),
     /// otherwise in a transaction of its own.
     /// </summary>
-    private async Task ReadChangeWrite(Type t, Func<object, object> change, Guid? by, CancellationToken ct)
+    private async Task<SettingsSaved> ReadChangeWrite(Type t, Func<object, object> change, Guid? by, Guid? restoredFrom, CancellationToken ct)
     {
-        async Task Run()
+        async Task<SettingsSaved> Run()
         {
             var key = KeyOf(t);
             // a section never saved gets its row first, so two first changes wait for each other as well (an empty value
@@ -114,10 +182,14 @@ public sealed class SettingsService(Db db, IServiceProvider services)
             var json = await db.Scalar<string>("select value::text from core.settings where key = @key for update", new { key }, ct);
             var current = (json is null ? null : JsonSerializer.Deserialize(json, t, Json.Options)) ?? Activator.CreateInstance(t)!;
             DecryptSecrets(current);
-            await Save(t, change(current), by, ct);
+            // the change may alter the instance it is given: the changes are counted against a copy taken before
+            var before = JsonSerializer.Deserialize(JsonSerializer.Serialize(current, t, Json.Options), t, Json.Options)!;
+            return await Save(t, change(current), before, by, restoredFrom, ct);
         }
-        if (db.InTransaction) await Run();
-        else await db.Tx(async (_, _) => await Run(), ct);
+        if (db.InTransaction) return await Run();
+        SettingsSaved saved = null!;
+        await db.Tx(async (_, _) => saved = await Run(), ct);
+        return saved;
     }
 
     public void Invalidate()
@@ -144,11 +216,13 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     }
 
     /// <summary>Saves a section sent by the browser; a secret left as the mask and a [KeptOnSave] property keep their
-    /// stored values (the form's copy of the section may be older than a change made since through its own action).</summary>
-    public async Task SetFromClient(Type t, JsonNode body, Guid? by, CancellationToken ct = default)
+    /// stored values (the form's copy of the section may be older than a change made since through its own action).
+    /// Returns the version recorded and the changes (for the caller's audit event, written in the same transaction).</summary>
+    /// <param name="restoredFrom">the history version this save restores (<see cref="RestoreBody"/>)</param>
+    public async Task<SettingsSaved> SetFromClient(Type t, JsonNode body, Guid? by, CancellationToken ct = default, Guid? restoredFrom = null)
     {
         var incoming = body.Deserialize(t, Json.Options) ?? throw ApiException.BadRequest("تنظیمات خالی است.");
-        await ReadChangeWrite(t, current =>
+        return await ReadChangeWrite(t, current =>
         {
             foreach (var p in SecretProps(t))
                 if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue(current));
@@ -156,7 +230,65 @@ public sealed class SettingsService(Db db, IServiceProvider services)
                 p.SetValue(incoming, p.GetValue(current));
             if (incoming is IValidatedSettings v && v.Validate() is { Count: > 0 } errors) throw ApiException.Validation(errors);
             return incoming;
-        }, by, ct);
+        }, by, restoredFrom, ct);
+    }
+
+    /// <summary>The versions of a section, newest first: when, by whom, what changed, which version a restore brought back.</summary>
+    public Task<List<JsonObject>> History(Type t, CancellationToken ct = default) =>
+        db.Rows("""
+            select h.id, h.changed_at, h.changed_by, u.display_name as changed_by_name, h.restored_from, h.changes,
+                   (h.changes is null) as baseline
+            from core.settings_history h left join iam.users u on u.id = h.changed_by
+            where h.key = @key order by h.seq desc limit 200
+            """, new { key = KeyOf(t) }, ct);
+
+    private async Task<(long Seq, DateTime ChangedAt, JsonObject Value)> Version(Type t, Guid id, CancellationToken ct)
+    {
+        var v = await db.One<(Guid Id, long Seq, DateTime ChangedAt, string Value)>(
+            "select id, seq, changed_at, value::text from core.settings_history where id = @id and key = @key", new { id, key = KeyOf(t) }, ct);
+        if (v.Id == Guid.Empty) throw ApiException.NotFound("این نسخه از تنظیمات پیدا نشد.");
+        return (v.Seq, v.ChangedAt, JsonNode.Parse(v.Value)!.AsObject());
+    }
+
+    /// <summary>
+    /// A version beside the section as it is now, field by field (<c>same</c>; <c>missing</c>: the field came after the
+    /// version). Secrets show no values: only whether a later version changed them.
+    /// </summary>
+    public async Task<JsonObject> Compare(Type t, Guid id, CancellationToken ct = default)
+    {
+        var (seq, at, version) = await Version(t, id, ct);
+        var current = (await GetForClient(t, ct)).AsObject();
+        var changedSince = (await db.Query<string>("""
+            select distinct c->>'field' from core.settings_history h cross join lateral jsonb_array_elements(coalesce(h.changes, '[]'::jsonb)) c
+            where h.key = @key and h.seq > @seq and coalesce((c->>'secret')::boolean, false)
+            """, new { key = KeyOf(t), seq }, ct)).ToHashSet();
+        var secrets = SecretProps(t).Select(JsonName).ToHashSet();
+        var fields = new JsonArray();
+        foreach (var (name, now) in current)
+            fields.Add(secrets.Contains(name)
+                ? new JsonObject { ["field"] = name, ["secret"] = true, ["same"] = !changedSince.Contains(name) }
+                : new JsonObject
+                {
+                    ["field"] = name, ["version"] = version[name]?.DeepClone(), ["current"] = now?.DeepClone(),
+                    ["same"] = !version.ContainsKey(name) || JsonNode.DeepEquals(version[name], now), ["missing"] = !version.ContainsKey(name),
+                });
+        return new JsonObject { ["id"] = id, ["changedAt"] = at, ["fields"] = fields };
+    }
+
+    /// <summary>
+    /// What restoring a version saves, as the browser would send it: the section as it is now with the version's values
+    /// over it. Secrets stay as they are (the mask: the history keeps none), and so do fields the version does not have
+    /// and [KeptOnSave] ones. The caller runs the section's save guards on it and saves it with
+    /// <see cref="SetFromClient"/> (restoredFrom), which validates it like any save.
+    /// </summary>
+    public async Task<JsonNode> RestoreBody(Type t, Guid id, CancellationToken ct = default)
+    {
+        var (_, _, version) = await Version(t, id, ct);
+        var body = (await GetForClient(t, ct)).AsObject();
+        var secrets = SecretProps(t).Select(JsonName).ToHashSet();
+        foreach (var (name, value) in version)
+            if (!secrets.Contains(name) && body.ContainsKey(name)) body[name] = value?.DeepClone();
+        return body;
     }
 
     private static IEnumerable<PropertyInfo> SecretProps(Type t) =>

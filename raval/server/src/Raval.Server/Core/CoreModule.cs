@@ -19,6 +19,7 @@ namespace Raval.Core;
 
 public sealed record PermissionLevelInput(string Code, string Name, string? Description, List<string> Permissions, string Scope = "object");
 public sealed record InheritanceRequest(string Action, bool Copy = true);
+public sealed record SensitivityInput(string? Sensitivity);
 
 /// <summary>Endpoints of the platform core: permissions of any securable, permission levels, directory pickers,
 /// files, notifications, settings, queue, resources and audit.</summary>
@@ -41,20 +42,39 @@ public sealed class CoreModule : IModule
     {
         var g = api.Group("/securables", "access");
 
-        g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, CancellationToken ct) =>
+        g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, Db db, CancellationToken ct) =>
         {
             var mine = await access.Effective(who, id, ct);
             var canManage = Securables.CanManageAcl(mine, id);
-            if (!mine.Has(Perm.BrowseStructure) && !canManage) throw ApiException.Forbidden();
             var s = await access.Securable(id, ct) ?? throw ApiException.NotFound();
+            // a holder of «share» on an item (SharePoint «Share»): shares within their own rights under the sharing
+            // policy, and sees and takes back the shares they made there (the item's own ACL), nothing else of the ACL
+            var sharer = !canManage && mine.Has(Perm.ShareItems) && Securables.ItemTypes.Contains(s.Type);
+            if (!mine.Has(Perm.BrowseStructure) && !canManage && !sharer) throw ApiException.Forbidden();
+            var refusal = sharer ? await securables.SharingRefusal(who, s, ct) : null;
             return Results.Ok(new
             {
                 securable = new { s.Id, s.Type, s.Title, s.Inherits, s.AclId, s.ParentId, s.Sensitivity },
+                // the classification the item carries: the highest of its own and its containers'
+                effectiveSensitivity = await Sensitivity.Effective(db, id, ct),
                 inheritedFrom = s.Inherits ? await access.Securable(s.AclId, ct) is { } src ? new { src.Id, src.Type, src.Title } : null : null,
                 canManage,
+                canShare = sharer && refusal is null,
+                shareRefusal = refusal,
                 mine = Perms.Codes(mine),
-                assignments = canManage ? await securables.List(s.AclId, ct) : [],
+                assignments = canManage ? await securables.List(s.AclId, ct)
+                    : sharer && s.AclId == s.Id ? (await securables.List(s.AclId, ct)).Where(a => a.Shared && a.GrantedBy == who.Id).ToList()
+                    : [],
+                shareLevels = sharer && refusal is null ? await securables.ShareLevels(mine, ct) : [],
+                sharing = sharer && refusal is null ? await securables.ShareRules(ct) : null,
             });
+        });
+
+        // classification (public, internal, confidential, secret): the sharing policy may keep items of a class unshared
+        g.MapPut("/{id:guid}/sensitivity", async (Guid id, SensitivityInput input, UserContext who, Securables securables, CancellationToken ct) =>
+        {
+            await securables.SetSensitivity(who, id, input.Sensitivity ?? "", ct);
+            return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/permissions", async (Guid id, AssignmentInput input, UserContext who, Securables securables, CancellationToken ct) =>
@@ -282,6 +302,19 @@ public sealed class CoreModule : IModule
         });
     }
 
+    /// <summary>
+    /// Saves a section from the browser (or restores a version) and audits it in the same transaction — «settings.changed»
+    /// or «settings.restored» with the version recorded and the field-by-field changes (a secret only as changed).
+    /// </summary>
+    private static async Task SaveSettings(UserContext who, string key, Type type, JsonNode body, Guid? restoredFrom, SettingsService settings,
+        AuditService audit, Db db, CancellationToken ct) =>
+        await db.Tx(async (_, tx) =>
+        {
+            var saved = await settings.SetFromClient(type, body, who.Id, ct, restoredFrom);
+            await audit.Write(who, restoredFrom is null ? "settings.changed" : "settings.restored", "settings", key,
+                new { version = saved.Version, restoredFrom, changes = saved.Changes }, tx: tx, ct: ct);
+        }, ct);
+
     // ------------------------------------------------------------------------------------------ administration
     private static void MapAdmin(IEndpointRouteBuilder api)
     {
@@ -302,15 +335,39 @@ public sealed class CoreModule : IModule
             return Results.Ok(await settings.GetForClient(type, ct));
         });
         g.MapPut("/settings/{key}", async (string key, JsonNode body, UserContext who, AccessService access, SettingsService settings, AuditService audit,
-            IEnumerable<Security.ISettingsSaveGuard> guards, CancellationToken ct) =>
+            IEnumerable<Security.ISettingsSaveGuard> guards, Db db, CancellationToken ct) =>
         {
             var (type, attr) = Section(key);
             await access.DemandGlobal(who, attr.Manage, ct);
             // sections whose values hand out rights check them against what the administrator holds
             foreach (var guard in guards) await guard.Check(who, type, body, ct);
-            await settings.SetFromClient(type, body, who.Id, ct);
+            await SaveSettings(who, key, type, body, null, settings, audit, db, ct);
             access.InvalidateAcl();
-            await audit.Write(who, "settings.changed", "settings", key, ct: ct);
+            return Results.Ok(await settings.GetForClient(type, ct));
+        });
+        // the versions of a section: compared with the section as it is now and restored (secrets are never kept)
+        g.MapGet("/settings/{key}/history", async (string key, UserContext who, AccessService access, SettingsService settings, CancellationToken ct) =>
+        {
+            var (type, attr) = Section(key);
+            await access.DemandGlobal(who, attr.Manage, ct);
+            return Results.Ok(await settings.History(type, ct));
+        });
+        g.MapGet("/settings/{key}/history/{id:guid}", async (string key, Guid id, UserContext who, AccessService access, SettingsService settings, CancellationToken ct) =>
+        {
+            var (type, attr) = Section(key);
+            await access.DemandGlobal(who, attr.Manage, ct);
+            return Results.Ok(await settings.Compare(type, id, ct));
+        });
+        g.MapPost("/settings/{key}/history/{id:guid}/restore", async (string key, Guid id, UserContext who, AccessService access, SettingsService settings,
+            AuditService audit, IEnumerable<Security.ISettingsSaveGuard> guards, Db db, CancellationToken ct) =>
+        {
+            var (type, attr) = Section(key);
+            await access.DemandGlobal(who, attr.Manage, ct);
+            // a restore is a save: the same guards and validation decide it
+            var body = await settings.RestoreBody(type, id, ct);
+            foreach (var guard in guards) await guard.Check(who, type, body, ct);
+            await SaveSettings(who, key, type, body, id, settings, audit, db, ct);
+            access.InvalidateAcl();
             return Results.Ok(await settings.GetForClient(type, ct));
         });
 
@@ -369,18 +426,23 @@ public sealed class CoreModule : IModule
             await audit.Write(who, "queue.cancel", "job", id.ToString(), ct: ct);
             return Results.Ok(new { ok = true });
         });
-        g.MapPost("/queue/lanes/{lane}/{action}", async (string lane, string action, UserContext who, AccessService access, SettingsService settings, JobWorker worker, AuditService audit, CancellationToken ct) =>
+        g.MapPost("/queue/lanes/{lane}/{action}", async (string lane, string action, UserContext who, AccessService access, SettingsService settings, JobWorker worker,
+            AuditService audit, Db db, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
             if (!Lanes.All.Contains(lane)) throw ApiException.NotFound();
             if (action is not ("pause" or "resume")) throw ApiException.BadRequest("action باید pause یا resume باشد.");
-            await settings.Update<QueueSettings>(q =>
+            // the «queue» settings section changes here too: the version and its changes go into the same audit event
+            await db.Tx(async (_, tx) =>
             {
-                q.PausedLanes.Remove(lane);
-                if (action == "pause") q.PausedLanes.Add(lane);
-            }, who.Id, ct);
+                var saved = await settings.Update<QueueSettings>(q =>
+                {
+                    q.PausedLanes.Remove(lane);
+                    if (action == "pause") q.PausedLanes.Add(lane);
+                }, who.Id, ct);
+                await audit.Write(who, "queue." + action, "lane", lane, new { section = "queue", version = saved.Version, changes = saved.Changes }, tx: tx, ct: ct);
+            }, ct);
             worker.Wake(lane);
-            await audit.Write(who, "queue." + action, "lane", lane, ct: ct);
             return Results.Ok(new { ok = true });
         });
 

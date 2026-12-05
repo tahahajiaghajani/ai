@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { faNum, normalize } from "@/lib/persian";
-import { ErrorAlert, PRINCIPAL_TYPES, SECURABLE_TYPES, When } from "../shared";
+import { ErrorAlert, ExportButton, PRINCIPAL_TYPES, SECURABLE_TYPES, When } from "../shared";
 
 /**
  * "Everything this principal can access": each place a grant applies to (with how it reaches the principal),
@@ -31,7 +31,10 @@ export function AccessReport({ type, id }: { type: "user" | "group" | "org_unit"
           {(d.global as string[]).filter((c) => c !== "directory").map((c) => <Tag key={c} color="magenta">{name(c)}</Tag>)}
         </Typography.Paragraph>
       )}
-      <Input.Search allowClear placeholder="جستجو در موارد" onChange={(e) => setFilter(e.target.value)} style={{ maxWidth: 320, marginBottom: 12 }} />
+      <Space wrap style={{ marginBottom: 12 }}>
+        <Input.Search allowClear placeholder="جستجو در موارد" onChange={(e) => setFilter(e.target.value)} style={{ maxWidth: 320 }} />
+        <ExportButton path="/admin/access/principal/export" query={{ type, id }} />
+      </Space>
       {items.length === 0 ? (
         <Empty description="دسترسی صریحی پیدا نشد" />
       ) : (

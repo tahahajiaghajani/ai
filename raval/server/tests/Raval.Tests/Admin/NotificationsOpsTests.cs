@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using MimeKit;
 using Raval.Core.Access;
 using Raval.Core.Audit;
+using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
@@ -114,6 +115,33 @@ public class NotificationTests(AdminApp app) : IClassFixture<AdminApp>
 
 public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
 {
+    /// <summary>Changes audit rows as only the table's owner (a DBA) can: with its guard switched off for the transaction.</summary>
+    private Task AsOwner(string sql, object? args = null) => app.Db.Tx(async (c, tx) =>
+    {
+        await c.ExecuteAsync(tx.Cmd("alter table core.audit_log disable trigger audit_log_guard"));
+        await c.ExecuteAsync(tx.Cmd(sql, args));
+        await c.ExecuteAsync(tx.Cmd("alter table core.audit_log enable trigger audit_log_guard"));
+    });
+
+    /// <summary>Dates every audit event three years back and unseals it, to be sealed again from the start — as a DBA
+    /// rewriting history would have to, the chain heads given out so far go too (they would show the rewrite).</summary>
+    private async Task RewindAuditLog()
+    {
+        for (var i = 0; i < 100 && await app.Db.Scalar<bool>("select exists(select 1 from core.jobs where kind = 'admin.audit_head' and status in ('queued', 'running'))"); i++)
+            await Task.Delay(100);
+        await app.Db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_log disable trigger audit_log_guard"));
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_anchors disable trigger audit_anchors_append_only"));
+            await c.ExecuteAsync(tx.Cmd("update core.audit_log set at = now() - interval '3 years', seq = null, prev_hash = null, hash = null"));
+            await c.ExecuteAsync(tx.Cmd("delete from core.audit_anchors where kind = 'head'"));
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_anchors enable trigger audit_anchors_append_only"));
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_log enable trigger audit_log_guard"));
+        });
+        var heads = AuditService.HeadsFolderOf(app.Options.DataDir);
+        if (Directory.Exists(heads)) Directory.Delete(heads, true);
+    }
+
     [DbFact]
     public async Task BackupProducesDumpAndBlobMirror()
     {
@@ -168,7 +196,7 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         // an old chain: every row so far is dated three years back and sealed again from the start
         var audit = app.Get<AuditService>();
         for (var i = 0; i < 5; i++) await audit.Write(app.Ctx(userId), "test.old", "x", i.ToString(), new { i });
-        await app.Db.Exec("update core.audit_log set at = now() - interval '3 years', seq = null, prev_hash = null, hash = null");
+        await RewindAuditLog();
         await app.Get<AuditSealer>().SealOnce();
         Assert.True((await admin.PostJson("/api/admin/audit/chain", new { }))["ok"]!.GetValue<bool>());
         var before = await app.Db.Scalar<long>("select count(*) from core.audit_log");
@@ -191,9 +219,10 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         var r2 = await admin.PostJson("/api/admin/retention/run", new { });
         Assert.Equal("done", (await app.WaitJob(Guid.Parse(r2.Str("jobId")))).Status);
         Assert.Equal(0, await app.Db.Scalar<int>("select count(*)::int from core.audit_log where action = 'test.old'"));
-        var cp = await app.Db.One<(long Seq, string ArchiveFile)>("select seq, archive_file from core.audit_checkpoints order by seq desc limit 1");
+        var cp = await app.Db.One<(long Seq, string ArchiveFile, string KeyId)>("select seq, archive_file, key_id from core.audit_checkpoints order by seq desc limit 1");
         Assert.True(cp.Seq > 0);
         Assert.True(File.Exists(cp.ArchiveFile));
+        Assert.Equal(app.Get<AuditService>().Key!.Id, cp.KeyId); // signed under the chain key
         await app.Get<AuditSealer>().SealOnce();
         var verify = await admin.PostJson("/api/admin/audit/chain", new { });
         Assert.True(verify["ok"]!.GetValue<bool>(), verify.ToJsonString());
@@ -221,9 +250,9 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
             "select ip, user_agent, actor_name, workspace_id from core.audit_log where id = @id", new { id });
         foreach (var tamper in new[] { "ip = '10.0.0.5'", "user_agent = null", "actor_name = 'سامانه'", "workspace_id = gen_random_uuid()" })
         {
-            await app.Db.Exec($"update core.audit_log set {tamper} where id = @id", new { id });
+            await AsOwner($"update core.audit_log set {tamper} where id = @id", new { id });
             Assert.False(await ChainOk(), tamper);
-            await app.Db.Exec("update core.audit_log set ip = @Ip, user_agent = @UserAgent, actor_name = @ActorName, workspace_id = @WorkspaceId where id = @id",
+            await AsOwner("update core.audit_log set ip = @Ip, user_agent = @UserAgent, actor_name = @ActorName, workspace_id = @WorkspaceId where id = @id",
                 new { id, original.Ip, original.UserAgent, original.ActorName, original.WorkspaceId });
         }
         Assert.True(await ChainOk());
@@ -260,7 +289,7 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
 
         var id = await app.Db.Scalar<long>("select id from core.audit_log where action = 'test.tamper'");
         var original = await app.Db.Scalar<string>("select details::text from core.audit_log where id = @id", new { id });
-        await app.Db.Exec("update core.audit_log set details = '{\"amount\": 1}'::jsonb where id = @id", new { id });
+        await AsOwner("update core.audit_log set details = '{\"amount\": 1}'::jsonb where id = @id", new { id });
         try
         {
             using (var scope = app.Services.CreateScope())
@@ -280,7 +309,7 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         }
         finally
         {
-            await app.Db.Exec("update core.audit_log set details = @original::jsonb where id = @id", new { id, original });
+            await AsOwner("update core.audit_log set details = @original::jsonb where id = @id", new { id, original });
         }
         Assert.True((await admin.PostJson("/api/admin/audit/chain", new { }))["ok"]!.GetValue<bool>());
 

@@ -10,6 +10,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { allRecordPanels } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
@@ -47,7 +48,8 @@ export function RecordPage() {
   }, [view.data]);
 
   if (view.isLoading) return <div className="page"><Spin /></div>;
-  if (view.error) return (view.error as any)?.status === 404 ? <NotFound /> : <div className="page"><Alert type="error" title={errorMessage(view.error)} /></div>;
+  if (view.error) return (view.error as any)?.status === 404 ? <NotFound />
+    : <div className="page">{refusedSecurable(view.error) ? <AccessDenied error={view.error} /> : <Alert type="error" title={errorMessage(view.error)} />}</div>;
   const v = view.data!;
   const r = v.record;
   const p = v.permissions;
@@ -132,6 +134,7 @@ export function RecordPage() {
               {p.edit && <Button type="primary" icon={<EditOutlined />} onClick={() => setEditing(true)}>ویرایش</Button>}
               {!deleted && <Button icon={<PrinterOutlined />} onClick={() => window.open(`/forms/${id}/records/${rid}/print`, "_blank")}>چاپ</Button>}
               {(p.share || p.managePermissions) && !deleted && <Button icon={<LockOutlined />} onClick={openPermissions}>دسترسی‌ها</Button>}
+              {!p.managePermissions && !deleted && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
               {p.delete && (
                 <Popconfirm title="این رکورد حذف شود؟ (از سطل بازیافت برمی‌گردد)" onConfirm={async () => {
                   try { await api.del(`/forms/${id}/records/${rid}`); message.success("حذف شد."); refresh(); } catch (e) { message.error(errorMessage(e)); }
