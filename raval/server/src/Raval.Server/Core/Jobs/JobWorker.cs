@@ -19,7 +19,8 @@ public sealed record LaneState(string Lane, int Concurrency, int Running, bool P
 /// fair across owners (one job per owner per round before a second one), highest priority first. Jobs with
 /// negative priority are bulk work and wait for off-peak hours or an idle machine. Leases are renewed every
 /// minute; a job whose worker died is re-queued (or marked dead after its last attempt) by the reaper.
-/// Wake-ups come through LISTEN raval_jobs; a 2-second poll is the fallback.
+/// Wake-ups come through LISTEN raval_jobs; a 2-second poll is the fallback. Jobs stop first when the server stops
+/// (see <see cref="ExecuteAsync"/>).
 /// </summary>
 public sealed class JobWorker(
     Db db,
@@ -28,6 +29,7 @@ public sealed class JobWorker(
     ResourceGovernor governor,
     SettingsService settings,
     HardwareProfile profile,
+    IHostApplicationLifetime lifetime,
     ILogger<JobWorker> log) : BackgroundService
 {
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
@@ -56,8 +58,17 @@ public sealed class JobWorker(
     /// <summary>Cancels a running job of this process (the handler sees its token cancelled).</summary>
     public bool Abort(Guid id) { if (_inflight.TryGetValue(id, out var cts)) { cts.Cancel(); return true; } return false; }
 
-    protected override async Task ExecuteAsync(CancellationToken stop)
+    /// <summary>
+    /// Runs the lanes until the server stops. Jobs stop first: as soon as the stop begins (ApplicationStopping, before any
+    /// service stops), no job is claimed any more and running jobs are cancelled and given back (they run again after the
+    /// restart, the attempt not counted). The services jobs use stop before this worker's own turn (hosted services stop
+    /// in reverse order, and it is registered early): a job running on would see the AI scheduler or the bundled model
+    /// runtime gone and complete wrongly — a process AI task «without an answer», a document summary dropped.
+    /// </summary>
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lifetime.ApplicationStopping);
+        var stop = stopping.Token;
         foreach (var reg in scopes.CreateScope().ServiceProvider.GetServices<JobHandlerRegistration>())
         {
             using var scope = scopes.CreateScope();
@@ -70,6 +81,8 @@ public sealed class JobWorker(
         tasks.Add(ListenLoop(stop));
         tasks.Add(MaintenanceLoop(stop));
         await Task.WhenAll(tasks);
+        // the cancelled jobs record that they are given back while the database and the services are still there
+        for (var i = 0; i < 100 && _running.Values.Any(n => n > 0); i++) await Task.Delay(100, CancellationToken.None);
     }
 
     /// <summary>A restarted service never leaves its previous process's jobs waiting five minutes for their lease.</summary>
