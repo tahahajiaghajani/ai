@@ -82,6 +82,46 @@ internal static class TehranCases
         return o;
     }
 
+    /// <summary>
+    /// The corrections IANA made to Tehran's past (tz NEWS), oldest first: inside [From, To) time zone data older than
+    /// Release still gives Before. The table follows the current release (tehran-cases.gen.cjs). PostgreSQL reads the
+    /// system's data on Linux but ships its own on Windows, frozen with its build, so a database there can lag behind
+    /// (PostgreSQL 17.11's Windows build predates 2026d).
+    /// </summary>
+    public static readonly (string Release, DateTime From, DateTime To, int Before)[] IanaCorrections =
+    [
+        // "Iran switched from +04 to +0330 on 1978-11-10 at 24:00, not at year end."
+        ("2025b", Utc("1978-11-10T20:00:00Z"), Utc("1978-12-31T20:00:00Z"), 240),
+        // "Iran's 1979-05-26 spring forward was at 00:00, not 24:00."
+        ("2026d", Utc("1979-05-25T20:30:00Z"), Utc("1979-05-26T20:30:00Z"), 210),
+    ];
+
+    /// <summary>
+    /// Where another IANA Asia/Tehran (offsets in whole minutes at the given instants) differs from the table. Lacking
+    /// names the corrections it predates: across the whole window of one it gives the offset before it. Wrong is every
+    /// other difference, a window that has the old offset at only some of its instants included.
+    /// </summary>
+    public static (List<string> Wrong, List<string> Lacking) IanaDifferences(IReadOnlyList<(DateTime At, int Offset)> other)
+    {
+        var wrong = new List<string>();
+        var lacking = new List<string>();
+        foreach (var c in IanaCorrections)
+        {
+            var inside = other.Where(r => r.At >= c.From && r.At < c.To).ToList();
+            var before = inside.Count(r => r.Offset == c.Before && OffsetAt(r.At) != c.Before);
+            if (inside.Count > 0 && before == inside.Count) lacking.Add(c.Release);
+            else if (before > 0) wrong.Add($"{c.Release}: {before} of the {inside.Count} instants from {c.From:O} to {c.To:O} have the offset before it");
+        }
+        foreach (var (at, offset) in other)
+        {
+            var table = OffsetAt(at);
+            if (offset == table) continue;
+            if (IanaCorrections.Any(c => lacking.Contains(c.Release) && at >= c.From && at < c.To && offset == c.Before)) continue;
+            wrong.Add($"{at:O}: IANA {offset}, the table {table}");
+        }
+        return (wrong, lacking);
+    }
+
     /// <summary>Every day of the Jalali years 1200–1700 (1200/01/01 … 1700/12/29 and 1700/12/30, a leap day) with its
     /// Gregorian date: 1 Farvardin of each year and the months' lengths (31 × 6, 30 × 5, then 29, or 30 in a leap year).</summary>
     public static IEnumerable<((int Y, int M, int D) Jalali, DateTime Gregorian)> EveryDay()
@@ -359,11 +399,47 @@ public class TehranTimeTests
         }
         Assert.True(wrong.Count == 0, $"{wrong.Count} days:\n" + string.Join("\n", wrong.Take(20)));
     }
+
+    /// <summary>The comparison with PostgreSQL's Asia/Tehran forgives a database only the corrections it predates, each
+    /// across its whole window and with the offset before it: older data with a correction undone at one instant, with
+    /// another offset, or with any other difference is still wrong.</summary>
+    [Fact]
+    public void AnOlderIanaReleaseDiffersOnlyAcrossTheCorrectionsItLacks()
+    {
+        var grid = TehranCases.Grid(3);
+        var c = TehranCases.IanaCorrections.Single(x => x.Release == "2026d");
+        bool Inside(DateTime at) => at >= c.From && at < c.To;
+        var inside = grid.Where(Inside).ToList();
+        Assert.True(inside.Count > 2);
+        List<(DateTime At, int Offset)> Data(Func<DateTime, int> offset) => grid.Select(at => (at, offset(at))).ToList();
+        int Table(DateTime at) => TehranCases.OffsetAt(at);
+        int Oldest(DateTime at) => TehranCases.IanaCorrections.Where(x => at >= x.From && at < x.To).Select(x => (int?)x.Before).FirstOrDefault() ?? Table(at);
+
+        var (wrong, lacking) = TehranCases.IanaDifferences(Data(Table));
+        Assert.Empty(wrong);
+        Assert.Empty(lacking);
+
+        (wrong, lacking) = TehranCases.IanaDifferences(Data(Oldest));
+        Assert.Empty(wrong);
+        Assert.Equal(new[] { "2025b", "2026d" }, lacking);
+
+        (wrong, lacking) = TehranCases.IanaDifferences(Data(at => at == inside[1] ? c.Before : Table(at)));
+        Assert.NotEmpty(wrong);
+        Assert.Empty(lacking);
+
+        (wrong, _) = TehranCases.IanaDifferences(Data(at => Inside(at) ? c.Before + 1 : Table(at)));
+        Assert.NotEmpty(wrong);
+
+        var elsewhere = new DateTime(2000, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+        (wrong, lacking) = TehranCases.IanaDifferences(Data(at => at == elsewhere ? Table(at) + 60 : Inside(at) ? c.Before : Table(at)));
+        Assert.Equal(new[] { "2026d" }, lacking);
+        Assert.Equal($"{elsewhere:O}: IANA {Table(elsewhere) + 60}, the table {Table(elsewhere)}", Assert.Single(wrong));
+    }
 }
 
 /// <summary>SQL reads the same clock and calendar: tehran-cases.json, the server's own conversions and PostgreSQL's IANA
 /// Asia/Tehran (which the test database has on every platform: PostgreSQL ships its own on Windows).</summary>
-public class TehranTimeSqlTests(TestDb fx) : IClassFixture<TestDb>
+public class TehranTimeSqlTests(TestDb fx, Xunit.Abstractions.ITestOutputHelper output) : IClassFixture<TestDb>
 {
     [DbFact]
     public async Task SqlGivesTheCasesInstantsTheirTehranTime()
@@ -378,7 +454,9 @@ public class TehranTimeSqlTests(TestDb fx) : IClassFixture<TestDb>
     }
 
     /// <summary>The embedded clock against PostgreSQL's own Asia/Tehran (IANA, offsets rounded to whole minutes) every three
-    /// hours from 1900 to 2040 and a minute and a second around every transition: the table, the server's clock and SQL's.</summary>
+    /// hours from 1900 to 2040 and a minute and a second around every transition: the table, the server's clock and SQL's.
+    /// A database whose time zone data predates one of IANA's corrections to Tehran's past (<see cref="TehranCases.IanaCorrections"/>)
+    /// may give the offset before it across that correction's whole window, and nowhere else.</summary>
     [DbFact]
     public async Task TheClockIsPostgresIanaTehranInWholeMinutes()
     {
@@ -390,13 +468,17 @@ public class TehranTimeSqlTests(TestDb fx) : IClassFixture<TestDb>
             """, new { at = grid.ToArray() }, commandTimeout: 300)).ToList();
         Assert.Equal(grid.Count, rows.Count);
         var wrong = new List<string>();
-        foreach (var (at, iana, sql) in rows)
+        foreach (var (at, _, sql) in rows)
         {
             var table = TehranCases.OffsetAt(at);
             var server = (Jalali.ToTehran(at) - at).TotalMinutes;
             var inSql = (sql - DateTime.SpecifyKind(at, DateTimeKind.Unspecified)).TotalMinutes;
-            if (table != iana || server != iana || inSql != iana) wrong.Add($"{at:O}: IANA {iana}, the table {table}, the server {server}, SQL {inSql}");
+            if (server != table || inSql != table) wrong.Add($"{at:O}: the table {table}, the server {server}, SQL {inSql}");
         }
+        var (iana, lacking) = TehranCases.IanaDifferences(rows.Select(r => (r.At, r.Iana)).ToList());
+        wrong.AddRange(iana);
+        if (lacking.Count > 0)
+            output.WriteLine($"PostgreSQL's Asia/Tehran predates IANA's {string.Join(", ", lacking)}: the table follows the newer data there.");
         Assert.True(wrong.Count == 0, $"{wrong.Count} of {rows.Count} instants:\n" + string.Join("\n", wrong.Take(20)));
     }
 

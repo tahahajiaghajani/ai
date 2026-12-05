@@ -2,7 +2,8 @@
 // whole minutes, and the Jalali calendar of the 33-year arithmetic (web/src/lib/jalali.ts, core.g2j, Jalali.ToJalali).
 // Usage (Linux, with zdump): node tehran-cases.gen.cjs tehran-cases.json. Tehran's clock is fixed since 1401 (2022); run it
 // again only when a tzdata release corrects Tehran's history, and update the tables of Core/Persian/TehranClock.cs,
-// Migrations (core.tehran_offset) and web/src/lib/jalali.ts with it — the tests compare all three with this file.
+// Migrations (core.tehran_offset) and web/src/lib/jalali.ts with it — the tests compare all three with this file. Add the
+// correction to TehranCases.IanaCorrections (TehranTimeTests.cs) too: PostgreSQL's own data on Windows lags behind.
 const { execFileSync } = require("child_process");
 const fs = require("fs");
 
