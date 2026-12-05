@@ -19,7 +19,9 @@ namespace Raval.Core.Conditions;
 /// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays.
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
-/// "contains" on an array with a row (an object, or its JSON text — a grid's row) compares rows as JSON values.
+/// Arrays (tags, multi-selects, a grid's rows): contains/ncontains ask what they hold — a row (an object, or its JSON text: a
+/// grid's row) as a JSON value, as jsonb compares it. An array is no single value: eq, in, ordering and the date operators
+/// never hold for it (ne and nin always), except that an empty one equals a blank value.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -136,14 +138,15 @@ public static class ConditionEvaluator
                 return unit == mine.ToString()
                     || (Guid.TryParse(unit, out var g) && g.ToString() == unit && ctx.UnitPaths is { } paths && paths.TryGetValue(g, out var up) && up.Contains(mine));
             }
+            // an array (tags, a multi-select, a grid's rows) is no date, no single value and no end of a range
             case "withinLastDays":
-                return AsDate(left) is { } d1 && Num(right) is { } n1 && d1 >= ctx.NowUtc.AddDays(-(double)n1);
+                return left is not JsonArray && AsDate(left) is { } d1 && Num(right) is { } n1 && d1 >= ctx.NowUtc.AddDays(-(double)n1);
             case "olderThanDays":
-                return AsDate(left) is { } d2 && Num(right) is { } n2 && d2 < ctx.NowUtc.AddDays(-(double)n2);
-            case "in": return right is JsonArray ra && ra.Any(x => EqualsLoose(left, x));
-            case "nin": return right is not JsonArray rn || !rn.Any(x => EqualsLoose(left, x));
+                return left is not JsonArray && AsDate(left) is { } d2 && Num(right) is { } n2 && d2 < ctx.NowUtc.AddDays(-(double)n2);
+            case "in": return right is JsonArray ra && ra.Any(x => Equal(left, x));
+            case "nin": return right is not JsonArray rn || !rn.Any(x => Equal(left, x));
             case "between":
-                return !IsBlank(left) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
+                return Orderable(left, right) && right is JsonArray { Count: 2 } b && !IsBlank(b[0]) && !IsBlank(b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
             case "contains":
                 if (left is JsonArray la) return Holds(la, right);
                 return Norm(left).Contains(Norm(right), StringComparison.Ordinal);
@@ -152,13 +155,14 @@ public static class ConditionEvaluator
                 return !Norm(left).Contains(Norm(right), StringComparison.Ordinal);
             case "startsWith": return Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
             case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
-            case "eq": return EqualsLoose(left, right);
-            case "ne": return !EqualsLoose(left, right);
-            // ordering needs a value on both sides: a missing or empty value is neither smaller nor larger (as in SQL and the browser)
-            case "gt": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) > 0;
-            case "gte": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) >= 0;
-            case "lt": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) < 0;
-            case "lte": return !IsBlank(left) && !IsBlank(right) && Compare(left, right) <= 0;
+            case "eq": return Equal(left, right);
+            case "ne": return !Equal(left, right);
+            // ordering needs one value on each side: a missing or empty value, or an array, is neither smaller nor larger
+            // (as in SQL and the browser)
+            case "gt": return Orderable(left, right) && Compare(left, right) > 0;
+            case "gte": return Orderable(left, right) && Compare(left, right) >= 0;
+            case "lt": return Orderable(left, right) && Compare(left, right) < 0;
+            case "lte": return Orderable(left, right) && Compare(left, right) <= 0;
             default: return false;
         }
     }
@@ -221,21 +225,29 @@ public static class ConditionEvaluator
         return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
     }
 
+    /// <summary>eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value — it equals
+    /// none, only a blank one while it is empty (contains asks what it holds); anything else as <see cref="EqualsLoose"/>
+    /// has it. ConditionSql compiles these to constants for array columns (text[] = text would fail).</summary>
+    private static bool Equal(JsonNode? left, JsonNode? right) => left is not JsonArray { Count: > 0 } && EqualsLoose(left, right);
+
+    /// <summary>Ordering needs one value on each side: a missing or blank value, or an array, is neither smaller nor larger.</summary>
+    private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && left is not JsonArray;
+
     /// <summary>
-    /// Whether an array value holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element
-    /// is the same JSON value (<see cref="SameJson"/>): a grid's rows, which SQL reads as jsonb text ({"price": 1}) and
-    /// automation's runs as compact JSON ({"price":1}), match whatever the order of their cells, the spacing or the form of
-    /// their numbers (ConditionSql compares them as jsonb). Other values are held as <see cref="EqualsLoose"/> has it.
+    /// Whether an array holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element is the
+    /// same JSON value (<see cref="SameJson"/>): a grid's rows, which SQL reads as jsonb text ({"price": 1}) and automation's
+    /// runs as compact JSON ({"price":1}), match whatever the order of their cells, the spacing or the form of their numbers
+    /// (ConditionSql compares them as jsonb). Other values are held as <see cref="EqualsLoose"/> has it.
     /// </summary>
     private static bool Holds(JsonArray elements, JsonNode? value) =>
-        !IsBlank(value) && Row(value) is { } row
+        Row(value) is { } row
             ? elements.Any(x => Row(x) is { } r && SameJson(r, row))
             : elements.Any(x => EqualsLoose(x, value));
 
     /// <summary>
     /// A grid's row as conditions compare it: a JSON object, given as one or as its JSON text, with its names and texts
     /// normalised (<see cref="PersianText.Normalize"/> — SQL normalises the text, then reads it as jsonb); null when the value
-    /// is not one. A name given twice keeps its last value, as in jsonb.
+    /// is not one. An empty object is a row too. A name given twice keeps its last value, as in jsonb.
     /// </summary>
     public static JsonObject? Row(JsonNode? n)
     {
@@ -377,11 +389,15 @@ public sealed class ConditionSql
             _ => "core.fa_normalize(" + P(ConditionEvaluator.Str(v)) + ")",
         };
         var lhs = kind is FieldKind.Text ? $"core.fa_normalize({col})" : col;
+        // an array column (tags, a multi-select, a grid's rows) holds values but is no single value: it equals none (only a
+        // blank one while empty), orders against none and is no date, as ConditionEvaluator.Equal and Orderable have it
+        var isArray = kind is FieldKind.TextArray or FieldKind.UuidArray;
+        var emptyArray = $"coalesce(cardinality({col}), 0) = 0";
         // ordering as the evaluator does it: a blank value on either side never compares; text holding numbers compares
         // as numbers, other text by code points (collate "C" is the evaluator's ordinal order, whatever the database's collation)
         string Ordered(string cmp, JsonNode? v)
         {
-            if (ConditionEvaluator.IsBlank(v)) return "false";
+            if (ConditionEvaluator.IsBlank(v) || isArray) return "false";
             if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
             var present = $"coalesce({col}::text ~ '[^[:space:]]', false)";
             var text = $"(core.fa_normalize({col}) collate \"C\" {cmp} core.fa_normalize({P(ConditionEvaluator.Str(v))}) collate \"C\")";
@@ -416,39 +432,48 @@ public sealed class ConditionSql
                     ? $"{P(tu)}::uuid = any({col})"
                     : $"exists (select 1 from iam.org_units ou where ou.id::text = {col}::text and {P(tu)}::uuid = any(ou.path))";
             case "withinLastDays":
+                if (isArray) return "false";
                 return $"{col} >= {P(_ctx.NowUtc.AddDays(-(double)(ConditionEvaluator.Num(right) ?? 0)))}::timestamptz";
             case "olderThanDays":
+                if (isArray) return "false";
                 return $"{col} < {P(_ctx.NowUtc.AddDays(-(double)(ConditionEvaluator.Num(right) ?? 0)))}::timestamptz";
             case "in":
             case "nin":
             {
                 var items = right as JsonArray ?? [];
-                string list = kind switch
+                string expr;
+                if (isArray) expr = items.Any(ConditionEvaluator.IsBlank) ? emptyArray : "false";
+                else
                 {
-                    FieldKind.Number => P(items.Select(ConditionEvaluator.Num).Where(x => x is not null).Select(x => x!.Value).ToArray()) + "::numeric[]",
-                    FieldKind.Uuid => P(items.Select(x => Guid.TryParse(ConditionEvaluator.Str(x), out var g) ? g : Guid.Empty).ToArray()) + "::uuid[]",
-                    _ => P(items.Select(x => PersianText.Normalize(ConditionEvaluator.Str(x))).ToArray()) + "::text[]",
-                };
-                var expr = $"{lhs} = any({list})";
+                    string list = kind switch
+                    {
+                        FieldKind.Number => P(items.Select(ConditionEvaluator.Num).Where(x => x is not null).Select(x => x!.Value).ToArray()) + "::numeric[]",
+                        FieldKind.Uuid => P(items.Select(x => Guid.TryParse(ConditionEvaluator.Str(x), out var g) ? g : Guid.Empty).ToArray()) + "::uuid[]",
+                        _ => P(items.Select(x => PersianText.Normalize(ConditionEvaluator.Str(x))).ToArray()) + "::text[]",
+                    };
+                    expr = $"{lhs} = any({list})";
+                }
                 return op == "in" ? $"({expr})" : $"(({expr}) is not true)";
             }
             case "between":
             {
-                if (right is not JsonArray { Count: 2 } b || ConditionEvaluator.IsBlank(b[0]) || ConditionEvaluator.IsBlank(b[1])) return "false";
+                if (right is not JsonArray { Count: 2 } b || ConditionEvaluator.IsBlank(b[0]) || ConditionEvaluator.IsBlank(b[1]) || isArray) return "false";
                 return kind == FieldKind.Text ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
             }
             case "contains":
             case "ncontains":
             {
+                // a row (an object, or its JSON text — a grid's row) is compared as jsonb with the elements that are JSON,
+                // normalised as the evaluator normalises them (ConditionEvaluator.Row), so the order of the cells, the spacing
+                // and the form of numbers do not matter; elements that are no JSON hold no row
+                var row = ConditionEvaluator.Row(right);
+                string Held(string rows) => $"{P(row!.ToJsonString())}::jsonb = any({rows})";
                 string expr = kind switch
                 {
-                    // a row (an object or its JSON text) against elements that are JSON text — a grid's rows: compared as jsonb
-                    // after the normalisation the evaluator applies (ConditionEvaluator.Row), so the order of the cells, the
-                    // spacing and the form of numbers do not matter; elements that are no JSON hold no row
-                    FieldKind.TextArray when !ConditionEvaluator.IsBlank(right) && ConditionEvaluator.Row(right) is { } row =>
-                        $"{P(row.ToJsonString())}::jsonb = any(select case when pg_input_is_valid(e.n, 'jsonb') then e.n::jsonb end " +
-                        $"from (select core.fa_normalize(x) as n from unnest({col}) x) e)",
+                    FieldKind.TextArray when row is not null =>
+                        Held($"select case when pg_input_is_valid(e.n, 'jsonb') then e.n::jsonb end from (select core.fa_normalize(x) as n from unnest({col}) x) e"),
                     FieldKind.TextArray => $"core.fa_normalize({P(ConditionEvaluator.Str(right))}) = any(select core.fa_normalize(x) from unnest({col}) x)",
+                    FieldKind.UuidArray when row is not null => "false",
                     FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",
                     _ => $"strpos(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0",
                 };
@@ -460,9 +485,11 @@ public sealed class ConditionSql
                 return $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "eq":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
+                if (isArray) return "false";
                 return $"({lhs} = {Typed(right)})";
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
+                if (isArray) return "true";
                 return $"({lhs} is distinct from {Typed(right)})";
             case "gt": return Ordered(">", right);
             case "gte": return Ordered(">=", right);
