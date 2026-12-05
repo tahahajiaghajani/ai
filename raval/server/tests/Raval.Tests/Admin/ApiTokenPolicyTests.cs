@@ -1,6 +1,8 @@
 using System.Net;
+using Raval.Core.Data;
 using Raval.Core.Jobs;
 using Raval.Core.Security;
+using Raval.Core.Settings;
 using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
 
@@ -183,5 +185,49 @@ public class ApiTokenPolicyTests(AdminApp app) : IClassFixture<AdminApp>
         await Run();
         Assert.Equal(2, (await Notices()).Count);
         Assert.Null(await app.Db.Scalar<DateTime?>("select expiry_noticed_at from iam.api_tokens where id = @id::uuid", new { id = later.Str("id") }));
+    }
+
+    /// <summary>Every token expires within the cap — also one made while a token's lifetime had no cap, with a date years
+    /// ahead (0521 gave a lifetime only to the tokens without one). The upgrade brings it within the cap in force, from
+    /// now (its owner is told before it ends, as of any token); tokens within it, and ended ones, stay as they are.</summary>
+    [DbFact]
+    public async Task ATokenMadeBeforeTheCapWithADateYearsAheadIsBroughtWithinIt()
+    {
+        var ownerId = await app.User("tp_legacy");
+        async Task<(string Token, Guid Id)> Made(string name, string expires, string revoked = "null")
+        {
+            var (token, id) = ("rv_" + Tokens.New(), Guid.CreateVersion7());
+            await app.Db.Exec($"""
+                insert into iam.api_tokens (id, user_id, name, token_hash, scopes, expires_at, revoked_at, created_by, created_at)
+                values (@id, @ownerId, @name, @hash, array['workspaces'], {expires}, {revoked}, @ownerId, now() - interval '400 days')
+                """, new { id, ownerId, name, hash = Tokens.Sha256(token) });
+            return (token, id);
+        }
+        Task<double> DaysLeft(Guid id) => app.Db.Scalar<double>("select extract(epoch from expires_at - now()) / 86400 from iam.api_tokens where id = @id", new { id });
+        var upgrade = Migrator.Embedded().Single(m => m.Name == "0524_identity_api_token_cap.sql");
+
+        var far = await Made("ده‌ساله", "now() + interval '3650 days'");
+        var near = await Made("یک‌ماهه", "now() + interval '30 days'");
+        var ended = await Made("باطل‌شده", "now() + interval '3650 days'", "now() - interval '1 day'");
+        Assert.Equal(200, await app.TokenClient(far.Token).Status(HttpMethod.Get, "/api/workspaces"));
+        await app.Db.Exec(upgrade.Sql);
+        Assert.InRange(await DaysLeft(far.Id), 364.9, 365.1);
+        Assert.InRange(await DaysLeft(near.Id), 29.9, 30.1);
+        Assert.True(await DaysLeft(ended.Id) > 3600);
+        Assert.Equal(200, await app.TokenClient(far.Token).Status(HttpMethod.Get, "/api/workspaces"));
+
+        // a shorter cap in force is the cap; and run once more, nothing is left to change
+        var settings = app.Get<SettingsService>();
+        await settings.Update<IdentitySettings>(s => { s.ApiTokenMaxDays = 20; s.ApiTokenDefaultDays = 20; }, null);
+        try
+        {
+            await app.Db.Exec(upgrade.Sql);
+            Assert.InRange(await DaysLeft(far.Id), 19.9, 20.1);
+            Assert.InRange(await DaysLeft(near.Id), 19.9, 20.1);
+            await app.Db.Exec("update iam.api_tokens set expires_at = expires_at - interval '1 day' where id = @id", new { id = far.Id });
+            await app.Db.Exec(upgrade.Sql);
+            Assert.InRange(await DaysLeft(far.Id), 18.9, 19.1);
+        }
+        finally { await settings.Update<IdentitySettings>(s => { s.ApiTokenMaxDays = 365; s.ApiTokenDefaultDays = 90; }, null); }
     }
 }
