@@ -2,8 +2,10 @@ using System.Net;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Data;
 using Raval.Core.Jobs;
 using Raval.Modules.Analytics;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Reports;
@@ -84,44 +86,265 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         Assert.Equal(HttpStatusCode.OK, (await monitor.GetAsync($"/api/analytics/anomalies?processId={S.Process}&days=30")).StatusCode);
     }
 
+    /// <summary>The engine's clock (the SLA risk's "now") frozen at <paramref name="utc"/> until the result is disposed.</summary>
+    private IDisposable ClockAt(DateTime utc)
+    {
+        var clock = fx.App.Services.GetRequiredService<ProcessClock>();
+        var (frozen, offset) = (clock.Frozen, clock.Offset);
+        clock.Frozen = utc;
+        return new Restore(() => (clock.Frozen, clock.Offset) = (frozen, offset));
+    }
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
     [DbFact]
     public async Task SlaRiskForTheKartable()
     {
-        // working time is the whole week here: the seed places its tasks relative to now, so with office hours the history of
-        // the step reads as no working time at all at some hours of the week (night and weekend tasks), and the fresh task's
-        // risk depended on when the tests ran
-        var settings = fx.App.Services.GetRequiredService<Raval.Core.Settings.SettingsService>();
-        var calendar = await settings.Get<Raval.Core.Settings.CalendarSettings>();
-        await settings.Set(new Raval.Core.Settings.CalendarSettings { WorkDays = [0, 1, 2, 3, 4, 5, 6], WorkStart = "00:00", WorkEnd = "23:59" }, null);
+        // the office hours of the default calendar, the clock frozen at the working time the seed's cases hang off: the history
+        // of the step (half of it in office hours, half at night and on Thursday) is the same whenever the tests run
+        using var _ = ClockAt(S.ProcessNow);
+        // a fresh task next to the old overdue ones
+        var instance = S.Instances.First(i => i.Variant == "open").Id;
+        var fresh = Guid.CreateVersion7();
+        await fx.App.Database.Db.Exec("""
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+            values (@fresh, @instance, @p, 'review', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+            """, new { fresh, instance, p = S.Process, clerk = S.Clerk2, created = S.ProcessNow.AddMinutes(-10), due = S.ProcessNow.AddDays(10) });
+        var old = await fx.App.Database.Db.Scalar<Guid>("select id from bpm.tasks where status = 'open' and id <> @fresh order by created_at limit 1", new { fresh });
+
+        var clerk2 = await fx.App.Login("rpt_clerk2");
+        var risks = await clerk2.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old},{Guid.NewGuid()}");
+        Assert.Equal(2, risks.AsArray().Count);
+        Assert.Equal(fresh.ToString(), risks[0]!["taskId"]!.ToString()); // the caller's order
+        Assert.Equal("low", risks[0]!["level"]!.ToString());
+        Assert.Equal("ریسک کم", risks[0]!["levelLabel"]!.ToString());
+        Assert.Equal(1 / 6.0, risks[0]!["elapsedHours"]!.GetValue<double>(), 2); // ten working minutes
+        Assert.Equal("breached", risks[1]!["level"]!.ToString());
+        Assert.Null(risks[0]!["samples"]); // history size only for monitors
+
+        var monitor = await fx.App.Login("rpt_monitor");
+        var open = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
+        Assert.Equal("breached", open[0]!["level"]!.ToString());
+        var mine = open.AsArray().First(r => r!["taskId"]!.ToString() == fresh.ToString())!;
+        Assert.Equal(48, mine["samples"]!.GetValue<int>()); // every review of the seed's cases
+        Assert.Equal("step", mine["basis"]!.ToString());
+
+        var nobody = await fx.App.Login("rpt_nobody");
+        Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
+    }
+
+    /// <summary>
+    /// The engine's clock frozen at times of one week (Saturday 1405/09/07 … Friday 1405/09/13, office hours Saturday to
+    /// Wednesday 07:30–15:30), the seed's 48 review steps laid out behind each of them as the seed lays them behind its own
+    /// time, and a review opened ten minutes earlier with ten days to go: at low risk in office hours — the Saturday 10:05 of
+    /// the failures, when every past review fell on a Friday or a Monday evening and took no working time, so that none took
+    /// the ten working minutes it has had and the elapsed/budget rule decides — before and after them, on Thursday, Friday and
+    /// a holiday. A task whose working budget is spent while its due time is still ahead (due on Saturday morning on Wednesday
+    /// evening, due Thursday evening on Thursday) has not breached it, but is at risk: no past review was done outside office
+    /// hours at that working time. No answer reads a low risk with a probable finish after the due time.
+    /// </summary>
+    [DbFact]
+    public async Task SlaRiskAtEveryTimeOfTheWeek()
+    {
+        var db = fx.App.Database.Db;
+        var instance = S.Instances.First(i => i.Variant == "open").Id;
+        var monitor = await fx.Client("rpt_monitor");
+        var holiday = new DateOnly(2026, 11, 28); // Saturday 1405/09/07
+        (string When, DateTime At, bool Holiday, double Elapsed, string Basis)[] times =
+        [
+            ("Saturday 10:05, every past review on a Friday or a Monday evening", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), false, 1 / 6.0, "heuristic"),
+            ("Saturday 06:30, before office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 6, 30), false, 0, "step"),
+            ("Monday 16:00, after office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 9, 16, 0), false, 0, "step"),
+            ("Tuesday 13:00, the seed's own time", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 10, 13, 0), false, 1 / 6.0, "step"),
+            ("Wednesday 20:00, the evening before the weekend", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 11, 20, 0), false, 0, "step"),
+            ("Thursday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0), false, 0, "step"),
+            ("Friday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 13, 11, 0), false, 0, "step"),
+            ("Saturday 10:05 on a holiday", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), true, 0, "step"),
+        ];
+        var nodes = new List<string>();
+        var wrong = new List<string>();
+        void Agrees(string when, JsonNode r)
+        {
+            if (r["level"]!.ToString() == "low" && r["expectedFinish"]?.GetValue<DateTime>() is { } finish && finish > r["dueAt"]!.GetValue<DateTime>())
+                wrong.Add($"{when}: low risk, yet probably done after the due time: {r.ToJsonString()}");
+        }
         try
         {
-            // a fresh task next to the old overdue ones
-            var instance = S.Instances.First(i => i.Variant == "open").Id;
-            var fresh = Guid.CreateVersion7();
-            await fx.App.Database.Db.Exec("""
+            for (var i = 0; i < times.Length; i++)
+            {
+                var (when, at, isHoliday, elapsed, basis) = times[i];
+                var node = $"week-{i}";
+                nodes.Add(node);
+                if (isHoliday) await db.Exec("insert into core.holidays (day, title, kind) values (@holiday, 'تعطیل آزمایشی', 'official') on conflict (day) do nothing", new { holiday });
+                await db.Tx(async (c, tx) =>
+                {
+                    foreach (var (_, created, completed) in ReportSeed.CompletedSteps(at).Where(s => s.Node == "review"))
+                        await c.ExecuteAsync(tx.Cmd("""
+                            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, completed_at, completed_by, due_at, outcome)
+                            values (gen_random_uuid(), @instance, @p, @node, 'بررسی کارشناس', @clerk, 'completed', @created, @completed, @clerk, @due, 'approve')
+                            """, new { instance, p = S.Process, node, clerk = S.Clerk1, created, completed, due = created.AddHours(24) }));
+                });
+                var fresh = Guid.CreateVersion7();
+                await db.Exec("""
+                    insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                    values (@fresh, @instance, @p, @node, 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                    """, new { fresh, instance, p = S.Process, node, clerk = S.Clerk2, created = at.AddMinutes(-10), due = at.AddDays(10) });
+                try
+                {
+                    using var _ = ClockAt(at);
+                    var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={fresh}")).AsArray().Single()!;
+                    if (r["level"]!.ToString() != "low" || r["basis"]!.ToString() != basis || r["samples"]!.GetValue<int>() != 48
+                        || Math.Abs(r["elapsedHours"]!.GetValue<double>() - elapsed) > 0.01)
+                        wrong.Add($"{when}: {r.ToJsonString()}");
+                    Agrees(when, r);
+                }
+                finally
+                {
+                    if (isHoliday) await db.Exec("delete from core.holidays where day = @holiday and title = 'تعطیل آزمایشی'", new { holiday });
+                }
+            }
+
+            // Wednesday 20:00: opened at 14:00 and due at 07:00 on Saturday, its working time is spent at 15:30. The four
+            // rejected reviews of that history took exactly that working time too, but were done in office hours (09:00 on a
+            // Saturday): one like them would be done by now, so they are no comparison, and with no past review to go by the
+            // elapsed/budget rule reads a spent budget — high, with no probable finish (round 6 read them as done tonight: "low
+            // risk", and a probable finish at 07:30 on Saturday, after the due time)
+            var wednesday = times[4].At;
+            var spent = Guid.CreateVersion7();
+            await db.Exec("""
                 insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
-                values (@fresh, @instance, @p, 'review', 'بررسی کارشناس', @clerk, 'open', now() - interval '10 minutes', now() + interval '10 days')
-                """, new { fresh, instance, p = S.Process, clerk = S.Clerk2 });
-            var old = await fx.App.Database.Db.Scalar<Guid>("select id from bpm.tasks where status = 'open' and id <> @fresh order by created_at limit 1", new { fresh });
-
-            var clerk2 = await fx.App.Login("rpt_clerk2");
-            var risks = await clerk2.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old},{Guid.NewGuid()}");
-            Assert.Equal(2, risks.AsArray().Count);
-            Assert.Equal(fresh.ToString(), risks[0]!["taskId"]!.ToString()); // the caller's order
-            Assert.Equal("low", risks[0]!["level"]!.ToString());
-            Assert.Equal("ریسک کم", risks[0]!["levelLabel"]!.ToString());
-            Assert.Equal("breached", risks[1]!["level"]!.ToString());
-            Assert.Null(risks[0]!["samples"]); // history size only for monitors
-
-            var monitor = await fx.App.Login("rpt_monitor");
-            var open = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
-            Assert.Equal("breached", open[0]!["level"]!.ToString());
-            Assert.NotNull(open.AsArray().First(r => r!["taskId"]!.ToString() == fresh.ToString())!["samples"]);
-
-            var nobody = await fx.App.Login("rpt_nobody");
-            Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
+                values (@spent, @instance, @p, 'week-4', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { spent, instance, p = S.Process, clerk = S.Clerk2, created = wednesday.AddHours(-6), due = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 14, 7, 0) });
+            using (ClockAt(wednesday))
+            {
+                var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={spent}")).AsArray().Single()!;
+                if (r["level"]!.ToString() != "high" || r["basis"]!.ToString() != "heuristic" || r["elapsedHours"]!.GetValue<double>() != 1.5
+                    || r["budgetHours"]!.GetValue<double>() != 1.5 || r["expectedFinish"] is not null)
+                    wrong.Add($"Wednesday 20:00, due Saturday 07:00: {r.ToJsonString()}");
+                Agrees("Wednesday 20:00, due Saturday 07:00", r);
+            }
+            // Thursday 11:00: opened at 10:50 and due at 18:00 the same day, no working time at all before it; half of the past
+            // reviews needed working time it will not get
+            var thursday = times[5].At;
+            var none = Guid.CreateVersion7();
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@none, @instance, @p, 'week-5', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { none, instance, p = S.Process, clerk = S.Clerk2, created = thursday.AddMinutes(-10), due = thursday.AddHours(7) });
+            using (ClockAt(thursday))
+            {
+                var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={none}")).AsArray().Single()!;
+                if (r["level"]!.ToString() != "medium" || r["elapsedHours"]!.GetValue<double>() != 0 || r["budgetHours"]!.GetValue<double>() != 0)
+                    wrong.Add($"Thursday 11:00, due Thursday 18:00: {r.ToJsonString()}");
+                Agrees("Thursday 11:00, due Thursday 18:00", r);
+            }
+            Assert.True(wrong.Count == 0, string.Join("\n", wrong));
         }
-        finally { await settings.Set(calendar, null); }
+        finally
+        {
+            await db.Exec("delete from bpm.tasks where process_id = @p and node_id = any(@nodes)", new { p = S.Process, nodes = nodes.ToArray() });
+        }
+    }
+
+    /// <summary>
+    /// A step always done on Thursday mornings, outside office hours, within an hour of being opened: on Thursday at 11:00 a
+    /// review opened at 10:50 and due at 18:00 has no working time to its due time, yet is at low risk, and it is probably done
+    /// at 11:50 — an hour after it was opened, as the past ones were — not when office hours resume on Saturday, after its due
+    /// time (round 6 read "low risk" with a probable finish at 07:30 on Saturday). Due at 11:30, the same review is late.
+    /// </summary>
+    [DbFact]
+    public async Task AStepDoneOutsideOfficeHoursIsExpectedWhenSuchStepsAreDone()
+    {
+        var db = fx.App.Database.Db;
+        var instance = S.Instances.First(i => i.Variant == "open").Id;
+        var thursday = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0);
+        await db.Tx(async (c, tx) =>
+        {
+            for (var w = 1; w <= 10; w++)
+            {
+                var created = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 9, 0).AddDays(-7 * w);
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, completed_at, completed_by, due_at, outcome)
+                    values (gen_random_uuid(), @instance, @p, 'thursday', 'بررسی کارشناس', @clerk, 'completed', @created, @completed, @clerk, @due, 'approve')
+                    """, new { instance, p = S.Process, clerk = S.Clerk1, created, completed = created.AddHours(1), due = created.AddHours(9) }));
+            }
+        });
+        var (evening, soon) = (Guid.CreateVersion7(), Guid.CreateVersion7());
+        foreach (var (id, due) in new[] { (evening, thursday.AddHours(7)), (soon, thursday.AddMinutes(30)) })
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@id, @instance, @p, 'thursday', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { id, instance, p = S.Process, clerk = S.Clerk2, created = thursday.AddMinutes(-10), due });
+        try
+        {
+            var monitor = await fx.Client("rpt_monitor");
+            JsonArray risks;
+            using (ClockAt(thursday))
+                risks = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={evening},{soon}")).AsArray();
+            var (r, s) = (risks[0]!, risks[1]!);
+            Assert.Equal(("low", "step", 10), (r["level"]!.ToString(), r["basis"]!.ToString(), r["samples"]!.GetValue<int>()));
+            Assert.Equal((0.0, 0.0, 0.0), (r["elapsedHours"]!.GetValue<double>(), r["budgetHours"]!.GetValue<double>(), r["expectedRemainingHours"]!.GetValue<double>()));
+            Assert.Equal(thursday.AddMinutes(50), r["expectedFinish"]!.GetValue<DateTime>());
+            Assert.True(r["expectedFinish"]!.GetValue<DateTime>() <= r["dueAt"]!.GetValue<DateTime>());
+
+            Assert.Equal("high", s["level"]!.ToString());
+            Assert.Equal(thursday.AddMinutes(50), s["expectedFinish"]!.GetValue<DateTime>());
+        }
+        finally
+        {
+            await db.Exec("delete from bpm.tasks where process_id = @p and node_id = 'thursday'", new { p = S.Process });
+        }
+    }
+
+    /// <summary>
+    /// A process with no history yet (the elapsed/budget rule): on Thursday at 11:00, two reviews opened at 10:50, one due at
+    /// 07:29 on Saturday (no working time before it) and one at 07:31 (one working minute), read the same level — round 6
+    /// read the first "high" (a spent budget) and the second "low" (none of its one minute spent).
+    /// </summary>
+    [DbFact]
+    public async Task DueTimesAMinuteEitherSideOfOfficeHoursReadTheSameWithoutHistory()
+    {
+        var db = fx.App.Database.Db;
+        var (process, version, instance) = (Guid.CreateVersion7(), Guid.CreateVersion7(), Guid.CreateVersion7());
+        var securables = fx.App.Services.GetRequiredService<Raval.Core.Access.Securables>();
+        await db.Tx(async (c, tx) =>
+        {
+            var sec = await securables.Create(tx, "process", S.WorkspaceSec, "بدون سابقه", S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.processes (id, workspace_id, securable_id, key, name, status, current_version) values (@process, @ws, @sec, 'no-history', 'بدون سابقه', 'published', 1)
+                """, new { process, ws = S.Workspace, sec }));
+            await c.ExecuteAsync(tx.Cmd("insert into bpm.process_versions (id, process_id, version, bpmn_xml, model) values (@version, @process, 1, '<definitions/>', @model)",
+                new { version, process, model = new Jsonb(ReportSeed.Model) }));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.instances (id, process_id, version_id, number, title, status, initiator_id, started_at) values (@instance, @process, @version, 'NH-1', 'بدون سابقه', 'active', @who, now() - interval '30 days')
+                """, new { instance, process, version, who = S.Submitter }));
+        });
+        fx.App.Services.GetRequiredService<Raval.Core.Access.AccessService>().InvalidateSecurables();
+        var thursday = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0);
+        var (none, minute) = (Guid.CreateVersion7(), Guid.CreateVersion7());
+        foreach (var (id, due) in new[] { (none, Raval.Core.Persian.Jalali.ToUtc(1405, 9, 14, 7, 29)), (minute, Raval.Core.Persian.Jalali.ToUtc(1405, 9, 14, 7, 31)) })
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@id, @instance, @process, 'review', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { id, instance, process, clerk = S.Clerk2, created = thursday.AddMinutes(-10), due });
+        try
+        {
+            var analyst = await fx.Client("rpt_analyst");
+            JsonArray risks;
+            using (ClockAt(thursday))
+                risks = (await analyst.GetJson($"/api/analytics/sla-risk?taskIds={none},{minute}")).AsArray();
+            Assert.Equal(2, risks.Count);
+            Assert.All(risks, r => Assert.Equal(("high", "heuristic", 0), (r!["level"]!.ToString(), r["basis"]!.ToString(), r["samples"]!.GetValue<int>())));
+            Assert.Equal((0.0, 0.02), (risks[0]!["budgetHours"]!.GetValue<double>(), risks[1]!["budgetHours"]!.GetValue<double>()));
+        }
+        finally
+        {
+            // no open work and no process left for the daily insights of the class's other tests
+            await db.Exec("delete from bpm.tasks where process_id = @process; update bpm.processes set deleted_at = now() where id = @process", new { process });
+        }
     }
 
     [DbFact]

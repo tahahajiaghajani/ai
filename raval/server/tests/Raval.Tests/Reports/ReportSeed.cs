@@ -29,7 +29,64 @@ public sealed class ReportSeed
     public Guid Workspace, WorkspaceSec;
     public Guid Form, FormSec;
     public Guid Process, ProcessSec, Version;
+    /// <summary>When the seed ran: the form records hang off it.</summary>
     public DateTime Now;
+    /// <summary>
+    /// The instant the process cases hang off: the last <see cref="WorkingTimeOfTheWeek"/> before the seed ran that is no
+    /// holiday. Their steps then fall on the same weekdays and hours whenever the tests run, so their working time (office
+    /// hours, weekends) is the same; tests that read it freeze the engine's clock (ProcessClock) here.
+    /// </summary>
+    public DateTime ProcessNow;
+    /// <summary>Tuesday 13:00 Tehran time: in office hours, and the reviews of half the cases fall in office hours a day before.</summary>
+    public static readonly (DayOfWeek Day, TimeSpan Time) WorkingTimeOfTheWeek = (DayOfWeek.Tuesday, new TimeSpan(13, 0, 0));
+
+    /// <summary>The last <see cref="WorkingTimeOfTheWeek"/> (Tehran time) at or before <paramref name="utc"/> on a day that is
+    /// not one of <paramref name="holidays"/>.</summary>
+    public static DateTime LastWorkingTimeOfTheWeek(DateTime utc, IReadOnlySet<DateOnly>? holidays = null)
+    {
+        var local = Jalali.ToTehran(utc);
+        var at = local.Date + WorkingTimeOfTheWeek.Time;
+        while (at.DayOfWeek != WorkingTimeOfTheWeek.Day || at > local || holidays?.Contains(DateOnly.FromDateTime(at)) == true) at = at.AddDays(-1);
+        return Jalali.FromTehran(at);
+    }
+
+    /// <summary>The variant of the k-th case (k = 0 … 47).</summary>
+    public static string VariantOf(int k) => (k % 6) switch
+    {
+        0 or 1 or 2 => "approve",
+        3 => k % 12 == 9 ? "deviate" : "reject",
+        4 => "rework",
+        _ => "open",
+    };
+
+    /// <summary>The user steps of a variant: node, who performs it (1 = Clerk1, 2 = Clerk2, 3 = Manager) and hours; an hour of
+    /// waiting goes before each.</summary>
+    public static (string Node, int Actor, double Hours)[] StepsOf(string variant) => variant switch
+    {
+        "approve" => [("review", 1, 4.0), ("approve", 3, 20.0)],
+        "reject" => [("review", 2, 6.0), ("reject", 3, 2.0)],
+        "rework" => [("review", 1, 3.0), ("approve", 3, 10.0), ("review", 1, 2.0), ("approve", 3, 5.0)],
+        "deviate" => [("review", 2, 5.0)],
+        _ => [],
+    };
+
+    /// <summary>When the k-th case started, the cases hanging off <paramref name="now"/>: 84 hours apart.</summary>
+    public static DateTime StartOf(DateTime now, int k) => now.AddHours(-(k * 84 + 30));
+
+    /// <summary>The completed user steps of the 48 cases had they hung off <paramref name="now"/> (node, created, completed).</summary>
+    public static IEnumerable<(string Node, DateTime Created, DateTime Completed)> CompletedSteps(DateTime now)
+    {
+        for (var k = 0; k < 48; k++)
+        {
+            var t = StartOf(now, k);
+            foreach (var (node, _, hours) in StepsOf(VariantOf(k)))
+            {
+                t = t.AddHours(1);
+                yield return (node, t, t.AddHours(hours));
+                t = t.AddHours(hours);
+            }
+        }
+    }
     public readonly List<SeedRecord> Records = [];
     public readonly List<SeedInstance> Instances = [];
     public const string FormKey = "loan";
@@ -71,6 +128,8 @@ public sealed class ReportSeed
         var s = new ReportSeed { App = app };
         var db = app.Database.Db;
         s.Now = DateTime.UtcNow;
+        var holidays = (await db.Query<DateTime>("select day::timestamp from core.holidays")).Select(DateOnly.FromDateTime).ToHashSet();
+        s.ProcessNow = LastWorkingTimeOfTheWeek(s.Now, holidays);
         s.UnitTehran = Guid.CreateVersion7();
         s.UnitIsfahan = Guid.CreateVersion7();
         await db.Exec("""
@@ -220,22 +279,9 @@ public sealed class ReportSeed
             for (var k = 0; k < 48; k++)
             {
                 var id = Guid.CreateVersion7();
-                var start = Now.AddHours(-(k * 84 + 30));
-                var variant = (k % 6) switch
-                {
-                    0 or 1 or 2 => "approve",
-                    3 => k % 12 == 9 ? "deviate" : "reject",
-                    4 => "rework",
-                    _ => "open",
-                };
-                var steps = variant switch
-                {
-                    "approve" => new[] { ("review", Clerk1, 4.0), ("approve", Manager, 20.0) },
-                    "reject" => [("review", Clerk2, 6.0), ("reject", Manager, 2.0)],
-                    "rework" => [("review", Clerk1, 3.0), ("approve", Manager, 10.0), ("review", Clerk1, 2.0), ("approve", Manager, 5.0)],
-                    "deviate" => [("review", Clerk2, 5.0)],
-                    _ => [],
-                };
+                var start = StartOf(ProcessNow, k);
+                var variant = VariantOf(k);
+                var steps = StepsOf(variant).Select(x => (x.Node, x.Actor switch { 1 => Clerk1, 2 => Clerk2, _ => Manager }, x.Hours)).ToArray();
                 var initiator = k % 4 == 0 ? Submitter : Clerk1;
                 var status = variant == "open" ? "active" : "completed";
                 var t = start;

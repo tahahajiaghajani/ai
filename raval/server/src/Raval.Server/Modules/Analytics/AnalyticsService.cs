@@ -6,6 +6,7 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Settings;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Reports;
 
 namespace Raval.Modules.Analytics;
@@ -27,9 +28,10 @@ public sealed record TaskRisk(Guid TaskId, string Level, string LevelLabel, doub
 /// <summary>
 /// Analytics on the engine's real data, always under the person's process row security: event log and mining,
 /// daily/monthly series and forecasts, SLA-breach risk of open tasks (empirical working-time distribution of the
-/// same step), workload and assignment suggestions, robust anomalies of daily metrics.
+/// same step), workload and assignment suggestions, robust anomalies of daily metrics. The SLA risk reads "now" from
+/// the engine's clock (<see cref="ProcessClock"/>), as the engine decides breaches.
 /// </summary>
-public sealed class AnalyticsService(Db db, SettingsService settings)
+public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClock clock)
 {
     public static Task<Scope> Scope(ScopeContext sc, CancellationToken ct) => sc.Memo("process-scope", () => SystemDatasets.ProcessScope(sc, ct));
 
@@ -217,54 +219,106 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     };
 
     /// <summary>
-    /// P(task ends after its due time | still open now) from the working-time durations of completed tasks of the same
-    /// process step (falling back to the whole process, then to elapsed/budget), and the expected remaining time.
+    /// P(task ends after its due time | still open now) from how long the completed tasks of the same process step took
+    /// (falling back to the whole process, then to elapsed/budget), and how long it will probably have taken when done.
+    /// <para>
+    /// Durations are working time, and the working clock stands still outside office hours, on the weekend and on
+    /// holidays: a task opened then has had no working time yet, and a step done entirely then took none. So a duration is
+    /// a <see cref="WorkSpan"/>, the working time and how long the clock had stood still when the step was done, and it
+    /// reads the same way for the risk and for the finish. The steps the task is compared with are those that took at least
+    /// as long as it has so far: more working time, or as much and done no sooner in the stretch the clock stands still in
+    /// than now is (at zero working time, the ones done outside office hours that long or longer after being opened; one of
+    /// the same working time done in office hours would be done by now). A step is late when it took longer than the task's
+    /// budget (<see cref="BusinessCalendar.Budget"/>): more working time, or — due before office hours resume — as much, but
+    /// done later in that stretch than the due time. Their late share is read with one pseudo-step late with probability
+    /// one half (a symmetric prior), so a few steps read neither as surely late nor as surely in time, and the risk lies
+    /// between their late share and one half: a share at a level's edge keeps its level or leans to "medium". When no step
+    /// took as long as the task has, the history tells nothing of what is left and the elapsed/budget rule
+    /// (<see cref="Heuristic"/>) decides, as with too little history. The answer depends on the time behind the task, not
+    /// on the hour of the week it is asked at.
+    /// </para>
+    /// The expected span is the median of the compared steps' spans: <see cref="BusinessCalendar.At"/> turns it into the
+    /// probable finish, which is after the due time only when the median step is late — when at least half the steps the
+    /// task is compared with are late, so the risk is at least one half. A task whose span is longer than its budget is
+    /// overdue.
     /// </summary>
-    public static (double? Risk, double? ExpectedRemaining, string Basis) EstimateRisk(IReadOnlyList<double> history, double elapsed, double? budget, int minSamples = 8)
+    public static (double? Risk, WorkSpan? Expected, string Basis) EstimateRisk(IReadOnlyList<WorkSpan> history, WorkSpan elapsed, WorkSpan? budget, int minSamples = 8)
     {
-        if (budget is not null && elapsed >= budget) return (1, null, "overdue");
+        if (budget is { } limit && elapsed.CompareTo(limit) > 0) return (1, null, "overdue");
         if (history.Count >= minSamples)
         {
-            var longer = history.Where(x => x > elapsed).ToList();
-            var expected = longer.Count == 0 ? (double?)null : Stats.Median(longer.Select(x => x - elapsed).ToList());
-            if (budget is null) return (null, expected, "history");
-            var risk = (history.Count(x => x > budget.Value) + 0.5) / (longer.Count + 1.0);
-            return (Math.Clamp(risk, 0, 1), expected, "history");
+            var atRisk = history.Where(x => x.CompareTo(elapsed) >= 0).Order().ToList();
+            var expected = Median(atRisk);
+            if (budget is not { } b) return (null, expected, "history");
+            if (atRisk.Count > 0) return ((atRisk.Count(x => x.CompareTo(b) > 0) + 0.5) / (atRisk.Count + 1.0), expected, "history");
         }
-        if (budget is null or <= 0) return (null, null, "none");
-        var ratio = elapsed / budget.Value;
-        return (Math.Round(1 / (1 + Math.Exp(-8 * (ratio - 0.8))), 4), null, "heuristic");
+        if (budget is not { } rule) return (null, null, "none");
+        return (Heuristic(elapsed.Hours, rule.Hours), null, "heuristic");
     }
+
+    /// <summary>The estimate in working hours alone, as in office hours, where the clock never stands still; the expected
+    /// remaining working hours instead of the expected span.</summary>
+    public static (double? Risk, double? ExpectedRemaining, string Basis) EstimateRisk(IReadOnlyList<double> history, double elapsed, double? budget, int minSamples = 8)
+    {
+        var now = WorkSpan.FromHours(elapsed);
+        var (risk, expected, basis) = EstimateRisk(history.Select(x => WorkSpan.FromHours(x)).ToList(), now, budget is { } b ? WorkSpan.FromHours(b) : null, minSamples);
+        return (risk, expected is { } x ? (x.Working - now.Working).TotalHours : null, basis);
+    }
+
+    /// <summary>The middle of sorted spans; of an even count, the middle two's: halfway between their working times when they
+    /// differ (the clock runs in between), halfway between the times they stood still when not.</summary>
+    private static WorkSpan? Median(List<WorkSpan> sorted)
+    {
+        if (sorted.Count == 0) return null;
+        var hi = sorted[sorted.Count / 2];
+        if (sorted.Count % 2 == 1) return hi;
+        var lo = sorted[sorted.Count / 2 - 1];
+        static TimeSpan Mid(TimeSpan a, TimeSpan b) => a + TimeSpan.FromTicks((b.Ticks - a.Ticks) / 2);
+        return lo.Working == hi.Working ? new WorkSpan(lo.Working, Mid(lo.Still, hi.Still)) : new WorkSpan(Mid(lo.Working, hi.Working), TimeSpan.Zero);
+    }
+
+    /// <summary>
+    /// The elapsed/budget rule, for a task with no past steps to go by (too little history, or none that took as long as it
+    /// has so far): low until about 80% of the working budget is spent.
+    /// One working hour is added to both, so a short budget reads by how little working time is left of it, not only by its
+    /// share: ten working minutes to the due time are high risk though none of them has passed, as no working time at all is
+    /// (due before office hours resume), and the rule runs on from no budget to a long one without a step. A spent budget
+    /// reads the same whatever its length; long budgets read by their share.
+    /// </summary>
+    public static double Heuristic(double elapsed, double budget) =>
+        Math.Round(1 / (1 + Math.Exp(-8 * ((elapsed + 1) / (Math.Max(0, budget) + 1) - 0.8))), 4);
 
     public static string Level(double? risk, string basis) => basis == "overdue" ? "breached" : risk switch
     {
         null => "none", < 0.3 => "low", < 0.6 => "medium", _ => "high",
     };
 
-    private async Task<List<TaskRisk>> Risks(ScopeContext sc, List<OpenTask> tasks, CancellationToken ct)
+    /// <param name="now">the engine's clock (<see cref="ProcessClock"/>), read once for the whole answer</param>
+    private async Task<List<TaskRisk>> Risks(ScopeContext sc, List<OpenTask> tasks, DateTime now, CancellationToken ct)
     {
-        var cal = await BusinessCalendar.Load(settings, db, ct);
-        var now = DateTime.UtcNow;
-        var cache = new Dictionary<(Guid, string?), List<double>>();
-        async Task<List<double>> History(Guid process, string? node)
+        var cal = await BusinessCalendar.Load(settings, db, now, ct);
+        var since = now.AddDays(-365);
+        var cache = new Dictionary<(Guid, string?), List<WorkSpan>>();
+        async Task<List<WorkSpan>> History(Guid process, string? node)
         {
             if (cache.TryGetValue((process, node), out var h)) return h;
             var rows = await db.Query<(DateTime CreatedAt, DateTime CompletedAt)>("""
                 select created_at, completed_at from bpm.tasks
                 where process_id = @process and (@node::text is null or node_id = @node) and status = 'completed' and completed_at is not null
-                  and completed_at > now() - interval '365 days'
+                  and completed_at > @since
                 order by completed_at desc limit 500
-                """, new { process, node }, ct);
-            h = rows.Select(r => cal.WorkingMinutes(r.CreatedAt, r.CompletedAt) / 60).ToList();
+                """, new { process, node, since }, ct);
+            h = rows.Select(r => cal.Span(r.CreatedAt, r.CompletedAt)).ToList();
             cache[(process, node)] = h;
             return h;
         }
         var result = new List<TaskRisk>();
         foreach (var t in tasks)
         {
-            var elapsed = cal.WorkingMinutes(t.CreatedAt, now) / 60;
-            double? budget = t.DueAt is { } due ? cal.WorkingMinutes(t.CreatedAt, due) / 60 : null;
-            if (t.DueAt is { } d && now > d) budget = Math.Min(budget ?? elapsed, elapsed);
+            var elapsed = cal.Span(t.CreatedAt, now);
+            WorkSpan? budget = t.DueAt is { } due ? cal.Budget(t.CreatedAt, due) : null;
+            // past its due time on the calendar: breached, though no working time may have passed since (due on Thursday)
+            var pastDue = t.DueAt is { } d && now > d;
             var history = await History(t.ProcessId, t.NodeId);
             var basis = "step";
             if (history.Count < 8)
@@ -272,13 +326,13 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
                 var all = await History(t.ProcessId, null);
                 if (all.Count >= 8) { history = all; basis = "process"; }
             }
-            var (risk, remaining, how) = EstimateRisk(history, elapsed, budget);
+            var (risk, expected, how) = pastDue ? (1, null, "overdue") : EstimateRisk(history, elapsed, budget);
             if (how is not "history") basis = how;
-            var level = t.DueAt is { } dd && now > dd ? "breached" : Level(risk, how);
+            var level = Level(risk, how);
             var monitor = sc.IsSystem || (await sc.Rows(t.ProcessSecurable, Perm.MonitorInstances, ct)).Allowed;
-            result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed, 2),
-                budget is null ? null : Math.Round(budget.Value, 2), remaining is null ? null : Math.Round(remaining.Value, 2),
-                remaining is null ? null : cal.AddWorkingMinutes(now, remaining.Value * 60), t.DueAt, basis, monitor ? history.Count : null,
+            result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed.Hours, 2),
+                budget is null ? null : Math.Round(budget.Value.Hours, 2), expected is null ? null : Math.Round((expected.Value.Working - elapsed.Working).TotalHours, 2),
+                expected is null ? null : cal.At(now, elapsed, expected.Value), t.DueAt, basis, monitor ? history.Count : null,
                 t.ProcessName, t.Name, t.AssigneeId));
         }
         return result;
@@ -307,19 +361,21 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     /// </summary>
     public async Task<(int Open, int Breached, int High)> RiskCounts(ScopeContext sc, Guid processId, CancellationToken ct)
     {
+        var now = clock.UtcNow;
         var scope = await Scope(sc, ct);
         var ps = new SqlParams("rc");
         ps.Merge(scope.Args);
         var pid = ps.Add(processId);
+        var at = ps.Add(now);
         // a statement of its own: no connection is held while the tasks and their risks are read below (each takes one)
         var (open, breached) = await db.One<(long Open, long Breached)>($"""
-            select count(*), count(*) filter (where t.due_at < now())
+            select count(*), count(*) filter (where t.due_at < {at})
             from bpm.tasks t join bpm.instances i on i.id = t.instance_id
             where t.status = 'open' and t.process_id = {pid} and ({scope.Predicate})
             """, ps.ToDapper(), ct);
         // only tasks whose due time is still ahead can be at high risk (Level: past due is "breached", no due time "none")
-        var ahead = await VisibleTasks(sc, "t.process_id = @rcProcess and t.due_at >= now()", new { rcProcess = processId }, null, ct);
-        var high = (await Risks(sc, ahead, ct)).Count(r => r.Level == "high");
+        var ahead = await VisibleTasks(sc, "t.process_id = @rcProcess and t.due_at >= @rcNow", new { rcProcess = processId, rcNow = now }, null, ct);
+        var high = (await Risks(sc, ahead, now, ct)).Count(r => r.Level == "high");
         return ((int)open, (int)breached, high);
     }
 
@@ -328,7 +384,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     {
         if (taskIds.Count == 0) return [];
         var tasks = await VisibleTasks(sc, "t.id = any(@ids)", new { ids = taskIds.Distinct().Take(500).ToArray() }, 500, ct);
-        var risks = await Risks(sc, tasks, ct);
+        var risks = await Risks(sc, tasks, clock.UtcNow, ct);
         var order = taskIds.Select((id, i) => (id, i)).GroupBy(x => x.id).ToDictionary(g => g.Key, g => g.First().i);
         return risks.OrderBy(r => order.GetValueOrDefault(r.TaskId, int.MaxValue)).ToList();
     }
@@ -337,7 +393,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     public async Task<List<TaskRisk>> OpenRisks(ScopeContext sc, Guid? processId, int limit, CancellationToken ct)
     {
         var tasks = await VisibleTasks(sc, "(@pid::uuid is null or t.process_id = @pid)", new { pid = processId }, 2000, ct);
-        var risks = await Risks(sc, tasks, ct);
+        var risks = await Risks(sc, tasks, clock.UtcNow, ct);
         return risks.OrderByDescending(r => r.Level == "breached").ThenByDescending(r => r.Risk ?? -1).Take(Math.Clamp(limit, 1, 500)).ToList();
     }
 

@@ -127,6 +127,63 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.All(expectedDay, kv => Assert.Equal(kv.Value, ByKey(day).GetValueOrDefault(kv.Key)));
     }
 
+    /// <summary>
+    /// Until June 1935 (1314) Tehran's clock is its mean time, +03:25:44, which the calendar, formatJalali and the server's
+    /// .NET clock read as +03:26 (core.tehran_time, the day, month, quarter and year buckets). The hour, weekday and week
+    /// buckets read the same clock: an instant within those 16 seconds of a full hour or of Saturday's midnight falls in the
+    /// hour, on the day and in the week the records list shows it in — a date-only value stays on its own day.
+    /// </summary>
+    [DbFact]
+    public async Task HourWeekdayAndWeekBucketsReadTheCalendarsClock()
+    {
+        var db = fx.App.Database.Db;
+        static DateTime U(int y, int mo, int d, int h, int mi, int s) => new(y, mo, d, h, mi, s, DateTimeKind.Utc);
+        var saturday = U(1930, 6, 13, 20, 34, 10);
+        Assert.Equal(new DateTime(1930, 6, 14, 0, 0, 10), Jalali.ToTehran(saturday)); // PostgreSQL's own: Friday 23:59:54
+        var wrong = new List<string>();
+        foreach (var at in new[]
+        {
+            saturday, U(1930, 6, 13, 20, 33, 59), U(1930, 6, 15, 21, 34, 5), U(1930, 6, 15, 21, 33, 50),
+            U(2021, 6, 16, 19, 29, 59), U(2021, 6, 16, 19, 30, 0), U(2025, 12, 5, 20, 29, 59), U(2025, 12, 5, 20, 30, 0),
+        })
+        {
+            var sql = await db.One<(int Hour, int Weekday, string Week, string Day)>(
+                "select rpt.hour(@at), rpt.weekday(@at), rpt.jalali_week(@at), core.jalali_date(@at)", new { at });
+            var local = Jalali.ToTehran(at);
+            var calendar = (local.Hour, Periods.WeekdayIndex(local), Buckets.KeyOf("week", at), Buckets.KeyOf("day", at));
+            if (sql != calendar) wrong.Add($"{at:O}: SQL {sql}, the calendar {calendar}");
+        }
+
+        // a report over a record registered at that instant, its request date the same Saturday (a date-only value)
+        var record = S.Records[0];
+        var (createdAt, requestDate) = await db.One<(DateTime, string?)>("select created_at, data->>'requestDate' from forms.records where id = @id", new { id = record.Id });
+        await db.Exec("update forms.records set created_at = @saturday, data = jsonb_set(data, '{requestDate}', '\"1930-06-14\"') where id = @id", new { saturday, id = record.Id });
+        try
+        {
+            async Task<string> Bucket(string field, string bucket)
+            {
+                var spec = ReportsFixture.Spec(ReportSeed.Dataset, field, bucket: bucket);
+                spec.Filters = JsonNode.Parse("""{"field":"number","op":"eq","value":"L-0000"}""");
+                return string.Join(",", (await fx.Run(S.Admin, spec)).Rows.Where(x => N(x["m0"]) > 0).Select(x => x["d0"]!.ToString()));
+            }
+            foreach (var (field, bucket, expected) in new[]
+            {
+                ("createdAt", "hour", "0"), ("createdAt", "weekday", "0"), ("createdAt", "week", "1309-03-24"), ("createdAt", "day", "1309-03-24"),
+                ("requestDate", "weekday", "0"), ("requestDate", "week", "1309-03-24"), ("requestDate", "day", "1309-03-24"),
+            })
+                if (await Bucket(field, bucket) is var got && got != expected) wrong.Add($"report of {field} by {bucket}: {got}, the calendar {expected}");
+        }
+        finally
+        {
+            await db.Exec("""
+                update forms.records set created_at = @createdAt,
+                  data = case when @requestDate::text is null then data - 'requestDate' else jsonb_set(data, '{requestDate}', to_jsonb(@requestDate::text)) end
+                where id = @id
+                """, new { createdAt, requestDate, id = record.Id });
+        }
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong));
+    }
+
     [DbFact]
     public async Task RowSecurityTrimsEveryNumber()
     {

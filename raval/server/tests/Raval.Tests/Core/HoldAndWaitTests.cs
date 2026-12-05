@@ -29,7 +29,7 @@ public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
         await using var tiny = Tiny();
         var settings = new SettingsService(tiny, new ServiceCollection().BuildServiceProvider());
         var access = new AccessService(tiny, settings, NullLogger<AccessService>.Instance);
-        var analytics = new AnalyticsService(tiny, settings);
+        var analytics = new AnalyticsService(tiny, settings, new Raval.Modules.Bpm.Engine.ProcessClock());
         var sc = new ScopeContext(UserContext.System(), access, tiny);
         var watch = Stopwatch.StartNew();
         var e = await Record.ExceptionAsync(() => analytics.RiskCounts(sc, Guid.NewGuid(), CancellationToken.None));
