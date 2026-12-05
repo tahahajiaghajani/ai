@@ -108,9 +108,48 @@ export function fromTehran(wall: number): number {
   return wall - tehranOffset(wall - tehranOffset(wall) * 60_000) * 60_000;
 }
 
-/** The Tehran day (yyyy-mm-dd, Gregorian) of an instant. */
+const ISO_TEXT = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/;
+
+const leapYear = (y: number) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+
+/** A wall-clock time of the Gregorian calendar read as UTC (ms; years before 100 too), NaN when it is no time. */
+function wallMs(y: number, m: number, d: number, hh = 0, mi = 0, ss = 0, ms = 0): number {
+  const days = [31, leapYear(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+  if (y < 1 || m < 1 || m > 12 || d < 1 || d > days || hh > 23 || mi > 59 || ss > 59) return NaN;
+  const t = new Date(0);
+  t.setUTCFullYear(y, m - 1, d);
+  t.setUTCHours(hh, mi, ss, ms);
+  return t.getTime();
+}
+
+/**
+ * The instant (ms) a date or time written as ISO text names, never through the browser's time zone: with "Z" or an offset
+ * (+03:30, +0330, +03) the instant it names; without one Tehran's wall clock (fromTehran) — a date alone its Tehran
+ * midnight, so "2026-03-21" and "2026-03-21T00:00" are one instant. A Date or a number (ms) is the instant it is. NaN for
+ * anything else: a day its month lacks, 24:00, other spellings. The server's TehranClock.TryParseInstant and SQL's
+ * core.try_timestamptz read ISO text the same way (server/tests/Raval.Tests/Core/date-text-cases.json); the browser's own
+ * Date.parse would read a time without a zone in the browser's zone.
+ */
+export function parseInstant(value: string | number | Date | null | undefined): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return value;
+  if (typeof value !== "string") return NaN;
+  const m = ISO_TEXT.exec(value.trim());
+  if (!m) return NaN;
+  const n = (i: number) => (m[i] === undefined ? 0 : Number(m[i]));
+  const wall = wallMs(n(1), n(2), n(3), n(4), n(5), n(6), Number((m[7] ?? "").padEnd(3, "0").slice(0, 3)));
+  if (Number.isNaN(wall)) return NaN;
+  if (m[8] === undefined) return fromTehran(wall);
+  if (m[8] === "Z") return wall;
+  const z = m[8].replace(":", "");
+  const oh = Number(z.slice(1, 3)), om = z.length > 3 ? Number(z.slice(3)) : 0;
+  if (om > 59 || oh * 60 + om > 14 * 60) return NaN;
+  return wall - (z[0] === "-" ? -1 : 1) * (oh * 60 + om) * 60_000;
+}
+
+/** The Tehran day (yyyy-mm-dd, Gregorian) of an instant (ISO text as parseInstant reads it). */
 export function tehranDay(instant: Date | string | number): string {
-  const t = instant instanceof Date ? instant.getTime() : typeof instant === "string" ? Date.parse(instant) : instant;
+  const t = parseInstant(instant);
   return new Date(t + tehranOffset(t) * 60_000).toISOString().slice(0, 10);
 }
 
@@ -120,13 +159,14 @@ export function tehranInstant(day: string, minutes: number): string {
   return new Date(fromTehran(Date.parse(day.slice(0, 10) + "T00:00:00Z") + minutes * 60_000)).toISOString();
 }
 
-/** Tehran wall-clock parts of an instant. */
-function tehran(d: Date) {
-  const t = new Date(d.getTime() + tehranOffset(d.getTime()) * 60_000);
+/** Tehran wall-clock parts of an instant (ms). */
+function tehran(at: number) {
+  const t = new Date(at + tehranOffset(at) * 60_000);
   return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate(), hh: t.getUTCHours(), mm: t.getUTCMinutes() };
 }
 
-/** ISO instant or yyyy-mm-dd → «۱۴۰۵/۰۹/۱۰» (with time: «۱۴۰۵/۰۹/۱۰ ۱۴:۳۰») */
+/** yyyy-mm-dd → its own day, an ISO instant (parseInstant: Tehran's wall clock when it names no zone) or a Date → its
+ * Tehran day: «۱۴۰۵/۰۹/۱۰» (with time: «۱۴۰۵/۰۹/۱۰ ۱۴:۳۰»); other text as it is. */
 export function formatJalali(value: string | Date | null | undefined, withTime = false): string {
   if (!value) return "";
   let p: { y: number; m: number; d: number; hh: number; mm: number };
@@ -135,9 +175,9 @@ export function formatJalali(value: string | Date | null | undefined, withTime =
     p = { y, m, d, hh: 0, mm: 0 };
     withTime = false;
   } else {
-    const date = typeof value === "string" ? new Date(value) : value;
-    if (isNaN(date.getTime())) return String(value);
-    p = tehran(date);
+    const at = parseInstant(value);
+    if (Number.isNaN(at)) return String(value);
+    p = tehran(at);
   }
   const j = toJalaali(p.y, p.m, p.d);
   const s = `${j.jy}/${String(j.jm).padStart(2, "0")}/${String(j.jd).padStart(2, "0")}` + (withTime ? ` ${String(p.hh).padStart(2, "0")}:${String(p.mm).padStart(2, "0")}` : "");
@@ -146,8 +186,10 @@ export function formatJalali(value: string | Date | null | undefined, withTime =
 
 /** «۳ روز پیش» style relative time */
 export function relativeTime(value: string | Date): string {
-  const t = typeof value === "string" ? new Date(value) : value;
-  const s = Math.round((Date.now() - t.getTime()) / 1000);
+  const at = parseInstant(value);
+  if (Number.isNaN(at)) return typeof value === "string" ? value : "";
+  const t = new Date(at);
+  const s = Math.round((Date.now() - at) / 1000);
   const abs = Math.abs(s);
   const suffix = s >= 0 ? "پیش" : "دیگر";
   if (abs < 60) return "همین حالا";

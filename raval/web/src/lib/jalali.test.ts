@@ -2,7 +2,8 @@
 // and SQL read too: the same instants, wall-clock times and days convert the same way everywhere.
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formatJalali, fromTehran, TEHRAN_CLOCK, tehranDay, tehranInstant, tehranOffset, toGregorian, toJalaali } from "./jalali";
+import { evaluate } from "./conditions";
+import { formatJalali, fromTehran, parseInstant, relativeTime, TEHRAN_CLOCK, tehranDay, tehranInstant, tehranOffset, toGregorian, toJalaali } from "./jalali";
 import { faDigits } from "./persian";
 
 interface Cases {
@@ -201,4 +202,68 @@ describe("a browser whose own Asia/Tehran is another, or none", () => {
       expect(wrong.slice(0, 20)).toEqual([]);
     });
   }
+});
+
+// ------------------------------------------------------------------------- dates written as text (date-text-cases.json)
+
+interface TextCases { instants: { text: string; at: string }[]; notInstants: string[] }
+
+const TEXT_CASES = "server/tests/Raval.Tests/Core/date-text-cases.json";
+const textWhere = import.meta.url.startsWith("file:") ? new URL("../../../" + TEXT_CASES, import.meta.url) : `${(globalThis as any).process.cwd()}/../${TEXT_CASES}`;
+const textCases = JSON.parse(readFileSync(textWhere, "utf8")) as TextCases;
+
+/** A check in browser zones that read a time without a zone each their own way — Asia/Kabul (+04:30) as an unpatched
+ * Windows keeps Tehran's summers. */
+function inZones(check: (tz: string) => void) {
+  const zone = process.env.TZ;
+  try {
+    for (const tz of ["UTC", "Asia/Tehran", "America/Los_Angeles", "Pacific/Kiritimati", "Asia/Kabul"]) {
+      process.env.TZ = tz;
+      if (tz === "America/Los_Angeles") expect(new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset(), "the browser's zone changed").toBe(480);
+      check(tz);
+    }
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+}
+
+describe("dates written as text, as the server and SQL read them (date-text-cases.json)", () => {
+  it("reads each text as the instant the cases say, whatever the browser's zone", () => {
+    inZones((tz) => {
+      const wrong = [
+        ...textCases.instants.filter((c) => parseInstant(c.text) !== Date.parse(c.at)).map((c) => `${tz} "${c.text}": ${parseInstant(c.text)}, the cases ${c.at}`),
+        ...textCases.notInstants.filter((t) => !Number.isNaN(parseInstant(t))).map((t) => `${tz} "${t}": ${parseInstant(t)}, the cases none`),
+      ];
+      expect(wrong).toEqual([]);
+    });
+  });
+
+  it("shows each text as the Tehran day and time of its instant — a time without a zone as the date picker shows it", () => {
+    inZones((tz) => {
+      for (const c of textCases.instants) {
+        const at = Date.parse(c.at);
+        const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(c.text);
+        expect(formatJalali(c.text, !dateOnly), `${tz} "${c.text}"`).toBe(formatJalali(new Date(at), !dateOnly));
+        expect(tehranDay(c.text), `${tz} "${c.text}"`).toBe(tehranDay(at));
+      }
+      expect(formatJalali("2026-03-21T00:00", true), tz).toBe(faDigits("1405/01/01 00:00"));
+      expect(formatJalali("2026-03-20T22:00"), tz).toBe(faDigits("1404/12/29"));
+      expect(formatJalali("2026-03-20T22:00:00Z"), tz).toBe(faDigits("1405/01/01"));
+      expect(tehranDay("2026-03-20T22:00"), tz).toBe("2026-03-20");
+      expect(formatJalali("not a date"), tz).toBe("not a date");
+      expect(relativeTime("not a date"), tz).toBe("not a date");
+    });
+  });
+
+  it("is how conditions read a stored date (server: StoredDate, SQL: core.cond_date)", () => {
+    inZones((tz) => {
+      for (const c of textCases.instants.filter((x) => x.text === x.text.trim())) {
+        const at = Date.parse(c.at);
+        // within the millisecond the cases name (a stored date keeps microseconds)
+        const within = { all: [{ field: "f", op: "gte", value: new Date(at).toISOString() }, { field: "f", op: "lt", value: new Date(at + 1).toISOString() }] };
+        expect(evaluate(within, () => c.text), `${tz} "${c.text}"`).toBe(true);
+      }
+    });
+  });
 });

@@ -13,6 +13,7 @@ import { api, errorMessage } from "@/app/api";
 import { JalaliInput } from "./JalaliInput";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { tryEval } from "@/lib/expr";
+import { parseInstant } from "@/lib/jalali";
 import { enDigits, faNum, numberToWords } from "@/lib/persian";
 import { cardBank, validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "@/lib/validators";
 import {
@@ -130,7 +131,8 @@ function isIsoDate(s: string): boolean {
   dt.setUTCFullYear(y);
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
-const isIsoDateTime = (s: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !isNaN(Date.parse(s));
+/** As the server's FormValidator.IsIsoDateTime: "yyyy-mm-ddThh:mm…" that parseInstant reads (a real day and time). */
+const isIsoDateTime = (s: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !Number.isNaN(parseInstant(s));
 /** Years a date may have: 1800–2299 (≈ Jalali 1179–1678); a mistyped Jalali date can overflow centuries away. */
 const plausibleYear = (s: string) => { const y = Number(s.slice(0, 4)); return y >= 1800 && y <= 2299; };
 const hasStaticOptions = (f: FieldComponent) => (f.options?.length ?? 0) > 0 && !f.optionsSource;

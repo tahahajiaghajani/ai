@@ -3,7 +3,7 @@ import * as PickerModule from "react-multi-date-picker";
 import * as TimePickerModule from "react-multi-date-picker/plugins/time_picker";
 import * as DateObjectModule from "react-date-object";
 import * as PersianFaModule from "react-date-object/locales/persian_fa";
-import { fromTehran, tehranInstant, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
+import { parseInstant, tehranInstant, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
 import { enDigits } from "@/lib/persian";
 
 // These packages are CommonJS. Depending on the bundler's interop (Vite dev vs. the production build) the default
@@ -71,7 +71,7 @@ export function valueObject(v: string | Date, withTime: boolean | undefined) {
     const s = enDigits(v).trim();
     const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
     if (day) return wallObject(+day[1], +day[2], +day[3]);
-    t = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? fromTehran(Date.parse(s.replace(" ", "T") + "Z")) : Date.parse(s);
+    t = parseInstant(s);
   } else t = v.getTime();
   if (isNaN(t)) return null;
   const w = new Date(t + tehranOffset(t) * 60_000);
