@@ -906,8 +906,10 @@ public sealed partial class EngineRun
         (source.Split('.').All(JsonVars.IsIdentifier) ? JsonExt.Path(vars, source) : Eval(source, vars, label))?.DeepClone();
 
     // ====================================================================================== instances
+    /// <param name="unattended">An event's start (<see cref="StartInput.Unattended"/>): a case deadline that cannot be read
+    /// does not refuse it — the case starts with the fixed duration (or no deadline) and an incident naming the problem.</param>
     public async Task<InstanceState> CreateInstance(ProcessRow p, Guid versionId, ProcessModel model, Guid? initiator, JsonObject vars, string? businessKey,
-        InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null)
+        InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null, bool unattended = false)
     {
         var id = instanceId ?? Guid.CreateVersion7();
         var number = await ProcessEngine.NextNumber(Tx, p, model, Now, Ct);
@@ -922,11 +924,22 @@ public sealed partial class EngineRun
         row.Title = _e.RenderTitle(p, model, vars) ?? p.Name;
         var state = new InstanceState { Row = row, Model = model, Process = p };
         var due = p.Settings["due"] as JsonObject ?? model.Config["due"] as JsonObject;
+        string? dueProblem = null;
         if (due is not null)
         {
             // the case's deadline may come from the start form (a date promised to the customer) or a decision table; a
-            // value that is none of the accepted kinds stops a person's start with the reason (a called case: an incident)
+            // value that is none of the accepted kinds stops a person's start with the reason (a called case: an incident).
+            // An event's start has nobody to tell: refusing it would end a timer's cycle, retry a signal's other starts or
+            // lose a message — the case starts on the fixed duration (none without one) with an incident instead
             try { (row.DueAt, row.WarnAt) = await DueAndWarn(due, Now, VarsFor(state, null), "مهلت پرونده"); }
+            catch (EngineFault f) when (parentToken is null && unattended)
+            {
+                dueProblem = f.Message;
+                var fixedDue = due.DeepClone().AsObject();
+                foreach (var key in new[] { "expression", "decisionKey", "decisionOutput" }) fixedDue.Remove(key);
+                try { (row.DueAt, row.WarnAt) = await DueAndWarn(fixedDue, Now, VarsFor(state, null), "مهلت پرونده"); }
+                catch (EngineFault) { (row.DueAt, row.WarnAt) = (null, null); }
+            }
             catch (EngineFault f) when (parentToken is null) { throw new ApiException(422, "sla", f.Message); }
         }
         await C.ExecuteAsync(Tx.Cmd("""
@@ -940,6 +953,18 @@ public sealed partial class EngineRun
             row.RecordId, row.ParentInstanceId, row.ParentTokenId, row.RootInstanceId, row.Priority, row.StartedAt, row.DueAt, row.WarnAt, row.StartedBy,
         }, Ct));
         if (initiator is { } ini) await Participant(id, ini, "initiator");
+        if (dueProblem is not null)
+        {
+            var fallback = row.DueAt is null ? "پرونده بدون مهلت آغاز شد." : "پرونده با مهلت ثابت فرایند آغاز شد.";
+            await C.ExecuteAsync(Tx.Cmd("""
+                insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind) values (@iid, @id, null, null, @error, @details, 'sla')
+                """, new
+            {
+                iid = Guid.CreateVersion7(), id, error = $"{dueProblem} {fallback}",
+                details = new Jsonb(new JsonObject { ["phase"] = "start", ["dueAt"] = row.DueAt?.ToString("O") }),
+            }, Ct));
+            _e.Log.LogWarning("process {Process} case {Number} started by an event without its own deadline: {Error}", p.Key, number, dueProblem);
+        }
         if (row.WarnAt is { } wa) await _e.Enqueue(Tx, "bpm.sla", new { instanceId = id, kind = "iwarn" }, wa, $"bpm:isla:{id}:warn", Ct);
         if (row.DueAt is { } da) await _e.Enqueue(Tx, "bpm.sla", new { instanceId = id, kind = "idue" }, da, $"bpm:isla:{id}:due", Ct);
         _instances[id] = state;

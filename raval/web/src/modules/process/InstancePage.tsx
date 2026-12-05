@@ -143,14 +143,18 @@ export function InstancePage() {
                   key: "incidents", label: `خطاها (${faNum(openIncidents.length)})`, children: (
                     <Table size="small" rowKey="id" dataSource={d.incidents} pagination={false} locale={{ emptyText: "خطایی ثبت نشده است" }}
                       columns={[
-                        { title: "مرحله", dataIndex: "nodeId", render: (n: string) => nodeNames[n] ?? n },
+                        // an incident of the case itself (a deadline an event's start could not read) has no step
+                        { title: "مرحله", dataIndex: "nodeId", render: (n?: string | null) => (n ? nodeNames[n] ?? n : "کل پرونده") },
                         { title: "خطا", dataIndex: "error", render: (e: string) => <span style={{ whiteSpace: "pre-wrap" }}>{e}</span> },
                         { title: "تلاش", dataIndex: "attempts", render: (n: number) => faNum(n) },
                         { title: "زمان", dataIndex: "createdAt", render: (v: string) => <DateText value={v} /> },
                         {
                           title: "", key: "x", render: (x: any) => x.resolvedAt
                             ? <span className="muted">رفع شد{x.resolvedByName ? ` (${x.resolvedByName})` : ""}</span>
-                            : d.rights.manage && <Button size="small" icon={<RedoOutlined />} onClick={() => run(() => api.post(`/instances/${id}/incidents/${x.id}/retry`), "دوباره تلاش شد.")}>تلاش دوباره</Button>,
+                            : d.rights.manage && (x.nodeId
+                              ? <Button size="small" icon={<RedoOutlined />} onClick={() => run(() => api.post(`/instances/${id}/incidents/${x.id}/retry`), "دوباره تلاش شد.")}>تلاش دوباره</Button>
+                              // nothing to run again: retrying it closes it
+                              : <Button size="small" onClick={() => run(() => api.post(`/instances/${id}/incidents/${x.id}/retry`), "بسته شد.")}>بستن</Button>),
                         },
                       ]} />
                   ),

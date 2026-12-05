@@ -299,6 +299,100 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(1, await Queued()); // nor a second chain of occurrences
     }
 
+    // a case deadline whose expression cannot be read for the case (no «loan» when a timer or an event starts it)
+    private static readonly object UnreadableCaseDeadline = new { due = new { expression = "loan.amount > 5000000000 ? 'P2D' : 'P5D'", duration = "P5D", businessTime = false } };
+
+    private Task<List<InstanceRow>> CasesOf(ProcessRow p) =>
+        app.Database.Db.Query<InstanceRow>($"select {InstanceRow.Columns} from bpm.instances where process_id = @id order by started_at", new { id = p.Id }).ContinueWith(t => t.Result.ToList());
+
+    /// <summary>The case's own open incident (one no token raised): its error and kind.</summary>
+    private async Task<(string Error, string? Kind)> CaseIncident(Guid instanceId) => Assert.Single(await app.Database.Db.Query<(string, string?)>(
+        "select error, kind from bpm.incidents where instance_id = @instanceId and token_id is null and resolved_at is null", new { instanceId }));
+
+    [DbFact]
+    public async Task AnEventStartWhoseCaseDeadlineCannotBeReadStillStartsItsCase()
+    {
+        // nobody is there to be refused when a timer or a message starts a case: an unreadable case deadline (a person's start
+        // is refused with it) starts the case on the fixed duration with an incident — the timer's cycle goes on and the
+        // message is not lost
+        var u = await User("evd");
+        var timer = await app.Deploy(B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:timerEventDefinition><bpmn:timeCycle>R3/PT1H</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent>
+            {{B.User("report", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "report", "end")}}
+            """), settings: UnreadableCaseDeadline);
+        await app.RunJobs(TimeSpan.FromMinutes(61));
+        var first = Assert.Single(await CasesOf(timer));
+        Assert.Equal(first.StartedAt.AddDays(5), first.DueAt); // the fixed duration
+        var (error, kind) = await CaseIncident(first.Id);
+        Assert.Equal("sla", kind);
+        Assert.Contains("مهلت پرونده", error);
+        Assert.Contains("مهلت ثابت", error);
+        Assert.Single(await app.OpenTasks(first.Id)); // the case runs on
+        await app.RunJobs(TimeSpan.FromMinutes(61));
+        Assert.Equal(2, (await CasesOf(timer)).Count); // and the cycle too
+        // an operator who has read the incident closes it (there is nothing to retry)
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        Assert.Equal(0, await app.Engine(e => e.RetryIncidents(admin, first.Id, null, default)));
+        Assert.Empty(await app.Incidents(first.Id));
+
+        // a message a process throws starts a case of a process whose deadline cannot be read for it
+        var name = "evd-msg-" + Guid.NewGuid().ToString("N")[..6];
+        var receiver = await app.Deploy(B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:messageEventDefinition messageRef="m_x"/></bpmn:startEvent>{{B.User("intake", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "intake", "end")}}
+            """, defs: B.Message("m_x", name)), settings: UnreadableCaseDeadline);
+        var sender = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.MessageThrow("send", "m_x")}}{{B.End()}}{{B.Flows("start", "send", "end")}}
+            """, defs: B.Message("m_x", name)));
+        await app.Start(sender, u);
+        await app.RunJobs();
+        var received = Assert.Single(await CasesOf(receiver));
+        Assert.Equal("sla", (await CaseIncident(received.Id)).Kind);
+        Assert.Equal("done", await app.Database.Db.Scalar<string>("select status from core.jobs where kind = 'bpm.message' and payload->>'name' = @name", new { name }));
+    }
+
+    [DbFact]
+    public async Task ASignalStartsEachOfItsProcessesOnceWhenAnotherCannotStart()
+    {
+        var u = await User("evs");
+        var name = "evs-signal-" + Guid.NewGuid().ToString("N")[..6];
+        string Receiver(string config = "") => B.Doc($$"""
+            <bpmn:startEvent id="start">{{config}}<bpmn:signalEventDefinition signalRef="s_x"/></bpmn:startEvent>{{B.User("work", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "work", "end")}}
+            """, defs: B.Signal("s_x", name));
+        var plain = await app.Deploy(Receiver());
+        var unreadable = await app.Deploy(Receiver(), settings: UnreadableCaseDeadline);
+        // a start form the signal cannot fill (a required field it does not carry): this process cannot start at all
+        var form = app.Forms.AddForm("evs_" + Guid.NewGuid().ToString("N")[..6], ("amount", "مبلغ", "number", true, false));
+        var refusing = await app.Deploy(Receiver(B.Ext(new { form = new { key = form.Key } })));
+        var thrower = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}<bpmn:intermediateThrowEvent id="send"><bpmn:signalEventDefinition signalRef="s_x"/></bpmn:intermediateThrowEvent>{{B.End()}}
+            {{B.Flows("start", "send", "end")}}
+            """, defs: B.Signal("s_x", name)));
+        await app.Start(thrower, u);
+        Task<(string Status, int Attempts, string Payload)> Job() => app.Database.Db.One<(string, int, string)>(
+            "select status, attempts, payload::text from core.jobs where kind = 'bpm.signal' and payload->>'name' = @name", new { name });
+
+        // the first run starts the two that can start (the unreadable deadline on its fixed duration, with an incident)
+        await app.RunJobs();
+        Assert.Single(await CasesOf(plain));
+        var withIncident = Assert.Single(await CasesOf(unreadable));
+        Assert.Equal("sla", (await CaseIncident(withIncident.Id)).Kind);
+        Assert.Empty(await CasesOf(refusing));
+        var job = await Job();
+        Assert.Equal(("queued", 1), (job.Status, job.Attempts)); // retried for the one that could not start
+        var started = JsonNode.Parse(job.Payload)!["started"]!.AsArray().Select(x => x!.GetValue<string>()).Order().ToList();
+        Assert.Equal(new[] { plain.Id.ToString(), unreadable.Id.ToString() }.Order().ToList(), started);
+
+        // its retries start none of the others again, and give up on the one that cannot start
+        await app.RunJobs(TimeSpan.FromSeconds(11));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => app.RunJobs(TimeSpan.FromSeconds(11)));
+        Assert.Equal(("dead", 3), ((await Job()).Status, (await Job()).Attempts));
+        Assert.Single(await CasesOf(plain));
+        Assert.Single(await CasesOf(unreadable));
+        Assert.Empty(await CasesOf(refusing));
+    }
+
     [DbFact]
     public async Task RetryingACancelledCallStartsTheCalledProcessAgain()
     {

@@ -89,7 +89,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (lane `engine`); incidents for failed service tasks with retry from the UI; every node logged in
   `bpm.activity_log` (process mining reads it). Process versions: publish parses + validates the XML into
   `process_versions.model`; running instances stay on their version; instance migration to a newer version
-  (node mapping, audited, needs `ManageInstances`).
+  (node mapping, audited, needs `ManageInstances`). A signal a process throws (job `bpm.signal`) starts each
+  process with a matching signal start once: each start is recorded in the job's payload (`started`) in its own
+  transaction, one that cannot start does not keep the others from starting, and the job's retries start only those.
 - **Connectors (service task):** HTTP/REST (method, URL template, headers, JSON body template, response
   mapping, timeout, retry), SOAP (envelope template + XPath mapping — banks' ESBs are SOAP), email,
   notification, create/update form record, AI task (prompt template over variables → variable, with JSON
@@ -135,8 +137,11 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (rounded up, ≤ 0 = now) or {deadline, goal}; durations count working time unless `businessTime: false`. The
   **goal** (at risk) is that value's `goal`, else `goal` after the start, else `warnBefore` before the deadline,
   else 80% of the time, and never after the deadline. A value that is no deadline raises an incident on the step
-  (kind `sla`, `expression` or `decision`) and refuses the case's start (422 `sla`); the linter and saving the
-  process settings check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
+  (kind `sla`, `expression` or `decision`) and refuses a person's start of the case (422 `sla`); an event's start
+  (a timer, a signal, a message a process threw — `StartInput.Unattended`) has nobody to refuse, so the case starts on
+  the fixed `duration` (no deadline without one) with an incident of the case itself (kind `sla`, no token; retrying
+  it closes it) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
+  check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
   still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
   deadline), action notify | reassign, to = an assignment rule (empty = the holder's manager, honouring their

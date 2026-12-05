@@ -19,7 +19,10 @@ using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Engine;
 
-public sealed record StartInput(JsonObject? Data, string? BusinessKey = null, Guid? DraftId = null, string? StartNodeId = null);
+/// <param name="Unattended">An event's start (a timer, a signal, a message a process threw): nobody would see a refusal, so
+/// a case deadline that cannot be read starts the case with its fixed duration (or none) and a case incident instead of
+/// refusing it (<see cref="EngineRun.CreateInstance"/>).</param>
+public sealed record StartInput(JsonObject? Data, string? BusinessKey = null, Guid? DraftId = null, string? StartNodeId = null, bool Unattended = false);
 public sealed record StartResult(Guid InstanceId, string? Number, Guid? TaskId);
 public sealed record CompleteInput(string? Outcome, JsonObject? Data, string? Comment);
 public sealed record CompleteResult(Guid InstanceId, Guid? NextTaskId);
@@ -253,7 +256,7 @@ public sealed partial class ProcessEngine(
             }
             else foreach (var (k, v) in formKey is null ? data : Filter(data, start.Obj("fieldStates"), start.Str("defaultFieldState"), out _)) vars[k] = v?.DeepClone();
             var inst = await run.CreateInstance(p, versionId, model, userId, vars, string.IsNullOrWhiteSpace(input.BusinessKey) ? null : input.BusinessKey.Trim(),
-                null, null, recordId, userId, instanceId);
+                null, null, recordId, userId, instanceId, input.Unattended);
             inst.Row.CaseFormKey = formKey;
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
@@ -478,14 +481,31 @@ public sealed partial class ProcessEngine(
         foreach (var (p, nodeId) in await EventStarts("message", name, ct))
         {
             if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
-            var r = await Start(who, p, new StartInput(vars, businessKey ?? correlationKey, null, nodeId), ct);
+            // a message a process threw has nobody to refuse: an unreadable case deadline does not lose it
+            var r = await Start(who, p, new StartInput(vars, businessKey ?? correlationKey, null, nodeId, Unattended: who.IsSystem), ct);
             return new MessageResult("started", r.InstanceId);
         }
         return new MessageResult("none", null);
     }
 
     /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event.</summary>
-    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct)
+    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct) => (await Signal(who, name, vars, null, ct)).Count;
+
+    /// <summary>
+    /// The job of a signal a process threw: each process with a matching signal start starts on its own — its start is
+    /// recorded in the job's payload («started») in the start's own transaction, one that cannot start does not keep the
+    /// others from starting, and the job's retry (for those that could not) starts no process twice; a delivered
+    /// subscription is gone, so no catch event hears the signal twice either.
+    /// </summary>
+    public async Task<JobOutcome> SignalJob(Guid jobId, JsonObject payload, CancellationToken ct)
+    {
+        var (n, failed) = await Signal(UserContext.System(), payload["name"].S() ?? "", payload["variables"] as JsonObject, (jobId, payload), ct);
+        return failed.Count == 0
+            ? JobOutcome.Done(new JsonObject { ["delivered"] = n })
+            : JobOutcome.Retry($"این فرایندها با سیگنال آغاز نشدند: {string.Join("؛ ", failed)}");
+    }
+
+    private async Task<(int Count, List<string> Failed)> Signal(UserContext who, string name, JsonObject? vars, (Guid Id, JsonObject Payload)? job, CancellationToken ct)
     {
         var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, coalesce(i.securable_id, p.securable_id)
@@ -510,13 +530,28 @@ public sealed partial class ProcessEngine(
                 return n;
             }, ct);
         }
+        var started = (job?.Payload["started"] as JsonArray ?? []).Select(x => x.G()).OfType<Guid>().ToHashSet();
+        var failed = new List<string>();
         foreach (var (p, nodeId) in await EventStarts("signal", name, ct))
         {
             if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
-            await Start(who, p, new StartInput(vars, null, null, nodeId), ct);
-            count++;
+            if (started.Contains(p.Id)) continue; // an earlier run of the job started it
+            Func<EngineRun, Guid, Task>? mark = job is not { } j ? null : (run, _) => run.C.ExecuteAsync(run.Tx.Cmd("""
+                update core.jobs set payload = jsonb_set(payload, '{started}', coalesce(payload->'started', '[]'::jsonb) || to_jsonb(@process::text)) where id = @id
+                """, new { id = j.Id, process = p.Id.ToString() }, ct));
+            // a signal's start is an event's: nobody is there to be refused (StartInput.Unattended)
+            try
+            {
+                await Start(who, p, new StartInput(vars, null, null, nodeId, Unattended: true), ct, mark);
+                count++;
+            }
+            catch (Exception e) when (job is not null && e is not OperationCanceledException)
+            {
+                log.LogWarning(e, "signal {Name} did not start process {Process}", name, p.Key);
+                failed.Add($"«{p.Name}»: {e.Message}");
+            }
         }
-        return count;
+        return (count, failed);
     }
 
     /// <summary>Published processes whose current version starts with a message/signal of that name.</summary>
@@ -964,7 +999,7 @@ public sealed partial class ProcessEngine(
         var cycle = payload["cycle"].S();
         try
         {
-            var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct, async (run, instanceId) =>
+            var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId, Unattended: true), ct, async (run, instanceId) =>
             {
                 var marked = await run.C.ExecuteAsync(run.Tx.Cmd("""
                     update core.jobs set payload = payload || jsonb_build_object('instanceId', @instanceId::text) where id = @jobId and not jsonb_exists(payload, 'instanceId')
