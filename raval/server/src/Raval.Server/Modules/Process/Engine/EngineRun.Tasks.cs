@@ -346,6 +346,9 @@ public sealed partial class EngineRun
         var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd(PreviousStepSql, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
         if (p.NodeId is null || p.By is null || !inst.Model.Nodes.TryGetValue(p.NodeId, out var prevNode) || prevNode.Scope != node.Scope)
             throw ApiException.BadRequest("مرحلهٔ قبلی برای برگشت پیدا نشد؛ پرونده را به آغازگر برگردانید.");
+        // the step done last is not always the one before this: a side path's step, or a later step of a loop's earlier round
+        if (!inst.Model.Precedes(p.NodeId, node.Id))
+            throw ApiException.Conflict($"«{prevNode.DisplayName}» پیش از این مرحله در مسیر پرونده نیست و برگشت به آن، پرونده را از این مرحله رد می‌کند؛ مرحلهٔ مقصد را از فهرست برگشت انتخاب کنید یا پرونده را به آغازگر برگردانید.");
         if (!inst.Model.CanReturn(p.NodeId, node.Id))
             throw ApiException.Conflict($"«{prevNode.DisplayName}» در شاخه‌ای موازی است که پیش‌تر به هم پیوسته است و برگشت به آن پرونده را متوقف می‌کند؛ پرونده را به آغازگر برگردانید یا ارجاع دهید.");
         await CloseReturned(inst, task, actor, reason, "previous");

@@ -635,10 +635,11 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var attest = holder && task.Status == "open" && inst.Status == "active" && engine.CanSeal;
         var seal = attest ? await engine.SealOf(who, task, inst, ct, reading is { OwnDraft: false } ? reading : null) : null;
         var signWith = attest ? await AuthModule.ReauthenticateWith(me, services, ct) : null;
-        // the same previous step the engine would return to, offered only when returning there cannot strand the case
+        // the same previous step the engine would return to, offered only when it comes before this step on the way forward and
+        // returning there cannot strand the case (ProcessModel.IsReturnTarget, as the engine checks it)
         var previous = holder ? await db.One<(string? NodeId, Guid? By)>(EngineRun.PreviousStepSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct) : default;
         var hasPrevious = previous.NodeId is { } prevId && previous.By is not null && model.Nodes.TryGetValue(prevId, out var prevNode)
-            && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.CanReturn(prevId, task.NodeId);
+            && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.IsReturnTarget(prevId, task.NodeId);
         var regular = task.Kind is not ("info" or "rework");
         var returnSteps = holder && task.Status == "open" && regular && task.ActionAllowed("return")
             ? EngineRun.ReturnTargets(model, task, await db.Query<ReturnTargetRow>(EngineRun.ReturnTargetsSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct))

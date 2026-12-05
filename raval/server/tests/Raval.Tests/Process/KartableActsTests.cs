@@ -366,4 +366,102 @@ public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
         await app.Complete(a, again.Id);
         Assert.Equal(b, (await app.OneTask(r.InstanceId, "s2")).AssigneeId);
     }
+
+    private static List<string> StepIds(JsonNode page) => page["returnSteps"]!.AsArray().Select(x => x!["nodeId"]!.GetValue<string>()).ToList();
+
+    /// <summary>
+    /// A step of a side path — the supervisor's reminder a non-interrupting timer starts while the clerk is late — was done
+    /// before this step but is not before it on the case's path: sent there, the case would end down that path without the
+    /// approval and the payment. Neither the return to a step nor the return to the previous one goes there.
+    /// </summary>
+    [DbFact]
+    public async Task AReturnNeverSendsTheCaseDownASidePathThatEndsIt()
+    {
+        var a = await app.CreateUser(Uniq("sp_a"));
+        var sup = await app.CreateUser(Uniq("sp_sup"));
+        var b = await app.CreateUser(Uniq("sp_b"));
+        var c = await app.CreateUser(Uniq("sp_c"));
+        var init = await app.CreateUser(Uniq("sp_i"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s1", B.UserTask(a), "ثبت درخواست")}}{{B.BoundaryTimer("late", "s1", "PT1H", interrupting: false)}}
+            {{B.User("remind", B.UserTask(sup), "پیگیری سرپرست")}}{{B.End("remindEnd")}}
+            {{B.User("s2", B.UserTask(b, new { approval = true }), "تأیید رئیس شعبه")}}{{B.User("s3", B.UserTask(c, new { approval = true }), "پرداخت")}}{{B.End()}}
+            {{B.Flows("start", "s1", "s2", "s3", "end")}}{{B.Flows("late", "remind", "remindEnd")}}
+            """));
+        var r = await app.Start(p, init);
+        await app.RunJobs(TimeSpan.FromHours(2));
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        // the supervisor finishes the reminder after the clerk: it is the step done last
+        await app.Complete(sup, (await app.OneTask(r.InstanceId, "remind")).Id);
+        var s2 = await app.OneTask(r.InstanceId, "s2");
+
+        var page = await Detail(b, s2.Id);
+        Assert.Equal(["s1"], StepIds(page));
+        Assert.False(page["actions"]!["returnPrevious"]!.GetValue<bool>());
+        var toStep = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(b), s2.Id, new ReturnInput("step", "پیگیری شود", "remind"), default)));
+        Assert.Equal(400, toStep.Status);
+        var toPrevious = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(b), s2.Id, new ReturnInput("previous", "پیگیری شود"), default)));
+        Assert.Equal(409, toPrevious.Status);
+        Assert.Contains("پیگیری سرپرست", toPrevious.Message);
+        Assert.Equal("open", (await app.OneTask(r.InstanceId, "s2")).Status);
+
+        // back along the main path, the case comes through the approval and the payment again
+        await app.Engine(e => e.Return(Ctx(b), s2.Id, new ReturnInput("step", "مدرک ناقص است", "s1"), default));
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        await app.Complete(b, (await app.OneTask(r.InstanceId, "s2")).Id, "approve");
+        await app.Complete(c, (await app.OneTask(r.InstanceId, "s3")).Id, "approve");
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+    }
+
+    /// <summary>
+    /// In a rework loop every later step was done in the round before, so it was "done before" this step's task — but it
+    /// comes after it: returned «back» there, the case would move on past this step (and the people between) and end. Only the
+    /// steps before it on the way forward are offered or accepted.
+    /// </summary>
+    [DbFact]
+    public async Task InALoopAReturnGoesOnlyToTheStepsBeforeThisOne()
+    {
+        var a = await app.CreateUser(Uniq("lp_a"));
+        var b = await app.CreateUser(Uniq("lp_b"));
+        var c = await app.CreateUser(Uniq("lp_c"));
+        var init = await app.CreateUser(Uniq("lp_i"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("s1", B.UserTask(a), "ثبت درخواست")}}
+            {{B.User("s2", B.UserTask(b, new { approval = true }), "تأیید رئیس شعبه")}}
+            {{B.User("s3", B.UserTask(c, new { approval = true }), "تأیید نهایی و پرداخت")}}
+            {{B.Xor("gw", "f_gw_end")}}{{B.End()}}
+            {{B.Flows("start", "s1", "s2", "s3", "gw")}}
+            {{B.Flow("gw", "s1", "outcome == 'reject'")}}
+            {{B.Flow("gw", "end", id: "f_gw_end")}}
+            """));
+        var r = await app.Start(p, init);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        await app.Complete(b, (await app.OneTask(r.InstanceId, "s2")).Id, "approve");
+        await app.Complete(c, (await app.OneTask(r.InstanceId, "s3")).Id, "reject", comment: "مدرک ناقص است");
+
+        // round two's first step: the step done last (the final approval that rejected it) comes after it
+        var s1 = await app.OneTask(r.InstanceId, "s1");
+        var first = await Detail(a, s1.Id);
+        Assert.Empty(StepIds(first));
+        Assert.False(first["actions"]!["returnStep"]!.GetValue<bool>());
+        Assert.False(first["actions"]!["returnPrevious"]!.GetValue<bool>());
+        Assert.Equal(409, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(a), s1.Id, new ReturnInput("previous", "x"), default)))).Status);
+        foreach (var later in new[] { "s2", "s3" })
+            Assert.Equal(400, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(a), s1.Id, new ReturnInput("step", "x", later), default)))).Status);
+        await app.Complete(a, s1.Id);
+
+        // round two's branch head: back to the clerk, never forward to the final approval
+        var s2 = await app.OneTask(r.InstanceId, "s2");
+        Assert.Equal(["s1"], StepIds(await Detail(b, s2.Id)));
+        var forward = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(b), s2.Id, new ReturnInput("step", "برای تأیید نهایی", "s3"), default)));
+        Assert.Equal(400, forward.Status);
+        Assert.Equal("open", (await app.OneTask(r.InstanceId, "s2")).Status);
+
+        // the case ends only after both approvals of round two
+        await app.Complete(b, s2.Id, "approve");
+        await app.Complete(c, (await app.OneTask(r.InstanceId, "s3")).Id, "approve");
+        Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
+        Assert.Equal(2L, await app.Database.Db.Scalar<long>("select count(*) from bpm.tasks where instance_id = @id and node_id = 's2' and status = 'completed'", new { id = r.InstanceId }));
+    }
 }

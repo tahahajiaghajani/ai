@@ -120,11 +120,99 @@ public sealed class ProcessModel
     public static ProcessModel FromJson(string json) => JsonSerializer.Deserialize<ProcessModel>(json, JsonOptions) ?? new ProcessModel();
     public static ProcessModel FromJson(JsonNode node) => node.Deserialize<ProcessModel>(JsonOptions) ?? new ProcessModel();
 
-    /// <summary>Nodes reachable from <paramref name="from"/> following sequence flows and boundary events, within the scope.</summary>
+    /// <summary>
+    /// Whether a task at <paramref name="at"/> may send its case back to the step <paramref name="target"/> («برگشت»): the
+    /// step comes before it on the process's way forward (<see cref="Precedes"/>), and going back there cannot strand the
+    /// case at a parallel join (<see cref="CanReturn"/>).
+    /// </summary>
+    public bool IsReturnTarget(string target, string at) => Precedes(target, at) && CanReturn(target, at);
+
+    /// <summary>
+    /// Whether <paramref name="from"/> comes before <paramref name="to"/> on the process's way forward: a path of sequence
+    /// flows, boundary events and links leads from one to the other without going round a loop — without a flow back to a
+    /// step the way from a start event has already passed (a rework loop's way back). A case sent back to such a step comes
+    /// forward to <paramref name="to"/> again. A step of a side path that ends elsewhere (a reminder after a non-interrupting
+    /// timer) does not come before it, nor does a step after it that leads back to it only round a loop — sending the case
+    /// there would skip the steps in between, <paramref name="to"/> itself among them.
+    /// </summary>
+    public bool Precedes(string from, string to)
+    {
+        if (from == to) return false;
+        var back = BackFlows();
+        var seen = new HashSet<string>();
+        var stack = new Stack<string>();
+        stack.Push(from);
+        while (stack.Count > 0)
+        {
+            var id = stack.Pop();
+            if (!seen.Add(id)) continue;
+            foreach (var next in Next(id))
+            {
+                if (back.Contains((id, next))) continue;
+                if (next == to) return true;
+                stack.Push(next);
+            }
+        }
+        return false;
+    }
+
+    private HashSet<(string From, string To)>? _backFlows;
+
+    /// <summary>
+    /// The ways back of the process's loops: the moves (flow, boundary event, link) into a step that the way to it from a
+    /// start event is still on (a depth-first walk from the start events, then from whatever they do not reach). Computed
+    /// once per model; models are immutable once published.
+    /// </summary>
+    private HashSet<(string From, string To)> BackFlows()
+    {
+        if (_backFlows is { } known) return known;
+        var back = new HashSet<(string, string)>();
+        var state = new Dictionary<string, bool>(); // true: on the current path; false: done
+        var roots = Nodes.Values.Where(n => n.Type == NodeTypes.StartEvent).Select(n => n.Id).Concat(Nodes.Keys).ToList();
+        foreach (var root in roots)
+        {
+            if (state.ContainsKey(root)) continue;
+            state[root] = true;
+            var path = new Stack<(string Node, IEnumerator<string> Next)>();
+            path.Push((root, Next(root).GetEnumerator()));
+            while (path.Count > 0)
+            {
+                var (node, next) = path.Peek();
+                if (!next.MoveNext())
+                {
+                    state[node] = false;
+                    path.Pop();
+                    continue;
+                }
+                var target = next.Current;
+                if (!state.TryGetValue(target, out var onPath))
+                {
+                    state[target] = true;
+                    path.Push((target, Next(target).GetEnumerator()));
+                }
+                else if (onPath) back.Add((node, target));
+            }
+        }
+        return _backFlows = back;
+    }
+
+    /// <summary>Where a token goes from a node: the targets of its flows, its boundary events, the catch events its link throws to.</summary>
+    private IEnumerable<string> Next(string id)
+    {
+        if (!Nodes.TryGetValue(id, out var n)) yield break;
+        foreach (var f in n.Outgoing)
+            if (Flows.TryGetValue(f, out var flow)) yield return flow.Target;
+        foreach (var b in n.Boundaries) yield return b;
+        if (n.Type == NodeTypes.IntermediateThrowEvent && n.Event is { Kind: EventKinds.Link } link)
+            foreach (var c in InScope(n.Scope).Where(x => x.Type == NodeTypes.IntermediateCatchEvent && x.Event?.Kind == EventKinds.Link && x.Event.LinkName == link.LinkName))
+                yield return c.Id;
+    }
+
     /// <summary>
     /// Whether a token moved back to <paramref name="from"/> reaches <paramref name="to"/> again without arriving alone at a
     /// parallel join (whose other branches are gone, so it would wait forever): every parallel join on the way must come
-    /// after a parallel split on the way. True when no sequence flow leads there (link events …): no join waits then.
+    /// after a parallel split on the way. True when no sequence flow leads there (link events …): no join waits then. Only
+    /// one half of a return's check: <see cref="IsReturnTarget"/>.
     /// </summary>
     public bool CanReturn(string from, string to)
     {
@@ -157,6 +245,8 @@ public sealed class ProcessModel
         return false;
     }
 
+    /// <summary>Whether <paramref name="target"/> is reachable from <paramref name="from"/> following sequence flows and boundary
+    /// events, within the scope (not through <paramref name="avoid"/>).</summary>
     public bool CanReach(string from, string target, string? avoid = null)
     {
         var seen = new HashSet<string>();

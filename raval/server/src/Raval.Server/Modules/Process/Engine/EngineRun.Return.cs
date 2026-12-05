@@ -32,16 +32,18 @@ public sealed partial class EngineRun
         """;
 
     /// <summary>
-    /// The earlier steps on the case's path a task may be returned to, newest first: done before it in the same scope (not
-    /// inside or outside a sub-process of it), not this step itself nor a multi-instance step, and not in a parallel branch
-    /// that has joined since (going back there would stop the case at the join, <see cref="ProcessModel.CanReturn"/>).
+    /// The earlier steps on the case's path a task may be returned to, newest first: done before it, in the same scope (not
+    /// inside or outside a sub-process of it), not this step itself nor a multi-instance step, and before it on the
+    /// process's way forward (<see cref="ProcessModel.IsReturnTarget"/>): not a step of a side path that ends elsewhere, not
+    /// a step after it that a rework loop's earlier round did (the case would move on past this step and the ones between),
+    /// and not in a parallel branch that has joined since (going back there would stop the case at the join).
     /// </summary>
     public static List<ReturnTarget> ReturnTargets(ProcessModel model, TaskRow task, IEnumerable<ReturnTargetRow> rows)
     {
         if (!model.Nodes.TryGetValue(task.NodeId, out var here)) return [];
         return rows
             .Where(r => r.By is not null && r.NodeId != task.NodeId && model.Nodes.TryGetValue(r.NodeId, out var n)
-                && n.Scope == here.Scope && n.MultiInstance is null && model.CanReturn(r.NodeId, task.NodeId))
+                && n.Scope == here.Scope && n.MultiInstance is null && model.IsReturnTarget(r.NodeId, task.NodeId))
             .OrderByDescending(r => r.CompletedAt)
             .Select(r => new ReturnTarget(r.NodeId, r.Name, r.By!.Value, r.ByName, r.CompletedAt))
             .ToList();

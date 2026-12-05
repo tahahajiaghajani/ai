@@ -81,8 +81,11 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (cases I started or forwarded), done, drafts, group queues; actions on a task: complete with outcome
   (approve/reject/custom), claim/unclaim, **forward/refer** with a margin note kept in history, CC
   (informational copy), **return** with reason to the previous step, the initiator, or any earlier completed step
-  of the case's path (same scope, not a multi-instance step, not into a parallel branch that has joined since; to
-  the person who did it there), «در انتظار اطلاعات» that pauses the SLA, add comment/attachments, delegate.
+  of the case's path (same scope, not a multi-instance step, before this step on the process's way forward — not a
+  side path's step such as a timer's reminder, not a later step a rework loop's earlier round did
+  (`ProcessModel.Precedes`) — and not into a parallel branch that has joined since; to the person who did it
+  there; the previous step is refused, not skipped, when it is not such a step), «در انتظار اطلاعات» that pauses
+  the SLA, add comment/attachments, delegate.
   Delegation (`iam.delegations`) honoured in candidate resolution; audit "done by X on behalf of Y".
   **Maker-checker:** the initiator (and anyone who did an earlier step marked exclusive) cannot complete an
   approval step when `SecuritySettings.MakerChecker` is on.
