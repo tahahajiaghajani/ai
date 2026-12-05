@@ -599,6 +599,46 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task WhomANotifyEscalationTellsCanOpenTheTaskItLinksTo()
+    {
+        // the branch head an escalation tells holds no task of the case and no right on the process: the notice's link
+        // must still open (the task, read-only, and its case) — a notice never points at something its reader cannot see
+        var branch = await app.CreateUnit("شعبهٔ اعلان", kind: "branch");
+        var role = await app.CreateRole(Uniq("esc_nh"), "رئیس شعبهٔ اعلان");
+        var head = await app.CreateUser(Uniq("esc_nh1"), orgUnitId: branch);
+        await app.GiveRole(head, role, branch);
+        var a = await app.CreateUser(Uniq("esc_na"), orgUnitId: branch);
+        var init = await app.CreateUser(Uniq("esc_ni"));
+        var outsider = await app.CreateUser(Uniq("esc_no"), orgUnitId: branch);
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new
+                {
+                    due = new { duration = "PT2H", businessTime = false },
+                    escalations = new object[] { new { label = "سطح ۱", after = "PT1H", businessTime = false, action = "notify",
+                        to = new { rule = "roleInUnit", roleId = role, unitFrom = "fixed", unitId = branch } } },
+                }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            Assert.Equal(404, (await Assert.ThrowsAsync<ApiException>(() => Q(q => q.TaskDetail(Ctx(head), t.Id, default)))).Status);
+
+            await app.RunJobs(TimeSpan.FromMinutes(61));
+            Assert.True(await app.Database.Db.Scalar<bool>(
+                "select exists(select 1 from core.notifications where user_id = @head and kind = 'task.escalated' and link = @l)", new { head, l = $"/tasks/{t.Id}" }));
+            var page = J(await Q(q => q.TaskDetail(Ctx(head), t.Id, default)));
+            Assert.False(page["canAct"]!.GetValue<bool>()); // told about it, not given it
+            Assert.Equal(a, (await app.OneTask(r.InstanceId)).AssigneeId);
+            Assert.Equal(r.InstanceId, J(await Q(q => q.InstanceDetail(Ctx(head), r.InstanceId, default)))["instance"]!["id"]!.GetValue<Guid>());
+            // nobody the escalation did not tell is let in
+            Assert.Equal(404, (await Assert.ThrowsAsync<ApiException>(() => Q(q => q.TaskDetail(Ctx(outsider), t.Id, default)))).Status);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
     public async Task DueDatesComeFromAnExpressionOrADecisionTableInWorkingTime()
     {
         var a = await app.CreateUser(Uniq("dx_a"));

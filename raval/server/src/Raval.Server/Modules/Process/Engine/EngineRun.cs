@@ -950,6 +950,16 @@ public sealed partial class EngineRun
         await C.ExecuteAsync(Tx.Cmd("insert into bpm.participants (instance_id, user_id, role) values (@instanceId, @userId, @role) on conflict do nothing",
             new { instanceId, userId, role }, Ct));
 
+    /// <summary>Makes several people participants of the case at once (a queue's members told about one of its tasks).</summary>
+    public async Task Participants(Guid instanceId, IEnumerable<Guid> users, string role)
+    {
+        var ids = users.Distinct().ToArray();
+        if (ids.Length == 0) return;
+        await C.ExecuteAsync(Tx.Cmd("""
+            insert into bpm.participants (instance_id, user_id, role) select @instanceId, u, @role from unnest(@ids) u on conflict do nothing
+            """, new { instanceId, ids, role }, Ct));
+    }
+
     /// <summary>
     /// The deadline and the goal (the at-risk warning) of a due definition {duration | expression | decisionKey
     /// [decisionOutput], businessTime, goal | warnBefore}. The deadline is a fixed duration, or what an expression over

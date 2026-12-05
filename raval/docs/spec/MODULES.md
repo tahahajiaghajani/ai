@@ -139,7 +139,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
   deadline), action notify | reassign, to = an assignment rule (empty = the holder's manager, honouring their
   delegation)}; a role, group or unit target notifies every holder and reassign hands the task to that queue
-  (only the first round reassigns). Passing the goal and the deadline is recorded once each as task action
+  (only the first round reassigns). Whom a level only notifies becomes a participant of the case (role `escalation`),
+  so the notice's link opens the task (read-only) and its case. Passing the goal and the deadline is recorded once each as task action
   `sla_goal`/`sla_deadline` (task id null for the case's own) with audits `process.task_goal_passed`,
   `process.task_deadline_passed`, `process.instance_goal_passed`, `process.instance_deadline_passed`; each level
   as action `escalate` {level, label, on, round, action, targetName, reached} with audit `process.task_escalated`,

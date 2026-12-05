@@ -859,6 +859,9 @@ public sealed partial class ProcessEngine(
         }
         if (!handed)
         {
+            // a notice links to the task: whoever an escalation tells may open it and its case (they become participants, as
+            // the people a CC reaches do) — a notice never points at something its reader cannot see
+            await run.Participants(inst.Row.Id, people, "escalation");
             var why = on == "goal" ? "از زمان هدف گذشته است" : on is "deadline" or "pastDeadline" ? "از مهلت گذشته است" : "هنوز انجام نشده است";
             foreach (var u in people)
                 await run.Notify(u, "task.escalated", $"تشدید: {task.Name}", $"{caseText} — {label}: {why}.", link, inst.Row.Id, task.Id);
