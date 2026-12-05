@@ -127,6 +127,8 @@ export interface ReportOutput {
   chart: ChartChoice;
   narrative: NarrativeResult;
   extra?: any;
+  /** whether it may leave the screen — Excel, print or PDF, image — by the rule of its Excel file («خروجی و چاپ») */
+  canExport: boolean;
 }
 
 export interface NlAnswer {
@@ -143,6 +145,8 @@ export interface NlAnswer {
   narrative?: NarrativeResult | null;
   error?: string | null;
   suggestions?: string[] | null;
+  /** «خروجی و چاپ» on the answer's data */
+  canExport: boolean;
 }
 
 /** How a saved report is drawn (chart type and options). */
@@ -236,8 +240,20 @@ export interface WidgetRun {
   ok: boolean;
   error?: string;
   report?: { id: string; title: string; visual: Visual };
+  /** its canExport: the widget is a sheet of the dashboard's Excel file (export on the dashboard and on the widget's data) */
   output?: ReportOutput;
 }
+
+export interface DashboardRun {
+  id: string;
+  widgets: WidgetRun[];
+  timeRange?: TimeRange | null;
+  /** «خروجی و چاپ» on the dashboard: its Excel file, print and images (each widget's data by its own output.canExport) */
+  canExport: boolean;
+}
+
+/** A print (the browser's print or PDF) or an image (PNG). */
+export type PrintFormat = "print" | "png";
 
 export interface Schedule {
   id: string;
@@ -280,10 +296,15 @@ export const reportsApi = {
   createDashboard: (body: any) => api.post<{ id: string }>("/dashboards", body),
   updateDashboard: (id: string, body: any) => api.put(`/dashboards/${id}`, body),
   removeDashboard: (id: string) => api.del(`/dashboards/${id}`),
-  runDashboard: (id: string, input?: DashboardInput) =>
-    api.post<{ id: string; widgets: WidgetRun[] }>(`/dashboards/${id}/run`, input ?? {}),
+  runDashboard: (id: string, input?: DashboardInput) => api.post<DashboardRun>(`/dashboards/${id}/run`, input ?? {}),
   /** The dashboard's Excel file, made with the same run-time period and filters as the run the viewer sees. */
   exportDashboard: (id: string, input?: DashboardInput) => downloadPost(`/dashboards/${id}/export`, input ?? {}, "dashboard.xlsx"),
+  /** A saved report's Excel file. */
+  exportReport: (id: string) => download("GET", `/reports/${id}/export`, undefined, "report.xlsx"),
+  // a print or an image is allowed and audited by the server before the browser makes it (403 without «خروجی و چاپ»)
+  printed: (spec: QuerySpec, title: string | undefined, format: PrintFormat) => api.post("/reports/printed", { spec, title, format }),
+  reportPrinted: (id: string, format: PrintFormat) => api.post(`/reports/${id}/printed`, { format }),
+  dashboardPrinted: (id: string, format: PrintFormat, widgetId?: string) => api.post(`/dashboards/${id}/printed`, { format, widgetId }),
 };
 
 /** Run-time choices of a dashboard's viewer (its period and global filters), for its run and its Excel file alike. */
@@ -293,11 +314,16 @@ export interface DashboardInput {
 }
 
 /** Downloads a file from a POST endpoint (Excel of an ad-hoc report). */
-export async function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
+export function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
+  return download("POST", path, body, fallbackName);
+}
+
+/** Downloads a file; a refusal is an error with the server's Persian message (never a page of JSON in place of the app). */
+async function download(method: "GET" | "POST", path: string, body: unknown, fallbackName: string): Promise<void> {
   const res = await overNetwork(() => fetch(`/api${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Raval-Request": "1" },
-    body: JSON.stringify(body),
+    method,
+    headers: method === "POST" ? { "Content-Type": "application/json", "X-Raval-Request": "1" } : { "X-Raval-Request": "1" },
+    body: method === "POST" ? JSON.stringify(body) : undefined,
     credentials: "same-origin",
   }));
   if (!res.ok) {

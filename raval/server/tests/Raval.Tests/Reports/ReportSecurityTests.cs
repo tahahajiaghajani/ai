@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
@@ -862,6 +863,84 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(0, await Deliveries(noDataExport));
         Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.audit_log where action = 'dashboard.exported' and object_id = @dashboard and actor_id = @user",
             new { dashboard, user = S.TehranReader }));
+    }
+
+    [DbFact]
+    public async Task PrintsAndImagesNeedTheExportRightAndAreAudited()
+    {
+        // as for Excel: a view-only person on the report and its data, one view-only only on the data, the Tehran reader with both
+        var viewOnly = await fx.App.CreateUser("rpt_noprint", orgUnitId: S.UnitTehran);
+        var noDataExport = await fx.App.CreateUser("rpt_noprint_data", orgUnitId: S.UnitTehran);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values
+              (gen_random_uuid(), @ws, 'user', @viewOnly, @vo), (gen_random_uuid(), @form, 'user', @viewOnly, @vo),
+              (gen_random_uuid(), @ws, 'user', @noDataExport, @read), (gen_random_uuid(), @form, 'user', @noDataExport, @vo)
+            """, new { ws = S.WorkspaceSec, form = S.FormSec, viewOnly, noDataExport, vo = BuiltinLevels.ViewOnly.Id, read = BuiltinLevels.ReadLevel.Id });
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } } };
+        var report = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌ها برای چاپ", spec }))["id"]!.ToString();
+        var dashboard = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد چاپی", layout = new object[] { new { id = "w1", type = "report", reportId = report, span = 24 } },
+        }))["id"]!.ToString();
+        var reader = await fx.Client("rpt_tehran");
+        var vo = await fx.Client("rpt_noprint");
+        var nde = await fx.Client("rpt_noprint_data");
+        static bool May(JsonNode n) => n["canExport"]!.GetValue<bool>();
+
+        // every output says whether it may leave the screen, by the rule of its Excel file
+        Assert.True(May(await reader.PostJson($"/api/reports/{report}/run", new { })));
+        Assert.False(May(await vo.PostJson($"/api/reports/{report}/run", new { })));
+        Assert.False(May(await nde.PostJson($"/api/reports/{report}/run", new { })));
+        Assert.True(May(await reader.PostJson("/api/reports/query", new { spec })));
+        Assert.False(May(await vo.PostJson("/api/reports/query", new { spec })));
+        Assert.False(May(await nde.PostJson("/api/reports/query", new { spec })));
+        Assert.True(May(await reader.PostJson("/api/reports/nl", new { question = "تعداد وام‌ها به تفکیک شعبه", ai = false })));
+        Assert.False(May(await vo.PostJson("/api/reports/nl", new { question = "تعداد وام‌ها به تفکیک شعبه", ai = false })));
+        var readerDash = await reader.PostJson($"/api/dashboards/{dashboard}/run", new { });
+        Assert.True(May(readerDash) && May(readerDash["widgets"]![0]!["output"]!));
+        var voDash = await vo.PostJson($"/api/dashboards/{dashboard}/run", new { });
+        Assert.False(May(voDash) || May(voDash["widgets"]![0]!["output"]!));
+        // the dashboard may be exported (its own right), its widget's data may not
+        var ndeDash = await nde.PostJson($"/api/dashboards/{dashboard}/run", new { });
+        Assert.True(May(ndeDash));
+        Assert.False(May(ndeDash["widgets"]![0]!["output"]!));
+
+        // the browser prints or saves an image only once the server has allowed and audited it
+        Task<HttpResponseMessage> Printed(HttpClient c, string path, object body) => c.PostAsJsonAsync(path, body);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/reports/{report}/printed", new { format = "print" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, "/api/reports/printed", new { spec, title = "پرسش من", format = "png" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "print" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "w1" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Printed(nde, $"/api/dashboards/{dashboard}/printed", new { format = "print" })).StatusCode);
+        foreach (var (c, path, body) in new (HttpClient, string, object)[]
+                 {
+                     (vo, $"/api/reports/{report}/printed", new { format = "print" }), (nde, $"/api/reports/{report}/printed", new { format = "png" }),
+                     (vo, "/api/reports/printed", new { spec, format = "print" }), (nde, "/api/reports/printed", new { spec, format = "png" }),
+                     (vo, $"/api/dashboards/{dashboard}/printed", new { format = "print" }), (nde, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "w1" }),
+                 })
+        {
+            var refused = await Printed(c, path, body);
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.Contains("خروجی و چاپ", await refused.Content.ReadAsStringAsync());
+        }
+        Assert.Equal(HttpStatusCode.BadRequest, (await Printed(reader, $"/api/reports/{report}/printed", new { format = "docx" })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "nope" })).StatusCode);
+
+        var rows = (await Db.Query<(string Action, string ObjectType, string ObjectId, Guid ActorId, string Details)>("""
+            select action, object_type, object_id, actor_id, details::text from core.audit_log
+            where action in ('report.printed', 'dashboard.printed') and actor_id = any(@people) order by id
+            """, new { people = new[] { S.TehranReader, viewOnly, noDataExport } })).ToList();
+        Assert.Equal(5, rows.Count); // the allowed ones only
+        Assert.Equal(("report.printed", "report", report, S.TehranReader), (rows[0].Action, rows[0].ObjectType, rows[0].ObjectId, rows[0].ActorId));
+        Assert.Contains("\"print\"", rows[0].Details);
+        Assert.Equal(("report.printed", "dataset", ReportSeed.Dataset), (rows[1].Action, rows[1].ObjectType, rows[1].ObjectId));
+        Assert.Contains("پرسش من", rows[1].Details);
+        Assert.Contains("\"png\"", rows[1].Details);
+        Assert.Equal(("dashboard.printed", "dashboard", dashboard), (rows[2].Action, rows[2].ObjectType, rows[2].ObjectId));
+        Assert.Contains("w1", rows[3].Details);
+        Assert.Equal(noDataExport, rows[4].ActorId);
     }
 
     private async Task GenerateInsights()

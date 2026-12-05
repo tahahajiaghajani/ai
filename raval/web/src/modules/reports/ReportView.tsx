@@ -4,10 +4,11 @@ import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Tag, Tooltip, T
 import { BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
-import { downloadPost, reportsApi, saveDataUrl, type NarrativeResult, type ReportOutput, type Visual } from "./api";
+import { downloadPost, reportsApi, saveDataUrl, type NarrativeResult, type PrintFormat, type ReportOutput, type Visual } from "./api";
 import { CHART_NAMES, measures as measuresOf } from "./format";
 import { fittingTypes } from "./charts/options";
 import { chartPng } from "./charts/png";
+import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
 
 /** Facts as a short list, or the model's rewrite once its numbers were checked against the data. */
@@ -34,7 +35,9 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
 
 /**
  * A report result: chart (any fitting type), narrative, data table, and exports — PNG of the chart, PDF through the
- * browser's print, Excel from the server (the saved report's own export, or the ad-hoc spec).
+ * browser's print, Excel from the server (the saved report's own export, or the ad-hoc spec). Exports are offered only
+ * when the output may leave the screen (`canExport`); a print or image is allowed and audited by the server first, and
+ * without the right the card prints as a notice only.
  */
 export function ReportView({ output, title, visual, onVisualChange, reportId, height }: {
   output: ReportOutput;
@@ -73,14 +76,28 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     }
   };
 
-  const exportPng = () => {
+  // the saved report's own right, or (ad hoc) its data's
+  const log = (format: PrintFormat) => (reportId ? reportsApi.reportPrinted(reportId, format) : reportsApi.printed(output.spec, title, format));
+  usePrintLog(output.canExport ? () => log("print") : null);
+  const exportPng = async () => {
     const inst = chartRef.current?.getEchartsInstance();
     if (!inst) return message.info("برای این نمایش تصویر نمودار ساخته نمی‌شود؛ نوع نمودار را عوض کنید.");
-    saveDataUrl(chartPng(inst), `${title ?? "report"}.png`);
+    try {
+      await imageAfter(() => log("png"), () => saveDataUrl(chartPng(inst), `${title ?? "report"}.png`));
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+  };
+  const print = async () => {
+    try {
+      await printAfter(() => log("print"));
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
   };
   const exportExcel = async () => {
     try {
-      if (reportId) window.location.href = `/api/reports/${reportId}/export`;
+      if (reportId) await reportsApi.exportReport(reportId);
       else await downloadPost("/reports/export", { spec: output.spec, title }, "report.xlsx");
     } catch (e) {
       message.error(errorMessage(e));
@@ -89,61 +106,69 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
 
   const r = output.result;
   return (
-    <Card
-      className="rpt-chart-card"
-      title={title}
-      extra={
-        <Space wrap className="no-print">
-          <Select
-            size="small"
-            style={{ minWidth: 150 }}
-            value={type}
-            onChange={(t) => { setType(t); change({ type: t }); }}
-            options={fitting.map((t) => ({ value: t, label: CHART_NAMES[t] + (t === output.chart.type ? " (پیشنهادی)" : "") }))}
-          />
-          {mixed && (
+    <>
+      {!output.canExport && <div className="rpt-print-refused">{NOT_PRINTED}</div>}
+      <Card
+        className={output.canExport ? "rpt-chart-card" : "rpt-chart-card rpt-no-export"}
+        title={title}
+        extra={
+          <Space wrap className="no-print">
             <Select
               size="small"
               style={{ minWidth: 150 }}
-              placeholder="سنجه"
-              value={measure ?? ms[0]?.key}
-              onChange={(m) => { setMeasure(m); change({ measure: m }); }}
-              options={ms.map((m) => ({ value: m.key, label: m.label }))}
+              value={type}
+              onChange={(t) => { setType(t); change({ type: t }); }}
+              options={fitting.map((t) => ({ value: t, label: CHART_NAMES[t] + (t === output.chart.type ? " (پیشنهادی)" : "") }))}
             />
-          )}
-          <Dropdown
-            menu={{
-              items: [
-                { key: "png", icon: <FileImageOutlined />, label: "تصویر نمودار (PNG)", onClick: exportPng },
-                { key: "pdf", icon: <PrinterOutlined />, label: "چاپ / PDF", onClick: () => window.print() },
-                { key: "xlsx", icon: <FileExcelOutlined />, label: "اکسل", onClick: exportExcel },
-              ],
-            }}
-          >
-            <Button size="small" icon={<DownloadOutlined />}>خروجی</Button>
-          </Dropdown>
+            {mixed && (
+              <Select
+                size="small"
+                style={{ minWidth: 150 }}
+                placeholder="سنجه"
+                value={measure ?? ms[0]?.key}
+                onChange={(m) => { setMeasure(m); change({ measure: m }); }}
+                options={ms.map((m) => ({ value: m.key, label: m.label }))}
+              />
+            )}
+            {output.canExport && (
+              <Dropdown
+                menu={{
+                  items: [
+                    { key: "png", icon: <FileImageOutlined />, label: "تصویر نمودار (PNG)", onClick: exportPng },
+                    { key: "pdf", icon: <PrinterOutlined />, label: "چاپ / PDF", onClick: print },
+                    { key: "xlsx", icon: <FileExcelOutlined />, label: "اکسل", onClick: exportExcel },
+                  ],
+                }}
+              >
+                <Button size="small" icon={<DownloadOutlined />}>خروجی</Button>
+              </Dropdown>
+            )}
+          </Space>
+        }
+      >
+        {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
+        <ReportChart ref={chartRef} result={r} type={type} settings={{ measure, stacked: visual?.stacked }} height={height} />
+        <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
+          {r.period && <Tag>{r.period.label}</Tag>}
+          {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}
+          <Tooltip title={output.chart.reason}><Tag>{CHART_NAMES[output.chart.type]}: {output.chart.reason}</Tag></Tooltip>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {faNum(r.rows.length)} ردیف{r.truncated ? " (بخشی از ردیف‌ها)" : ""} · {faNum(r.elapsedMs)} میلی‌ثانیه{r.cached ? " · از حافظه" : ""}
+          </Typography.Text>
         </Space>
-      }
-    >
-      {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-      <ReportChart ref={chartRef} result={r} type={type} settings={{ measure, stacked: visual?.stacked }} height={height} />
-      <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
-        {r.period && <Tag>{r.period.label}</Tag>}
-        {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}
-        <Tooltip title={output.chart.reason}><Tag>{CHART_NAMES[output.chart.type]}: {output.chart.reason}</Tag></Tooltip>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          {faNum(r.rows.length)} ردیف{r.truncated ? " (بخشی از ردیف‌ها)" : ""} · {faNum(r.elapsedMs)} میلی‌ثانیه{r.cached ? " · از حافظه" : ""}
-        </Typography.Text>
-      </Space>
-      <NarrativeBox narrative={narrative} onPolish={polish} polishing={polishing} />
-      {type !== "table" && (
-        <Collapse
-          ghost
-          style={{ marginTop: 8 }}
-          defaultActiveKey={visual?.showTable ? ["t"] : []}
-          items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} /> }]}
-        />
-      )}
-    </Card>
+        <NarrativeBox narrative={narrative} onPolish={polish} polishing={polishing} />
+        {type !== "table" && (
+          <Collapse
+            ghost
+            style={{ marginTop: 8 }}
+            defaultActiveKey={visual?.showTable ? ["t"] : []}
+            items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} /> }]}
+          />
+        )}
+      </Card>
+    </>
   );
 }
+
+/** What a print shows in place of a report or widget whose data may not leave the screen. */
+export const NOT_PRINTED = "این بخش بدون دسترسی «خروجی و چاپ» چاپ نمی‌شود.";

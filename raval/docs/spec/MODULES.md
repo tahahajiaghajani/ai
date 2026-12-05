@@ -201,6 +201,14 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   RTL legends. **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
+- **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
+  delivery, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
+  its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every
+  output (`/query`, `/nl`, `/{id}/run`, each dashboard widget) carries `canExport`, and a dashboard run its own;
+  the web offers no print, PDF, PNG or Excel without it and prints such a card as a notice only. A print or image
+  is allowed and audited by the server before the browser makes it (`POST /api/reports/printed` with the spec,
+  `/api/reports/{id}/printed`, `/api/dashboards/{id}/printed` with an optional `widgetId`; `format` print|png;
+  audit `report.printed` / `dashboard.printed`); a print the browser starts itself (Ctrl+P) is logged as it starts.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
@@ -209,7 +217,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   fastest historical handler); anomaly detection (robust z-score/MAD) on daily metrics; an `insights` job
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
   (Background priority).
-- **API** `/api/reports` (catalogue, query, nl, CRUD, export), `/api/dashboards`, `/api/analytics/*`.
+- **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
   page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).

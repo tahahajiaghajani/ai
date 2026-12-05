@@ -161,6 +161,46 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         return (d, p);
     }
 
+    // ------------------------------------------------------------------------------------------ exports, prints and images
+    // One rule for everything that takes a report's data off the screen — the Excel file, a scheduled delivery, the browser's
+    // print or PDF and a chart's image: «خروجی و چاپ» (ExportData) on the report or dashboard and on the data under it.
+
+    public const string NoExport = "دسترسی «خروجی و چاپ» برای این داده‌ها لازم است.";
+
+    /// <summary>Whether a result may leave the screen: export on the report (or the dashboard it sits on) and on its data.</summary>
+    public static bool MayExport(Perm report, Scope data) => report.Has(Perm.ExportData) && data.CanExport;
+
+    /// <summary>A saved report the person may export (its Excel file, print or image): 404 as for opening it, 403 without the right.</summary>
+    public async Task<(ReportRow Report, ScopeContext Context, DatasetDef Dataset)> ReportForExport(UserContext who, Guid id, CancellationToken ct)
+    {
+        var (r, p) = await ReportFor(who, id, Perm.None, ct);
+        if (!p.Has(Perm.ExportData)) throw ApiException.Forbidden(NoExport);
+        var sc = engine.Context(who);
+        var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+        if (!scope.CanExport) throw ApiException.Forbidden(NoExport);
+        return (r, sc, ds);
+    }
+
+    /// <summary>A dashboard the person may export (as a workbook, a print or an image).</summary>
+    public async Task<DashboardRow> DashboardForExport(UserContext who, Guid id, CancellationToken ct)
+    {
+        var (d, p) = await DashboardFor(who, id, Perm.None, ct);
+        if (!p.Has(Perm.ExportData)) throw ApiException.Forbidden(NoExport);
+        return d;
+    }
+
+    /// <summary>One widget of a dashboard the person may export, taken out on its own (its image): it must be one of the
+    /// dashboard's sheets in its Excel file — a report widget whose report the person reads and whose data they may export.</summary>
+    public async Task ExportableWidget(UserContext who, ScopeContext sc, DashboardRow dash, string widgetId, CancellationToken ct)
+    {
+        var w = dash.Layout.OfType<JsonObject>().FirstOrDefault(x => x.Str("id") == widgetId);
+        if (w is null || !Guid.TryParse(w.Str("reportId"), out var rid)) throw ApiException.NotFound("این بخش در داشبورد پیدا نشد.");
+        var r = await Report(rid, ct) ?? throw ApiException.NotFound("گزارش این بخش پیدا نشد.");
+        if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) throw ApiException.Forbidden(NoExport);
+        var (_, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+        if (!scope.CanExport) throw ApiException.Forbidden(NoExport);
+    }
+
     private async Task<(Guid Id, Guid SecurableId)> Workspace(UserContext who, Guid? workspaceId, CancellationToken ct)
     {
         if (workspaceId is null) throw ApiException.Validation(new Dictionary<string, string[]> { ["workspaceId"] = ["فضای کاری را انتخاب کنید."] });

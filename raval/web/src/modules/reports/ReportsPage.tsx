@@ -104,7 +104,7 @@ function Ask() {
       const a = await reportsApi.nl(q, dataset);
       setAnswer(a);
       if (a.ok && a.spec && a.result && a.chart && a.narrative) {
-        setOutput({ spec: a.spec, understood: a.understood ?? "", result: a.result, chart: a.chart, narrative: a.narrative });
+        setOutput({ spec: a.spec, understood: a.understood ?? "", result: a.result, chart: a.chart, narrative: a.narrative, canExport: a.canExport });
         setVisual({});
       }
       qc.invalidateQueries({ queryKey: ["report-questions"] });
