@@ -104,18 +104,18 @@ public static class TimerSpec
         var s = PersianText.ToLatinDigits(text.Trim());
         if (s.Length >= 4 && int.TryParse(s[..4], out var year) && year > 1700)
         {
-            var hasZone = s.EndsWith('Z') || s.EndsWith('z') || Regex.IsMatch(s, @"[+-]\d\d:?\d\d$") && s.Contains('T');
-            if (hasZone && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dto))
+            // RoundtripKind leaves a time without a zone as it is (Unspecified): Tehran's wall clock. With "Z" or an offset it
+            // is the instant the text names, read with that offset — never through the operating system's zone, which
+            // DateTimeStyles.None converted "2026-03-21 08:00+03:30" (no "T") to before
+            if (!DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed)) return false;
+            if (parsed.Kind == DateTimeKind.Unspecified)
             {
-                utc = dto.UtcDateTime;
+                utc = Jalali.FromTehran(parsed);
                 return true;
             }
-            if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var local))
-            {
-                utc = Jalali.FromTehran(DateTime.SpecifyKind(local, DateTimeKind.Unspecified));
-                return true;
-            }
-            return false;
+            if (!DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto)) return false;
+            utc = dto.UtcDateTime;
+            return true;
         }
         return Jalali.TryParse(s, out utc);
     }

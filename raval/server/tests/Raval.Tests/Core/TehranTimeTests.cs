@@ -5,6 +5,7 @@ using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json.Nodes;
 using Dapper;
+using Jint;
 using Raval.Core.Persian;
 using Raval.Tests.Infrastructure;
 
@@ -128,6 +129,82 @@ public class TehranTimeTests
             .Select(x => $"{x.Tehran:yyyy-MM-ddTHH:mm:ss} ({x.Kind}): {Jalali.FromTehran(x.Tehran):O}, the cases {x.At:O}").ToList();
         Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
         Assert.All(TehranCases.Walls, x => Assert.Equal(DateTimeKind.Utc, Jalali.FromTehran(x.Tehran).Kind));
+    }
+
+    [Fact]
+    public void TheEmbeddedTableIsTheCases()
+    {
+        Assert.Equal(TehranCases.InitialOffset, TehranClock.InitialOffset);
+        Assert.Equal(TehranCases.Transitions, TehranClock.Transitions);
+        Assert.All(TehranClock.Transitions, t => Assert.Equal(DateTimeKind.Utc, t.At.Kind));
+        Assert.Equal(TehranClock.CurrentOffset, TehranClock.Transitions[^1].Offset);
+    }
+
+    /// <summary>The TimeZoneInfo Jint's Date objects read (<see cref="Jalali.Tehran"/>) is the table: a minute, a second and a
+    /// tick around every transition and every three hours from 1900 to 2040, in its offsets and its conversions.</summary>
+    [Fact]
+    public void TheTimeZoneOfTheTableIsTheTable()
+    {
+        var zone = Jalali.Tehran;
+        Assert.Same(TehranClock.Zone, zone);
+        var instants = TehranCases.Grid(3).Concat(TehranCases.Transitions.SelectMany(t => new[] { t.At.AddTicks(-1), t.At.AddTicks(1) }))
+            .Append(DateTime.SpecifyKind(DateTime.MinValue.AddDays(1), DateTimeKind.Utc)).Append(new DateTime(9999, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var wrong = new List<string>();
+        foreach (var u in instants)
+        {
+            var table = TehranCases.OffsetAt(u);
+            var offset = zone.GetUtcOffset(u);
+            var local = TimeZoneInfo.ConvertTimeFromUtc(u, zone);
+            if (offset != TimeSpan.FromMinutes(table) || local != Jalali.ToTehran(u) || zone.GetUtcOffset(new DateTimeOffset(u)) != offset)
+                wrong.Add($"{u:O}: {offset}, {local:yyyy-MM-ddTHH:mm:ss.fffffff}; the table {table} minutes");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} instants:\n" + string.Join("\n", wrong.Take(20)));
+        Assert.False(zone.SupportsDaylightSavingTime && zone.IsDaylightSavingTime(new DateTime(2020, 7, 1, 0, 0, 0, DateTimeKind.Utc)));
+    }
+
+    /// <summary>Jint's Date objects (expressions and scripts) read the same clock: offsets, wall-clock parts and wall-clock
+    /// times written as local dates.</summary>
+    [Fact]
+    public void JintReadsTheTable()
+    {
+        var engine = new Engine(o => o.LocalTimeZone(Jalali.Tehran));
+        double Js(string script) => engine.Evaluate(script).AsNumber();
+        var wrong = new List<string>();
+        foreach (var (at, _) in TehranCases.Transitions)
+            foreach (var u in new[] { at.AddMinutes(-1), at.AddSeconds(-1), at, at.AddMinutes(1) })
+            {
+                var ms = new DateTimeOffset(u).ToUnixTimeMilliseconds();
+                var l = Jalali.ToTehran(u);
+                var got = (Offset: -Js($"new Date({ms}).getTimezoneOffset()"), Hours: Js($"new Date({ms}).getHours()"), Date: Js($"new Date({ms}).getDate()"));
+                if (got != (TehranCases.OffsetAt(u), l.Hour, l.Day)) wrong.Add($"{u:O}: {got}, the table {TehranCases.OffsetAt(u)} ({l:yyyy-MM-ddTHH:mm})");
+            }
+        foreach (var (tehran, at, kind) in TehranCases.Walls.Where(w => w.Tehran.Second == 0))
+        {
+            var ms = Js($"new Date({tehran.Year}, {tehran.Month - 1}, {tehran.Day}, {tehran.Hour}, {tehran.Minute}).getTime()");
+            if (ms != new DateTimeOffset(at).ToUnixTimeMilliseconds())
+                wrong.Add($"{tehran:yyyy-MM-ddTHH:mm} ({kind}): {DateTimeOffset.FromUnixTimeMilliseconds((long)ms):O}, the cases {at:O}");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count}:\n" + string.Join("\n", wrong.Take(30)));
+        // and the expression engine is wired to it
+        var hours = new Raval.Core.Expressions.ExpressionEngine().Evaluate("new Date(Date.UTC(2023, 6, 1)).getHours()", new Dictionary<string, JsonNode?>());
+        Assert.Equal("3", hours!.ToJsonString());
+    }
+
+    /// <summary>A date or time written without a zone is Tehran's wall clock, one with a zone the instant it names — never
+    /// read through the operating system's zone.</summary>
+    [Fact]
+    public void TextsAndValuesWithoutAZoneAreTehranTime()
+    {
+        Assert.True(Raval.Modules.Bpm.Calendar.TimerSpec.TryParseDate("2026-03-21 08:00+03:30", out var a));
+        Assert.Equal(new DateTime(2026, 3, 21, 4, 30, 0, DateTimeKind.Utc), a);
+        Assert.True(Raval.Modules.Bpm.Calendar.TimerSpec.TryParseDate("2026-03-21T08:00:00Z", out var b));
+        Assert.Equal(new DateTime(2026, 3, 21, 8, 0, 0, DateTimeKind.Utc), b);
+        Assert.True(Raval.Modules.Bpm.Calendar.TimerSpec.TryParseDate("1979-07-01 08:00", out var c));
+        Assert.Equal(new DateTime(1979, 7, 1, 3, 30, 0, DateTimeKind.Utc), c); // +04:30 that summer
+        Assert.Equal(new DateTime(2026, 3, 21, 4, 30, 0, DateTimeKind.Utc), TehranClock.Instant(new DateTime(2026, 3, 21, 8, 0, 0)));
+        Assert.Equal(new DateTime(2026, 3, 21, 8, 0, 0, DateTimeKind.Utc), TehranClock.Instant(new DateTime(2026, 3, 21, 8, 0, 0, DateTimeKind.Utc)));
+        var local = new DateTimeOffset(2026, 3, 21, 8, 0, 0, TimeSpan.FromHours(1)).LocalDateTime;
+        Assert.Equal(new DateTime(2026, 3, 21, 7, 0, 0, DateTimeKind.Utc), TehranClock.Instant(local));
     }
 
     [Fact]

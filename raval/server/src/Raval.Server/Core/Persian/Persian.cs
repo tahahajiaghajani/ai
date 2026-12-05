@@ -72,10 +72,11 @@ public static partial class PersianText
 }
 
 /// <summary>
-/// The Jalali (Solar Hijri) calendar in Tehran time, as SQL (core.g2j, core.j2g) and the browser (web/src/lib/jalali.ts)
-/// have it: the 33-year arithmetic (jdf), never .NET's PersianCalendar, which differs from it in the leap years of 1502–1503,
-/// 1535–1536, 1601–1602, 1634–1635, 1667–1668 and 1700. tests/Raval.Tests/Core/tehran-cases.json holds the days all three
-/// convert alike.
+/// The Jalali (Solar Hijri) calendar in Tehran time, as SQL (core.g2j, core.j2g, core.tehran_time) and the browser
+/// (web/src/lib/jalali.ts) have it: the 33-year arithmetic (jdf), never .NET's PersianCalendar (directly or through a
+/// fa-IR culture), which differs from it in the leap years of 1502–1503, 1535–1536, 1601–1602, 1634–1635, 1667–1668 and 1700;
+/// Tehran time is <see cref="TehranClock"/>'s embedded table, never the operating system's zone.
+/// tests/Raval.Tests/Core/tehran-cases.json holds the instants and days all three convert alike.
 /// </summary>
 public static class Jalali
 {
@@ -83,26 +84,18 @@ public static class Jalali
     /// in the Gregorian year 10000).</summary>
     public const int MinYear = 1, MaxYear = 9377;
 
-    public static readonly TimeZoneInfo Tehran = FindTehran();
+    /// <summary>Tehran's clock as a <see cref="TimeZoneInfo"/> (Jint's Date objects): <see cref="TehranClock.Zone"/>, built from
+    /// the embedded table, never the operating system's zone.</summary>
+    public static readonly TimeZoneInfo Tehran = TehranClock.Zone;
 
-    private static TimeZoneInfo FindTehran()
-    {
-        foreach (var id in new[] { "Asia/Tehran", "Iran Standard Time" })
-            try { return TimeZoneInfo.FindSystemTimeZoneById(id); } catch { /* try next */ }
-        return TimeZoneInfo.CreateCustomTimeZone("Tehran", TimeSpan.FromMinutes(210), "Tehran", "Tehran");
-    }
+    /// <summary>Tehran's wall-clock time (kind Unspecified) of an instant: <see cref="TehranClock.ToTehran"/>.</summary>
+    public static DateTime ToTehran(DateTime utc) => TehranClock.ToTehran(utc);
 
-    public static DateTime ToTehran(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), Tehran);
-
-    /// <summary>Tehran wall-clock time as UTC. A time the clocks skipped (00:00–01:00 on ۲ فروردین in the years of daylight
-    /// saving, before 1401) reads with the offset before the change, i.e. as the change's instant — a day that lost its
-    /// midnight still starts, at 01:00 — instead of throwing.</summary>
-    public static DateTime FromTehran(DateTime local)
-    {
-        var l = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
-        if (Tehran.IsInvalidTime(l)) return DateTime.SpecifyKind(l - Tehran.GetUtcOffset(l.AddDays(-1)), DateTimeKind.Utc);
-        return TimeZoneInfo.ConvertTimeToUtc(l, Tehran);
-    }
+    /// <summary>Tehran wall-clock time as UTC (<see cref="TehranClock.FromTehran"/>). A time the clocks skipped (00:00–01:00 on
+    /// ۲ فروردین in the years of daylight saving, before 1401) reads with the offset before the change, i.e. as the change's
+    /// instant — a day that lost its midnight still starts, at 01:00 — and a time they repeated (the hour before 31 Shahrivar
+    /// 00:00) as the later of its two instants; nothing throws.</summary>
+    public static DateTime FromTehran(DateTime local) => TehranClock.FromTehran(local);
 
     // ------------------------------------------------------------------ the calendar (the 33-year arithmetic)
 

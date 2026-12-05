@@ -8,6 +8,7 @@ using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Modules;
+using Raval.Core.Persian;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
@@ -431,7 +432,7 @@ public static class KartableEndpoints
             {
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.delegations (id, from_user, to_user, scope, valid_from, valid_to, reason, created_by) values (@id, @me, @to, @scope, @from, @until, @reason, @me)
-                    """, new { id, me, to = input.ToUserId, scope = new Jsonb(scope), from = input.ValidFrom.ToUniversalTime(), until = input.ValidTo.ToUniversalTime(), reason = input.Reason }, ct));
+                    """, new { id, me, to = input.ToUserId, scope = new Jsonb(scope), from = TehranClock.Instant(input.ValidFrom), until = TehranClock.Instant(input.ValidTo), reason = input.Reason }, ct));
                 // not a link that passes work an administrator delegated on someone's behalf on to that administrator
                 await delegations.DemandNoChainToRecorder(who, tx, id, ct);
                 await audit.Write(who, "delegation.created", "delegation", id.ToString(), new { to = input.ToUserId, input.ValidFrom, input.ValidTo, input.Processes }, null, tx, ct);
