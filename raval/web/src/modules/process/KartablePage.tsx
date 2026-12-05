@@ -1,5 +1,6 @@
 // «کارتابل»: folders (current, group queues, follow-up, done, drafts, CC) with counts and live refresh; bulk complete,
-// forward and initial over selected tasks (a result per task) and the recall of a forward from the follow-up folder.
+// forward and initial over selected tasks (a result per task) and the recall of a forward from the follow-up folder;
+// the SLA-breach risk of each open task, a high-risk filter and the sort by risk.
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -12,7 +13,7 @@ import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { formatJalali, tehranInstant } from "@/lib/jalali";
 import { processApi, useKartable, useKartableCounts, useKartableLive, type BulkResult, type FollowUpItem, type Outcome, type TaskListItem } from "./api";
-import { CaseNumber, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND } from "./shared";
+import { CaseNumber, DateText, OutcomeTag, SlaRiskTag, SlaTag, StatusTag, TASK_KIND } from "./shared";
 
 type BulkAction = "complete" | "forward" | "paraf";
 const BULK_LABEL: Record<BulkAction, string> = { complete: "انجام گروهی", forward: "ارجاع گروهی", paraf: "پاراف گروهی" };
@@ -47,6 +48,8 @@ export function KartablePage() {
   const queue = params.get("queue") ?? undefined;
   const [q, setQ] = useState("");
   const [overdue, setOverdue] = useState(params.get("overdue") === "1");
+  const [highRisk, setHighRisk] = useState(params.get("risk") === "high");
+  const [sort, setSort] = useState(params.get("sort") === "risk" ? "risk" : "");
   const [state, setState] = useState("open");
   const [page, setPage] = useState(1);
   const [delegOpen, setDelegOpen] = useState(false);
@@ -56,14 +59,18 @@ export function KartablePage() {
   const { modal } = App.useApp();
   useKartableLive();
   const counts = useKartableCounts();
-  const list = useKartable(folder, { queue, q: q || undefined, overdue: overdue || undefined, state: folder === "followup" ? state : undefined, page, pageSize: 20 });
+  const openFolder = folder === "current" || folder === "group";
+  const list = useKartable(folder, {
+    queue, q: q || undefined, overdue: overdue || undefined, state: folder === "followup" ? state : undefined,
+    risk: openFolder && highRisk ? "high" : undefined, sort: openFolder && sort ? sort : undefined, page, pageSize: 20,
+  });
   const c = counts.data?.counts;
   const go = (f: string, qu?: string) => {
     setPage(1);
     setSelected([]);
     setParams(qu ? { folder: f, queue: qu } : { folder: f });
   };
-  const selectable = folder === "current" || folder === "group";
+  const selectable = openFolder;
 
   // the forward of mine its receiver has not opened or claimed yet comes back to my kartable
   const recall = (taskId: string) => modal.confirm({
@@ -124,7 +131,7 @@ export function KartablePage() {
     { title: "آغازگر", dataIndex: "initiatorName", key: "init" },
     folder === "done"
       ? { title: "انجام", key: "done", render: (t: TaskListItem) => <><DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} /></> }
-      : { title: "مهلت", key: "due", render: (t: TaskListItem) => <SlaTag status={t.slaStatus} dueAt={t.dueAt} /> },
+      : { title: "مهلت", key: "due", render: (t: TaskListItem) => <><SlaTag status={t.slaStatus} dueAt={t.dueAt} /><SlaRiskTag risk={t.risk} /></> },
     { title: "رسیدن", key: "created", render: (t: TaskListItem) => <DateText value={t.createdAt} /> },
   ];
 
@@ -185,7 +192,12 @@ export function KartablePage() {
         <Col xs={24} md={18} lg={19}>
           <Space style={{ marginBottom: 12 }} wrap>
             <Input.Search allowClear placeholder="جستجو در شماره، عنوان و کار" onSearch={(v) => { setQ(v); setPage(1); }} style={{ width: 280 }} />
-            {(folder === "current" || folder === "group") && <Space><Switch size="small" checked={overdue} onChange={setOverdue} /> فقط گذشته از مهلت</Space>}
+            {openFolder && <Space><Switch size="small" checked={overdue} onChange={(v) => { setOverdue(v); setPage(1); }} /> فقط گذشته از مهلت</Space>}
+            {openFolder && <Space><Switch size="small" aria-label="فقط پرریسک" checked={highRisk} onChange={(v) => { setHighRisk(v); setPage(1); }} /> فقط پرریسک</Space>}
+            {openFolder && (
+              <Select aria-label="ترتیب" value={sort} onChange={(v) => { setSort(v); setPage(1); }} style={{ width: 170 }}
+                options={[{ value: "", label: "ترتیب کارتابل" }, { value: "risk", label: "بیشترین ریسک مهلت" }]} />
+            )}
             {folder === "followup" && (
               <Select value={state} onChange={setState} style={{ width: 160 }} options={[{ value: "open", label: "در جریان" }, { value: "closed", label: "بسته‌شده" }, { value: "all", label: "همه" }]} />
             )}

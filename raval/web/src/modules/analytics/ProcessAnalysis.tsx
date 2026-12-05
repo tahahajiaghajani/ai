@@ -3,7 +3,7 @@ import ReactECharts from "echarts-for-react";
 import { Alert, Button, Card, Col, Empty, List, Progress, Row, Segmented, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import { CheckCircleOutlined, CloseCircleOutlined, ExclamationCircleOutlined, MinusCircleOutlined, ThunderboltOutlined, WarningOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
@@ -205,7 +205,8 @@ function ForecastTab({ processId }: { processId: string }) {
   );
 }
 
-function RiskTab({ processId }: { processId: string }) {
+/** The open tasks of a process by SLA-breach risk: the case, the holder and a link to the task. */
+export function RiskTab({ processId }: { processId: string }) {
   const q = useQuery({ queryKey: ["open-risks", processId], queryFn: () => analyticsApi.openRisks(processId) });
   const counts = (q.data ?? []).reduce<Record<string, number>>((a, r) => ({ ...a, [r.level]: (a[r.level] ?? 0) + 1 }), {});
   return (
@@ -221,7 +222,9 @@ function RiskTab({ processId }: { processId: string }) {
         locale={{ emptyText: <Empty description="کار باز ندارد" /> }}
         pagination={faPagination(20)}
         columns={[
-          { key: "step", title: "مرحله", render: (_, r) => r.step },
+          { key: "step", title: "مرحله", render: (_, r) => <Link to={`/tasks/${r.taskId}`}>{r.step}</Link> },
+          { key: "case", title: "پرونده", render: (_, r) => <Link to={`/instances/${r.instanceId}`}><bdi className="ltr">{r.number ?? "—"}</bdi></Link> },
+          { key: "holder", title: "انجام‌دهنده", render: (_, r) => r.holderName ?? <span className="muted">صف گروهی</span> },
           { key: "level", title: "وضعیت", render: (_, r) => <RiskTag r={r} /> },
           { key: "risk", title: "احتمال نقض", render: (_, r) => (r.risk == null ? "—" : `${faNum(Math.round(r.risk * 100))}٪`) },
           { key: "elapsed", title: "گذشته (زمان کاری)", render: (_, r) => fmtWorkHours(r.elapsedHours) },

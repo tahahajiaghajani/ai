@@ -7,13 +7,15 @@ using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Settings;
+using Raval.Modules.Bpm.Api;
 using Raval.Modules.Reports;
 
 namespace Raval.Modules.Analytics;
 
 /// <summary>
 /// Analytics on the platform's real data (no model needed): process mining, forecasts with intervals, SLA-breach
-/// risk (also for the process module's kartable: GET /api/analytics/sla-risk?taskIds=…), workload and assignment
+/// risk (also the tag on the process module's kartable and task page, <see cref="ITaskRisks"/>, and the notice to a holder
+/// and their manager the first time a task turns high-risk, <see cref="SlaRiskAlertJob"/>), workload and assignment
 /// suggestions, anomalies and the daily insights.
 /// </summary>
 public sealed class AnalyticsModule : IModule
@@ -25,6 +27,9 @@ public sealed class AnalyticsModule : IModule
     {
         services.AddScoped<AnalyticsService>();
         services.AddScoped<InsightStore>();
+        services.AddScoped<ITaskRisks, AnalyticsTaskRisks>();
+        services.AddJobHandler<SlaRiskAlertJob>();
+        services.AddRecurringJob(SlaRiskAlertJob.KindName, Lanes.Reports, TimeSpan.FromMinutes(15));
         services.AddJobHandler<InsightsJob>();
         services.AddDailyJob(InsightsJob.KindName, Lanes.Reports, async sp =>
         {

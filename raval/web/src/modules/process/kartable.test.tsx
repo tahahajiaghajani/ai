@@ -1,10 +1,11 @@
 // The kartable as banks work it: initial and signature over the seal of the case data, forward with its recall, return to
-// any earlier step, information requests, bulk actions with a result per task and the printable case file.
+// any earlier step, information requests, bulk actions with a result per task, the printable case file and the SLA-breach
+// risk where the work is done.
 // Run: npx vitest run src/modules/process/kartable.test.tsx
 import { act, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigProvider, message } from "antd";
-import type { CaseFile, TaskDetail, TaskListItem, TimelineEntry } from "./api";
+import type { CaseFile, TaskDetail, TaskListItem, TaskRiskTag, TimelineEntry } from "./api";
 import { CasePrintPage } from "./CasePrintPage";
 import { KartablePage, sharedOutcomes } from "./KartablePage";
 import { TaskPage } from "./TaskPage";
@@ -514,6 +515,60 @@ describe("the printable case file", () => {
     expect(text).toContain("فیش-حقوقی.pdf");
     expect(text).toContain("چاپ: مریم کاظمی · ۱۴۰۵/۰۹/۱۰ ۱۲:۳۰");
     expect(page.div.querySelector(".no-print")?.textContent).toContain("چاپ");
+    await page.unmount();
+  }, 30_000);
+});
+
+describe("the SLA-breach risk where the work is done", () => {
+  const LABEL = { low: "ریسک کم", medium: "ریسک متوسط", high: "ریسک زیاد" } as const;
+  const risk = (level: keyof typeof LABEL, r: number, extra: Partial<TaskRiskTag> = {}): TaskRiskTag => ({
+    level, levelLabel: LABEL[level], risk: r, dueAt: "2026-12-05T09:00:00Z", basis: "heuristic", ...extra,
+  });
+
+  it("tags each open task of the kartable; the high-risk filter and the sort by risk are asked of the server", async () => {
+    const low = row({ id: "t1", number: "1405-00001", dueAt: "2026-12-20T07:00:00Z", risk: risk("low", 0.02) });
+    const high = row({ id: "t2", number: "1405-00002", dueAt: "2026-12-05T09:00:00Z", risk: risk("high", 0.73) });
+    const calls = fakeApi({
+      "GET /kartable/counts": () => counts,
+      "GET /kartable": (_body, q) => (q.get("risk") === "high"
+        ? { items: [high], total: 1, page: 1, pageSize: 20 }
+        : { items: [low, high], total: 2, page: 1, pageSize: 20 }),
+      "GET /processes/startable": () => [],
+    });
+    const page = await renderRoutes(kartableRoutes, "/kartable");
+    await waitFor(() => page.div.textContent!.includes("1405-00002"), "the rows");
+    const line = (n: string) => [...page.div.querySelectorAll("tbody tr")].find((r) => r.textContent!.includes(n));
+    expect(line("1405-00002")!.querySelector("[data-risk=high]")?.textContent).toBe("ریسک زیاد · ۷۳٪");
+    expect(line("1405-00001")!.querySelector("[data-risk=low]")?.textContent).toBe("ریسک کم · ۲٪");
+
+    const lists = () => calls.filter((c) => c.method === "GET" && c.path === "/kartable");
+    expect(lists()[0].query.get("risk")).toBeNull();
+    expect(lists()[0].query.get("sort")).toBeNull();
+    await click(page.div.querySelector<HTMLElement>("[aria-label='فقط پرریسک']")!);
+    await waitFor(() => lists().some((c) => c.query.get("risk") === "high"), "the high-risk filter");
+    await waitFor(() => !line("1405-00001"), "only the high-risk task");
+
+    const order = [...page.div.querySelectorAll(".ant-select")].find((x) => x.textContent!.includes("ترتیب کارتابل"))!;
+    await pick(order, "بیشترین ریسک مهلت");
+    await waitFor(() => lists().some((c) => c.query.get("sort") === "risk" && c.query.get("risk") === "high"), "the sort by risk");
+    await page.unmount();
+  }, 30_000);
+
+  it("the task page shows the probability, the probable finish and what the prediction rests on", async () => {
+    fakeApi({ "GET /tasks/t1": () => detail({}, { risk: risk("medium", 0.45, { basis: "step", samples: 40, expectedFinish: "2026-12-05T09:00:00Z" }) }) });
+    const page = await renderRoutes(taskRoutes, "/tasks/t1");
+    await waitFor(() => page.div.textContent!.includes("ریسک مهلت"), "the risk row");
+    expect(page.div.querySelector("[data-risk=medium]")?.textContent).toBe("ریسک متوسط · ۴۵٪");
+    expect(page.div.textContent).toContain("احتمال گذشتن از مهلت ۴۵٪ · پایان محتمل ۱۴۰۵/۰۹/۱۴ ۱۲:۳۰ · مبنا: سابقهٔ همین مرحله (۴۰ کار پیشین)");
+    await page.unmount();
+  }, 30_000);
+
+  it("the task page has no risk row for a task without a prediction", async () => {
+    fakeApi({ "GET /tasks/t1": () => detail({}, { risk: null }) });
+    const page = await renderRoutes(taskRoutes, "/tasks/t1");
+    await waitFor(() => page.div.textContent!.includes("تأیید مدیر شعبه"), "the task");
+    expect(page.div.textContent).not.toContain("ریسک مهلت");
+    expect(page.div.querySelector("[data-risk]")).toBeNull();
     await page.unmount();
   }, 30_000);
 });

@@ -13,7 +13,12 @@ using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Api;
 
-public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30);
+/// <summary>
+/// A kartable folder query. <c>Risk</c> = "high" keeps the tasks predicted to miss their due time (high risk or already
+/// past it); <c>Sort</c> = "risk" puts the riskiest first (both read the SLA-breach prediction, <see cref="ITaskRisks"/>).
+/// </summary>
+public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30,
+    string? Risk = null, string? Sort = null);
 /// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock.</summary>
 public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);
 
@@ -21,6 +26,9 @@ public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, s
 public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine engine, ModelCache models, IServiceProvider services)
 {
     private IFormRecords? Forms => services.GetService<IFormRecords>();
+
+    /// <summary>Most tasks of a folder a filter or sort by risk reads (in the folder's own order).</summary>
+    public const int RiskScanLimit = 2000;
 
     // ====================================================================================== who am I (for SQL)
     public sealed record ActorScope(Guid UserId, Guid[] Groups, Guid[] Units, string[] RoleKeys, string[] GlobalRoles, Guid[]? Processes);
@@ -155,11 +163,76 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         }
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and t.process_id = @pid"; }
         if (q.Overdue == true) where += " and t.sla_status = 'breached'";
+        var open = folder is "current" or "group";
+        if (open && (q.Risk == "high" || q.Sort == "risk")) return await ByRisk(who, q, page, where, order, args, ct);
         args.Add("size", page.SafeSize);
         args.Add("offset", page.Offset);
         var items = await db.Rows($"{TaskSelect} where {where} order by {order} limit @size offset @offset", args, ct);
         var total = await db.Scalar<long>($"select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id where {where}", args, ct);
+        if (open) await AttachRisks(who, items, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    /// <summary>
+    /// A folder filtered to the tasks predicted to miss their due time and/or ordered by that risk (past due first, then the
+    /// likeliest; the folder's own order among equals): the risk of every matching task is read (at most
+    /// <see cref="RiskScanLimit"/> of them, in the folder's order), then the page is cut.
+    /// </summary>
+    private async Task<object> ByRisk(UserContext who, KartableQuery q, PageQuery page, string where, string order, DynamicParameters args, CancellationToken ct)
+    {
+        var risks = services.GetService<ITaskRisks>() ?? throw new ApiException(503, "risk_unavailable", "پیش‌بینی ریسک مهلت در دسترس نیست.");
+        var ids = (await db.Query<Guid>(
+            $"select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id where {where} order by {order} limit {RiskScanLimit}",
+            args, ct)).ToList();
+        var tags = await risks.Of(who, ids, ct);
+        IEnumerable<Guid> chosen = ids;
+        if (q.Risk == "high") chosen = chosen.Where(id => tags.TryGetValue(id, out var r) && r.Level is "high" or "breached");
+        if (q.Sort == "risk") chosen = chosen.OrderByDescending(id => tags.TryGetValue(id, out var r) ? RiskRank(r) : -2); // a stable sort
+        var all = chosen.ToList();
+        var pageIds = all.Skip(page.Offset).Take(page.SafeSize).ToArray();
+        args.Add("pageIds", pageIds);
+        var rows = pageIds.Length == 0 ? [] : await db.Rows($"{TaskSelect} where t.id = any(@pageIds)", args, ct);
+        var at = pageIds.Select((id, n) => (id, n)).ToDictionary(x => x.id, x => x.n);
+        var items = rows.OrderBy(r => at[r["id"]!.GetValue<Guid>()]).ToList();
+        Attach(items, tags);
+        return new Paged<JsonObject>(items, all.Count, page.SafePage, page.SafeSize);
+    }
+
+    /// <summary>Past due first, then by the probability of missing the due time; a task without a prediction last.</summary>
+    public static double RiskRank(TaskRiskTag r) => r.Level == "breached" ? 2 : r.Risk ?? -1;
+
+    /// <summary>
+    /// The SLA-breach prediction on the open tasks of a kartable page. It is extra: when it cannot be read the page is shown
+    /// without it.
+    /// </summary>
+    private async Task AttachRisks(UserContext who, List<JsonObject> items, CancellationToken ct)
+    {
+        if (services.GetService<ITaskRisks>() is not { } risks) return;
+        var open = items.Where(x => x["status"]?.GetValue<string>() == "open").Select(x => x["id"]!.GetValue<Guid>()).ToList();
+        if (open.Count == 0) return;
+        try { Attach(items, await risks.Of(who, open, ct)); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            services.GetService<ILogger<ProcessQueries>>()?.LogWarning(e, "the SLA-breach risk of kartable tasks could not be read");
+        }
+    }
+
+    private static void Attach(List<JsonObject> items, IReadOnlyDictionary<Guid, TaskRiskTag> tags)
+    {
+        foreach (var x in items)
+            if (tags.TryGetValue(x["id"]!.GetValue<Guid>(), out var r)) x["risk"] = System.Text.Json.JsonSerializer.SerializeToNode(r, Json.Options);
+    }
+
+    /// <summary>The prediction for one open task (the task page), or null.</summary>
+    private async Task<TaskRiskTag?> RiskOf(UserContext who, TaskRow task, CancellationToken ct)
+    {
+        if (task.Status != "open" || services.GetService<ITaskRisks>() is not { } risks) return null;
+        try { return (await risks.Of(who, [task.Id], ct)).GetValueOrDefault(task.Id); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            services.GetService<ILogger<ProcessQueries>>()?.LogWarning(e, "the SLA-breach risk of task {Task} could not be read", task.Id);
+            return null;
+        }
     }
 
     private async Task<object> FollowUp(Guid me, KartableQuery q, PageQuery page, CancellationToken ct)
@@ -539,6 +612,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             actions,
             makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
             canAct = holder,
+            risk = await RiskOf(who, task, ct),
             seal,
             signWith,
             returnSteps = returnSteps.Select(x => new { x.NodeId, x.Name, x.ByName, x.CompletedAt }),

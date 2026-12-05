@@ -17,7 +17,7 @@ import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { useKartableLive, type Outcome, type TaskDetail } from "./api";
-import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SealText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, riskDetails, SealText, SlaRiskTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
 
 type Dialog = null | "forward" | "cc" | "delegate" | "return" | "info" | "reassign" | "comment" | "paraf" | "sign" | { outcome: Outcome };
 type ReturnStep = NonNullable<TaskDetail["returnSteps"]>[number];
@@ -205,6 +205,9 @@ export function TaskPage() {
               { key: "a", label: "انجام‌دهنده", children: t.names?.assignee ?? (t.candidates.length ? t.candidates.map((c) => <Tag key={c.type + c.id}>{c.name}</Tag>) : "—") },
               ...(t.names?.delegatedFrom ? [{ key: "df", label: "به جانشینی از", children: t.names.delegatedFrom }] : []),
               { key: "d", label: "مهلت", children: t.dueAt ? <><DateText value={t.dueAt} /> <SlaTag status={t.slaStatus} /></> : "—" },
+              ...(d.risk && ["low", "medium", "high"].includes(d.risk.level) ? [{
+                key: "risk", label: "ریسک مهلت", children: <><SlaRiskTag risk={d.risk} /><div className="muted" style={{ fontSize: 12 }}>{riskDetails(d.risk)}</div></>,
+              }] : []),
               { key: "c", label: "رسیدن", children: <DateText value={t.createdAt} /> },
               { key: "i", label: "آغازگر", children: t.names?.initiator ?? "—" },
               ...(t.completedAt ? [{ key: "done", label: "انجام", children: <>{t.names?.completedBy}{t.names?.onBehalfOf && ` (به جانشینی از ${t.names.onBehalfOf})`} · <DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} outcomes={t.outcomes} /></> }] : []),

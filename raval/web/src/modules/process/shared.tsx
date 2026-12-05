@@ -1,11 +1,12 @@
 // Labels, tags and small pieces shared by the pages of the process module.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useBlocker, type BlockerFunction } from "react-router";
-import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
+import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Tooltip, Typography, Upload, message } from "antd";
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
-import type { Attachment, TimelineEntry } from "./api";
+import { faNum } from "@/lib/persian";
+import type { Attachment, TaskRiskTag, TimelineEntry } from "./api";
 import "./process.css";
 
 export const INSTANCE_STATUS: Record<string, { label: string; color: string }> = {
@@ -107,6 +108,40 @@ export function SlaTag({ status, dueAt }: { status?: string; dueAt?: string | nu
       {s.label}
       {dueAt ? ` · ${relativeTime(dueAt)}` : ""}
     </Tag>
+  );
+}
+
+/** What an SLA-breach prediction rests on. */
+export const RISK_BASIS: Record<string, string> = {
+  step: "سابقهٔ همین مرحله",
+  process: "سابقهٔ همین فرایند",
+  heuristic: "زمان کاری سپری‌شده از مهلت",
+  overdue: "گذشته از مهلت",
+  none: "بی‌مهلت",
+};
+const RISK_COLOR: Record<string, string> = { low: "green", medium: "gold", high: "volcano", breached: "red" };
+
+/** «احتمال گذشتن از مهلت ۷۲٪ · پایان محتمل … · مبنا: سابقهٔ همین مرحله (۴۰ کار پیشین)» */
+export function riskDetails(r: TaskRiskTag): string {
+  const parts: string[] = [];
+  if (r.risk != null && r.level !== "breached") parts.push(`احتمال گذشتن از مهلت ${faNum(Math.round(r.risk * 100))}٪`);
+  if (r.expectedFinish) parts.push(`پایان محتمل ${formatJalali(r.expectedFinish, true)}`);
+  parts.push(`مبنا: ${RISK_BASIS[r.basis] ?? r.basis}${r.samples != null ? ` (${faNum(r.samples)} کار پیشین)` : ""}`);
+  return parts.join(" · ");
+}
+
+/**
+ * The predicted SLA-breach risk of an open task (low, medium or high, with its probability); the probable finish and the
+ * basis on hover. Nothing for a task without a due time or past it (the SLA tag says so).
+ */
+export function SlaRiskTag({ risk }: { risk?: TaskRiskTag | null }) {
+  if (!risk || risk.level === "none" || risk.level === "breached") return null;
+  return (
+    <Tooltip title={riskDetails(risk)}>
+      <Tag color={RISK_COLOR[risk.level]} data-risk={risk.level}>
+        {risk.levelLabel}{risk.risk != null ? ` · ${faNum(Math.round(risk.risk * 100))}٪` : ""}
+      </Tag>
+    </Tooltip>
   );
 }
 

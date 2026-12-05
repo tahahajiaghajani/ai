@@ -44,6 +44,22 @@ export interface Outcome {
   requireComment?: boolean;
 }
 
+/**
+ * The predicted SLA-breach risk of an open task (the analytics module's prediction, under the person's scope): the level,
+ * the probability of missing the due time, the probable finish and what the prediction rests on — the history of the same
+ * step or of the process, the share of the working budget spent ("heuristic"), "overdue", or "none" without a due time.
+ */
+export interface TaskRiskTag {
+  level: "low" | "medium" | "high" | "breached" | "none";
+  levelLabel: string;
+  risk?: number | null;
+  expectedFinish?: string | null;
+  dueAt?: string | null;
+  basis: "step" | "process" | "heuristic" | "overdue" | "none" | string;
+  /** the history's size (monitors only) */
+  samples?: number | null;
+}
+
 export interface TaskListItem {
   id: string;
   name: string;
@@ -74,6 +90,8 @@ export interface TaskListItem {
   escalationLevel: number;
   /** the step's outcomes (bulk completion offers those the selected tasks share) */
   outcomes?: Outcome[] | null;
+  /** the SLA-breach risk of an open task of the current and group folders (absent when it cannot be read) */
+  risk?: TaskRiskTag | null;
 }
 
 /** A case of the follow-up folder; recallTaskId is a forward of mine its receiver has not opened or claimed yet. */
@@ -228,6 +246,8 @@ export interface TaskDetail {
   >;
   makerChecker?: string | null;
   canAct: boolean;
+  /** The SLA-breach risk of the open task (null when it is not open or cannot be read). */
+  risk?: TaskRiskTag | null;
   /** SHA-256 of the case data the holder reads on this page (their unsent draft aside): initials and signatures carry it. */
   seal?: string | null;
   /** How a signature is confirmed: the one-time code of the person's two-step sign-in, else their password. */

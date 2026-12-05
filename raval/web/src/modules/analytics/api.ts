@@ -58,6 +58,11 @@ export interface TaskRisk {
   processName?: string;
   step?: string;
   assigneeId?: string;
+  /** the case: its id and number */
+  instanceId: string;
+  number?: string | null;
+  /** who holds the task (none for a task waiting in a queue) */
+  holderName?: string | null;
 }
 
 export interface Workload {

@@ -98,6 +98,15 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (`bpm.tasks.opened_at`), back to the holder it replaced. **Printable case file**: letterhead, Jalali dates, the
   step's form, the steps, initials and signatures with their seals, the history and the files; every opening
   is audited (`process.case_printed`).
+- **SLA risk where the work is done:** each open task of the current and group folders, and the task page, carries
+  the analytics module's prediction (`ITaskRisks`, under the person's process scope): the level, the probability of
+  missing the due time, the probable finish and its basis (the step's or the process's history, else the share of
+  the working budget spent). `risk=high` keeps the tasks predicted to miss their due time (high risk or past it),
+  `sort=risk` puts the riskiest first (past due, then the likeliest; at most 2000 tasks of a folder are read for
+  either, else 503 `risk_unavailable` without the analytics module). The first time a held task turns high-risk
+  (its due time still ahead) a job every 15 minutes (`analytics.sla-risk.alerts`, lane `reports`) tells its holder
+  and the holder's manager (`task.sla_risk`, once per task: `bpm.task_risk_alerts`); the manager only when they
+  may read the case. A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
 - **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
   آغازگر»), direct manager of initiator / of previous assignee, manager chain up N levels, expression, lane
   default, round-robin, least-loaded, same as step X.
@@ -113,14 +122,14 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
   history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
-  field states + data, the seal, how a signature is confirmed, the steps it may return to), task actions
+  field states + data, the seal, how a signature is confirmed, the steps it may return to, the SLA risk), task actions
   (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
   decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
   sets or removes only variables they read.
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
-  (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder), task
-  page, instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
+  (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
+  tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
   (`/instances/:id/print`), monitoring list, decision table editor, a home widget «کارهای من».
 - Permissions: `StartProcess` to start, `DesignProcess` to model/publish, `MonitorInstances` to see all
   instances, `ManageInstances` for admin actions; participants (initiator, assignees, candidates, CC) see their
@@ -222,14 +231,16 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
   per open task (empirical remaining-time distribution per process+node, by business time) shown in the kartable
-  via an API the process module can call; workload per person/unit and assignment suggestion (least loaded,
+  and on the task page (`ITaskRisks`), with the notice to a task's holder and their manager the first time it turns
+  high-risk (`SlaRiskAlertJob`, every 15 minutes, once per task); workload per person/unit and assignment suggestion (least loaded,
   fastest historical handler); anomaly detection (robust z-score/MAD) on daily metrics; an `insights` job
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
   (Background priority).
 - **API** `/api/reports` (catalogue, query, nl, CRUD, export), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
-  page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).
+  page (DFG/sankey, variants, bottlenecks, forecast, SLA risk with the case, the holder and a link to the task,
+  workload, insights).
 
 ## 6. Identity, administration & notifications — owner: admin
 Server `Modules/Identity/**`, `Modules/Admin/**`, `Modules/Notifications/**`, web `web/src/modules/admin/**`,
