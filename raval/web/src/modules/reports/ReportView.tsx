@@ -11,6 +11,7 @@ import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
 import { GoalEditor } from "./GoalEditor";
 import { SeriesEditor } from "./SeriesEditor";
+import { measuresKey } from "./visual";
 
 /** The measure choice of a chart that draws every measure (on two axes for two units). */
 const ALL = "*";
@@ -70,6 +71,12 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     setType(fittingTypes(output.result).includes(p) ? p : output.chart.type);
     setNarrative(output.narrative);
   }, [output]);
+  // other measures (an edited spec's preview): the measure chosen and the series are the visual's, which follows them
+  const measured = measuresKey(output.spec);
+  useEffect(() => {
+    setMeasure(visual?.measure);
+    setSeries(visual?.series);
+  }, [measured]);
 
   const ms = measuresOf(output.result.columns).filter((m) => m.type !== "date");
   const mixed = ms.some((m) => (m.format ?? "") !== (ms[0]?.format ?? ""));

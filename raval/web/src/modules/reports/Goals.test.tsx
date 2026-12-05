@@ -5,10 +5,12 @@ import { act, useState } from "react";
 import { ConfigProvider } from "antd";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
-import type { QueryResult, ReportOutput, Visual } from "./api";
+import type { Catalog, QueryResult, QuerySpec, ReportOutput, Visual } from "./api";
 import { KpiTiles, ResultTable } from "./charts/ReportChart";
 import { DashboardPage } from "./Dashboards";
+import { ReportPage } from "./ReportPage";
 import { ReportView } from "./ReportView";
+import { measureMoves, realignVisual } from "./visual";
 
 vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
 // jsdom draws no canvas
@@ -195,6 +197,73 @@ describe("a dashboard's KPI widget", () => {
     await waitFor(() => !!page.div.querySelector(".rpt-kpi"), "the tiles");
     expect(page.div.querySelector(".rpt-kpi")!.classList.contains("rpt-kpi-warning")).toBe(true);
     expect(page.div.querySelector(".rpt-kpi-goal")!.textContent).toContain("هدف ۹۵٪");
+    await page.unmount();
+  });
+});
+
+describe("a report's goals and series", () => {
+  const both = output.spec; // the on-time ratio (m0) and the count (m1)
+  const visual: Visual = { type: "bar", measure: "m1", goals: { m0: sla, m1: { target: 200 } }, series: { m0: { type: "line", axis: "left" }, m1: { type: "bar" } } };
+  const of = (...measures: QuerySpec["measures"]): QuerySpec => ({ ...both, measures });
+
+  it("follow their measure when the measures change, and go with one removed", () => {
+    // swapped (and relabelled): each keeps its own
+    expect(realignVisual(visual, both, of({ agg: "count", label: "شمار" }, { agg: "avg", field: "onTime" }))).toEqual(
+      { type: "bar", measure: "m0", goals: { m1: sla, m0: { target: 200 } }, series: { m1: { type: "line", axis: "left" }, m0: { type: "bar" } } });
+    // the ratio removed: the count's settings move to m0, the ratio's go
+    expect(realignVisual(visual, both, of({ agg: "count" }))).toEqual({ type: "bar", measure: "m0", goals: { m0: { target: 200 } }, series: { m0: { type: "bar" } } });
+    // another aggregation of the field is another measure
+    expect(realignVisual(visual, both, of({ agg: "avg", field: "onTime" }, { agg: "count_distinct", field: "branch" }))).toEqual(
+      { type: "bar", goals: { m0: sla }, series: { m0: { type: "line", axis: "left" } } });
+    // another dataset's measures are other measures; equal measures pair in order
+    expect(realignVisual(visual, both, { ...both, dataset: "system:cases" })).toEqual({ type: "bar" });
+    expect([...measureMoves(of({ agg: "count" }, { agg: "count" }), of({ agg: "sum", field: "x" }, { agg: "count" }, { agg: "count" }))]).toEqual([["m0", "m1"], ["m1", "m2"]]);
+  });
+
+  it("are saved with the measures the report page previewed, each on its own", async () => {
+    const catalog = {
+      datasets: [{
+        key: "system:tasks", label: "کارها", noun: "کار", group: "system", canExport: false, defaultTime: null,
+        fields: [
+          { key: "branch", label: "شعبه", type: "select", dimension: true, measure: false, filterable: true, aggs: ["count"], buckets: [], options: [{ value: "thr", label: "تهران" }], sensitive: false, masked: false, highCardinality: false },
+          { key: "onTime", label: "انجام در مهلت", type: "bool", dimension: false, measure: true, filterable: true, aggs: ["count", "avg"], buckets: [], sensitive: false, masked: false, highCardinality: false },
+        ],
+      }],
+      examples: [], aggregations: [], buckets: [], charts: [],
+    } as unknown as Catalog;
+    // the designer drops the ratio: the count is m0 now
+    const counted: ReportOutput = {
+      ...output, spec: of({ agg: "count" }),
+      result: { ...result, columns: [result.columns[0], { ...result.columns[2], key: "m0" }], rows: result.rows.map((x) => ({ d0: x.d0, d0Label: x.d0Label, m0: x.m1 })), totals: { m0: 220 } },
+    };
+    const calls = fakeApi({
+      "GET /reports/r1": () => ({
+        id: "r1", workspaceId: "w1", securableId: "s1", title: "انجام در مهلت", spec: both, source: "manual",
+        visual: { type: "table", measure: "m1", goals: { m0: sla, m1: { target: 200 } } },
+        createdAt: "2026-11-20T08:00:00Z", updatedAt: "2026-11-20T08:00:00Z", permissions: ["view_reports", "manage_reports"],
+      }),
+      "POST /reports/r1/run": () => output,
+      "GET /reports/catalog": () => catalog,
+      "GET /query/rql/fields": () => [],
+      "POST /reports/query": () => counted,
+      "PUT /reports/r1": () => null,
+    });
+    const page = await renderRoutes([{ path: "/reports/:id", element: theme(<ReportPage />) }], "/reports/r1");
+    await waitFor(() => page.div.querySelectorAll(".ant-table-tbody tr.ant-table-row").length === 3, "the report's table");
+    expect(cells(page.div, 1)).toEqual({ "تهران": "rpt-cell-good", "اصفهان": "rpt-cell-warning", "شیراز": "rpt-cell-critical" });
+
+    await click(button(page.div, "ویرایش"));
+    await waitFor(() => [...page.div.querySelectorAll("button")].some((b) => b.textContent?.trim() === "اجرای گزارش"), "the builder");
+    await click(button(page.div, "اجرای گزارش"));
+    await waitFor(() => page.div.querySelectorAll(".ant-table-thead th").length === 2, "the preview");
+    // the count is coloured by its own goal (under 200: red), not by the ratio's 95% that its column held
+    expect(cells(page.div, 1)).toEqual({ "تهران": "rpt-cell-critical", "اصفهان": "rpt-cell-critical", "شیراز": "rpt-cell-critical" });
+
+    await click(button(page.div, "ذخیرهٔ تغییرات"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    const saved = calls.find((c) => c.method === "PUT")!.body;
+    expect(saved.spec.measures).toEqual([{ agg: "count" }]);
+    expect(saved.visual).toEqual({ type: "table", measure: "m0", goals: { m0: { target: 200 } } });
     await page.unmount();
   });
 });

@@ -226,7 +226,11 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   warning or critical; the first that holds wins, else the target decides). KPI tiles take the status colour and
   show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
   The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
-  (422; the same checks in `charts/goals.ts`). A **pivot** takes 2–3 groupings and any measures: the last
+  (422; the same checks in `charts/goals.ts`). A visual is of its spec's measures: when they change, its goals,
+  series and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
+  its new column and go with a measure removed — the saved one when a spec is saved without a visual
+  (`Visuals.Realign`), the one being edited when the report page previews an edited spec (`visual.ts`); a visual
+  saved with a spec is that spec's. A **pivot** takes 2–3 groupings and any measures: the last
   grouping across (every measure under each of its values, then «جمع»), the others down — an outer grouping's
   line folds its inner ones and carries their subtotals —, «جمع کل» at the foot. Every subtotal is the
   database's, from one `grouping sets` query over the same rows (`QueryResult.pivot`: `rows`, `column`, `totals`

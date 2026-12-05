@@ -811,4 +811,45 @@ public class ReportPureTests
         Assert.Equal(Jalali.ToUtc(1405, 9, 30, 9, 0), ScheduleCalc.Next(monthly, Now));
         Assert.Throws<Raval.Core.Http.ApiException>(() => ScheduleCalc.Next(JsonNode.Parse("""{"every":"hourly"}""")!.AsObject(), Now));
     }
+
+    /// <summary>A report's goals, series and chosen measure are kept per measure column (m0 …): when its measures change they
+    /// follow their measure — its aggregation of its field, whatever its label — and go with it, never staying on the column
+    /// for the measure that comes to hold it.</summary>
+    [Fact]
+    public void AVisualFollowsItsMeasuresWhenTheyChange()
+    {
+        static QuerySpec Of(string dataset, params (string Agg, string? Field, string? Label)[] measures) => new()
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [.. measures.Select(m => new MeasureSpec { Agg = m.Agg, Field = m.Field, Label = m.Label })],
+        };
+        static void Same(string expected, JsonNode actual) =>
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected), actual), $"expected {expected}, got {actual.ToJsonString()}");
+
+        var visual = JsonNode.Parse("""
+            {"type":"bar","stacked":true,"measure":"m1","showTable":true,
+             "goals":{"m0":{"target":80,"critical":40},"m1":{"better":"lower","target":2.5e9},"m2":{"target":1}},
+             "series":{"m0":{"type":"line","axis":"left"},"m1":{"type":"bar"}}}
+            """)!.AsObject();
+        var countAndSum = Of("form:loan", ("count", null, null), ("sum", "amount", null));
+
+        // reordered (and relabelled): each keeps its own; a key no measure had (m2) is gone
+        Same("""
+            {"type":"bar","stacked":true,"measure":"m0","showTable":true,
+             "goals":{"m1":{"target":80,"critical":40},"m0":{"better":"lower","target":2.5e9}},
+             "series":{"m1":{"type":"line","axis":"left"},"m0":{"type":"bar"}}}
+            """, Visuals.Realign(visual, countAndSum, Of("form:loan", ("sum", "amount", "مبلغ کل"), ("count", null, null))));
+        // the count removed: its goal and series go with it, the sum's move to m0
+        Same("""{"type":"bar","stacked":true,"measure":"m0","showTable":true,"goals":{"m0":{"better":"lower","target":2.5e9}},"series":{"m0":{"type":"bar"}}}""",
+            Visuals.Realign(visual, countAndSum, Of("form:loan", ("sum", "amount", null))));
+        // the sum's field or aggregation changed: another measure, which takes none of its settings
+        Same("""{"type":"bar","stacked":true,"showTable":true,"goals":{"m0":{"target":80,"critical":40}},"series":{"m0":{"type":"line","axis":"left"}}}""",
+            Visuals.Realign(visual, countAndSum, Of("form:loan", ("count", null, null), ("avg", "amount", null))));
+        // equal measures pair in order; another dataset's measures are other measures
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m1", ["m1"] = "m2" },
+            Visuals.Moves(Of("form:loan", ("count", null, null), ("count", null, null)), Of("form:loan", ("sum", "amount", null), ("count", null, null), ("count", null, null))));
+        Same("""{"type":"bar","stacked":true,"showTable":true}""", Visuals.Realign(visual, countAndSum, Of("form:other", ("count", null, null), ("sum", "amount", null))));
+        // the same measures keep everything they had
+        Assert.Equal(new Dictionary<string, string> { ["m0"] = "m0", ["m1"] = "m1" }, Visuals.Moves(countAndSum, countAndSum));
+    }
 }

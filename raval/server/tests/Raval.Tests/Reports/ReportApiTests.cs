@@ -383,6 +383,44 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task AReportsGoalsAndSeriesFollowTheirMeasuresWhenItsSpecChanges()
+    {
+        // the number of loans (at least 80, red under 40) and their amount (lower is better: 2.5e9, red over 4e9) by branch
+        var analyst = await fx.Client("rpt_analyst");
+        object Spec(params object[] measures) => new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures };
+        object count = new { agg = "count" }, amount = new { agg = "sum", field = "amount" };
+        var visual = JsonNode.Parse("""
+            {"type":"bar","measure":"m1",
+             "goals":{"m0":{"target":80,"critical":40},"m1":{"better":"lower","target":2.5e9,"critical":4e9}},
+             "series":{"m0":{"type":"line","axis":"left"},"m1":{"type":"bar"}}}
+            """)!;
+        var id = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌ها و هدف‌هایشان", spec = Spec(count, amount), visual }))["id"]!.ToString();
+        async Task<JsonNode> Saved(object spec)
+        {
+            Assert.Equal(HttpStatusCode.OK, (await analyst.PutAsJsonAsync($"/api/reports/{id}", new { title = "وام‌ها و هدف‌هایشان", spec })).StatusCode);
+            return (await analyst.GetJson($"/api/reports/{id}"))["visual"]!;
+        }
+
+        // the measures swapped: each goal and series stays with its measure
+        Same("""
+            {"type":"bar","measure":"m0",
+             "goals":{"m1":{"target":80,"critical":40},"m0":{"better":"lower","target":2500000000,"critical":4000000000}},
+             "series":{"m1":{"type":"line","axis":"left"},"m0":{"type":"bar"}}}
+            """, await Saved(Spec(amount, count)));
+        // the number dropped: its goal goes with it, never onto the amount that now holds its column
+        var amountOnly = """{"type":"bar","measure":"m0","goals":{"m0":{"better":"lower","target":2500000000,"critical":4000000000}},"series":{"m0":{"type":"bar"}}}""";
+        Same(amountOnly, await Saved(Spec(amount)));
+        var run = await analyst.PostJson($"/api/reports/{id}/run", new { });
+        Assert.Equal("sum", run["result"]!["columns"]!.AsArray().Single(c => c!["key"]!.ToString() == "m0")!["agg"]!.ToString());
+        Same(amountOnly, run["extra"]!["visual"]);
+        // added back, the number has no goal until one is set; a visual sent with a spec is that spec's, as it is
+        Same(amountOnly, await Saved(Spec(amount, count)));
+        Assert.Equal(HttpStatusCode.OK, (await analyst.PutAsJsonAsync($"/api/reports/{id}",
+            new { title = "وام‌ها و هدف‌هایشان", spec = Spec(count, amount), visual = new { type = "kpi", goals = new { m0 = new { target = 90 } } } })).StatusCode);
+        Same("""{"type":"kpi","goals":{"m0":{"target":90}}}""", (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+    }
+
+    [DbFact]
     public async Task DashboardsRunWidgetsWithGlobalFilters()
     {
         var analyst = await fx.Client("rpt_analyst");

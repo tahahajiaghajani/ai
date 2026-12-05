@@ -12,6 +12,7 @@ import { reportsApi, type NlAnswer, type QuerySpec, type ReportOutput, type Visu
 import { Builder, datasetOptions } from "./Builder";
 import { CHART_NAMES, faPagination } from "./format";
 import { ReportView } from "./ReportView";
+import { realignVisual } from "./visual";
 
 export function useCatalog() {
   return useQuery({ queryKey: ["reports-catalog"], queryFn: reportsApi.catalog, staleTime: 60_000 });
@@ -119,6 +120,9 @@ function Ask() {
     setBusy(true);
     try {
       const o = await reportsApi.query(spec);
+      // the visual set so far follows its measures to the new columns
+      const from = output?.spec;
+      if (from) setVisual((v) => realignVisual(v, from, o.spec));
       setOutput(o);
       setAnswer((a) => (a ? { ...a, understood: o.understood, unknown: [], notes: [] } : a));
     } catch (e) {

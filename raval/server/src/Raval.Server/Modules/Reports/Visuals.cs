@@ -10,7 +10,8 @@ namespace Raval.Modules.Reports;
 /// higher or lower being better), the gauge's scale, and table cell rules (above or below a value → a status colour); and
 /// per measure column of a bar, line or area chart its series (<c>series</c>: bars or a line, the right — main — or left
 /// value axis, or hidden; the web keeps one unit per axis). Kept as written only where it is one of these; anything else is
-/// dropped, and a goal that contradicts itself is refused.
+/// dropped, and a goal that contradicts itself is refused. A visual is of its spec's measures: when they change, what it keeps
+/// per measure column follows its measure (<see cref="Realign"/>).
 /// </summary>
 public static partial class Visuals
 {
@@ -59,6 +60,56 @@ public static partial class Visuals
             if (clean.Count > 0) o["series"] = clean;
         }
         return o;
+    }
+
+    /// <summary>
+    /// The visual of a report whose measures were <paramref name="from"/>'s, for <paramref name="to"/>'s: what it keeps per
+    /// measure column — goals, series and the measure chosen — moves with its measure to the column that measure has now, and
+    /// goes with a measure removed; the rest stays. A measure is its aggregation of its field (its label aside), the n-th of
+    /// equal ones the n-th; none is the same in another dataset.
+    /// </summary>
+    public static JsonObject Realign(JsonObject visual, QuerySpec from, QuerySpec to)
+    {
+        var moves = Moves(from, to);
+        var o = new JsonObject();
+        foreach (var (key, node) in visual)
+        {
+            if (key == "measure")
+            {
+                if (node is JsonValue v && v.TryGetValue<string>(out var m) && moves.TryGetValue(m, out var now)) o[key] = now;
+            }
+            else if (key is "goals" or "series" && node is JsonObject per)
+            {
+                var kept = new JsonObject();
+                foreach (var (k, n) in per)
+                    if (moves.TryGetValue(k, out var now)) kept[now] = n?.DeepClone();
+                if (kept.Count > 0) o[key] = kept;
+            }
+            else o[key] = node?.DeepClone();
+        }
+        return o;
+    }
+
+    /// <summary>Where each measure column of <paramref name="from"/> is in <paramref name="to"/> (m1 → m0 …); a measure removed is
+    /// nowhere.</summary>
+    public static Dictionary<string, string> Moves(QuerySpec from, QuerySpec to)
+    {
+        var moves = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.Equals(from.Dataset, to.Dataset, StringComparison.Ordinal)) return moves;
+        var taken = new bool[to.Measures.Count];
+        for (var i = 0; i < from.Measures.Count; i++)
+        {
+            var a = from.Measures[i];
+            for (var j = 0; j < to.Measures.Count; j++)
+            {
+                var b = to.Measures[j];
+                if (taken[j] || a.Agg != b.Agg || (a.Field ?? "") != (b.Field ?? "")) continue;
+                taken[j] = true;
+                moves[$"m{i}"] = $"m{j}";
+                break;
+            }
+        }
+        return moves;
     }
 
     private static (JsonObject Goal, string? Error) Goal(JsonObject g)

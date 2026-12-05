@@ -261,7 +261,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var (r, _) = await ReportFor(who, id, Perm.ManageReports, ct);
         var title = Title(input.Title);
         var spec = input.Spec is null ? r.Query : await CheckSpec(who, input.Spec, ct);
-        var visual = input.Visual is null ? r.Visual : Visuals.Clean(input.Visual);
+        // a visual sent is of the spec it is saved with; the saved one, kept, follows its measures to their columns
+        var visual = input.Visual is not null ? Visuals.Clean(input.Visual) : input.Spec is null ? r.Visual : Visuals.Realign(r.Visual, r.Query, spec);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
