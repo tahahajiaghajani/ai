@@ -21,10 +21,38 @@ public class AlertPolicyTests
 {
     private static readonly DateTime T0 = new(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
 
-    private static AlertState Step(AlertState? state, string severity, DateTime at, out AlertNotice notice, TimeSpan delay = default)
+    private static AlertState Step(AlertState? state, string severity, DateTime at, out AlertNotice notice, TimeSpan delay = default, DateTime? latest = null)
     {
-        (var next, notice) = AlertPolicy.Decide(state, severity, delay, at, repeatHours: 12);
+        (var next, notice) = AlertPolicy.Decide(state, severity, delay, at, repeatHours: 12, latest);
         return next;
+    }
+
+    /// <summary>
+    /// A problem that counts events (jobs that died) is told again when more of them happened since its last notice:
+    /// news, not the same problem going on — at most once per half hour, so a trickle is not a notice a minute.
+    /// </summary>
+    [Fact]
+    public void MoreOfAProblemSinceItsLastNoticeIsToldAgainAtMostEveryHalfHour()
+    {
+        var s = Step(null, "warning", T0, out var n, latest: T0.AddMinutes(-1));
+        Assert.Equal(AlertNotice.Fire, n);
+        // nothing new: the same problem going on
+        s = Step(s, "warning", T0.AddHours(2), out n, latest: T0.AddMinutes(-1));
+        Assert.Equal(AlertNotice.None, n);
+        // more since the notice, which is more than half an hour old: told at once
+        s = Step(s, "warning", T0.AddHours(2).AddMinutes(1), out n, latest: T0.AddHours(2));
+        Assert.Equal(AlertNotice.Update, n);
+        Assert.Equal((T0, T0.AddHours(2).AddMinutes(1), "warning"), (s.Since, s.NotifiedAt!.Value, s.NotifiedSeverity));
+        // more a few minutes later: told half an hour after that notice, not before
+        s = Step(s, "warning", T0.AddHours(2).AddMinutes(10), out n, latest: T0.AddHours(2).AddMinutes(9));
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddHours(2).AddMinutes(31), out n, latest: T0.AddHours(2).AddMinutes(9));
+        Assert.Equal(AlertNotice.Update, n);
+        Step(s, "warning", T0.AddHours(2).AddMinutes(32), out n, latest: T0.AddHours(2).AddMinutes(9));
+        Assert.Equal(AlertNotice.None, n);
+        // a worsening is still told at once
+        Step(s, "critical", T0.AddHours(2).AddMinutes(33), out n, latest: T0.AddHours(2).AddMinutes(33));
+        Assert.Equal(AlertNotice.Escalate, n);
     }
 
     [Fact]
@@ -203,6 +231,24 @@ public class HealthRuleTests
         // the other rules' notices open the health tab
         Assert.Null(AlertRules.Abandoned([], "M").Link);
     }
+
+    /// <summary>One job died and was told, and waits in the dead-letter view; two hours later a connector's jobs die,
+    /// nineteen within the hour (short of a burst): they are told, not taken for the first one going on.</summary>
+    [Fact]
+    public void JobsThatDieWhileAnotherWaitsInTheDeadLetterViewAreNews()
+    {
+        var t0 = new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+        var first = AlertRules.DeadJobs([("notify.deliver", 1, 1)], latest: t0.AddSeconds(-20));
+        var (state, notice) = AlertPolicy.Decide(null, first.Severity, first.Delay, t0, 12, first.Latest);
+        Assert.Equal(AlertNotice.Fire, notice);
+        var later = AlertRules.DeadJobs([("connector.sync", 19, 19), ("notify.deliver", 1, 0)], latest: t0.AddHours(2));
+        Assert.Equal(("warning", t0.AddHours(2)), (later.Severity, later.Latest));
+        Assert.Contains("connector.sync: ۱۹", later.Message);
+        (_, notice) = AlertPolicy.Decide(state, later.Severity, later.Delay, t0.AddHours(2).AddMinutes(1), 12, later.Latest);
+        Assert.Equal(AlertNotice.Update, notice);
+        // none left: nothing to be news of
+        Assert.Null(AlertRules.DeadJobs([], latest: t0).Latest);
+    }
 }
 
 /// <summary>Alerts reach the people who can act on them, once, in the app and by email, and are listed for operators.</summary>
@@ -328,6 +374,57 @@ public class HealthAlertTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(told.Count, resolved.Count);
         Assert.All(resolved, n => Assert.StartsWith("رفع شد: ", n.Title));
         await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where id = @job", new { job });
+    }
+
+    /// <summary>
+    /// The dead-letter alert was told for a job nobody has dealt with yet; then a connector's jobs die, three of them (no
+    /// burst): that is news, told — at most once per half hour after the last notice — not "the same problem going on"
+    /// until the repeat hours have passed, and the notice names them.
+    /// </summary>
+    [DbFact]
+    public async Task JobsThatDieWhileAnotherWaitsInTheDeadLetterViewAreToldToo()
+    {
+        await Quiet();
+        var op = await Operator("dead_news_operator");
+        // the key's state of the other tests is not this test's
+        await Db.Exec("delete from core.health_alerts where key = 'jobs:dead'");
+        await Db.Exec("""
+            insert into core.jobs (id, lane, kind, status, attempts, last_error, finished_at)
+            values (gen_random_uuid(), 'archive', 'test.mail', 'dead', 5, 'SMTP server down', now() - interval '1 minute')
+            """);
+        var s = new MonitoringSettings();
+        var now = DateTime.UtcNow;
+        async Task<List<AlertSignal>> Dead(DateTime at) => (await Alerts.Signals(s, at, default)).Where(x => x.Key == "jobs:dead").ToList();
+        try
+        {
+            Assert.Equal(1, await Alerts.Apply(await Dead(now), s, now, default));
+            var told = (await Notices("jobs:dead")).Count();
+            Assert.Equal(0, await Alerts.Apply(await Dead(now.AddMinutes(1)), s, now.AddMinutes(1), default));
+
+            await Db.Exec("""
+                insert into core.jobs (id, lane, kind, status, attempts, last_error, finished_at)
+                select gen_random_uuid(), 'archive', 'test.core_banking', 'dead', 5, 'connection refused', now() from generate_series(1, 3)
+                """);
+            var signal = Assert.Single(await Dead(now.AddMinutes(2)));
+            Assert.Equal("warning", signal.Severity);
+            // half an hour after the last notice at most: a trickle of deaths is not a notice a minute
+            Assert.Equal(0, await Alerts.Apply([signal], s, now.AddMinutes(2), default));
+            Assert.Equal(1, await Alerts.Apply(await Dead(now.AddMinutes(30)), s, now.AddMinutes(30), default));
+            var news = (await Notices("jobs:dead")).Skip(told).ToList();
+            Assert.Contains(news, n => n.UserId == op);
+            Assert.All(news, n =>
+            {
+                Assert.StartsWith("هشدار: ", n.Title);
+                Assert.Contains("test.core_banking: ۳", n.Body);
+            });
+            // told: nothing new since
+            Assert.Equal(0, await Alerts.Apply(await Dead(now.AddMinutes(61)), s, now.AddMinutes(61), default));
+        }
+        finally
+        {
+            await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where kind in ('test.mail', 'test.core_banking') and status = 'dead'");
+            await Db.Exec("delete from core.health_alerts where key = 'jobs:dead'");
+        }
     }
 
     [DbFact]

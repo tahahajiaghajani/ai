@@ -21,28 +21,35 @@ namespace Raval.Modules.Admin;
 /// What one rule found about one subject: its key (<c>rule:subject</c>, with <c>@machine</c> for what each server has
 /// of its own: disks, memory, the AI runtime, the certificate it serves), ok / warning / critical, the people who can
 /// act on it (holders of any of the <paramref name="Audience"/> permissions), how long a problem must last before
-/// it is told and the page its notice opens (<paramref name="Link"/>; the health tab when null).
+/// it is told and the page its notice opens (<paramref name="Link"/>; the health tab when null). A rule that counts
+/// events (jobs that died) gives when the newest of them happened (<paramref name="Latest"/>): one newer than the last
+/// notice is news, told again (<see cref="AlertNotice.Update"/>).
 /// </summary>
 public sealed record AlertSignal(string Key, string Rule, string Severity, string Title, string Message, Perm Audience, TimeSpan Delay = default,
-    string? Link = null);
+    string? Link = null, DateTime? Latest = null);
 
 /// <summary>The stored state of a key: the current severity since when, and the last notice (its severity; ok = resolved).</summary>
 public sealed record AlertState(string Severity, DateTime Since, DateTime? NotifiedAt, string? NotifiedSeverity);
 
-public enum AlertNotice { None, Fire, Escalate, Repeat, Resolve }
+/// <summary>What a round tells about a key: nothing, a problem, a worsening, more of it since the last notice (news of a
+/// problem that counts events), the same problem going on (after the repeat hours), its resolution.</summary>
+public enum AlertNotice { None, Fire, Escalate, Repeat, Resolve, Update }
 
 /// <summary>
-/// When a problem is told: once it has lasted the rule's delay; again at once when it gets worse, and after the
-/// settings' repeat hours while it lasts; «resolved» once it has been fine for 10 minutes. A problem that comes back
-/// within 30 minutes of its resolution notice is told only after those 30 minutes (a flapping check sends one
-/// notice per half hour at most).
+/// When a problem is told: once it has lasted the rule's delay; again at once when it gets worse, when more of it
+/// happened since its last notice (<see cref="AlertSignal.Latest"/>: other jobs died) and that notice is half an hour
+/// old, and after the settings' repeat hours while it lasts; «resolved» once it has been fine for 10 minutes. A
+/// problem that comes back within 30 minutes of its resolution notice is told only after those 30 minutes (a flapping
+/// check — or a trickle of events — sends one notice per half hour at most).
 /// </summary>
 public static class AlertPolicy
 {
     public static readonly TimeSpan Quiet = TimeSpan.FromMinutes(30);
     public static readonly TimeSpan ResolveAfter = TimeSpan.FromMinutes(10);
 
-    public static (AlertState Next, AlertNotice Notice) Decide(AlertState? previous, string severity, TimeSpan delay, DateTime now, int repeatHours)
+    /// <param name="latest">When the newest of what the problem counts happened (<see cref="AlertSignal.Latest"/>).</param>
+    public static (AlertState Next, AlertNotice Notice) Decide(AlertState? previous, string severity, TimeSpan delay, DateTime now, int repeatHours,
+        DateTime? latest = null)
     {
         var prev = previous ?? new AlertState(HealthRules.Ok, now, null, null);
         var problem = severity != HealthRules.Ok;
@@ -55,8 +62,10 @@ public static class AlertPolicy
         }
         else if (problem)
         {
+            var last = prev.NotifiedAt!.Value;
             if (HealthRules.Rank(severity) > HealthRules.Rank(prev.NotifiedSeverity!)) notice = AlertNotice.Escalate;
-            else if (now - prev.NotifiedAt!.Value >= TimeSpan.FromHours(repeatHours)) notice = AlertNotice.Repeat;
+            else if (latest > last && now - last >= Quiet) notice = AlertNotice.Update;
+            else if (now - last >= TimeSpan.FromHours(repeatHours)) notice = AlertNotice.Repeat;
         }
         else if (told && now - since >= ResolveAfter) notice = AlertNotice.Resolve;
         return notice == AlertNotice.None
@@ -128,10 +137,12 @@ public static class AlertRules
 
     /// <summary>
     /// Jobs that ran out of attempts and wait in the dead-letter view until they are run again or discarded (by kind,
-    /// most first, with how many died in the last hour): told when the first one dies, again at once when
-    /// <see cref="DeadBurst"/> or more die within an hour, resolved when none is left. The notice opens the view.
+    /// most first, with how many died in the last hour; <paramref name="latest"/>: when the last of them died): told when
+    /// the first one dies, again at once when <see cref="DeadBurst"/> or more die within an hour, again when others died
+    /// since the last notice (half an hour after it at the soonest: <see cref="AlertPolicy"/>) — a job left in the view
+    /// never hides the ones that die after it — and resolved when none is left. The notice opens the view.
     /// </summary>
-    public static AlertSignal DeadJobs(IReadOnlyList<(string Kind, int Count, int LastHour)> kinds)
+    public static AlertSignal DeadJobs(IReadOnlyList<(string Kind, int Count, int LastHour)> kinds, DateTime? latest = null)
     {
         var total = kinds.Sum(k => k.Count);
         var lastHour = kinds.Sum(k => k.LastHour);
@@ -141,7 +152,7 @@ public static class AlertRules
                 : $"{Fa(total)} کار پس از همهٔ تلاش‌هایش متوقف شده است" + (lastHour > 0 ? $"، {Fa(lastHour)} کار در یک ساعت گذشته" : "") + " ("
                   + string.Join("، ", kinds.Take(5).Select(k => $"{k.Kind}: {Fa(k.Count)}")) + (kinds.Count > 5 ? "، …" : "")
                   + ")؛ در «صف کارها ← کارهای ناموفق» علت را ببینید و آن‌ها را دوباره اجرا کنید یا کنار بگذارید.",
-            Perm.ManageQueue, Link: "/admin/queue?tab=dead");
+            Perm.ManageQueue, Link: "/admin/queue?tab=dead", Latest: total == 0 ? null : latest);
     }
 
     /// <summary>Handlers of this server given up after their time limit that still run (<see cref="JobWorker.Abandoned"/>).</summary>
@@ -231,10 +242,11 @@ public sealed class HealthAlertService(
             """, ct: ct);
         foreach (var lane in Lanes.All.Concat(due.Keys).Concat(open).Distinct())
             list.Add(AlertRules.Queue(lane, due.TryGetValue(lane, out var oldest) ? oldest : null, queue.PausedLanes.Contains(lane), s));
-        list.Add(AlertRules.DeadJobs((await db.Query<(string Kind, int Count, int LastHour)>("""
-            select kind, count(*)::int, (count(*) filter (where finished_at > now() - interval '1 hour'))::int
+        var dead = (await db.Query<(string Kind, int Count, int LastHour, DateTime? Latest)>("""
+            select kind, count(*)::int, (count(*) filter (where finished_at > now() - interval '1 hour'))::int, max(finished_at)
             from core.jobs where status = 'dead' group by kind order by 2 desc, 1
-            """, ct: ct)).ToList()));
+            """, ct: ct)).ToList();
+        list.Add(AlertRules.DeadJobs(dead.Select(d => (d.Kind, d.Count, d.LastHour)).ToList(), dead.Max(d => d.Latest)));
 
         list.Add(AlertRules.Memory(governor.Current, s, _machine));
         list.Add(AlertRules.Ai(ai.Status(), s, _machine));
@@ -269,7 +281,7 @@ public sealed class HealthAlertService(
         foreach (var signal in signals)
         {
             var row = stored.TryGetValue(signal.Key, out var r) ? new AlertState(r.Severity, r.Since, r.NotifiedAt, r.NotifiedSeverity) : null;
-            if (AlertPolicy.Decide(row, signal.Severity, signal.Delay, now, s.RepeatHours).Notice != AlertNotice.None && !people.ContainsKey(signal.Audience))
+            if (AlertPolicy.Decide(row, signal.Severity, signal.Delay, now, s.RepeatHours, signal.Latest).Notice != AlertNotice.None && !people.ContainsKey(signal.Audience))
                 people[signal.Audience] = await Holders(signal.Audience, ct);
         }
 
@@ -287,7 +299,8 @@ public sealed class HealthAlertService(
                 var r = await c.QuerySingleAsync<(string Severity, DateTime Since, DateTime? NotifiedAt, string? NotifiedSeverity)>(tx.Cmd("""
                     select severity, since, notified_at, notified_severity from core.health_alerts where key = @Key for update
                     """, new { signal.Key }, ct));
-                var (next, notice) = AlertPolicy.Decide(new AlertState(r.Severity, r.Since, r.NotifiedAt, r.NotifiedSeverity), signal.Severity, signal.Delay, now, s.RepeatHours);
+                var (next, notice) = AlertPolicy.Decide(new AlertState(r.Severity, r.Since, r.NotifiedAt, r.NotifiedSeverity), signal.Severity, signal.Delay, now,
+                    s.RepeatHours, signal.Latest);
                 // another server changed the row since the people were looked up: the notice waits for the next round
                 if (notice != AlertNotice.None && !people.ContainsKey(signal.Audience))
                     (next, notice) = (new AlertState(signal.Severity, next.Since, r.NotifiedAt, r.NotifiedSeverity), AlertNotice.None);
