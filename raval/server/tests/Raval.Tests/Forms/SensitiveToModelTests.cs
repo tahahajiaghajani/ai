@@ -179,6 +179,34 @@ public class SensitiveToModelTests(TestApp app) : IClassFixture<TestApp>
         finally { app.Ai.Responder = null; }
     }
 
+    /// <summary>The case's form is deleted while the case goes on: its AI task still sends the field the form marks sensitive
+    /// only as «[محرمانه]» (the data the form captured keeps its rules).</summary>
+    [DbFact]
+    public async Task AnAiTaskKeepsTheRulesOfADeletedForm()
+    {
+        const string prompt = "حساب {{account}} از {{customer}}";
+        var ask = B.Service("ask", new { connector = new { type = "ai", prompt, resultVariable = "aiAnswer", retries = 1 } });
+        var (admin, form, processId, _) = await Setup("stm4", accountSensitive: true, (adminId, _) =>
+            B.User("prepare", new { assignment = B.ToUser(adminId) }, "آماده‌سازی") + ask
+            + B.User("review", new { assignment = B.ToUser(adminId) }, "بررسی"), ["prepare", "ask", "review"]);
+        app.Ai.Responder = _ => "بررسی شد.";
+        try
+        {
+            var instanceId = await StartCase(admin, processId);
+            (await admin.DeleteAsync($"/api/forms/{form}")).EnsureSuccessStatusCode();
+            Assert.Contains("account", await app.Services.GetRequiredService<IFormRecords>().SensitiveKeys("stm4-case"));
+            ClearSent();
+            var prepare = await app.Database.Db.Scalar<Guid>("select id from bpm.tasks where instance_id = @instanceId and node_id = 'prepare'", new { instanceId });
+            await admin.PostJson($"/api/tasks/{prepare}/complete", new { });
+            await WaitForTask(instanceId, "review");
+            var sent = Sent();
+            Assert.Contains("پرونده", sent);
+            Assert.False(sent.Contains(Account), "the deleted form marks «حساب» sensitive, yet the AI task sent it to the model:\n" + sent);
+            Assert.Contains("[محرمانه]", sent);
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
     /// <summary>Waits until the case reaches the user task (the service task runs in a job of its own, whichever lane).</summary>
     private async Task WaitForTask(Guid instanceId, string nodeId)
     {

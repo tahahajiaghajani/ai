@@ -99,4 +99,47 @@ public class CaseSummaryReadingTests(TestApp app) : IClassFixture<TestApp>
             foreach (var value in new[] { Note, Memo, Risk, "شرکت آلفا" }) Assert.Contains(value, all);
         }
     }
+
+    /// <summary>A form a process uses may be deleted while its cases go on: the data it captured keeps its rules — the
+    /// sensitive field never goes to a model, the field it hides from someone stays out of their summary.</summary>
+    [DbFact]
+    public async Task AFormsRulesHoldAfterItIsDeleted()
+    {
+        const string nid = "0012345678";
+        await app.CreateUser("csd_admin", admin: true);
+        var admin = await app.Login("csd_admin");
+        var watcherId = await app.CreateUser("csd_watcher");
+        var officerId = await app.CreateUser("csd_officer");
+        var ws = await FormsKit.Workspace(admin, "csd");
+        const string formKey = "csd-loan";
+        var formId = await FormsKit.Form(admin, ws, formKey, $$$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"text","key":"nid","label":"کد ملی","sensitive":true},
+              {"type":"textarea","key":"note","label":"یادداشت کمیته","access":{"hiddenFor":[{"type":"user","id":"{{{watcherId}}}","name":"w"}]}}
+            ]}
+            """);
+        var key = "csd" + Guid.NewGuid().ToString("N")[..6];
+        var processId = (await admin.PostJson("/api/processes", new { workspaceId = ws, key, name = "پروندهٔ وام" }))["id"]!.GetValue<Guid>();
+        await admin.PutJson($"/api/processes/{processId}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start", new { form = new { key = formKey } })}}{{B.User("review", new { assignment = B.ToUser(officerId), form = new { key = formKey } }, "بررسی")}}{{B.End()}}{{B.Flows("start", "review", "end")}}
+                """),
+        });
+        await admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        var processSecurable = await app.Database.Db.Scalar<Guid>("select securable_id from bpm.processes where id = @processId", new { processId });
+        await FormsKit.Grant(admin, processSecurable, watcherId, BuiltinLevels.Monitor.Id);
+        var instanceId = (await admin.PostJson($"/api/processes/{processId}/start", new { data = new { customer = "شرکت دلتا", nid, note = Note } }))["instanceId"]!.GetValue<Guid>();
+
+        (await admin.DeleteAsync($"/api/forms/{formId}")).EnsureSuccessStatusCode();
+        var watcher = await app.Login("csd_watcher");
+        var (watcherPrompt, _) = await Summary(watcher, instanceId);
+        Assert.Contains("شرکت دلتا", watcherPrompt);
+        Assert.False(watcherPrompt.Contains(nid) || watcherPrompt.Contains(Note),
+            "after the case's form was deleted, the monitor's summary sent its sensitive and hidden fields to the model:\n" + watcherPrompt);
+        var (adminPrompt, _) = await Summary(admin, instanceId);
+        Assert.Contains(Note, adminPrompt);
+        Assert.False(adminPrompt.Contains(nid), "after the case's form was deleted, the sensitive field was sent to the model:\n" + adminPrompt);
+    }
 }

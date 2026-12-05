@@ -67,8 +67,8 @@ public interface IFormRecords
 
     /// <summary>Keys of a form's fields whose values never go to a model (case summaries, AI tasks): marked sensitive — or, for
     /// a grid, with a sensitive cell — in its current version or in any older one, since data captured under an older version
-    /// keeps that version's rule (its record masks it). Empty when no published form has the key. Read afresh on every call,
-    /// so a publish applies at once.</summary>
+    /// keeps that version's rule (its record masks it); of every form that had the key, a deleted one too. Empty when no
+    /// published form had the key. Read afresh on every call, so a publish applies at once.</summary>
     Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default);
 
     /// <summary>
@@ -76,8 +76,8 @@ public interface IFormRecords
     /// of the cases its call tree shares data with showed or captured — as this person may read it: each form's reading
     /// applied in turn, as on its record page (<see cref="ForReader"/>: fields hidden for them removed, sensitive values
     /// masked without ViewSensitive), so the strictest of them holds; and the keys sensitive in any version of any of these
-    /// forms (<see cref="SensitiveKeys"/>), which never go to a model. The system reads everything. Read afresh on every
-    /// call.
+    /// forms (<see cref="SensitiveKeys"/>), which never go to a model. Deleted forms count: their data keeps their rules.
+    /// The system reads everything. Read afresh on every call.
     /// </summary>
     Task<FormReading> ReadThrough(UserContext who, IReadOnlyCollection<FormRead> forms, JsonObject data, CancellationToken ct = default);
 

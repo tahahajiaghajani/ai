@@ -111,8 +111,11 @@ public sealed class RecordStore(
 
     public async Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default)
     {
-        if (await forms.GetByKey(formKey, ct) is not { CurrentVersion: not null } form) return new HashSet<string>(StringComparer.Ordinal);
-        return await security.SensitiveInAnyVersion(form, (await forms.Current(form, ct)).Parsed, ct);
+        // every form that had the key, a deleted one too: the data it captured may still be around
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var form in await forms.RulesOf([], [formKey], ct))
+            if (form.CurrentVersion is not null) keys.UnionWith(await security.SensitiveInAnyVersion(form, (await forms.Current(form, ct)).Parsed, ct));
+        return keys;
     }
 
     public async Task<FormReading> ReadThrough(UserContext who, IReadOnlyCollection<FormRead> reads, JsonObject data, CancellationToken ct = default)
