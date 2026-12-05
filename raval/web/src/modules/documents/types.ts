@@ -157,6 +157,8 @@ export interface DocDetail extends DocItem {
   indexError?: string | null;
   summary?: string | null;
   summaryAt?: string | null;
+  /** A summary being made: how many of the document's parts it has read (null before its first step). */
+  summarizing?: { done: number | null; total: number | null } | null;
   library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings; aiOff?: string | null };
   folderPath: { id: string; name: string }[];
   permissions: string[];

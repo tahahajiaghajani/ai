@@ -472,6 +472,11 @@ internal static class DocumentEndpoints
             json.Remove("currentVersionId");
         }
         if (d.SummaryVersionId != visible) { json["summary"] = null; json["summaryAt"] = null; }
+        // a summary being made (queued or running): how many of the parts of the document it has read so far
+        json["summarizing"] = await db.Row("""
+            select (progress->>'done')::int as done, (progress->>'total')::int as total from core.jobs
+            where dedupe_key = @key and status in ('queued','running') limit 1
+            """, new { key = SummaryJob.KindName + ":" + id }, ct);
         json["library"] = new JsonObject
         {
             ["id"] = lib.Id, ["name"] = lib.Name, ["workspaceId"] = lib.WorkspaceId, ["securableId"] = lib.SecurableId,

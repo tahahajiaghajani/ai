@@ -169,15 +169,27 @@ function VersionsTab({ doc, onChanged, onPreview }: { doc: DocDetail; onChanged:
   );
 }
 
+/** How far a summary being made has got: a long document is summarised part by part, then as a whole. */
+function summaryProgress(p: NonNullable<DocDetail["summarizing"]>): string {
+  if (p.done == null || !p.total) return "خلاصه در صف ساخت است.";
+  if (p.total < 2) return "خلاصه در حال ساخت است.";
+  if (p.done < p.total) return `در حال ساخت خلاصه: ${faNum(p.done)} بخش از ${faNum(p.total)} بخش سند خوانده شده است.`;
+  return `هر ${faNum(p.total)} بخش سند خوانده شده است؛ خلاصهٔ کل سند در حال ساخت است.`;
+}
+
 function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void }) {
   const status = useRagStatus();
   const [waiting, setWaiting] = useState(false);
+  const making = !doc.library.aiOff && !!doc.summarizing;
+  // asked for: from here the server says how far it is (summarizing), until the summary is written
+  useEffect(() => { if (making) setWaiting(false); }, [making]);
+  useEffect(() => { if (doc.summary) setWaiting(false); }, [doc.summary]);
+  const busy = waiting || making;
   useEffect(() => {
-    if (!waiting) return;
+    if (!busy) return;
     const t = setInterval(onChanged, 5000);
     return () => clearInterval(t);
-  }, [waiting, onChanged]);
-  useEffect(() => { if (doc.summary) setWaiting(false); }, [doc.summary]);
+  }, [busy, onChanged]);
   const make = async () => {
     try {
       await api.post(`/documents/${doc.id}/summarize`);
@@ -188,13 +200,14 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
     }
   };
   return (
-    <Card size="small" extra={can(doc.permissions, "edit") && status.data?.chat && !doc.library.aiOff && <Button loading={waiting} onClick={make}>{doc.summary ? "ساخت دوباره" : "ساخت خلاصه"}</Button>}>
+    <Card size="small" extra={can(doc.permissions, "edit") && status.data?.chat && !doc.library.aiOff && <Button loading={busy} onClick={make}>{doc.summary ? "ساخت دوباره" : "ساخت خلاصه"}</Button>}>
+      {making && <Alert type="info" showIcon title={summaryProgress(doc.summarizing!)} style={{ marginBottom: 12 }} />}
       {doc.summary ? (
         <>
           <Typography.Paragraph style={{ whiteSpace: "pre-wrap", lineHeight: 2 }}>{doc.summary}</Typography.Paragraph>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>خلاصهٔ ماشینی نسخهٔ {label(doc.version?.label)}، {doc.summaryAt ? relativeTime(doc.summaryAt) : ""}؛ برای تصمیم‌گیری به متن سند مراجعه کنید.</Typography.Text>
         </>
-      ) : <Empty description={doc.library.aiOff ?? (status.data?.chat ? "خلاصه‌ای ساخته نشده است" : "مدل هوش مصنوعی در دسترس نیست")} />}
+      ) : !making && <Empty description={doc.library.aiOff ?? (status.data?.chat ? "خلاصه‌ای ساخته نشده است" : "مدل هوش مصنوعی در دسترس نیست")} />}
     </Card>
   );
 }

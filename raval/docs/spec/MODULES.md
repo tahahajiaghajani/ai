@@ -194,6 +194,16 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   (SSE, same event shape as `/api/ai/chat`), conversations (`docs.conversations/messages`) with feedback,
   summaries of documents (Background), "ask this document".
   Without embeddings (no model): full-text + trigram only, still with citations.
+- **Summaries (`SummaryJob`, `docs.summarize`):** of the whole version readers see, kept with it
+  (`summary_version_id`); automatic per library («خلاصهٔ خودکار») or asked for («ساخت خلاصه»). A document longer
+  than one call (`SummaryJob.BatchChars`, 6,000 characters ≈ 2,400 tokens: within the smallest context the gateway
+  uses by default, 3,000 tokens under memory pressure and a laptop's 4,096 per slot, so the gateway never cuts it) is
+  summarised by map-reduce with one model call per run of the job: batches of consecutive chunks that end where a
+  chapter begins (a chunk too long for a call is cut into parts at spaces; every character is read once), their
+  partial summaries merged a few at a time as they pile up (`SummaryJob.Fanout`), then the summary of the whole from
+  the partial summaries of all its parts — never from its beginning only. The state lives in the job's payload: a
+  restart or a busy model resumes where it stopped, a new version or a re-index starts again. The document's
+  `summarizing` (`{done, total}` of a queued or running summary) lets the summary tab say how far it has got.
 - **AI governance (`AiGovernance`):** a library's AI switch (`settings.aiEnabled`) is **off for a new library**;
   answers («پرسش از اسناد», "ask this document") and summaries (automatic or asked for) draw on its documents only
   while it is on. Its **classification** (`settings.sensitivity`: public | internal | confidential | secret, also
