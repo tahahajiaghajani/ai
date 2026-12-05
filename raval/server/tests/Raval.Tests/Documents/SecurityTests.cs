@@ -497,4 +497,41 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
             foreach (var d in new[] { open, closed })
                 Assert.Equal(await PageCodes(c, d), rows[d]);
     }
+
+    /// <summary>The four-eyes rule (on by default): the author of the pending version holds «تأیید محتوا» and still does
+    /// not decide on it. The document page and the list row say so (makerChecker) instead of offering «تأیید»/«رد» the
+    /// server refuses; another approver is offered the decision and makes it.</summary>
+    [DbFact]
+    public async Task ThePendingVersionsAuthorIsNotOfferedTheDecision()
+    {
+        var (admin, ws) = await Setup("mck");
+        var lib = await Library(admin, ws, "mck-circulars", new { contentApproval = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (authorId, author) = await Person("mck_author");
+        var (checkerId, checker) = await Person("mck_checker");
+        await Grant(admin, libSec, authorId, Approve);
+        await Grant(admin, libSec, checkerId, Approve);
+        var doc = (await Upload(author, lib, "بخشنامه.txt", TestFiles.Utf8("متن بخشنامه"), query: "&publish=true"))["documentId"].G();
+
+        var page = await author.GetJson($"/api/documents/{doc}");
+        Assert.Equal(("pending_approval", true), (page["status"].S(), page["seesCurrent"]!.GetValue<bool>()));
+        // «تأیید محتوا» stays theirs (it also lets them discard someone else's lock), the decision on their own version not
+        Assert.Contains("approve", page["permissions"]!.AsArray().Select(p => p.S()));
+        var rule = page["makerChecker"].S();
+        var row = (await author.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray().Single()!;
+        Assert.Equal(rule, row["makerChecker"].S());
+        foreach (var action in new[] { "approve", "reject" })
+        {
+            var refused = await author.PostAsJsonAsync($"/api/documents/{doc}/{action}", new { versionId = page["visibleVersionId"].G(), comment = "بررسی شد" });
+            Assert.Equal(403, (int)refused.StatusCode);
+            Assert.Equal(rule, JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["title"].S());
+        }
+
+        // another approver is offered it, and decides
+        var other = await checker.GetJson($"/api/documents/{doc}");
+        Assert.Null(other["makerChecker"]);
+        Assert.Null((await checker.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray().Single()!["makerChecker"]);
+        (await checker.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = other["visibleVersionId"].G(), comment = "تأیید" })).EnsureSuccessStatusCode();
+        Assert.Equal("published", (await author.GetJson($"/api/documents/{doc}"))["status"].S());
+    }
 }

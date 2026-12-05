@@ -57,4 +57,24 @@ describe("the library's row menu", () => {
     expect(closed).toEqual(["باز کردن"]);
     await page.unmount();
   }, 30_000);
+
+  it("does not offer the author of a pending version to decide on it (four-eyes rule)", async () => {
+    const pending = (id: string, name: string, makerChecker: string | null): DocItem =>
+      ({ ...doc(id, name, ["view", "approve"]), status: "pending_approval", makerChecker });
+    fakeApi({
+      "GET /libraries/l1": () => library,
+      "GET /libraries/l1/folders": () => [],
+      "GET /documents": () => ({
+        items: [pending("d1", "بخشنامهٔ من.txt", "تأییدکننده نمی‌تواند نویسندهٔ همین نسخه باشد (اصل چهار چشم)."), pending("d2", "بخشنامهٔ همکار.txt", null)],
+        total: 2, page: 1, pageSize: 50,
+      }),
+    });
+    const page = await renderRoutes([{ path: "/libraries/:id", element: <LibraryPage /> }], "/libraries/l1");
+    await waitFor(() => page.div.textContent!.includes("بخشنامهٔ همکار.txt"), "the rows");
+    expect(await menuOf(page.div, "بخشنامهٔ من.txt")).toEqual(["باز کردن"]);
+    const others = await menuOf(page.div, "بخشنامهٔ همکار.txt");
+    expect(others).toContain("تأیید و انتشار");
+    expect(others).toContain("رد");
+    await page.unmount();
+  }, 30_000);
 });

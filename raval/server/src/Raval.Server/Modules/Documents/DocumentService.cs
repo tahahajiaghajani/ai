@@ -431,8 +431,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             SameVersion(d, reviewed);
             if (d.Status != DocStatus.Pending) throw ApiException.BadRequest("این سند در انتظار تأیید نیست.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
-            if (cur.CreatedBy == who.User?.Id && (await settings.Get<SecuritySettings>(ct)).MakerChecker)
-                throw ApiException.Forbidden("تأییدکننده نمی‌تواند نویسندهٔ همین نسخه باشد (اصل چهار چشم).");
+            if (await MakerChecker(who, d.Status, cur.CreatedBy, ct) is { } fourEyes) throw ApiException.Forbidden(fourEyes);
             var status = approve ? DocStatus.Published : DocStatus.Rejected;
             await c.ExecuteAsync(tx.Cmd("""
                 update docs.document_versions set status = @status, approved_by = @me, approved_at = now(), approval_comment = @comment where id = @id
@@ -450,6 +449,20 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                 new { version = cur.Label, comment }, lib.WorkspaceId, tx, ct);
         }, ct);
     }
+
+    public const string MakerCheckerMessage = "تأییدکننده نمی‌تواند نویسندهٔ همین نسخه باشد (اصل چهار چشم).";
+
+    /// <summary>
+    /// The four-eyes rule (<c>SecuritySettings.MakerChecker</c>): the author of the pending version neither approves nor
+    /// rejects it. The message the server refuses them with, or null when the rule lets the person decide — whether they
+    /// hold «تأیید محتوا» is the rights codes' business (<see cref="DocAccess.Codes(UserContext, DocumentRow, LibraryRow, CancellationToken)"/>),
+    /// which keep it: it also lets them discard someone else's lock. The document page and the list rows carry it as
+    /// «makerChecker», so neither offers the decision the server refuses.
+    /// </summary>
+    /// <param name="pendingAuthor">the author of the document's current version, when that is the version the person reads</param>
+    public async Task<string?> MakerChecker(UserContext who, string status, Guid? pendingAuthor, CancellationToken ct = default) =>
+        status == DocStatus.Pending && pendingAuthor is { } author && author == who.User?.Id && (await settings.Get<SecuritySettings>(ct)).MakerChecker
+            ? MakerCheckerMessage : null;
 
     private static Guid ReviewedVersion(Guid? versionId) =>
         versionId ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["versionId"] = ["نسخه‌ای را که بررسی کردید مشخص کنید."] });
@@ -790,6 +803,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             var read = it["visibleVersionId"]?.ToString() is { } vid ? reads.GetValueOrDefault(Guid.Parse(vid)) : null;
             var codes = await docAccess.Codes(who, d, lib, () => Task.FromResult(DocAccess.VersionReadOf(d, read)), ct);
             it["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
+            it["makerChecker"] = codes.Contains("approve") && it["seesCurrent"]?.GetValue<bool>() == true
+                ? await MakerChecker(who, d.Status, read?.CreatedBy, ct) : null;
         }
         // readers who see the published version get its label, status, file and author's time (not the draft's)
         string[] versionFields = ["visibleSize", "visibleContentType", "visibleIndexStatus", "visibleCreatedAt", "visibleCreatedBy", "visibleCreatedByName"];

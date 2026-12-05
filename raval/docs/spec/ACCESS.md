@@ -46,7 +46,10 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   decides each action: the item rights (view, edit, delete, approve, export, version history, delete versions) with
   their row filters, «manage_lists» on the library (it lets a person discard someone else's lock). Every row of a
   document list carries its document's codes the same way (the version-read rights over the version that row shows),
-  so the library's row menu offers per document what the document page offers, never the library's codes.
+  so the library's row menu offers per document what the document page offers, never the library's codes. Under the
+  four-eyes rule (`SecuritySettings.MakerChecker`) the author of the pending version keeps «approve» (it also lets them
+  discard a lock) but does not decide on that version: the page and the row carry `makerChecker` (the server's
+  message) instead of offering «تأیید»/«رد».
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
