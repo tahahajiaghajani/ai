@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Raval.Core.Security;
 using Raval.Tests.Infrastructure;
 
@@ -54,6 +55,50 @@ public class TwoStepTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(400, await c.Status(HttpMethod.Post, "/api/auth/mfa/disable", new { password = "wrong-pass-1", code }));
         Assert.Equal(200, await c.Status(HttpMethod.Post, "/api/auth/mfa/disable", new { password = "Local-Pass-123", code }));
         Assert.False(await app.Db.Scalar<bool>("select mfa_enabled from iam.users where id = @id", new { id }));
+    }
+
+    /// <summary>The live hub hears no more than the API: a session that still owes two-step sign-in (its code or its
+    /// enrolment) or a new password, and an API token whose owner owes two-step sign-in it does not carry, are refused
+    /// there as on /api.</summary>
+    [DbFact]
+    public async Task WhatOwesASecondStepGetsNoLiveUpdates()
+    {
+        static async Task<(int Status, string Code)> Negotiate(HttpClient c)
+        {
+            using var r = await c.PostAsync("/hubs/live/negotiate?negotiateVersion=1", null);
+            var text = await r.Content.ReadAsStringAsync();
+            return ((int)r.StatusCode, r.IsSuccessStatusCode || text.Length == 0 ? "" : JsonNode.Parse(text).Str("code"));
+        }
+
+        // a session that must change its password first
+        var renew = await app.User("ts_hub_pw");
+        await app.Db.Exec("update iam.users set must_change_password = true where id = @renew", new { renew });
+        Assert.Equal((403, "password_change_required"), await Negotiate(await app.Login("ts_hub_pw")));
+
+        // a service account's token, made in a session that checked no second factor
+        var svc = await app.User("ts_hub_svc");
+        await app.Db.Exec("update iam.users set is_service = true, password_hash = null where id = @svc", new { svc });
+        await app.User("ts_hub_sys", admin: true);
+        var sys = await app.Login("ts_hub_sys");
+        var token = (await sys.PostJson("/api/admin/api-tokens", new { name = "ts-hub", userId = svc, scopes = new[] { "processes" } })).Str("token");
+        Assert.Equal((200, ""), await Negotiate(app.TokenClient(token)));
+
+        await app.User("ts_hub", password: "Hub-Pass-123");
+        await SignInKit.Security(app, s => s.MfaRequired = "all");
+        try
+        {
+            // the policy demands two-step sign-in of everyone: the token is refused, and a session owes the enrolment until it is done
+            Assert.Equal("mfa_required", (await app.TokenClient(token).Send(HttpMethod.Get, "/api/tasks")).Body.Str("code"));
+            Assert.Equal((403, "mfa_required"), await Negotiate(app.TokenClient(token)));
+            var c = app.CookieClient();
+            Assert.Equal("mfa_setup_required", (await c.Send(HttpMethod.Post, "/api/auth/login", new { username = "ts_hub", password = "Hub-Pass-123" })).Body.Str("status"));
+            Assert.Equal(403, await c.Status(HttpMethod.Get, "/api/notifications"));
+            Assert.Equal((403, "mfa_required"), await Negotiate(c));
+            var secret = (await c.PostJson("/api/auth/mfa/setup", new { })).Str("secret");
+            Assert.Equal(200, await c.Status(HttpMethod.Post, "/api/auth/mfa/enable", new { code = Totp.Code(secret, DateTime.UtcNow) }));
+            Assert.Equal((200, ""), await Negotiate(c));
+        }
+        finally { await SignInKit.Security(app, s => s.MfaRequired = "none"); }
     }
 }
 

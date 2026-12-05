@@ -351,10 +351,11 @@ public sealed class SessionAuthHandler(
 }
 
 /// <summary>
-/// Request guards for /api: state-changing requests authenticated by cookie must carry the X-Raval-Request
+/// Request guards: state-changing /api requests authenticated by cookie must carry the X-Raval-Request
 /// header (a cross-site page cannot add it without a CORS preflight, which is never allowed), and a session
 /// that still owes the two-step code (or its enrolment) or a password change reaches only that step, its own
-/// state and sign-out: not the other auth endpoints (switching two-step sign-in off, sessions, the password).
+/// state and sign-out: not the other auth endpoints (switching two-step sign-in off, sessions, the password),
+/// nor the live hub (/hubs), which hears no more than the API — nor does an API token that owes two-step sign-in.
 /// </summary>
 public sealed class RequestGuardMiddleware(RequestDelegate next)
 {
@@ -367,7 +368,8 @@ public sealed class RequestGuardMiddleware(RequestDelegate next)
     public async Task Invoke(HttpContext ctx, UserContext who)
     {
         var path = ctx.Request.Path;
-        if (path.StartsWithSegments("/api"))
+        var api = path.StartsWithSegments("/api");
+        if (api)
         {
             var safe = HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method) || HttpMethods.IsOptions(ctx.Request.Method);
             // exempt: a request its API token authenticated (no cookie involved), or one carrying a token that
@@ -382,32 +384,33 @@ public sealed class RequestGuardMiddleware(RequestDelegate next)
                 await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "csrf", title = "درخواست نامعتبر است؛ صفحه را دوباره بارگذاری کنید." });
                 return;
             }
-            if (who.User is { } u && !Under(path, Always))
+        }
+        // the live hub pushes what the API would show: what owes a step reaches it no more than the API
+        if ((api || path.StartsWithSegments("/hubs")) && who.User is { } u && !Under(path, Always))
+        {
+            // an API token takes no two-step step: one that does not carry two-step sign-in the policy demands of its
+            // owner reaches nothing but its own state
+            if (!u.MfaPassed && u.IsApiToken)
             {
-                // an API token takes no two-step step: one that does not carry two-step sign-in the policy demands of its
-                // owner reaches nothing but its own state
-                if (!u.MfaPassed && u.IsApiToken)
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new
                 {
-                    ctx.Response.StatusCode = 403;
-                    await ctx.Response.WriteAsJsonAsync(new
-                    {
-                        status = 403, code = "mfa_required",
-                        title = "ورود دومرحله‌ای برای صاحب این توکن الزامی است و توکن آن را همراه ندارد؛ پس از ورود دومرحله‌ای توکن تازه‌ای بسازید.",
-                    });
-                    return;
-                }
-                if (!u.MfaPassed && !Under(path, MfaStep))
-                {
-                    ctx.Response.StatusCode = 403;
-                    await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "mfa_required", title = "ابتدا ورود دومرحله‌ای را کامل کنید." });
-                    return;
-                }
-                if (u.MfaPassed && u.MustChangePassword && !Under(path, PasswordStep))
-                {
-                    ctx.Response.StatusCode = 403;
-                    await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "password_change_required", title = "ابتدا گذرواژه را تغییر دهید." });
-                    return;
-                }
+                    status = 403, code = "mfa_required",
+                    title = "ورود دومرحله‌ای برای صاحب این توکن الزامی است و توکن آن را همراه ندارد؛ پس از ورود دومرحله‌ای توکن تازه‌ای بسازید.",
+                });
+                return;
+            }
+            if (!u.MfaPassed && !Under(path, MfaStep))
+            {
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "mfa_required", title = "ابتدا ورود دومرحله‌ای را کامل کنید." });
+                return;
+            }
+            if (u.MfaPassed && u.MustChangePassword && !Under(path, PasswordStep))
+            {
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "password_change_required", title = "ابتدا گذرواژه را تغییر دهید." });
+                return;
             }
         }
         await next(ctx);
