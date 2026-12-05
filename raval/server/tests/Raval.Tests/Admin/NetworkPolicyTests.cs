@@ -99,6 +99,30 @@ public class NetworkPolicyTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal((200, ""), await Workspaces(anywhere));
     }
 
+    /// <summary>Signing out ends the session wherever it comes from: from an address the policy refuses the request signs
+    /// nobody in, yet the cookie it carries still opens the session where the policy lets it in.</summary>
+    [DbFact]
+    public async Task SigningOutFromWhereThePolicyRefusesStillEndsTheSession()
+    {
+        await app.User("np_out");
+        var (status, _, session) = await SignIn("np_out", Office);
+        Assert.Equal(200, status);
+        await SignInKit.Security(app, s => s.IpAllowList = ["10.20.0.0/16"]);
+        try
+        {
+            using var outside = From(Outside, session);
+            Assert.Equal((403, "network_not_allowed"), await Workspaces(outside));
+            Assert.Equal(200, (await outside.Send(HttpMethod.Post, "/api/auth/logout")).Status);
+            Assert.NotNull(await app.Db.Scalar<DateTime?>("select revoked_at from iam.sessions where id = @id", new { id = Tokens.Sha256(session!) }));
+            using var office = From(Office, session);
+            Assert.Equal(401, (await office.Send(HttpMethod.Get, "/api/auth/me")).Status);
+            // a cookie that names no session: signed out all the same
+            using var made = From(Outside, "not-a-session");
+            Assert.Equal(200, (await made.Send(HttpMethod.Post, "/api/auth/logout")).Status);
+        }
+        finally { await SignInKit.Security(app, s => s.IpAllowList = []); }
+    }
+
     [DbFact]
     public async Task RulesNarrowWhereThePeopleTheyNameWork()
     {

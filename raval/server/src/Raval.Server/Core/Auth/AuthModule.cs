@@ -52,7 +52,11 @@ public sealed class AuthModule : IModule
         g.MapPost("/login", Login).AllowAnonymous().RequireRateLimiting("login");
         g.MapPost("/logout", async (HttpContext http, UserContext who, SessionStore sessions) =>
         {
-            if (who.User is { } u && !u.IsApiToken) await sessions.Revoke(u.SessionId);
+            // the session the cookie names ends wherever the sign-out comes from: from an address the network policy
+            // refuses, the request signs nobody in, yet the cookie still opens the session where the policy lets it in
+            if (who.User is { IsApiToken: false } u) await sessions.Revoke(u.SessionId);
+            else if (http.Request.Cookies.TryGetValue(AppInfo.SessionCookie, out var cookie) && !string.IsNullOrEmpty(cookie))
+                await sessions.Revoke(Tokens.Sha256(cookie));
             http.Response.Cookies.Delete(AppInfo.SessionCookie);
             return Results.Ok(new { ok = true });
         }).AllowAnonymous();
