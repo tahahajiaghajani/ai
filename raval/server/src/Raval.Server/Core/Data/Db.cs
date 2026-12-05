@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -25,6 +26,16 @@ namespace Raval.Core.Data;
 /// builds, tests) and logged with its stack otherwise. Caches store what they read through <see cref="AfterCommit"/>,
 /// so a value read from a transaction's own uncommitted writes is never kept when the transaction rolls back.
 /// </para>
+/// <para>
+/// A connection runs one statement at a time, and work forked inside a transaction (Task.WhenAll of helpers, Task.Run,
+/// a call not awaited at once) inherits the transaction. The helpers and <see cref="Use{T}"/> therefore take turns on
+/// its connection: forked work waits for its turn instead of colliding with a statement in progress or asking the pool
+/// for a second connection. A Use callback has the connection to itself until it returns (what it starts takes turns
+/// within it), so it must not wait for work forked outside it that needs the connection. Statements the transaction's
+/// code runs directly on its connection (the <c>c</c>/<c>tx</c> of Tx, the connection a Use callback gets) take no
+/// turn: that code must not run them while work it forked may run its own. The transaction waits for the turn in
+/// progress before it commits or rolls back; forked work that asks later runs outside it, on a connection of its own.
+/// </para>
 /// </summary>
 public sealed class Db : IAsyncDisposable
 {
@@ -40,18 +51,33 @@ public sealed class Db : IAsyncDisposable
     public static bool StrictNesting { get; set; }
 #endif
 
-    /// <summary>The transaction <see cref="Tx{T}"/> keeps open on an async flow.</summary>
+    /// <summary>The transaction <see cref="Tx{T}"/> or <see cref="Within{T}"/> keeps open on an async flow.</summary>
     private sealed class Ambient(Db owner, NpgsqlTransaction tx, Ambient? outer)
     {
         public Db Owner { get; } = owner;
         public NpgsqlTransaction Tx { get; } = tx;
         public NpgsqlConnection Connection { get; } = tx.Connection!;
         public Ambient? Outer { get; } = outer;
+        /// <summary>Statements run on its connection (until the transaction's own work returned).</summary>
         public volatile bool Open = true;
-        public List<Action>? OnCommit;
+        /// <summary>What <see cref="AfterCommit"/> deferred to its commit.</summary>
+        public AfterCommitWork Work { get; } = new();
+        /// <summary>Turns on the connection: one helper statement or one Use callback at a time.</summary>
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+    }
+
+    /// <summary>The transaction's connection lent to a <see cref="Use{T}"/> callback: what the callback's flow (and work
+    /// forked off it) runs there takes turns at this gate.</summary>
+    private sealed class Lease(Ambient ambient, Lease? outer)
+    {
+        public Ambient Ambient { get; } = ambient;
+        public Lease? Outer { get; } = outer;
+        public volatile bool Active = true;
+        public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
     private static readonly AsyncLocal<Ambient?> Current = new();
+    private static readonly AsyncLocal<Lease?> Lent = new();
     private static readonly ConcurrentDictionary<string, byte> Reported = new();
 
     public Db(RavalOptions options, HardwareProfile profile, ILogger<Db>? log = null)
@@ -96,34 +122,70 @@ public sealed class Db : IAsyncDisposable
         return cs.ConnectionString;
     }
 
-    /// <summary>The transaction of this database open on the current async flow, when its connection is free for one more statement.</summary>
+    /// <summary>The transaction of this database open on the current async flow.</summary>
     private Ambient? Joined()
     {
         for (var a = Current.Value; a is not null; a = a.Outer)
-        {
-            if (!a.Open || !ReferenceEquals(a.Owner, this)) continue;
-            // work forked off the transaction's flow while one of its statements still runs takes a connection of its own
-            return (a.Connection.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) == 0 ? a : null;
-        }
+            if (a.Open && ReferenceEquals(a.Owner, this)) return a;
         return null;
-    }
-
-    private bool HoldsConnection()
-    {
-        for (var a = Current.Value; a is not null; a = a.Outer)
-            if (a.Open && ReferenceEquals(a.Owner, this)) return true;
-        return false;
     }
 
     /// <summary>Whether a transaction of this database is open on the current async flow.</summary>
     public bool InTransaction => Joined() is not null;
+
+    /// <summary>Waits for this flow's turn on the transaction's connection: within the innermost Use callback of this flow
+    /// that lent it, else at the transaction's own gate. Null when the transaction ended while this waited.</summary>
+    private static async Task<SemaphoreSlim?> Turn(Ambient a, CancellationToken ct)
+    {
+        while (true)
+        {
+            Lease? lease = null;
+            for (var l = Lent.Value; l is not null; l = l.Outer)
+                if (l.Active && ReferenceEquals(l.Ambient, a)) { lease = l; break; }
+            var gate = lease?.Gate ?? a.Gate;
+            await gate.WaitAsync(ct);
+            if (!a.Open) { gate.Release(); return null; }
+            if (lease is null || lease.Active) return gate;
+            gate.Release(); // the callback that lent the connection returned meanwhile: the next turn is outside it
+        }
+    }
+
+    /// <summary>A statement the transaction's own code runs directly is still on the connection (a reader it reads):
+    /// no turn makes it free.</summary>
+    private static bool Busy(NpgsqlConnection c) => (c.FullState & (ConnectionState.Executing | ConnectionState.Fetching)) != 0;
+
+    /// <summary>Ends the transaction's turns: the turn in progress (work forked off it) finishes first, later ones run
+    /// outside it.</summary>
+    private static async Task Close(Ambient a)
+    {
+        if (!a.Open) return;
+        await a.Gate.WaitAsync(CancellationToken.None);
+        a.Open = false;
+        a.Gate.Release();
+    }
+
+    /// <summary>One statement: on the transaction's connection in this flow's turn, else (no transaction, it ended while
+    /// this waited, or its own code still reads on the connection) on a connection of its own.</summary>
+    private async Task<T> Run<T>(Func<NpgsqlConnection, NpgsqlTransaction?, Task<T>> statement, CancellationToken ct)
+    {
+        if (Joined() is { } a && await Turn(a, ct) is { } gate)
+        {
+            try
+            {
+                if (!Busy(a.Connection)) return await statement(a.Connection, a.Tx);
+            }
+            finally { gate.Release(); }
+        }
+        await using var c = await OpenAsync(ct);
+        return await statement(c, null);
+    }
 
     /// <summary>A connection of its own from the pool (the caller disposes it). Inside a transaction of the same flow
     /// that is a hold-and-wait: refused under <see cref="StrictNesting"/>, logged once per call site otherwise — use the
     /// helpers or <see cref="Use{T}"/>, which run on the transaction's connection.</summary>
     public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct = default)
     {
-        if (HoldsConnection()) Nested();
+        if (Joined() is not null) Nested();
         return await Source.OpenConnectionAsync(ct);
     }
 
@@ -135,22 +197,43 @@ public sealed class Db : IAsyncDisposable
         if (Reported.Count < 256 && Reported.TryAdd(stack, 0)) _log?.LogWarning("{Message}:\n{Stack}", message, stack);
     }
 
-    /// <summary>Runs <paramref name="work"/> on the transaction's connection when one is open on this flow, else on a
-    /// connection of its own from the pool (its statements then commit one by one).</summary>
+    /// <summary>Runs <paramref name="work"/> on the transaction's connection when one is open on this flow (in this flow's
+    /// turn: until it returns, statements of other flows wait), else on a connection of its own from the pool (its
+    /// statements then commit one by one).</summary>
     public async Task<T> Use<T>(Func<NpgsqlConnection, Task<T>> work, CancellationToken ct = default)
     {
-        if (Joined() is { } a) return await work(a.Connection);
+        if (Joined() is { } a && await Turn(a, ct) is { } gate)
+        {
+            if (!Busy(a.Connection))
+            {
+                var lease = new Lease(a, Lent.Value);
+                Lent.Value = lease;
+                try { return await work(a.Connection); }
+                finally
+                {
+                    // statements forked off the callback finish before the connection is handed on
+                    await lease.Gate.WaitAsync(CancellationToken.None);
+                    lease.Active = false;
+                    lease.Gate.Release();
+                    Lent.Value = lease.Outer;
+                    gate.Release();
+                }
+            }
+            gate.Release();
+        }
         await using var c = await OpenAsync(ct);
         return await work(c);
     }
 
     /// <summary>Runs <paramref name="action"/> once what the current flow read is committed: at once outside a
-    /// transaction, after the commit of the open one — never after a rollback.</summary>
+    /// transaction, after the commit of the open one — never after a rollback. Inside <see cref="Within{T}"/> it runs
+    /// when the caller runs the <see cref="AfterCommitWork"/> it passed there, after its commit (never without one).</summary>
     public void AfterCommit(Action action)
     {
-        if (Joined() is { } a)
-            lock (a) (a.OnCommit ??= []).Add(action);
-        else action();
+        // the innermost transaction of this flow, also one whose own work already returned: its outcome decides
+        for (var a = Current.Value; a is not null; a = a.Outer)
+            if (ReferenceEquals(a.Owner, this)) { a.Work.Add(action); return; }
+        action();
     }
 
     /// <summary>Runs <paramref name="work"/> in a READ COMMITTED transaction and commits it.</summary>
@@ -161,76 +244,74 @@ public sealed class Db : IAsyncDisposable
         await using var tx = await c.BeginTransactionAsync(isolation, ct);
         var scope = new Ambient(this, tx, Current.Value);
         Current.Value = scope;
+        var committed = false;
         T result;
         try
         {
             result = await work(c, tx);
+            await Close(scope);
             await tx.CommitAsync(ct);
+            committed = true;
         }
         finally
         {
-            scope.Open = false;
+            await Close(scope);
             Current.Value = scope.Outer;
+            if (!committed) scope.Work.Drop();
         }
-        List<Action>? committed;
-        lock (scope) committed = scope.OnCommit;
-        if (committed is not null) foreach (var action in committed) action();
+        scope.Work.Run();
         return result;
     }
 
     public Task Tx(Func<NpgsqlConnection, NpgsqlTransaction, Task> work, CancellationToken ct = default) =>
         Tx<bool>(async (c, t) => { await work(c, t); return true; }, ct);
 
-    /// <summary>Runs <paramref name="work"/> with a transaction opened by hand (a read-only search, a dry run that rolls
-    /// back) as this flow's transaction: what it calls runs its statements on that connection instead of waiting for a
-    /// second one from the pool. Caches keep nothing read inside it (its caller decides whether it commits).</summary>
-    public async Task<T> Within<T>(NpgsqlTransaction tx, Func<Task<T>> work)
+    /// <summary>
+    /// Runs <paramref name="work"/> with a transaction opened by hand (a read-only search, a dry run that rolls back, an
+    /// import that commits) as this flow's transaction: what it calls runs its statements on that connection, taking
+    /// turns, instead of waiting for a second one from the pool. What <see cref="AfterCommit"/> defers inside it goes to
+    /// <paramref name="afterCommit"/> when the work returns, for the caller to run once its transaction committed
+    /// (<see cref="AfterCommitWork.Run"/>, or <see cref="AfterCommitWork.Drop"/> on a rollback); without one (a
+    /// transaction that never commits), or when the work throws (the caller rolls it back, perhaps to a savepoint), it
+    /// is dropped. On the transaction the flow already has, it only runs the work.
+    /// </summary>
+    public async Task<T> Within<T>(NpgsqlTransaction tx, Func<Task<T>> work, AfterCommitWork? afterCommit = null)
     {
+        for (var a = Current.Value; a is not null; a = a.Outer)
+            if (a.Open && ReferenceEquals(a.Tx, tx)) return await work();
         var scope = new Ambient(this, tx, Current.Value);
         Current.Value = scope;
-        try { return await work(); }
+        var done = false;
+        try
+        {
+            var result = await work();
+            done = true;
+            return result;
+        }
         finally
         {
-            scope.Open = false;
+            await Close(scope);
             Current.Value = scope.Outer;
+            if (done && afterCommit is not null) scope.Work.HandTo(afterCommit);
+            else scope.Work.Drop();
         }
     }
 
-    public async Task<IEnumerable<T>> Query<T>(string sql, object? args = null, CancellationToken ct = default)
-    {
-        if (Joined() is { } a) return await a.Connection.QueryAsync<T>(a.Tx.Cmd(sql, args, ct));
-        await using var c = await OpenAsync(ct);
-        return await c.QueryAsync<T>(new CommandDefinition(sql, args, cancellationToken: ct));
-    }
+    public Task<IEnumerable<T>> Query<T>(string sql, object? args = null, CancellationToken ct = default) =>
+        Run((c, tx) => c.QueryAsync<T>(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
 
-    public async Task<T?> One<T>(string sql, object? args = null, CancellationToken ct = default)
-    {
-        if (Joined() is { } a) return await a.Connection.QueryFirstOrDefaultAsync<T>(a.Tx.Cmd(sql, args, ct));
-        await using var c = await OpenAsync(ct);
-        return await c.QueryFirstOrDefaultAsync<T>(new CommandDefinition(sql, args, cancellationToken: ct));
-    }
+    public Task<T?> One<T>(string sql, object? args = null, CancellationToken ct = default) =>
+        Run((c, tx) => c.QueryFirstOrDefaultAsync<T>(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
 
-    public async Task<T?> Scalar<T>(string sql, object? args = null, CancellationToken ct = default)
-    {
-        if (Joined() is { } a) return await a.Connection.ExecuteScalarAsync<T>(a.Tx.Cmd(sql, args, ct));
-        await using var c = await OpenAsync(ct);
-        return await c.ExecuteScalarAsync<T>(new CommandDefinition(sql, args, cancellationToken: ct));
-    }
+    public Task<T?> Scalar<T>(string sql, object? args = null, CancellationToken ct = default) =>
+        Run((c, tx) => c.ExecuteScalarAsync<T>(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
 
-    public async Task<int> Exec(string sql, object? args = null, CancellationToken ct = default)
-    {
-        if (Joined() is { } a) return await a.Connection.ExecuteAsync(a.Tx.Cmd(sql, args, ct));
-        await using var c = await OpenAsync(ct);
-        return await c.ExecuteAsync(new CommandDefinition(sql, args, cancellationToken: ct));
-    }
+    public Task<int> Exec(string sql, object? args = null, CancellationToken ct = default) =>
+        Run((c, tx) => c.ExecuteAsync(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
 
     /// <summary>Rows as JSON objects with camelCase keys; jsonb columns are parsed (for API responses of ad-hoc queries).</summary>
-    public async Task<List<JsonObject>> Rows(string sql, object? args = null, CancellationToken ct = default)
-    {
-        if (Joined() is { } a) return await ReadRows(a.Connection, a.Tx, sql, args, ct);
-        await using var c = await OpenAsync(ct);
-        return await ReadRows(c, null, sql, args, ct);
-    }
+    public Task<List<JsonObject>> Rows(string sql, object? args = null, CancellationToken ct = default) =>
+        Run((c, tx) => ReadRows(c, tx, sql, args, ct), ct);
 
     private static async Task<List<JsonObject>> ReadRows(NpgsqlConnection c, NpgsqlTransaction? tx, string sql, object? args, CancellationToken ct)
     {
@@ -257,6 +338,70 @@ public sealed class Db : IAsyncDisposable
         (await Rows(sql, args, ct)).FirstOrDefault();
 
     public ValueTask DisposeAsync() => Source.DisposeAsync();
+}
+
+/// <summary>
+/// Work deferred to the commit of a transaction (<see cref="Db.AfterCommit"/>): run once it committed, dropped when it
+/// rolled back. <see cref="Db.Within{T}"/> hands what its work deferred to the caller in one of these; the caller runs
+/// it after committing its transaction (<see cref="Run"/>) or drops it with a rollback (<see cref="Drop"/>).
+/// </summary>
+public sealed class AfterCommitWork
+{
+    private readonly Lock _sync = new();
+    private List<Action>? _pending = [];
+    private AfterCommitWork? _next;
+    private bool _committed;
+
+    /// <summary>Defers <paramref name="action"/>; after <see cref="Run"/> it runs at once, after <see cref="Drop"/> never.</summary>
+    internal void Add(Action action)
+    {
+        AfterCommitWork? next;
+        lock (_sync)
+        {
+            if (_pending is not null) { _pending.Add(action); return; }
+            next = _next;
+            if (next is null && !_committed) return;
+        }
+        if (next is not null) next.Add(action);
+        else action();
+    }
+
+    /// <summary>Hands what is deferred, and what is deferred later, to <paramref name="next"/>.</summary>
+    internal void HandTo(AfterCommitWork next)
+    {
+        List<Action>? moved;
+        lock (_sync)
+        {
+            moved = _pending;
+            _pending = null;
+            _next = next;
+        }
+        foreach (var action in moved ?? []) next.Add(action);
+    }
+
+    /// <summary>The transaction committed: runs the deferred work (each action, also when one before it threw; the first
+    /// failure is thrown afterwards). Work deferred later runs at once.</summary>
+    public void Run()
+    {
+        List<Action>? run;
+        lock (_sync)
+        {
+            run = _pending;
+            _pending = null;
+            _committed = true;
+        }
+        ExceptionDispatchInfo? failed = null;
+        foreach (var action in run ?? [])
+            try { action(); }
+            catch (Exception e) { failed ??= ExceptionDispatchInfo.Capture(e); }
+        failed?.Throw();
+    }
+
+    /// <summary>The transaction rolled back: the deferred work is dropped, and so is work deferred later.</summary>
+    public void Drop()
+    {
+        lock (_sync) _pending = null;
+    }
 }
 
 public static class DbExtensions

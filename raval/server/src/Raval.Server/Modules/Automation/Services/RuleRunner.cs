@@ -296,27 +296,33 @@ public sealed class RuleRunner(
         {
             try
             {
-                var locked = await forms.Record(recordId, tx, lockRow: true, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
-                var ctx = await Context(tx, rule, form, current, locked, who, ev, ct);
-                if (fromHistory)
+                // the record stays locked until the rollback: what the run reads meanwhile (permissions, settings, schemas)
+                // runs on this transaction's connection, never waiting for a second pooled one while holding the lock
+                await db.Within(tx, async () =>
                 {
-                    // the change as the identity may know it (changes of fields hidden from it are not theirs to see)
-                    triggerMatched = ctx.TriggerHidden(def) is null && TriggerMatch.Matches(def, ev.HistoryAction ?? "", ev.WasDraft, row.Status, ctx.VisibleChanges);
-                    result["triggerMatched"] = triggerMatched;
-                }
-                var matched = conditionError is null ? Matches(ctx, condition) : false;
-                result["conditionMet"] = matched == true;
-                failure = conditionError ?? (matched is null ? BadCondition : null);
-                try
-                {
-                    await Internal(tx, ctx, x, ct);
-                    await External(ctx, x, ct);
-                }
-                catch (ActionFailed f)
-                {
-                    x.RolledBack(f.Index, f.Message);
-                    failure = f.Message;
-                }
+                    var locked = await forms.Record(recordId, tx, lockRow: true, ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
+                    var ctx = await Context(tx, rule, form, current, locked, who, ev, ct);
+                    if (fromHistory)
+                    {
+                        // the change as the identity may know it (changes of fields hidden from it are not theirs to see)
+                        triggerMatched = ctx.TriggerHidden(def) is null && TriggerMatch.Matches(def, ev.HistoryAction ?? "", ev.WasDraft, row.Status, ctx.VisibleChanges);
+                        result["triggerMatched"] = triggerMatched;
+                    }
+                    var matched = conditionError is null ? Matches(ctx, condition) : false;
+                    result["conditionMet"] = matched == true;
+                    failure = conditionError ?? (matched is null ? BadCondition : null);
+                    try
+                    {
+                        await Internal(tx, ctx, x, ct);
+                        await External(ctx, x, ct);
+                    }
+                    catch (ActionFailed f)
+                    {
+                        x.RolledBack(f.Index, f.Message);
+                        failure = f.Message;
+                    }
+                    return true;
+                });
             }
             finally
             {

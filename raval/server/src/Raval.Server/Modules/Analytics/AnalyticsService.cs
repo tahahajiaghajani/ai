@@ -311,12 +311,12 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
         var ps = new SqlParams("rc");
         ps.Merge(scope.Args);
         var pid = ps.Add(processId);
-        await using var c = await db.OpenAsync(ct);
-        var (open, breached) = await c.QueryFirstAsync<(long Open, long Breached)>(new CommandDefinition($"""
+        // a statement of its own: no connection is held while the tasks and their risks are read below (each takes one)
+        var (open, breached) = await db.One<(long Open, long Breached)>($"""
             select count(*), count(*) filter (where t.due_at < now())
             from bpm.tasks t join bpm.instances i on i.id = t.instance_id
             where t.status = 'open' and t.process_id = {pid} and ({scope.Predicate})
-            """, ps.ToDapper(), cancellationToken: ct));
+            """, ps.ToDapper(), ct);
         // only tasks whose due time is still ahead can be at high risk (Level: past due is "breached", no due time "none")
         var ahead = await VisibleTasks(sc, "t.process_id = @rcProcess and t.due_at >= now()", new { rcProcess = processId }, null, ct);
         var high = (await Risks(sc, ahead, ct)).Count(r => r.Level == "high");
