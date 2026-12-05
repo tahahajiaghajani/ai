@@ -132,8 +132,9 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
 `myWork.tsx`); tests `tests/Raval.Tests/Finding/**`, `web/src/app/GlobalSearch.test.tsx`,
 `web/src/modules/home/MyWork.test.tsx`.
 
-- **Header search** (`GET /api/search?q=&limit=`; 2–200 characters, bidi marks of a copied number removed; `limit`
-  per group, default 6, at most 20): one box — Ctrl/⌘+K or «/» puts the cursor in it, Enter opens the first result —
+- **Header search** (`GET /api/search?q=&limit=`; 2–200 characters, the bidi controls a copied number carries removed —
+  every Bidi_Control character: U+061C, LRM and RLM, embeddings, overrides and isolates; `limit` per group, default 6,
+  at most 20): one box — Ctrl/⌘+K or «/» puts the cursor in it, Enter opens the first result —
   answering five groups at once: records, cases, documents, forms and lists, workspaces; a group holding an exact
   number comes first, each is capped and says `more` when there are others.
   - **Records** of every published form the person may browse: by exact number across all of them, typed as people
@@ -163,7 +164,7 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
   20 by default, at most 100; menu «کار من» › «کارهای من» at `/my-work`, home widget «کارهای من در فرم‌ها»): one list,
   latest change first, of the records of every published form the person may browse that are theirs, with a tab and a
   count for each reason — `owned` (they own it), `assigned` (named in a «مسئول» user/users field of the record's
-  version or the current one), `watching` (as the record's watchers list counts: their own choice or a comment, having
+  version or the current one — the flag written `true` or `"true"`, as the record's page reads it), `watching` (as the record's watchers list counts: their own choice or a comment, having
   created or owning it, being in a «مسئول» field — minus an «unwatch»), `mentioned` (named in a comment not deleted).
   Each form's row-level security is in the one WHERE clause (`RecordSecurity.AcrossForms`), so a record the person can
   no longer read — row filter, unique permissions, deny, a form they may not browse — leaves the list and the counts at
@@ -173,10 +174,13 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
   Each item: `id`, `formId`, `formTitle`, `workspaceName`, `number`, `title` (masked when saved), `status`,
   `statusLabel`, `updatedAt`, `version`, `reasons`, `link`, `assign`.
 - **«به من بسپار»** (`POST /api/me/work/assign { formId, recordId, expectedVersion }`; an item's `assign` is
-  `{ field, label }` when there is something for the person to take, else null): the person goes into the record's
-  first «مسئول» field (the record's version's definition first) that is not hidden or read-only for them and whose value
-  they see — a users field keeps the people already in it — or, when the record's version has no «مسئول» field, becomes
-  its owner (list design rights, as `$owner` anywhere). Done through the record patch path (`RecordPatch`): 404 for a
+  `{ field, label }` when there is something for the person to take, else null — decided as the action decides it, so
+  it names the field the action fills; a process case's record only for who may design the list, as its save allows,
+  others change it from the kartable): the person goes into the record's first «مسئول» field (the record's version's
+  definition first) that the record patch lets them fill — not hidden or read-only for them nor in the open step of the
+  record's case, a value they see, and kept shown and editable by the form's rules (its own visibleIf and readOnlyIf,
+  its containers' visibleIf) in the state the record takes with them in it; a users field keeps the people already in
+  it — or, when the record's version has no «مسئول» field, becomes its owner (list design rights, as `$owner` anywhere). Done through the record patch path (`RecordPatch`): 404 for a
   record or form they may not read or browse, 403 without edit rights or when none of the record's «مسئول» fields is
   theirs to change, the case's open step and the form's rules, validation, 409 `version_conflict` with the current
   version, history, audit (`record.updated` / `record.owner_changed`) and automation (`record.updated` rules on the
