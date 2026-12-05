@@ -163,7 +163,10 @@
       { "condition": { "field": "items", "op": "nin", "value": ["[123]", 123] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17] },
       { "condition": { "field": "items", "op": "eq", "value": "[123]" }, "matches": [] },
       { "condition": { "field": "items", "op": "ne", "value": "[123]" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
-      { "condition": { "field": "items", "op": "contains", "value": 123 }, "matches": [11, 12, 13, 14] }
+      { "condition": { "field": "items", "op": "contains", "value": 123 }, "matches": [11, 12, 13, 14] },
+
+      { "condition": { "field": "items", "op": "in", "value": ["", "متن"] }, "matches": [4, 15, 17] },
+      { "condition": { "field": "items", "op": "nin", "value": ["", "متن"] }, "matches": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16] }
     ]
   },
   "dates": {

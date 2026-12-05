@@ -681,8 +681,11 @@ public sealed class ConditionSql
                 string expr;
                 // an array column equals no value but a blank one (Equal), and only while it is empty
                 if (isArray) expr = items.Any(ConditionEvaluator.IsBlank) ? emptyArray : "false";
-                // a date column, or a date literal or a number against text among the values: each value as eq compares it
-                else if (kind == FieldKind.Date || items.Any(Special)) expr = items.Count == 0 ? "false" : "(" + string.Join(" or ", items.Select(Equal)) + ")";
+                // a date column, or a date literal or a number against text among the values, or a blank one (which is IS EMPTY:
+                // a missing value or text of spaces, which the list below would not find, nor a null number or uuid):
+                // each value as eq compares it
+                else if (kind == FieldKind.Date || items.Any(Special) || items.Any(ConditionEvaluator.IsBlank))
+                    expr = items.Count == 0 ? "false" : "(" + string.Join(" or ", items.Select(Equal)) + ")";
                 else
                 {
                     string list = kind switch

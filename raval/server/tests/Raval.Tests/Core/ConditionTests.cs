@@ -39,6 +39,9 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         """{"field":"owner","op":"isMe"}""",
         // a missing number differs from a value a number column cannot read
         """{"field":"amount","op":"ne","value":"abc"}""",
+        // a blank value among the values: a missing number, an empty text or one of spaces is one of them
+        """{"field":"amount","op":"in","value":["",5]}""",
+        """{"field":"city","op":"nin","value":["","شیراز"]}""",
     ];
 
     [Theory]
