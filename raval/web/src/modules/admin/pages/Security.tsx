@@ -10,6 +10,7 @@ import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
+import { network } from "@/lib/conditions";
 import { faNum } from "@/lib/persian";
 import { ErrorAlert, JsonView, OrgUnitSelect, SecretInput, SettingsForm, When, run, showSecret, useRefresh } from "../shared";
 
@@ -38,11 +39,17 @@ function Policy() {
   return (
     <>
       <SettingsForm section="security" title="گذرواژه، قفل حساب و نشست"
-        transformIn={(v) => ({ ...v, ipAllowList: (v.ipAllowList ?? []).join("\n"), passwordBannedWords: (v.passwordBannedWords ?? []).join("\n") })}
+        transformIn={(v) => ({
+          ...v,
+          ipAllowList: (v.ipAllowList ?? []).join("\n"),
+          passwordBannedWords: (v.passwordBannedWords ?? []).join("\n"),
+          networkRules: (v.networkRules ?? []).map(ruleIn),
+        })}
         transformOut={(v) => ({
           ...v,
-          ipAllowList: String(v.ipAllowList ?? "").split(/[\s,،]+/).map((s: string) => s.trim()).filter(Boolean),
+          ipAllowList: lines(v.ipAllowList),
           passwordBannedWords: String(v.passwordBannedWords ?? "").split(/[\n,،]+/).map((s: string) => s.trim()).filter(Boolean),
+          networkRules: (v.networkRules ?? []).map(ruleOut),
         })}>
         <Row gutter={16}>
           <Col xs={24} md={8}><Form.Item name="passwordMinLength" label="کمترین طول گذرواژه"><InputNumber min={8} max={64} /></Form.Item></Col>
@@ -86,9 +93,11 @@ function Policy() {
         <Form.Item name="makerChecker" valuePropName="checked" extra="آغازکنندهٔ پرونده نمی‌تواند همان پرونده را تأیید کند (اصل چهار چشم).">
           <Checkbox>کنترل دوگانه در فرایندها</Checkbox>
         </Form.Item>
-        <Form.Item name="ipAllowList" label="نشانی‌های مجاز برای ورود (هر سطر یک IP یا CIDR؛ خالی = همه)">
+        <Form.Item name="ipAllowList" label="نشانی‌های مجاز (هر سطر یک IP یا CIDR؛ خالی = همه)" rules={[{ validator: readableNetworks }]}
+          extra="در ورود و در هر درخواست نشست‌ها و توکن‌های API بررسی می‌شود؛ خود کارگزار (localhost) همیشه راه دارد.">
           <Input.TextArea rows={3} className="ltr" placeholder={"10.0.0.0/8\n192.168.10.25"} />
         </Form.Item>
+        <NetworkRules />
       </SettingsForm>
       <SettingsForm section="identity" title="درخواست دسترسی و توکن‌ها">
         <Form.Item name="accessRequestsEnabled" valuePropName="checked"><Checkbox>کاربران می‌توانند برای موارد درخواست دسترسی دهند</Checkbox></Form.Item>
@@ -99,6 +108,79 @@ function Policy() {
         </Space>
       </SettingsForm>
     </>
+  );
+}
+
+/** Whom a network rule names on the page: every administrator, or a person, group, role or unit. */
+type RuleWhoValue = "admins" | Principal | null;
+
+/** A rule as the server keeps it (SecuritySettings.NetworkRules) ↔ as the form edits it. */
+const ruleIn = (r: any) => ({
+  name: r.name,
+  who: r.principalType === "admins" ? "admins" : r.principalId ? { type: r.principalType, id: r.principalId, name: r.principalName ?? r.principalId } : null,
+  networks: (r.networks ?? []).join("\n"),
+});
+const ruleOut = (r: any) => {
+  const who: RuleWhoValue = r.who ?? null;
+  const principal = who && who !== "admins" ? who : null;
+  return {
+    name: String(r.name ?? "").trim(),
+    principalType: who === "admins" ? "admins" : principal?.type ?? "group",
+    principalId: principal?.id ?? null,
+    principalName: principal?.name ?? null,
+    networks: lines(r.networks),
+  };
+};
+
+/** The entries of a list of networks that name none, as the server reads them (lib/conditions: network). */
+const readableNetworks = async (_: unknown, v: unknown) => {
+  const bad = lines(v).filter((x) => network(x) === null);
+  if (bad.length) throw new Error(`نشانی یا بازهٔ شبکهٔ نامعتبر: ${bad.join("، ")}`);
+};
+
+/**
+ * Networks some people work from, on top of the allow list (SecuritySettings.NetworkRules): everyone a rule names —
+ * all administrators, or a person, the members of a group, the holders of a role, the people of a unit and the units
+ * below it — signs in and works only from its networks; several rules naming someone narrow it further.
+ */
+function NetworkRules() {
+  return (
+    <Form.List name="networkRules">
+      {(fields, { add, remove }) => (
+        <Form.Item label="قاعده‌های شبکه" extra="کسانی که قاعده نام می‌برد فقط از شبکه‌های آن وارد می‌شوند و کار می‌کنند؛ مثلاً مدیران فقط از واحد امنیت.">
+          {fields.map((f) => (
+            <Card size="small" key={f.key} style={{ marginBottom: 8 }}
+              extra={<Button type="text" danger size="small" icon={<MinusCircleOutlined />} onClick={() => remove(f.name)}>حذف</Button>}>
+              <Form.Item name={[f.name, "name"]} label="نام قاعده" rules={[{ required: true, whitespace: true, message: "نام قاعده را بنویسید" }]}>
+                <Input maxLength={100} placeholder="مدیران فقط از واحد امنیت" />
+              </Form.Item>
+              <Form.Item name={[f.name, "who"]} label="برای" rules={[{ required: true, message: "کسانی را که قاعده دربر می‌گیرد انتخاب کنید" }]}>
+                <RuleWho />
+              </Form.Item>
+              <Form.Item name={[f.name, "networks"]} label="شبکه‌های مجاز (هر سطر یک IP یا CIDR)"
+                rules={[{ required: true, whitespace: true, message: "دست‌کم یک نشانی یا شبکه بنویسید" }, { validator: readableNetworks }]}>
+                <Input.TextArea rows={2} className="ltr" placeholder={"10.20.0.0/16"} />
+              </Form.Item>
+            </Card>
+          ))}
+          <Button icon={<PlusOutlined />} onClick={() => add({ name: "", who: "admins", networks: "" })}>افزودن قاعده</Button>
+        </Form.Item>
+      )}
+    </Form.List>
+  );
+}
+
+/** «همهٔ مدیران», or someone picked (null while nobody is picked yet). */
+function RuleWho({ value, onChange }: { value?: RuleWhoValue; onChange?: (v: RuleWhoValue) => void }) {
+  const admins = value === "admins";
+  return (
+    <Space wrap>
+      <Radio.Group value={admins ? "admins" : "principal"} onChange={(e) => onChange?.(e.target.value === "admins" ? "admins" : null)}
+        options={[{ value: "admins", label: "همهٔ مدیران" }, { value: "principal", label: "کاربر، گروه، سمت یا واحد" }]} />
+      {!admins && (
+        <PrincipalPicker types={["group", "role", "org_unit", "user"]} value={value ?? null} onChange={(p: Principal | null) => onChange?.(p)} />
+      )}
+    </Space>
   );
 }
 

@@ -87,7 +87,9 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
   }
   if (!res.ok) {
     const err = apiError(res.status, data);
-    if (res.status === 401 && !path.startsWith("/auth/")) window.dispatchEvent(new CustomEvent("raval:unauthorized"));
+    // no session, or one the network policy does not let work from here (sign-in then says so): back to the login page
+    if ((res.status === 401 || data?.code === "network_not_allowed") && !path.startsWith("/auth/"))
+      window.dispatchEvent(new CustomEvent("raval:unauthorized"));
     if (res.status === 403 && (data?.code === "mfa_required" || data?.code === "password_change_required"))
       window.dispatchEvent(new CustomEvent("raval:session-gate", { detail: data.code }));
     throw err;

@@ -27,6 +27,8 @@ public sealed class UserContext
 {
     public SessionUser? User { get; set; }
     public string? Ip { get; set; }
+    /// <summary>Where the request comes from as the network policy reads it (set with <see cref="Ip"/> for each request).</summary>
+    public Security.ClientAddress Client { get; set; }
     public string? UserAgent { get; set; }
     /// <summary>True for background work running on behalf of the system (no permission checks).</summary>
     public bool IsSystem { get; private set; }

@@ -54,6 +54,42 @@ describe("the security policy", () => {
     expect(saved.passwordRequireLower).toBe(true);
     await page.unmount();
   });
+
+  it("keeps the network rules, adds one for every administrator, and refuses a network it cannot read", async () => {
+    let saved: any = null;
+    fakeApi({
+      "GET /meta": () => meta,
+      "GET /auth/me": () => me,
+      "GET /admin/settings/security": () => ({
+        ...security(),
+        networkRules: [{ name: "شعبه‌ها", principalType: "group", principalId: "g1", principalName: "کارکنان شعب", networks: ["10.30.0.0/16"] }],
+      }),
+      "PUT /admin/settings/security": (body) => (saved = body),
+      "GET /admin/settings/identity": () => ({ accessRequestsEnabled: true, apiTokenDefaultDays: 90, apiTokenMaxDays: 365 }),
+      "GET /directory/search": () => [],
+    });
+    const page = await renderRoutes([{ path: "/admin/security", element: <AuthProvider><SecurityPage /></AuthProvider> }], "/admin/security");
+    await waitFor(() => !!page.div.querySelector("textarea#networkRules_0_networks"), "the rule kept");
+    expect(page.div.querySelector<HTMLInputElement>("input#networkRules_0_name")!.value).toBe("شعبه‌ها");
+    expect(page.div.textContent).toContain("کارکنان شعب");
+
+    await click(button(page.div, "افزودن قاعده"));
+    await waitFor(() => !!page.div.querySelector("input#networkRules_1_name"), "the new rule");
+    typeInto(page.div.querySelector<HTMLInputElement>("input#networkRules_1_name")!, "مدیران از واحد امنیت");
+    typeInto(page.div.querySelector<HTMLTextAreaElement>("textarea#networkRules_1_networks")!, "10.20.0.0/16\n10.1/16");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => page.div.textContent!.includes("نشانی یا بازهٔ شبکهٔ نامعتبر: 10.1/16"), "the unreadable network");
+    expect(saved).toBeNull();
+
+    typeInto(page.div.querySelector<HTMLTextAreaElement>("textarea#networkRules_1_networks")!, "10.20.0.0/16\n ۱۰.۲۰.۵.۷ ");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => saved !== null, "the save");
+    expect(saved.networkRules).toEqual([
+      { name: "شعبه‌ها", principalType: "group", principalId: "g1", principalName: "کارکنان شعب", networks: ["10.30.0.0/16"] },
+      { name: "مدیران از واحد امنیت", principalType: "admins", principalId: null, principalName: null, networks: ["10.20.0.0/16", "۱۰.۲۰.۵.۷"] },
+    ]);
+    await page.unmount();
+  });
 });
 
 /** Opens an AntD select (mousedown on its root, as a pointer does) and clicks the option with that label. */

@@ -17,7 +17,7 @@ namespace Raval.Core.Conditions;
 ///   { "field": "branch", "op": "eq", "ref": "user.attributes.branch" }
 /// </code>
 /// Operators: eq ne gt gte lt lte in nin contains ncontains startsWith endsWith empty notEmpty between
-/// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays.
+/// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays inCidr.
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// Arrays (tags, multi-selects, a grid's rows, a variable holding a list) hold values: eq, in and contains ask whether one
@@ -37,6 +37,11 @@ namespace Raval.Core.Conditions;
 /// a variable) equals a number or text holding that number ("0123" is 123) and nothing else, and orders against numbers only;
 /// text holding a number orders against a number as a number, other text as text.
 /// Yes/no values compare as their text, true or false.
+/// Networks: inCidr asks whether a text holds an IP address (env.ip, a field) in one of the networks given — a text such
+/// as 10.20.0.0/16 or 2001:db8::/32 (an address alone: that address), or a list of them —, both read by one grammar
+/// (<see cref="Security.Networks"/>; SQL core.cond_inet): Persian digits are digits, ::ffff:10.20.0.5 is 10.20.0.5, a
+/// network's bits after its prefix are cleared; a value that is no address (a number, a list, "10.20") is in no network
+/// and a network that cannot be read holds nothing.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -46,6 +51,7 @@ public static class Condition
     [
         "eq", "ne", "gt", "gte", "lt", "lte", "in", "nin", "contains", "ncontains", "startsWith", "endsWith",
         "empty", "notEmpty", "between", "isMe", "inMyGroups", "inMyUnit", "inMyUnitTree", "withinLastDays", "olderThanDays",
+        "inCidr",
     ];
 
     public static bool IsEmpty(JsonNode? c) =>
@@ -82,6 +88,16 @@ public static class Condition
             if (values.Any(ConditionEvaluator.Several)
                 || op != "between" && o["ref"] is JsonValue r && r.GetValueKind() == JsonValueKind.String && r.GetValue<string>() is "user.groups" or "user.roles" or "user.orgUnitPath")
                 errors.Add($"شرط «{field}» با چند مقدار مقایسهٔ بزرگ‌تر/کوچک‌تری دارد که هرگز برقرار نیست؛ یک مقدار بدهید.");
+        }
+        // the networks given (a ref is known only when evaluated): none, or one that cannot be read, holds no address — a
+        // deny on «not in these networks» would deny everyone
+        else if (op == "inCidr" && o["ref"] is null)
+        {
+            var given = o["value"] is JsonArray list ? list.ToArray() : o["value"] is null ? [] : [o["value"]];
+            if (given.Length == 0) errors.Add($"شرط «{field}» «در شبکهٔ» هیچ شبکه‌ای ندارد؛ دست‌کم یک نشانی یا بازه (مثل 10.20.0.0/16) بدهید.");
+            foreach (var g in given)
+                if (g is not JsonValue v || v.GetValueKind() != JsonValueKind.String || !Security.Networks.TryParse(v.GetValue<string>(), out _))
+                    errors.Add($"شرط «{field}»: «{ConditionEvaluator.Str(g)}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.20.0.5 یا 10.20.0.0/16).");
         }
     }
 }
@@ -194,8 +210,22 @@ public static class ConditionEvaluator
             case "gte": return Orderable(left, right) && Compare(left, right) >= 0;
             case "lt": return Orderable(left, right) && Compare(left, right) < 0;
             case "lte": return Orderable(left, right) && Compare(left, right) <= 0;
+            // a text holding an IP address in one of the networks given (no other value is an address)
+            case "inCidr":
+                return left is JsonValue lv && lv.GetValueKind() == JsonValueKind.String && Security.Networks.Address(lv.GetValue<string>()) is { } at
+                    && Cidrs(right).Any(n => n.Contains(at));
             default: return false;
         }
+    }
+
+    /// <summary>The networks «inCidr» is given: a text, or each text of a list, that names one
+    /// (<see cref="Security.Networks"/>); anything else names none.</summary>
+    internal static System.Net.IPNetwork[] Cidrs(JsonNode? right)
+    {
+        var networks = new List<System.Net.IPNetwork>();
+        foreach (var x in right is JsonArray list ? list.ToArray() : [right])
+            if (x is JsonValue v && v.GetValueKind() == JsonValueKind.String && Security.Networks.TryParse(v.GetValue<string>(), out var n)) networks.Add(n);
+        return [.. networks];
     }
 
     /// <summary>A missing value, JSON null, an empty array or object, or text of white space only (.NET's white space:
@@ -895,6 +925,14 @@ public sealed class ConditionSql
             case "gte": return Ordered(">=", right);
             case "lt": return Ordered("<", right);
             case "lte": return Ordered("<=", right);
+            // text holding an IP address (core.cond_inet reads it as Security.Networks does) in one of the networks given;
+            // a column of another kind holds no address
+            case "inCidr":
+            {
+                var networks = ConditionEvaluator.Cidrs(right);
+                if (kind != FieldKind.Text || networks.Length == 0) return "false";
+                return $"coalesce(core.cond_inet({col}::text) <<= any({P(networks.Select(n => n.ToString()).ToArray())}::cidr[]), false)";
+            }
             default: return "false";
         }
     }

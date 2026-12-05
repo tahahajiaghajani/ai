@@ -38,7 +38,7 @@ internal static class SignInKit
     public static async Task<(string Token, bool MfaPassed)> Windows(AdminApp app, string name, string? ip = "10.9.9.7")
     {
         using var scope = app.Services.CreateScope();
-        return await AuthModule.WindowsSignIn(name, ip, "test", scope.ServiceProvider, default);
+        return await AuthModule.WindowsSignIn(name, ClientAddress.Direct(ip is null ? null : System.Net.IPAddress.Parse(ip)), "test", scope.ServiceProvider, default);
     }
 
     public static HttpClient WithSession(AdminApp app, string token)
@@ -117,8 +117,51 @@ public class IpAllowListTests(AdminApp app) : IClassFixture<AdminApp>
     [InlineData("2001:db8::1/64", "2001:db8::abcd", true)]
     [InlineData("2001:db8::1/64", "2001:db9::1", false)]
     [InlineData("192.168.10.0/24", "::ffff:192.168.10.9", true)]
+    [InlineData("۱۰.۰.۰.۵", "10.0.0.5", true)]                // Persian digits
+    [InlineData(" 10.0.0.0/8 ", "10.200.0.1", true)]
+    [InlineData("010.000.000.005", "10.0.0.5", true)]          // leading zeros are decimal, never octal
+    [InlineData("10.1/16", "10.0.0.1", false)]                 // no network: IPAddress.Parse read it as 10.0.0.1
+    [InlineData("10.0.0.0/8", "127.0.0.1", false)]             // loopback from a proxy (forwarded) is no console
     public void EntriesMatchTheNetworksTheyName(string entry, string ip, bool allowed) =>
-        Assert.Equal(allowed, PasswordPolicy.IpAllowed(new SecuritySettings { IpAllowList = [entry] }, ip));
+        Assert.Equal(allowed, NetworkPolicy.ListAllows(new SecuritySettings { IpAllowList = [entry] }, new ClientAddress(System.Net.IPAddress.Parse(ip), false)));
+
+    [Theory]
+    [InlineData("10.1.2.3", "10.1.2.3")]
+    [InlineData("۱۹۲.۱۶۸.۱.۲", "192.168.1.2")]
+    [InlineData("::ffff:10.1.2.3", "10.1.2.3")]
+    [InlineData("::FFFF:a01:203", "10.1.2.3")]
+    [InlineData("2001:DB8::1", "2001:db8::1")]
+    [InlineData("1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:102:304")]
+    [InlineData("::", "::")]
+    [InlineData("10.1", null)]
+    [InlineData("0x0a.1.2.3", null)]
+    [InlineData("256.1.1.1", null)]
+    [InlineData("1.2.3.4.5", null)]
+    [InlineData("fe80::1%4", null)]
+    [InlineData("1::2::3", null)]
+    [InlineData("1:2:3:4:5:6:7:8:9", null)]
+    [InlineData("1:2:3:4:5:6:7::8", null)]
+    [InlineData("12345::1", null)]
+    [InlineData("1.2.3.4::1", null)]
+    [InlineData("10.1.2.3/8", null)]
+    [InlineData("", null)]
+    public void AddressesAreReadByOneGrammar(string text, string? address) =>
+        Assert.Equal(address, Networks.Address(text)?.ToString());
+
+    [Theory]
+    [InlineData("10.0.0.0/8", "10.0.0.0/8")]
+    [InlineData("192.168.10.77/24", "192.168.10.0/24")]
+    [InlineData("10.1.2.3", "10.1.2.3/32")]
+    [InlineData("2001:db8::1/32", "2001:db8::/32")]
+    [InlineData("::ffff:10.0.0.0/8", "10.0.0.0/8")]
+    [InlineData("::ffff:10.0.0.0/104", null)]
+    [InlineData("10.0.0.0/33", null)]
+    [InlineData("10.0.0.0/", null)]
+    [InlineData("10.0.0.0/ 8", null)]
+    [InlineData("10.0.0.0/0008", null)]
+    [InlineData("branch subnet", null)]
+    public void NetworksAreReadByOneGrammar(string entry, string? network) =>
+        Assert.Equal(network, Networks.TryParse(entry, out var n) ? n.ToString() : null);
 
     [DbFact]
     public async Task UnreadableEntriesAreRefusedWhenSaved()

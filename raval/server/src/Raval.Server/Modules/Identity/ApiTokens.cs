@@ -177,7 +177,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
         var networks = new List<string>();
         var unreadable = new List<string>();
         foreach (var entry in (input.AllowedNetworks ?? []).Select(x => x?.Trim() ?? "").Where(x => x.Length > 0).Distinct())
-            if (PasswordPolicy.TryParseNetwork(entry, out var net)) networks.Add(net.ToString());
+            if (Networks.TryParse(entry, out var net)) networks.Add(net.ToString());
             else unreadable.Add(entry);
         if (unreadable.Count > 0) errors["allowedNetworks"] = [$"این نشانی‌ها IP یا CIDR خوانا نیستند: {string.Join("، ", unreadable)}"];
         else if (networks.Distinct().Count() > MaxNetworks)

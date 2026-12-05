@@ -258,40 +258,57 @@ public sealed class SessionAuthHandler(
     ILoggerFactory logger,
     UrlEncoder encoder,
     SessionStore sessions,
-    SettingsService settings,
+    NetworkPolicy network,
     UserContext who) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
     public const string SchemeName = "RavalSession";
     private const string RefusedKey = "raval.auth.refused";
     private sealed record Refusal(string Code, string Title);
 
+    /// <summary>When a refusal of a person at an address was last logged: one line per ten minutes, not one per request.</summary>
+    private static readonly ConcurrentDictionary<string, DateTime> Logged = new();
+
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
-        var ip = Context.Connection.RemoteIpAddress;
-        who.Ip = ip?.ToString();
+        var client = ClientAddress.Of(Context, Logger);
+        who.Client = client;
+        who.Ip = client.Address?.ToString();
         who.UserAgent = Request.Headers.UserAgent.ToString();
         SessionUser? user = null;
+        string[] tokenNetworks = [];
         var auth = Request.Headers.Authorization.ToString();
         if (auth.StartsWith("Bearer rv_", StringComparison.Ordinal))
         {
             if (await sessions.ValidateApiToken(auth[7..], Context.RequestAborted) is { } token)
-            {
-                // every request of a token comes from where the policy's allow list (as at sign-in) and the token's own
-                // networks allow: anywhere else it signs nobody in, and the answer says why (403, not a sign-in prompt)
-                if (!PasswordPolicy.IpAllowed(await settings.Get<SecuritySettings>(Context.RequestAborted), who.Ip) || !PasswordPolicy.InNetworks(token.Networks, ip))
-                {
-                    Logger.LogWarning("API token {Token} of {User} refused from {Ip}: outside the networks allowed", token.User.SessionId, token.User.Username, who.Ip);
-                    return Refuse("network_not_allowed", "استفاده از این توکن API از این نشانی شبکه مجاز نیست.");
-                }
-                user = token.User;
-            }
+                (user, tokenNetworks) = (token.User, token.Networks);
         }
         else if (Request.Cookies.TryGetValue(AppInfo.SessionCookie, out var token) && !string.IsNullOrEmpty(token))
             user = await sessions.Validate(token, Context.RequestAborted);
         if (user is null) return AuthenticateResult.NoResult();
+        // every request of a session or a token comes from where the policy lets its person work — the allow list and the
+        // network rules that name them, as at sign-in — and a token's from its own networks too: anywhere else the
+        // credential signs nobody in, and the answer says why (403, not a sign-in prompt)
+        var refused = await network.Refusal(user.Id, client, Context.RequestAborted);
+        if (refused is not null || user.IsApiToken && !NetworkPolicy.TokenAllows(tokenNetworks, client))
+        {
+            var why = refused?.ToString() ?? "outside the token's own networks";
+            if (Once($"{user.SessionId}|{client}"))
+                Logger.LogWarning("{Credential} of {User} refused from {Ip}: {Why}", user.IsApiToken ? "API token " + user.SessionId : "A session",
+                    user.Username, client.ToString(), why);
+            return Refuse("network_not_allowed", user.IsApiToken ? "استفاده از این توکن API از این نشانی شبکه مجاز نیست." : "دسترسی از این نشانی شبکه مجاز نیست.");
+        }
         who.User = user;
         var identity = new ClaimsIdentity([new Claim("sub", user.Id.ToString()), new Claim(ClaimTypes.Name, user.Username), new Claim("sid", user.SessionId)], SchemeName);
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName));
+    }
+
+    private static bool Once(string key)
+    {
+        var now = DateTime.UtcNow;
+        if (Logged.TryGetValue(key, out var at) && now - at < TimeSpan.FromMinutes(10)) return false;
+        if (Logged.Count > 10_000) Logged.Clear();
+        Logged[key] = now;
+        return true;
     }
 
     /// <summary>A credential that is valid but may not be used for this request: nobody is signed in, and an endpoint that
@@ -424,49 +441,4 @@ public static class PasswordPolicy
     /// passwords do not expire).</summary>
     public static DateTime? ExpiresAt(SecuritySettings s, DateTime changedAt) =>
         s.PasswordMaxAgeDays > 0 ? changedAt.AddDays(s.PasswordMaxAgeDays) : null;
-
-    public static bool IpAllowed(SecuritySettings s, string? ip)
-    {
-        if (s.IpAllowList.Count == 0 || ip is null) return true;
-        if (!IPAddress.TryParse(ip, out var addr)) return false;
-        if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
-        if (IPAddress.IsLoopback(addr)) return true;
-        foreach (var entry in s.IpAllowList)
-            if (TryParseNetwork(entry, out var net) && net.Contains(addr)) return true;
-        return false;
-    }
-
-    /// <summary>Whether the address is in one of the networks: none listed allows every address; an unknown address, or a
-    /// loopback one that is not listed, is in none of them (unlike the policy's allow list, nothing is exempt).</summary>
-    public static bool InNetworks(IReadOnlyCollection<string> networks, IPAddress? ip)
-    {
-        if (networks.Count == 0) return true;
-        if (ip is null) return false;
-        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
-        foreach (var entry in networks)
-            if (TryParseNetwork(entry, out var net) && net.Contains(ip)) return true;
-        return false;
-    }
-
-    /// <summary>
-    /// An allow-list entry: a single address or address/prefix. Bits after the prefix are cleared
-    /// ("192.168.10.1/24" is 192.168.10.0/24) instead of making the entry unreadable, whatever the runtime's
-    /// IPNetwork.Parse does with them.
-    /// </summary>
-    public static bool TryParseNetwork(string? entry, out IPNetwork network)
-    {
-        network = default;
-        var s = entry?.Trim() ?? "";
-        var slash = s.IndexOf('/');
-        if (!IPAddress.TryParse(slash < 0 ? s : s[..slash], out var addr)) return false;
-        if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
-        var bits = addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
-        var prefix = bits;
-        if (slash >= 0 && (!int.TryParse(s[(slash + 1)..], System.Globalization.NumberStyles.None, null, out prefix) || prefix > bits)) return false;
-        var bytes = addr.GetAddressBytes();
-        for (var i = 0; i < bytes.Length; i++)
-            bytes[i] &= (byte)(0xFF << (8 - Math.Clamp(prefix - i * 8, 0, 8)));
-        network = new IPNetwork(new IPAddress(bytes), prefix);
-        return true;
-    }
 }

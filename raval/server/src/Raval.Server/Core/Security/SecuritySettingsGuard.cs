@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Raval.Core.Auth;
@@ -9,10 +10,12 @@ namespace Raval.Core.Security;
 
 /// <summary>
 /// The security section is refused when, saved, it would shut people out in a way only a database edit (or
-/// «raval reset-security») undoes: an address allow list that does not let in the administrator who saves it (their own
-/// sign-in, and their own session once the list is checked on each request), and local sign-in switched off while no
-/// directory is connected (every account is then local: nobody but the system administrators could sign in). Its
-/// errors come together with the section's own (<see cref="SecuritySettings.Validate"/>), so one save shows them all.
+/// «raval reset-security») undoes: an address allow list or a network rule that does not let in the administrator who
+/// saves it from where they are (their own sign-in, and their own session, which is checked on every request:
+/// <see cref="NetworkPolicy"/>), a rule naming a person, group, role or unit that does not exist, and local sign-in
+/// switched off while no directory is connected (every account is then local: nobody but the system administrators
+/// could sign in). Its errors come together with the section's own (<see cref="SecuritySettings.Validate"/>), so one
+/// save shows them all.
 /// </summary>
 public sealed class SecuritySettingsGuard(IServiceProvider services) : ISettingsSaveGuard
 {
@@ -23,13 +26,45 @@ public sealed class SecuritySettingsGuard(IServiceProvider services) : ISettings
         try { incoming = body.Deserialize<SecuritySettings>(Json.Options) ?? throw ApiException.BadRequest("تنظیمات خالی است."); }
         catch (JsonException) { throw ApiException.BadRequest("تنظیمات امنیتی خوانده نشد."); }
         var errors = incoming.Validate();
-        if (!errors.ContainsKey("ipAllowList") && !PasswordPolicy.IpAllowed(incoming, who.Ip))
-            SettingsRules.Add(errors, "ipAllowList",
-                $"نشانی شما ({who.Ip}) در این فهرست نیست و با ذخیرهٔ آن خودتان هم بیرون می‌مانید؛ نشانی یا شبکهٔ خود را هم به فهرست بیفزایید.");
+        if (!errors.ContainsKey("networkRules")) await RulesNameWhatExists(incoming, errors, ct);
+        if (!errors.ContainsKey("ipAllowList") && !errors.ContainsKey("networkRules") && who.User is { } me
+            && await services.GetRequiredService<NetworkPolicy>().Refusal(incoming, me.Id, who.Client, ct) is { } refused)
+        {
+            // a reverse proxy on this server that server.trustedProxies does not name: the address seen is the proxy's
+            var proxy = who.Client.Address is { } seen && IPAddress.IsLoopback(seen)
+                ? " درخواست‌ها از راه پراکسی‌ای روی همین کارگزار می‌رسند که در server.trustedProxies فایل raval.json نیامده؛ نشانی آن را آنجا بیفزایید."
+                : "";
+            if (refused.Rule is null)
+                SettingsRules.Add(errors, "ipAllowList",
+                    $"نشانی شما ({who.Ip}) در این فهرست نیست و با ذخیرهٔ آن خودتان هم بیرون می‌مانید؛ نشانی یا شبکهٔ خود را هم به فهرست بیفزایید.{proxy}");
+            else
+                SettingsRules.Add(errors, "networkRules",
+                    $"قاعدهٔ «{refused.Rule.Name}» شما را هم دربر می‌گیرد و نشانی شما ({who.Ip}) در شبکه‌های آن نیست؛ با ذخیرهٔ آن خودتان هم بیرون می‌مانید.{proxy}");
+        }
         if (!incoming.AllowLocalLogin && !await DirectoryConnected(ct))
             SettingsRules.Add(errors, "allowLocalLogin",
                 "تا اتصال به Active Directory روشن نیست همهٔ حساب‌ها محلی‌اند و با بستن ورود محلی کسی جز مدیران سامانه وارد نمی‌شود.");
         if (errors.Count > 0) throw ApiException.Validation(errors);
+    }
+
+    /// <summary>A rule names a person, group, business role or unit that exists (one deleted since names nobody).</summary>
+    private async Task RulesNameWhatExists(SecuritySettings s, Dictionary<string, string[]> errors, CancellationToken ct)
+    {
+        var db = services.GetRequiredService<Db>();
+        foreach (var r in s.NetworkRules)
+        {
+            if (r?.PrincipalId is not { } id) continue;
+            var (sql, what) = r.PrincipalType switch
+            {
+                "user" => ("select exists(select 1 from iam.users where id = @id and deleted_at is null)", "کاربر"),
+                "group" => ("select exists(select 1 from iam.groups where id = @id and deleted_at is null)", "گروه"),
+                "role" => ("select exists(select 1 from iam.roles where id = @id)", "سمت"),
+                "org_unit" => ("select exists(select 1 from iam.org_units where id = @id and deleted_at is null)", "واحد"),
+                _ => (null, ""),
+            };
+            if (sql is not null && !await db.Scalar<bool>(sql, new { id }, ct))
+                SettingsRules.Add(errors, "networkRules", $"«{r.Name?.Trim()}»: {what} این قاعده پیدا نشد.");
+        }
     }
 
     private async Task<bool> DirectoryConnected(CancellationToken ct) =>

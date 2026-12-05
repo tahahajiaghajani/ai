@@ -204,9 +204,10 @@ public sealed class SecuritySettings : IValidatedSettings
     /// <summary>
     /// What sign-in and sessions can use: a session that may idle no minute (or live no hour) ends as it starts, a
     /// password of no characters, a lockout that never comes, a two-step requirement written in no known way (read as
-    /// «none») and an unreadable allow-list entry (skipped at sign-in, which could shut out every remote administrator)
-    /// are refused, within the limits of the page (web/src/modules/admin/pages/Security.tsx). What would shut out the
-    /// administrator who saves it is <see cref="Security.SecuritySettingsGuard"/>'s to refuse.
+    /// «none»), an unreadable allow-list entry (it names no network, which could shut out every remote administrator) and
+    /// a network rule without a name, the people it names or a readable network are refused, within the limits of the
+    /// page (web/src/modules/admin/pages/Security.tsx). What would shut out the administrator who saves it, and a rule
+    /// naming a person, group, role or unit that does not exist, are <see cref="Security.SecuritySettingsGuard"/>'s to refuse.
     /// </summary>
     public Dictionary<string, string[]> Validate()
     {
@@ -227,11 +228,27 @@ public sealed class SecuritySettings : IValidatedSettings
         SettingsRules.Range(errors, "sessionMaxHours", SessionMaxHours, 1, 168, "بیشترین عمر نشست", "ساعت");
         SettingsRules.Range(errors, "maxSessionsPerUser", MaxSessionsPerUser, 1, 50, "نشست هم‌زمان هر نفر");
         SettingsRules.OneOf(errors, "mfaRequired", MfaRequired, "ورود دومرحله‌ای", "none", "admins", "all");
-        var bad = IpAllowList.Where(e => !Auth.PasswordPolicy.TryParseNetwork(e, out _))
-            .Select(e => $"«{e}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.1.2.3 یا 10.1.0.0/16).").ToArray();
+        var bad = IpAllowList.Where(e => !Security.Networks.TryParse(e, out _)).Select(Unreadable).ToArray();
         if (bad.Length > 0) errors["ipAllowList"] = bad;
+        if (NetworkRules.Count > MaxRules) SettingsRules.Add(errors, "networkRules", $"قاعده‌های شبکه نباید بیش از {Fa(MaxRules)} باشد.");
+        for (var i = 0; i < NetworkRules.Count; i++)
+        {
+            var r = NetworkRules[i] ?? new NetworkRule();
+            var name = r.Name?.Trim() ?? "";
+            var label = name.Length > 0 ? $"«{name}»" : $"قاعدهٔ {Fa(i + 1)}";
+            if (name.Length is 0 or > 100) SettingsRules.Add(errors, "networkRules", $"{label}: نام قاعده لازم است (تا ۱۰۰ نویسه).");
+            if (!NetworkRule.Types.Contains(r.PrincipalType)) SettingsRules.Add(errors, "networkRules", $"{label}: معلوم نیست قاعده دربارهٔ چه کسانی است.");
+            else if (r.PrincipalType != "admins" && r.PrincipalId is null) SettingsRules.Add(errors, "networkRules", $"{label}: کاربر، گروه، سمت یا واحد قاعده را انتخاب کنید.");
+            if (r.Networks.Count == 0) SettingsRules.Add(errors, "networkRules", $"{label}: دست‌کم یک نشانی یا شبکه لازم است؛ قاعدهٔ بی‌شبکه کسی را راه نمی‌دهد.");
+            else if (r.Networks.Count > MaxNetworks) SettingsRules.Add(errors, "networkRules", $"{label}: بیش از {Fa(MaxNetworks)} شبکه دارد.");
+            foreach (var e in r.Networks.Where(e => !Security.Networks.TryParse(e, out _))) SettingsRules.Add(errors, "networkRules", $"{label}: {Unreadable(e)}");
+        }
         return errors;
     }
+
+    private const int MaxNetworks = 200, MaxRules = 50;
+    private static string Fa(int n) => Persian.PersianText.ToPersianDigits(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    private static string Unreadable(string? e) => $"«{e}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.1.2.3 یا 10.1.0.0/16).";
 
     public int PasswordMinLength { get; set; } = 10;
     public bool PasswordRequireUpper { get; set; } = false;
@@ -262,12 +279,35 @@ public sealed class SecuritySettings : IValidatedSettings
     public bool ApiTokensCarryMfa { get; set; } = true;
     /// <summary>System administrators manage structure and security but read business data only where granted.</summary>
     public bool SeparationOfDuties { get; set; } = false;
-    /// <summary>CIDR or single addresses allowed to sign in (empty = any). A JSON null (an API client) is the list left
-    /// out: empty.</summary>
+    /// <summary>CIDR or single addresses (<see cref="Security.Networks"/>) everyone signs in and works from — checked at
+    /// sign-in and on every request of a session or an API token (<see cref="Security.NetworkPolicy"/>); empty = any. A
+    /// JSON null (an API client) is the list left out: empty.</summary>
     public List<string> IpAllowList { get; set => field = value ?? []; } = [];
+    /// <summary>Narrower networks for some people, on top of <see cref="IpAllowList"/> (<see cref="NetworkRule"/>).</summary>
+    public List<NetworkRule> NetworkRules { get; set => field = value ?? []; } = [];
     public bool AllowLocalLogin { get; set; } = true;
     /// <summary>Process tasks: the person who started a case may not approve it (maker-checker).</summary>
     public bool MakerChecker { get; set; } = true;
+}
+
+/// <summary>
+/// Networks the people a rule names sign in and work from, besides the security policy's allow list: a person, the
+/// members of a group (nested and dynamic ones too), the holders of a business role, the people of a unit and of the
+/// units below it, or every administrator (<see cref="Auth.Administrators"/>). Rules only narrow: someone several rules
+/// name works from where all of them allow (<see cref="Security.NetworkPolicy"/>).
+/// </summary>
+public sealed class NetworkRule
+{
+    public static readonly string[] Types = ["user", "group", "role", "org_unit", "admins"];
+
+    public string Name { get; set; } = "";
+    /// <summary>user | group | role | org_unit | admins</summary>
+    public string PrincipalType { get; set; } = "group";
+    /// <summary>The person, group, role or unit (none for «admins»).</summary>
+    public Guid? PrincipalId { get; set; }
+    /// <summary>Its name when the rule was saved, for the page; the id decides.</summary>
+    public string? PrincipalName { get; set; }
+    public List<string> Networks { get; set => field = value ?? []; } = [];
 }
 
 [SettingsSection("calendar", Perm.ManageSystem)]

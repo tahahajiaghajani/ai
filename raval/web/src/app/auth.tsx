@@ -65,7 +65,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         return await api.get<Me>("/auth/me");
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) return null;
+        // no session, or one the network policy does not let work from here: the login page, where sign-in says why
+        if (e instanceof ApiError && (e.status === 401 || e.code === "network_not_allowed")) return null;
         throw e;
       }
     },

@@ -28,6 +28,7 @@ public sealed class AuthModule : IModule
 
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
+        services.AddSingleton<NetworkPolicy>();
         services.AddSingleton<SessionListener>();
         services.AddHostedService(sp => sp.GetRequiredService<SessionListener>());
         services.AddScoped<ISettingsSaveGuard, SecuritySettingsGuard>();
@@ -88,16 +89,26 @@ public sealed class AuthModule : IModule
         AuditService audit, UserContext who, IServiceProvider sp, CancellationToken ct)
     {
         var s = await settings.Get<SecuritySettings>(ct);
-        var ip = http.Connection.RemoteIpAddress?.ToString();
-        if (!PasswordPolicy.IpAllowed(s, ip)) throw ApiException.Forbidden("ورود از این نشانی شبکه مجاز نیست.");
+        var client = ClientAddress.Of(http);
+        var ip = client.Address?.ToString();
         var username = (req.Username ?? "").Trim();
         if (username.Contains('\\')) username = username[(username.IndexOf('\\') + 1)..];
+        // the network policy before any password is tried: from where the allow list or a rule naming the account does
+        // not allow, neither a guess is checked nor a failure counted (an outsider cannot lock an administrator out)
+        async Task<ApiException> NetworkRefused(Guid? uid, NetworkRefusal refusal)
+        {
+            await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
+            return new ApiException(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
+        }
+        if (!NetworkPolicy.ListAllows(s, client)) throw await NetworkRefused(null, new NetworkRefusal(null));
         if (username.Length == 0 || string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("نام کاربری و گذرواژه را وارد کنید.");
 
         var u = await db.One<LoginRow>("""
             select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin, failed_logins
             from iam.users where username = @username and deleted_at is null
             """, new { username }, ct);
+        var network = sp.GetRequiredService<NetworkPolicy>();
+        if (u is not null && await network.Refusal(s, u.Id, client, ct) is { } refused) throw await NetworkRefused(u.Id, refused);
 
         // the generic answer hides which part was wrong; once the password was accepted (the first step said so by asking
         // for the code) a wrong code is called one, so people do not retype a right password
@@ -126,6 +137,8 @@ public sealed class AuthModule : IModule
             if (userId is null) return await Fail("directory_rejected", u?.Id);
             u = await db.One<LoginRow>("select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin, failed_logins from iam.users where id = @userId", new { userId }, ct);
             if (u is null || u.Status != "active") return await Fail("disabled", userId);
+            // an account the directory just made, or whose groups and department it just brought: the rules that name it now
+            if (await network.Refusal(s, u.Id, client, ct) is { } now) throw await NetworkRefused(u.Id, now);
         }
         else return await Fail("unknown_user", u?.Id);
 
@@ -357,27 +370,36 @@ public sealed class AuthModule : IModule
     /// <summary>Windows single sign-on: the browser authenticates with Kerberos/NTLM here once, then gets a normal session.</summary>
     private static async Task<IResult> Sso(HttpContext http, IServiceProvider sp, CancellationToken ct)
     {
-        var (token, _) = await WindowsSignIn(http.User.Identity?.Name, http.Connection.RemoteIpAddress?.ToString(), http.Request.Headers.UserAgent.ToString(), sp, ct);
+        var (token, _) = await WindowsSignIn(http.User.Identity?.Name, ClientAddress.Of(http), http.Request.Headers.UserAgent.ToString(), sp, ct);
         http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
         return Results.Redirect("/");
     }
 
     /// <summary>
-    /// The session a Windows identity gets, under the same rules as a password sign-in: the network allow list, the
-    /// account lock, and two-step sign-in (an enrolled person still enters the code through /api/auth/mfa/verify; a
-    /// policy without enrolment leaves only the setup endpoints open). Kerberos/NTLM replaces the password only.
+    /// The session a Windows identity gets, under the same rules as a password sign-in: the network policy (the allow list
+    /// and the rules that name the account), the account lock, and two-step sign-in (an enrolled person still enters the
+    /// code through /api/auth/mfa/verify; a policy without enrolment leaves only the setup endpoints open). Kerberos/NTLM
+    /// replaces the password only.
     /// </summary>
-    internal static async Task<(string Token, bool MfaPassed)> WindowsSignIn(string? windowsName, string? ip, string? userAgent, IServiceProvider sp, CancellationToken ct)
+    internal static async Task<(string Token, bool MfaPassed)> WindowsSignIn(string? windowsName, ClientAddress client, string? userAgent, IServiceProvider sp, CancellationToken ct)
     {
         var dir = sp.GetService<IDirectoryAuthenticator>();
         if (windowsName is null || dir is null || !await dir.Enabled(ct)) throw ApiException.Unauthorized("ورود یکپارچهٔ ویندوز فعال نیست.");
         var s = await sp.GetRequiredService<SettingsService>().Get<SecuritySettings>(ct);
-        if (!PasswordPolicy.IpAllowed(s, ip)) throw ApiException.Forbidden("ورود از این نشانی شبکه مجاز نیست.");
+        var ip = client.Address?.ToString();
+        async Task<ApiException> NetworkRefused(Guid? uid, string username, NetworkRefusal refusal)
+        {
+            await sp.GetRequiredService<AuditService>().Write(new UserContext { Ip = ip }, "auth.login_failed", "user", uid?.ToString(),
+                new { username, reason = "network", rule = refusal.Rule?.Name, ip, method = "windows" }, ct: ct);
+            return new ApiException(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
+        }
+        if (!NetworkPolicy.ListAllows(s, client)) throw await NetworkRefused(null, windowsName, new NetworkRefusal(null));
         var userId = await dir.ResolveWindowsUser(windowsName, ct) ?? throw ApiException.Forbidden("این حساب ویندوز در سامانه تعریف نشده است.");
         var u = await sp.GetRequiredService<Db>().One<LoginRow>(
             "select id, username::text as username, source, status, locked_until, mfa_enabled, is_system_admin, failed_logins from iam.users where id = @userId and deleted_at is null",
             new { userId }, ct);
         if (u is null || u.Status != "active") throw ApiException.Forbidden("این حساب ویندوز در سامانه فعال نیست.");
+        if (await sp.GetRequiredService<NetworkPolicy>().Refusal(s, u.Id, client, ct) is { } refused) throw await NetworkRefused(u.Id, u.Username, refused);
         if (u.LockedUntil > DateTime.UtcNow) throw Locked();
         var mustHaveMfa = MfaPolicy.Demands(s, u.IsSystemAdmin);
         var mfaPassed = !u.MfaEnabled && !mustHaveMfa;
@@ -408,7 +430,9 @@ public sealed class AuthModule : IModule
         if (await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)", ct: ct))
             throw ApiException.Conflict("راه‌اندازی نخست قبلاً انجام شده است.", "already_done");
         var expected = options.Security.SetupToken;
-        var local = http.Connection.RemoteIpAddress is { } ip && System.Net.IPAddress.IsLoopback(ip);
+        // the server's own console: a loopback connection no proxy forwarded (behind a reverse proxy on this machine every
+        // request is a loopback one, which would open the first run to anyone the proxy serves)
+        var local = ClientAddress.Of(http) is { Console: true, Address: not null };
         if (string.IsNullOrEmpty(expected) ? !local : !string.Equals(expected, req.Token, StringComparison.Ordinal))
             throw ApiException.Forbidden("کد راه‌اندازی درست نیست (در فایل setup-url.txt پوشهٔ داده‌ها).");
         var s = await settings.Get<SecuritySettings>(ct);

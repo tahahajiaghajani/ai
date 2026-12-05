@@ -319,5 +319,64 @@
       { "condition": { "field": "at", "op": "eq", "value": "" }, "matches": [6] },
       { "condition": { "field": "at", "op": "ne", "value": "" }, "matches": [0, 1, 2, 3, 4, 5] }
     ]
+  },
+  "networks": {
+    "about": [
+      "«inCidr» (ConditionTests.NetworksAgreeInMemoryAndInSql: a process variable in memory and as jsonb in SQL, a form's text field in",
+      "memory and in SQL; the browser alike): a text holding an IP address in one of the networks given, a text or a list of them, both",
+      "read by one grammar (Core/Security/Networks.cs, SQL core.cond_inet). Persian digits are digits, white space around the text",
+      "(.NET's: a no-break space and U+0085, not a byte-order mark) is none of it, leading zeros are decimal, ::ffff:10.20.1.1 is",
+      "10.20.1.1, a network's bits after its prefix are cleared and an IPv4-mapped network is an IPv4 one (prefix at most 32). A number,",
+      "a list, true, a network or a zone is no address; a network that cannot be read holds none. context.ip is the request's address",
+      "(env.ip), context.attributes the person's."
+    ],
+    "context": {"ip": "10.20.0.5", "attributes": {"office": "10.20.0.0/16", "networks": ["10.30.0.0/16", "branch"]}},
+    "records": [
+      {"ip": "10.20.0.5"},
+      {"ip": "10.30.1.7"},
+      {"ip": "192.168.50.9"},
+      {"ip": "::ffff:10.20.1.1"},
+      {"ip": "2001:db8::10"},
+      {"ip": " ۱۰.۲۰.۰.۹ "},
+      {"ip": "010.020.000.001"},
+      {"ip": "10.20"},
+      {"ip": "10.20.0.0/16"},
+      {"ip": ""},
+      {},
+      {"ip": 10},
+      {"ip": ["10.20.0.5"]},
+      {"ip": "fe80::1%4"},
+      {"ip": "1:2:3:4:5:6:10.20.0.1"},
+      {"ip": true},
+      {"ip": "﻿10.20.0.5"},
+      {"ip": "10.20.0.5\u0085"}
+    ],
+    "cases": [
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["10.20.0.0/16"] }, "matches": [0, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": "10.20.0.0/16" }, "matches": [0, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["10.20.0.0/16", "10.30.0.0/16"] }, "matches": [0, 1, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["2001:db8::/32"] }, "matches": [4] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["::/0"] }, "matches": [4, 14] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["0.0.0.0/0"] }, "matches": [0, 1, 2, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["10.20.0.5"] }, "matches": [0, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["۱۰.۳۰.۰.۰/۱۶"] }, "matches": [1] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["10.20.0.9/16"] }, "matches": [0, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": [" 10.20.0.0/16 "] }, "matches": [0, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["::ffff:10.20.0.0/16"] }, "matches": [0, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["::ffff:10.20.0.0/112"] }, "matches": [] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["1:2:3:4:5:6::/96"] }, "matches": [14] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": ["branch", "10.20.0.0/33", "10.20/16", "10.20.0.0/ 16"] }, "matches": [] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": [10, "10.30.0.0/16"] }, "matches": [1] },
+      { "condition": { "field": "ip", "op": "inCidr", "value": [] }, "matches": [] },
+      { "condition": { "field": "ip", "op": "inCidr" }, "matches": [] },
+      { "condition": { "not": { "field": "ip", "op": "inCidr", "value": ["10.20.0.0/16"] } }, "matches": [1, 2, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] },
+      { "condition": { "any": [{ "field": "ip", "op": "inCidr", "value": ["10.30.0.0/16"] }, { "field": "ip", "op": "eq", "value": "10.20" }] }, "matches": [1, 7] },
+      { "condition": { "field": "ip", "op": "inCidr", "ref": "user.attributes.office" }, "matches": [0, 3, 5, 6, 17] },
+      { "condition": { "field": "ip", "op": "inCidr", "ref": "user.attributes.networks" }, "matches": [1] },
+      { "condition": { "field": "env.ip", "op": "inCidr", "value": ["10.20.0.0/16"] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
+      { "condition": { "field": "env.ip", "op": "inCidr", "value": ["10.30.0.0/16"] }, "matches": [] },
+      { "condition": { "field": "env.ip", "op": "inCidr", "ref": "user.attributes.networks" }, "matches": [] },
+      { "condition": { "all": [{ "field": "env.ip", "op": "inCidr", "ref": "user.attributes.office" }, { "field": "ip", "op": "inCidr", "value": "10.30.0.0/16" }] }, "matches": [1] }
+    ]
   }
 }

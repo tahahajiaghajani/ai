@@ -10,6 +10,18 @@ public class FirstRunTests(AdminApp app) : IClassFixture<AdminApp>
     public async Task ConcurrentSubmissionsCreateOneFirstAdministrator()
     {
         Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.users)"));
+        // without a setup code only the server's own console may make the first administrator: a loopback connection that
+        // no proxy forwarded (a reverse proxy on this machine makes every request a loopback one) — the console gets as far
+        // as the missing fields; the proxied request and the in-process host (no address) are refused the code
+        app.Options.Security.SetupToken = null;
+        using (var console = app.CookieClient(System.Net.IPAddress.Loopback))
+            Assert.Equal(422, await console.Status(HttpMethod.Post, "/api/setup/first-admin", new { }));
+        using (var proxied = app.CookieClient(System.Net.IPAddress.Loopback))
+        {
+            proxied.DefaultRequestHeaders.Add("X-Forwarded-For", "192.168.50.9");
+            Assert.Equal(403, await proxied.Status(HttpMethod.Post, "/api/setup/first-admin", new { }));
+        }
+        Assert.Equal(403, await app.Client().Status(HttpMethod.Post, "/api/setup/first-admin", new { }));
         app.Options.Security.SetupToken = "first-run-token";
         // missing fields are a validation error (and leave the first run open)
         Assert.Equal(422, await app.Client().Status(HttpMethod.Post, "/api/setup/first-admin", new { token = "first-run-token" }));
