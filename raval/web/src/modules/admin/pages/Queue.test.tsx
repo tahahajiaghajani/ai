@@ -2,7 +2,7 @@
 // older copy of the paused lanes (the server keeps the stored list anyway; the form shows what is stored).
 import { act } from "react";
 import { message } from "antd";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import QueuePage from "./Queue";
 import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
 
@@ -119,6 +119,125 @@ describe("queue console", () => {
     await waitFor(() => limitReads === 2, "the limits read again");
     await waitFor(() => row("admin.backup").includes("تنظیم همین نوع"), "the kind's own limit");
     expect(row("report.render")).toContain("پیش‌فرض خط");
+    await page.unmount();
+  });
+});
+
+// The dead-letter tab: failed and dead jobs grouped by kind and error, run again or discarded by group or by the filter,
+// and a job's data (the server hides its secrets) in a dialog.
+describe("dead letters", () => {
+  beforeEach(() => {
+    for (const kind of ["success", "error"] as const) vi.spyOn(message, kind).mockImplementation((() => Promise.resolve(true)) as any);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+  const said = () => vi.mocked(message.success).mock.calls.map((c) => String(c[0]));
+
+  const SMTP = "SMTP # for message …: try again in # s";
+  const groups = () => ({
+    failed: 1, dead: 3,
+    groups: [
+      { lane: "notify", kind: "notify.deliver", status: "dead", error: SMTP, count: 3, firstAt: "2026-12-01T08:00:00Z", lastAt: "2026-12-01T09:00:00Z", sampleError: "SMTP 451 for message 0198: try again in 15 s" },
+      { lane: "ingest", kind: "docs.ingest", status: "failed", error: "فایل # خراب است.", count: 1, firstAt: "2026-12-01T07:00:00Z", lastAt: "2026-12-01T07:00:00Z", sampleError: "فایل ۱۲ خراب است." },
+    ],
+  });
+  const row = (root: ParentNode, text: string) => {
+    const r = [...root.querySelectorAll<HTMLElement>("tr.ant-table-row")].find((x) => x.textContent?.includes(text));
+    if (!r) throw new Error(`no row with «${text}»`);
+    return r;
+  };
+  const confirm = async () => {
+    await waitFor(() => !!document.querySelector(".ant-popconfirm-buttons .ant-btn-primary"), "the confirmation");
+    await click(document.querySelector<HTMLElement>(".ant-popconfirm-buttons .ant-btn-primary")!);
+  };
+
+  it("lists the groups with their counts and runs one group again", async () => {
+    const calls = fakeApi({
+      "GET /admin/queue/dead-letters": () => groups(),
+      "POST /admin/queue/dead-letters/retry": () => ({ matched: 3, retried: 2, skipped: 1 }),
+    });
+    const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=dead");
+    await waitFor(() => !!page.div.textContent?.includes("notify.deliver"), "the groups");
+    expect(page.div.textContent).toContain("۱ کار ناموفق و ۳ کار متوقف پس از تلاش‌ها");
+    const smtp = row(page.div, "notify.deliver");
+    expect(smtp.textContent).toContain("try again in 15 s");
+    expect(smtp.textContent).toContain("۳");
+    expect(row(page.div, "docs.ingest").textContent).toContain("فایل ۱۲ خراب است.");
+
+    await click(button(smtp, "اجرای دوباره"));
+    await confirm();
+    await waitFor(() => calls.some((c) => c.method === "POST"), "the retry");
+    const post = calls.find((c) => c.method === "POST")!;
+    expect(post.path).toBe("/admin/queue/dead-letters/retry");
+    expect(post.body).toEqual({ lane: "notify", kind: "notify.deliver", status: "dead", error: SMTP });
+    await waitFor(() => said().length > 0, "the result");
+    expect(said()).toEqual(["۲ کار دوباره در صف قرار گرفت. ۱ کار اجرا نشد چون همان کار هم‌اکنون در صف است."]);
+    expect(message.error).not.toHaveBeenCalled();
+    // the view is read again
+    await waitFor(() => calls.filter((c) => c.method === "GET" && c.path === "/admin/queue/dead-letters").length >= 2, "the view read again");
+    await page.unmount();
+  });
+
+  it("discards what the filter shows", async () => {
+    const calls = fakeApi({
+      "GET /admin/queue/dead-letters": (_, query) => {
+        const all = groups();
+        const kind = query.get("kind");
+        return kind ? { failed: 1, dead: 0, groups: all.groups.filter((g) => g.kind === kind) } : all;
+      },
+      "POST /admin/queue/dead-letters/discard": () => ({ discarded: 1 }),
+    });
+    const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=dead");
+    await waitFor(() => !!page.div.textContent?.includes("notify.deliver"), "the groups");
+    typeInto(page.div.querySelector<HTMLInputElement>(".ant-input-search input")!, "docs.ingest");
+    // the search button (the clear icon is a button too)
+    await click(page.div.querySelector<HTMLElement>(".ant-input-search-btn")!);
+    await waitFor(() => calls.some((c) => c.path === "/admin/queue/dead-letters" && c.query.get("kind") === "docs.ingest"), "the filtered view");
+    await waitFor(() => !page.div.textContent?.includes("notify.deliver"), "the filtered groups");
+
+    await click(button(page.div, "کنار گذاشتن همه"));
+    await waitFor(() => !!document.body.textContent?.includes("دورهٔ نگهداری"), "what discarding means");
+    await confirm();
+    await waitFor(() => calls.some((c) => c.method === "POST"), "the discard");
+    const post = calls.find((c) => c.method === "POST")!;
+    expect(post.path).toBe("/admin/queue/dead-letters/discard");
+    expect(post.body).toEqual({ kind: "docs.ingest" });
+    await waitFor(() => said().length > 0, "the result");
+    expect(said()).toEqual(["۱ کار کنار گذاشته شد."]);
+    await page.unmount();
+  });
+
+  it("shows the jobs of a group and a job's data as the server sends it", async () => {
+    const calls = fakeApi({
+      "GET /admin/queue/dead-letters": () => groups(),
+      "GET /admin/queue/dead-letters/jobs": () => ({
+        items: [{ id: "0198a0b1-0000-7000-8000-000000000001", lane: "notify", kind: "notify.deliver", status: "dead", attempts: 4, maxAttempts: 4,
+          lastError: "SMTP 451 for message 0198: try again in 15 s", createdAt: "2026-12-01T08:55:00Z", finishedAt: "2026-12-01T09:00:00Z" }],
+        total: 1, page: 1, pageSize: 10,
+      }),
+      "GET /admin/queue/jobs/0198a0b1-0000-7000-8000-000000000001": () => ({
+        id: "0198a0b1-0000-7000-8000-000000000001", lane: "notify", kind: "notify.deliver", status: "dead", attempts: 4, maxAttempts: 4,
+        lastError: "SMTP 451 for message 0198: try again in 15 s", createdAt: "2026-12-01T08:55:00Z", finishedAt: "2026-12-01T09:00:00Z",
+        payload: { notificationId: "n-1", smtpPassword: "••••••" }, result: null, progress: null,
+      }),
+    });
+    const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=dead");
+    await waitFor(() => !!page.div.textContent?.includes("notify.deliver"), "the groups");
+    await click(row(page.div, "notify.deliver").querySelector<HTMLElement>(".ant-table-row-expand-icon")!);
+    await waitFor(() => calls.some((c) => c.path === "/admin/queue/dead-letters/jobs"), "the group's jobs");
+    const jobs = calls.find((c) => c.path === "/admin/queue/dead-letters/jobs")!;
+    expect([jobs.query.get("lane"), jobs.query.get("kind"), jobs.query.get("status"), jobs.query.get("error")]).toEqual(["notify", "notify.deliver", "dead", SMTP]);
+    await waitFor(() => [...page.div.querySelectorAll("button")].some((b) => b.textContent?.trim() === "داده‌ها"), "the jobs");
+
+    await click(button(page.div, "داده‌ها"));
+    await waitFor(() => !!document.querySelector(".ant-modal")?.textContent?.includes("notificationId"), "the job's data");
+    const dialog = document.querySelector(".ant-modal")!.textContent!;
+    expect(dialog).toContain("••••••");
+    expect(dialog).toContain("پوشانده شده‌اند");
+    expect(dialog).toContain("۴/۴");
     await page.unmount();
   });
 });

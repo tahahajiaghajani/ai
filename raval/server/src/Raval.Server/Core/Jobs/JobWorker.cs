@@ -21,9 +21,10 @@ public sealed record AbandonedRun(Guid Id, string Kind, string Lane, DateTime St
 /// Runs queued jobs: per lane a loop that claims up to its free worker slots with FOR UPDATE SKIP LOCKED,
 /// fair across owners (one job per owner per round before a second one), highest priority first. Jobs with
 /// negative priority are bulk work and wait for off-peak hours or an idle machine. Leases are renewed every
-/// minute; a job whose worker died is re-queued (or marked dead after its last attempt) by the reaper.
-/// Wake-ups come through LISTEN raval_jobs; a 2-second poll is the fallback. Jobs stop first when the server stops
-/// (see <see cref="ExecuteAsync"/>).
+/// minute; a job whose worker died is re-queued (or marked dead after its last attempt) by the reaper, and a run whose
+/// job is no longer its worker's (cancelled, or taken back by the reaper) is stopped at its next heartbeat.
+/// Wake-ups and the stop of a cancelled job's run come through LISTEN raval_jobs; a 2-second poll is the fallback.
+/// Jobs stop first when the server stops (see <see cref="ExecuteAsync"/>).
 /// </summary>
 public sealed class JobWorker(
     Db db,
@@ -36,6 +37,7 @@ public sealed class JobWorker(
     ILogger<JobWorker> log) : BackgroundService
 {
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan Heartbeat = TimeSpan.FromMinutes(1);
     private readonly string _worker = $"{Environment.MachineName}:{Environment.ProcessId}";
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _wake = new();
     private readonly ConcurrentDictionary<string, int> _running = new();
@@ -59,8 +61,16 @@ public sealed class JobWorker(
 
     public void Wake(string lane) { if (_wake.TryGetValue(lane, out var s) && s.CurrentCount == 0) s.Release(); }
 
-    /// <summary>Cancels a running job of this process (the handler sees its token cancelled).</summary>
+    /// <summary>Stops the run of a cancelled job if this process runs it (the handler sees its token cancelled; the job
+    /// stays cancelled: <see cref="JobQueue.Cancel"/>).</summary>
     public bool Abort(Guid id) { if (_inflight.TryGetValue(id, out var run)) { run.Stop(StopReason.Abort); return true; } return false; }
+
+    /// <summary>A notice on the queue's channel: a lane with work due, or a cancelled job whose run stops (<see cref="JobQueue.AbortNotice"/>).</summary>
+    private void OnNotice(string payload)
+    {
+        if (!payload.StartsWith(JobQueue.AbortNotice, StringComparison.Ordinal)) Wake(payload);
+        else if (Guid.TryParse(payload.AsSpan(JobQueue.AbortNotice.Length), out var id)) Abort(id);
+    }
 
     /// <summary>Handlers of this process that did not stop after their time limit (or an abort) and were given up:
     /// they still run, holding what they hold, until they return (a restart of the service ends them).</summary>
@@ -117,7 +127,7 @@ public sealed class JobWorker(
                 // connection is needed by requests and jobs at peak hours
                 await using var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(db.ConnectionString) { Pooling = false }.ConnectionString);
                 await c.OpenAsync(stop);
-                c.Notification += (_, e) => Wake(e.Payload);
+                c.Notification += (_, e) => OnNotice(e.Payload);
                 await c.ExecuteAsync($"listen {JobQueue.Channel}");
                 while (!stop.IsCancellationRequested) await c.WaitAsync(TimeSpan.FromSeconds(30), stop);
             }
@@ -206,12 +216,16 @@ public sealed class JobWorker(
     private sealed class Running(CancellationTokenSource cts) : IDisposable
     {
         private int _reason;
+        private volatile bool _settled;
         private Timer? _clock;
         public CancellationTokenSource Cts { get; } = cts;
         public CancellationTokenSource GiveUp { get; } = new();
         public TimeSpan Limit { get; private set; } = JobLimits.OtherLanes;
         public DateTime StartedAt { get; } = DateTime.UtcNow;
         public StopReason Reason => (StopReason)Volatile.Read(ref _reason);
+        /// <summary>The outcome is known and being recorded: a heartbeat that finds the job no longer this worker's
+        /// (the outcome's own update got there first) does not stop anything.</summary>
+        public bool Settled { get => _settled; set => _settled = value; }
 
         public void Start(TimeSpan limit)
         {
@@ -247,20 +261,24 @@ public sealed class JobWorker(
         using var run = new Running(cts);
         _inflight[job.Id] = run;
         var sw = Stopwatch.StartNew();
-        using var heartbeat = new Timer(_ => _ = Renew(job.Id), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
-        JobOutcome outcome;
+        using var heartbeat = new Timer(_ => _ = Renew(job.Id), null, Heartbeat, Heartbeat);
+        JobOutcome? outcome; // null: stopped because the job was cancelled
         try
         {
             outcome = await Execute(job, run, stop);
-            // a handler that caught the cancellation of its time limit and failed: the limit is why
+            // a handler that caught the cancellation of its time limit and failed: the limit is why; of an abort and did
+            // not finish its work: it was cancelled
             if (run.Reason == StopReason.TimeLimit && outcome.Kind is JobOutcomeKind.Retry or JobOutcomeKind.Fail)
                 outcome = JobOutcome.Retry(JobLimits.TimedOut(run.Limit));
+            else if (run.Reason == StopReason.Abort && outcome.Kind != JobOutcomeKind.Done)
+                outcome = null;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
-            outcome = JobOutcome.Continue(TimeSpan.Zero); // shutting down: give it back without counting the attempt
-            await Finish(job, outcome, sw.Elapsed, countAttempt: false);
-            Done(job, sw, ok: true);
+            run.Settled = true;
+            // shutting down: give it back without counting the attempt
+            await Finish(job, JobOutcome.Continue(TimeSpan.Zero), sw.Elapsed, countAttempt: false);
+            Done(job, sw, ok: null);
             return;
         }
         catch (GivenUpException)
@@ -269,7 +287,7 @@ public sealed class JobWorker(
                 job.Kind, job.Id, run.Limit);
             // the handler may still be at work: it runs again no sooner than another limit later
             outcome = run.Reason == StopReason.Abort
-                ? JobOutcome.Fail("لغو شد.")
+                ? null
                 : JobOutcome.Retry(JobLimits.GivenUp(run.Limit), Backoff(job.Attempts) > run.Limit ? null : run.Limit);
         }
         catch (OperationCanceledException) when (run.Reason == StopReason.TimeLimit)
@@ -277,18 +295,21 @@ public sealed class JobWorker(
             log.LogWarning("job {Kind} {Id} reached its time limit ({Limit}, attempt {Attempt}/{Max})", job.Kind, job.Id, run.Limit, job.Attempts, job.MaxAttempts);
             outcome = JobOutcome.Retry(JobLimits.TimedOut(run.Limit));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (run.Reason == StopReason.Abort)
         {
-            outcome = JobOutcome.Fail("لغو شد.");
+            outcome = null;
         }
         catch (Exception e)
         {
+            // a cancellation the handler met on its own (an HttpClient timeout is a TaskCanceledException) is a failed
+            // attempt like any other error: nobody cancelled the job
             log.LogWarning(e, "job {Kind} {Id} failed (attempt {Attempt}/{Max})", job.Kind, job.Id, job.Attempts, job.MaxAttempts);
             outcome = JobOutcome.Retry(e.Message);
         }
-        try { await Finish(job, outcome, sw.Elapsed, countAttempt: true); }
+        run.Settled = true;
+        try { await (outcome is null ? FinishCancelled(job) : Finish(job, outcome, sw.Elapsed, countAttempt: true)); }
         catch (Exception e) { log.LogError(e, "could not record outcome of job {Id}", job.Id); }
-        Done(job, sw, outcome.Kind is JobOutcomeKind.Done or JobOutcomeKind.Continue);
+        Done(job, sw, outcome is null ? null : outcome.Kind is JobOutcomeKind.Done or JobOutcomeKind.Continue);
     }
 
     /// <summary>
@@ -340,18 +361,54 @@ public sealed class JobWorker(
         throw new GivenUpException();
     }
 
-    private void Done(Claimed job, Stopwatch sw, bool ok)
+    /// <summary>A run ended: <paramref name="ok"/> counts it done or failed in the lane's numbers (null: neither, as a
+    /// cancelled run or one given back at shutdown).</summary>
+    private void Done(Claimed job, Stopwatch sw, bool? ok)
     {
         _inflight.TryRemove(job.Id, out _);
         _running.AddOrUpdate(job.Lane, 0, (_, v) => Math.Max(0, v - 1));
-        _stats.AddOrUpdate(job.Lane, ok ? (1, 0, sw.ElapsedMilliseconds) : (0, 1, sw.ElapsedMilliseconds),
-            (_, s) => ok ? (s.Done + 1, s.Failed, s.TotalMs + sw.ElapsedMilliseconds) : (s.Done, s.Failed + 1, s.TotalMs + sw.ElapsedMilliseconds));
+        if (ok is { } success)
+            _stats.AddOrUpdate(job.Lane, success ? (1, 0, sw.ElapsedMilliseconds) : (0, 1, sw.ElapsedMilliseconds),
+                (_, s) => success ? (s.Done + 1, s.Failed, s.TotalMs + sw.ElapsedMilliseconds) : (s.Done, s.Failed + 1, s.TotalMs + sw.ElapsedMilliseconds));
         Wake(job.Lane);
     }
 
-    private Task Renew(Guid id) =>
-        db.Exec("update core.jobs set locked_until = now() + @lease where id = @id and status = 'running' and locked_by = @w",
-            new { id, lease = Lease, w = _worker }).ContinueWith(_ => { });
+    /// <summary>
+    /// The heartbeat of a run: renews its lease, and returns whether the run goes on. A run whose job is no longer this
+    /// worker's — cancelled on any server (a notice that did not arrive), or taken back by the reaper after the lease ran
+    /// out while the database was out of reach — is stopped: what it would record is refused anyway (<see cref="Finish"/>'s
+    /// guard), and the job may run elsewhere by now.
+    /// </summary>
+    internal async Task<bool> Renew(Guid id)
+    {
+        int renewed;
+        try
+        {
+            renewed = await db.Exec("update core.jobs set locked_until = now() + @lease where id = @id and status = 'running' and locked_by = @w",
+                new { id, lease = Lease, w = _worker });
+        }
+        catch (Exception e)
+        {
+            // the database is out of reach: the lease runs on, and the reaper decides once it has run out
+            log.LogDebug(e, "the lease of job {Id} was not renewed", id);
+            return true;
+        }
+        if (renewed > 0) return true;
+        if (_inflight.TryGetValue(id, out var run) && !run.Settled)
+        {
+            log.LogWarning("job {Id} is no longer this worker's (cancelled, or taken back after its lease ran out): its run is stopped", id);
+            run.Stop(StopReason.Abort);
+        }
+        return false;
+    }
+
+    /// <summary>A run stopped because its job was cancelled: cancelled, unless the job is no longer this worker's (the
+    /// cancel itself said so, or another worker has it).</summary>
+    private Task FinishCancelled(Claimed job) =>
+        db.Exec("""
+            update core.jobs set status = 'cancelled', finished_at = now(), locked_by = null, locked_until = null
+            where id = @id and status = 'running' and locked_by = @w
+            """, new { id = job.Id, w = _worker });
 
     public static TimeSpan Backoff(int attempt) =>
         TimeSpan.FromSeconds(Math.Min(3600, 10 * Math.Pow(2, Math.Max(0, attempt - 1))) * (0.8 + Random.Shared.NextDouble() * 0.4));

@@ -140,11 +140,44 @@ public sealed class JobQueue(Db db)
         return inserted ?? id;
     }
 
-    public Task<int> Cancel(Guid id, CancellationToken ct = default) =>
-        db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where id = @id and status = 'queued'", new { id }, ct);
+    /// <summary>The notice (on <see cref="Channel"/>) that stops a cancelled job's run on whichever server runs it.</summary>
+    public const string AbortNotice = "abort:";
 
+    /// <summary>
+    /// Cancels a queued or running job (1 if it was either). A running one is stopped where it runs: the caller's server
+    /// at once (<see cref="JobWorker.Abort"/>), every server on the notice <see cref="AbortNotice"/>, and at the latest at
+    /// its next heartbeat, which finds the job no longer the worker's. Its run's outcome is not recorded over the cancel.
+    /// </summary>
+    public Task<int> Cancel(Guid id, CancellationToken ct = default) =>
+        db.Tx(async (c, tx) =>
+        {
+            var n = await c.ExecuteAsync(tx.Cmd("""
+                update core.jobs set status = 'cancelled', finished_at = now(), locked_by = null, locked_until = null
+                where id = @id and status in ('queued', 'running')
+                """, new { id }, ct));
+            if (n > 0) await c.ExecuteAsync(tx.Cmd("select pg_notify(@ch, @notice)", new { ch = Channel, notice = AbortNotice + id }, ct));
+            return n;
+        }, ct);
+
+    /// <summary>
+    /// Queues a failed, dead or cancelled job again with all its attempts (1 if it was). Not while the same work (its
+    /// dedupe key) is queued or running again: that job does it.
+    /// </summary>
     public Task<int> Retry(Guid id, CancellationToken ct = default) =>
-        db.Exec("update core.jobs set status = 'queued', run_at = now(), attempts = 0, last_error = null, finished_at = null where id = @id and status in ('failed','dead','cancelled')", new { id }, ct);
+        db.Tx(async (c, tx) =>
+        {
+            var lane = await c.ExecuteScalarAsync<string?>(tx.Cmd("""
+                update core.jobs j set status = 'queued', run_at = now(), attempts = 0, last_error = null, finished_at = null,
+                       locked_by = null, locked_until = null
+                where j.id = @id and j.status in ('failed', 'dead', 'cancelled')
+                  and (j.dedupe_key is null or not exists (
+                        select 1 from core.jobs o where o.dedupe_key = j.dedupe_key and o.status in ('queued', 'running')))
+                returning j.lane
+                """, new { id }, ct));
+            if (lane is null) return 0;
+            await c.ExecuteAsync(tx.Cmd("select pg_notify(@ch, @lane)", new { ch = Channel, lane }, ct));
+            return 1;
+        }, ct);
 
     public Task<JobRow?> Get(Guid id, CancellationToken ct = default) =>
         db.One<JobRow>("select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress, payload, result from core.jobs where id = @id", new { id }, ct);

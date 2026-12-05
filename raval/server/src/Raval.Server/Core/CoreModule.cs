@@ -371,20 +371,29 @@ public sealed class CoreModule : IModule
             var where = "where (@lane::text is null or lane = @lane) and (@status::text is null or status = @status) and (@kind::text is null or kind = @kind)";
             var args = new { lane, status, kind, p.SafeSize, p.Offset };
             var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
+            foreach (var j in items) j.Progress = SecretMask.Mask(j.Progress);
             var total = await db.Scalar<long>($"select count(*) from core.jobs {where}", args, ct);
             return Results.Ok(new Paged<JobRow>(items, total, p.SafePage, p.SafeSize));
         });
         g.MapPost("/queue/jobs/{id:guid}/retry", async (Guid id, UserContext who, AccessService access, JobQueue queue, AuditService audit, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
-            await queue.Retry(id, ct);
+            if (await queue.Retry(id, ct) == 0)
+            {
+                var job = await queue.Get(id, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
+                throw ApiException.Conflict(job.Status is "failed" or "dead" or "cancelled"
+                    ? "همین کار هم‌اکنون دوباره در صف یا در حال اجراست."
+                    : "فقط کار ناموفق، متوقف یا لغوشده دوباره اجرا می‌شود.");
+            }
             await audit.Write(who, "queue.retry", "job", id.ToString(), ct: ct);
             return Results.Ok(new { ok = true });
         });
+        // a running job stops wherever it runs and stays cancelled (JobQueue.Cancel)
         g.MapPost("/queue/jobs/{id:guid}/cancel", async (Guid id, UserContext who, AccessService access, JobQueue queue, JobWorker worker, AuditService audit, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
-            await queue.Cancel(id, ct);
+            if (await queue.Cancel(id, ct) == 0)
+                throw await queue.Get(id, ct) is null ? ApiException.NotFound("کار پیدا نشد.") : ApiException.Conflict("این کار دیگر در صف یا در حال اجرا نیست.");
             worker.Abort(id);
             await audit.Write(who, "queue.cancel", "job", id.ToString(), ct: ct);
             return Results.Ok(new { ok = true });

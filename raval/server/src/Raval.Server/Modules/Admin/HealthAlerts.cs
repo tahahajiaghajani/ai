@@ -20,10 +20,11 @@ namespace Raval.Modules.Admin;
 /// <summary>
 /// What one rule found about one subject: its key (<c>rule:subject</c>, with <c>@machine</c> for what each server has
 /// of its own: disks, memory, the AI runtime, the certificate it serves), ok / warning / critical, the people who can
-/// act on it (holders of any of the <paramref name="Audience"/> permissions) and how long a problem must last before
-/// it is told.
+/// act on it (holders of any of the <paramref name="Audience"/> permissions), how long a problem must last before
+/// it is told and the page its notice opens (<paramref name="Link"/>; the health tab when null).
 /// </summary>
-public sealed record AlertSignal(string Key, string Rule, string Severity, string Title, string Message, Perm Audience, TimeSpan Delay = default);
+public sealed record AlertSignal(string Key, string Rule, string Severity, string Title, string Message, Perm Audience, TimeSpan Delay = default,
+    string? Link = null);
 
 /// <summary>The stored state of a key: the current severity since when, and the last notice (its severity; ok = resolved).</summary>
 public sealed record AlertState(string Severity, DateTime Since, DateTime? NotifiedAt, string? NotifiedSeverity);
@@ -122,6 +123,27 @@ public static class AlertRules
             Perm.ManageSystem);
     }
 
+    /// <summary>Jobs that died in the last hour beyond which the dead-letter alert is critical (something they all need is down).</summary>
+    public const int DeadBurst = 20;
+
+    /// <summary>
+    /// Jobs that ran out of attempts and wait in the dead-letter view until they are run again or discarded (by kind,
+    /// most first, with how many died in the last hour): told when the first one dies, again at once when
+    /// <see cref="DeadBurst"/> or more die within an hour, resolved when none is left. The notice opens the view.
+    /// </summary>
+    public static AlertSignal DeadJobs(IReadOnlyList<(string Kind, int Count, int LastHour)> kinds)
+    {
+        var total = kinds.Sum(k => k.Count);
+        var lastHour = kinds.Sum(k => k.LastHour);
+        var status = total == 0 ? HealthRules.Ok : lastHour >= DeadBurst ? HealthRules.Critical : HealthRules.Warning;
+        return new("jobs:dead", "jobs", status, "کارهایی پس از همهٔ تلاش‌هایشان متوقف شدند",
+            total == 0 ? "کار متوقف‌شده‌ای در صف نمانده است."
+                : $"{Fa(total)} کار پس از همهٔ تلاش‌هایش متوقف شده است" + (lastHour > 0 ? $"، {Fa(lastHour)} کار در یک ساعت گذشته" : "") + " ("
+                  + string.Join("، ", kinds.Take(5).Select(k => $"{k.Kind}: {Fa(k.Count)}")) + (kinds.Count > 5 ? "، …" : "")
+                  + ")؛ در «صف کارها ← کارهای ناموفق» علت را ببینید و آن‌ها را دوباره اجرا کنید یا کنار بگذارید.",
+            Perm.ManageQueue, Link: "/admin/queue?tab=dead");
+    }
+
     /// <summary>Handlers of this server given up after their time limit that still run (<see cref="JobWorker.Abandoned"/>).</summary>
     public static AlertSignal Abandoned(IReadOnlyList<AbandonedRun> runs, string machine) =>
         new($"jobs:abandoned@{machine}", "jobs", runs.Count > 0 ? HealthRules.Warning : HealthRules.Ok, $"کارهای بی‌پاسخ روی {machine}",
@@ -133,7 +155,8 @@ public static class AlertRules
 
 /// <summary>
 /// Health alerts: every server checks its rules every minute (disks, memory, its AI runtime and the certificate it
-/// serves, its job handlers that did not stop, and the queue the servers share) and tells the people who can act on
+/// serves, its job handlers that did not stop, and the queue the servers share: lanes that do not move, jobs that ran
+/// out of attempts) and tells the people who can act on
 /// a problem — in the app and, as the notification template «system.alert» and their preferences allow, by email —
 /// once, again when it gets worse or after the repeat hours, and when it is resolved (<see cref="AlertPolicy"/>). It
 /// runs beside the queue, not in it: a stuck queue must not silence the alert about it. The state of each key is one
@@ -208,6 +231,10 @@ public sealed class HealthAlertService(
             """, ct: ct);
         foreach (var lane in Lanes.All.Concat(due.Keys).Concat(open).Distinct())
             list.Add(AlertRules.Queue(lane, due.TryGetValue(lane, out var oldest) ? oldest : null, queue.PausedLanes.Contains(lane), s));
+        list.Add(AlertRules.DeadJobs((await db.Query<(string Kind, int Count, int LastHour)>("""
+            select kind, count(*)::int, (count(*) filter (where finished_at > now() - interval '1 hour'))::int
+            from core.jobs where status = 'dead' group by kind order by 2 desc, 1
+            """, ct: ct)).ToList()));
 
         list.Add(AlertRules.Memory(governor.Current, s, _machine));
         list.Add(AlertRules.Ai(ai.Status(), s, _machine));
@@ -277,7 +304,7 @@ public sealed class HealthAlertService(
                 if (notice == AlertNotice.None) return 0;
                 var (title, body) = Wording(signal, notice, next.Since);
                 foreach (var u in people[signal.Audience])
-                    await notifier.Add(tx, new NotificationInput(u, "system.alert", title, body, "/admin/ops?tab=health",
+                    await notifier.Add(tx, new NotificationInput(u, "system.alert", title, body, signal.Link ?? "/admin/ops?tab=health",
                         new { key = signal.Key, rule = signal.Rule, severity = signal.Severity, notice = notice.ToString().ToLowerInvariant() }, s.AlertEmail), ct);
                 return 1;
             }, ct);

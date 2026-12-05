@@ -234,14 +234,16 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`), retention cleanup job (`RetentionSettings`), audit verify
   weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry),
-  health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / lasting memory pressure / AI
-  down / certificate expiry, throttled per key in `core.health_alerts`, notification kind `system.alert`), metrics
+  health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / jobs out of attempts / lasting
+  memory pressure / AI down / certificate expiry, throttled per key in `core.health_alerts`, notification kind
+  `system.alert`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
+  signature, audited bulk retry and discard, job data with secrets masked), metrics
   in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
   `/api/health/ready`.
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,
-  storage, backup, retention, database statement limits by path, queue console (lanes, pause/resume, jobs, retry/cancel, time limits per lane and kind), resource monitor (live
+  storage, backup, retention, database statement limits by path, queue console (lanes, pause/resume, jobs, retry/cancel, failed and dead jobs by group, a job's data, time limits per lane and kind), resource monitor (live
   CPU/RAM/pressure, lanes, AI), audit log viewer with filters + chain verification, sessions, delegations,
   access requests/reviews, reports of access, and a «راهنما» help page.
 

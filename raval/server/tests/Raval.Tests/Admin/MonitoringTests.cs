@@ -186,6 +186,23 @@ public class HealthRuleTests
         Assert.Contains("connector.sync", a.Message);
         Assert.Contains("دوباره راه‌اندازی", a.Message);
     }
+
+    [Fact]
+    public void JobsThatRanOutOfAttemptsAreToldToTheQueueOperatorsWithTheDeadLetterView()
+    {
+        var none = AlertRules.DeadJobs([]);
+        Assert.Equal(("ok", "jobs:dead"), (none.Severity, none.Key));
+        var some = AlertRules.DeadJobs([("notify.deliver", 3, 1), ("docs.ingest", 1, 0)]);
+        Assert.Equal(("warning", Perm.ManageQueue, "/admin/queue?tab=dead"), (some.Severity, some.Audience, some.Link));
+        Assert.Contains("۴ کار", some.Message);
+        Assert.Contains("notify.deliver: ۳", some.Message);
+        Assert.Contains("کارهای ناموفق", some.Message);
+        // many in an hour: something they all need is down
+        Assert.Equal("critical", AlertRules.DeadJobs([("notify.deliver", 40, AlertRules.DeadBurst)]).Severity);
+        Assert.Equal("warning", AlertRules.DeadJobs([("notify.deliver", 40, AlertRules.DeadBurst - 1)]).Severity);
+        // the other rules' notices open the health tab
+        Assert.Null(AlertRules.Abandoned([], "M").Link);
+    }
 }
 
 /// <summary>Alerts reach the people who can act on them, once, in the app and by email, and are listed for operators.</summary>
@@ -278,6 +295,39 @@ public class HealthAlertTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("ok", row["notifiedSeverity"]!.GetValue<string>());
         Assert.Equal(3, row["notices"]!.GetValue<int>());
         Assert.Equal(HttpStatusCode.Forbidden, (await (await app.Login("alert_bystander")).GetAsync("/api/admin/alerts")).StatusCode);
+    }
+
+    [DbFact]
+    public async Task AJobThatRanOutOfAttemptsIsToldOnceAndResolvedWhenDealtWith()
+    {
+        await Quiet();
+        var op = await Operator("dead_operator");
+        var job = Guid.CreateVersion7();
+        await Db.Exec("""
+            insert into core.jobs (id, lane, kind, status, attempts, last_error, finished_at)
+            values (@job, 'archive', 'test.dies', 'dead', 5, 'SMTP server down', now())
+            """, new { job });
+        var s = new MonitoringSettings();
+        var now = DateTime.UtcNow;
+        async Task<List<AlertSignal>> Dead(DateTime at) => (await Alerts.Signals(s, at, default)).Where(x => x.Key == "jobs:dead").ToList();
+
+        var signal = Assert.Single(await Dead(now));
+        Assert.Equal("warning", signal.Severity);
+        Assert.Contains("test.dies", signal.Message);
+        Assert.Equal(1, await Alerts.Apply([signal], s, now, default));
+        var told = (await Notices("jobs:dead")).ToList();
+        Assert.Contains(told, n => n.UserId == op);
+        Assert.All(told, n => Assert.Equal("/admin/queue?tab=dead", n.Link));
+        Assert.Equal(0, await Alerts.Apply(await Dead(now.AddMinutes(1)), s, now.AddMinutes(1), default));
+
+        // run again (or discarded): resolved once it has stayed so
+        await Db.Exec("update core.jobs set status = 'queued', attempts = 0, finished_at = null where id = @job", new { job });
+        Assert.Equal(0, await Alerts.Apply(await Dead(now.AddMinutes(2)), s, now.AddMinutes(2), default));
+        Assert.Equal(1, await Alerts.Apply(await Dead(now.AddMinutes(13)), s, now.AddMinutes(13), default));
+        var resolved = (await Notices("jobs:dead")).Skip(told.Count).ToList();
+        Assert.Equal(told.Count, resolved.Count);
+        Assert.All(resolved, n => Assert.StartsWith("رفع شد: ", n.Title));
+        await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where id = @job", new { job });
     }
 
     [DbFact]

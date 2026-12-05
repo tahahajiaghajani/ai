@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Alert, Button, Card, Col, Form, Input, InputNumber, Popconfirm, Row, Select, Space, Table, Tabs, Tag, Tooltip, Typography } from "antd";
-import { PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Col, Descriptions, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
+import { DeleteOutlined, PauseCircleOutlined, PlayCircleOutlined, RedoOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
@@ -16,6 +16,7 @@ export default function QueuePage() {
       <Tabs activeKey={params.get("tab") ?? "lanes"} onChange={(k) => setParams({ tab: k }, { replace: true })} destroyOnHidden items={[
         { key: "lanes", label: "خطوط و آمار", children: <Lanes /> },
         { key: "jobs", label: "کارها", children: <Jobs initialStatus={params.get("status") ?? ""} /> },
+        { key: "dead", label: "کارهای ناموفق", children: <DeadLetters /> },
         { key: "settings", label: "تنظیمات صف", children: <QueueSettingsForm /> },
       ]} />
     </div>
@@ -70,10 +71,12 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
   const [status, setStatus] = useState(initialStatus);
   const [kind, setKind] = useState("");
   const [page, setPage] = useState(1);
+  const [shown, setShown] = useState<string | null>(null);
   const q = useQuery({ queryKey: ["queue-jobs", lane, status, kind, page], queryFn: () => api.get<Paged<any>>("/admin/queue/jobs", { lane, status, kind, page, pageSize: 50 }), refetchInterval: 10_000 });
   const refresh = useRefresh();
   return (
     <>
+      <JobDetails id={shown} onClose={() => setShown(null)} />
       <Space wrap style={{ marginBottom: 12 }}>
         <Select value={lane} onChange={(v) => { setLane(v); setPage(1); }} style={{ width: 170 }} options={[{ value: "", label: "همهٔ خط‌ها" }, ...Object.entries(LANES).map(([value, label]) => ({ value, label }))]} />
         <Select value={status} onChange={(v) => { setStatus(v); setPage(1); }} style={{ width: 190 }} options={[{ value: "", label: "همهٔ وضعیت‌ها" }, ...Object.entries(JOB_STATUS).map(([value, s]) => ({ value, label: s.label }))]} />
@@ -83,7 +86,18 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
       <ErrorAlert error={q.error} />
       <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data?.items ?? []}
         pagination={{ current: page, pageSize: 50, total: q.data?.total ?? 0, onChange: setPage, showSizeChanger: false }}
-        expandable={{ expandedRowRender: (j: any) => <>{j.lastError && <Alert type="error" title={j.lastError} style={{ marginBottom: 8 }} />}{j.progress && <JsonView value={j.progress} />}<Typography.Text type="secondary" className="ltr">{j.id}</Typography.Text></> }}
+        expandable={{
+          expandedRowRender: (j: any) => (
+            <>
+              {j.lastError && <Alert type="error" title={j.lastError} style={{ marginBottom: 8 }} />}
+              {j.progress && <JsonView value={j.progress} />}
+              <Space style={{ marginTop: 8 }}>
+                <Button size="small" onClick={() => setShown(j.id)}>داده‌های کار</Button>
+                <Typography.Text type="secondary" className="ltr">{j.id}</Typography.Text>
+              </Space>
+            </>
+          ),
+        }}
         columns={[
           { title: "نوع", dataIndex: "kind", render: (v) => <Ltr>{v}</Ltr> },
           { title: "خط", dataIndex: "lane", render: (v) => LANES[v] ?? v },
@@ -105,6 +119,157 @@ function Jobs({ initialStatus }: { initialStatus: string }) {
           },
         ]} />
     </>
+  );
+}
+
+/** A group of the dead-letter view (server: DeadLetterService): one error signature of one kind in one lane and status. */
+type DeadGroup = { lane: string; kind: string; status: string; error: string; count: number; firstAt?: string; lastAt?: string; sampleError?: string };
+type DeadView = { failed: number; dead: number; groups: DeadGroup[] };
+type DeadFilter = { lane?: string; kind?: string; status?: string; error?: string };
+
+const groupFilter = (g: DeadGroup): DeadFilter => ({ lane: g.lane, kind: g.kind, status: g.status, error: g.error });
+
+/** Failed jobs (a clear error) and dead ones (out of attempts), grouped by kind and error, run again or discarded together. */
+function DeadLetters() {
+  const [lane, setLane] = useState("");
+  const [status, setStatus] = useState("");
+  const [kind, setKind] = useState("");
+  const [shown, setShown] = useState<string | null>(null);
+  const q = useQuery({ queryKey: ["queue-dead", lane, status, kind], queryFn: () => api.get<DeadView>("/admin/queue/dead-letters", { lane, status, kind }), refetchInterval: 15_000 });
+  const refresh = useRefresh();
+  const total = (q.data?.failed ?? 0) + (q.data?.dead ?? 0);
+  // a blank filter is left out: the server reads it as «any»
+  const shownFilter: DeadFilter = { lane: lane || undefined, kind: kind || undefined, status: status || undefined };
+  const after = () => refresh("queue-dead", "queue-jobs", "queue-stats");
+
+  const retry = async (filter: DeadFilter) => {
+    const r = await run(() => api.post<{ matched: number; retried: number; skipped: number }>("/admin/queue/dead-letters/retry", filter), undefined, after);
+    if (r) message.success(`${faNum(r.retried)} کار دوباره در صف قرار گرفت.` + (r.skipped > 0 ? ` ${faNum(r.skipped)} کار اجرا نشد چون همان کار هم‌اکنون در صف است.` : ""));
+  };
+  const discard = async (filter: DeadFilter) => {
+    const r = await run(() => api.post<{ discarded: number }>("/admin/queue/dead-letters/discard", filter), undefined, after);
+    if (r) message.success(`${faNum(r.discarded)} کار کنار گذاشته شد.`);
+  };
+  const discardNote = "این کارها «لغو شد» می‌شوند و پس از دورهٔ نگهداری کارهای پایان‌یافته پاک می‌شوند؛ تا آن زمان از زبانهٔ «کارها» دوباره اجرا می‌شوند.";
+
+  return (
+    <>
+      <JobDetails id={shown} onClose={() => setShown(null)} />
+      <Space wrap style={{ marginBottom: 12 }}>
+        <Select value={lane} onChange={setLane} style={{ width: 170 }} options={[{ value: "", label: "همهٔ خط‌ها" }, ...Object.entries(LANES).map(([value, label]) => ({ value, label }))]} />
+        <Select value={status} onChange={setStatus} style={{ width: 210 }} options={[
+          { value: "", label: "ناموفق و متوقف" },
+          { value: "failed", label: JOB_STATUS.failed.label },
+          { value: "dead", label: JOB_STATUS.dead.label },
+        ]} />
+        <Input.Search allowClear placeholder="نوع کار (مثل notify.deliver)" className="ltr" style={{ width: 240 }} onSearch={(v) => setKind(v.trim())} />
+        <Button icon={<ReloadOutlined />} onClick={() => q.refetch()} />
+        {total > 0 && (
+          <>
+            <Popconfirm title={`همهٔ ${faNum(total)} کار این فهرست دوباره اجرا شوند؟`} onConfirm={() => retry(shownFilter)}>
+              <Button icon={<RedoOutlined />}>اجرای دوبارهٔ همه</Button>
+            </Popconfirm>
+            <Popconfirm title={`همهٔ ${faNum(total)} کار این فهرست کنار گذاشته شوند؟`} description={discardNote} okButtonProps={{ danger: true }} onConfirm={() => discard(shownFilter)}>
+              <Button danger icon={<DeleteOutlined />}>کنار گذاشتن همه</Button>
+            </Popconfirm>
+          </>
+        )}
+      </Space>
+      <ErrorAlert error={q.error} />
+      {q.data && (
+        <Typography.Paragraph type="secondary">
+          {faNum(q.data.failed)} کار ناموفق و {faNum(q.data.dead)} کار متوقف پس از تلاش‌ها
+        </Typography.Paragraph>
+      )}
+      <Table size="small" loading={q.isLoading} dataSource={q.data?.groups ?? []} pagination={{ pageSize: 20, hideOnSinglePage: true }}
+        rowKey={(g) => [g.lane, g.kind, g.status, g.error].join("\n")}
+        locale={{ emptyText: "کار ناموفقی نیست." }}
+        expandable={{ expandedRowRender: (g) => <GroupJobs group={g} onShow={setShown} /> }}
+        columns={[
+          { title: "نوع کار", render: (_, g) => <><Ltr>{g.kind}</Ltr><div className="muted" style={{ fontSize: 12 }}>{LANES[g.lane] ?? g.lane}</div></> },
+          { title: "وضعیت", dataIndex: "status", render: (s) => <Tag color={JOB_STATUS[s]?.color}>{JOB_STATUS[s]?.label ?? s}</Tag> },
+          {
+            title: "خطا",
+            render: (_, g) => (
+              <Tooltip title={g.sampleError}>
+                <Typography.Text style={{ maxWidth: 420 }} ellipsis>{g.sampleError ?? g.error}</Typography.Text>
+              </Tooltip>
+            ),
+          },
+          { title: "تعداد", dataIndex: "count", render: (n) => faNum(n) },
+          { title: "آخرین بار", render: (_, g) => <When value={g.lastAt} /> },
+          {
+            title: "",
+            width: 210,
+            render: (_, g) => (
+              <Space size={4}>
+                <Popconfirm title={`${faNum(g.count)} کار این گروه دوباره اجرا شوند؟`} onConfirm={() => retry(groupFilter(g))}>
+                  <Button size="small">اجرای دوباره</Button>
+                </Popconfirm>
+                <Popconfirm title={`${faNum(g.count)} کار این گروه کنار گذاشته شوند؟`} description={discardNote} okButtonProps={{ danger: true }} onConfirm={() => discard(groupFilter(g))}>
+                  <Button size="small" danger>کنار گذاشتن</Button>
+                </Popconfirm>
+              </Space>
+            ),
+          },
+        ]} />
+    </>
+  );
+}
+
+/** The jobs of one group, newest failure first. */
+function GroupJobs({ group, onShow }: { group: DeadGroup; onShow: (id: string) => void }) {
+  const [page, setPage] = useState(1);
+  const q = useQuery({
+    queryKey: ["queue-dead", "jobs", group.lane, group.kind, group.status, group.error, page],
+    queryFn: () => api.get<Paged<any>>("/admin/queue/dead-letters/jobs", { ...groupFilter(group), page, pageSize: 10 }),
+  });
+  return (
+    <>
+      <ErrorAlert error={q.error} />
+      <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data?.items ?? []}
+        pagination={{ current: page, pageSize: 10, total: q.data?.total ?? 0, onChange: setPage, showSizeChanger: false, hideOnSinglePage: true }}
+        columns={[
+          { title: "خطا", dataIndex: "lastError", render: (v) => <Typography.Text style={{ maxWidth: 420 }} ellipsis={{ tooltip: v }}>{v}</Typography.Text> },
+          { title: "تلاش", render: (_, j: any) => `${faNum(j.attempts)}/${faNum(j.maxAttempts)}` },
+          { title: "ساخت", render: (_, j: any) => <When value={j.createdAt} /> },
+          { title: "پایان", render: (_, j: any) => <When value={j.finishedAt} /> },
+          { title: "", width: 90, render: (_, j: any) => <Button size="small" onClick={() => onShow(j.id)}>داده‌ها</Button> },
+        ]} />
+    </>
+  );
+}
+
+/** One job with its data (payload, result, progress); the server hides the secrets in them. */
+function JobDetails({ id, onClose }: { id: string | null; onClose: () => void }) {
+  const q = useQuery({ queryKey: ["queue-job", id], queryFn: () => api.get<any>(`/admin/queue/jobs/${id}`), enabled: !!id });
+  const j = q.data;
+  return (
+    <Modal open={!!id} onCancel={onClose} footer={null} width={760} title="داده‌های کار" destroyOnHidden>
+      <ErrorAlert error={q.error} />
+      {q.isLoading && <Spin />}
+      {j && (
+        <>
+          <Descriptions size="small" column={2} style={{ marginBottom: 12 }} items={[
+            { key: "kind", label: "نوع", children: <Ltr>{j.kind}</Ltr> },
+            { key: "lane", label: "خط", children: LANES[j.lane] ?? j.lane },
+            { key: "status", label: "وضعیت", children: <Tag color={JOB_STATUS[j.status]?.color}>{JOB_STATUS[j.status]?.label ?? j.status}</Tag> },
+            { key: "attempts", label: "تلاش", children: `${faNum(j.attempts)}/${faNum(j.maxAttempts)}` },
+            { key: "created", label: "ساخت", children: <When value={j.createdAt} /> },
+            { key: "finished", label: "پایان", children: <When value={j.finishedAt} /> },
+            { key: "id", label: "شناسه", span: 2, children: <Ltr>{j.id}</Ltr> },
+          ]} />
+          {j.lastError && <Alert type="error" title={j.lastError} style={{ marginBottom: 12 }} />}
+          <Typography.Title level={5}>ورودی کار</Typography.Title>
+          <JsonView value={j.payload ?? {}} />
+          {j.result != null && <><Typography.Title level={5} style={{ marginTop: 12 }}>نتیجه</Typography.Title><JsonView value={j.result} /></>}
+          {j.progress != null && <><Typography.Title level={5} style={{ marginTop: 12 }}>پیشرفت</Typography.Title><JsonView value={j.progress} /></>}
+          <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
+            گذرواژه‌ها، کلیدها و توکن‌ها پوشانده شده‌اند.
+          </Typography.Paragraph>
+        </>
+      )}
+    </Modal>
   );
 }
 
