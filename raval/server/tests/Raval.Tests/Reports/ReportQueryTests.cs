@@ -326,6 +326,48 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task AGroupingsStagesKeepTheirOrderWhateverTheRowsOrder()
+    {
+        // a select's stages are its options in their order, however the rows are sorted
+        var branches = await fx.Run(S.Analyst, new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }], Measures = [new() { Agg = "count" }], Sort = [new() { By = "m0", Dir = "asc" }],
+        });
+        Assert.Equal(["mashhad", "isfahan", "tehran"], branches.Rows.Select(r => r["d0"]!.ToString()));
+        Assert.Equal(["tehran", "isfahan", "mashhad"], branches.Stages);
+
+        // process steps by when they come in their cases: «بررسی کارشناس» (56, done twice in a rework) is listed before «شروع» (48)
+        // but comes after it; the end comes last
+        var steps = await fx.Run(S.Monitor, new QuerySpec { Dataset = "activity", Dimensions = [new() { Field = "node" }], Measures = [new() { Agg = "count" }] });
+        Assert.Equal("بررسی کارشناس", steps.Rows[0]["d0"]!.ToString());
+        Assert.Equal(["شروع", "بررسی کارشناس"], steps.Stages!.Take(2));
+        Assert.Equal("پایان", steps.Stages![^1]);
+        Assert.Equal(steps.Rows.Select(r => r["d0"]!.ToString()).Order(), steps.Stages!.Order());
+        Assert.True(steps.Stages!.IndexOf("تأیید رئیس") > steps.Stages.IndexOf("بررسی کارشناس"));
+        var tasks = await fx.Run(S.Monitor, new QuerySpec { Dataset = "tasks", Dimensions = [new() { Field = "step" }], Measures = [new() { Agg = "count" }] });
+        Assert.Equal("بررسی کارشناس", tasks.Stages![0]);
+
+        // no stages for a grouping without them (people), by a time bucket, or by two groupings
+        Assert.Null((await fx.Run(S.Monitor, new QuerySpec { Dataset = "tasks", Dimensions = [new() { Field = "assignee" }], Measures = [new() { Agg = "count" }] })).Stages);
+        Assert.Null((await fx.Run(S.Analyst, ReportsFixture.Spec(ReportSeed.Dataset, "createdAt", bucket: "jalali_month"))).Stages);
+        Assert.Null((await fx.Run(S.Monitor, new QuerySpec
+        {
+            Dataset = "activity", Dimensions = [new() { Field = "node" }, new() { Field = "actor" }], Measures = [new() { Agg = "count" }],
+        })).Stages);
+
+        // a funnel draws every stage: two to ten of them, never the top groups of a cut list
+        var funnel = new QuerySpec { Dataset = "activity", Dimensions = [new() { Field = "node" }], Measures = [new() { Agg = "count" }], Chart = "funnel" };
+        Assert.Equal("funnel", ChartAdvisor.Recommend(funnel, steps).Type);
+        funnel.Limit = 3;
+        var cut = await fx.Run(S.Monitor, funnel);
+        Assert.True(cut.Truncated);
+        Assert.False(ChartAdvisor.Fits("funnel", funnel, cut));
+        var instead = ChartAdvisor.Recommend(funnel, cut);
+        Assert.NotEqual("funnel", instead.Type);
+        Assert.StartsWith("نمودار قیفی برای این نتیجه مناسب نیست", instead.Reason);
+    }
+
+    [DbFact]
     public async Task ProcessDatasetsMeasureDurationsAndCache()
     {
         var spec = new QuerySpec { Dataset = "instances", Dimensions = [new() { Field = "status" }], Measures = [new() { Agg = "count" }, new() { Agg = "avg", Field = "durationHours" }] };

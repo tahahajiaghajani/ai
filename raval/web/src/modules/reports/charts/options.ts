@@ -36,6 +36,8 @@ export interface ChartSettings {
 }
 
 const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
+/** Data in a tooltip: ECharts shows a formatter's text as HTML, and labels are what people typed into forms. */
+const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const pad = (n: number) => String(n).padStart(2, "0");
 const CONTINUOUS = ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"];
 
@@ -241,7 +243,7 @@ function pie(result: QueryResult, donut: boolean, s: ChartSettings): EChartsOpti
     tooltip: {
       ...(base().tooltip as object),
       trigger: "item",
-      formatter: (p: any) => `${p.marker} ${p.name}: ${fmt(p.value, m.format, m.unit)} (${faNum(round(p.percent))}٪)`,
+      formatter: (p: any) => `${p.marker} ${esc(p.name)}: ${fmt(p.value, m.format, m.unit)} (${faNum(round(p.percent))}٪)`,
     },
     series: [{
       type: "pie",
@@ -256,24 +258,59 @@ function pie(result: QueryResult, donut: boolean, s: ChartSettings): EChartsOpti
   } as EChartsOption;
 }
 
+/** A funnel draws every stage, each in its own colour: no more than this many (the server's ChartAdvisor.MaxFunnelStages). */
+export const MAX_FUNNEL_STAGES = ORDINAL.length;
+
+/** The rows of a funnel in its stages' order — the server's (a select's options, process steps by when they come in their
+ * cases), else as listed —, or null when it cannot draw them all: fewer than two or more than ten, or the top groups of a
+ * cut list. Never by size: a later step with more items (rework) must not jump ahead. */
+export function funnelRows(result: QueryResult): Row[] | null {
+  const d0 = dimsOf(result.columns)[0];
+  const rows = result.rows.filter((r) => !r.isOther);
+  if (!d0 || result.truncated || rows.length < 2 || rows.length > MAX_FUNNEL_STAGES) return null;
+  const order = new Map((result.stages ?? []).map((v, i) => [v, i]));
+  const rank = (r: Row) => order.get(String(r[d0.key])) ?? Number.MAX_SAFE_INTEGER;
+  return rows.map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).map((x) => x.r);
+}
+
+/** Stages top to bottom in their order, each as wide as its value, with the conversion from the first stage (label) and
+ * from the first and the previous one (tooltip). */
 function funnel(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const d0 = dimsOf(result.columns)[0];
   const m = chartMeasures(result, s.measure)[0];
-  if (!d0 || !m) return null;
-  const items = result.rows.map((r) => ({ name: cellLabel(r, d0.key), value: num(r[m.key]) ?? 0 })).sort((a, b) => b.value - a.value).slice(0, ORDINAL.length);
+  const rows = funnelRows(result);
+  if (!d0 || !m || !rows) return null;
+  const items = rows.map((r) => ({ name: cellLabel(r, d0.key), value: Math.max(0, num(r[m.key]) ?? 0) }));
+  const share = (i: number, of: number) => (items[of].value > 0 ? fmt(items[i].value / items[of].value, "percent") : "—");
   return {
     ...base(),
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${p.name}: ${fmt(p.value, m.format, m.unit)}` },
+    tooltip: {
+      ...(base().tooltip as object),
+      trigger: "item",
+      formatter: (p: any) => {
+        const i: number = p.dataIndex;
+        const head = `${esc(p.name)}: ${fmt(p.value, m.format, m.unit)}`;
+        if (!i) return head;
+        return `${head}<br/>نسبت به «${esc(items[0].name)}»: ${share(i, 0)}<br/>نسبت به «${esc(items[i - 1].name)}»: ${share(i, i - 1)}`;
+      },
+    },
     series: [{
       type: "funnel",
       left: "8%",
       right: "8%",
       top: 8,
       bottom: 8,
-      sort: "descending",
+      sort: "none",
+      // widths by value (ECharts' own scale ends at 100)
+      min: 0,
+      max: Math.max(1, ...items.map((it) => it.value)),
       gap: 2,
       minSize: "10%",
-      label: { position: "inside", fontFamily: FONT, formatter: (p: any) => `${p.name}  ${fmtCompact(p.value, m.format)}` },
+      label: {
+        position: "inside",
+        fontFamily: FONT,
+        formatter: (p: any) => `${p.name}  ${fmtCompact(p.value, m.format)}${p.dataIndex ? `  (${share(p.dataIndex, 0)})` : ""}`,
+      },
       itemStyle: { borderColor: SURFACE, borderWidth: 1 },
       data: items.map((it, i) => ({ ...it, itemStyle: { color: ORDINAL[i] }, label: { color: i < 7 ? "#ffffff" : TEXT } })),
     }],
@@ -304,7 +341,7 @@ function treemap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   }
   return {
     ...base(),
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${p.treePathInfo?.slice(1).map((x: any) => x.name).join(" / ") ?? p.name}: ${fmt(p.value, m.format, m.unit)}` },
+    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(p.treePathInfo?.slice(1).map((x: any) => x.name).join(" / ") ?? p.name)}: ${fmt(p.value, m.format, m.unit)}` },
     series: [{
       type: "treemap",
       roam: false,
@@ -335,7 +372,7 @@ function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   return {
     ...base(),
     grid: { left: 12, right: 12, top: 12, bottom: 56, ...CONTAIN_LABELS },
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${xs[p.value[0]]} · ${ys[p.value[1]]}: ${fmt(p.value[2], m.format, m.unit)}` },
+    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(xs[p.value[0]])} · ${esc(ys[p.value[1]])}: ${fmt(p.value[2], m.format, m.unit)}` },
     xAxis: categoryAxis(xs, { inverse: true, splitArea: { show: false } }),
     yAxis: categoryAxis(ys, { position: "right", splitArea: { show: false } }),
     visualMap: {
@@ -375,7 +412,7 @@ function sankey(result: QueryResult, s: ChartSettings): EChartsOption | null {
     .filter((l) => l.value > 0);
   return {
     ...base(),
-    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => (p.dataType === "edge" ? `${p.data.source} ← ${p.data.target}: ${fmt(p.data.value, m.format, m.unit)}` : p.name) },
+    tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => (p.dataType === "edge" ? `${esc(p.data.source)} ← ${esc(p.data.target)}: ${fmt(p.data.value, m.format, m.unit)}` : esc(p.name)) },
     series: [{
       type: "sankey",
       left: 8,
@@ -441,7 +478,7 @@ function scatter(result: QueryResult): EChartsOption | null {
     tooltip: {
       ...(base().tooltip as object),
       trigger: "item",
-      formatter: (p: any) => `${p.name ? p.name + "<br/>" : ""}${mx.label}: ${fmt(p.value[0], mx.format, mx.unit)}<br/>${my.label}: ${fmt(p.value[1], my.format, my.unit)}`,
+      formatter: (p: any) => `${p.name ? esc(p.name) + "<br/>" : ""}${esc(mx.label)}: ${fmt(p.value[0], mx.format, mx.unit)}<br/>${esc(my.label)}: ${fmt(p.value[1], my.format, my.unit)}`,
     },
     xAxis: valueAxis(mx.format, { name: mx.label, nameLocation: "middle", nameGap: 30, nameTextStyle: { color: TEXT2, fontFamily: FONT } }),
     yAxis: valueAxis(my.format, { name: my.label, nameTextStyle: { color: TEXT2, fontFamily: FONT } }),
@@ -619,7 +656,7 @@ export function fittingTypes(result: QueryResult): string[] {
     stacked: nm >= 1 && (nd === 2 || (nd === 1 && nm >= 2)),
     pie: nd === 1 && nm >= 1,
     donut: nd === 1 && nm >= 1,
-    funnel: nd === 1 && nm >= 1,
+    funnel: nd === 1 && nm >= 1 && funnelRows(result) !== null,
     treemap: (nd === 1 || nd === 2) && nm >= 1,
     scatter: nm >= 2 && nd <= 1,
     heatmap: nd === 2 && nm >= 1,

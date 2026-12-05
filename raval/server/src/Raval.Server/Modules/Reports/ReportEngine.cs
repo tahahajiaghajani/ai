@@ -40,6 +40,9 @@ public sealed class QueryResult
     /// <summary>The moment the result describes ("today" for partial periods).</summary>
     public DateTime AsOf { get; init; } = DateTime.UtcNow;
     public List<string> Warnings { get; init; } = [];
+    /// <summary>A single grouping's values in the order of their stages, when its field has stages (a select's options, process
+    /// steps by when they come in their cases): a funnel draws them so, whatever order the rows are listed in.</summary>
+    public List<string>? Stages { get; set; }
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
     public IEnumerable<ResultColumn> Measures => Columns.Where(c => c.Role == "measure");
@@ -112,6 +115,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         var raw = await Execute(q, s, ct);
         var truncated = raw.Rows.Count > q.Limit;
         var rows = ToRows(q, raw.Rows.Take(q.Limit));
+        var stages = Stages(q, raw.Rows.Take(q.Limit).ToList(), rows);
 
         JsonObject? totals = null;
         if (spec.Measures.Count > 0 && spec.Dimensions.Count > 0)
@@ -125,6 +129,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         {
             Dataset = ds.Key, DatasetLabel = ds.Label, Noun = ds.Noun, Columns = q.Columns, Rows = rows, Totals = totals,
             Period = PeriodInfo.Of(period), Truncated = truncated, Cached = raw.Cached, ElapsedMs = raw.ElapsedMs, AsOf = sc.NowUtc,
+            Stages = stages,
         };
         await Label(result.Columns, result.Rows, ct);
         if (!truncated) GapFill(result, spec, period, sc.NowUtc);
@@ -244,6 +249,26 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 if (index < values.Length && values[index] is string mask) o[key] = mask;
             return o;
         }).ToList();
+
+    /// <summary>The values of a single grouping in stage order: by the stage its query selected (process steps), else by its
+    /// select options' order; values without one (and empty groups) are left out. Null when the grouping has no stages.</summary>
+    private static List<string>? Stages(CompiledQuery q, List<object?[]> raw, List<JsonObject> rows)
+    {
+        var dims = q.Columns.Where(c => c.Role == "dimension").ToList();
+        if (dims.Count != 1 || dims[0].Bucket is not null || dims[0].Masked) return null;
+        var values = rows.Select(r => r[dims[0].Key] is JsonNode n ? ConditionStr(n) : null).ToList();
+        IEnumerable<(string? Value, double Rank, int Index)> ranked;
+        if (q.StageIndex is int si)
+            ranked = values.Select((v, i) => (v, raw[i].Length > si && raw[i][si] is { } x ? Convert.ToDouble(x, CultureInfo.InvariantCulture) : double.MaxValue, i));
+        else if (dims[0].Def?.Options is { Count: > 0 } options)
+        {
+            var order = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < options.Count; i++) order.TryAdd(options[i].Value, i);
+            ranked = values.Select((v, i) => (v, v is not null && order.TryGetValue(v, out var o) ? o : double.MaxValue, i));
+        }
+        else return null;
+        return ranked.Where(x => x.Value is not null && x.Rank < double.MaxValue).OrderBy(x => x.Rank).ThenBy(x => x.Index).Select(x => x.Value!).ToList();
+    }
 
     // ------------------------------------------------------------------------------------------ labels
     /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>

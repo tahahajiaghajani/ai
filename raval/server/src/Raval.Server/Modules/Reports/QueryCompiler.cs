@@ -132,6 +132,8 @@ public sealed class CompiledQuery
     /// <summary>Selected after the columns: the mask of a dimension on the rows that do not show its value (index in the
     /// selected values → the dimension's key), null on the rows that do. The row's value takes it (ReportEngine).</summary>
     public IReadOnlyList<(int Index, string Key)> Masks { get; init; } = [];
+    /// <summary>Selected last: the stage of a single grouping's row (<see cref="FieldDef.StageSql"/>), null when it has none.</summary>
+    public int? StageIndex { get; init; }
 
     /// <summary>SQL text + parameter values: identical keys return identical rows, so people with the same access share entries.</summary>
     public string CacheKey
@@ -484,6 +486,13 @@ public static class QueryCompiler
         var firstMask = dims.Count + spec.Measures.Count + 1;
         var maskPositions = Enumerable.Range(firstMask, masks.Count).ToList();
         for (var k = 0; k < masks.Count; k++) select.Add($"{masks[k].Sql} as x{k}");
+        // a single grouping's stages (process steps: how long after its case starts each comes, on average), for its funnel
+        int? stageIndex = null;
+        if (!raw && dims.Count == 1 && cols[0] is { Bucket: null, Masked: false } && ds.Field(dims[0].Field)?.StageSql is { } stage)
+        {
+            stageIndex = select.Count;
+            select.Add($"avg(({stage})::double precision) as st");
+        }
 
         var where = new List<string> { "(" + scope.Predicate + ")" };
         if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
@@ -526,6 +535,7 @@ public static class QueryCompiler
         return new CompiledQuery
         {
             Sql = sql.ToString(), Params = ps, Columns = cols, Limit = limit, Masks = masks.Select((m, k) => (firstMask - 1 + k, m.Key)).ToList(),
+            StageIndex = stageIndex,
         };
     }
 }

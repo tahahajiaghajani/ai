@@ -25,6 +25,9 @@ public static class ChartAdvisor
 
     private static readonly string[] Cyclic = ["hour", "weekday", "month_of_year"];
 
+    /// <summary>A funnel draws every stage, each in its own colour: no more than this many, and never the top groups of a cut list.</summary>
+    public const int MaxFunnelStages = 10;
+
     /// <summary>Whether a chart type can show this result at all.</summary>
     public static bool Fits(string type, QuerySpec spec, QueryResult r)
     {
@@ -39,7 +42,8 @@ public static class ChartAdvisor
             "pivot" => nd >= 1 && nm >= 1,
             "bar" or "hbar" or "line" or "area" => nd >= 1 && nm >= 1 && nd <= 2,
             "stacked" => nm >= 1 && (nd == 2 || (nd == 1 && nm >= 2)),
-            "pie" or "donut" or "funnel" => nd == 1 && nm >= 1,
+            "pie" or "donut" => nd == 1 && nm >= 1,
+            "funnel" => nd == 1 && nm >= 1 && !r.Truncated && r.Rows.Count(x => x["isOther"] is null) is >= 2 and <= MaxFunnelStages,
             "treemap" => nd is 1 or 2 && nm >= 1,
             "scatter" => nm >= 2 && nd <= 1,
             "heatmap" => nd == 2 && nm >= 1,
@@ -51,6 +55,15 @@ public static class ChartAdvisor
     }
 
     public static ChartChoice Recommend(QuerySpec spec, QueryResult r)
+    {
+        var choice = Choose(spec, r);
+        // a chart asked for that cannot draw this result: say so, with the reason for the one drawn instead
+        if (spec.Chart is { } wanted && Types.Contains(wanted) && choice.Type != wanted)
+            return choice with { Reason = $"نمودار {Name(wanted)} برای این نتیجه مناسب نیست{(wanted == "funnel" ? " (قیف همهٔ مراحل را می‌خواهد: دو تا ده مرحله)" : "")}؛ {choice.Reason}" };
+        return choice;
+    }
+
+    private static ChartChoice Choose(QuerySpec spec, QueryResult r)
     {
         var all = Types.Where(t => Fits(t, spec, r)).ToArray();
         string[] Alt(string chosen) => all.Where(t => t != chosen).ToArray();

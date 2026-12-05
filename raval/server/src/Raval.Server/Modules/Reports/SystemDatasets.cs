@@ -24,8 +24,8 @@ public static partial class SystemDatasets
     public static string Lit(string key) => "'" + key.Replace("'", "''") + "'";
 
     // ------------------------------------------------------------------------------------------ field helpers
-    internal static FieldDef Text(string key, string label, string sql, string[]? syn = null, bool hc = false, bool dim = true) =>
-        new() { Key = key, Label = label, Type = FieldType.Text, Sql = sql, Kind = FieldKind.Text, Synonyms = syn ?? [], HighCardinality = hc, Dimension = dim };
+    internal static FieldDef Text(string key, string label, string sql, string[]? syn = null, bool hc = false, bool dim = true, string? stage = null) =>
+        new() { Key = key, Label = label, Type = FieldType.Text, Sql = sql, Kind = FieldKind.Text, Synonyms = syn ?? [], HighCardinality = hc, Dimension = dim, StageSql = stage };
 
     internal static FieldDef Num(string key, string label, string sql, string format, string? unit = null, string[]? syn = null, bool dim = false) =>
         new() { Key = key, Label = label, Type = FieldType.Number, Sql = sql, Kind = FieldKind.Number, Measure = true, Dimension = dim, Format = format, Unit = unit, Synonyms = syn ?? [] };
@@ -65,6 +65,11 @@ public static partial class SystemDatasets
         ("Interactive", "تعاملی"), ("Standard", "عادی"), ("Background", "پس‌زمینه"), ("Bulk", "انبوه"));
 
     private const string Hours = "hours";
+
+    /// <summary>Where in its case a step comes, 0 at the start to 1 at the end (now, while it runs): the stage of process steps.
+    /// Relative, so a short rejected case's end does not come before a long approved one's last approval.</summary>
+    private static string CaseShare(string at) =>
+        $"coalesce(extract(epoch from ({at} - i.started_at)) / nullif(extract(epoch from (coalesce(i.ended_at, now()) - i.started_at)), 0), 0)";
 
     // ------------------------------------------------------------------------------------------ datasets
     public static IReadOnlyList<DatasetDef> All { get; } = Build();
@@ -110,7 +115,7 @@ public static partial class SystemDatasets
             Fields =
             [
                 Ref(FieldType.Process, "process", "فرایند", "t.process_id", ["فرآیند", "نوع فرایند"]),
-                Text("step", "مرحله", "t.name", ["گام", "نام کار", "عنوان کار", "فعالیت", "نام مرحله"]),
+                Text("step", "مرحله", "t.name", ["گام", "نام کار", "عنوان کار", "فعالیت", "نام مرحله"], stage: CaseShare("t.created_at")),
                 Select("status", "وضعیت", "t.status", TaskStatus, ["وضعیت کار"]),
                 Ref(FieldType.User, "assignee", "مسئول", "t.assignee_id", ["انجام دهنده", "کارشناس", "کاربر", "شخص", "کارمند", "همکار", "فرد", "افراد"]),
                 Ref(FieldType.Unit, "assigneeUnit", "واحد مسئول", "au.org_unit_id", ["واحد", "شعبه", "واحد سازمانی", "اداره"]),
@@ -143,7 +148,7 @@ public static partial class SystemDatasets
             Fields =
             [
                 Ref(FieldType.Process, "process", "فرایند", "a.process_id", ["فرآیند"]),
-                Text("node", "گام", "coalesce(a.node_name, a.node_id)", ["فعالیت", "مرحله", "نام گام"]),
+                Text("node", "گام", "coalesce(a.node_name, a.node_id)", ["فعالیت", "مرحله", "نام گام"], stage: CaseShare("a.started_at")),
                 Select("nodeType", "نوع گام", "a.node_type", NodeTypes),
                 Ref(FieldType.User, "actor", "انجام‌دهنده", "a.actor_id", ["کاربر", "شخص", "کارمند"]),
                 Ref(FieldType.Unit, "actorUnit", "واحد انجام‌دهنده", "au.org_unit_id", ["واحد", "شعبه"]),

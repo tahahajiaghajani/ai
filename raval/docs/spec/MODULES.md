@@ -198,7 +198,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   numbers (verified: every number in the text must appear in the result set).
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
-  RTL legends. **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
+  RTL legends. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
+  from the first and the previous stage; it takes 2–10 stages of an uncut result. **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled

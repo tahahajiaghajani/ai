@@ -104,6 +104,9 @@ export interface QueryResult {
   cached: boolean;
   elapsedMs: number;
   warnings: string[];
+  /** a single grouping's values in the order of their stages (a select's options, process steps by when they come in their
+   * cases): a funnel draws them so, whatever order the rows are listed in */
+  stages?: string[] | null;
 }
 
 export interface ChartChoice {
