@@ -97,10 +97,17 @@ public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestA
             for (var i = 0; i < 4; i++) records.Add(await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری " + i }));
             await app.Automate();
             Assert.Equal(3, (await app.Runs(rule)).Count(r => r.Status == "queued"));
-            // "if there is no loop, raise the cap in the automation settings": the administrator does
+            const string notices = "select count(*) from core.notifications where user_id = @u and kind = 'automation.rule_limit' and data->>'rule' = @rule";
+            Assert.Equal(1, await app.Count(notices, new { u = w.DesignerId, rule = rule.ToString() }));
+            await app.Database.Db.Exec("update core.notifications set created_at = created_at - interval '61 minutes' where kind = 'automation.rule_limit' and data->>'rule' = @rule",
+                new { rule = rule.ToString() });
+            // "if there is no loop, raise the cap in the automation settings": the administrator does, and another record
+            // comes in before the waiting ones went: it queues behind them, and nobody is told of a cap reached again
             await app.Automation(s => s.MaxRunsPerRulePerHour = 1000);
+            records.Add(await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری بعدی" }));
             await app.Automate();
             Assert.Equal(records.ToHashSet(), Done(await app.Runs(rule)));
+            Assert.Equal(1, await app.Count(notices, new { u = w.DesignerId, rule = rule.ToString() }));
         }
         finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
     }

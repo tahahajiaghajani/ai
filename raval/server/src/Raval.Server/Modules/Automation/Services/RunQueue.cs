@@ -102,8 +102,13 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
         if (wait)
         {
             line!.Waiting++;
-            if (!line.Told) await TellOwner(tx, r.Rule, cap, ct);
-            line.Told = true;
+            // the owner hears of the cap when it is reached (not of a run that only queues behind others: just after the
+            // cap was raised, say)
+            if (!line.Told && line.Recent >= cap)
+            {
+                await TellOwner(tx, r.Rule, cap, ct);
+                line.Told = true;
+            }
             return new Created(id, true);
         }
         line!.Recent++;
