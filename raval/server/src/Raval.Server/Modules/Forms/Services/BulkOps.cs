@@ -185,12 +185,11 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         await db.Tx(async (c, tx) =>
         {
             // one start at a time per person, counted inside the transaction that adds it: starts sent together (a double
-            // click, a script) each see the ones before them, so no more than MaxOpen are ever under way
+            // click, a script) each see the ones before them, so no more than MaxOpen are ever under way — every operation
+            // not finished counts, as it is shown (one whose job stopped is finished within a minute by forms.bulk.sweep)
             await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = "forms.bulk.start:" + me }, ct));
-            var open = await c.ExecuteScalarAsync<long>(tx.Cmd("""
-                select count(*) from forms.bulk_ops o join core.jobs j on j.id = o.job_id
-                where o.created_by = @me and o.status in ('queued', 'running') and j.status in ('queued', 'running')
-                """, new { me }, ct));
+            var open = await c.ExecuteScalarAsync<long>(tx.Cmd(
+                "select count(*) from forms.bulk_ops where created_by = @me and status in ('queued', 'running')", new { me }, ct));
             if (open >= MaxOpen)
                 throw ApiException.TooMany($"{Fa(MaxOpen)} عملیات گروهی شما هنوز در جریان است؛ پس از پایان یکی از آن‌ها دوباره امتحان کنید.", 30);
             await c.ExecuteAsync(tx.Cmd("""
@@ -338,16 +337,16 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
 
     private async Task<JsonObject> Json(BulkRow o, FormRow form, CancellationToken ct)
     {
-        // a job that died (its attempts used up) leaves the operation unfinished: it is reported as stopped
-        var stalled = o.Status is "queued" or "running" && o.JobStatus is null or "failed" or "dead" or "cancelled";
+        // the operation as it stands: one whose job stopped is under way until it is finished as stopped
+        // (forms.bulk.sweep), since until then a job given back to the queue carries it on
         var current = (await forms.Current(form, ct)).Parsed;
         return new JsonObject
         {
             ["id"] = o.Id,
             ["formId"] = o.FormId,
             ["action"] = o.Action,
-            ["status"] = stalled ? "failed" : o.Status,
-            ["error"] = stalled ? Stalled : o.Error,
+            ["status"] = o.Status,
+            ["error"] = o.Error,
             ["total"] = o.Total,
             ["processed"] = o.Processed,
             ["succeeded"] = o.Succeeded,

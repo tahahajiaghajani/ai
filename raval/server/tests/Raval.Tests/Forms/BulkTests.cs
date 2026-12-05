@@ -482,6 +482,52 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
     }
 
     [DbFact]
+    public async Task AnOperationShownAsStoppedNeverChangesRecordsAfterwards()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkresume");
+        var (_, person) = await Person("b_resume", form, w, BuiltinLevels.ContributeLevel.Id);
+        var r1 = await Rec(person, form, new { customer = "یکم", amount = 100, branch = "A" });
+        var r2 = await Rec(person, form, new { customer = "دوم", amount = 200, branch = "A" });
+        var records = FirstThenMissing(r1.Id, BulkOps.Batch + 5);
+        records.Add(new { id = r2.Id, version = 1 });
+        var bulk = Id(await Start(person, form, new { action = "set", records, set = Set(("note", "گروهی")) }));
+        Assert.Equal(1, await RunBulk(runs: 1));
+        var job = await JobOf(bulk);
+        (await w.Admin.PostAsync($"/api/admin/queue/jobs/{job}/cancel", null)).EnsureSuccessStatusCode();
+
+        // not finished yet, so shown as under way — never as stopped while its job may still be given back — and counted so
+        Assert.Equal("running", Str((await Summary(person, form, bulk))["status"]));
+        var watchOne = new { action = "watch", records = new[] { new { id = r1.Id, version = 1 } } };
+        for (var i = 1; i < BulkOps.MaxOpen; i++) await Start(person, form, watchOne);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await TryStart(person, form, watchOne)).StatusCode);
+        Assert.Equal(BulkOps.MaxOpen - 1, await RunBulk());
+
+        // finished as stopped: what the person is shown from now on holds — the queue's operator retrying the job later
+        // changes nothing
+        Assert.Equal(1, await Sweep());
+        var stopped = await Summary(person, form, bulk);
+        Assert.Equal(("failed", BulkOps.Stalled), (Str(stopped["status"]), Str(stopped["error"])));
+        (await w.Admin.PostAsync($"/api/admin/queue/jobs/{job}/retry", null)).EnsureSuccessStatusCode();
+        Assert.Equal(1, await RunBulk());
+        Assert.Null((await Data(r2.Id))["note"]);
+        var after = await Summary(person, form, bulk);
+        Assert.Equal(("failed", Int(stopped["succeeded"]), Int(stopped["skipped"])), (Str(after["status"]), Int(after["succeeded"]), Int(after["skipped"])));
+        Assert.Equal(BulkOps.StalledItem, Str((await Items(person, form, bulk, "skipped")).Last()["message"]));
+
+        // given back before it was finished: the operation carries on to its end
+        var again = Id(await Start(person, form, new { action = "set", records, set = Set(("note", "دوباره")) }));
+        Assert.Equal(1, await RunBulk(runs: 1));
+        var job2 = await JobOf(again);
+        (await w.Admin.PostAsync($"/api/admin/queue/jobs/{job2}/cancel", null)).EnsureSuccessStatusCode();
+        (await w.Admin.PostAsync($"/api/admin/queue/jobs/{job2}/retry", null)).EnsureSuccessStatusCode();
+        Assert.Equal(0, await Sweep());
+        await RunBulk();
+        Assert.Equal("done", Str((await Summary(person, form, again))["status"]));
+        Assert.Equal("دوباره", Str((await Data(r2.Id))["note"]));
+    }
+
+    [DbFact]
     public async Task WhenThePersonIsDisabledMidwayTheWatchersOfTheChangedRecordsAreStillTold()
     {
         var w = await World();
