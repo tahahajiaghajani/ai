@@ -107,6 +107,19 @@ export interface QueryResult {
   /** a single grouping's values in the order of their stages (a select's options, process steps by when they come in their
    * cases): a funnel draws them so, whatever order the rows are listed in */
   stages?: string[] | null;
+  /** the subtotals of two or three groupings with measures (none when there are too many of them) */
+  pivot?: PivotTotals | null;
+}
+
+/** A pivot's subtotals, computed by the server over every row the result reads (exact for any aggregate, and for a cut
+ * result): by the leading row groupings with and without the column grouping. The grand total is the result's `totals`. */
+export interface PivotTotals {
+  /** the groupings down the side (their keys), outer first */
+  rows: string[];
+  /** the grouping across */
+  column: string;
+  /** each with the groupings it is by (`by`: their keys; their values and labels) and every measure */
+  totals: (Row & { by: string[] })[];
 }
 
 export interface ChartChoice {
@@ -324,7 +337,9 @@ export const reportsApi = {
   /** The dashboard's Excel file, made with the same run-time period and filters as the run the viewer sees. */
   exportDashboard: (id: string, input?: DashboardInput) => downloadPost(`/dashboards/${id}/export`, input ?? {}, "dashboard.xlsx"),
   /** A saved report's Excel file. */
-  exportReport: (id: string) => download("GET", `/reports/${id}/export`, undefined, "report.xlsx"),
+  /** as it is drawn on the screen (`chart`: a pivot keeps its layout), else as it was saved */
+  exportReport: (id: string, chart?: string) =>
+    download("GET", `/reports/${id}/export${chart ? `?chart=${encodeURIComponent(chart)}` : ""}`, undefined, "report.xlsx"),
   // a print or an image is allowed and audited by the server before the browser makes it (403 without «خروجی و چاپ»)
   printed: (spec: QuerySpec, title: string | undefined, format: PrintFormat) => api.post("/reports/printed", { spec, title, format }),
   reportPrinted: (id: string, format: PrintFormat) => api.post(`/reports/${id}/printed`, { format }),

@@ -597,6 +597,90 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(new Dictionary<string, decimal> { ["••••••"] = 2, [ReportEngine.Empty] = 1 }, groups);
     }
 
+    private static readonly JsonObject GradeSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"select","key":"grade","label":"درجه","sensitive":true,"options":[{"value":"a","label":"ممتاز"},{"value":"b","label":"عادی"}]},
+          {"type":"currency","key":"balance","label":"مانده","sensitive":true}
+        ]}
+        """)!.AsObject();
+
+    [DbFact]
+    public async Task APivotsTotalsShowNoMoreThanItsRows()
+    {
+        // the clerk reads the grade of one account only (its own permissions give them «دیدن داده‌های حساس»): in a pivot by name
+        // and grade it is a group of its own and the others one mask — in the rows and in every subtotal over them
+        var (form, _) = await NewForm("rpt-grade-pivot", GradeSchema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        var theirs = await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "الف", ["grade"] = "a", ["balance"] = 100_000_000 }, "P-1");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "الف", ["grade"] = "b", ["balance"] = 250_000_000 }, "P-2");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ب", ["grade"] = "a", ["balance"] = 900_000_000 }, "P-3");
+        await OwnPermissions(form, theirs, (S.Clerk1, BuiltinLevels.FullControl.Id));
+        Fresh();
+        var dataset = FormDatasets.KeyOf("rpt-grade-pivot");
+        var spec = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "name" }, new() { Field = "grade" }],
+            Measures = [new() { Agg = "count" }, new() { Agg = "count", Field = "balance" }],
+        };
+        var r = await fx.Run(S.Clerk1, spec);
+        Assert.True(r.Columns[1].Masked);
+        // «ممتاز» is the one they read; the other two (one of them «ممتاز» too) are a mask
+        var byGrade = r.Pivot!.Totals.Where(x => ReportQueryTests.By(x) == "d1").ToDictionary(x => x["d1Label"]!.ToString(), x => (N(x["m0"]), N(x["m1"])));
+        Assert.Equal(new Dictionary<string, (decimal, decimal)> { ["ممتاز"] = (1, 1), ["••••••"] = (2, 2) }, byGrade);
+        var byName = r.Pivot.Totals.Where(x => ReportQueryTests.By(x) == "d0").ToDictionary(x => x["d0"]!.ToString(), x => N(x["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { ["الف"] = 2, ["ب"] = 1 }, byName);
+        var shown = System.Text.Json.JsonSerializer.Serialize(new { r.Rows, r.Pivot, r.Totals });
+        Assert.DoesNotContain("\"b\"", shown);
+        Assert.DoesNotContain("عادی", shown);
+        await ReportQueryTests.SubtotalsAreTheQueriesByTheirGroupings(fx, S.Clerk1, spec, r);
+
+        // a masked field is counted in a pivot, never summed, averaged or told apart
+        foreach (var agg in new[] { "sum", "avg", "min", "max", "median", "count_distinct" })
+        {
+            var e = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() =>
+                fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = spec.Dimensions, Measures = [new() { Agg = agg, Field = "balance" }] }));
+            Assert.Equal(422, e.Status);
+        }
+    }
+
+    private static readonly JsonObject TaggedSchema = JsonNode.Parse("""
+        {"components":[
+          {"type":"text","key":"name","label":"نام"},
+          {"type":"multiselect","key":"tags","label":"برچسب","options":[{"value":"x","label":"ایکس"},{"value":"y","label":"وای"}]},
+          {"type":"select","key":"branch","label":"شعبه","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"}]},
+          {"type":"number","key":"amount","label":"مبلغ"}
+        ]}
+        """)!.AsObject();
+
+    [DbFact]
+    public async Task APivotByAListTotalsEachRecordOnceOverIt()
+    {
+        // a record with two tags is in both tags' rows; the totals over the tags (by branch, and the grand total) count it once
+        var (form, _) = await NewForm("rpt-tagged", TaggedSchema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "یک", ["tags"] = new JsonArray("x"), ["branch"] = "a", ["amount"] = 10 }, "T-1");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "دو", ["tags"] = new JsonArray("x", "y"), ["branch"] = "a", ["amount"] = 20 }, "T-2");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "سه", ["tags"] = new JsonArray(), ["branch"] = "b", ["amount"] = 40 }, "T-3");
+        Fresh();
+        var spec = new QuerySpec
+        {
+            Dataset = FormDatasets.KeyOf("rpt-tagged"), Dimensions = [new() { Field = "tags" }, new() { Field = "branch" }],
+            Measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }],
+        };
+        var r = await fx.Run(S.Clerk1, spec);
+        (decimal, decimal) Total(string by, string? value)
+        {
+            var t = r.Pivot!.Totals.Single(x => ReportQueryTests.By(x) == by && x[by]?.ToString() == value);
+            return (N(t["m0"]), N(t["m1"]));
+        }
+        Assert.Equal((2m, 30m), Total("d1", "a")); // not 3 and 50: «دو» is one record, with two tags
+        Assert.Equal((1m, 40m), Total("d1", "b"));
+        Assert.Equal((2m, 30m), Total("d0", "x"));
+        Assert.Equal((1m, 20m), Total("d0", "y"));
+        Assert.Equal((1m, 40m), Total("d0", null));
+        Assert.Equal((3m, 70m), (N(r.Totals!["m0"]), N(r.Totals["m1"])));
+        await ReportQueryTests.SubtotalsAreTheQueriesByTheirGroupings(fx, S.Clerk1, spec, r);
+    }
+
     [DbFact]
     public async Task CasesWithTheirOwnSecurableNeedTheMonitorRightLikeTheProcessModule()
     {

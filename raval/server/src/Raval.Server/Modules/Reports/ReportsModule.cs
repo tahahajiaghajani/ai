@@ -151,7 +151,7 @@ public sealed class ReportsModule : IModule
             if (!scope.CanExport) throw ApiException.Forbidden(ReportStore.NoExport);
             var result = await engine.Run(sc, spec, ct);
             var title = string.IsNullOrWhiteSpace(req.Title) ? NlService.Describe(ds, spec) : PersianText.Clean(req.Title);
-            var bytes = ExcelExport.Workbook([new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)))], who.DisplayName);
+            var bytes = ExcelExport.Workbook([new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), spec.Chart)], who.DisplayName);
             await audit.Write(who, "report.exported", "dataset", ds.Key, new { title, rows = result.Rows.Count, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(title));
         });
@@ -220,11 +220,13 @@ public sealed class ReportsModule : IModule
             return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
         });
 
-        g.MapGet("/{id:guid}/export", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, CancellationToken ct) =>
+        // ?chart=: as it is drawn on the screen (a pivot keeps its layout), else as it was saved
+        g.MapGet("/{id:guid}/export", async (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, CancellationToken ct) =>
         {
             var (r, sc, ds) = await store.ReportForExport(who, id, ct);
             var result = await engine.Run(sc, r.Query, ct);
-            var bytes = ExcelExport.Workbook([new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)))], who.DisplayName);
+            var drawn = chart is not null && ChartAdvisor.Types.Contains(chart) ? chart : r.Chart;
+            var bytes = ExcelExport.Workbook([new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), drawn)], who.DisplayName);
             await audit.Write(who, "report.exported", "report", id.ToString(), new { r.Title, rows = result.Rows.Count }, r.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(r.Title));
         });
@@ -341,7 +343,7 @@ public sealed class ReportsModule : IModule
                     if (!scope.CanExport) continue;
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
                     var result = await engine.Run(sc, spec, ct);
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec))));
+                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), w.Str("chart") ?? r.Chart));
                 }
                 catch (ApiException) { /* widget not available to this person */ }
             }

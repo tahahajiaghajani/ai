@@ -100,8 +100,9 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   };
   const exportExcel = async () => {
     try {
-      if (reportId) await reportsApi.exportReport(reportId);
-      else await downloadPost("/reports/export", { spec: output.spec, title }, "report.xlsx");
+      // as drawn: a pivot's file keeps its layout
+      if (reportId) await reportsApi.exportReport(reportId, type);
+      else await downloadPost("/reports/export", { spec: { ...output.spec, chart: type }, title }, "report.xlsx");
     } catch (e) {
       message.error(errorMessage(e));
     }

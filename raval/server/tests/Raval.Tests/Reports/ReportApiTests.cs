@@ -240,6 +240,79 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task APivotsExcelFileKeepsItsLayoutWithTheDatabasesTotals()
+    {
+        // branch and loan type down, the decision across; the count and the average amount — of the top six rows (of ten)
+        var admin = await fx.Client("rpt_admin");
+        var spec = new
+        {
+            dataset = ReportSeed.Dataset,
+            dimensions = new[] { new { field = "branch" }, new { field = "loanType" }, new { field = "decision" } },
+            measures = new object[] { new { agg = "count" }, new { agg = "avg", field = "amount" } },
+            limit = 6,
+        };
+        var id = (await admin.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌ها به تفکیک شعبه، نوع و نتیجه", spec, visual = new { type = "pivot" } }))["id"]!.ToString();
+        var run = (await admin.PostJson($"/api/reports/{id}/run", new { }))["result"]!;
+        Assert.True(run["truncated"]!.GetValue<bool>());
+        var rows = run["rows"]!.AsArray().OfType<JsonObject>().ToList();
+        var totals = run["pivot"]!["totals"]!.AsArray().OfType<JsonObject>().ToList();
+        string[] labels = [.. run["columns"]!.AsArray().Where(c => c!["role"]!.ToString() == "measure").Select(c => c!["label"]!.ToString())];
+        JsonObject? Total(string by, params string[] values) =>
+            totals.SingleOrDefault(t => string.Join(",", t["by"]!.AsArray().Select(x => x!.ToString())) == by && by.Split(',').Select((k, i) => t[k]!.ToString() == values[i]).All(same => same));
+        var decisions = rows.DistinctBy(x => x["d2"]!.ToString()).Select(x => (Key: x["d2"]!.ToString(), Label: x["d2Label"]!.ToString())).ToList();
+
+        using var wb = new XLWorkbook(await (await admin.GetAsync($"/api/reports/{id}/export")).Content.ReadAsStreamAsync());
+        var ws = wb.Worksheets.First();
+        // two header rows: the groupings down, each decision over its count and average, then «جمع»
+        Assert.Equal(("شعبه", "نوع وام"), (ws.Cell(4, 1).GetString(), ws.Cell(4, 2).GetString()));
+        Assert.Equal([.. decisions.Select(d => d.Label), "جمع"], Enumerable.Range(0, decisions.Count + 1).Select(k => ws.Cell(4, 3 + 2 * k).GetString()));
+        Assert.Equal([.. Enumerable.Repeat(labels, decisions.Count + 1).SelectMany(x => x)], Enumerable.Range(3, 2 * decisions.Count + 2).Select(c => ws.Cell(5, c).GetString()));
+        void Values(int at, Func<string, JsonObject?> cell, JsonNode total)
+        {
+            for (var k = 0; k <= decisions.Count; k++)
+            {
+                var source = k < decisions.Count ? cell(decisions[k].Key) : total;
+                for (var j = 0; j < 2; j++)
+                {
+                    var c = ws.Cell(at, 3 + 2 * k + j);
+                    if (source is null) Assert.True(c.IsEmpty(), $"{c.Address} should be empty");
+                    else Assert.Equal((double)N(source[$"m{j}"]), c.GetDouble(), 4);
+                }
+            }
+        }
+
+        // each branch: its subtotal row, its loan types under it (folded in the outline); the cells the rows' own
+        var at = 6;
+        foreach (var branch in rows.DistinctBy(x => x["d0"]!.ToString()))
+        {
+            var b = branch["d0"]!.ToString();
+            Assert.Equal(branch["d0Label"]!.ToString(), ws.Cell(at, 1).GetString());
+            Assert.True(ws.Cell(at, 1).Style.Font.Bold);
+            Values(at, d => Total("d0,d2", b, d), Total("d0", b)!);
+            at++;
+            foreach (var type in rows.Where(x => x["d0"]!.ToString() == b).DistinctBy(x => x["d1"]!.ToString()))
+            {
+                var t = type["d1"]!.ToString();
+                Assert.Equal(type["d1Label"]!.ToString(), ws.Cell(at, 2).GetString());
+                Assert.Equal(1, ws.Row(at).OutlineLevel);
+                Values(at, d => rows.SingleOrDefault(x => x["d0"]!.ToString() == b && x["d1"]!.ToString() == t && x["d2"]!.ToString() == d), Total("d0,d1", b, t)!);
+                at++;
+            }
+        }
+        // «جمع کل»: per decision over every record, and the grand total — not the six rows'
+        Assert.Equal("جمع کل", ws.Cell(at, 1).GetString());
+        Values(at, d => Total("d2", d), run["totals"]!);
+        Assert.Equal(S.Records.Count, ws.Cell(at, 3 + 2 * decisions.Count).GetDouble());
+        Assert.Equal((double)S.Records.Average(x => x.Amount), ws.Cell(at, 4 + 2 * decisions.Count).GetDouble(), 2);
+        Assert.Contains("جمع‌ها همهٔ داده‌ها را می‌شمارند", ws.Cell(at + 1, 1).GetString());
+
+        // drawn as a table, the same report's file lists its rows
+        await admin.PutAsJsonAsync($"/api/reports/{id}", new { title = "وام‌ها", spec, visual = new { type = "table" } });
+        using var flat = new XLWorkbook(await (await admin.GetAsync($"/api/reports/{id}/export")).Content.ReadAsStreamAsync());
+        Assert.Equal(["شعبه", "نوع وام", "نتیجه بررسی", .. labels], Enumerable.Range(1, 5).Select(c => flat.Worksheets.First().Cell(4, c).GetString()));
+    }
+
+    [DbFact]
     public async Task AReportsGoalsAndCellRulesAreKeptAndChecked()
     {
         var analyst = await fx.Client("rpt_analyst");

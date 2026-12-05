@@ -31,6 +31,8 @@ public sealed class ReportRow
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
     public QuerySpec Query => QuerySpec.From(Spec) ?? new QuerySpec();
+    /// <summary>How it is drawn: the saved visual's chart type, else its spec's.</summary>
+    public string? Chart => Visual.Str("type") ?? Query.Chart;
 }
 
 public sealed class DashboardRow
@@ -628,7 +630,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var result = await engine.Run(sc, report.Query, ct);
                 var facts = Narrative.Facts(result, report.Query);
                 // described like the interactive export: what is measured, the period and the filters
-                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts))], report.Title);
+                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts), report.Chart)], report.Title);
             };
         }
         else if (s.DashboardId is { } did)
@@ -655,7 +657,8 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         // the dashboard's own filters, as its interactive export applies and describes them
                         var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
                         var result = await engine.Run(sc, spec, ct);
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec))));
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)),
+                            w.Str("chart") ?? rep.Chart));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }

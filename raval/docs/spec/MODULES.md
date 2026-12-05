@@ -207,7 +207,16 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   warning or critical; the first that holds wins, else the target decides). KPI tiles take the status colour and
   show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
   The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
-  (422; the same checks in `charts/goals.ts`). **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
+  (422; the same checks in `charts/goals.ts`). A **pivot** takes 2–3 groupings and any measures: the last
+  grouping across (every measure under each of its values, then «جمع»), the others down — an outer grouping's
+  line folds its inner ones and carries their subtotals —, «جمع کل» at the foot. Every subtotal is the
+  database's, from one `grouping sets` query over the same rows (`QueryResult.pivot`: `rows`, `column`, `totals`
+  each with `by`), so an average, a median or a result cut by its limit totals exactly as the whole data does;
+  a list (multi-select) grouping counts a record once per total (a query per grouping set), and a masked
+  column's values are grouped as they are shown. Excel draws the same layout (header rows, bold group lines
+  with their inner lines outlined under them) when the report is drawn as a pivot: the saved visual's type, or
+  the chart on screen (`GET /api/reports/{id}/export?chart=`; the ad hoc export's `spec.chart`).
+  **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
