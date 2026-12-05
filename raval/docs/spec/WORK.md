@@ -136,7 +136,10 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
   every Bidi_Control character: U+061C, LRM and RLM, embeddings, overrides and isolates; `limit` per group, default 6,
   at most 20): one box — Ctrl/⌘+K or «/» puts the cursor in it, Enter opens the first result —
   answering five groups at once: records, cases, documents, forms and lists, workspaces; a group holding an exact
-  number comes first, each is capped and says `more` when there are others.
+  number comes first, each is capped and says `more` when there are others. Only the results of the text in the box
+  are offered (never those of the text typed before while the box waits to search the next): Enter pressed before they
+  come — a scanner, a quick typist — searches the text at once and opens its first result when it comes, unless the
+  text changes or the box is left meanwhile.
   - **Records** of every published form the person may browse: by exact number across all of them, typed as people
     type it (Persian or Arabic digits, any case: `core.fa_normalize`, index `records_number_norm_idx`), or by the
     record's words (`r.search`, which never holds a sensitive value or a field hidden from anyone; titles are masked

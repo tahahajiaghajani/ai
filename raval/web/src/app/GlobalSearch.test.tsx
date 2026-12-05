@@ -74,6 +74,56 @@ describe("GlobalSearch", () => {
     expect(input().value).toBe("");
   });
 
+  // one record per number: the answer to each text names its own record
+  const numbered: Record<string, { id: string; title: string }> = {
+    "1405-00001": { id: "r1", title: "پرونده یک" },
+    "1405-00002": { id: "r2", title: "پرونده دو" },
+  };
+  const byNumber = (q: string): SearchAnswer => ({
+    q,
+    groups: [{
+      kind: "records", label: "رکوردها", more: false, timedOut: false,
+      items: numbered[q] ? [{ id: numbered[q].id, link: `/forms/f1/records/${numbered[q].id}`, exact: true, number: q, title: numbered[q].title }] : [],
+    }],
+  });
+
+  it("opens with Enter a result of the text in the box only, also when Enter comes before its results", async () => {
+    const calls = fakeApi({ "GET /search": (_b, query) => byNumber(query.get("q")!) });
+    page = await renderRoutes(shell, "/");
+    await act(async () => { input().focus(); });
+    await act(async () => typeInto(input(), "1405-00001"));
+    await waitFor(() => optionTexts().some((t) => t.includes("پرونده یک")), "the first number's result");
+    // the next number and Enter at once (a scanner, a quick typist): the results of the number before are not offered
+    await act(async () => typeInto(input(), "1405-00002"));
+    expect(optionTexts()).toEqual([]);
+    await key(input(), { key: "Enter", code: "Enter", keyCode: 13 });
+    // the text is searched at once and its first result opens when it comes
+    await waitFor(() => where() === "/forms/f1/records/r2", "the next number's record");
+    expect(calls.filter((c) => c.path === "/search").map((c) => c.query.get("q"))).toEqual(["1405-00001", "1405-00002"]);
+    expect(input().value).toBe("");
+  });
+
+  it("opens nothing for an Enter whose text changed before its results came", async () => {
+    let release = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    const calls = fakeApi({
+      "GET /search": async (_b, query) => {
+        if (query.get("q") === "1405-00001") await held;
+        return byNumber(query.get("q")!);
+      },
+    });
+    page = await renderRoutes(shell, "/");
+    await act(async () => { input().focus(); });
+    await act(async () => typeInto(input(), "1405-00001"));
+    await key(input(), { key: "Enter", code: "Enter", keyCode: 13 });
+    await waitFor(() => calls.some((c) => c.query.get("q") === "1405-00001"), "the search of the text");
+    // the person goes on typing: the Enter was for the text before
+    await act(async () => typeInto(input(), "1405-0000"));
+    await act(async () => { release(); await new Promise((r) => setTimeout(r, 400)); });
+    expect(where()).toBe("/");
+    expect(input().value).toBe("1405-0000");
+  });
+
   it("opens a result chosen with the mouse", async () => {
     fakeApi({ "GET /search": () => answer });
     page = await renderRoutes(shell, "/");

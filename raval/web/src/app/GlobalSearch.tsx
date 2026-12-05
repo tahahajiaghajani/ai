@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { AutoComplete, Typography, type RefSelectProps } from "antd";
 import { SearchOutlined } from "@ant-design/icons";
@@ -88,13 +88,17 @@ function isShortcut(e: KeyboardEvent): boolean {
 /**
  * The header search («جستجو در همه‌جا»): one box for records (an exact number in any form, or words), cases, documents,
  * forms and workspaces — what the person may see, as the server trims it. Ctrl+K or «/» puts the cursor in it; Enter
- * opens the first result (an exact number first); results come grouped by kind.
+ * opens the first result (an exact number first); results come grouped by kind. Only the results of the text in the box
+ * are offered: Enter pressed before they come (a scanner, a quick typist) searches the text at once and opens its first
+ * result when it comes — unless the person changes the text or leaves the box meanwhile.
  */
 export function GlobalSearch() {
   const nav = useNavigate();
   const ref = useRef<RefSelectProps>(null);
   const [text, setText] = useState("");
   const [q, setQ] = useState("");
+  // the text whose first result Enter opens when its results come
+  const [pending, setPending] = useState<string | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setQ(text.trim()), DEBOUNCE_MS);
@@ -119,20 +123,24 @@ export function GlobalSearch() {
     staleTime: 10_000,
   });
 
-  const { options, links } = useMemo(() => {
+  const { found, links, first } = useMemo(() => {
     const links = new Map<string, string>();
-    const options: { label: ReactNode; title: string; options: { value: string; label: ReactNode; disabled?: boolean }[] }[] = [];
-    if (!searchable || !answer.data) return { options, links };
+    const found: { label: ReactNode; title: string; options: { value: string; label: ReactNode; disabled?: boolean }[] }[] = [];
+    // what Enter opens: the first result of the first group that has any, as the list makes it active (an exact number's
+    // group comes first)
+    let first: string | undefined;
+    if (!searchable || !answer.data) return { found, links, first };
     for (const g of answer.data.groups) {
       if (g.timedOut) {
-        options.push({
+        found.push({
           label: <GroupLabel group={g} />, title: g.label,
           options: [{ value: `${g.kind}:timeout`, disabled: true, label: <span className="muted">این بخش به‌موقع پاسخ نداد؛ دوباره جستجو کنید.</span> }],
         });
         continue;
       }
       if (g.items.length === 0) continue;
-      options.push({
+      first ??= g.items[0].link;
+      found.push({
         label: <GroupLabel group={g} />, title: g.label,
         options: g.items.map((i) => {
           const value = `${g.kind}:${i.id}`;
@@ -141,11 +149,31 @@ export function GlobalSearch() {
         }),
       });
     }
-    return { options, links };
+    return { found, links, first };
   }, [searchable, answer.data]);
 
-  const settled = searchable && !answer.isFetching && q === text.trim();
+  // the results are those of the text in the box only: those of the text before it must not open (with Enter, the first
+  // one, active) while the box waits to search the next one
+  const current = q === text.trim();
+  const options = current ? found : [];
+  const settled = searchable && !answer.isFetching && current;
+
+  const open = useCallback((link: string) => {
+    setPending(null);
+    setText("");
+    ref.current?.blur();
+    nav(link);
+  }, [nav]);
+
+  // Enter came before the results of its text: their first opens when they come (none: nothing opens)
+  useEffect(() => {
+    if (pending === null || pending !== q || answer.isFetching) return;
+    setPending(null);
+    if (first) open(first);
+  }, [pending, q, answer.isFetching, first, open]);
+
   const notFound = !searchable ? null
+    : !current ? <span className="muted">در حال جستجو…</span>
     : answer.error ? <span>{answer.error instanceof ApiError ? answer.error.message : "جستجو انجام نشد."}</span>
     : settled ? <span className="muted">چیزی پیدا نشد.</span>
     : <span className="muted">در حال جستجو…</span>;
@@ -155,15 +183,25 @@ export function GlobalSearch() {
       <AutoComplete
         ref={ref}
         value={text}
-        // a chosen result opens (onSelect); its value is no text to search
-        onChange={(v) => { if (typeof v !== "string") setText(""); else if (!links.has(v)) setText(v); }}
+        // a chosen result opens (onSelect); its value is no text to search. A changed text drops an Enter given before.
+        onChange={(v) => {
+          setPending(null);
+          if (typeof v !== "string") setText(""); else if (!links.has(v)) setText(v);
+        }}
         onSelect={(value: string) => {
           const link = links.get(value);
-          if (!link) return;
-          setText("");
-          ref.current?.blur();
-          nav(link);
+          if (link) open(link);
         }}
+        // Enter when the list holds no results of the text yet (it opened none): the text is searched at once and its
+        // first result opens when it comes
+        onKeyDown={(e) => {
+          const typed = text.trim();
+          if (e.key !== "Enter" || e.nativeEvent.isComposing || (current && answer.data)) return;
+          if (normalize(typed).trim().length < SEARCH_MIN_LENGTH) return;
+          setQ(typed);
+          setPending(typed);
+        }}
+        onBlur={() => setPending(null)}
         options={options}
         filterOption={false}
         defaultActiveFirstOption
