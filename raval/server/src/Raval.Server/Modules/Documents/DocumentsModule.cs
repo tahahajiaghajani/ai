@@ -1,5 +1,6 @@
 using Raval.App;
 using Raval.Core.Jobs;
+using Raval.Core.Persian;
 using Raval.Core.Modules;
 
 namespace Raval.Modules.Documents;
@@ -31,6 +32,7 @@ public sealed class DocumentsModule : IModule
         services.AddJobHandler<SummaryJob>();
         services.AddJobHandler<RecyclePurgeJob>();
         services.AddJobHandler<LibraryPurgeJob>();
+        services.AddScoped<ISearchRebuild, DocsSearchRebuild>();
         services.AddRecurringJob(EmbedSweepJob.KindName, Lanes.Ingest, TimeSpan.FromMinutes(10));
         services.AddDailyJob(RecyclePurgeJob.KindName, Lanes.System, _ => Task.FromResult<string?>("03:20"));
     }

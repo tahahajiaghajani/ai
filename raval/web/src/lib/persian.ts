@@ -6,15 +6,25 @@ export const faDigits = (v: unknown): string => String(v ?? "").replace(/[0-9]/g
 export const enDigits = (v: unknown): string =>
   String(v ?? "").replace(/[۰-۹]/g, (d) => String(FA.indexOf(d))).replace(/[٠-٩]/g, (d) => String(AR.indexOf(d)));
 
-/** Same rules as the server (PersianText.Normalize / SQL core.fa_normalize). */
+/** What the search form leaves out: «ء», tatweel and the Arabic combining marks (vowel marks, hamza above and below …). */
+const DROPPED = /[\u0621\u0640\u064B-\u065F\u0670]/g;
+
+/**
+ * The search form of text, the same as the server's (PersianText.Normalize) and SQL's (core.fa_normalize), which
+ * server/tests/Raval.Tests/Core/normalize-cases.json holds all three to: hamza carriers fold into their letters («ئ» before
+ * «و» is «و», elsewhere «ی»; «ؤ» is «و»; «أ إ آ ٱ ٲ ٳ» are «ا»; «ء» is dropped), so «مسئول/مسؤول/مسوول» and «رئیس/رییس»
+ * find each other; Arabic yeh and kaf are Persian ones, «ۀ ة ۂ» are «ه», digits Latin, a ZWNJ a space, letters lower case.
+ */
 export function normalize(s: unknown): string {
   return enDigits(String(s ?? ""))
-    .replace(/[يى]/g, "ی")
-    .replace(/ك/g, "ک")
-    .replace(/[ۀة]/g, "ه")
-    .replace(/[أإآ]/g, "ا")
-    .replace(/‌/g, " ")
-    .replace(/[ً-ْٰـ]/g, "")
+    .replace(DROPPED, "")
+    .replace(/\u0626\u0648/g, "\u0648\u0648")
+    .replace(/[\u064A\u0649\u0626]/g, "\u06CC")
+    .replace(/\u0643/g, "\u06A9")
+    .replace(/[\u06C0\u0629\u06C2]/g, "\u0647")
+    .replace(/[\u0623\u0625\u0622\u0671-\u0673]/g, "\u0627")
+    .replace(/\u0624/g, "\u0648")
+    .replace(/\u200C/g, " ")
     .toLowerCase();
 }
 

@@ -172,7 +172,9 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   `/download`, which apply the document's own access and audit), never through `/api/files`.
 - **Ingestion (lane `ingest`, job per document version):** text extraction — PDF (PdfPig; Persian RTL word order
   fixed per line), DOCX/XLSX/PPTX (OpenXml), TXT/MD/CSV/HTML, images (OCR is a later step, mark `skipped`);
-  Persian normalisation for indexing only (display keeps the original); structure-aware chunking (headings,
+  Persian normalisation for indexing only (display keeps the original; `DocText.IndexNormalize` ↔ `docs.index_text`:
+  the core search form, in which a word written with or without its hamza carrier — «رئیس/رییس», «مسئول/مسؤول/مسوول»,
+  «مسائل/مسایل» — is the same word, without zero-width joiners and direction marks); structure-aware chunking (headings,
   Persian legal structure «ماده/تبصره/بند», ~500–800 tokens, overlap), `tsv = core.fa_tsv(content)`, embeddings
   in batches (`AiPriority.Background`, re-index = Bulk), store `embedding` + `embed_model`; HNSW index created at
   run time for the active model's dimension: `create index if not exists chunks_hnsw_<model> on docs.chunks using

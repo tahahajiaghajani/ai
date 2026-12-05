@@ -2,6 +2,7 @@ using Raval.App;
 using Raval.Core.Forms;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
+using Raval.Core.Persian;
 using Raval.Core.Storage;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
@@ -37,6 +38,7 @@ public sealed class FormsModule : IModule
         services.AddScoped<IBlobAccess, FormBlobAccess>();
         services.AddJobHandler<IndexJob>();
         services.AddJobHandler<RetitleJob>();
+        services.AddScoped<ISearchRebuild, RecordSearchRebuild>();
         CollabEndpoints.Register(services);
     }
 

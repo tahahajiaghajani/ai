@@ -60,6 +60,34 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
         Assert.Empty((await Search(admin, "آیا چیست؟", scope))["results"]!.AsArray());
     }
 
+    /// <summary>
+    /// A word written with or without its hamza carrier is the same word to the full-text leg (not only to the trigram
+    /// or vector legs, which may or may not catch it): «رییس/رئیس», «مسوول/مسؤول/مسئول», «مسایل/مسائل», «پاییز/پائیز»,
+    /// in passages and in the library's list search alike.
+    /// </summary>
+    [DbFact]
+    public async Task SpellingsWithAndWithoutAHamzaFindEachOther()
+    {
+        var (admin, ws) = await Setup("hamza");
+        var lib = await Library(admin, ws, "board");
+        var board = await UploadId(admin, lib, "اختیارات رئیس هیئت مدیره.txt",
+            "ماده ۳- رئیس هیئت مدیره مسئول برگزاری جلسات است و مسائل مالی را هر پائیز به مجمع گزارش می‌کند.");
+        var other = await UploadId(admin, lib, "ساعت-کاری.txt", "ساعت کاری شعب از هفت و سی دقیقه تا چهارده است.");
+        await WaitJobs(app);
+        var scope = $"&workspaceId={ws}";
+        foreach (var q in new[] { "رییس", "مسوول برگزاری", "مسؤول برگزاری", "مسایل مالی", "پاییز" })
+        {
+            var r = await Search(admin, q, scope);
+            var top = r["results"]![0]!;
+            Assert.True(board == top["documentId"].G(), q + ": " + r.ToJsonString());
+            Assert.True(top["ranks"]!["fts"] is not null, $"«{q}»: the full-text leg did not find it: " + r.ToJsonString());
+        }
+        var list = await admin.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString("رییس")}");
+        Assert.Equal([board], list["items"]!.AsArray().Select(d => d!["id"].G()));
+        Assert.Empty((await admin.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString("مسوول")}"))["items"]!.AsArray()
+            .Where(d => d!["id"].G() == other));
+    }
+
     [DbFact]
     public async Task TrimmingHappensInsideTheQueryNotAfterTopK()
     {
