@@ -375,8 +375,8 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
     }
 }
 
+/// <summary>A theory that needs PostgreSQL; skipped like <see cref="DbFactAttribute"/> (never with RAVAL_TEST_PG_REQUIRED=1).</summary>
 public sealed class DbTheoryAttribute : TheoryAttribute
 {
-    private static readonly Lazy<bool> Up = new(TestDb.Available);
-    public DbTheoryAttribute() { if (!Up.Value) Skip = "PostgreSQL not reachable (set RAVAL_TEST_PG)"; }
+    public DbTheoryAttribute() { if (TestDb.SkipReason is { } why) Skip = why; }
 }

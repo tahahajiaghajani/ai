@@ -9,7 +9,8 @@ namespace Raval.Tests.Infrastructure;
 /// <summary>
 /// A fresh, migrated and seeded database per test class (xUnit IClassFixture&lt;TestDb&gt;), dropped afterwards.
 /// Server: RAVAL_TEST_PG (default "Host=127.0.0.1;Username=raval;Password=raval"). Without a reachable server,
-/// tests that need the database are skipped through <see cref="DbFactAttribute"/>.
+/// tests that need the database are skipped through <see cref="DbFactAttribute"/>, unless RAVAL_TEST_PG_REQUIRED=1
+/// (<see cref="Required"/>).
 /// </summary>
 public sealed class TestDb : IAsyncLifetime
 {
@@ -42,21 +43,54 @@ public sealed class TestDb : IAsyncLifetime
         await c.ExecuteAsync($"drop database if exists {Name} with (force)");
     }
 
-    public static bool Available()
+    /// <summary>
+    /// RAVAL_TEST_PG_REQUIRED=1 (both CI test jobs): a test that needs PostgreSQL is never skipped. Without a reachable
+    /// server it fails instead, so a broken database setup cannot pass as a green run that tested nothing.
+    /// </summary>
+    public static bool Required =>
+        Environment.GetEnvironmentVariable("RAVAL_TEST_PG_REQUIRED") is { } v && (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Why the server does not answer (asked once per run), or null when it does.</summary>
+    public static string? Unreachable => Probe.Value;
+
+    /// <summary>Why a test that needs PostgreSQL is skipped, or null when it runs (the server answers, or it is required).</summary>
+    public static string? SkipReason => !Required && Unreachable is { } why ? "PostgreSQL not reachable (set RAVAL_TEST_PG): " + why : null;
+
+    /// <summary>Host, port and user of <see cref="ServerConnection"/> (no password), for messages.</summary>
+    public static string Target
+    {
+        get
+        {
+            var b = new NpgsqlConnectionStringBuilder(ServerConnection);
+            return $"{b.Username}@{b.Host}:{b.Port}";
+        }
+    }
+
+    private static readonly Lazy<string?> Probe = new(() =>
     {
         try
         {
             using var c = new NpgsqlConnection(ServerConnection);
             c.Open();
-            return true;
+            return null;
         }
-        catch { return false; }
-    }
+        catch (Exception e) { return e.Message; }
+    });
 }
 
-/// <summary>A fact that needs PostgreSQL; skipped when none is reachable.</summary>
+/// <summary>A fact that needs PostgreSQL; skipped when none is reachable, failing instead with RAVAL_TEST_PG_REQUIRED=1.</summary>
 public sealed class DbFactAttribute : FactAttribute
 {
-    private static readonly Lazy<bool> Up = new(TestDb.Available);
-    public DbFactAttribute() { if (!Up.Value) Skip = "PostgreSQL not reachable (set RAVAL_TEST_PG)"; }
+    public DbFactAttribute() { if (TestDb.SkipReason is { } why) Skip = why; }
+}
+
+/// <summary>Names, once and plainly, why every database test fails when CI requires PostgreSQL and it does not answer.</summary>
+public class TestDbRequiredTests
+{
+    [Fact]
+    public void RequiredServerAnswers()
+    {
+        if (TestDb.Required)
+            Assert.True(TestDb.Unreachable is null, $"RAVAL_TEST_PG_REQUIRED=1 but PostgreSQL does not answer at {TestDb.Target} (RAVAL_TEST_PG): {TestDb.Unreachable}");
+    }
 }
