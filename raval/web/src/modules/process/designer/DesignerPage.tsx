@@ -204,7 +204,7 @@ export function DesignerPage() {
       <div className="raval-designer">
         <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => { edits.current++; setDirty(true); }} onError={(m) => message.error(m)} />
         <div className="raval-props">
-          {modeler && <PropertiesPanel modeler={modeler} element={selected} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
+          {modeler && <PropertiesPanel modeler={modeler} element={selected} workspaceId={p?.workspaceId} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
           {issues && (
             <>
               <Typography.Title level={5} style={{ marginTop: 16 }}>نتیجهٔ بررسی</Typography.Title>

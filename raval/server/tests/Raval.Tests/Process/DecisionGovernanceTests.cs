@@ -1,0 +1,236 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Raval.Core.Data;
+using Raval.Core.Seed;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Dmn;
+using Raval.Modules.Bpm.Engine;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Bpm;
+
+/// <summary>
+/// Decision tables under governance: a process version decides with the table versions it was published with (a running
+/// case keeps its rules however the table is edited), every decision records the table version and the rules that
+/// matched, a table the current version of a process decides with is not deleted (one only older versions decide with
+/// is kept for them), and a model's table keys are those of its own workspace.
+/// </summary>
+public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
+{
+    private static string Uniq(string p) => p + "-" + Guid.NewGuid().ToString("N")[..6];
+
+    /// <summary>The bank's authority matrix (FIRST): 2,000,000,000 for a car loan matches rule 2, «region».</summary>
+    private static JsonNode Matrix(Action<DecisionDefinition>? change = null)
+    {
+        var d = DmnTests.AuthorityMatrix();
+        change?.Invoke(d);
+        return d.ToJson();
+    }
+
+    private static readonly object Loan = new { amount = 2_000_000_000, product = "خودرو" };
+
+    private async Task<HttpClient> Admin()
+    {
+        var name = "dg_" + Guid.NewGuid().ToString("N")[..6];
+        await app.CreateUser(name, admin: true);
+        return await app.Login(name);
+    }
+
+    private static async Task<Guid> CreateTable(HttpClient c, Guid workspaceId, string key, JsonNode definition) =>
+        (await c.PostJson("/api/decisions", new { workspaceId, key, name = "ماتریس اختیارات " + key, definition }))["id"]!.GetValue<Guid>();
+
+    /// <summary>start → «first» (a person) → the business rule → a DMN service task → «check» → end: a case started
+    /// now decides only when «first» is done.</summary>
+    private static string RuleAfterAPerson(Guid u, string key) => B.Doc($$"""
+        {{B.Start()}}{{B.User("first", B.UserTask(u))}}{{B.Rule("authority", new { decisionKey = key, resultVariable = "level" })}}
+        {{B.Service("again", new { connector = new { type = "dmn", decisionKey = key, resultVariable = "level2" } })}}
+        {{B.User("check", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "first", "authority", "again", "check", "end")}}
+        """);
+
+    private static string WithoutRule(Guid u) => B.Doc($$"""{{B.Start()}}{{B.User("first", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "first", "end")}}""");
+
+    private async Task Publish(Guid processId, string xml) => await app.WithScope(async sp =>
+    {
+        await sp.GetRequiredService<ProcessDefinitions>().Publish(ProcessTestApp.Ctx(await app.AdminId()), processId, new PublishInput(xml, null), default);
+        return true;
+    });
+
+    private Task<ProcessRow> Current(Guid processId) => app.WithScope(sp => sp.GetRequiredService<ProcessDefinitions>().Get(processId, default));
+
+    /// <summary>Starts a case and lets it decide (completes «first»).</summary>
+    private async Task<Guid> Decided(ProcessRow p, Guid u)
+    {
+        var r = await app.Start(p, u, Loan);
+        await app.Complete(u, (await app.OneTask(r.InstanceId, "first")).Id);
+        Assert.Empty(await app.Incidents(r.InstanceId));
+        return r.InstanceId;
+    }
+
+    private async Task<string> Level(Guid instanceId) => (await app.Instance(instanceId)).Variables["level"]!.GetValue<string>();
+
+    /// <summary>What the step recorded about its decision (bpm.activity_log.data.decision).</summary>
+    private async Task<JsonObject> Record(Guid instanceId, string node = "authority")
+    {
+        var text = await app.Database.Db.Scalar<string?>(
+            "select data::text from bpm.activity_log where instance_id = @instanceId and node_id = @node order by id desc limit 1", new { instanceId, node });
+        return Assert.IsType<JsonObject>(JsonNode.Parse(text ?? "{}")!["decision"]);
+    }
+
+    private static List<int> Rules(JsonObject record) => record["matchedRules"]!.AsArray().Select(x => x!.GetValue<int>()).ToList();
+
+    [DbFact]
+    public async Task ARunningCaseDecidesWithTheTableVersionItsProcessVersionWasPublishedWith()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_u"));
+        var key = Uniq("authority");
+        var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
+        var p = await app.Deploy(RuleAfterAPerson(u, key));
+        var running = await app.Start(p, u, Loan);
+
+        // the table is edited after the version was published: 2,000,000,000 now goes to the board
+        await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix(d => d.Rules[1].Outputs = ["\"board\""]), note = "سقف منطقه برداشته شد" });
+        await app.Complete(u, (await app.OneTask(running.InstanceId, "first")).Id);
+        Assert.Empty(await app.Incidents(running.InstanceId));
+        Assert.Equal("region", await Level(running.InstanceId));
+        Assert.Equal("region", (await app.Instance(running.InstanceId)).Variables["level2"]!.GetValue<string>());
+        // a case started later on the same process version too: the version decides with what it was published with
+        Assert.Equal("region", await Level(await Decided(p, u)));
+
+        // the step records the table, the version it decided with and the rule that matched (numbered from 1)
+        foreach (var node in new[] { "authority", "again" })
+        {
+            var record = await Record(running.InstanceId, node);
+            Assert.Equal(key, record["key"]!.GetValue<string>());
+            Assert.Equal(id, record["id"]!.GetValue<Guid>());
+            Assert.Equal(1, record["version"]!.GetValue<int>());
+            Assert.Equal("FIRST", record["hitPolicy"]!.GetValue<string>());
+            Assert.Equal([2], Rules(record));
+        }
+        // and the case history shows it
+        var detail = await c.GetJson($"/api/instances/{running.InstanceId}");
+        var step = detail["timeline"]!.AsArray().Single(e => e!["nodeId"]?.GetValue<string>() == "authority")!;
+        Assert.Equal(1, step["decision"]!["version"]!.GetValue<int>());
+        Assert.Equal([2], step["decision"]!["matchedRules"]!.AsArray().Select(x => x!.GetValue<int>()));
+
+        // publishing again takes the table as it is now; the earlier version keeps its own
+        await Publish(p.Id, RuleAfterAPerson(u, key));
+        var next = await Decided(await Current(p.Id), u);
+        Assert.Equal("board", await Level(next));
+        Assert.Equal(2, (await Record(next))["version"]!.GetValue<int>());
+        Assert.Equal("region", await Level(await Decided(p, u)));
+        var audit = await app.Database.Db.Scalar<string>("""
+            select details::text from core.audit_log where action = 'process.published' and object_id = @id order by id desc limit 1
+            """, new { id = p.Id.ToString() });
+        var pinned = JsonNode.Parse(audit!)!["decisions"]!.AsArray().Single()!;
+        Assert.Equal(key, pinned["key"]!.GetValue<string>());
+        Assert.Equal(2, pinned["version"]!.GetValue<int>());
+
+        // the table says which process versions decide with which of its versions
+        var usedBy = (await c.GetJson($"/api/decisions/{id}"))["usedBy"]!.AsArray().Select(x => (
+            Process: x!["processId"]!.GetValue<Guid>(), ProcessVersion: x["processVersion"]!.GetValue<int>(), Table: x["decisionVersion"]!.GetValue<int>(),
+            Current: x["current"]!.GetValue<bool>())).OrderBy(x => x.ProcessVersion).ToList();
+        Assert.Equal([(p.Id, 1, 1, false), (p.Id, 2, 2, true)], usedBy);
+    }
+
+    [DbFact]
+    public async Task TableKeysAreThoseOfTheModelsWorkspace()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_ws"));
+        var key = Uniq("authority");
+        var credit = (await c.PostJson("/api/workspaces", new { name = "فضای اعتبارات " + key, key = Uniq("credit") }))["id"]!.GetValue<Guid>();
+        var here = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
+        // the same key in another workspace is another table; twice in one workspace it is refused
+        var there = await CreateTable(c, credit, key, Matrix(d => d.Rules[1].Outputs = ["\"committee\""]));
+        var twice = await c.PostAsJsonAsync("/api/decisions", new { workspaceId = credit, key, name = "تکراری", definition = Matrix() });
+        Assert.Equal(HttpStatusCode.Conflict, twice.StatusCode);
+
+        // each model decides with the table of its own workspace
+        var p = await app.Deploy(RuleAfterAPerson(u, key));
+        var creditProcess = (await c.PostJson("/api/processes", new { workspaceId = credit, key = Uniq("loan"), name = "تسهیلات " + key }))["id"]!.GetValue<Guid>();
+        await c.PostJson($"/api/processes/{creditProcess}/publish", new { xml = RuleAfterAPerson(u, key) });
+        var mine = await Decided(p, u);
+        var theirs = await Decided(await Current(creditProcess), u);
+        Assert.Equal("region", await Level(mine));
+        Assert.Equal(here, (await Record(mine))["id"]!.GetValue<Guid>());
+        Assert.Equal("committee", await Level(theirs));
+        Assert.Equal(there, (await Record(theirs))["id"]!.GetValue<Guid>());
+
+        // the designer's picker offers the tables of the model's workspace
+        var offered = (await c.GetJson($"/api/processes/reference?workspaceId={credit}"))["decisions"]!.AsArray().Select(d => d!["id"]!.GetValue<Guid>()).ToList();
+        Assert.Contains(there, offered);
+        Assert.DoesNotContain(here, offered);
+
+        // a workspace without the table: its model does not find another workspace's
+        var empty = (await c.PostJson("/api/workspaces", new { name = "فضای بی‌جدول " + key, key = Uniq("plain") }))["id"]!.GetValue<Guid>();
+        var orphan = (await c.PostJson("/api/processes", new { workspaceId = empty, key = Uniq("orphan"), name = "بی‌جدول " + key }))["id"]!.GetValue<Guid>();
+        var lint = await c.PostJson($"/api/processes/{orphan}/lint", new { xml = RuleAfterAPerson(u, key) });
+        Assert.Contains(lint["issues"]!.AsArray(), i => i!["code"]!.GetValue<string>() == "unknown_decision" && i["elementId"]!.GetValue<string>() == "authority");
+        var refused = await c.PostAsJsonAsync($"/api/processes/{orphan}/publish", new { xml = RuleAfterAPerson(u, key) });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+    }
+
+    [DbFact]
+    public async Task ATableInUseIsNotDeletedAndOneOlderVersionsDecideWithIsKeptForThem()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_del"));
+        var key = Uniq("authority");
+        var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
+        var p = await app.Deploy(RuleAfterAPerson(u, key));
+        var running = await app.Start(p, u, Loan);
+
+        // the current version of the process decides with it
+        var refused = await c.DeleteAsync($"/api/decisions/{id}");
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Contains(p.Name, JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["title"]!.GetValue<string>());
+
+        // the process moves on without it: the table goes, kept for the version the running case is on
+        await Publish(p.Id, WithoutRule(u));
+        var deleted = await c.DeleteAsync($"/api/decisions/{id}");
+        Assert.Equal(1, (await deleted.Json())["keptFor"]!.GetValue<int>());
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync($"/api/decisions/{id}")).StatusCode);
+        Assert.DoesNotContain((await c.GetJson("/api/decisions")).AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+        Assert.DoesNotContain((await c.GetJson("/api/processes/reference")).AsObject()["decisions"]!.AsArray(), d => d!["id"]!.GetValue<Guid>() == id);
+        var lint = await c.PostJson($"/api/processes/{p.Id}/lint", new { xml = RuleAfterAPerson(u, key) });
+        Assert.Contains(lint["issues"]!.AsArray(), i => i!["code"]!.GetValue<string>() == "unknown_decision");
+        Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(*) from core.audit_log where action = 'decision.deleted' and object_id = @id", new { id = id.ToString() }));
+
+        await app.Complete(u, (await app.OneTask(running.InstanceId, "first")).Id);
+        Assert.Empty(await app.Incidents(running.InstanceId));
+        Assert.Equal("region", await Level(running.InstanceId));
+        Assert.Equal(1, (await Record(running.InstanceId))["version"]!.GetValue<int>());
+
+        // what decided stays: the database refuses to drop a table version a process version decides with
+        var drop = await Assert.ThrowsAsync<PostgresException>(() => app.Database.Db.Exec("delete from bpm.decisions where id = @id", new { id }));
+        Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, drop.SqlState);
+        // and the key is free again in the workspace
+        Assert.NotEqual(id, await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix()));
+    }
+
+    [DbFact]
+    public async Task VersionsPublishedBeforeTheUpgradeKeepDecidingWithTheTableTheyUsedThen()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_old"));
+        var key = Uniq("authority");
+        var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
+        var p = await app.Deploy(RuleAfterAPerson(u, key));
+        await c.PutJson($"/api/decisions/{id}", new { key, name = "ماتریس اختیارات", definition = Matrix(d => d.Rules[1].Outputs = ["\"board\""]) });
+        // a version published before tables were pinned: until the upgrade its cases decided with the latest table
+        var versionId = await app.Database.Db.Scalar<Guid>("select id from bpm.process_versions where process_id = @id", new { id = p.Id });
+        await app.Database.Db.Exec("delete from bpm.process_decisions where version_id = @versionId", new { versionId });
+
+        // the upgrade pins it to the table as it is then, so its cases go on deciding as they did; running it again changes nothing
+        var upgrade = Migrator.Embedded().Single(m => m.Name == "0241_decision_governance.sql").Sql;
+        await app.Database.Db.Exec(upgrade);
+        await app.Database.Db.Exec(upgrade);
+        Assert.Equal(2, await app.Database.Db.Scalar<int>(
+            "select decision_version from bpm.process_decisions where version_id = @versionId and decision_key = @key", new { versionId, key }));
+        Assert.Equal("board", await Level(await Decided(p, u)));
+    }
+}

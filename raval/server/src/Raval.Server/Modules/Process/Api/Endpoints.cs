@@ -202,15 +202,17 @@ public static class ProcessEndpoints
             });
         });
 
-        g.MapGet("/reference", async (UserContext who, Db db, AccessService access, Connectors.ConnectionStore connectionStore, CancellationToken ct) =>
+        g.MapGet("/reference", async (Guid? workspaceId, UserContext who, Db db, AccessService access, Connectors.ConnectionStore connectionStore, CancellationToken ct) =>
         {
             // pickers of the properties panel: roles, decision tables and processes (for call activities) — the tables and
-            // processes trimmed exactly like their lists (/api/decisions, /api/processes)
+            // processes trimmed exactly like their lists (/api/decisions, /api/processes); a model's tables are those of its
+            // workspace, so the designer asks with the process's workspace
             var roles = await db.Rows("select id, code, name from iam.roles order by name", ct: ct);
             var decisions = new List<object>();
             foreach (var d in await db.Query<(Guid Id, string Key, string Name, Guid? WsSecurable)>("""
-                select d.id, d.key, d.name, w.securable_id from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id order by d.name
-                """, ct: ct))
+                select d.id, d.key, d.name, w.securable_id from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id
+                where d.deleted_at is null and (@workspaceId::uuid is null or d.workspace_id = @workspaceId) order by d.name
+                """, new { workspaceId }, ct))
             {
                 var perms = d.WsSecurable is { } s ? await access.Effective(who, s, ct) : Perm.None;
                 if (perms.Has(Perm.BrowseStructure) || perms.Has(Perm.DesignProcess)) decisions.Add(new { d.Id, d.Key, d.Name });
@@ -453,7 +455,7 @@ public static class DecisionEndpoints
             var rows = await db.Query<(Guid Id, Guid? WorkspaceId, string Key, string Name, string? Description, int Version, DateTime UpdatedAt, Guid? WsSecurable)>("""
                 select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.updated_at, w.securable_id
                 from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id
-                where (@workspaceId::uuid is null or d.workspace_id = @workspaceId) order by d.name
+                where d.deleted_at is null and (@workspaceId::uuid is null or d.workspace_id = @workspaceId) order by d.name
                 """, new { workspaceId }, ct);
             var result = new List<object>();
             foreach (var r in rows)
@@ -469,12 +471,30 @@ public static class DecisionEndpoints
         {
             var row = await db.Row("""
                 select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.definition, d.updated_at, w.securable_id as workspace_securable
-                from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id
+                from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id and d.deleted_at is null
                 """, new { id }, ct) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             var ws = row["workspaceSecurable"]?.GetValue<Guid>();
             var perms = ws is { } s ? await access.Effective(who, s, ct) : Perm.None;
             if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.DesignProcess)) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             row["canEdit"] = perms.Has(Perm.DesignProcess);
+            // the process versions that decide with the table and with which of its versions (pinned when each was
+            // published), trimmed like the process list
+            var usedBy = new JsonArray();
+            foreach (var u in await db.Query<(Guid ProcessId, string ProcessName, int ProcessVersion, int DecisionVersion, bool Current, Guid SecurableId)>("""
+                select p.id, p.name, v.version, pd.decision_version, coalesce(v.version = p.current_version, false), p.securable_id
+                from bpm.process_decisions pd join bpm.process_versions v on v.id = pd.version_id join bpm.processes p on p.id = v.process_id
+                where pd.decision_id = @id and p.deleted_at is null order by p.name, v.version
+                """, new { id }, ct))
+            {
+                var pp = await access.Effective(who, u.SecurableId, ct);
+                if (!pp.Has(Perm.BrowseStructure) && !pp.Has(Perm.DesignProcess)) continue;
+                usedBy.Add(new JsonObject
+                {
+                    ["processId"] = u.ProcessId, ["processName"] = u.ProcessName, ["processVersion"] = u.ProcessVersion,
+                    ["decisionVersion"] = u.DecisionVersion, ["current"] = u.Current,
+                });
+            }
+            row["usedBy"] = usedBy;
             return Results.Ok(row);
         });
 
@@ -493,11 +513,9 @@ public static class DecisionEndpoints
         g.MapPut("/{id:guid}", async (Guid id, DecisionInput input, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
             Results.Ok(new { version = await defs.UpdateDecision(who, id, input, ct) }));
 
+        // keptFor: the older process versions the table is kept for (they go on deciding with it)
         g.MapDelete("/{id:guid}", async (Guid id, UserContext who, ProcessDefinitions defs, CancellationToken ct) =>
-        {
-            await defs.DeleteDecision(who, id, ct);
-            return Results.Ok(new { ok = true });
-        });
+            Results.Ok(new { ok = true, keptFor = (await defs.DeleteDecision(who, id, ct)).KeptFor }));
 
         // evaluate a table (unsaved from the editor, or a saved one) with sample inputs
         g.MapPost("/test", (DecisionTestRequest input, ProcessDefinitions defs, ExpressionEngine expressions) =>
@@ -506,16 +524,18 @@ public static class DecisionEndpoints
         g.MapPost("/{id:guid}/test", async (Guid id, DecisionTestRequest input, UserContext who, Db db, AccessService access, ProcessDefinitions defs, ExpressionEngine expressions, CancellationToken ct) =>
         {
             await Readable(id, who, db, access, ct);
-            var json = await db.Scalar<string?>("select definition::text from bpm.decisions where id = @id", new { id }, ct) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
+            var json = await db.Scalar<string?>("select definition::text from bpm.decisions where id = @id and deleted_at is null", new { id }, ct)
+                ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             return Results.Ok(Test(JsonNode.Parse(json)!, input.Inputs, defs, expressions));
         });
     }
 
-    /// <summary>A saved table is readable with browse or design rights on its workspace (otherwise it does not exist for the caller).</summary>
+    /// <summary>A saved table is readable with browse or design rights on its workspace (otherwise it does not exist for the
+    /// caller); a deleted one exists for nobody (it is kept only for the process versions that decide with it).</summary>
     private static async Task Readable(Guid id, UserContext who, Db db, AccessService access, CancellationToken ct)
     {
         var ws = await db.Scalar<Guid?>("""
-            select w.securable_id from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id
+            select w.securable_id from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id and d.deleted_at is null
             """, new { id }, ct);
         var perms = ws is { } s ? await access.Effective(who, s, ct) : Perm.None;
         if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.DesignProcess)) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");

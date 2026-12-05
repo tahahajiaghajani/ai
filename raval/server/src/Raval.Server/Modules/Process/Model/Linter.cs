@@ -437,10 +437,9 @@ public static class Linter
                         issues.Add(LintIssue.Error("unknown_secret", $"مقدار محرمانهٔ «{secret}» در اتصال «{cname}» تعریف نشده است («{n.DisplayName}»).", n.Id));
                 }
             }
-            var decision = n.Type == NodeTypes.BusinessRuleTask ? n.Str("decisionKey")
-                : n.Obj("connector") is { } dc && dc["type"]?.GetValue<string>() == "dmn" ? dc["decisionKey"]?.GetValue<string>() : null;
-            if (!string.IsNullOrWhiteSpace(decision) && !await refs.DecisionExists(decision, ct))
-                issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم «{decision}» در «{n.DisplayName}» پیدا نشد.", n.Id));
+            // a model's table keys are those of its own workspace (the checker of a process knows it)
+            if (Dmn.DecisionPins.KeyOf(n) is { } decision && !await refs.DecisionExists(decision, ct))
+                issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم «{decision}» («{n.DisplayName}») در فضای کاری این فرایند پیدا نشد.", n.Id));
             if (n.Type == NodeTypes.CallActivity && !string.IsNullOrWhiteSpace(n.CalledElement))
             {
                 var versions = await refs.ProcessVersions(n.CalledElement, ct);

@@ -1,14 +1,16 @@
 // «جدول‌های تصمیم» (DMN): list, editor (hit policy, inputs, outputs, rules), tester and the authority-matrix template.
+// A table's key belongs to its workspace; each published process version decides with the table version it was published
+// with, so the editor lists those versions and deleting keeps a table older process versions still decide with.
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, App, Button, Card, Col, Dropdown, Empty, Form, Input, Modal, Radio, Result, Row, Select, Space, Spin, Table, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, App, Button, Card, Col, Dropdown, Empty, Form, Input, List, Modal, Radio, Result, Row, Select, Space, Spin, Table, Tag, Tooltip, Typography, message } from "antd";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, ExperimentOutlined, MoreOutlined, PlusOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
-import type { DecisionDefinition } from "./api";
+import type { DecisionDefinition, DecisionUse } from "./api";
 import { DateText, TextPrompt, useUnsavedChanges } from "./shared";
 
 interface DecisionSummary { id: string; workspaceId?: string; key: string; name: string; description?: string; version: number; updatedAt: string; canEdit: boolean }
@@ -109,7 +111,7 @@ function CreateDecision({ open, workspaces, fixed, onClose }: { open: boolean; w
           </Form.Item>
         )}
         <Form.Item name="name" label="نام" rules={[{ required: true, message: "نام لازم است" }]}><Input /></Form.Item>
-        <Form.Item name="key" label="کلید لاتین (در فرایند به آن ارجاع می‌شود)" rules={[{ required: true, pattern: /^[a-z][a-z0-9_-]{1,60}$/, message: "حروف کوچک لاتین، عدد، - و _" }]}>
+        <Form.Item name="key" label="کلید لاتین (فرایندهای همین فضای کاری با آن به جدول ارجاع می‌دهند)" rules={[{ required: true, pattern: /^[a-z][a-z0-9_-]{1,60}$/, message: "حروف کوچک لاتین، عدد، - و _" }]}>
           <Input className="ltr" />
         </Form.Item>
         <Form.Item name="description" label="توضیح"><Input.TextArea rows={2} /></Form.Item>
@@ -152,6 +154,7 @@ export function DecisionEditor() {
   if (q.isLoading || (q.data && !def)) return <div className="page"><Spin /></div>;
   if (q.error || !q.data || !def) return <div className="page"><Result status="404" title="جدول تصمیم پیدا نشد" subTitle={errorMessage(q.error)} /></div>;
   const canEdit: boolean = q.data.canEdit;
+  const usedBy: DecisionUse[] = q.data.usedBy ?? [];
   const change = (next: DecisionDefinition) => { setDef(next); setDirty(true); setMatched([]); };
   const setRule = (i: number, patch: Partial<DecisionDefinition["rules"][number]>) => change({ ...def, rules: def.rules.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
   const setCell = (i: number, side: "inputs" | "outputs", col: number, v: string) => {
@@ -176,7 +179,10 @@ export function DecisionEditor() {
       setProblems([]);
       setDirty(false);
       setSaveOpen(false);
-      message.success(`نسخهٔ ${faNum(r.version)} ذخیره شد.`);
+      // published process versions keep the table version they were published with
+      message.success(usedBy.length > 0
+        ? `نسخهٔ ${faNum(r.version)} ذخیره شد؛ فرایندهای منتشرشده تا انتشار دوباره با نسخه‌ای که با آن منتشر شده‌اند تصمیم می‌گیرند.`
+        : `نسخهٔ ${faNum(r.version)} ذخیره شد.`);
       qc.invalidateQueries({ queryKey: ["decision", id] });
       qc.invalidateQueries({ queryKey: ["decisions"] });
     } catch (e) {
@@ -191,8 +197,16 @@ export function DecisionEditor() {
   const remove = () => modal.confirm({
     title: "این جدول حذف شود؟", okText: "حذف", cancelText: "انصراف", okButtonProps: { danger: true },
     onOk: async () => {
-      try { await api.del(`/decisions/${id}`); qc.invalidateQueries({ queryKey: ["decisions"] }); unsaved.allowLeave(); nav("/decisions"); }
-      catch (e) { message.error(errorMessage(e)); }
+      try {
+        const r = await api.del<{ ok: boolean; keptFor: number }>(`/decisions/${id}`);
+        message.success(r.keptFor > 0
+          ? `جدول حذف شد؛ برای ${faNum(r.keptFor)} نسخهٔ پیشین فرایندها که با آن تصمیم می‌گیرند نگه داشته شد.`
+          : "جدول حذف شد.");
+        qc.invalidateQueries({ queryKey: ["decisions"] });
+        qc.invalidateQueries({ queryKey: ["process-reference"] });
+        unsaved.allowLeave();
+        nav("/decisions");
+      } catch (e) { message.error(errorMessage(e)); }
     },
   });
 
@@ -301,6 +315,21 @@ export function DecisionEditor() {
           شرط ورودی: <span className="ltr">-</span> (هر مقدار)، <span className="ltr">{"< 1000"}</span>، <span className="ltr">[1..5]</span>، <span className="ltr">]500..1000]</span>، <span className="ltr">"الف","ب"</span>، <span className="ltr">not("x")</span> یا عبارت. خروجی: مقدار ثابت (<span className="ltr">"متن"</span>، عدد، <span className="ltr">true</span>) یا عبارت.
         </Typography.Paragraph>
       </Card>
+      {usedBy.length > 0 && (
+        <Card size="small" title="فرایندهایی که با این جدول تصمیم می‌گیرند" style={{ marginTop: 12 }}>
+          <List size="small" dataSource={usedBy} rowKey={(u) => `${u.processId}-${u.processVersion}`}
+            renderItem={(u) => (
+              <List.Item>
+                <Space wrap size={6}>
+                  <a onClick={() => nav(`/processes/${u.processId}`)}>{u.processName}</a>
+                  <span>نسخهٔ {faNum(u.processVersion)} فرایند با نسخهٔ {faNum(u.decisionVersion)} جدول</span>
+                  {u.current && <Tag color="green">نسخهٔ جاری فرایند</Tag>}
+                  {u.decisionVersion !== q.data.version && <Tag color="orange">نسخهٔ پیشین جدول</Tag>}
+                </Space>
+              </List.Item>
+            )} />
+        </Card>
+      )}
       <DecisionTester open={testOpen} def={def} onClose={() => setTestOpen(false)} onMatched={setMatched} />
       <TextPrompt open={saveOpen} title="ذخیرهٔ نسخهٔ تازه" label="شرح تغییر (اختیاری)" okText="ذخیره" onCancel={() => setSaveOpen(false)} onOk={save} />
     </div>

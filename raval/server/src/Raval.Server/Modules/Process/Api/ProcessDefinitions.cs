@@ -19,8 +19,9 @@ public sealed record DraftInput(string Xml);
 public sealed record PublishInput(string? Xml, string? Note);
 public sealed record DecisionInput(Guid? WorkspaceId, string Key, string Name, string? Description, JsonNode Definition, string? Note);
 
-/// <summary>Forms, decision tables and processes as the linter sees them.</summary>
-public sealed class DbReferenceChecker(Db db, IFormRecords? forms) : IReferenceChecker
+/// <summary>Forms, decision tables and processes as the linter sees them. Decision tables are those of the model's
+/// workspace (<paramref name="workspaceId"/>; null only where no process is involved, as for a generated draft).</summary>
+public sealed class DbReferenceChecker(Db db, IFormRecords? forms, Guid? workspaceId = null) : IReferenceChecker
 {
     public bool FormsAvailable => forms is not null;
 
@@ -32,7 +33,9 @@ public sealed class DbReferenceChecker(Db db, IFormRecords? forms) : IReferenceC
     }
 
     public async Task<bool> DecisionExists(string key, CancellationToken ct) =>
-        await db.Scalar<bool>("select exists(select 1 from bpm.decisions where key = @key)", new { key }, ct);
+        await db.Scalar<bool>("""
+            select exists(select 1 from bpm.decisions where key = @key and deleted_at is null and (@workspaceId::uuid is null or workspace_id = @workspaceId))
+            """, new { key, workspaceId }, ct);
 
     public async Task<int[]?> ProcessVersions(string key, CancellationToken ct)
     {
@@ -56,6 +59,9 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     ProcessEngine engine, Connectors.ConnectionStore connections, IServiceProvider services)
 {
     public IReferenceChecker References => new DbReferenceChecker(db, services.GetService<IFormRecords>());
+
+    /// <summary>The references of a model of this workspace (its decision tables are the workspace's).</summary>
+    public IReferenceChecker ReferencesIn(Guid workspaceId) => new DbReferenceChecker(db, services.GetService<IFormRecords>(), workspaceId);
 
     [GeneratedRegex("^[a-z][a-z0-9_-]{1,60}$")]
     private static partial Regex KeyPattern();
@@ -147,7 +153,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task<Linter.LintResult> SaveDraft(UserContext who, Guid id, string xml, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
-        var lint = await Linter.Run(xml, expressions, References, ct);
+        var lint = await Linter.Run(xml, expressions, ReferencesIn(p.WorkspaceId), ct);
         if (lint.Model is null && lint.Issues.Any(i => i.Code is "xml" or "not_bpmn" or "empty"))
             throw new ApiException(422, "bpmn_invalid", lint.Issues[0].Message);
         RefuseInlineSecrets(lint);
@@ -167,7 +173,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task<Linter.LintResult> Lint(UserContext who, Guid id, string? xml, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
-        return await Linter.Run(xml ?? p.DraftXml, expressions, References, ct);
+        return await Linter.Run(xml ?? p.DraftXml, expressions, ReferencesIn(p.WorkspaceId), ct);
     }
 
     public sealed record PublishResult(int Version, IReadOnlyList<LintIssue> Warnings);
@@ -176,7 +182,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
         var xml = input.Xml ?? p.DraftXml;
-        var lint = await Linter.Run(xml, expressions, References, ct);
+        var lint = await Linter.Run(xml, expressions, ReferencesIn(p.WorkspaceId), ct);
         RefuseInlineSecrets(lint);
         if (!lint.CanPublish)
             throw new ApiException(422, "lint", "فرایند خطا دارد و منتشر نمی‌شود.") { Extra = new { issues = lint.Issues } };
@@ -192,14 +198,19 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
             await c.ExecuteAsync(tx.Cmd("""
                 insert into bpm.process_versions (id, process_id, version, bpmn_xml, model, published_by, note) values (@versionId, @id, @version, @xml, @model, @by, @note)
                 """, new { versionId, id, version, xml, model = new Jsonb(model.ToJson()), by = who.Id, note = input.Note }, ct));
+            // the decision tables of the version, each at its version now: what the version's cases decide with
+            var pins = await DecisionPins.Write(c, tx, versionId, p.WorkspaceId, model, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update bpm.processes set status = 'published', current_version = @version, draft_xml = @xml, updated_at = now() where id = @id
                 """, new { id, version, xml }, ct));
             p.CurrentVersion = version;
             p.Status = "published";
             await engine.ScheduleTimerStarts(tx, p, versionId, model, ct);
-            await audit.Write(who, "process.published", "process", id.ToString(),
-                new { version, note = input.Note, warnings = lint.Issues.Count, connections = Connectors.ConnectionStore.ConnectionNames(model) }, p.WorkspaceId, tx, ct);
+            await audit.Write(who, "process.published", "process", id.ToString(), new
+            {
+                version, note = input.Note, warnings = lint.Issues.Count, connections = Connectors.ConnectionStore.ConnectionNames(model),
+                decisions = pins.Select(x => new { key = x.Key, id = x.DecisionId, version = x.Version }),
+            }, p.WorkspaceId, tx, ct);
         }, ct);
         return new PublishResult(version, lint.Issues);
     }
@@ -228,7 +239,9 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["کلید باید با حرف کوچک لاتین شروع شود و فقط حرف، عدد، - و _ داشته باشد."] });
         if (string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = ["نام لازم است."] });
         if (ValidateDecision(input.Definition) is { Count: > 0 } errs) throw ApiException.Validation(new Dictionary<string, string[]> { ["definition"] = [.. errs] });
-        if (await db.Scalar<bool>("select exists(select 1 from bpm.decisions where key = @Key)", input, ct)) throw ApiException.Conflict("جدول تصمیمی با این کلید وجود دارد.", "duplicate");
+        // keys are the workspace's own: the same key in another workspace is another table
+        if (await db.Scalar<bool>("select exists(select 1 from bpm.decisions where workspace_id = @wsId and key = @Key and deleted_at is null)", new { wsId, input.Key }, ct))
+            throw ApiException.Conflict("جدول تصمیمی با این کلید در این فضای کاری وجود دارد.", "duplicate");
         var id = Guid.CreateVersion7();
         var def = DecisionDefinition.From(input.Definition).ToJson();
         await db.Tx(async (c, tx) =>
@@ -243,9 +256,11 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         return id;
     }
 
+    /// <summary>Saves a new version of a table. Process versions published before decide with the version they were
+    /// published with (<see cref="DecisionPins"/>): the new one reaches the versions published from now on.</summary>
     public async Task<int> UpdateDecision(UserContext who, Guid id, DecisionInput input, CancellationToken ct)
     {
-        var row = await db.One<(Guid Id, Guid? WorkspaceId)>("select id, workspace_id from bpm.decisions where id = @id", new { id }, ct);
+        var row = await db.One<(Guid Id, Guid? WorkspaceId)>("select id, workspace_id from bpm.decisions where id = @id and deleted_at is null", new { id }, ct);
         if (row.Id == Guid.Empty) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
         var (_, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
         await access.Demand(who, wsSecurable, Perm.DesignProcess, ct);
@@ -255,9 +270,10 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
-            version = await c.ExecuteScalarAsync<int>(tx.Cmd("""
-                update bpm.decisions set name = @Name, description = @Description, definition = @def, version = version + 1, updated_at = now() where id = @id returning version
-                """, new { id, Name = input.Name.Trim(), input.Description, def = new Jsonb(def) }, ct));
+            version = await c.ExecuteScalarAsync<int?>(tx.Cmd("""
+                update bpm.decisions set name = @Name, description = @Description, definition = @def, version = version + 1, updated_at = now()
+                where id = @id and deleted_at is null returning version
+                """, new { id, Name = input.Name.Trim(), input.Description, def = new Jsonb(def) }, ct)) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             await c.ExecuteAsync(tx.Cmd("insert into bpm.decision_versions (decision_id, version, definition, saved_by, note) values (@id, @version, @def, @by, @note)",
                 new { id, version, def = new Jsonb(def), by = who.Id, note = input.Note }, ct));
             await audit.Write(who, "decision.updated", "decision", id.ToString(), new { version, input.Note }, row.WorkspaceId, tx, ct);
@@ -265,21 +281,38 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         return version;
     }
 
-    public async Task DeleteDecision(UserContext who, Guid id, CancellationToken ct)
+    public sealed record DecisionDeleted(int KeptFor);
+
+    /// <summary>
+    /// Deletes a table. Refused while the current version of a process decides with it (publish a version without it
+    /// first). Otherwise the table leaves the lists, the pickers and new models (its key is free again) but stays,
+    /// soft-deleted, with its versions for the older process versions that decide with them: their running cases go on
+    /// deciding as they did. <see cref="DecisionDeleted.KeptFor"/> counts those process versions.
+    /// </summary>
+    public async Task<DecisionDeleted> DeleteDecision(UserContext who, Guid id, CancellationToken ct)
     {
-        var row = await db.One<(Guid Id, Guid? WorkspaceId, string Key)>("select id, workspace_id, key from bpm.decisions where id = @id", new { id }, ct);
+        var row = await db.One<(Guid Id, Guid? WorkspaceId, string Key)>("select id, workspace_id, key from bpm.decisions where id = @id and deleted_at is null", new { id }, ct);
         if (row.Id == Guid.Empty) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
         var (_, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
         await access.Demand(who, wsSecurable, Perm.DesignProcess, ct);
-        var used = await db.Query<string>("""
-            select p.name from bpm.processes p join bpm.process_versions v on v.process_id = p.id and v.version = p.current_version
-            where p.deleted_at is null and jsonb_path_exists(v.model, '$.nodes.*.config ? (@.decisionKey == $k || @.connector.decisionKey == $k)', jsonb_build_object('k', @key::text))
-            """, new { key = row.Key }, ct);
-        if (used.Any()) throw ApiException.Conflict($"این جدول در فرایند «{string.Join("، ", used)}» به کار رفته است.", "in_use");
+        var kept = 0;
         await db.Tx(async (c, tx) =>
         {
-            await c.ExecuteAsync(tx.Cmd("delete from bpm.decisions where id = @id", new { id }, ct));
-            await audit.Write(who, "decision.deleted", "decision", id.ToString(), new { row.Key }, row.WorkspaceId, tx, ct);
+            // locked first: a version being published with the table finishes (and is counted) before the check
+            if (await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select id from bpm.decisions where id = @id and deleted_at is null for update", new { id }, ct)) is null)
+                throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
+            var live = (await c.QueryAsync<string>(tx.Cmd("""
+                select distinct p.name from bpm.process_decisions pd
+                join bpm.process_versions v on v.id = pd.version_id
+                join bpm.processes p on p.id = v.process_id and p.current_version = v.version
+                where pd.decision_id = @id and p.deleted_at is null order by p.name
+                """, new { id }, ct))).ToList();
+            if (live.Count > 0)
+                throw ApiException.Conflict($"نسخهٔ جاری فرایند «{string.Join("، ", live)}» با این جدول تصمیم می‌گیرد؛ نخست نسخه‌ای بی این جدول منتشر کنید.", "in_use");
+            kept = await c.ExecuteScalarAsync<int>(tx.Cmd("select count(distinct version_id)::int from bpm.process_decisions where decision_id = @id", new { id }, ct));
+            await c.ExecuteAsync(tx.Cmd("update bpm.decisions set deleted_at = now(), updated_at = now() where id = @id", new { id }, ct));
+            await audit.Write(who, "decision.deleted", "decision", id.ToString(), new { key = row.Key, keptFor = kept }, row.WorkspaceId, tx, ct);
         }, ct);
+        return new DecisionDeleted(kept);
     }
 }

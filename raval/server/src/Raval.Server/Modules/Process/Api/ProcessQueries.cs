@@ -394,7 +394,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     {
         var activities = await db.Rows($"""
             select 'activity' as type, a.id::text as key, a.node_id, a.node_type, a.node_name, a.started_at as at, a.ended_at, a.outcome, a.task_id,
-                   {OutcomeLabelSql("t", "a.outcome")} as outcome_label, u.display_name as actor_name, ob.display_name as on_behalf_of_name
+                   {OutcomeLabelSql("t", "a.outcome")} as outcome_label, u.display_name as actor_name, ob.display_name as on_behalf_of_name,
+                   a.data -> 'decision' as decision
             from bpm.activity_log a
             left join iam.users u on u.id = a.actor_id
             left join bpm.tasks t on t.id = a.task_id
