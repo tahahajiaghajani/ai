@@ -89,6 +89,29 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
 
     private async Task<int> Version(Guid record) => await app.Database.Db.Scalar<int>("select version from forms.records where id = @record", new { record });
 
+    /// <summary>The watchers' debounced notifications as forms.watch.digest sends them, once everything is quiet.</summary>
+    private Task<DigestResult> Digest() =>
+        app.WithScope(sp => sp.GetRequiredService<Collaboration>().SendDue(sp.GetRequiredService<Notifier>(), DateTime.UtcNow.AddHours(1)));
+
+    private async Task<List<(string Title, string? Body)>> WatchNotes(Guid user, Guid form) => (await app.Database.Db.Query<(string, string?)>(
+        "select title, body from core.notifications where user_id = @user and kind = 'forms.watch' and data->>'formId' = @form order by created_at, id",
+        new { user, form = form.ToString() })).ToList();
+
+    private async Task<List<(string Title, string Body)>> BulkNotes(Guid user, Guid bulk) => (await app.Database.Db.Query<(string, string)>(
+        "select title, body from core.notifications where user_id = @user and kind = 'forms.bulk' and link like @link order by created_at, id",
+        new { user, link = $"%bulk={bulk}" })).ToList();
+
+    private Task<long> Audited(string action, Guid bulk) =>
+        app.Count("select count(*) from core.audit_log where action = @action and details->>'bulk' = @bulk", new { action, bulk = bulk.ToString() });
+
+    /// <summary><paramref name="first"/> chosen first, then records that do not exist (each fails at once): more than a run's batch.</summary>
+    private static List<object> FirstThenMissing(Guid first, int missing = BulkOps.Batch + 10)
+    {
+        var list = new List<object> { new { id = first, version = 1 } };
+        list.AddRange(Enumerable.Range(0, missing).Select(_ => (object)new { id = Guid.NewGuid() }));
+        return list;
+    }
+
     /// <summary>A person with <paramref name="level"/> on the form only (row filter optional).</summary>
     private async Task<(Guid Id, HttpClient Client)> Person(string username, Guid form, AutomationWorld w, Guid level, string? rowFilter = null)
     {
@@ -385,6 +408,37 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         var after = await Summary(w.Clerk, form, second);
         Assert.Equal("cancelled", Str(after["status"]));
         Assert.Equal(0, Int(after["succeeded"]));
+    }
+
+    // ------------------------------------------------------------------------------------------ operations that stop
+
+    [DbFact]
+    public async Task WhenThePersonIsDisabledMidwayTheWatchersOfTheChangedRecordsAreStillTold()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkgone");
+        var (leaverId, leaver) = await Person("b_leaver", form, w, BuiltinLevels.ContributeLevel.Id);
+        var r1 = await Rec(leaver, form, new { customer = "یکم", amount = 100, branch = "A" });
+        (await w.Manager.PostAsync($"/api/forms/{form}/records/{r1.Id}/watch", null)).EnsureSuccessStatusCode();
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = @id", new { id = r1.Id });
+        var bulk = Id(await Start(leaver, form, new { action = "set", records = FirstThenMissing(r1.Id), set = Set(("note", "گروهی")) }));
+        Assert.Equal(1, await RunBulk(runs: 1));
+        Assert.Equal("گروهی", Str((await Data(r1.Id))["note"]));                         // r1 changed in the first run
+
+        // the directory's sync (or an administrator) disables the person: the job stops before its next record
+        await app.Database.Db.Exec("update iam.users set status = 'disabled' where id = @leaverId", new { leaverId });
+        await RunBulk();
+        var op = await app.Database.Db.One<(string Status, string Error)>("select status, error from forms.bulk_ops where id = @bulk", new { bulk });
+        Assert.Equal(("failed", BulkOps.PersonGone), op);
+        Assert.Equal(1, await Audited("records.bulk_failed", bulk));
+        // the change made before it stopped was theirs: the watcher of r1 hears of it (by their name), once
+        await Digest();
+        var note = Assert.Single(await WatchNotes(w.ManagerId, form));
+        Assert.Contains("«یادداشت»", note.Body);
+        Assert.Contains("کاربر b_leaver", note.Body);
+        Assert.Contains(r1.Number!, note.Body);
+        // an account that is no longer active is not told how it ended
+        Assert.Empty(await BulkNotes(leaverId, bulk));
     }
 
     // ------------------------------------------------------------------------------------------ automation and watchers

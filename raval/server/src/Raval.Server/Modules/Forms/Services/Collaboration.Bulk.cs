@@ -8,8 +8,9 @@ using Raval.Modules.Forms.Model;
 
 namespace Raval.Modules.Forms.Services;
 
-/// <summary>What a bulk change did, as its watchers are told of it: the action, the keys it set (set) and the comment's text.</summary>
-public sealed record BulkChange(Guid BulkId, string Action, IReadOnlyList<string> Keys, string? Comment);
+/// <summary>What a bulk change did, as its watchers are told of it: the action, the keys it set (set), the comment's text and
+/// the person who made it (who started the operation, whoever ended it).</summary>
+public sealed record BulkChange(Guid BulkId, string Action, IReadOnlyList<string> Keys, string? Comment, Guid ActorId, string ActorName);
 
 /// <summary>
 /// Watchers and bulk changes (<see cref="BulkOps"/>, docs/spec/WORK.md §E): instead of one notification per record and
@@ -65,8 +66,8 @@ public sealed partial class Collaboration
     /// <paramref name="told"/> (the records whose change they are to hear of), about the records they can read now (the
     /// predicate of every list: ViewItems, DeleteItems for records now in the recycle bin). Returns how many were sent.
     /// </summary>
-    public async Task<int> BulkNotices(NpgsqlTransaction tx, UserContext actor, FormRow form, BulkChange change,
-        IReadOnlyList<(Guid UserId, Guid[] Records)> told, Notifier notifier, CancellationToken ct)
+    public async Task<int> BulkNotices(NpgsqlTransaction tx, FormRow form, BulkChange change, IReadOnlyList<(Guid UserId, Guid[] Records)> told,
+        Notifier notifier, CancellationToken ct)
     {
         if (told.Count == 0) return 0;
         var c = tx.Connection!;
@@ -78,7 +79,7 @@ public sealed partial class Collaboration
         var sent = 0;
         foreach (var (userId, recordIds) in told)
         {
-            if (userId == actor.User?.Id || !people.TryGetValue(userId, out var name)) continue;
+            if (userId == change.ActorId || !people.TryGetValue(userId, out var name)) continue;
             var reader = Reader(userId, name);
             if (!(await forms.Perms(reader, form, ct)).Has(Perm.BrowseStructure)) continue;
             var args = new DynamicParameters();
@@ -93,7 +94,7 @@ public sealed partial class Collaboration
             var order = recordIds.Select((id, i) => (id, i)).ToDictionary(x => x.id, x => x.i);
             rows = rows.OrderBy(r => order.GetValueOrDefault(r.Id)).ToList();
             if (rows.Count == 0) continue;
-            if (await BulkNotice(reader, form, current, change, actor, rows, ct) is not { } n) continue;
+            if (await BulkNotice(reader, form, current, change, rows, ct) is not { } n) continue;
             await notifier.Add(tx, new NotificationInput(userId, "forms.watch", n.Title, n.Body, n.Link,
                 new { formId = form.Id, bulkId = change.BulkId, records = rows.Count }), ct);
             sent++;
@@ -103,8 +104,8 @@ public sealed partial class Collaboration
 
     /// <summary>One watcher's notification of a bulk change to <paramref name="rows"/> (records they can read); null when
     /// nothing in it is theirs to know.</summary>
-    private async Task<Composed?> BulkNotice(UserContext reader, FormRow form, ParsedSchema current, BulkChange change, UserContext actor,
-        List<RecordRow> rows, CancellationToken ct)
+    private async Task<Composed?> BulkNotice(UserContext reader, FormRow form, ParsedSchema current, BulkChange change, List<RecordRow> rows,
+        CancellationToken ct)
     {
         var me = reader.User!.Id;
         // who made the change: to those who may read the history of every record named (ViewVersions, or owning it)
@@ -117,7 +118,7 @@ public sealed partial class Collaboration
             if (!perms.TryGetValue(key, out var p)) perms[key] = p = await security.RecordPerms(reader, form, row.SecurableId, ct);
             if (!p.Has(Perm.ViewVersions)) { history = false; break; }
         }
-        var actorName = actor.DisplayName;
+        var actorName = change.ActorName;
         string? line;
         switch (change.Action)
         {
