@@ -14,8 +14,11 @@ namespace Raval.Core.Jobs;
 /// <para>
 /// A claim costs the same whatever the backlog: the owners are found by a skip scan of <c>jobs_fair_idx</c> (lane,
 /// priority, owner, run_at; migration 0021), one index probe per owner, and at most as many owners and jobs per owner
-/// are read as the claim has workers to fill. The turns are kept by each server for itself; two servers serving one
-/// lane each go round, so an owner may get a turn on each.
+/// are read as the claim has workers to fill. Work that waits for later (a retry's back-off, a deferral, a timer) is
+/// passed over at the same cost: each probe reads an owner's oldest queued job, due or not, so an owner — or a priority
+/// — whose jobs all wait is one probe, never a read of those jobs (a condition on <c>run_at</c> in the skip scan itself
+/// would be checked job by job through all of them). The turns are kept by each server for itself; two servers serving
+/// one lane each go round, so an owner may get a turn on each.
 /// </para>
 /// </summary>
 internal sealed class FairClaim
@@ -46,58 +49,64 @@ internal sealed class FairClaim
         public DateTime RunStartedAt { get; set; }
     }
 
-    /// <summary>The priorities with due jobs in the lane, highest first: one index probe each, never a scan of the backlog
-    /// (bulk work below 0 is not even looked at unless <paramref name="bulk"/>).</summary>
+    /// <summary>The priorities with due jobs in the lane, highest first: the priorities with queued jobs one index probe
+    /// each (<c>jobs_due_idx</c>), and whether one has a due job one more — never a scan of the backlog, also when all of a
+    /// priority's jobs wait for later (bulk work below 0 is not even looked at unless <paramref name="bulk"/>).</summary>
     internal const string ClassesSql = """
         with recursive c (p) as (
           (select priority from core.jobs
-            where lane = @lane and status = 'queued' and run_at <= now() and priority >= @floor
+            where lane = @lane and status = 'queued' and priority >= @floor
             order by priority desc limit 1)
           union all
           select (select priority from core.jobs
-                   where lane = @lane and status = 'queued' and run_at <= now() and priority >= @floor and priority < c.p
+                   where lane = @lane and status = 'queued' and priority >= @floor and priority < c.p
                    order by priority desc limit 1)
           from c where c.p is not null
         )
-        select p from c where p is not null
+        select p from c
+        where p is not null
+          and exists (select 1 from core.jobs where lane = @lane and status = 'queued' and priority = c.p and run_at <= now())
+        order by p desc
         """;
 
     /// <summary>
-    /// Claims up to @n due jobs of one priority: the owners after @cursor (up to @n of them, one index probe each), then
-    /// from the first owner round to @cursor; each of their oldest @n jobs; picked by round, then by turn.
+    /// Claims up to @n due jobs of one priority: the owners after @cursor until @n of them have due jobs, then from the
+    /// first owner round to @cursor (one index probe per owner: its oldest queued job, which says whether it has a due
+    /// one); each of their oldest @n due jobs; picked by round, then by turn.
     /// </summary>
     internal const string ClassSql = $$"""
         with recursive
-        after (k, depth) as (
-          (select f.k, 1 from (
-             select {{OwnerKey}} as k from core.jobs
-              where lane = @lane and status = 'queued' and priority = @priority and run_at <= now() and {{OwnerKey}} > @cursor
-              order by {{OwnerKey}} limit 1) f)
+        after (k, due, depth) as (
+          (select f.k, f.run_at <= now(), (f.run_at <= now())::int from (
+             select {{OwnerKey}} as k, run_at from core.jobs
+              where lane = @lane and status = 'queued' and priority = @priority and {{OwnerKey}} > @cursor
+              order by {{OwnerKey}}, run_at limit 1) f)
           union all
-          select x.k, a.depth + 1 from after a cross join lateral (
-             select {{OwnerKey}} as k from core.jobs
-              where lane = @lane and status = 'queued' and priority = @priority and run_at <= now() and {{OwnerKey}} > a.k
-              order by {{OwnerKey}} limit 1) x
+          select x.k, x.run_at <= now(), a.depth + (x.run_at <= now())::int from after a cross join lateral (
+             select {{OwnerKey}} as k, run_at from core.jobs
+              where lane = @lane and status = 'queued' and priority = @priority and {{OwnerKey}} > a.k
+              order by {{OwnerKey}}, run_at limit 1) x
           where a.depth < @n
         ),
-        upto (k, depth) as (
-          (select f.k, 1 from (
-             select {{OwnerKey}} as k from core.jobs
-              where lane = @lane and status = 'queued' and priority = @priority and run_at <= now() and {{OwnerKey}} <= @cursor
-              order by {{OwnerKey}} limit 1) f
-            where (select count(*) from after) < @n)
+        upto (k, due, depth) as (
+          (select f.k, f.run_at <= now(), (f.run_at <= now())::int from (
+             select {{OwnerKey}} as k, run_at from core.jobs
+              where lane = @lane and status = 'queued' and priority = @priority and {{OwnerKey}} <= @cursor
+              order by {{OwnerKey}}, run_at limit 1) f
+            where (select count(*) from after where due) < @n)
           union all
-          select x.k, u.depth + 1 from upto u cross join lateral (
-             select {{OwnerKey}} as k from core.jobs
-              where lane = @lane and status = 'queued' and priority = @priority and run_at <= now()
+          select x.k, x.run_at <= now(), u.depth + (x.run_at <= now())::int from upto u cross join lateral (
+             select {{OwnerKey}} as k, run_at from core.jobs
+              where lane = @lane and status = 'queued' and priority = @priority
                 and {{OwnerKey}} > u.k and {{OwnerKey}} <= @cursor
-              order by {{OwnerKey}} limit 1) x
+              order by {{OwnerKey}}, run_at limit 1) x
           where u.depth < @n
         ),
+        -- an owner's depth counts the owners with due jobs up to it: theirs are the turns
         owners (k, turn) as (
-          select k, depth from after
+          select k, depth from after where due
           union all
-          select k, depth + @n from upto
+          select k, depth + @n from upto where due
         ),
         cand as (
           select x.id, o.turn, x.round from owners o cross join lateral (

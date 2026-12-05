@@ -155,13 +155,50 @@ public class FairClaimTests(TestDb db, ITestOutputHelper output) : IClassFixture
         Assert.True(many < few * 3 + 50, $"a claim read {many} pages with 100 000 jobs queued and {few} with 200");
     }
 
+    /// <summary>
+    /// Work that waits for later (a retry's back-off, a deferral, a timer) is not due and costs a claim nothing to pass:
+    /// an owner whose hundred thousand jobs all wait for an hour is one index probe for the claim that passes their turn,
+    /// not a read of the hundred thousand, and so is a priority whose jobs all wait for the priorities below it — on every
+    /// claim of the lane, and every worker claims as often as it is free. Another lane's backlog, all due, is there too:
+    /// the planner then expects most queued jobs to be due, as a busy server's statistics say.
+    /// </summary>
+    [DbFact]
+    public async Task WorkThatWaitsForLaterCostsAClaimOneProbe()
+    {
+        await Add(NewLane(), B, 100_000, secondsAgo: 30);
+        var lane = NewLane();
+        // the first owner in the order of turns: every claim that starts from the beginning passes it
+        var waiting = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        await Add(lane, waiting, 100_000, secondsAgo: -3600);
+        // timers of the system an hour away, of a priority above everyone's work
+        await Add(lane, null, 100_000, priority: 10, secondsAgo: -3600);
+        for (var i = 0; i < 50; i++) await Add(lane, Guid.NewGuid(), 2, secondsAgo: 5);
+        await db.Db.Exec("analyze core.jobs");
+
+        var classes = await PagesOf(FairClaim.ClassesSql, new { lane, floor = 0 });
+        var claim = await Pages(lane, 4);
+        output.WriteLine($"pages read with 200 000 jobs waiting for later: {classes} finding the priorities with due work, {claim} by a claim of 4");
+        Assert.True(classes < 50, $"finding the priorities with due work read {classes} pages");
+        Assert.True(claim < 400, $"a claim read {claim} pages");
+
+        var fair = new FairClaim();
+        var four = await Claim(fair, lane, 4);
+        Assert.Equal(4, four.Select(Owner).Distinct().Count());
+        Assert.All(four, j => Assert.True(j.Priority == 0 && j.OwnerId != waiting));
+        Assert.Equal(96, (await Claim(fair, lane, 200)).Count);
+        Assert.Empty(await Claim(fair, lane, 4));
+    }
+
     /// <summary>The pages (shared buffers) the claim statement of priority 0 reads, run and rolled back.</summary>
-    private async Task<long> Pages(string lane, int n)
+    private Task<long> Pages(string lane, int n) =>
+        PagesOf(FairClaim.ClassSql, new { lane, priority = 0, n, cursor = Guid.Empty, worker = "test:1", lease = Lease });
+
+    /// <summary>The pages (shared buffers) a statement reads, run and rolled back.</summary>
+    private async Task<long> PagesOf(string sql, object args)
     {
         await using var c = await db.Db.OpenAsync();
         await using var tx = await c.BeginTransactionAsync();
-        var plan = await c.ExecuteScalarAsync<string>(new CommandDefinition("explain (analyze, buffers, format json) " + FairClaim.ClassSql,
-            new { lane, priority = 0, n, cursor = Guid.Empty, worker = "test:1", lease = Lease }, tx));
+        var plan = await c.ExecuteScalarAsync<string>(new CommandDefinition("explain (analyze, buffers, format json) " + sql, args, tx));
         await tx.RollbackAsync();
         var top = JsonNode.Parse(plan!)![0]!["Plan"]!;
         return top["Shared Hit Blocks"]!.GetValue<long>() + top["Shared Read Blocks"]!.GetValue<long>();
