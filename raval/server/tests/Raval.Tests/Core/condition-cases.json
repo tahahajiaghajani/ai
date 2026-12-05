@@ -4,7 +4,9 @@
     "server/tests/Raval.Tests/Core/ConditionTests.cs runs every case in memory (automation's runs: FormsBridge) and in SQL (schedules and lists: RecordSecurity),",
     "and the cases that compare a row with contains/ncontains also over a process variable holding the same rows (ProcessEngine.InstanceField ↔ ProcessQueries.InstanceColumn);",
     "web/src/lib/conditions.test.ts runs them in the browser. Each must select exactly the records of 'matches'.",
-    "A row given as a text is its JSON text: numbers beyond a double reach the browser exactly that way."
+    "A row given as a text is its JSON text: numbers beyond a double reach the browser exactly that way.",
+    "The rules for one value cross the rules for arrays: an array equals and orders against no date (ISO or Jalali) and no number, a date in a row is the text it is,",
+    "and contains asks an array for the value as eq would without dates (a number holds text of that number)."
   ],
   "records": [
     { "items": [{ "title": "قلم", "price": 1 }, { "title": "دفتر", "price": 2.5 }], "tags": ["الف", "ب"] },
@@ -17,12 +19,14 @@
     { "items": [{}] },
     { "items": ["{\"title\":\"حساب\",\"price\":12345678901234567890123456789012}"] },
     { "items": ["{\"title\":\"حساب\",\"price\":1e400}"] },
-    { "items": [{ "title": "ي‌ك", "price": -0 }] }
+    { "items": [{ "title": "ي‌ك", "price": -0 }] },
+    { "items": [{ "title": "قلم", "due": "2025-09-23" }], "tags": ["2025-09-23"] },
+    { "tags": ["0123"] }
   ],
   "cases": [
     { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 1] },
     { "condition": { "field": "items", "op": "contains", "value": "{\"price\": 1, \"title\": \"قلم\"}" }, "matches": [0, 1] },
-    { "condition": { "field": "items", "op": "ncontains", "value": { "price": 1, "title": "قلم" } }, "matches": [2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ncontains", "value": { "price": 1, "title": "قلم" } }, "matches": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
     { "condition": { "field": "items", "op": "contains", "value": { "title": "دفتر", "price": 2.50 } }, "matches": [0] },
     { "condition": { "field": "items", "op": "contains", "value": { "title": "كيف", "price": 3 } }, "matches": [4] },
     { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": "1" } }, "matches": [3] },
@@ -33,24 +37,24 @@
     { "condition": { "field": "items", "op": "contains", "value": { "title": "ی ک", "price": 0 } }, "matches": [10] },
 
     { "condition": { "field": "items", "op": "eq", "value": { "title": "قلم", "price": 1 } }, "matches": [] },
-    { "condition": { "field": "items", "op": "ne", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ne", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
     { "condition": { "field": "items", "op": "in", "value": [{ "title": "قلم", "price": 1 }] }, "matches": [] },
-    { "condition": { "field": "items", "op": "nin", "value": [{ "title": "قلم", "price": 1 }] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "nin", "value": [{ "title": "قلم", "price": 1 }] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
     { "condition": { "field": "items", "op": "eq", "value": "{\"title\":\"قلم\",\"price\":1}" }, "matches": [] },
-    { "condition": { "field": "items", "op": "eq", "value": "" }, "matches": [5, 6] },
-    { "condition": { "field": "items", "op": "ne", "value": "" }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10] },
-    { "condition": { "field": "items", "op": "in", "value": ["", "قلم"] }, "matches": [5, 6] },
-    { "condition": { "field": "items", "op": "nin", "value": ["", "قلم"] }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "eq", "value": "" }, "matches": [5, 6, 12] },
+    { "condition": { "field": "items", "op": "ne", "value": "" }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10, 11] },
+    { "condition": { "field": "items", "op": "in", "value": ["", "قلم"] }, "matches": [5, 6, 12] },
+    { "condition": { "field": "items", "op": "nin", "value": ["", "قلم"] }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10, 11] },
     { "condition": { "field": "items", "op": "gt", "value": "a" }, "matches": [] },
     { "condition": { "field": "items", "op": "lte", "value": "ی" }, "matches": [] },
     { "condition": { "field": "items", "op": "between", "value": ["a", "ی"] }, "matches": [] },
     { "condition": { "field": "items", "op": "olderThanDays", "value": 1 }, "matches": [] },
     { "condition": { "field": "items", "op": "withinLastDays", "value": 100000 }, "matches": [] },
-    { "condition": { "field": "items", "op": "empty" }, "matches": [5, 6] },
+    { "condition": { "field": "items", "op": "empty" }, "matches": [5, 6, 12] },
 
     { "condition": { "field": "tags", "op": "contains", "value": "الف" }, "matches": [0, 1] },
     { "condition": { "field": "tags", "op": "eq", "value": "الف" }, "matches": [] },
-    { "condition": { "field": "tags", "op": "ne", "value": "الف" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "tags", "op": "ne", "value": "الف" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
     { "condition": { "field": "tags", "op": "in", "value": ["الف", "ج"] }, "matches": [] },
     { "condition": { "field": "tags", "op": "in", "value": ["", "الف"] }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
     { "condition": { "field": "tags", "op": "eq", "value": "" }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
@@ -58,7 +62,7 @@
     { "condition": { "field": "tags", "op": "contains", "value": { "الف": 1 } }, "matches": [] },
 
     { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"\\u0000\"}" }, "matches": [] },
-    { "condition": { "field": "items", "op": "ncontains", "value": { "title": "\u0000" } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ncontains", "value": { "title": "\u0000" } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
 
     { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":12345678901234567890123456789013}" }, "matches": [] },
     { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":12345678901234567890123456789012.000}" }, "matches": [8] },
@@ -66,13 +70,42 @@
     { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":1E+400}" }, "matches": [9] },
     { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":1.2345678901234567890123456789012e31}" }, "matches": [8] },
     { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1e131072}" }, "matches": [] },
-    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
-    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":0e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
-    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e131071}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
-    { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1.5e-16382}" }, "matches": [] }
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":0e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e131071}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1.5e-16382}" }, "matches": [] },
+
+    { "condition": { "field": "items", "op": "contains", "value": { "due": "2025-09-23", "title": "قلم" } }, "matches": [11] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\": \"قلم\", \"due\": \"2025-09-23\"}" }, "matches": [11] },
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "due": "1404/07/01" } }, "matches": [] },
+    { "condition": { "field": "items", "op": "eq", "value": "1404/07/01" }, "matches": [] },
+    { "condition": { "field": "items", "op": "ne", "value": "۱۴۰۴/۰۷/۰۱" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    { "condition": { "field": "items", "op": "lte", "value": "1404/07/01" }, "matches": [] },
+    { "condition": { "field": "items", "op": "gt", "value": "2025-01-01T00:00:00Z" }, "matches": [] },
+    { "condition": { "field": "items", "op": "between", "value": ["1404/01/01", "1404/12/29"] }, "matches": [] },
+    { "condition": { "field": "items", "op": "in", "value": ["", "1404/07/01"] }, "matches": [5, 6, 12] },
+    { "condition": { "field": "items", "op": "nin", "value": ["", "1404/07/01"] }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10, 11] },
+    { "condition": { "field": "items", "op": "contains", "value": 1 }, "matches": [] },
+    { "condition": { "field": "items", "op": "eq", "value": 1 }, "matches": [] },
+
+    { "condition": { "field": "tags", "op": "eq", "value": "2025-09-23" }, "matches": [] },
+    { "condition": { "field": "tags", "op": "ne", "value": "2025-09-23" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    { "condition": { "field": "tags", "op": "gte", "value": "1404/07/01" }, "matches": [] },
+    { "condition": { "field": "tags", "op": "between", "value": ["2025-01-01", "2025-12-31"] }, "matches": [] },
+    { "condition": { "field": "tags", "op": "in", "value": ["1404/07/01", ""] }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "tags", "op": "nin", "value": ["2025-09-23", 123] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    { "condition": { "field": "tags", "op": "contains", "value": "2025-09-23" }, "matches": [11] },
+    { "condition": { "field": "tags", "op": "contains", "value": "1404/07/01" }, "matches": [] },
+    { "condition": { "field": "tags", "op": "eq", "value": 123 }, "matches": [] },
+    { "condition": { "field": "tags", "op": "in", "value": [123, ""] }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "tags", "op": "gt", "value": 100 }, "matches": [] },
+    { "condition": { "field": "tags", "op": "contains", "value": "123" }, "matches": [] }
   ],
   "variables": {
-    "about": "A process variable or a text field holding an array, or the JSON text of one: memory reads it as JSON, SQL as its text (ConditionTests.VariablesHoldingArraysAgreeInMemoryAndInSql).",
+    "about": [
+      "A process variable or a text field holding an array, or the JSON text of one: memory reads it as JSON, SQL as its text (ConditionTests.VariablesHoldingArraysAgreeInMemoryAndInSql).",
+      "Text holding an ISO date (a stored date) compares with date literals as that date, other text as text; a JSON number equals text holding that number."
+    ],
     "records": [
       { "items": [{ "price": 1, "title": "قلم" }] },
       { "items": [1, 2] },
@@ -80,21 +113,89 @@
       { "items": "[abc" },
       { "items": "متن" },
       { "items": "[]" },
-      { "items": "[{\"price\": 1, \"title\": \"قلم\"}]" }
+      { "items": "[{\"price\": 1, \"title\": \"قلم\"}]" },
+      { "items": ["2025-09-23"] },
+      { "items": "[\"2025-09-23\"]" },
+      { "items": "2025-09-23" },
+      { "items": "2025-09-23T12:00:00Z" },
+      { "items": [123] },
+      { "items": "[123]" },
+      { "items": "0123" },
+      { "items": 123 },
+      {},
+      { "items": "1404/07/01" },
+      { "items": "  " }
     ],
     "cases": [
-      { "condition": { "field": "items", "op": "lt", "value": "z" }, "matches": [3, 5] },
+      { "condition": { "field": "items", "op": "lt", "value": "z" }, "matches": [3, 5, 9, 10, 13, 14, 16] },
       { "condition": { "field": "items", "op": "gte", "value": "[" }, "matches": [3, 4, 5] },
       { "condition": { "field": "items", "op": "between", "value": ["[", "z"] }, "matches": [3, 5] },
       { "condition": { "field": "items", "op": "eq", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [] },
-      { "condition": { "field": "items", "op": "ne", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [0, 1, 2, 3, 4, 5, 6] },
+      { "condition": { "field": "items", "op": "ne", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
       { "condition": { "field": "items", "op": "in", "value": ["[1, 2]", "متن"] }, "matches": [4] },
-      { "condition": { "field": "items", "op": "nin", "value": ["[1, 2]", "متن"] }, "matches": [0, 1, 2, 3, 5, 6] },
+      { "condition": { "field": "items", "op": "nin", "value": ["[1, 2]", "متن"] }, "matches": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
       { "condition": { "field": "items", "op": "eq", "value": "[abc" }, "matches": [3] },
       { "condition": { "field": "items", "op": "eq", "value": "[]" }, "matches": [5] },
       { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 6] },
-      { "condition": { "field": "items", "op": "ncontains", "value": { "title": "قلم", "price": 1 } }, "matches": [1, 2, 3, 4, 5] },
-      { "condition": { "field": "items", "op": "contains", "value": "الف" }, "matches": [2] }
+      { "condition": { "field": "items", "op": "ncontains", "value": { "title": "قلم", "price": 1 } }, "matches": [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
+      { "condition": { "field": "items", "op": "contains", "value": "الف" }, "matches": [2] },
+
+      { "condition": { "field": "items", "op": "eq", "value": "1404/07/01" }, "matches": [9, 10, 16] },
+      { "condition": { "field": "items", "op": "ne", "value": "1404/07/01" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 17] },
+      { "condition": { "field": "items", "op": "lte", "value": "1404/07/01" }, "matches": [9, 10, 13, 14, 16] },
+      { "condition": { "field": "items", "op": "gt", "value": "2025-09-23" }, "matches": [3, 4, 5, 10] },
+      { "condition": { "field": "items", "op": "gte", "value": "1404/07/01 15:30" }, "matches": [3, 4, 5, 10] },
+      { "condition": { "field": "items", "op": "between", "value": ["1404/06/31", "1404/07/01"] }, "matches": [9, 10, 16] },
+      { "condition": { "field": "items", "op": "in", "value": ["1404/07/01", 123] }, "matches": [9, 10, 13, 14, 16] },
+      { "condition": { "field": "items", "op": "nin", "value": ["1404/07/01", 123] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 17] },
+      { "condition": { "field": "items", "op": "in", "value": ["", "2025-09-23"] }, "matches": [9, 15, 17] },
+      { "condition": { "field": "items", "op": "eq", "value": "2025-09-23T12:00:00.0000000Z" }, "matches": [10] },
+      { "condition": { "field": "items", "op": "in", "value": ["[\"2025-09-23\"]", "1404/07/01"] }, "matches": [9, 10, 16] },
+      { "condition": { "field": "items", "op": "eq", "value": "[\"2025-09-23\"]" }, "matches": [] },
+
+      { "condition": { "field": "items", "op": "eq", "value": 123 }, "matches": [13, 14] },
+      { "condition": { "field": "items", "op": "ne", "value": 123 }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17] },
+      { "condition": { "field": "items", "op": "lt", "value": 200 }, "matches": [13, 14, 16] },
+      { "condition": { "field": "items", "op": "between", "value": [100, 200] }, "matches": [13, 14, 16] },
+      { "condition": { "field": "items", "op": "in", "value": ["[123]", 123] }, "matches": [13, 14] },
+      { "condition": { "field": "items", "op": "nin", "value": ["[123]", 123] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17] },
+      { "condition": { "field": "items", "op": "eq", "value": "[123]" }, "matches": [] },
+      { "condition": { "field": "items", "op": "ne", "value": "[123]" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
+      { "condition": { "field": "items", "op": "contains", "value": 123 }, "matches": [11, 12, 13, 14] }
+    ]
+  },
+  "dates": {
+    "about": [
+      "A date column — a process's end (ProcessQueries.InstanceColumn: timestamptz; ProcessEngine.InstanceField: its ISO text) and an automation rule's «تاریخ و ساعت» field",
+      "(RecordSecurity.FieldSql ↔ FormsBridge.ConditionValue) — against date literals, arrays and blanks (ConditionTests.DateColumnsAgreeInMemoryAndInSql).",
+      "۱۴۰۴/۰۷/۰۱ is the Tehran day from 2025-09-22T20:30Z to 2025-09-23T20:30Z. An array among the values equals no date, an empty one is a blank value."
+    ],
+    "records": [
+      { "at": "2025-08-01T06:30:00Z" },
+      { "at": "2025-09-22T20:29:59Z" },
+      { "at": "2025-09-22T20:30:00Z" },
+      { "at": "2025-09-23T12:00:00Z" },
+      { "at": "2025-09-23T20:30:00Z" },
+      { "at": "2025-10-15T06:30:00Z" },
+      {}
+    ],
+    "cases": [
+      { "condition": { "field": "at", "op": "eq", "value": "1404/07/01" }, "matches": [2, 3] },
+      { "condition": { "field": "at", "op": "ne", "value": "1404/07/01" }, "matches": [0, 1, 4, 5, 6] },
+      { "condition": { "field": "at", "op": "lte", "value": "1404/07/01" }, "matches": [0, 1, 2, 3] },
+      { "condition": { "field": "at", "op": "gt", "value": "2025-09-23T12:00:00Z" }, "matches": [4, 5] },
+      { "condition": { "field": "at", "op": "between", "value": ["1404/06/31", "1404/07/01"] }, "matches": [1, 2, 3] },
+      { "condition": { "field": "at", "op": "in", "value": [["2025-09-23T12:00:00Z"], "1404/07/23"] }, "matches": [5] },
+      { "condition": { "field": "at", "op": "nin", "value": [["2025-09-23T12:00:00Z"], "1404/07/23"] }, "matches": [0, 1, 2, 3, 4, 6] },
+      { "condition": { "field": "at", "op": "in", "value": [[], "1404/07/01"] }, "matches": [2, 3, 6] },
+      { "condition": { "field": "at", "op": "nin", "value": [[], "1404/07/01"] }, "matches": [0, 1, 4, 5] },
+      { "condition": { "field": "at", "op": "eq", "value": ["1404/07/01"] }, "matches": [] },
+      { "condition": { "field": "at", "op": "between", "value": [["1404/06/31"], "1404/07/01"] }, "matches": [] },
+      { "condition": { "field": "at", "op": "eq", "value": "abc" }, "matches": [] },
+      { "condition": { "field": "at", "op": "in", "value": [] }, "matches": [] },
+      { "condition": { "field": "at", "op": "nin", "value": [] }, "matches": [0, 1, 2, 3, 4, 5, 6] },
+      { "condition": { "field": "at", "op": "eq", "value": "" }, "matches": [6] },
+      { "condition": { "field": "at", "op": "ne", "value": "" }, "matches": [0, 1, 2, 3, 4, 5] }
     ]
   }
 }

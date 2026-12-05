@@ -136,7 +136,11 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
     private static readonly FieldDef Grid = new()
     {
         Type = "grid", Key = "items", Label = "اقلام",
-        Components = [new FieldDef { Type = "text", Key = "title", Label = "شرح" }, new FieldDef { Type = "number", Key = "price", Label = "مبلغ" }],
+        Components =
+        [
+            new FieldDef { Type = "text", Key = "title", Label = "شرح" }, new FieldDef { Type = "number", Key = "price", Label = "مبلغ" },
+            new FieldDef { Type = "date", Key = "due", Label = "سررسید" },
+        ],
     };
 
     private static readonly FieldDef Tags = new() { Type = "multiselect", Key = "tags", Label = "برچسب‌ها" };
@@ -154,16 +158,20 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
     }).ToArray();
 
     /// <summary>Which records a condition selects in SQL, each record under <paramref name="column"/>; an SQL error is an answer too.</summary>
-    private async Task<string> SelectInSql(JsonNode condition, JsonObject[] records, Func<string, (string Sql, FieldKind Kind)?> resolve, string column)
+    private Task<string> SelectInSql(JsonNode condition, JsonObject[] records, Func<string, (string Sql, FieldKind Kind)?> resolve, string column) =>
+        SelectInSql(condition, resolve, $"from unnest(@rows::jsonb[]) with ordinality as t({column}, n)", records.Select(r => r.ToJsonString()).ToArray());
+
+    /// <summary>Which rows of <paramref name="from"/> (numbered n from 1) a condition selects in SQL; an SQL error is an answer too.</summary>
+    private async Task<string> SelectInSql(JsonNode condition, Func<string, (string Sql, FieldKind Kind)?> resolve, string from, object rows)
     {
         var args = new DynamicParameters();
         var where = new ConditionSql(resolve, Ctx, args).Compile(condition);
-        args.Add("rows", records.Select(r => r.ToJsonString()).ToArray());
+        args.Add("rows", rows);
         try
         {
             await using var conn = await db.Db.OpenAsync();
-            var rows = await conn.QueryAsync<int>($"select (t.i - 1)::int from unnest(@rows::jsonb[]) with ordinality as t({column}, i) where {where} order by 1", args);
-            return "[" + string.Join(",", rows) + "]";
+            var selected = await conn.QueryAsync<int>($"select (n - 1)::int {from} where {where} order by 1", args);
+            return "[" + string.Join(",", selected) + "]";
         }
         catch (PostgresException e) { return $"error {e.SqlState}: {e.MessageText}"; }
     }
@@ -237,6 +245,40 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
             var list = await SelectInSql(condition, records, f => (ConditionSql.JsonField("t.data", f, FieldKind.Text), FieldKind.Text), "data");
             if (oneCase != expected || caseLists != expected || field != expected || list != expected)
                 problems.Add($"{condition.ToJsonString(Readable)}: one case {oneCase}, case lists {caseLists}, a text field in memory {field}, in SQL {list}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>
+    /// A date column against date literals, arrays and blanks (condition-cases.json "dates", which the browser runs too): a
+    /// process's end — one case in memory (ProcessEngine.InstanceField: its ISO text), the case lists in SQL
+    /// (ProcessQueries.InstanceColumn: timestamptz) — and an automation rule's «تاریخ و ساعت» field, after
+    /// FormsBridge.NormalizeCondition: an event's run in memory (FormsBridge.ConditionValue) and a schedule in SQL
+    /// (RecordSecurity.FieldSql). An array among the values equals no date and an empty one is a blank value.
+    /// </summary>
+    [DbFact]
+    public async Task DateColumnsAgreeInMemoryAndInSql()
+    {
+        var set = RowCases.Value["dates"]!;
+        var records = set["records"]!.AsArray().Select(r => r!.DeepClone().AsObject()).ToArray();
+        var ended = records.Select(r => r["at"] is { } at
+            ? DateTime.Parse(at.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal)
+            : (DateTime?)null).ToArray();
+        var meetAt = new FieldDef { Key = "at", Type = "datetime", Label = "زمان جلسه" };
+        string Selected(IEnumerable<bool> rows) => "[" + string.Join(",", rows.Select((ok, i) => ok ? i : -1).Where(i => i >= 0)) + "]";
+        var problems = new List<string>();
+        foreach (var c in set["cases"]!.AsArray())
+        {
+            var condition = c!["condition"]!;
+            var expected = "[" + string.Join(",", c["matches"]!.AsArray().Select(x => x!.GetValue<int>())) + "]";
+            var onEnd = JsonNode.Parse(condition.ToJsonString().Replace("\"field\":\"at\"", "\"field\":\"endedAt\""))!;
+            var oneCase = Selected(ended.Select(t => ConditionEvaluator.Evaluate(onEnd, n => ProcessEngine.InstanceField(new InstanceRow { EndedAt = t }, n), Ctx)));
+            var caseLists = await SelectInSql(onEnd, n => ProcessQueries.InstanceColumn("i", n, []), "from unnest(@rows::timestamptz[]) with ordinality as i(ended_at, n)", ended);
+            var rule = FormsBridge.NormalizeCondition(condition, k => k == "at" ? meetAt : null)!;
+            var run = Selected(records.Select(r => ConditionEvaluator.Evaluate(rule, k => k == "at" ? FormsBridge.ConditionValue(meetAt, r["at"]) : null, Ctx)));
+            var schedule = await SelectInSql(rule, records, k => k == "at" ? RecordSecurity.FieldSql(meetAt, "t.data") : null, "data");
+            if (oneCase != expected || caseLists != expected || run != expected || schedule != expected)
+                problems.Add($"{condition.ToJsonString(Readable)}: one case {oneCase}, case lists {caseLists}, a rule's run {run}, its schedule {schedule}, expected {expected}");
         }
         Assert.True(problems.Count == 0, string.Join("\n", problems));
     }

@@ -1,6 +1,7 @@
 // The browser's evaluator gives the answers of the server's ConditionEvaluator (and of its SQL form):
 // the same cases as server tests/Raval.Tests/Core/ConditionTests.cs SqlParityForOrderingAndUnitTrees, the cases of
-// server/tests/Raval.Tests/Core/condition-cases.json (arrays and a grid's rows), which ConditionTests runs in memory and in SQL,
+// server/tests/Raval.Tests/Core/condition-cases.json (arrays and a grid's rows, and how they cross dates and numbers), which
+// ConditionTests runs in memory and in SQL,
 // and those of ConditionDateTests (Jalali days) and ConditionTests.ATextFieldAgainstANumber.
 import { describe, expect, it } from "vitest";
 // @ts-ignore -- a Node built-in; the web project carries no Node typings
@@ -51,6 +52,8 @@ interface Shared {
   cases: { condition: { field: string; op: string; value?: unknown }; matches: number[] }[];
   /** a process variable (or a text field) holding an array or the JSON text of one */
   variables: { records: { items?: unknown }[]; cases: { condition: Condition; matches: number[] }[] };
+  /** a date column (ISO instants) against date literals, arrays and blanks */
+  dates: { records: { at?: string }[]; cases: { condition: Condition; matches: number[] }[] };
 }
 
 // the test file's own location when it is a file: URL, else the project folder vitest runs in (raval/web)
@@ -85,6 +88,14 @@ describe("arrays and a grid's rows, as the server reads them", () => {
 
 describe("a variable holding an array or the JSON text of one, as the server reads it", () => {
   const { records, cases } = shared.variables;
+  for (const { condition, matches } of cases)
+    it(JSON.stringify(condition), () => {
+      expect(records.map((r, i) => (evaluate(condition, (k) => (r as Record<string, unknown>)[k]) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
+    });
+});
+
+describe("a date column against date literals, arrays and blanks, as the server reads it", () => {
+  const { records, cases } = shared.dates;
   for (const { condition, matches } of cases)
     it(JSON.stringify(condition), () => {
       expect(records.map((r, i) => (evaluate(condition, (k) => (r as Record<string, unknown>)[k]) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
