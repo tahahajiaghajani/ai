@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Dapper;
 using Raval.Core.Persian;
 
@@ -103,6 +104,16 @@ public sealed class ConditionContext
     }
 }
 
+/// <summary>
+/// A date a condition names: a Jalali day — the Tehran day from its midnight (<see cref="Start"/>) to the next
+/// (<see cref="End"/>) — or an instant (no <see cref="End"/>).
+/// </summary>
+public readonly record struct ConditionDate(DateTime Start, DateTime? End)
+{
+    /// <summary>Where an instant lies: before the date (-1), within its day or on its instant (0), after it (1).</summary>
+    public int Order(DateTime t) => t < Start ? -1 : End is { } end ? (t >= end ? 1 : 0) : (t > Start ? 1 : 0);
+}
+
 public static class ConditionEvaluator
 {
     /// <summary>Evaluates against a row whose fields are read by <paramref name="field"/> (null row: env/user-only conditions).</summary>
@@ -200,12 +211,51 @@ public static class ConditionEvaluator
         }
     }
 
+    /// <summary>
+    /// A value as an instant (UTC): ISO and other Gregorian dates as .NET reads them (a date alone is UTC midnight), and a
+    /// text whose year is 1200–1600 as a Jalali date in Tehran time (1404/07/01, 1404-07-01, ۱۴۰۴/۰۷/۰۱ and 1404/07/01 08:30
+    /// alike, as RQL and the forms read them) — never as that year of the Gregorian calendar.
+    /// </summary>
     public static DateTime? AsDate(JsonNode? n)
     {
         var s = Str(n);
         if (string.IsNullOrEmpty(s)) return null;
-        if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d)) return d;
-        return Jalali.TryParse(s, out var j) ? j : null;
+        var latin = PersianText.ToLatinDigits(s).Trim();
+        if (JalaliYear(latin)) return JalaliDate(latin)?.Start ?? (Jalali.TryParse(latin, out var j) ? j : null);
+        return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
+    }
+
+    /// <summary>Whether a text (Latin digits) starts with a year of the Jalali calendar's range, 1200–1600.</summary>
+    private static bool JalaliYear(string latin) =>
+        latin.Length >= 4 && char.IsAsciiDigit(latin[0]) && char.IsAsciiDigit(latin[1]) && char.IsAsciiDigit(latin[2]) && char.IsAsciiDigit(latin[3])
+        && string.CompareOrdinal(latin, 0, "1200", 0, 4) >= 0 && string.CompareOrdinal(latin, 0, "1600", 0, 4) <= 0;
+
+    private static readonly Regex JalaliPattern =
+        new("^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})(?:[ T]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?)?$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// A date written the Jalali way — 1404/07/01, 1404-7-1, ۱۴۰۴/۰۷/۰۱ — as its day: the Tehran day from its midnight to the
+    /// next, as RQL reads a day; with a Tehran time (1404/07/01 08:30, seconds optional) as that instant. Null when the text
+    /// is no such date (the year must be 1200–1600 and the day one of the month's). web/src/lib/conditions.ts reads them alike.
+    /// </summary>
+    public static ConditionDate? JalaliDate(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var m = JalaliPattern.Match(PersianText.ToLatinDigits(text.Trim()));
+        if (!m.Success) return null;
+        int y = int.Parse(m.Groups[1].ValueSpan, CultureInfo.InvariantCulture), mo = int.Parse(m.Groups[2].ValueSpan, CultureInfo.InvariantCulture),
+            d = int.Parse(m.Groups[3].ValueSpan, CultureInfo.InvariantCulture);
+        if (y is < 1200 or > 1600 || mo is < 1 or > 12 || d < 1 || d > Jalali.DaysInMonth(y, mo)) return null;
+        if (m.Groups[4].Success)
+        {
+            int hh = int.Parse(m.Groups[4].ValueSpan, CultureInfo.InvariantCulture), mm = int.Parse(m.Groups[5].ValueSpan, CultureInfo.InvariantCulture),
+                ss = m.Groups[6].Success ? int.Parse(m.Groups[6].ValueSpan, CultureInfo.InvariantCulture) : 0;
+            if (hh > 23 || mm > 59 || ss > 59) return null;
+            return new ConditionDate(Jalali.ToUtc(y, mo, d, hh, mm).AddSeconds(ss), null);
+        }
+        var start = Jalali.ToUtc(y, mo, d);
+        // the next Tehran midnight: a day was 23 or 25 hours long where the clocks changed (before 1401)
+        return new ConditionDate(start, Jalali.FromTehran(Jalali.ToTehran(start).Date.AddDays(1)));
     }
 
     /// <summary>
