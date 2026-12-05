@@ -9,15 +9,16 @@ namespace Raval.Modules.Reports;
 /// Whether a text a model wrote from facts (<see cref="Narrative.Polish"/>, the insights' recommendations) keeps to them.
 /// <list type="bullet">
 /// <item>Every number in it — in digits or in words («چهارصد و پنجاه»), with its magnitude («میلیون», «هزار میلیارد») and
-/// unit («٪», «برابر», ریال/تومان, ساعت/روز …), fraction words («نیمی», «یک سوم») too — is a number of a fact. A year of
-/// the labels is a year where a word of time dates it («آبان ۱۴۰۵», «سال ۱۴۰۵», «در ۱۴۰۵»), a number elsewhere («در این
-/// دوره ۱۴۰۵ درخواست»). The report's period (<see cref="Fact.Context"/>) may be named anywhere, its numbers with their own
-/// unit («سی روز», not «۳۰ درخواست»).</item>
+/// unit («٪», «برابر», ریال/تومان, ساعت/روز …), fraction words («نیمی», «یک سوم») too — is a number of a fact. A vague
+/// magnitude («هزاران», «صدها», «ده‌ها», «چند میلیون») is a number no fact states. A year of the labels is a year where a word
+/// of time dates it («آبان ۱۴۰۵», «سال ۱۴۰۵», «در ۱۴۰۵»), a number elsewhere («در این دوره ۱۴۰۵ درخواست»). The report's
+/// period (<see cref="Fact.Context"/>) may be named anywhere, its numbers with their own unit («سی روز», not «۳۰ درخواست»).</item>
 /// <item>A label (a grouping's value, a time bucket, a compared period, a quoted name) or a measure in a number's clause is
 /// tied to the nearest number there (on a tie, the one before it), and that number is the label's in a fact
-/// (<see cref="Fact.Pairs"/>, or the fact has both when it pairs nothing) or the measure's. A number no label ties, that
-/// only facts with labels have, is one of the labels of its sentence — or, where its sentence names none, of a sentence
-/// next to it that names labels and states no number («بیشترین ۴۵۰ است. این مقدار از آنِ شیراز است.»).</item>
+/// (<see cref="Fact.Pairs"/>, or the fact has both when it pairs nothing) or the measure's; «الف و ب به ترتیب ۱ و ۲» ties
+/// them in their order. A number no label ties, that only facts with labels have, is one of the labels of its sentence —
+/// or, where its sentence names none, of a sentence next to it that names labels and states no number («بیشترین ۴۵۰ است.
+/// این مقدار از آنِ شیراز است.»).</item>
 /// <item>A word of change — «افزایش», «کاهش», «رشد», «افت», «کم/زیاد/بیشتر شده», «کاسته شده», «بالا رفته», «پایین آمده»,
 /// a comparative with a number or against an earlier time («۸٪ کمتر», «بیشتر از قبل», «کمتر از مهر») — with numbers is the
 /// direction of a fact one of them is of; none turns the change of the facts its clause is about or gives one to a fact
@@ -53,19 +54,30 @@ public static partial class FactCheck
         foreach (var q in doc.Quantities)
         {
             var with = known.Where(k => k.Has(q)).ToList();
-            if (with.Count == 0) return $"عدد «{doc.Text(q.Start, q.End)}» در واقعیت‌ها نیست.";
+            if (with.Count == 0)
+                return q.Unit == Unit.Vague
+                    ? $"«{doc.Text(q.Start, q.End)}» عددی تقریبی است و در واقعیت‌ها نیست."
+                    : $"عدد «{doc.Text(q.Start, q.End)}» در واقعیت‌ها نیست.";
             carriers[q] = with;
         }
         // the period's numbers belong to nothing
         var bindable = doc.Quantities.Where(q => carriers[q].Any(k => !k.IsScope)).ToList();
         var byLabel = new HashSet<Quantity>(); // numbers a label ties
+        var (listedNames, listedNumbers) = (new HashSet<Anchor>(), new HashSet<Quantity>());
+        foreach (var (a, q) in Respectively(doc, anchors, bindable))
+        {
+            listedNames.Add(a);
+            listedNumbers.Add(q);
+            if (!carriers[q].Any(k => k.Ties(a.Keys, q))) return $"«{doc.Text(q.Start, q.End)}» از آنِ «{doc.Text(a.Start, a.End)}» نیست.";
+            if (IsLabel(a)) byLabel.Add(q);
+        }
         // a label (a measure) belongs to the nearest number of its clause, unless another label (measure) is nearer to that number
         static int Gap(Anchor a, Quantity q) => q.Start > a.End ? q.Start - a.End : a.Start - q.End;
         foreach (var clause in doc.Clause.Distinct())
         {
-            var numbers = bindable.Where(q => doc.Clause[q.Start] == clause).ToList();
+            var numbers = bindable.Where(q => doc.Clause[q.Start] == clause && !listedNumbers.Contains(q)).ToList();
             if (numbers.Count == 0) continue;
-            var inClause = anchors.Where(a => doc.Clause[a.Start] == clause).ToList();
+            var inClause = anchors.Where(a => doc.Clause[a.Start] == clause && !listedNames.Contains(a)).ToList();
             foreach (var a in inClause)
             {
                 var near = numbers.MinBy(q => (Gap(a, q), q.Start));
@@ -149,20 +161,71 @@ public static partial class FactCheck
         return [.. known.Where(k => k.Anchors.Overlaps(by))];
     }
 
+    /// <summary>«الف و ب به ترتیب ۱ و ۲» (or «۱ و ۲ به ترتیب الف و ب»): each listed label or measure with the listed number
+    /// in its place.</summary>
+    private static IEnumerable<(Anchor Name, Quantity Number)> Respectively(Reading doc, List<Anchor> anchors, List<Quantity> numbers)
+    {
+        for (var i = 0; i < doc.Words.Count; i++)
+        {
+            int end;
+            if (doc.Words[i] == "بترتیب") end = i;
+            else if (doc.Words[i] == "به" && i + 1 < doc.Words.Count && doc.Words[i + 1] == "ترتیب" && doc.Sentence[i + 1] == doc.Sentence[i]) end = i + 1;
+            else continue;
+            var s = doc.Sentence[i];
+            var names = anchors.Where(a => doc.Sentence[a.Start] == s).OrderBy(a => a.Start).ToList();
+            var stated = numbers.Where(q => doc.Sentence[q.Start] == s).OrderBy(q => q.Start).ToList();
+            // the names listed before it and the numbers after it, else the numbers before and the names after
+            var before = Listed(doc, names.Where(a => a.End < i).Reverse());
+            before.Reverse();
+            var after = stated.Where(q => q.Start > end).ToList();
+            var n = Math.Min(before.Count, after.Count);
+            if (n >= 2)
+            {
+                for (var k = 0; k < n; k++) yield return (before[before.Count - n + k], after[k]);
+                continue;
+            }
+            var listed = Listed(doc, names.Where(a => a.Start > end));
+            var earlier = stated.Where(q => q.End < i).ToList();
+            n = Math.Min(listed.Count, earlier.Count);
+            if (n >= 2)
+                for (var k = 0; k < n; k++) yield return (listed[k], earlier[earlier.Count - n + k]);
+        }
+    }
+
+    /// <summary>The names of a list, from the one nearest to «به ترتیب» on: names joined by «و», «یا» or a comma.</summary>
+    private static List<Anchor> Listed(Reading doc, IEnumerable<Anchor> walk)
+    {
+        var list = new List<Anchor>();
+        foreach (var a in walk)
+        {
+            if (list.Count > 0)
+            {
+                var last = list[^1];
+                var (from, to) = a.Start > last.End ? (last.End + 1, a.Start - 1) : (a.End + 1, last.Start - 1);
+                var joined = true;
+                for (var k = from; k <= to && joined; k++) joined = doc.Words[k] is "و" or "یا" or "ها" or "های";
+                if (!joined) break;
+            }
+            list.Add(a);
+        }
+        return list;
+    }
+
     /// <summary>A fact's labels: its own, those its pairs tie, quoted names («…») and dates in its text.</summary>
     private static IEnumerable<string> LabelsOf(Fact f) =>
         f.Labels.Concat(f.Pairs.Select(p => p.Label)).Concat(Quoted().Matches(f.Text).Select(m => m.Groups[1].Value))
             .Concat(Dates().Matches(AsciiDigits(f.Text)).Select(m => m.Value));
 
     // ------------------------------------------------------------------------------------------ numbers
-    private enum Unit { None, Percent, Times, Fraction, Rial, Toman, Second, Minute, Hour, Day, Week, Month, Year }
+    private enum Unit { None, Percent, Times, Fraction, Rial, Toman, Second, Minute, Hour, Day, Week, Month, Year, Vague }
 
     private readonly record struct Quantity(decimal Value, Unit Unit, int Start, int End);
 
     /// <summary>The same number: equal values, and the same unit where a unit says what the number is (a percent, a ratio, a
-    /// fraction) or both name one.</summary>
+    /// fraction) or both name one. A vague magnitude is no number.</summary>
     private static bool Same(Quantity a, Quantity b) =>
-        a.Value == b.Value && (Strict(a.Unit) || Strict(b.Unit) ? a.Unit == b.Unit : a.Unit == Unit.None || b.Unit == Unit.None || a.Unit == b.Unit);
+        a.Unit != Unit.Vague && b.Unit != Unit.Vague && a.Value == b.Value
+        && (Strict(a.Unit) || Strict(b.Unit) ? a.Unit == b.Unit : a.Unit == Unit.None || b.Unit == Unit.None || a.Unit == b.Unit);
 
     private static bool Strict(Unit u) => u is Unit.Percent or Unit.Times or Unit.Fraction;
 
@@ -184,6 +247,14 @@ public static partial class FactCheck
 
     private static readonly Dictionary<string, decimal> Small = new(StringComparer.Ordinal) { ["یک"] = 1, ["دو"] = 2, ["سه"] = 3 };
     private static readonly Dictionary<string, decimal> Ordinals = new(StringComparer.Ordinal) { ["سوم"] = 3, ["چهارم"] = 4, ["پنجم"] = 5, ["دهم"] = 10 };
+
+    /// <summary>Magnitudes a vague amount is made of: «ده‌ها», «صدها», «هزاران», «میلیون‌ها», «چند هزار».</summary>
+    private static readonly HashSet<string> Magnitudes = ["ده", "صد", "هزار", "میلیون", "ملیون", "میلیارد", "ملیارد"];
+
+    private static readonly HashSet<string> Plurals = ["ها", "های", "هایی"];
+
+    private static readonly HashSet<string> VagueWords =
+        [.. Magnitudes.SelectMany(m => Plurals.Select(p => m + p)), "هزاران", "میلیونان", "چندصد", "چندهزار"];
 
     /// <summary>Counted things: a labels' year right before one is a count («۱۴۰۵ مورد»), not a year.</summary>
     private static readonly HashSet<string> Counters = ["مورد", "عدد", "فقره", "نفر", "بار", "واحد"];
@@ -396,7 +467,7 @@ public static partial class FactCheck
         };
 
         /// <summary>Whether <paramref name="q"/> is one of the fact's numbers.</summary>
-        public bool Has(Quantity q) => Quantities.Any(x => IsScope ? x.Unit == q.Unit && x.Value == q.Value : Same(q, x));
+        public bool Has(Quantity q) => Quantities.Any(x => IsScope ? x.Unit == q.Unit && x.Value == q.Value && q.Unit != Unit.Vague : Same(q, x));
 
         /// <summary>Whether <paramref name="keys"/> (a label or a measure) may own <paramref name="q"/> here: the fact is of the
         /// measure, or a pair ties the label to it, or the fact pairs nothing and has the label.</summary>
@@ -509,6 +580,13 @@ public static partial class FactCheck
                 for (var j = 0; j < words.Count; j++)
                 {
                     if (vocabulary.Years.Contains(words[j]) && Dated(i + j)) { used[i + j] = true; continue; }
+                    if (Vague(words, j) is var to and >= 0)
+                    {
+                        r.Quantities.Add(new Quantity(0, Unit.Vague, i + j, i + to));
+                        Array.Fill(used, true, i + j, to - j + 1);
+                        j = to;
+                        continue;
+                    }
                     if (Number(words, j) is not { } q) continue;
                     r.Quantities.Add(q with { Start = i + q.Start, End = i + q.End });
                     Array.Fill(used, true, i + q.Start, q.End - q.Start + 1);
@@ -631,6 +709,19 @@ public static partial class FactCheck
                 foreach (var k in froms)
                     if (Anchors.FirstOrDefault(a => a.Start == k + 1) is { } from) return (from, RefKind.Label, false);
             return (null, RefKind.None, false);
+        }
+
+        /// <summary>A vague magnitude that starts at <paramref name="j"/> («ده‌ها», «صدها هزار», «هزاران», «چند میلیون»): the
+        /// index of its last word, or -1.</summary>
+        private static int Vague(List<string> words, int j)
+        {
+            int end;
+            if (words[j] is "چند" or "چندین" && j + 1 < words.Count && Magnitudes.Contains(words[j + 1])) end = j + 1;
+            else if (Magnitudes.Contains(words[j]) && j + 1 < words.Count && Plurals.Contains(words[j + 1])) end = j + 1;
+            else if (VagueWords.Contains(words[j])) end = j;
+            else return -1;
+            while (end + 1 < words.Count && (Magnitudes.Contains(words[end + 1]) || VagueWords.Contains(words[end + 1]) || Plurals.Contains(words[end + 1]))) end++;
+            return end;
         }
 
         /// <summary>The number that starts at <paramref name="j"/> of <paramref name="words"/>, positions within them.</summary>

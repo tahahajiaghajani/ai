@@ -734,6 +734,30 @@ public class ReportPureTests
         Assert.True(Narrative.Verify("در ۱۴۰۵ روند افزایشی بوده است.", rise));
     }
 
+    /// <summary>A vague magnitude («هزاران», «صدها», «ده‌ها», «چند صد») is a number no fact states, and «به ترتیب» ties the
+    /// listed names to the listed numbers in their order.</summary>
+    [Fact]
+    public void VagueMagnitudesAndRespectiveListsAreChecked()
+    {
+        var branches = BranchFacts();
+        foreach (var vague in new[] { "هزاران", "صدها", "ده‌ها", "چند صد", "صدها هزار" })
+            Assert.False(Narrative.Verify($"تهران {vague} درخواست داشته است.", branches), vague);
+        Assert.True(Narrative.Verify("تهران و شیراز به ترتیب ۴۵۰ و ۴۰ درخواست داشته‌اند.", branches));
+        Assert.False(Narrative.Verify("شیراز و تهران به ترتیب ۴۵۰ و ۴۰ درخواست داشته‌اند.", branches));
+        var two = new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", AsOf = Now,
+            Columns = [new ResultColumn { Key = "m0", Label = "تعداد درخواست", Role = "measure", Agg = "count", Format = "integer", Type = "number" },
+                       new ResultColumn { Key = "m1", Label = "میانگین مبلغ", Role = "measure", Agg = "avg", Format = "currency", Type = "number" }],
+            Rows = [new JsonObject { ["m0"] = 450, ["m1"] = 120_000_000 }],
+        };
+        var tf = Narrative.Facts(two, new QuerySpec { Dataset = "x", Measures = [new(), new() { Agg = "avg", Field = "amount" }] });
+        Assert.False(Narrative.Verify("میانگین مبلغ و تعداد درخواست به ترتیب ۴۵۰ و ۱۲۰ میلیون است.", tf));
+        Assert.True(Narrative.Verify("تعداد درخواست و میانگین مبلغ به ترتیب ۴۵۰ و ۱۲۰ میلیون ریال است.", tf));
+        Assert.False(Narrative.Verify("۴۵۰ و ۱۲۰ میلیون به ترتیب میانگین مبلغ و تعداد درخواست است.", tf));
+        Assert.False(Narrative.Verify("میلیون‌ها ریال وام با میانگین مبلغ ۱۲۰ میلیون ریال داده شده است.", tf));
+    }
+
     /// <summary>A recommendation is advice: a change word there is a goal, but it keeps the insights' numbers, their process,
     /// step or day, and their directions as a narrative does.</summary>
     [Fact]
