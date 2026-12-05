@@ -11,6 +11,7 @@ using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
+using Raval.Core.Storage;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
 
@@ -47,9 +48,9 @@ public sealed record RecordInput(JsonObject? Data, string? Status, int? Version)
 /// <summary>A group or org unit the person picked from the suggestions for an @«name» of a comment (type group | org_unit).</summary>
 public sealed record MentionPick(string? Type, Guid Id);
 
-/// <summary>A new comment: its text (a small markdown subset, rendered by the web), public (default) or internal, and the
-/// groups and units picked for its @«name»s.</summary>
-public sealed record CommentInput(string? Body, string? Visibility = null, List<MentionPick>? Mentions = null);
+/// <summary>A new comment: its text (a small markdown subset, rendered by the web; empty when it carries files), public
+/// (default) or internal, the groups and units picked for its @«name»s and the files it carries (the writer's uploads).</summary>
+public sealed record CommentInput(string? Body, string? Visibility = null, List<MentionPick>? Mentions = null, List<Guid>? Attachments = null);
 
 /// <summary>The new text of a comment its author changes (and the groups picked for its @«name»s).</summary>
 public sealed record CommentEditInput(string? Body, List<MentionPick>? Mentions = null);
@@ -61,7 +62,7 @@ public sealed record CommentWrite(RecordRow Row, Guid CommentId, string Body, bo
 /// Records of forms: the <see cref="IFormRecords"/> contract other modules use (the process engine saves task forms
 /// through <see cref="Save"/> inside its own transaction) and the operations behind /api/forms/{id}/records.
 /// </summary>
-public sealed class RecordStore(
+public sealed partial class RecordStore(
     Db db,
     FormStore forms,
     RecordSecurity security,
@@ -69,7 +70,8 @@ public sealed class RecordStore(
     AccessService access,
     AuditService audit,
     Securables securables,
-    SettingsService settings) : IFormRecords
+    SettingsService settings,
+    BlobStore blobStore) : IFormRecords
 {
     public const string Cols = """
         r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
@@ -783,6 +785,7 @@ public sealed class RecordStore(
         var canDelete = !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
         var mine = who.User is { } u && row.OwnerId == u.Id;
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
+        var attach = await MayAttach(who, form, current, row, ct);
         return new JsonObject
         {
             ["record"] = RecordJson(row, data),
@@ -798,6 +801,8 @@ public sealed class RecordStore(
                 ["comment"] = !deleted && (perms.Has(Perm.Comment) || mine),
                 // reads (and, with comment, writes) internal comments: reads the record through its permissions
                 ["internalComments"] = staff,
+                // attaches files to the record (its «پیوست‌ها» tab): what a comment needs, or EditItems
+                ["attach"] = attach,
                 ["history"] = perms.Has(Perm.ViewVersions) || mine,
                 ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),
                 ["managePermissions"] = perms.Has(Perm.ManagePermissions),
@@ -871,8 +876,19 @@ public sealed class RecordStore(
                 var f = schema.Field(k) ?? current.Field(k);
                 result[k] = new JsonObject
                 {
-                    ["label"] = k == "$status" ? "وضعیت" : f?.Label ?? (SystemFields.ByKey.TryGetValue(k, out var sys) ? sys.Label : k),
-                    ["type"] = k == "$status" ? "status" : f?.Type ?? (SystemFields.ByKey.TryGetValue(k, out var st) ? st.Type : null),
+                    ["label"] = k switch
+                    {
+                        "$status" => "وضعیت",
+                        AttachmentsKey => AttachmentsLabel,
+                        _ => f?.Label ?? (SystemFields.ByKey.TryGetValue(k, out var sys) ? sys.Label : k),
+                    },
+                    // attaching and removing files: their names, as a file field's value reads
+                    ["type"] = k switch
+                    {
+                        "$status" => "status",
+                        AttachmentsKey => "files",
+                        _ => f?.Type ?? (SystemFields.ByKey.TryGetValue(k, out var st) ? st.Type : null),
+                    },
                     ["from"] = safeFrom[k]?.DeepClone(),
                     ["to"] = safeTo[k]?.DeepClone(),
                     ["masked"] = mf.Contains(k) || mt.Contains(k),
@@ -891,8 +907,9 @@ public sealed class RecordStore(
     /// The comments of a record the person may read: every public one, and the internal ones only to people who read the
     /// record through its permissions (<see cref="RecordSecurity.InternalPredicate"/>) — someone who only submitted it
     /// never sees them. Each with the people it named (mentions), the groups and units it named, whether its text was
-    /// changed (edits: the earlier texts its history holds) and, for its author while the edit window is open, until when
-    /// it may still be changed (editableUntil).
+    /// changed (edits: the earlier texts its history holds), for its author while the edit window is open until when it
+    /// may still be changed (editableUntil), and the files it carries (attachments: id, blobId — the file at
+    /// /api/files/{blobId} —, name, size, contentType).
     /// </summary>
     public async Task<List<JsonObject>> Comments(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
     {
@@ -910,7 +927,11 @@ public sealed class RecordStore(
                    coalesce((select jsonb_agg(jsonb_build_object('userId', m.user_id, 'username', mu.username::text, 'name', mu.display_name) order by mu.display_name)
                              from forms.comment_mentions m join iam.users mu on mu.id = m.user_id where m.comment_id = c.id and m.direct), '[]'::jsonb) as mentions,
                    coalesce((select jsonb_agg(jsonb_build_object('type', g.principal_type, 'id', g.principal_id, 'name', g.name) order by g.name)
-                             from forms.comment_group_mentions g where g.comment_id = c.id), '[]'::jsonb) as group_mentions
+                             from forms.comment_group_mentions g where g.comment_id = c.id), '[]'::jsonb) as group_mentions,
+                   coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'blobId', a.blob_id, 'name', b.file_name, 'size', b.size, 'contentType', b.content_type)
+                                              order by a.added_at, a.id)
+                             from forms.record_attachments a join core.blobs b on b.id = a.blob_id
+                             where a.comment_id = c.id and a.removed_at is null), '[]'::jsonb) as attachments
             from forms.record_comments c left join iam.users u on u.id = c.author_id
             where c.record_id = @recordId and c.deleted_at is null and (@staff or c.visibility = 'public')
             order by c.created_at
@@ -923,10 +944,11 @@ public sealed class RecordStore(
 
     private static ApiException Invalid(string key, string message) => ApiException.Validation(new Dictionary<string, string[]> { [key] = [message] });
 
-    private static string CommentBody(string? body)
+    /// <summary>The trimmed text of a comment: empty only for one that carries files.</summary>
+    private static string CommentBody(string? body, bool withFiles = false)
     {
         body = (body ?? "").Trim();
-        if (body.Length == 0) throw Invalid("body", "متن نظر خالی است.");
+        if (body.Length == 0 && !withFiles) throw Invalid("body", "متن نظر خالی است.");
         if (body.Length > MaxCommentLength) throw Invalid("body", "نظر حداکثر ۴۰۰۰ نویسه است.");
         return body;
     }
@@ -943,11 +965,12 @@ public sealed class RecordStore(
     /// <summary>
     /// Writes a comment on a record the person may comment on (Comment, or owning it); an internal one also needs reading
     /// the record through its permissions (<see cref="RecordSecurity.CanReadInternal"/>). A comment's visibility never
-    /// changes afterwards.
+    /// changes afterwards. The files it carries (at most <see cref="MaxFilesPerAttach"/>, the writer's own uploads checked
+    /// by <see cref="BlobStore.Attachable"/>) are part of it: read by its readers, gone when it is deleted.
     /// </summary>
     public async Task<Guid> AddComment(UserContext who, FormRow form, Guid recordId, CommentInput input, CancellationToken ct = default, CommentHook? hook = null)
     {
-        who.Require();
+        var me = who.Require().Id;
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
         await DemandComment(who, form, row, ct);
         var @internal = input.Visibility switch
@@ -958,14 +981,18 @@ public sealed class RecordStore(
         };
         var current = (await forms.Current(form, ct)).Parsed;
         if (@internal && !await security.CanReadInternal(who, form, current, recordId, ct: ct)) throw ApiException.Forbidden(InternalOnly);
-        var body = CommentBody(input.Body);
+        var fileIds = FileIds(input.Attachments, "attachments", required: false);
+        var body = CommentBody(input.Body, withFiles: fileIds.Count > 0);
+        var files = await blobStore.Attachable(fileIds, me, ct);
         var id = Guid.CreateVersion7();
         var visibility = @internal ? "internal" : "public";
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body, visibility) values (@id, @recordId, @by, @body, @visibility)",
                 new { id, recordId, by = who.Id, body, visibility }, ct));
-            await audit.Write(who, "record.commented", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = id, visibility }, form.WorkspaceId, tx, ct);
+            var added = files.Count == 0 ? new List<BlobInfo>() : (await AddAttachments(tx, recordId, id, files, me, ct)).Added;
+            await audit.Write(who, "record.commented", "record", recordId.ToString(),
+                new { form = form.Key, row.Number, comment = id, visibility, files = added.Select(f => f.FileName).ToArray() }, form.WorkspaceId, tx, ct);
             // mentions and watchers (Collaboration): the owner watches the record and hears of comments with its other watchers
             if (hook is not null) await hook(tx, new CommentWrite(row, id, body, @internal, input.Mentions ?? [], Edit: false));
         }, ct);
@@ -987,7 +1014,7 @@ public sealed class RecordStore(
     /// one, read it through its permissions), and only within <see cref="FormsSettings.CommentEditMinutes"/> of writing it
     /// — the database's clock decides, which stamped it. The text it replaces is kept for the comment's readers
     /// (<see cref="CommentEdits"/>); an unchanged text changes nothing. An internal comment is «not found» for people who
-    /// may not read it.
+    /// may not read it. The files it carries stay as they are (a comment with files may have no text).
     /// </summary>
     public async Task EditComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CommentEditInput input, CancellationToken ct = default,
         CommentHook? hook = null)
@@ -1004,7 +1031,9 @@ public sealed class RecordStore(
         await DemandComment(who, form, row, ct);
         if (found.Visibility == "internal" && !staff) throw ApiException.Forbidden(InternalOnly);
         if (minutes <= 0) throw ApiException.Forbidden("ویرایش نظرها در این سامانه بسته است.");
-        var body = CommentBody(input.Body);
+        var withFiles = await db.Scalar<bool>("select exists(select 1 from forms.record_attachments where comment_id = @commentId and removed_at is null)",
+            new { commentId }, ct);
+        var body = CommentBody(input.Body, withFiles);
         await db.Tx(async (c, tx) =>
         {
             var cm = await c.QueryFirstOrDefaultAsync<CommentState>(tx.Cmd("""
@@ -1039,6 +1068,8 @@ public sealed class RecordStore(
             """, new { commentId }, ct);
     }
 
+    /// <summary>Deletes a comment (its author, or ManageLists on the record) with the files it carries: they are no longer
+    /// listed nor served (removed by the deleter, kept for the audit).</summary>
     public async Task DeleteComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CancellationToken ct = default)
     {
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
@@ -1053,7 +1084,9 @@ public sealed class RecordStore(
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update forms.record_comments set deleted_at = now() where id = @commentId", new { commentId }, ct));
-            await audit.Write(who, "record.comment_deleted", "record", recordId.ToString(), new { comment = commentId }, form.WorkspaceId, tx, ct);
+            var files = await c.ExecuteAsync(tx.Cmd("update forms.record_attachments set removed_at = now(), removed_by = @me where comment_id = @commentId and removed_at is null",
+                new { commentId, me = who.Id }, ct));
+            await audit.Write(who, "record.comment_deleted", "record", recordId.ToString(), new { comment = commentId, files }, form.WorkspaceId, tx, ct);
         }, ct);
     }
 

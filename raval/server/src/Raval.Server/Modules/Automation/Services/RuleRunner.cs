@@ -273,7 +273,10 @@ public sealed class RuleRunner(
         var fromHistory = false;
         if (TriggerTypes.FromHistory(def.Type))
         {
-            var h = await db.One<(long Id, string Action)>("select id, action from forms.record_history where record_id = @recordId order by id desc limit 1", new { recordId }, ct);
+            // files attached or removed (attach / detach rows) change nothing a rule reacts to (TriggerMatch): not the event
+            var h = await db.One<(long Id, string Action)>("""
+                select id, action from forms.record_history where record_id = @recordId and action not in ('attach', 'detach') order by id desc limit 1
+                """, new { recordId }, ct);
             eventKey = h.Id > 0 ? "h:" + h.Id : "m:dry";
             var ev0 = await LoadEvent(eventKey, null, ct);
             actor = ev0.ActorId;

@@ -140,6 +140,27 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
     italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
     and e-mails carry the text without the marks (`Collaboration.Plain`).
+- **Attachments** (migration `0141_record_attachments.sql`, `forms.record_attachments`; `RecordStore.Attachments.cs`;
+  web `collab/AttachmentsPanel.tsx`): any file is attached to a record without a file field — dropped or chosen in its
+  «پیوست‌ها» tab, or a screenshot pasted while the tab is open — or to a new comment (paperclip, paste into the box,
+  drop on it; a comment may be files alone). Files are uploaded first (`POST /api/files`, one request each, so one
+  refused file does not stop the others) and attached by id: `POST …/records/{rid}/attachments {blobIds}`, or
+  `attachments` in a new comment. Rules:
+  - *Who:* attaching needs what a comment needs (Comment, or owning the record) or EditItems (`permissions.attach`),
+    and never on a deleted record; a record's file is removed (`DELETE …/attachments/{aid}`) by whoever attached it
+    while they may still attach, or by someone who may edit the record; a comment's files go only with the comment.
+  - *Checks:* only the person's own uploads, each passing `BlobStore.Attachable` again under today's storage settings
+    (blocked extensions in any case/with or without the dot, the size limit, an infected scan) — all or none; at most
+    20 files per request or comment and 500 live files per record (its comments' included); a file already attached
+    stays once.
+  - *Reading:* `GET …/attachments` lists the record's files and those of the comments the person reads (none of a
+    deleted comment, an internal comment's only through the record's permissions); `FormBlobAccess` serves a file on
+    the same terms, and a removed file is no longer served (its row stays: `removed_at`, `removed_by`).
+  - *History, audit, watchers:* attaching and removing a record's file are rows of the record's history (actions
+    `attach`/`detach`, the change `$attachments` {from: files removed, to: files attached}, each as a file field's
+    value), audited (`record.attachment_added`/`record.attachment_removed`; a comment's files in `record.commented` and
+    `record.comment_deleted`) and told to watchers in the digest («پیوست تازه»/«پیوستی برداشته شد», the comment line
+    with «(n پیوست)»); automation rules do not react to them (no create/update/status event, and a dry run skips them).
 - **Links** (`forms.record_links`): relates to / blocks / is blocked by / duplicates / parent–child between records
   of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number).
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the

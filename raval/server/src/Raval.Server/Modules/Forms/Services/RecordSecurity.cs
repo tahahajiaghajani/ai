@@ -41,8 +41,8 @@ public sealed class RecordSecurity(Db db, AccessService access)
     /// SQL boolean over r and rs: the person reads the record through its permissions — ViewItems from the form's ACL
     /// (its row filters applied; for people who do not design the list, nothing when the list reads «own records only»)
     /// or from the record's own ACL — and not merely as the person who submitted it (AddItems holders read their own
-    /// records). Internal comments are for these people only (docs/spec/WORK.md §D): every read path of comments filters
-    /// with it (<see cref="CanReadInternal"/> for one record).
+    /// records). Internal comments and the files they carry are for these people only (docs/spec/WORK.md §D): every read
+    /// path of comments and of their files filters with it (<see cref="CanReadInternal"/> for one record).
     /// </summary>
     public Task<string> InternalPredicate(UserContext who, FormRow form, ParsedSchema schema, DynamicParameters args, CancellationToken ct = default) =>
         Build(who, form, schema, Perm.ViewItems, args, throughPermissions: true, ct);

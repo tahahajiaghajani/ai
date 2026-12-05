@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { Alert, Avatar, Button, Card, Col, Empty, Popconfirm, Popover, Row, Space, Spin, Tag, Timeline, Tooltip, Typography, message, theme } from "antd";
 import {
-  BranchesOutlined, CommentOutlined, DeleteOutlined, EditOutlined, LinkOutlined, LockOutlined, ReloadOutlined, ThunderboltOutlined, UserOutlined,
+  BranchesOutlined, CommentOutlined, DeleteOutlined, EditOutlined, LinkOutlined, LockOutlined, PaperClipOutlined, ReloadOutlined, ThunderboltOutlined,
+  UserOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
@@ -18,6 +19,7 @@ import type { InstanceDetail, TimelineEntry } from "@/modules/process/api";
 import { ACTION_LABEL as CASE_ACTION_LABEL, NODE_LABEL, OutcomeTag } from "@/modules/process/shared";
 import type { RecordView } from "../api";
 import { collabApi, collabKeys, type CommentItem, type HistoryEntry, type LinkItem } from "./api";
+import { CommentFiles } from "./AttachmentsPanel";
 import { CommentComposer } from "./CommentComposer";
 import { LinkedRecord } from "./LinksPanel";
 import { Markdown } from "./Markdown";
@@ -84,6 +86,7 @@ export function ActivityStream({ formId, recordId, view }: { formId: string; rec
   };
   const sent = () => {
     qc.invalidateQueries({ queryKey: collabKeys.comments(recordId) });
+    qc.invalidateQueries({ queryKey: collabKeys.attachments(recordId) }); // the files it carries
     qc.invalidateQueries({ queryKey: collabKeys.watchers(recordId) }); // writing a comment makes one a watcher
   };
 
@@ -149,8 +152,12 @@ export function ActivityStream({ formId, recordId, view }: { formId: string; rec
 
 // ------------------------------------------------------------------------------------------ one item
 
-const HISTORY_LABEL: Record<string, string> = { create: "ثبت", update: "ویرایش", status: "تغییر وضعیت", delete: "حذف", restore: "بازگردانی" };
-const HISTORY_COLOR: Record<string, string> = { create: "green", update: "blue", status: "purple", delete: "red", restore: "orange" };
+const HISTORY_LABEL: Record<string, string> = {
+  create: "ثبت", update: "ویرایش", status: "تغییر وضعیت", delete: "حذف", restore: "بازگردانی", attach: "پیوست فایل", detach: "برداشتن پیوست",
+};
+const HISTORY_COLOR: Record<string, string> = {
+  create: "green", update: "blue", status: "purple", delete: "red", restore: "orange", attach: "cyan", detach: "gray",
+};
 
 function colorOf(i: ActivityItem): string {
   switch (i.kind) {
@@ -165,7 +172,7 @@ function colorOf(i: ActivityItem): string {
 function iconOf(i: ActivityItem): ReactNode {
   switch (i.kind) {
     case "comment": return <CommentOutlined />;
-    case "history": return <EditOutlined />;
+    case "history": return i.history!.action === "attach" || i.history!.action === "detach" ? <PaperClipOutlined /> : <EditOutlined />;
     case "link": return <LinkOutlined />;
     case "automation": return <ThunderboltOutlined />;
     default: return <BranchesOutlined />;
@@ -197,6 +204,7 @@ function CommentRow({ c, formId, recordId, focused }: { c: CommentItem; formId: 
     try {
       await collabApi.removeComment(formId, recordId, c.id);
       qc.invalidateQueries({ queryKey: collabKeys.comments(recordId) });
+      qc.invalidateQueries({ queryKey: collabKeys.attachments(recordId) }); // its files go with it
     } catch (e) {
       message.error(errorMessage(e));
     }
@@ -247,10 +255,13 @@ function CommentRow({ c, formId, recordId, focused }: { c: CommentItem; formId: 
       {editing ? (
         <div style={{ marginTop: 6 }}>
           <CommentComposer formId={formId} recordId={recordId} onSent={edited} onCancel={() => setEditing(false)}
-            edit={{ commentId: c.id, body: c.body, internal, groups: c.groupMentions }} />
+            edit={{ commentId: c.id, body: c.body, internal, groups: c.groupMentions, files: c.attachments?.length ?? 0 }} />
         </div>
       ) : (
-        <div style={{ marginTop: 4 }}><Markdown text={c.body} renderText={marked} /></div>
+        <>
+          {c.body && <div style={{ marginTop: 4 }}><Markdown text={c.body} renderText={marked} /></div>}
+          <CommentFiles files={c.attachments ?? []} />
+        </>
       )}
     </div>
   );
@@ -292,6 +303,20 @@ function HistoryRow({ h, schema }: { h: HistoryEntry; schema: FormSchema }) {
     const text = formatValue(f, v);
     return text === "" ? <span className="muted">(خالی)</span> : text;
   };
+  if (h.action === "attach" || h.action === "detach") {
+    // the files attached ({to}) or removed ({from}), by name
+    const c = h.changes["$attachments"];
+    const side = h.action === "attach" ? c?.to : c?.from;
+    const files = (Array.isArray(side) ? side : []) as { name?: string }[];
+    return (
+      <Space wrap size={6}>
+        <Tag color={HISTORY_COLOR[h.action]} style={{ marginInlineEnd: 0 }}>{HISTORY_LABEL[h.action]}</Tag>
+        <span>{h.changedByName ?? "سامانه"}</span>
+        <span>{files.map((f, i) => <Fragment key={i}>{i > 0 && "، "}«<bdi>{f.name ?? "—"}</bdi>»</Fragment>)}</span>
+        <When at={h.changedAt} />
+      </Space>
+    );
+  }
   const changes = h.action === "create" ? [] : Object.entries(h.changes);
   return (
     <div>

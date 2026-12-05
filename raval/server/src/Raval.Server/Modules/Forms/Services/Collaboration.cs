@@ -955,6 +955,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         public string Body { get; set; } = "";
         public string Visibility { get; set; } = "public";
         public DateTime CreatedAt { get; set; }
+        /// <summary>the files it carries</summary>
+        public int Files { get; set; }
     }
 
     /// <summary>
@@ -1011,7 +1013,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             where h.id = any(@ids) and h.record_id = @recordId order by h.id
             """, new { ids = historyIds, recordId }, ct))).ToList();
         var comments = (await c.QueryAsync<CommentRow>(tx.Cmd("""
-            select x.id, x.author_id, u.display_name as author_name, x.body, x.visibility, x.created_at
+            select x.id, x.author_id, u.display_name as author_name, x.body, x.visibility, x.created_at,
+                   (select count(*) from forms.record_attachments a where a.comment_id = x.id and a.removed_at is null)::int as files
             from forms.record_comments x left join iam.users u on u.id = x.author_id
             where x.id = any(@ids) and x.record_id = @recordId and x.deleted_at is null order by x.created_at, x.id
             """, new { ids = events.Where(e => e.CommentId is not null).Select(e => e.CommentId!.Value).ToArray(), recordId }, ct))).ToList();
@@ -1024,6 +1027,10 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var possible = await PossibleReaders(tx, form, row, watchers.Select(w => w.Id).ToList(), ct);
         var mentioned = comments.Count == 0 ? [] : (await c.QueryAsync<(Guid CommentId, Guid UserId)>(tx.Cmd(
             "select comment_id, user_id from forms.comment_mentions where comment_id = any(@ids)", new { ids = comments.Select(x => x.Id).ToArray() }, ct))).ToHashSet();
+        // the files attached to the record now (blob ids): of those attached or removed meanwhile, what still stands
+        var liveFiles = !history.Any(h => h.Action is "attach" or "detach") ? new HashSet<string>()
+            : (await c.QueryAsync<Guid>(tx.Cmd("select blob_id from forms.record_attachments where record_id = @recordId and comment_id is null and removed_at is null",
+                new { recordId }, ct))).Select(b => b.ToString()).ToHashSet();
         var sent = 0;
         foreach (var w in watchers)
         {
@@ -1044,7 +1051,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             // the record's history is theirs to read as on its page (RecordStore.History): ViewVersions, or owning the record
             var reading = new Reading(perms.Has(Perm.ViewSensitive), await security.FieldAccess(reader, schema, current, ct),
                 perms.Has(Perm.ViewVersions) || row.OwnerId == w.Id);
-            if (Compose(form, row, schema, current, history, w.Id, cs, reading) is not { } n) continue;
+            if (Compose(form, row, schema, current, history, w.Id, cs, reading, liveFiles) is not { } n) continue;
             await notifier.Add(tx, new NotificationInput(w.Id, "forms.watch", n.Title, n.Body, n.Link, new { recordId = row.Id, formId = form.Id, events = n.Count }), ct);
             sent++;
         }
@@ -1103,11 +1110,12 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// The notification of one watcher about the record's new history rows (<paramref name="history"/>, their own among
     /// them) and comments: values as on their record page (masked without ViewSensitive, fields hidden for them left out
     /// — an edit of only such fields is not mentioned at all). Someone who may read the record's history is told who
-    /// changed what, row by row; anyone else only how the record now stands (<see cref="Summary"/>). Null when nothing is
-    /// left to say.
+    /// changed what, row by row (files attached and removed by name); anyone else only how the record now stands
+    /// (<see cref="Summary"/>, with the files attached now: <paramref name="liveFiles"/>). A comment says how many files it
+    /// carries. Null when nothing is left to say.
     /// </summary>
     private static Composed? Compose(FormRow form, RecordRow row, ParsedSchema schema, ParsedSchema current, List<HistoryRow> history, Guid watcher,
-        List<CommentRow> comments, Reading reading)
+        List<CommentRow> comments, Reading reading, IReadOnlySet<string> liveFiles)
     {
         var lines = new List<string>();
         int changes = 0, said = 0, told = 0;
@@ -1122,6 +1130,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                     "create" => $"{actor} رکورد را ثبت کرد.",
                     "delete" => $"{actor} رکورد را حذف کرد.",
                     "restore" => $"{actor} رکورد را بازگرداند.",
+                    "attach" => $"{actor} {FileNames(FilesOf(h, "to").ConvertAll(f => f.Name))} را پیوست کرد.",
+                    "detach" => $"{actor} پیوست {FileNames(FilesOf(h, "from").ConvertAll(f => f.Name))} را برداشت.",
                     _ => Changes(h.Changes, schema, current, reading.CanSensitive, reading.Access) is { Count: > 0 } parts ? $"{actor}: {string.Join("؛ ", parts)}" : null,
                 };
                 if (line is null) continue;
@@ -1129,7 +1139,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                 only = h.Action;
                 if (lines.Count < MaxLines) { lines.Add(line); told++; }
             }
-        else if (Summary(row, schema, current, history, watcher, reading) is { Lines.Count: > 0 } summary)
+        else if (Summary(row, schema, current, history, watcher, reading, liveFiles) is { Lines.Count: > 0 } summary)
         {
             // one event: the record as it now stands
             changes = told = 1;
@@ -1139,7 +1149,13 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         foreach (var x in comments)
         {
             said++;
-            if (lines.Count < MaxLines) { lines.Add($"{(x.Visibility == "internal" ? "نظر داخلی" : "نظر")} {x.AuthorName ?? "—"}: «{Clip(Plain(x.Body), 160)}»"); told++; }
+            if (lines.Count >= MaxLines) continue;
+            // a comment of files only says how many it carries
+            var text = Clip(Plain(x.Body), 160);
+            var files = x.Files > 0 ? $"{Fa(x.Files)} پیوست" : "";
+            var content = text.Length == 0 ? files : files.Length == 0 ? $"«{text}»" : $"«{text}» ({files})";
+            lines.Add($"{(x.Visibility == "internal" ? "نظر داخلی" : "نظر")} {x.AuthorName ?? "—"}: {content}");
+            told++;
         }
         var count = changes + said;
         if (count == 0) return null;
@@ -1147,7 +1163,11 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var name = Name(row, form);
         var title = said == 0
             ? count > 1 ? $"{Fa(count)} تغییر در «{name}»"
-              : only switch { "create" => $"«{name}» ثبت شد", "delete" => $"«{name}» حذف شد", "restore" => $"«{name}» بازگردانده شد", _ => $"«{name}» تغییر کرد" }
+              : only switch
+              {
+                  "create" => $"«{name}» ثبت شد", "delete" => $"«{name}» حذف شد", "restore" => $"«{name}» بازگردانده شد",
+                  "attach" => $"پیوست تازه در «{name}»", "detach" => $"پیوستی از «{name}» برداشته شد", _ => $"«{name}» تغییر کرد",
+              }
             : changes == 0 ? (count == 1 ? $"نظر تازه روی «{name}»" : $"{Fa(count)} نظر تازه روی «{name}»")
             : $"{Fa(count)} رویداد تازه در «{name}»";
         var body = string.Join("\n", lines);
@@ -1161,11 +1181,12 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// against how it stood before others' first change — the fields (and the status) others changed that now hold
     /// another value, with their current values as the person's record page shows them, and whether it went to the
     /// recycle bin or came back — never a value that stood in between (one changed and changed back is not mentioned at
-    /// all) nor who made which change. A record someone else wrote meanwhile is just «ثبت شد». The action (create,
-    /// delete, restore or update) picks the title.
+    /// all) nor who made which change. A record someone else wrote meanwhile is just «ثبت شد». Of its files (attached
+    /// without a file field): those others attached that are still there, and those they removed that are gone. The action
+    /// (create, delete, restore, attach, detach or update) picks the title.
     /// </summary>
     private static (List<string> Lines, string Action) Summary(RecordRow row, ParsedSchema schema, ParsedSchema current, List<HistoryRow> history, Guid watcher,
-        Reading reading)
+        Reading reading, IReadOnlySet<string> liveFiles)
     {
         // their own changes are not news to them: what counts is the record before the first change someone else made
         var news = history.Where(h => h.ChangedBy != watcher).ToList();
@@ -1179,7 +1200,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             lines.Add(bin.Action == "restore" ? "رکورد بازگردانده شد." : "رکورد حذف شد.");
         }
         var before = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
-        foreach (var h in news)
+        foreach (var h in news.Where(h => h.Action is not ("attach" or "detach")))
             foreach (var (key, change) in h.Changes)
                 before.TryAdd(key, change?["from"]);
         var changed = new JsonObject();
@@ -1189,12 +1210,65 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             if (!(FormValidator.Empty(was) && FormValidator.Empty(now)) && !JsonNode.DeepEquals(was, now))
                 changed[key] = new JsonObject { ["to"] = now?.DeepClone() };
         }
+        var fields = false;
         if (Changes(changed, schema, current, reading.CanSensitive, reading.Access) is { Count: > 0 } parts)
         {
             lines.Add(string.Join("؛ ", parts));
             action = "update";
+            fields = true;
         }
+        var (added, removed) = NetFiles(news, liveFiles);
+        if (added.Count > 0) lines.Add($"پیوست تازه: {FileNames(added)}");
+        if (removed.Count > 0) lines.Add($"پیوست برداشته شد: {FileNames(removed)}");
+        if (!fields && action == "update" && (added.Count > 0) != (removed.Count > 0)) action = added.Count > 0 ? "attach" : "detach";
         return (lines, action);
+    }
+
+    /// <summary>The files of an attach (to) or detach (from) history row: (blob id, name).</summary>
+    private static List<(string Id, string Name)> FilesOf(HistoryRow h, string side) =>
+        h.Changes[RecordStore.AttachmentsKey]?[side] is JsonArray files
+            ? files.OfType<JsonObject>().Select(f => (J.Str(f, "id") ?? "", J.Str(f, "name") ?? "")).ToList()
+            : [];
+
+    /// <summary>
+    /// The names of the files <paramref name="news"/> attached that are still attached (<paramref name="liveFiles"/>: blob
+    /// ids), and of those it removed that are not — one attached and removed again, or removed and attached again, is
+    /// neither — in the order of the events.
+    /// </summary>
+    private static (List<string> Added, List<string> Removed) NetFiles(List<HistoryRow> news, IReadOnlySet<string> liveFiles)
+    {
+        var added = new List<(string Id, string Name)>();
+        var removed = new List<(string Id, string Name)>();
+        foreach (var h in news.Where(h => h.Action is "attach" or "detach"))
+        {
+            var attach = h.Action == "attach";
+            var (into, from) = attach ? (added, removed) : (removed, added);
+            foreach (var f in FilesOf(h, attach ? "to" : "from"))
+            {
+                var i = from.FindIndex(x => x.Id == f.Id);
+                if (i >= 0) from.RemoveAt(i);
+                else into.Add(f);
+            }
+        }
+        return (added.Where(f => liveFiles.Contains(f.Id)).Select(f => f.Name).ToList(),
+            removed.Where(f => !liveFiles.Contains(f.Id)).Select(f => f.Name).ToList());
+    }
+
+    private const int MaxFileNames = 3;
+
+    // first strong isolate … pop directional isolate: a name in its own direction inside a Persian line
+    private static readonly string Fsi = ((char)0x2068).ToString(), Pdi = ((char)0x2069).ToString();
+
+    /// <summary>«a.pdf»، «b.png»: at most three names (each with Latin letters or digits read in its own direction), then
+    /// how many more.</summary>
+    private static string FileNames(IReadOnlyList<string> names)
+    {
+        var shown = string.Join("، ", names.Take(MaxFileNames).Select(n =>
+        {
+            var name = Clip(n, 60);
+            return "«" + (name.Any(AsciiLetterOrDigit) ? Fsi + name + Pdi : name) + "»";
+        }));
+        return names.Count > MaxFileNames ? $"{shown} و {Fa(names.Count - MaxFileNames)} فایل دیگر" : shown;
     }
 
     /// <summary>«label: new value» of the fields of one history row this person may see.</summary>

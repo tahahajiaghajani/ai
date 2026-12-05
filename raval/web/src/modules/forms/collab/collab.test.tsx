@@ -1,11 +1,14 @@
 // The record page's collaboration pieces as people see them: the merged activity stream (with its filter), the comment
 // box and the refusal of a mention, comments' markdown, internal comments, edits and their history, @«group» mentions,
-// links to confidential records, and watching. Run: npx vitest run src/modules/forms/collab
+// files attached to the record and to comments, links to confidential records, and watching.
+// Run: npx vitest run src/modules/forms/collab
 import { act } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { message } from "antd";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
 import type { RecordView } from "../api";
 import { ActivityStream } from "./ActivityStream";
+import { AttachmentsPanel } from "./AttachmentsPanel";
 import { LinksPanel } from "./LinksPanel";
 import { WatchButton } from "./WatchButton";
 
@@ -239,6 +242,238 @@ describe("discussing a record", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({
       body: "@«کمیتهٔ اعتبار» لطفاً بررسی کنید.", visibility: "internal", mentions: [{ type: "group", id: "g1" }],
     });
+    await page.unmount();
+  }, 30_000);
+});
+
+/**
+ * Uploads (POST /api/files, multipart) behind the fake API: each file's name is kept, a file `refuse` names a reason for
+ * is refused with it (400, as the blob store refuses a blocked type), the others are answered with ids b1, b2, … in the
+ * order they were sent.
+ */
+const uploads = (refuse: (name: string) => string | undefined = () => undefined) => {
+  const names: string[] = [];
+  let n = 0;
+  const inner = globalThis.fetch as any;
+  vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+    if (!(init?.body instanceof FormData)) return inner(input, init);
+    const file = init.body.get("file") as File;
+    names.push(file.name);
+    const reason = refuse(file.name);
+    if (reason) return { ok: false, status: 400, text: async () => JSON.stringify({ status: 400, code: "blocked_type", title: reason }) };
+    const uploaded = [{ id: `b${++n}`, name: file.name, size: file.size, contentType: file.type }];
+    return { ok: true, status: 200, text: async () => JSON.stringify(uploaded) };
+  }));
+  return names;
+};
+
+/** Files chosen in an Upload's file dialog (or dropped on it). */
+const choose = async (input: HTMLInputElement, files: File[]) => {
+  Object.defineProperty(input, "files", { value: files, configurable: true });
+  await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+};
+
+/** A paste of files (a screenshot, files copied in the file manager) on an element. */
+const paste = async (target: Element, files: File[]) => {
+  const e = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(e, "clipboardData", { value: { files, items: [], types: files.length ? ["Files"] : [] } });
+  await act(async () => { target.dispatchEvent(e); });
+  return e;
+};
+
+const screenshot = () => new File([new Uint8Array(64)], "image.png", { type: "image/png" });
+
+describe("attaching files", () => {
+  // the toasts render through their own React root, which outlives a test's page: record them instead
+  beforeEach(() => {
+    for (const kind of ["success", "error"] as const) vi.spyOn(message, kind).mockImplementation((() => Promise.resolve(true)) as any);
+  });
+  afterEach(() => vi.restoreAllMocks());
+  const toasts = (kind: "success" | "error") => vi.mocked(message[kind]).mock.calls.map((c) => String(c[0]));
+
+  const withFiles = (attach = true): RecordView => {
+    const v = view({ data: { docs: [{ id: "bf1", name: "شناسنامه.jpg", size: 3 * 1024 }] } });
+    v.schema = { components: [{ type: "files", key: "docs", label: "مدارک" }] };
+    v.permissions.attach = attach;
+    return v;
+  };
+  const attachments = () => [
+    {
+      id: "a1", blobId: "b11", name: "contract-v2.pdf", size: 2048, contentType: "application/pdf", internal: false,
+      addedBy: "u1", addedByName: "علی رضایی", addedAt: "2026-11-03T08:00:00Z", mine: true, canRemove: true,
+    },
+    {
+      id: "a2", blobId: "b12", name: "screen.png", size: 900, contentType: "image/png", commentId: "c7", internal: true,
+      addedBy: "u2", addedByName: "سارا کریمی", addedAt: "2026-11-04T08:00:00Z", mine: false, canRemove: false,
+    },
+  ];
+
+  it("lists the files of the record's fields, its own and its comments', and removes only those the person may", async () => {
+    let list = attachments();
+    const calls = fakeApi({
+      [`GET ${R}/attachments`]: () => list,
+      [`DELETE ${R}/attachments/a1`]: () => { list = list.filter((a) => a.id !== "a1"); return { ok: true }; },
+    });
+    const opened: string[] = [];
+    const page = await renderRoutes([{
+      path: "/r", element: <AttachmentsPanel formId="f1" recordId="r1" view={withFiles()} active onComment={(id) => opened.push(id)} />,
+    }], "/r");
+    await waitFor(() => page.div.textContent!.includes("contract-v2.pdf"), "the files");
+    const text = page.div.textContent!;
+    expect(text).toContain("شناسنامه.jpg");
+    expect(text).toContain("مدارک"); // the field it is in
+    expect(text).toContain("۲ کیلوبایت");
+    const hrefs = [...page.div.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    expect(hrefs).toEqual(expect.arrayContaining(["/api/files/b11", "/api/files/b11?download=true", "/api/files/b12", "/api/files/bf1?download=true"]));
+
+    // a comment's file: its comment opens; an internal comment's is marked
+    const row = [...page.div.querySelectorAll(".ant-list-item")].find((li) => li.textContent!.includes("screen.png"))!;
+    expect(row.textContent).toContain("داخلی");
+    await click([...row.querySelectorAll("a")].find((a) => a.textContent!.includes("در نظر سارا کریمی")) as HTMLElement);
+    expect(opened).toEqual(["c7"]);
+
+    // only the record's own file the person may remove has the button; removing asks first
+    const removers = page.div.querySelectorAll<HTMLButtonElement>("button[aria-label='برداشتن پیوست']");
+    expect(removers.length).toBe(1);
+    await click(removers[0]);
+    await waitFor(() => !!document.body.querySelector(".ant-popconfirm"), "the confirmation");
+    await click(button(document.body.querySelector(".ant-popconfirm")!, "برداشتن"));
+    await waitFor(() => !page.div.textContent!.includes("contract-v2.pdf"), "the file to go");
+    expect(calls.some((c) => c.method === "DELETE" && c.path === `${R}/attachments/a1`)).toBe(true);
+    await page.unmount();
+  }, 30_000);
+
+  it("attaches chosen files in one request, says which the server refused, and attaches a screenshot pasted on the tab", async () => {
+    const calls = fakeApi({
+      [`GET ${R}/attachments`]: () => [],
+      [`POST ${R}/attachments`]: (b) => ({ attached: b.blobIds.length }),
+    });
+    const names = uploads((name) => (name.endsWith(".exe") ? "بارگذاری فایل‌های «.exe» مجاز نیست." : undefined));
+    const page = await renderRoutes([{ path: "/r", element: <AttachmentsPanel formId="f1" recordId="r1" view={withFiles()} active onComment={() => {}} /> }], "/r");
+    await waitFor(() => page.div.textContent!.includes("شناسنامه.jpg"), "the tab");
+    const input = page.div.querySelector<HTMLInputElement>("input[type=file]")!;
+    expect(input.multiple).toBe(true);
+
+    await choose(input, [
+      new File(["%PDF"], "گزارش.pdf", { type: "application/pdf" }),
+      new File(["MZ"], "setup.exe", { type: "application/octet-stream" }),
+      new File(["x,y"], "list.csv", { type: "text/csv" }),
+    ]);
+    await waitFor(() => calls.some((c) => c.method === "POST" && c.path === `${R}/attachments`), "the attach request");
+    expect(names).toEqual(["گزارش.pdf", "setup.exe", "list.csv"]);
+    // the refused file is named, the others are attached together
+    expect(calls.filter((c) => c.method === "POST" && c.path === `${R}/attachments`).map((c) => c.body)).toEqual([{ blobIds: ["b1", "b2"] }]);
+    await waitFor(() => toasts("success").length === 1, "the success");
+    expect(toasts("success")).toEqual(["۲ فایل پیوست شد."]);
+    // the name isolated (first strong), so a Latin name keeps its order in the Persian text
+    expect(toasts("error")).toEqual([`«${String.fromCharCode(0x2068)}setup.exe${String.fromCharCode(0x2069)}»: بارگذاری فایل‌های «.exe» مجاز نیست.`]);
+
+    // a paste into a text box is that box's own
+    const box = document.createElement("textarea");
+    page.div.appendChild(box);
+    await paste(box, [screenshot()]);
+    expect(names.length).toBe(3);
+
+    // a screenshot pasted on the tab is uploaded under a name people can read, and attached
+    const e = await paste(document.body, [screenshot()]);
+    expect(e.defaultPrevented).toBe(true);
+    await waitFor(() => calls.filter((c) => c.method === "POST" && c.path === `${R}/attachments`).length === 2, "the screenshot");
+    expect(names[3]).toMatch(/^تصویر [۰-۹]{4}-[۰-۹]{2}-[۰-۹]{2} [۰-۹]{2}-[۰-۹]{2}\.png$/);
+    expect(calls.filter((c) => c.method === "POST" && c.path === `${R}/attachments`).at(-1)?.body).toEqual({ blobIds: ["b3"] });
+    await page.unmount();
+  }, 30_000);
+
+  it("offers nothing to attach to someone who may not, nor on a tab that is not shown", async () => {
+    const calls = fakeApi({ [`GET ${R}/attachments`]: () => attachments() });
+    const names = uploads();
+    const reader = await renderRoutes([{ path: "/r", element: <AttachmentsPanel formId="f1" recordId="r1" view={withFiles(false)} active onComment={() => {}} /> }], "/r");
+    await waitFor(() => reader.div.textContent!.includes("contract-v2.pdf"), "the files");
+    expect(reader.div.querySelector("input[type=file]")).toBeNull();
+    await paste(document.body, [screenshot()]);
+    await reader.unmount();
+
+    const hiddenTab = await renderRoutes([{ path: "/r", element: <AttachmentsPanel formId="f1" recordId="r1" view={withFiles()} active={false} onComment={() => {}} /> }], "/r");
+    await waitFor(() => !!hiddenTab.div.querySelector("input[type=file]"), "the tab");
+    await paste(document.body, [screenshot()]);
+    await hiddenTab.unmount();
+
+    const deleted = withFiles();
+    deleted.record.deletedAt = "2026-11-05T08:00:00Z";
+    const bin = await renderRoutes([{ path: "/r", element: <AttachmentsPanel formId="f1" recordId="r1" view={deleted} active onComment={() => {}} /> }], "/r");
+    await waitFor(() => bin.div.textContent!.includes("contract-v2.pdf"), "the files");
+    expect(bin.div.querySelector("input[type=file]")).toBeNull();
+    await bin.unmount();
+    expect(names).toEqual([]);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  }, 30_000);
+
+  it("lets a comment carry files chosen, pasted or dropped, and be only files", async () => {
+    const calls = routes({ [`POST ${R}/comments`]: () => ({ id: "c8" }) });
+    const names = uploads();
+    const page = await renderRoutes([{ path: "/r", element: <ActivityStream formId="f1" recordId="r1" view={view()} /> }], "/r");
+    await waitFor(() => !!page.div.querySelector("textarea"), "the comment box");
+    const box = page.div.querySelector("textarea")!;
+    expect(button(page.div, "ارسال نظر").disabled).toBe(true);
+
+    await choose(page.div.querySelector<HTMLInputElement>("input[type=file]")!, [new File(["%PDF"], "نامهٔ بانک.pdf", { type: "application/pdf" })]);
+    await waitFor(() => page.div.textContent!.includes("نامهٔ بانک.pdf"), "the chosen file");
+    const pasted = await paste(box, [screenshot()]);
+    expect(pasted.defaultPrevented).toBe(true);
+    await waitFor(() => [...page.div.querySelectorAll(".ant-tag")].some((t) => /^تصویر .+\.png/.test(t.textContent!)), "the pasted screenshot");
+    expect(box.value).toBe("");
+
+    // dropped on the box
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", { value: { files: [new File(["a"], "notes.txt", { type: "text/plain" })], types: ["Files"] } });
+    await act(async () => { box.dispatchEvent(drop); });
+    await waitFor(() => page.div.textContent!.includes("notes.txt"), "the dropped file");
+    expect(names.length).toBe(3);
+
+    // one taken away again before sending
+    const chip = [...page.div.querySelectorAll(".ant-tag")].find((t) => t.textContent!.includes("notes.txt"))!;
+    await click(chip.querySelector<HTMLElement>(".ant-tag-close-icon")!);
+    await waitFor(() => !page.div.textContent!.includes("notes.txt"), "the file to go");
+
+    // files alone make a comment
+    expect(button(page.div, "ارسال نظر").disabled).toBe(false);
+    await click(button(page.div, "ارسال نظر"));
+    await waitFor(() => calls.some((c) => c.method === "POST" && c.path === `${R}/comments`), "the comment");
+    expect(calls.find((c) => c.method === "POST" && c.path === `${R}/comments`)?.body).toEqual({ body: "", attachments: ["b1", "b2"] });
+    await waitFor(() => page.div.querySelectorAll(".ant-tag-close-icon").length === 0, "the box to empty");
+    await page.unmount();
+  }, 30_000);
+
+  it("shows a comment's pictures and files, and the record's files attached in its history", async () => {
+    routes({
+      [`GET ${R}/comments`]: () => [{
+        id: "c5", authorId: "u2", authorName: "سارا کریمی", body: "", createdAt: "2026-11-02T10:00:00Z", mine: true, editableUntil: new Date(Date.now() + 30 * 60_000).toISOString(),
+        mentions: [], attachments: [
+          { id: "a5", blobId: "b5", name: "screen.png", size: 900, contentType: "image/png" },
+          { id: "a6", blobId: "b6", name: "نامه.pdf", size: 3000, contentType: "application/pdf" },
+        ],
+      }],
+      [`GET ${R}/history`]: () => [{
+        id: 9, version: 3, action: "attach", changedByName: "مریم", changedAt: "2026-11-02T09:00:00Z",
+        changes: { $attachments: { label: "پیوست‌ها", type: "files", from: null, to: [{ id: "b7", name: "قرارداد.pdf", size: 10, contentType: "application/pdf" }], masked: false } },
+      }],
+    });
+    const page = await renderRoutes([{ path: "/r", element: <ActivityStream formId="f1" recordId="r1" view={view()} /> }], "/r");
+    await waitFor(() => !!page.div.querySelector("#activity-comment\\:c5 img"), "the comment's picture");
+    const row = page.div.querySelector("#activity-comment\\:c5")!;
+    const img = row.querySelector("img")!;
+    expect(img.getAttribute("src")).toBe("/api/files/b5");
+    expect(img.getAttribute("alt")).toBe("screen.png");
+    expect([...row.querySelectorAll("a")].find((a) => a.textContent!.includes("نامه.pdf"))?.getAttribute("href")).toBe("/api/files/b6");
+    expect(row.querySelector(".comment-markdown")).toBeNull(); // no text, no empty paragraph
+
+    // its text may be emptied, since it carries files
+    await click(row.querySelector<HTMLButtonElement>("button[aria-label='ویرایش نظر']")!);
+    expect(button(page.div, "ذخیرهٔ ویرایش").disabled).toBe(false);
+
+    const history = page.div.querySelector("#activity-history\\:9")!;
+    expect(history.textContent).toContain("پیوست فایل");
+    expect(history.textContent).toContain("مریم");
+    expect(history.textContent).toContain("«قرارداد.pdf»");
     await page.unmount();
   }, 30_000);
 });

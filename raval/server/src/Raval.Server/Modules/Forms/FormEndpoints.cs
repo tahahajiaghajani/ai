@@ -356,6 +356,28 @@ public static class FormEndpoints
             return Results.Ok(new { ok = true });
         });
 
+        // ---- files attached without a file field (the «پیوست‌ها» tab) and the files of comments: uploaded through /api/files
+        g.MapGet("/{id:guid}/records/{rid:guid}/attachments", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.Attachments(who, form, rid, ct));
+        });
+
+        g.MapPost("/{id:guid}/records/{rid:guid}/attachments", async (Guid id, Guid rid, AttachInput input, UserContext who, FormStore forms, RecordStore records,
+            CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(new { attached = await records.Attach(who, form, rid, input, ct) });
+        });
+
+        g.MapDelete("/{id:guid}/records/{rid:guid}/attachments/{aid:guid}", async (Guid id, Guid rid, Guid aid, UserContext who, FormStore forms, RecordStore records,
+            CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.Detach(who, form, rid, aid, ct);
+            return Results.Ok(new { ok = true });
+        });
+
         g.MapPost("/{id:guid}/records/{rid:guid}/securable", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
