@@ -431,6 +431,51 @@ public class AttachmentTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(["image.png", "letter.pdf", "memo.pdf"], Names(await Attachments(s.Clerk, s, rid)).Order(StringComparer.Ordinal).ToArray());
     }
 
+    [DbFact]
+    public async Task AProcessCasesRecordsFilesAreRemovedByWhoMayEditIt()
+    {
+        var s = await Init();
+        // a level that edits records without commenting: it attaches as the record's editor
+        var level = (await s.Admin.PostJson("/api/permission-levels", new { code = "at_edit_only", name = "ویرایش بدون نظر (آزمون)", permissions = new[] { "browse", "view", "edit" } }))["id"]!;
+        var editorId = await app.CreateUser("at_editor", displayName: "ویراستار پرونده‌ها");
+        await FormsKit.Grant(s.Admin, await FormsKit.SecurableOf(s.Admin, s.FormId), editorId, Guid.Parse(level.GetValue<string>()));
+        var editor = await app.Login("at_editor");
+        var rid = await Request(s, "وام پرونده‌دار");
+        Assert.Equal(200, await Attach(s.Sub, s, rid, await Upload(s.Sub, "contract.pdf")).Status());
+        Assert.Equal(200, await Attach(s.Clerk, s, rid, await Upload(s.Clerk, "note.pdf")).Status());
+        Assert.Equal(200, await Attach(editor, s, rid, await Upload(editor, "draft.pdf")).Status());
+        Assert.All((await Attachments(s.Clerk, s, rid)).AsArray(), a => Assert.True(a!["canRemove"]!.GetValue<bool>()));
+        string Id(JsonNode files, string name) => Named(files, name)["id"]!.GetValue<string>();
+
+        // the record becomes a process case's (what starting a process with its form does): it is edited from the kartable,
+        // on the record page only by people who manage the list — the clerk (EditItems) no longer edits it, and no longer
+        // removes the files others attached; their own they remove while they may attach (as a commenter)
+        await app.Database.Db.Exec("update forms.records set process_instance_id = gen_random_uuid() where id = @rid::uuid", new { rid });
+        var page = await s.Clerk.GetJson(Url(s, rid));
+        Assert.False(page["permissions"]!["edit"]!.GetValue<bool>());
+        Assert.True(page["permissions"]!["attach"]!.GetValue<bool>());
+        var files = await Attachments(s.Clerk, s, rid);
+        Assert.False(Named(files, "contract.pdf")["canRemove"]!.GetValue<bool>());
+        Assert.False(Named(files, "draft.pdf")["canRemove"]!.GetValue<bool>());
+        Assert.True(Named(files, "note.pdf")["canRemove"]!.GetValue<bool>());
+        var r = await s.Clerk.DeleteAsync(Url(s, rid, $"/attachments/{Id(files, "contract.pdf")}"));
+        Assert.Equal(403, (int)r.StatusCode);
+        Assert.Equal("فقط کسی که فایل را پیوست کرده یا ویرایشگر رکورد می‌تواند آن را بردارد.", await Title(r));
+        Assert.Equal(200, await s.Clerk.DeleteAsync(Url(s, rid, $"/attachments/{Id(files, "note.pdf")}")).Status());
+
+        // whose only right to attach was editing the record neither attaches now nor removes even their own file
+        Assert.False((await editor.GetJson(Url(s, rid)))["permissions"]!["attach"]!.GetValue<bool>());
+        Assert.All((await Attachments(editor, s, rid)).AsArray(), a => Assert.False(a!["canRemove"]!.GetValue<bool>()));
+        Assert.Equal(403, await Attach(editor, s, rid, await Upload(editor, "draft2.pdf")).Status());
+        Assert.Equal(403, await editor.DeleteAsync(Url(s, rid, $"/attachments/{Id(files, "draft.pdf")}")).Status());
+
+        // the submitter removes their own (they may still comment), the list's designer any
+        Assert.Equal(200, await s.Sub.DeleteAsync(Url(s, rid, $"/attachments/{Id(files, "contract.pdf")}")).Status());
+        Assert.True(Named(await Attachments(s.Admin, s, rid), "draft.pdf")["canRemove"]!.GetValue<bool>());
+        Assert.Equal(200, await s.Admin.DeleteAsync(Url(s, rid, $"/attachments/{Id(files, "draft.pdf")}")).Status());
+        Assert.Empty((await Attachments(s.Admin, s, rid)).AsArray());
+    }
+
     // ------------------------------------------------------------------ hidden records
 
     [DbFact]

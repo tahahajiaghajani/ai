@@ -781,7 +781,8 @@ public sealed partial class RecordStore(
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, fieldAccess, masked);
         var deleted = row.DeletedAt is not null;
         var manage = perms.Has(Perm.ManageLists);
-        var canEdit = !deleted && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        // EditItems on this record, and on a process case's record ManageLists as well (edited from the kartable)
+        var canEdit = await security.CanEdit(who, form, current, row, ct: ct);
         var canDelete = !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
         var mine = who.User is { } u && row.OwnerId == u.Id;
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
@@ -803,7 +804,7 @@ public sealed partial class RecordStore(
                 ["comment"] = comment,
                 // reads (and, with comment, writes) internal comments: reads the record through its permissions
                 ["internalComments"] = staff,
-                // attaches files to the record (its «پیوست‌ها» tab): what a comment needs, or EditItems
+                // attaches files to the record (its «پیوست‌ها» tab): what a comment needs, or editing it (edit above)
                 ["attach"] = attach,
                 ["history"] = perms.Has(Perm.ViewVersions) || mine,
                 ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),

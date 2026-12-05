@@ -143,6 +143,18 @@ public sealed class RecordSecurity(Db db, AccessService access)
     public Task<bool> CanComment(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default) =>
         CanComment(who, form, schema, row.Id, row.OwnerId, tx, ct);
 
+    /// <summary>
+    /// Whether the person may edit one record as the record page decides it (permissions.edit): not in the recycle bin,
+    /// EditItems on it through the same predicate as every list and, for a record of a process case, ManageLists as well —
+    /// such a record is edited from the kartable. What the record page grants its editors (attaching as one, removing
+    /// files others attached) follows it, never EditItems alone.
+    /// </summary>
+    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        if (row.DeletedAt is not null || !await Can(who, form, schema, row.Id, Perm.EditItems, tx, ct)) return false;
+        return row.ProcessInstanceId is null || who.IsSystem || (await RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists);
+    }
+
     /// <summary>Whether the person reads one record through its permissions (<see cref="InternalPredicate"/>): reads and
     /// writes its internal comments.</summary>
     public async Task<bool> CanReadInternal(UserContext who, FormRow form, ParsedSchema schema, Guid recordId, NpgsqlTransaction? tx = null, CancellationToken ct = default)

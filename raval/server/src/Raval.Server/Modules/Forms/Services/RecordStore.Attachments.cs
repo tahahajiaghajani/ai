@@ -1,7 +1,6 @@
 using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
-using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
@@ -17,9 +16,10 @@ public sealed record AttachInput(List<Guid>? BlobIds);
 /// <summary>
 /// Files attached to a record without a file field — its «پیوست‌ها»: dropped, chosen or pasted screenshots — and to its
 /// comments (forms.record_attachments, docs/spec/WORK.md §D). Attaching needs what writing a comment needs (Comment, or
-/// owning the record) or EditItems; the files are the attacher's own uploads, checked again by
-/// <see cref="BlobStore.Attachable"/>. A record's file is removed by whoever attached it (while they may still attach) or by
-/// someone who may edit the record; a comment's files go with the comment. Attaching and removing are rows of the record's
+/// owning the record) or editing the record (<see cref="RecordSecurity.CanEdit"/>: EditItems, and ManageLists on a process
+/// case's record); the files are the attacher's own uploads, checked again by <see cref="BlobStore.Attachable"/>. A
+/// record's file is removed by whoever attached it (while they may still attach) or by someone who may edit the record;
+/// a comment's files go with the comment. Attaching and removing are rows of the record's
 /// history (action attach / detach under <see cref="AttachmentsKey"/>, which the watchers hear of) and of the audit. The
 /// record's readers see its files — a comment's only while the comment stands, an internal comment's only through the
 /// record's permissions — and <see cref="FormBlobAccess"/> serves them on the same terms.
@@ -38,12 +38,12 @@ public sealed partial class RecordStore
     public const int MaxRecordAttachments = 500;
 
     /// <summary>Attaching files to the record (not deleted): what a comment needs (<see cref="RecordSecurity.CanComment"/>:
-    /// owning it, or Comment on this record with its row filters), or EditItems on it.</summary>
+    /// owning it, or Comment on this record with its row filters), or editing it as the record page allows
+    /// (<see cref="RecordSecurity.CanEdit"/>).</summary>
     private async Task<bool> MayAttach(UserContext who, FormRow form, ParsedSchema current, RecordRow row, CancellationToken ct)
     {
         if (row.DeletedAt is not null) return false;
-        return await security.CanComment(who, form, current, row, ct: ct)
-            || await security.Can(who, form, current, row.Id, Perm.EditItems, ct: ct);
+        return await security.CanComment(who, form, current, row, ct: ct) || await security.CanEdit(who, form, current, row, ct: ct);
     }
 
     /// <summary>The files of one request, each once: none allowed unless <paramref name="required"/>.</summary>
@@ -65,7 +65,7 @@ public sealed partial class RecordStore
     /// The files of a record the person may read: those attached to it and those of the comments they read (none of a
     /// deleted comment, an internal comment's only through the record's permissions), oldest first, each with who added
     /// it, its comment and whether this person may remove it (canRemove: a record's file, by its attacher who may still
-    /// attach, or by someone who may edit the record).
+    /// attach, or by someone who may edit the record — <see cref="RecordSecurity.CanEdit"/>, as the record page decides it).
     /// </summary>
     public async Task<List<JsonObject>> Attachments(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
     {
@@ -73,7 +73,7 @@ public sealed partial class RecordStore
         var current = (await forms.Current(form, ct)).Parsed;
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
         var mayAttach = await MayAttach(who, form, current, row, ct);
-        var editor = row.DeletedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct);
+        var editor = await security.CanEdit(who, form, current, row, ct: ct);
         var items = await db.Rows("""
             select a.id, a.blob_id, b.file_name as name, b.size, b.content_type, a.comment_id, coalesce(c.visibility = 'internal', false) as internal,
                    a.added_by, u.display_name as added_by_name, a.added_at, coalesce(a.added_by = @me, false) as mine
@@ -165,7 +165,8 @@ public sealed partial class RecordStore
 
     /// <summary>
     /// Removes a file attached to the record: whoever attached it, while they may still attach to the record, or someone who
-    /// may edit the record. A comment's file goes only with its comment. The row stays (removed_at, removed_by) and the
+    /// may edit the record (<see cref="RecordSecurity.CanEdit"/>: on a process case's record, who manages the list). A
+    /// comment's file goes only with its comment. The row stays (removed_at, removed_by) and the
     /// removal is a row of the record's history and of the audit; the file is no longer served. A file of an internal
     /// comment is «not found» for people who may not read it.
     /// </summary>
@@ -182,7 +183,7 @@ public sealed partial class RecordStore
         if (a is null || (a.Visibility == "internal" && !await security.CanReadInternal(who, form, current, recordId, ct: ct)))
             throw ApiException.NotFound("پیوست پیدا نشد.");
         if (a.CommentId is not null) throw ApiException.Forbidden("فایل یک نظر با حذف همان نظر برداشته می‌شود.");
-        if (!await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && !(a.AddedBy == me && await MayAttach(who, form, current, row, ct)))
+        if (!await security.CanEdit(who, form, current, row, ct: ct) && !(a.AddedBy == me && await MayAttach(who, form, current, row, ct)))
             throw ApiException.Forbidden("فقط کسی که فایل را پیوست کرده یا ویرایشگر رکورد می‌تواند آن را بردارد.");
         await db.Tx(async (c, tx) =>
         {

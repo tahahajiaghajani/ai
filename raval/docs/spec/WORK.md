@@ -146,13 +146,16 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   drop on it; a comment may be files alone). Files are uploaded first (`POST /api/files`, one request each, so one
   refused file does not stop the others) and attached by id: `POST …/records/{rid}/attachments {blobIds}`, or
   `attachments` in a new comment. Rules:
-  - *Who:* attaching needs what a comment needs or EditItems (`permissions.attach`), and never on a deleted record;
+  - *Who:* attaching needs what a comment needs or editing the record as its page allows (`permissions.attach`;
+    `RecordSecurity.CanEdit`, `permissions.edit`: EditItems, and on a process case's record ManageLists as well — such
+    a record is edited from the kartable), and never on a deleted record;
     a comment needs owning the record or Comment on it through the records' predicate (`RecordSecurity.CanComment`):
     the row filters of the assignments that grant Comment apply, so Comment granted for a branch's records is none on
     the others a person merely views — for writing and editing comments (with files, internal ones), attaching, the
     mention suggestions, `permissions.comment` and the automation `comment` action alike. A record's file is removed
     (`DELETE …/attachments/{aid}`) by whoever attached it while they may still attach, or by someone who may edit the
-    record; a comment's files go only with the comment.
+    record (`CanEdit` again: on a process case's record EditItems alone removes no one else's file); a comment's files
+    go only with the comment.
   - *Checks:* only the person's own uploads, each passing `BlobStore.Attachable` again under today's storage settings
     (blocked extensions in any case/with or without the dot, of the name as Windows saves it — trailing dots and spaces
     dropped, so «setup.exe.» is an .exe; `SafeName` stores names so —, the size limit, an infected scan) — all or none; at most
