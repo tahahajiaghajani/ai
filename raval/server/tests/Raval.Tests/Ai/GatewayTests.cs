@@ -253,11 +253,14 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     {
         await Reset();
         var (_, limited) = await app.Provider("llm-limited");
+        await app.Settings(s => s.InteractiveTimeoutSeconds = 20);
         limited.FailChat = 1000;
         limited.FailStatus = System.Net.HttpStatusCode.TooManyRequests;
         limited.FailRetryAfter = TimeSpan.FromSeconds(2);
         var e = await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("x"), new AiCaller(Person, "assistant")));
         Assert.Equal(2, e.RetryAfterSeconds); // the provider's Retry-After, not a guess
+        // asked again after 2 s, then less and less often while it refuses (2, 4, 8 … s): not every 2 s until the deadline
+        Assert.InRange(limited.ChatCount, 2, 5);
         // rate limiting is not a fault: the circuit stays closed
         var router = app.Services.GetRequiredService<ProviderRouter>();
         Assert.Equal(BreakerState.Closed, router.Breaker(router.Specs.Single(t => t.ProviderName == "llm-limited").Id).State);

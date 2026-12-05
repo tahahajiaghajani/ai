@@ -586,6 +586,79 @@ public class SchedulerTests
         _s.Dispose();
     }
 
+    private static ExecResult TooMany(int seconds) =>
+        ExecResult.Retry(new AiBusyException(seconds, "سرویس مدل اکنون شلوغ است؛ کمی بعد دوباره تلاش کنید."), TimeSpan.FromSeconds(seconds));
+
+    /// <summary>Moves virtual time on second by second, with the scheduler's tick, until <paramref name="done"/> or the time is up.</summary>
+    private async Task Seconds(int seconds, Func<bool>? done = null)
+    {
+        for (var i = 0; i < seconds && done?.Invoke() != true; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            _s.Tick();
+            await Task.Delay(15);
+        }
+        await Task.Delay(50);
+    }
+
+    [Fact]
+    public async Task AProviderThatRefusesEverythingIsProbedOncePerPauseNotSentTheWholeQueue()
+    {
+        // a cloud provider whose rate-limit window is used up refuses every request with 429 and Retry-After 30 s
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target(capacity: 2));
+        var calls = Enumerable.Range(0, 10).Select(i => Chat(i)).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        await Wait.Until(() => _exec.RunningCount == 2, what: "two calls sent");
+        _exec.Immediate = (_, _) => TooMany(30);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w, TooMany(30));
+        await Task.Delay(200);
+        _s.Tick();
+        await Task.Delay(100);
+        // nothing else runs on the provider: none of the eight waiting calls is sent into the refusal, and they are told so
+        Assert.Equal(2, _exec.Started.Count);
+        Assert.All(_s.Snapshot().Items, i => Assert.True(i.Eta >= 29, $"call {i.Id} told {i.Eta} s"));
+        // two minutes of refusals: one probe each time the pause is over (30 s, then doubled), never a wave of waiting calls
+        await Seconds(120);
+        _output?.WriteLine($"requests in the 2 minutes the provider refused everything: {_exec.Started.Count}");
+        Assert.InRange(_exec.Started.Count, 3, 4);
+        // the provider takes calls again: a probe, then the limit grows back and every call is answered
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        await Seconds(240, () => calls.All(w => w.IsFinished));
+        Assert.All(calls, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task AnIdleTargetCutByA429IsProbedFromOneCallNotResetToAllItsSlots()
+    {
+        // the provider refused a call with nothing else running, and nobody asks for a while after its pause
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target(capacity: 4));
+        _exec.Immediate = (_, _) => TooMany(5);
+        var first = Chat(0, timeout: TimeSpan.FromSeconds(3));
+        _s.Enqueue(first);
+        await Wait.Until(() => first.IsFinished, what: "refused, and over before the provider's pause");
+        _exec.Immediate = null;
+        await Seconds(10);
+        // four people ask: one call probes the provider before the others follow, as it answers
+        var calls = Enumerable.Range(1, 4).Select(i => Chat(i)).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        await Wait.Until(() => _exec.RunningCount == 1, what: "a probe");
+        await Task.Delay(100);
+        Assert.Equal(1, _exec.RunningCount);
+        _exec.Finish(calls.First(_exec.IsRunning));
+        await Wait.Until(() => _exec.RunningCount == 2, what: "the limit grows as the provider answers");
+        // a minute without a 429: an idle target is back to its slots
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w);
+        await Wait.Until(() => calls.All(w => w.IsFinished || _exec.IsRunning(w)), what: "all sent");
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w);
+        await Seconds(60);
+        Assert.Equal(4, _s.Target("t1")!.Limiter.Limit);
+        _s.Dispose();
+    }
+
     [Fact]
     public async Task MemoryPressureHoldsBackgroundAndBulk()
     {

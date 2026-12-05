@@ -319,6 +319,7 @@ internal sealed class AiScheduler : IDisposable
         var bestGroup = int.MaxValue;
         double bestLoad = double.MaxValue;
         string? unavailable = null;
+        var now = _time.GetUtcNow();
         foreach (var (id, group) in item.Candidates)
         {
             if (item.Tried.Contains(id) || !_byId.TryGetValue(id, out var t) || t.Removed) continue;
@@ -332,6 +333,8 @@ internal sealed class AiScheduler : IDisposable
             if (accept is not null && !accept(t)) continue;
             var limit = Math.Max(1, t.Limiter.Limit);
             var load = (t.Waiting + t.Running) / (double)limit + (a.State == TargetState.Ready ? 0 : 1 + a.EtaSeconds / t.ServiceEstimate(item.Kind));
+            // a target its provider closed after a 429 is like one still loading: another of the group takes the call
+            if (t.Limiter.ClosedUntil > now) load += 1 + (t.Limiter.ClosedUntil - now).TotalSeconds / t.ServiceEstimate(item.Kind);
             if (best is null || load < bestLoad)
             {
                 best = t;
@@ -387,6 +390,8 @@ internal sealed class AiScheduler : IDisposable
                 var a = t.Availability();
                 if (a.State == TargetState.Unloaded && t.Spec.Wake is { } w) wakes.Add(w);
                 if (a.State != TargetState.Ready) continue;
+                // the provider refused a call while nothing else ran on it: no call until its pause is over (then one probes)
+                if (t.Limiter.ClosedUntil > now) continue;
                 ready.Add((t, a.Probe ? Math.Min(1, t.Limiter.Limit) : t.Limiter.Limit));
             }
             // one call at a time, to the target whose next call has waited longest (aged by class): the models of one
@@ -634,7 +639,8 @@ internal sealed class AiScheduler : IDisposable
                     }
                     break;
                 case ExecStatus.Retry:
-                    // what still runs is all the provider takes now: no call goes into the slot it just refused
+                    // what still runs is all the provider takes now: no call goes into the slot it just refused (and with
+                    // nothing running, none at all until its pause is over)
                     t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter);
                     foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
                     break;
@@ -680,6 +686,8 @@ internal sealed class AiScheduler : IDisposable
         {
             next = same;
             pause = OverloadPause(item.Overloads + 1, retryAfter);
+            // a target closed after the provider's 429 takes no call before it opens again
+            if (same.Limiter.ClosedUntil - now > pause) pause = same.Limiter.ClosedUntil - now;
             // the provider would take it again only after the call's deadline: the caller hears it now, not at the deadline
             if (now + pause >= item.DeadlineAt)
             {
@@ -861,7 +869,7 @@ internal sealed class AiScheduler : IDisposable
         for (var c = 0; c < item.Class; c++) ahead += t.Queues[c].Count;
         ahead += t.Queues[item.Class].EstimateAhead(item);
         var position = ahead + 1;
-        var eta = Eta(t, position, item);
+        var eta = Eta(t, position, item, now);
         if (item.NotBefore > now) eta = Math.Max(eta, (int)Math.Ceiling((item.NotBefore - now).TotalSeconds));
         if (!Admits(item.Class, pressure, bulk, now)) return new AiQueueStatus("paused", position, eta);
         if (a.State is TargetState.Loading or TargetState.Unloaded) return new AiQueueStatus("loading", position, eta + Math.Max(1, a.EtaSeconds));
@@ -870,16 +878,18 @@ internal sealed class AiScheduler : IDisposable
 
     /// <summary>Seconds until the call at <paramref name="position"/> starts: none while a slot it may take is free —
     /// not the reserved ones for work that is not interactive, none while its person runs as many calls as allowed —
-    /// else whole waves of calls.</summary>
-    private int Eta(SchedTarget t, int position, WorkItem item)
+    /// else whole waves of calls; a target the provider closed after a 429 takes nothing before its pause is over.</summary>
+    private int Eta(SchedTarget t, int position, WorkItem item, DateTimeOffset now)
     {
         var limit = Math.Max(1, t.Limiter.Limit);
         var free = Math.Max(0, limit - t.Running);
         if (item.Class > 0) free = Math.Min(free, Math.Max(0, limit - Reserved(limit) - (t.Running - t.RunningByClass[0])));
         if (!FlowEligible(item.Flow, item.Class)) free = 0;
+        var closed = t.Limiter.ClosedUntil > now ? (int)Math.Ceiling((t.Limiter.ClosedUntil - now).TotalSeconds) : 0;
+        if (closed > 0) free = 0;
         if (position <= free) return 0;
         var waves = Math.Ceiling((position - free) / (double)limit);
-        return (int)Math.Ceiling(waves * t.ServiceEstimate(item.Kind));
+        return closed + (int)Math.Ceiling(waves * t.ServiceEstimate(item.Kind));
     }
 
     /// <summary>Estimated seconds until a new call of this class would start (it joins the end of its flow).</summary>
@@ -893,7 +903,7 @@ internal sealed class AiScheduler : IDisposable
         foreach (var f in q.Flows)
             if (f.Key != item.Flow) ahead += Math.Min(f.Items.Count, k + 1);
         var a = t.Availability();
-        var eta = Eta(t, ahead + 1, item);
+        var eta = Eta(t, ahead + 1, item, _time.GetUtcNow());
         return a.State == TargetState.Ready ? eta : eta + Math.Max(1, a.EtaSeconds);
     }
 
