@@ -45,12 +45,18 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         public static readonly Group Empty = new([], false);
     }
 
-    /// <summary>The text as searched: bidi marks (a number copied from a page carries them) removed, trimmed, capped.</summary>
+    /// <summary>The text as searched: bidi controls (a number copied from a page carries them) removed, trimmed, capped.</summary>
     public static string Clean(string? q)
     {
-        var s = string.Concat((q ?? "").Where(c => c is not ('‎' or '‏' or (>= '‪' and <= '‮') or (>= '⁦' and <= '⁩')))).Trim();
+        var s = string.Concat((q ?? "").Where(c => !BidiControl(c))).Trim();
         return s.Length > MaxLength ? s[..MaxLength] : s;
     }
+
+    /// <summary>Every Bidi_Control character of Unicode: the Arabic letter mark (U+061C), LRM and RLM (U+200E–U+200F), the
+    /// embeddings and overrides (U+202A–U+202E) and the isolates (U+2066–U+2069). Invisible, so a text carrying one finds
+    /// nothing although it reads as the number shown.</summary>
+    private static bool BidiControl(char c) =>
+        c is '؜' or '‎' or '‏' or (>= '‪' and <= '‮') or (>= '⁦' and <= '⁩');
 
     public async Task<JsonObject> Search(UserContext who, string? q, int? limit, CancellationToken ct)
     {

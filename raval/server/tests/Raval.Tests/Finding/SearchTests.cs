@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Data;
 using Raval.Core.Persian;
+using Raval.Modules.Search;
 using Raval.Tests.Documents;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
@@ -113,6 +114,22 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(new[] { s.L1, s.C1, s.V1 }.Order(), Ids(await Search(s.Admin, s.L1Number), "records").Order());
         // a person who reads none of them finds none
         Assert.Empty(Ids(await Search(s.Outsider, s.L1Number), "records"));
+    }
+
+    [DbFact]
+    public async Task ANumberCopiedWithItsBidiMarksFindsItsRecordAndCase()
+    {
+        var s = await Init();
+        var (p, v) = await Process(s, "srch_marks");
+        var own = await Case(p, v, "PRC-1405-000041", "پروندهٔ نشانه‌دار", s.ClerkId);
+        foreach (var mark in SearchTextTests.BidiControls)
+        {
+            var name = $"U+{(int)mark[0]:X4}";
+            var record = Group(await Search(s.Clerk, mark + s.L1Number + mark), "records")["items"]!.AsArray()
+                .SingleOrDefault(i => i!["id"]!.GetValue<string>() == s.L1);
+            Assert.True(record?["exact"]?.GetValue<bool>() == true, name);
+            Assert.True(Ids(await Search(s.Clerk, mark + "PRC-1405-000041" + mark), "cases") is [var found] && found == own.ToString(), name);
+        }
     }
 
     [DbFact]
@@ -310,5 +327,23 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
     {
         var anonymous = app.Client();
         Assert.Equal(401, await anonymous.GetAsync("/api/search?q=test").Status());
+    }
+}
+
+/// <summary>The text the header search searches (<see cref="SearchService.Clean"/>).</summary>
+public class SearchTextTests
+{
+    /// <summary>Every Bidi_Control character of Unicode — ALM, LRM, RLM, LRE…RLO, LRI…PDI: a number copied from a
+    /// right-to-left page, or from a message that isolates it, carries some of them.</summary>
+    public static readonly string[] BidiControls =
+        ["؜", "‎", "‏", "‪", "‫", "‬", "‭", "‮", "⁦", "⁧", "⁨", "⁩"];
+
+    [Fact]
+    public void EveryBidiControlIsDroppedAndNothingElse()
+    {
+        foreach (var mark in BidiControls)
+            Assert.True(SearchService.Clean($" {mark}SX-0001{mark} ") == "SX-0001", $"U+{(int)mark[0]:X4}");
+        // a Persian word's half-space is no bidi control: it stays (the search reads it as a space)
+        Assert.Equal("می‌خواهم", SearchService.Clean("می‌خواهم"));
     }
 }
