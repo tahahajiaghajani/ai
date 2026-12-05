@@ -415,10 +415,18 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
             from docs.documents d {scope.Joins} left join docs.document_versions rv on rv.id = vis.vid
             where d.id = @id
             """, scope.Args(new { id = d.Id }), ct);
-        return r.Vid is not { } vid ? VersionFields.None
-            : vid == d.CurrentVersionId ? VersionFields.Current(d)
-            : new VersionFields(r.Status, r.Size, r.ContentType, r.CreatedAt, r.CreatedBy);
+        return VersionReadOf(d, new ReadVersion(r.Vid, r.Status, r.Size, r.ContentType, r.CreatedAt, r.CreatedBy));
     }
+
+    /// <summary>A version a person reads (<c>vis.vid</c> of their read scope, with its columns); no id when they read none.</summary>
+    public sealed record ReadVersion(Guid? Id, string? Status, long? Size, string? ContentType, DateTime? CreatedAt, Guid? CreatedBy);
+
+    /// <summary><see cref="VersionRead"/> from the version a list already read for its row (<c>vis.vid</c>).</summary>
+    public static VersionFields VersionReadOf(DocumentRow d, ReadVersion? read) =>
+        d.PublishedVersionId == d.CurrentVersionId ? VersionFields.Current(d)
+        : read?.Id is not { } vid ? VersionFields.None
+        : vid == d.CurrentVersionId ? VersionFields.Current(d)
+        : new VersionFields(read.Status, read.Size, read.ContentType, read.CreatedAt, read.CreatedBy);
 
     public async Task Demand(UserContext who, DocumentRow d, LibraryRow lib, Perm perm, CancellationToken ct = default, string? message = null)
     {
@@ -437,18 +445,23 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
     /// library's (what «لغو قفل» checks, <c>DocumentService.DiscardCheckOut</c>); the others are the rights on the ACL that
     /// decides for the document.
     /// </summary>
-    public async Task<List<string>> Codes(UserContext who, DocumentRow d, LibraryRow lib, CancellationToken ct = default)
+    public Task<List<string>> Codes(UserContext who, DocumentRow d, LibraryRow lib, CancellationToken ct = default) =>
+        Codes(who, d, lib, () => VersionRead(who, d, lib, ct), ct);
+
+    /// <param name="read">the fields of the version the person reads, asked for only when a row filter of a right used on
+    /// it decides (a list row passes those of the version it shows, <see cref="VersionReadOf"/>)</param>
+    public async Task<List<string>> Codes(UserContext who, DocumentRow d, LibraryRow lib, Func<Task<VersionFields>> read, CancellationToken ct = default)
     {
         var eff = EffectiveSecurable(d, lib);
         var perms = await access.Effective(who, eff, ct);
         var libraryPerms = eff == lib.SecurableId ? perms : await access.Effective(who, lib.SecurableId, ct);
         var codes = new List<string>();
-        Task<VersionFields>? read = null;
+        Task<VersionFields>? fields = null;
         foreach (var info in Perms.Catalog)
         {
             if (((long)info.Perm & Perms.GlobalMask) != 0) continue;
             if (!(info.Perm == Perm.ManageLists ? libraryPerms : perms).Has(info.Perm)) continue;
-            if (ItemRight(info.Perm) && !await Allows(who, d, lib, info.Perm, () => read ??= VersionRead(who, d, lib, ct), ct)) continue;
+            if (ItemRight(info.Perm) && !await Allows(who, d, lib, info.Perm, () => fields ??= read(), ct)) continue;
             codes.Add(info.Code);
         }
         return codes;

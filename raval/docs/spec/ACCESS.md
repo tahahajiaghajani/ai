@@ -44,7 +44,9 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   old version needs one they may open (their version history shows it: drafts and rejected versions only to people who
   read drafts, 404 otherwise). The rights codes the document page reads (`DocAccess.Codes`) are decided as the server
   decides each action: the item rights (view, edit, delete, approve, export, version history, delete versions) with
-  their row filters, «manage_lists» on the library (it lets a person discard someone else's lock).
+  their row filters, «manage_lists» on the library (it lets a person discard someone else's lock). Every row of a
+  document list carries its document's codes the same way (the version-read rights over the version that row shows),
+  so the library's row menu offers per document what the document page offers, never the library's codes.
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).

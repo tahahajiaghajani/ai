@@ -775,6 +775,22 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             limit @limit offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from docs.documents d {scope.Joins} where {sqlWhere}", args, ct);
+        // each row's rights codes, decided as the server decides each action on that document (DocAccess.Codes: row
+        // filters over the version the person reads for the rights used on it, over the document itself for the others) -
+        // the row's menu offers what the document page offers
+        var ids = items.Select(it => Guid.Parse(it["id"]!.ToString())).ToArray();
+        var docs = ids.Length == 0 ? [] : (await db.Query<DocumentRow>("select * from docs.documents where id = any(@ids)", new { ids }, ct)).ToDictionary(x => x.Id);
+        var readIds = items.Select(it => it["visibleVersionId"]?.ToString()).OfType<string>().Select(Guid.Parse).Distinct().ToArray();
+        var reads = readIds.Length == 0 ? [] : (await db.Query<(Guid Id, string? Status, long? Size, string? ContentType, DateTime? CreatedAt, Guid? CreatedBy)>("""
+            select id, status, size, content_type, created_at, created_by from docs.document_versions where id = any(@readIds)
+            """, new { readIds }, ct)).ToDictionary(x => x.Id, x => new DocAccess.ReadVersion(x.Id, x.Status, x.Size, x.ContentType, x.CreatedAt, x.CreatedBy));
+        foreach (var it in items)
+        {
+            var d = docs[Guid.Parse(it["id"]!.ToString())];
+            var read = it["visibleVersionId"]?.ToString() is { } vid ? reads.GetValueOrDefault(Guid.Parse(vid)) : null;
+            var codes = await docAccess.Codes(who, d, lib, () => Task.FromResult(DocAccess.VersionReadOf(d, read)), ct);
+            it["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
+        }
         // readers who see the published version get its label, status, file and author's time (not the draft's)
         string[] versionFields = ["visibleSize", "visibleContentType", "visibleIndexStatus", "visibleCreatedAt", "visibleCreatedBy", "visibleCreatedByName"];
         foreach (var it in items)

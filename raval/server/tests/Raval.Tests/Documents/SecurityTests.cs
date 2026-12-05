@@ -454,4 +454,47 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("attachment", download.Content.Headers.ContentDisposition!.DispositionType);
         Assert.Equal("text/plain", download.Content.Headers.ContentType!.MediaType);
     }
+
+    /// <summary>The library page's row menu offers per-document actions: each list row carries the rights codes of its own
+    /// document, decided as the document page and the server decide them — a right limited by a row filter on the document
+    /// itself (delete) or on the version the person reads (export) holds on some rows and not on others.</summary>
+    [DbFact]
+    public async Task EachListRowCarriesTheCodesOfItsDocument()
+    {
+        var (admin, ws) = await Setup("rlc");
+        var lib = await Library(admin, ws, "rlc-letters", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (clerkId, clerk) = await Person("rlc_clerk");
+        await Grant(admin, libSec, clerkId, Read);
+        var delete = (await admin.PostJson("/api/permission-levels", new { code = "rlc_delete", name = "حذف نامه‌های عمومی (آزمون)", permissions = new[] { "delete" } }))["id"].G();
+        await Grant(admin, libSec, clerkId, delete, rowFilter: JsonNode.Parse("""{"field":"name","op":"startsWith","value":"عمومی"}"""));
+        var (readerId, reader) = await Person("rlc_reader");
+        await Grant(admin, libSec, readerId, ViewOnly);
+        var export = (await admin.PostJson("/api/permission-levels", new { code = "rlc_export", name = "دریافت فایل‌های کوچک (آزمون)", permissions = new[] { "export" } }))["id"].G();
+        await Grant(admin, libSec, readerId, export, rowFilter: JsonNode.Parse("""{"field":"size","op":"lt","value":1000}"""));
+
+        var open = await UploadId(admin, lib, "عمومی-نامه.txt", "نامهٔ عمومی", query: "&publish=true");
+        var closed = await UploadId(admin, lib, "محرمانه-نامه.txt", "نامهٔ محرمانه", query: "&publish=true");
+        // a large draft of the open letter: readers still read its small published version
+        (await NewVersion(admin, open, "عمومی-نامه.txt", TestFiles.Utf8(new string('x', 10_000)))).EnsureSuccessStatusCode();
+
+        async Task<Dictionary<Guid, string[]>> RowCodes(HttpClient c) =>
+            (await c.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray()
+                .ToDictionary(r => r!["id"].G(), r => r!["permissions"]!.AsArray().Select(p => p.S()).ToArray());
+        async Task<string[]> PageCodes(HttpClient c, Guid d) => (await c.GetJson($"/api/documents/{d}"))["permissions"]!.AsArray().Select(p => p.S()).ToArray();
+        async Task<int> Status(Task<HttpResponseMessage> call) => (int)(await call).StatusCode;
+
+        var clerkRows = await RowCodes(clerk);
+        Assert.Contains("delete", clerkRows[open]);
+        Assert.DoesNotContain("delete", clerkRows[closed]);
+        Assert.Equal(403, await Status(clerk.DeleteAsync($"/api/documents/{closed}")));
+        var readerRows = await RowCodes(reader);
+        Assert.Contains("export", readerRows[open]);
+        Assert.Contains("export", readerRows[closed]);
+        Assert.Equal(200, await Status(reader.GetAsync($"/api/documents/{open}/download")));
+        // the row offers what the document page offers
+        foreach (var (c, rows) in new[] { (clerk, clerkRows), (reader, readerRows) })
+            foreach (var d in new[] { open, closed })
+                Assert.Equal(await PageCodes(c, d), rows[d]);
+    }
 }

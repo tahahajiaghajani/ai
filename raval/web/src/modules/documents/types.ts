@@ -79,6 +79,8 @@ export interface DocItem {
   /** the version the person sees (what submit / approve / reject name) */
   visibleVersionId?: string;
   securableId?: string | null;
+  /** the person's rights codes on this document, decided per document with the row filters (what its menu offers) */
+  permissions?: string[];
 }
 
 export interface VersionInfo {
