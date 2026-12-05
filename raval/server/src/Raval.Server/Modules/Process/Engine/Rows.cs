@@ -219,10 +219,14 @@ public sealed class ModelCache(Db db)
 }
 
 [SettingsSection("process", Perm.ManageIntegrations)]
-public sealed class ProcessSettings
+public sealed class ProcessSettings : IValidatedSettings
 {
-    /// <summary>Hosts service tasks may call (empty = any). Exact names or *.domain.</summary>
-    public List<string> ConnectorAllowedHosts { get; set; } = [];
+    /// <summary>Checked when an administrator saves the section: what the «یکپارچه‌سازی» page refuses is refused here too.</summary>
+    public Dictionary<string, string[]> Validate() => ProcessSettingsRules.Errors(this);
+
+    /// <summary>Hosts service tasks may call (empty = any). Exact names or *.domain. A JSON null (an API client, a section
+    /// stored before the API checked it) is the list left out: empty.</summary>
+    public List<string> ConnectorAllowedHosts { get; set => field = value ?? []; } = [];
     public int ConnectorTimeoutSeconds { get; set; } = 30;
     public int ConnectorMaxResponseKb { get; set; } = 4096;
     /// <summary>Attempts of a failing service task before it becomes an incident.</summary>

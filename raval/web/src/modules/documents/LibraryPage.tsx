@@ -253,7 +253,10 @@ export function LibraryPage() {
         reportUpload(info.file.response as UploadItem[]);
         refresh();
         if (zip) void qc.invalidateQueries({ queryKey: ["library-folders", id] });
-      } else if (info.file.status === "error") message.error(`${info.file.name}: ${(info.file.response as any)?.title ?? "بارگذاری نشد"}`);
+      } else if (info.file.status === "error") {
+        // the error of the app's upload request (uploadRequest, theme.ts): the text the upload list shows for the file
+        message.error(`${info.file.name}: ${info.file.error?.message || "بارگذاری نشد"}`);
+      }
     },
   });
 

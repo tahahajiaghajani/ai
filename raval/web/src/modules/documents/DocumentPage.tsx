@@ -20,17 +20,14 @@ import { commentAction } from "./commentAction";
 import { label, VersionDialog } from "./LibraryPage";
 import { can, fileSize, type Conversation, type DocDetail, type VersionRow } from "./types";
 
-function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: string; page?: string | null }) {
+export function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: string; page?: string | null }) {
   const v = versionId ?? doc.visibleVersionId;
   const src = `/api/documents/${doc.id}/preview?versionId=${v}`;
   const text = useQuery({
     queryKey: ["doc-preview-text", doc.id, v],
     enabled: doc.preview === "text",
-    queryFn: async () => {
-      const r = await fetch(src, { credentials: "same-origin" });
-      if (!r.ok) throw new Error(`خطای ${r.status}`);
-      return r.text();
-    },
+    // the errors of api.get: the server's Persian message, else the status in Persian digits
+    queryFn: ({ signal }) => api.text(`/documents/${doc.id}/preview`, { versionId: v }, signal),
   });
   const content = useQuery({
     queryKey: ["doc-content", doc.id, v],

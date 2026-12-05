@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { ApiError } from "@/app/api";
+import { ApiError, apiError } from "@/app/api";
 import type { ModelEntry } from "../types";
 
 /**
@@ -75,7 +75,7 @@ export function uploadModel(file: File, params: Record<string, string>, onProgre
         data = undefined;
       }
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new ApiError(xhr.status, data?.code ?? "error", data?.title ?? `خطای ${xhr.status}`, data?.errors, data?.extra));
+      else reject(apiError(xhr.status, data));
     };
     xhr.onerror = () => reject(new ApiError(0, "network", "ارتباط با سرور قطع شد."));
     xhr.send(file);

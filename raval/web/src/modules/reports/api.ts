@@ -1,5 +1,5 @@
 // Types and calls of the reports API (server: Modules/Reports). Specs are data, never SQL.
-import { api, ApiError } from "@/app/api";
+import { api, apiError, overNetwork } from "@/app/api";
 
 export interface FieldInfo {
   key: string;
@@ -294,12 +294,12 @@ export interface DashboardInput {
 
 /** Downloads a file from a POST endpoint (Excel of an ad-hoc report). */
 export async function downloadPost(path: string, body: unknown, fallbackName: string): Promise<void> {
-  const res = await fetch(`/api${path}`, {
+  const res = await overNetwork(() => fetch(`/api${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Raval-Request": "1" },
     body: JSON.stringify(body),
     credentials: "same-origin",
-  });
+  }));
   if (!res.ok) {
     let data: any;
     try {
@@ -307,9 +307,9 @@ export async function downloadPost(path: string, body: unknown, fallbackName: st
     } catch {
       data = undefined;
     }
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? `خطای ${res.status}`);
+    throw apiError(res.status, data);
   }
-  const blob = await res.blob();
+  const blob = await overNetwork(() => res.blob());
   const disposition = res.headers.get("Content-Disposition") ?? "";
   const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
   const plain = /filename="?([^";]+)"?/i.exec(disposition);

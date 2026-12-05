@@ -1,7 +1,7 @@
 import { Card, Checkbox, Col, Form, InputNumber, Row, Select, Space, Tabs } from "antd";
 import { useSearchParams } from "react-router";
 import { PageHeader } from "@/components/PageHeader";
-import { isHostPattern, normalizeHosts } from "../hosts";
+import { hostsError, normalizeHosts } from "../hosts";
 import { SecretInput, SettingsForm } from "../shared";
 
 /**
@@ -34,10 +34,8 @@ function Count({ name, label, min, max }: { name: string; label: string; min: nu
 
 const hostsRule = {
   validator: (_: unknown, value?: string[]) => {
-    const bad = (value ?? []).filter((h) => !isHostPattern(h));
-    return bad.length === 0
-      ? Promise.resolve()
-      : Promise.reject(new Error(`${bad.map((h) => `«${h}»`).join("، ")} نام میزبان نیست؛ مانند esb.bank.local یا ‎*.bank.local بنویسید.`));
+    const error = hostsError(value ?? []);
+    return error ? Promise.reject(new Error(error)) : Promise.resolve();
   },
 };
 

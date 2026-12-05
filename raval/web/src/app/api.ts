@@ -1,6 +1,8 @@
 // HTTP client of the API. Every state-changing request carries X-Raval-Request (the server's CSRF guard).
-// Errors are thrown as ApiError with the server's Persian message (problem+json "title").
+// Errors are thrown as ApiError with the server's Persian message (problem+json "title"), or networkError when the
+// request gets no answer.
 
+import type { UploadProps } from "antd";
 import { faNum } from "@/lib/persian";
 
 /** The message of an error answer without a Persian title (a proxy's page, an empty body): Persian, Persian digits. */
@@ -24,6 +26,36 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The error of a failed answer, from its parsed body: the server's problem+json (Persian title, code, field errors), or
+ * for any other body (a proxy's page, nothing) statusMessage. Every request path builds its errors here — api.*,
+ * streamSse, an AntD Upload's (uploadRequest) and the hand-made ones (a model upload over XMLHttpRequest, a report's
+ * Excel download).
+ */
+export function apiError(status: number, data?: unknown): ApiError {
+  const p = data && typeof data === "object" ? (data as Record<string, any>) : {};
+  const title = typeof p.title === "string" && p.title.trim() ? p.title : statusMessage(status);
+  return new ApiError(status, typeof p.code === "string" ? p.code : "error", title, p.errors, p.extra);
+}
+
+/** The error of a request that got no answer (no network, the server down, the connection cut mid-answer). */
+export function networkError(): ApiError {
+  return new ApiError(0, "network", "ارتباط با سرور برقرار نشد؛ شبکه را بررسی کنید.");
+}
+
+/**
+ * A step of a request that goes over the network — fetch, reading the answer — whose failure is networkError instead
+ * of the browser's «Failed to fetch»; a request the person cancelled stays an AbortError (callers tell it apart).
+ */
+export async function overNetwork<T>(step: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  try {
+    return await step();
+  } catch (e: any) {
+    if (e?.name === "AbortError" || signal?.aborted) throw e;
+    throw networkError();
+  }
+}
+
 type Query = Record<string, string | number | boolean | null | undefined>;
 
 function qs(q?: Query): string {
@@ -34,8 +66,8 @@ function qs(q?: Query): string {
   return s ? `?${s}` : "";
 }
 
-async function request<T>(method: string, path: string, body?: unknown, query?: Query, signal?: AbortSignal): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+async function request<T>(method: string, path: string, body?: unknown, query?: Query, signal?: AbortSignal, as: "json" | "text" = "json"): Promise<T> {
+  const headers: Record<string, string> = { Accept: as === "json" ? "application/json" : "text/plain, */*" };
   let payload: BodyInit | undefined;
   if (method !== "GET") headers["X-Raval-Request"] = "1";
   if (body instanceof FormData) payload = body;
@@ -43,15 +75,10 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  let res: Response;
-  try {
-    res = await fetch(`/api${path}${qs(query)}`, { method, headers, body: payload, credentials: "same-origin", signal });
-  } catch (e: any) {
-    if (e?.name === "AbortError") throw e;
-    throw new ApiError(0, "network", "ارتباط با سرور برقرار نشد؛ شبکه را بررسی کنید.");
-  }
+  const res = await overNetwork(() => fetch(`/api${path}${qs(query)}`, { method, headers, body: payload, credentials: "same-origin", signal }), signal);
   if (res.status === 204) return undefined as T;
-  const text = await res.text();
+  const text = await overNetwork(() => res.text(), signal);
+  if (res.ok && as === "text") return text as T;
   let data: any = undefined;
   try {
     data = text ? JSON.parse(text) : undefined;
@@ -59,8 +86,7 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
     data = undefined;
   }
   if (!res.ok) {
-    const msg = data?.title ?? statusMessage(res.status);
-    const err = new ApiError(res.status, data?.code ?? "error", msg, data?.errors, data?.extra);
+    const err = apiError(res.status, data);
     if (res.status === 401 && !path.startsWith("/auth/")) window.dispatchEvent(new CustomEvent("raval:unauthorized"));
     if (res.status === 403 && (data?.code === "mfa_required" || data?.code === "password_change_required"))
       window.dispatchEvent(new CustomEvent("raval:session-gate", { detail: data.code }));
@@ -75,6 +101,8 @@ export const api = {
   put: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PUT", path, body ?? {}, query),
   patch: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PATCH", path, body ?? {}, query),
   del: <T = any>(path: string, query?: Query) => request<T>("DELETE", path, undefined, query),
+  /** A text answer (a document's text preview) with the errors of api.get. */
+  text: (path: string, query?: Query, signal?: AbortSignal) => request<string>("GET", path, undefined, query, signal, "text"),
   upload: async (files: File[] | FileList): Promise<UploadedFile[]> => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append("file", f, f.name));
@@ -91,6 +119,48 @@ export interface UploadedFile {
   scanStatus?: string;
 }
 
+type UploadRequestOption = Parameters<NonNullable<UploadProps["customRequest"]>>[0];
+
+/**
+ * The request of an AntD Upload with an `action` (theme.ts gives it to every Upload of the app): the multipart request
+ * rc-upload sends — the field `name`, `data`, `headers`, progress — plus the CSRF header, failing with apiError or
+ * networkError. rc-upload's own request fails with «cannot post /api/… 422'» (and keeps a proxy's HTML page as the
+ * answer), which the upload list shows as the failed file's tooltip; now the list shows the Persian text of the page's
+ * message. The answer of a success is passed on as rc-upload passes it (JSON, else the text).
+ */
+export function uploadRequest({ action, method, filename, file, data, headers, withCredentials, onProgress, onSuccess, onError }: UploadRequestOption) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(data ?? {})) {
+    if (Array.isArray(value)) value.forEach((v) => form.append(`${key}[]`, v));
+    else form.append(key, value as string | Blob);
+  }
+  if (file instanceof Blob) form.append(filename ?? "file", file, (file as File).name);
+  else form.append(filename ?? "file", file);
+  const xhr = new XMLHttpRequest();
+  xhr.upload.onprogress = (e) => {
+    if (e.total > 0) onProgress?.({ percent: (e.loaded / e.total) * 100 });
+  };
+  xhr.onload = () => {
+    let body: unknown = xhr.responseText;
+    try {
+      body = body ? JSON.parse(body as string) : undefined;
+    } catch {
+      /* not JSON: a success keeps the text, a failure is named by its status */
+    }
+    if (xhr.status >= 200 && xhr.status < 300) onSuccess?.(body, xhr);
+    else onError?.(apiError(xhr.status, body), body && typeof body === "object" ? body : undefined);
+  };
+  xhr.onerror = () => onError?.(networkError());
+  xhr.open(method ?? "POST", action, true);
+  if (withCredentials) xhr.withCredentials = true;
+  // each header once (XMLHttpRequest joins the values of a header set twice): the CSRF header unless the Upload sets it
+  const given = Object.entries(headers ?? {}).filter(([, value]) => value != null);
+  if (!given.some(([name]) => name.toLowerCase() === "x-raval-request")) xhr.setRequestHeader("X-Raval-Request", "1");
+  for (const [name, value] of given) xhr.setRequestHeader(name, value);
+  xhr.send(form);
+  return { abort: () => xhr.abort() };
+}
+
 export interface Paged<T> {
   items: T[];
   total: number;
@@ -103,13 +173,13 @@ export interface Paged<T> {
  * Used for streamed AI answers: events {type:"queue",position,eta} | {type:"delta",text} | {type:"final",...} | {type:"error",title}.
  */
 export async function streamSse(path: string, body: unknown, onEvent: (e: any) => void, signal?: AbortSignal): Promise<void> {
-  const res = await fetch(`/api${path}`, {
+  const res = await overNetwork(() => fetch(`/api${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Raval-Request": "1" },
     body: JSON.stringify(body),
     credentials: "same-origin",
     signal,
-  });
+  }), signal);
   if (!res.ok || !res.body) {
     let data: any;
     try {
@@ -117,13 +187,13 @@ export async function streamSse(path: string, body: unknown, onEvent: (e: any) =
     } catch {
       data = undefined;
     }
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? statusMessage(res.status), data?.errors, data?.extra);
+    throw apiError(res.status, data);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   for (;;) {
-    const { value, done } = await reader.read();
+    const { value, done } = await overNetwork(() => reader.read(), signal);
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx: number;

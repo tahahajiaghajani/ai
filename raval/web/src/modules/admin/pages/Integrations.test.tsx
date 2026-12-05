@@ -90,6 +90,20 @@ describe("integrations settings", () => {
     await page.unmount();
   });
 
+  it("keeps an address range as typed and refuses it as a range", async () => {
+    const { calls } = sections();
+    const page = await renderRoutes([{ path: "/admin/integrations", element: <IntegrationsPage /> }], "/admin/integrations");
+    await waitFor(() => !!page.div.querySelector("input#connectorTimeoutSeconds"), "the process settings");
+    await typeHosts(page.div, "10.0.0.0/8,");
+    await waitFor(() => page.div.querySelectorAll(".ant-select-selection-item").length === 1, "the entry");
+    expect(page.div.querySelector(".ant-select-selection-item")!.textContent).toBe("10.0.0.0/8"); // not «10.0.0.0»
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => !!page.div.textContent?.includes("بازهٔ نشانی است"), "the error");
+    expect(page.div.textContent).toContain("«10.0.0.0/8» بازهٔ نشانی است؛ این فهرست بازه نمی‌پذیرد، میزبان‌ها را یکی‌یکی بنویسید.");
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await page.unmount();
+  });
+
   it("switches automation off and keeps the stored webhook signing key", async () => {
     const { calls } = sections();
     const page = await renderRoutes([{ path: "/admin/integrations", element: <IntegrationsPage /> }], "/admin/integrations?tab=automation");
