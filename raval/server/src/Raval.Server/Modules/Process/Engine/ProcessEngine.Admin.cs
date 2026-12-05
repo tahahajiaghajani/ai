@@ -14,13 +14,23 @@ public sealed record MigrationResult(bool Ok, bool Applied, int FromVersion, int
 /// <summary>Operations of people with ManageInstances (the API checks the permission before calling).</summary>
 public sealed partial class ProcessEngine
 {
-    public async Task Cancel(UserContext who, Guid instanceId, string? reason, CancellationToken ct)
+    public Task Cancel(UserContext who, Guid instanceId, string? reason, CancellationToken ct) => Cancel(who, instanceId, reason, null, ct);
+
+    /// <summary>
+    /// Cancels the case. For an incident of it (<paramref name="forIncident"/>, the incidents list's cancel): only while that
+    /// incident is still unresolved, checked in the cancel's own transaction — a selection gone stale (someone retried the
+    /// incident since and the case went on) never cancels the case, as the retry of a resolved incident does nothing.
+    /// </summary>
+    public async Task Cancel(UserContext who, Guid instanceId, string? reason, Guid? forIncident, CancellationToken ct)
     {
         var text = string.IsNullOrWhiteSpace(reason) ? "لغو به دست مدیر فرایند" : reason.Trim();
         await InRun(who, instanceId, async run =>
         {
             var inst = await run.Load(instanceId);
             if (inst.Row.Ended) throw ApiException.Conflict("این پرونده پیش‌تر بسته شده است.");
+            if (forIncident is { } incident && !await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd(
+                    "select exists(select 1 from bpm.incidents where id = @incident and instance_id = @instanceId and resolved_at is null)", new { incident, instanceId }, ct)))
+                throw ApiException.NotFound("رخداد پیدا نشد یا پیش‌تر برطرف شده است.");
             await run.CancelInstance(inst, text);
             if (inst.Row.ParentInstanceId is { } pid && inst.Row.ParentTokenId is { } ptid)
             {

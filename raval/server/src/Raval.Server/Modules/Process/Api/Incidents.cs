@@ -40,10 +40,10 @@ public static class IncidentEndpoints
     }
 
     /// <summary>
-    /// Retry (each incident again, as the case page's «تلاش دوباره») or cancel (the case of each incident, once per case,
-    /// with the reason it requires) over the selected incidents: each in a transaction of its own, so one refused (no ManageInstances on its case, already
-    /// resolved, the case closed) does not stop the others. The answer lists every incident with its result; the engine
-    /// audits each retry or cancel, and the bulk action is audited too.
+    /// Retry (each incident again, as the case page's «تلاش دوباره») or cancel (the case of each incident still unresolved,
+    /// once per case, with the reason it requires) over the selected incidents: each in a transaction of its own, so one
+    /// refused (no ManageInstances on its case, already resolved, the case closed) does not stop the others. The answer lists
+    /// every incident with its result; the engine audits each retry or cancel, and the bulk action is audited too.
     /// </summary>
     private static async Task<IResult> Bulk(string action, IncidentBulkRequest input, UserContext who, Db db, ProcessQueries queries, ProcessEngine engine,
         AuditService audit, ILoggerFactory logs, CancellationToken ct)
@@ -59,7 +59,8 @@ public static class IncidentEndpoints
             .ToDictionary(x => x.Id, x => x.InstanceId);
         var log = logs.CreateLogger("Raval.Process.Incidents");
         var results = new Dictionary<Guid, IncidentBulkItem>();
-        // a case is cancelled once, for all its selected incidents
+        // a case is cancelled once: its other selected incidents share that result (a refusal is not shared — the next
+        // incident of the case may still be unresolved where this one was not)
         var cancelled = new Dictionary<Guid, IncidentBulkItem>();
         foreach (var id in ids)
         {
@@ -85,7 +86,7 @@ public static class IncidentEndpoints
                 else
                 {
                     if (action == "retry") await engine.RetryIncidents(who, instanceId, id, ct);
-                    else await engine.Cancel(who, instanceId, reason, ct);
+                    else await engine.Cancel(who, instanceId, reason, id, ct);
                     item = new IncidentBulkItem(id, true, null, null);
                 }
             }
@@ -100,7 +101,7 @@ public static class IncidentEndpoints
                 item = new IncidentBulkItem(id, false, "خطای پیش‌بینی‌نشده؛ دوباره تلاش کنید.", "error");
             }
             results[id] = item;
-            if (action == "cancel") cancelled[instanceId] = item;
+            if (action == "cancel" && item.Ok) cancelled[instanceId] = item;
         }
         var list = ids.Select(id => results[id]).ToList();
         var done = list.Count(r => r.Ok);

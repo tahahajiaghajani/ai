@@ -121,7 +121,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   step (of the chosen process), kind, age (`olderThanHours`), status (open, resolved, all) and a search over the case's
   number and title and the error; the filters offer the processes of the incidents the person monitors and the steps and
   kinds of the chosen process, each with its count. `POST /api/incidents/retry` and
-  `/api/incidents/cancel` (a reason required; each case cancelled once) take up to 100 selected incidents, each through
+  `/api/incidents/cancel` (a reason required; each case cancelled once, and only for an incident still unresolved, checked
+  in the cancel's transaction: a stale selection never cancels a case that went on) take up to 100 selected incidents, each through
   the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
   audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
   queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every

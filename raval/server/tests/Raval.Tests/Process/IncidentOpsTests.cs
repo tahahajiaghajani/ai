@@ -193,6 +193,51 @@ public class IncidentOpsTests(ProcessTestApp app) : IClassFixture<ProcessTestApp
         Assert.Equal("سامانهٔ استعلام از کار افتاده است", details["reason"]!.GetValue<string>());
     }
 
+    /// <summary>
+    /// A bulk cancel acts for incidents still unresolved, as the retry does: a selection gone stale — another operator fixed
+    /// the case and retried it, the case went on — never cancels the case, and an incident of a case that failed again is
+    /// acted on though the case's earlier one, selected with it, is refused.
+    /// </summary>
+    [DbFact]
+    public async Task ABulkCancelNeverCancelsACaseWhoseSelectedIncidentWasResolved()
+    {
+        var worker = await app.CreateUser(Uniq("stl_w"));
+        var init = await app.CreateUser(Uniq("stl_init"));
+        var mgrName = Uniq("stl_mgr");
+        var mgr = await app.CreateUser(mgrName);
+        var op = await app.CreateUser(Uniq("stl_op"));
+        var p = await FailingProcess(worker);
+        await app.Grant(p.SecurableId, "user", mgr, BuiltinLevels.FullControl.Id);
+        await app.Grant(p.SecurableId, "user", op, BuiltinLevels.FullControl.Id);
+        var mgrC = await app.Login(mgrName);
+        const string reason = "سامانهٔ استعلام از کار افتاده است";
+
+        // the manager's list shows the incident; meanwhile another operator fixes the case's data and retries it: it goes on
+        var a = await app.Start(p, init);
+        var incA = await IncidentOf(a.InstanceId);
+        Assert.Contains(incA, Ids(await mgrC.GetJson("/api/incidents")));
+        await app.Engine(e => e.SetVariables(ProcessTestApp.Ctx(op), a.InstanceId, new JsonObject { ["ready"] = true }, null, default));
+        await app.Engine(e => e.RetryIncidents(ProcessTestApp.Ctx(op), a.InstanceId, incA, default));
+        var stale = await mgrC.PostJson("/api/incidents/cancel", new { ids = new[] { incA }, reason });
+        Assert.Equal(0, stale["done"]!.GetValue<int>());
+        Assert.Equal("not_found", stale["results"]![0]!["code"]!.GetValue<string>());
+        Assert.Equal("رخداد پیدا نشد یا پیش‌تر برطرف شده است.", stale["results"]![0]!["error"]!.GetValue<string>());
+        Assert.Equal("active", (await app.Instance(a.InstanceId)).Status);
+        Assert.NotNull(await app.OneTask(a.InstanceId, "s"));
+
+        // retried without a fix, a case failed again: its earlier incident is refused, the new one cancels the case
+        var b = await app.Start(p, init);
+        var first = await IncidentOf(b.InstanceId);
+        await app.Engine(e => e.RetryIncidents(ProcessTestApp.Ctx(op), b.InstanceId, first, default));
+        var again = await IncidentOf(b.InstanceId);
+        Assert.NotEqual(first, again);
+        var both = await mgrC.PostJson("/api/incidents/cancel", new { ids = new[] { first, again }, reason });
+        Assert.Equal(1, both["done"]!.GetValue<int>());
+        Assert.False(both["results"]![0]!["ok"]!.GetValue<bool>());
+        Assert.True(both["results"]![1]!["ok"]!.GetValue<bool>());
+        Assert.Equal("cancelled", (await app.Instance(b.InstanceId)).Status);
+    }
+
     [DbFact]
     public async Task MonitorsAreToldOfNewIncidentsAtMostOnceEveryHalfHourPerProcess()
     {
