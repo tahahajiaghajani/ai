@@ -166,6 +166,53 @@ public class TehranTimeTests
         Assert.All(Enumerable.Range(1, 11), m => Assert.Equal(m <= 6 ? 31 : 30, Jalali.DaysInMonth(1403, m)));
     }
 
+    /// <summary>The arithmetic holds together over every year a DateTime holds: day after day, each Gregorian day is the
+    /// Jalali day after the one before, converts back to itself, and a year has 30 days in Esfand exactly when it is leap.</summary>
+    [Fact]
+    public void TheCalendarIsOneDayAfterAnotherFromYear1To9377()
+    {
+        var day = Jalali.ToGregorian(Jalali.MinYear, 1, 1);
+        var (y, m, d) = (Jalali.MinYear, 1, 1);
+        var last = Jalali.ToGregorian(Jalali.MaxYear, 12, Jalali.DaysInMonth(Jalali.MaxYear, 12));
+        var days = 0;
+        for (; day <= last; day = day.AddDays(1), days++)
+        {
+            var j = Jalali.ToJalali(day);
+            if (j != (y, m, d)) Assert.Fail($"{day:yyyy-MM-dd}: {j}, after the day before {(y, m, d)}");
+            if (Jalali.ToGregorian(y, m, d) != day) Assert.Fail($"{y}/{m}/{d}: {Jalali.ToGregorian(y, m, d):yyyy-MM-dd}, not {day:yyyy-MM-dd}");
+            if (d < Jalali.DaysInMonth(y, m)) d++;
+            else if (m < 12) (m, d) = (m + 1, 1);
+            else (y, m, d) = (y + 1, 1, 1);
+        }
+        Assert.Equal((Jalali.MaxYear + 1, 1, 1), (y, m, d));
+        Assert.Equal(Enumerable.Range(Jalali.MinYear, Jalali.MaxYear).Sum(x => Jalali.IsLeap(x) ? 366 : 365), days);
+        Assert.Equal(new DateTime(622, 3, 21), Jalali.ToGregorian(1, 1, 1));
+        Assert.Equal(Jalali.MaxYear + 1, Jalali.ToJalali(DateTime.MaxValue).Year);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Jalali.ToGregorian(0, 12, 29));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Jalali.ToGregorian(Jalali.MaxYear + 1, 1, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Jalali.DaysInMonth(1404, 13));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Jalali.IsLeap(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Jalali.ToUtc(1404, 1, 1, 24));
+        Assert.False(Jalali.IsValid(1404, 0, 1));
+        Assert.False(Jalali.IsValid(1404, 1, 0));
+    }
+
+    /// <summary>Whole months and years keep the wall-clock time and clamp the day to a shorter month.</summary>
+    [Fact]
+    public void MonthsAndYearsClampTheDay()
+    {
+        DateTime J(int y, int m, int d, int h = 0) => Jalali.ToGregorian(y, m, d).AddHours(h);
+        Assert.Equal(J(1404, 7, 30, 9), Jalali.AddMonths(J(1404, 6, 31, 9), 1));
+        Assert.Equal(J(1404, 12, 29), Jalali.AddMonths(J(1403, 12, 30), 12));
+        Assert.Equal(J(1404, 12, 29), Jalali.AddYears(J(1403, 12, 30), 1));
+        Assert.Equal(J(1408, 12, 30), Jalali.AddYears(J(1403, 12, 30), 5));
+        Assert.Equal(J(1403, 12, 30, 23), Jalali.AddMonths(J(1404, 1, 31, 23), -1));
+        Assert.Equal(J(1502, 12, 30), Jalali.AddMonths(J(1502, 11, 30), 1)); // .NET's PersianCalendar: 1502 has no 30 Esfand
+        Assert.Equal(J(1503, 12, 29), Jalali.AddYears(J(1502, 12, 30), 1));
+        var utc = DateTime.SpecifyKind(J(1404, 2, 31, 8), DateTimeKind.Utc);
+        Assert.Equal(DateTimeKind.Utc, Jalali.AddMonths(utc, 1).Kind);
+    }
+
     /// <summary>Every day 1200/01/01 … 1700/12/29 (and 1700/12/30) converts both ways as SQL and the browser convert it.</summary>
     [Fact]
     public void EveryDayFrom1200To1700ConvertsAsTheCasesSay()

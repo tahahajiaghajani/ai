@@ -73,14 +73,13 @@ public sealed class CalendarSnapshot
         return d;
     }
 
-    private static readonly System.Globalization.PersianCalendar Persian = new();
-
     /// <summary>Years and months of the Jalali calendar (dates, case numbers and cron are Jalali): 31 Farvardin + P1M is 31
-    /// Ordibehesht, and a day the target month does not have is clamped to its last day (31 Shahrivar + P1M = 30 Mehr).</summary>
+    /// Ordibehesht, and a day the target month does not have is clamped to its last day (31 Shahrivar + P1M = 30 Mehr);
+    /// years first, then months (30 Esfand 1403 + P1Y1M = 29 Farvardin 1405).</summary>
     private static DateTime AddJalali(DateTime local, int years, int months)
     {
-        if (years != 0) local = Persian.AddYears(local, years);
-        if (months != 0) local = Persian.AddMonths(local, months);
+        if (years != 0) local = Jalali.AddYears(local, years);
+        if (months != 0) local = Jalali.AddMonths(local, months);
         return local;
     }
 

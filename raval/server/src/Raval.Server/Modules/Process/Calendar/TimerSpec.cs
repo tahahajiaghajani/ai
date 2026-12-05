@@ -210,13 +210,10 @@ public sealed class JalaliCron
         return true;
     }
 
-    private static readonly PersianCalendar Cal = new();
-
     private bool DayMatches(DateTime local)
     {
-        var jm = Cal.GetMonth(local);
+        var (_, jm, jd) = Jalali.ToJalali(local);
         if (!_month[jm]) return false;
-        var jd = Cal.GetDayOfMonth(local);
         var wd = ((int)local.DayOfWeek + 1) % 7;
         if (_dayAny && _weekdayAny) return true;
         if (_dayAny) return _weekday[wd];
