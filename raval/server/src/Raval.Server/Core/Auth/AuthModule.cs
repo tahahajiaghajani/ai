@@ -630,12 +630,8 @@ public sealed class AuthModule : IModule
                 values (gen_random_uuid(), @root, 'user', @id, @lvl, @id, 'first administrator')
                 """, new { root = WellKnown.SystemSecurable, id, lvl = BuiltinLevels.SystemAdmin.Id }, ct));
         }, ct);
-        if (!string.IsNullOrWhiteSpace(req.OrgName))
-        {
-            var g = await settings.Get<GeneralSettings>(ct);
-            g.OrgName = req.OrgName.Trim();
-            await settings.Set(g, id, ct);
-        }
+        // on a copy: the instance Get hands out is the one every request shares
+        if (!string.IsNullOrWhiteSpace(req.OrgName)) await settings.Update<GeneralSettings>(g => g.OrgName = req.OrgName.Trim(), id, ct);
         if (!string.IsNullOrEmpty(options.Security.SetupToken))
         {
             options.Security.SetupToken = null;

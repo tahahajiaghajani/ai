@@ -226,4 +226,30 @@ public class SettingsValidationTests(AdminApp app) : IClassFixture<AdminApp>
         audit = await app.Db.Scalar<string>("select details::text from core.audit_log where action = 'settings.reset_cli' order by id desc limit 1");
         Assert.Empty(JsonNode.Parse(audit!)!["changed"]!.AsArray());
     }
+
+    /// <summary>
+    /// The instance <see cref="SettingsService.Get{T}"/> hands out is the cache's, shared by every request: a change is made
+    /// on a copy (<see cref="SettingsService.Update{T}"/>, which the tests' <see cref="SignInKit.Security"/> uses), so the
+    /// section read before a change is still the one to save back — a test that restores it in its finally restores it,
+    /// and leaves no policy of its own to the tests that run after it.
+    /// </summary>
+    [DbFact]
+    public async Task TheSectionReadBeforeAChangeStillRestoresIt()
+    {
+        var before = await Settings.Get<SecuritySettings>();
+        var (minutes, allowList) = (before.EmergencySessionMinutes, before.IpAllowList.ToArray());
+        try
+        {
+            await SignInKit.Security(app, s => { s.EmergencySessionMinutes = minutes + 7; s.IpAllowList = ["10.77.0.0/16"]; });
+            var changed = await Settings.Get<SecuritySettings>();
+            Assert.Equal(minutes + 7, changed.EmergencySessionMinutes);
+            Assert.Equal(["10.77.0.0/16"], changed.IpAllowList);
+            Assert.Equal(minutes, before.EmergencySessionMinutes);
+            Assert.Equal(allowList, before.IpAllowList);
+        }
+        finally { await Settings.Set(before, null); }
+        var restored = await Settings.Get<SecuritySettings>();
+        Assert.Equal(minutes, restored.EmergencySessionMinutes);
+        Assert.Equal(allowList, restored.IpAllowList);
+    }
 }

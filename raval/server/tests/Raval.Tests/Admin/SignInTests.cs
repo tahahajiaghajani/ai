@@ -48,13 +48,9 @@ internal static class SignInKit
         return c;
     }
 
-    public static async Task Security(AdminApp app, Action<SecuritySettings> change)
-    {
-        var settings = app.Get<SettingsService>();
-        var s = await settings.Get<SecuritySettings>();
-        change(s);
-        await settings.Set(s, null);
-    }
+    /// <summary>Changes the security section as stored — a copy, never the instance <see cref="SettingsService.Get{T}"/>
+    /// shares (a test that keeps the section it read before restores it, not the change).</summary>
+    public static Task Security(AdminApp app, Action<SecuritySettings> change) => app.Get<SettingsService>().Update(change, null);
 }
 
 public class WindowsSignOnTests(AdminApp app) : IClassFixture<AdminApp>
