@@ -83,3 +83,81 @@ public class SearchRebuildTests(TestApp app) : IClassFixture<TestApp>
         await FormsKit.WaitJobs(app, SearchRebuildJob.KindName, TimeSpan.FromSeconds(120));
     }
 }
+
+/// <summary>
+/// The label of a chosen option is searched (select, checkboxes, a grid's select column) and comes from the form's schema,
+/// not from the record: core.search_rebuild rebuilds a record whose only changed character is in such a label too, so it
+/// is found after the upgrade as before it (a database of its own: the test changes core.fa_normalize for a while).
+/// </summary>
+public class OptionLabelSearchRebuildTests(TestApp app) : IClassFixture<TestApp>
+{
+    private async Task<T> Scalar<T>(string sql, object? args = null)
+    {
+        await using var c = await app.Database.Db.OpenAsync();
+        return (await c.ExecuteScalarAsync<T>(sql, args))!;
+    }
+
+    // core.fa_normalize as 0001_core.sql defined it: the search normalisation of every installation before 0040
+    private const string EarlierNormalize = """
+        create or replace function core.fa_normalize(t text) returns text
+        language sql immutable parallel safe as $$
+          select lower(
+            regexp_replace(
+              translate(coalesce(t, ''),
+                'يكىۀةأإآ٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹' || chr(8204) || chr(1600),
+                'یکیههااا01234567890123456789' || ' '),
+              '[ً-ْٰ]', '', 'g'))
+        $$;
+        """;
+
+    /// <summary>Records whose only changed character is in the label of an option they chose are rebuilt; a record of the
+    /// same form whose search text holds no changed character is not rewritten.</summary>
+    [DbFact]
+    public async Task ARecordFoundByTheLabelOfItsOptionIsRebuilt()
+    {
+        await app.CreateUser("srb2_admin", admin: true);
+        var admin = await app.Login("srb2_admin");
+        var ws = await Workspace(admin, "srb2");
+        var form = await FormsKit.Form(admin, ws, "staff", """
+            {"components":[{"type":"text","key":"subject","label":"موضوع"},
+              {"type":"select","key":"role","label":"سمت","options":[{"value":"head","label":"رئیس اداره"},{"value":"clerk","label":"کارمند"}]},
+              {"type":"checkboxes","key":"bodies","label":"مراجع","options":[{"value":"board","label":"هیئت مدیره"},{"value":"staff","label":"ستاد"}]},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"select","key":"kind","label":"نوع","options":[{"value":"given","label":"ارائه شده"},{"value":"plain","label":"عادی"}]}]}]}
+            """);
+        static long Total(System.Text.Json.Nodes.JsonNode n) => n["total"]!.GetValue<long>();
+        Guid Id(System.Text.Json.Nodes.JsonNode n) => Guid.Parse(n["id"]!.GetValue<string>());
+
+        // records saved under the earlier normalisation (their search vectors keep «ئ»)
+        var current = await Scalar<string>("select pg_get_functiondef('core.fa_normalize(text)'::regprocedure)");
+        Guid control;
+        await using (var c = await app.Database.Db.OpenAsync()) await c.ExecuteAsync(EarlierNormalize);
+        try
+        {
+            await FormsKit.Create(admin, form, new { subject = "جلسه", role = "head" });
+            await FormsKit.Create(admin, form, new { subject = "مصوبه", bodies = new[] { "board" } });
+            await FormsKit.Create(admin, form, new { subject = "گزارش", items = new[] { new { kind = "given" } } });
+            control = Id(await FormsKit.Create(admin, form, new { subject = "یادداشت", role = "clerk", bodies = new[] { "staff" } }));
+        }
+        finally
+        {
+            await using var c = await app.Database.Db.OpenAsync();
+            await c.ExecuteAsync(current);
+        }
+        // after the upgrade, before the rebuild: a search spelled as the label finds nothing
+        Assert.Equal(0, Total(await FormsKit.List(admin, form, new { q = "رئیس" })));
+        var untouched = await Scalar<string>("select xmin::text from forms.records where id = @control", new { control });
+
+        await app.Services.GetRequiredService<JobQueue>().Enqueue(Lanes.System, SearchRebuildJob.KindName, new { });
+        await FormsKit.WaitJobs(app, SearchRebuildJob.KindName, TimeSpan.FromSeconds(120));
+        await FormsKit.WaitJobs(app, "forms.retitle", TimeSpan.FromSeconds(60));
+
+        foreach (var (q, subject) in new[] { ("رئیس", "جلسه"), ("رییس", "جلسه"), ("هیئت", "مصوبه"), ("هییت", "مصوبه"), ("ارائه", "گزارش"), ("ارایه", "گزارش") })
+        {
+            var found = await FormsKit.List(admin, form, new { q });
+            Assert.True(Total(found) == 1, $"«{q}»: {found.ToJsonString()}");
+            Assert.Equal(subject, found["items"]![0]!["data"]!["subject"]!.GetValue<string>());
+        }
+        Assert.Equal(untouched, await Scalar<string>("select xmin::text from forms.records where id = @control", new { control }));
+    }
+}
