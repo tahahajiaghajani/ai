@@ -261,7 +261,7 @@ public static partial class IranValidators
     public static bool Sheba(string? value)
     {
         var s = Digits(value).ToUpperInvariant();
-        if (!s.StartsWith("IR")) s = "IR" + s;
+        if (!s.StartsWith("IR", StringComparison.Ordinal)) s = "IR" + s;
         if (s.Length != 26 || !s[2..].All(char.IsAsciiDigit)) return false;
         var rearranged = s[4..] + "1827" + s[2..4]; // I=18, R=27
         var mod = 0;
@@ -287,11 +287,11 @@ public static partial class IranValidators
     public static bool Mobile(string? value)
     {
         var s = Digits(value);
-        if (s.StartsWith("+98")) s = "0" + s[3..];
-        else if (s.StartsWith("0098")) s = "0" + s[4..];
-        else if (s.StartsWith("98") && s.Length == 12) s = "0" + s[2..];
+        if (s.StartsWith("+98", StringComparison.Ordinal)) s = "0" + s[3..];
+        else if (s.StartsWith("0098", StringComparison.Ordinal)) s = "0" + s[4..];
+        else if (s.StartsWith("98", StringComparison.Ordinal) && s.Length == 12) s = "0" + s[2..];
         else if (s.StartsWith('9') && s.Length == 10) s = "0" + s;
-        return s.Length == 11 && s.StartsWith("09") && s.All(char.IsAsciiDigit);
+        return s.Length == 11 && s.StartsWith("09", StringComparison.Ordinal) && s.All(char.IsAsciiDigit);
     }
 
     /// <summary>10 digits; the first five never contain 0 or 2, the fifth is not 5 (Iran Post's rule).</summary>
