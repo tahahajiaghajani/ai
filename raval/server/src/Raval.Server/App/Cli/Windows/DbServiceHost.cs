@@ -5,6 +5,7 @@ using System.Runtime.Versioning;
 using System.ServiceProcess;
 using System.Text;
 using Microsoft.Extensions.Hosting.WindowsServices;
+using Raval.Core.Persian;
 
 namespace Raval.App.Install;
 
@@ -492,7 +493,7 @@ internal sealed class DbServiceLog : IDisposable
         {
             if (_file is { IsInvalid: false, IsClosed: false })
             {
-                var bytes = Encoding.UTF8.GetBytes($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {fileText.ReplaceLineEndings("\r\n")}\r\n");
+                var bytes = Encoding.UTF8.GetBytes($"{TehranClock.Format(DateTime.UtcNow, "yyyy-MM-dd HH:mm:ss.fff")} [{level}] {fileText.ReplaceLineEndings("\r\n")}\r\n");
                 Win32.WriteFile(_file, bytes, bytes.Length, out _, IntPtr.Zero);
             }
             if (eventType is { } type && _events != IntPtr.Zero)

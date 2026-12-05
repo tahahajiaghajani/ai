@@ -89,6 +89,25 @@ describe("dates of records in Tehran time", () => {
     expect(shiftValue("date", "2025-12-30", 3)).toBe("2026-01-02");
     expect(shiftValue("datetime", "2025-11-30T21:00:00.000Z", 2)).toBe("2025-12-02T21:00:00.000Z");
     expect(shiftValue("datetime", "2025-12-02T21:00:00.000Z", -2)).toBe("2025-11-30T21:00:00.000Z");
+    expect(shiftValue("datetime", "not a date", 2)).toBe("not a date");
+  });
+
+  it("reads a value without a zone as Tehran's wall clock whatever the browser's zone, as the server's RecordQuery.DaySql", () => {
+    const zone = process.env.TZ;
+    try {
+      for (const tz of ["UTC", "Asia/Tehran", "America/Los_Angeles", "Pacific/Kiritimati", "Asia/Kabul"]) {
+        process.env.TZ = tz;
+        expect(dayOf("datetime", "2026-03-20T22:00"), tz).toBe("2026-03-20");   // 22:00 in Tehran, ۲۹ اسفند ۱۴۰۴
+        expect(dayOf("datetime", "2026-03-20T22:00:00Z"), tz).toBe("2026-03-21"); // 01:30 in Tehran
+        expect(tehranMinutes("2026-03-21T08:15"), tz).toBe(8 * 60 + 15);
+        expect(tehranMinutes("2020-06-30 08:15"), tz).toBe(8 * 60 + 15);          // +04:30 that summer
+        expect(shiftValue("datetime", "2026-03-20T22:00", 1), tz).toBe("2026-03-21T18:30:00.000Z");
+        expect(shiftValue("datetime", "2020-03-20T12:00", 1), tz).toBe("2020-03-21T07:30:00.000Z"); // 12:00 again, +04:30
+      }
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
   });
 });
 

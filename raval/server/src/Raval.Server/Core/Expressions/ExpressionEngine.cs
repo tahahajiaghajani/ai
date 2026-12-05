@@ -81,7 +81,8 @@ public sealed class ExpressionEngine
         }
     }
 
-    /// <summary>Checks syntax only (designer validation): null, or a Persian message pointing into the person's own text.</summary>
+    /// <summary>Checks syntax (designer validation): null, or a Persian message pointing into the person's own text — also
+    /// for what would read the operating system's clock or calendar (<see cref="HostClock"/>).</summary>
     public string? SyntaxError(string expression) => Prepare("(", expression, "\n)");
 
     /// <summary>Checks a script task body the way <see cref="RunScript"/> runs it.</summary>
@@ -89,7 +90,7 @@ public sealed class ExpressionEngine
 
     private string? Prepare(string prefix, string code, string suffix)
     {
-        try { Engine.PrepareScript(prefix + code + suffix); return null; }
+        try { return HostClock(Engine.PrepareScript(prefix + code + suffix, options: new ScriptPreparationOptions { CollectReferencedGlobals = true })); }
         catch (Exception e)
         {
             if ((e as Acornima.ParseErrorException ?? e.InnerException as Acornima.ParseErrorException) is not { } p) return "خطای نگارشی در عبارت.";
@@ -132,16 +133,48 @@ public sealed class ExpressionEngine
 
     private static Engine NewEngine(Limits l)
     {
-        var engine = new Engine(o => o
-            .Strict()
-            .TimeoutInterval(l.Timeout)
-            .MaxStatements(l.MaxStatements)
-            .LimitMemory(l.MemoryBytes)
-            .LimitRecursion(64)
-            .Culture(CultureInfo.InvariantCulture)
-            .LocalTimeZone(Jalali.Tehran));
+        var engine = new Engine(o =>
+        {
+            o.Strict()
+                .TimeoutInterval(l.Timeout)
+                .MaxStatements(l.MaxStatements)
+                .LimitMemory(l.MemoryBytes)
+                .LimitRecursion(64)
+                .Culture(CultureInfo.InvariantCulture)
+                .LocalTimeZone(Jalali.Tehran); // Date objects: Tehran's clock, the embedded table
+            o.Temporal.TimeZoneProvider = TehranTimeZones.Instance; // Temporal: the same clock, its default zone too
+        });
+        // Jint's Intl takes no zone provider: Intl.DateTimeFormat reads the operating system's zone (its default) and zone
+        // data, and a Persian locale's calendar is .NET's PersianCalendar. So there is no Intl here, and the designers' check
+        // (HostClock) refuses it and toLocale…String given a locale or options; the helpers (today, jalali …) are the clock and
+        // the calendar of the server, SQL and the browser.
+        engine.Global.Delete("Intl");
         Helpers(engine);
         return engine;
+    }
+
+    private const string HostClockError =
+        "Intl و toLocaleString، toLocaleDateString و toLocaleTimeString با زبان یا گزینه، ساعت و تقویم سیستم‌عامل سرور را می‌خوانند، "
+        + "نه ساعت تهران و تقویم روال؛ تاریخ و ساعت را با today، now، jalali، addDays و diffDays بنویسید.";
+
+    /// <summary>
+    /// What would read the operating system's clock or calendar instead of Tehran's (designer validation): a reference to the
+    /// global Intl (not in the sandbox, <see cref="NewEngine"/>), or toLocaleString, toLocaleDateString or toLocaleTimeString
+    /// called with a locale or options (a timeZone reads the host's zone data, a Persian locale .NET's PersianCalendar).
+    /// Without arguments they write Tehran's clock (the engine's zone), so they stay allowed.
+    /// </summary>
+    private static string? HostClock(Prepared<Acornima.Ast.Script> prepared)
+    {
+        if (prepared.ReferencedGlobals?.Contains("Intl") == true) return HostClockError;
+        if (prepared.Program is not { } program) return null;
+        foreach (var n in Acornima.Ast.NodeExtensions.DescendantNodesAndSelf(program))
+            if (n is Acornima.Ast.CallExpression
+                {
+                    Callee: Acornima.Ast.MemberExpression { Computed: false, Property: Acornima.Ast.Identifier { Name: "toLocaleString" or "toLocaleDateString" or "toLocaleTimeString" } },
+                    Arguments.Count: > 0,
+                })
+                return HostClockError;
+        return null;
     }
 
     private static void Helpers(Engine e)
@@ -184,13 +217,18 @@ public sealed class ExpressionEngine
         e.SetValue("isEmpty", new Func<JsValue, bool>(v => v.IsNull() || v.IsUndefined() || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
         e.SetValue("coalesce", new Func<JsValue[], JsValue>(a => a.FirstOrDefault(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == "")) ?? JsValue.Null));
         e.SetValue("iif", new Func<JsValue, JsValue, JsValue, JsValue>((c, a, b) => !Missing(c) && TypeConverter.ToBoolean(c) ? a ?? JsValue.Undefined : b ?? JsValue.Undefined));
-        e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd")));
+        // invariant: a fa-IR culture would write the days with .NET's PersianCalendar
+        e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
         e.SetValue("now", new Func<string>(() => DateTime.UtcNow.ToString("O")));
-        e.SetValue("addDays", new Func<JsValue, JsValue, string>((d, n) =>
-            ParseDate(d) is { } dt ? dt.AddDays(Num(n)).ToString(d.ToString().Length <= 10 ? "yyyy-MM-dd" : "O") : ""));
+        // dates on Tehran's wall clock (DateValue), as web/src/lib/expr.ts reads them: a date stays a date, a time moves by
+        // Tehran days and keeps its Tehran time of day, and is written back as the instant it then is (UTC, milliseconds)
+        e.SetValue("addDays", new Func<JsValue, JsValue, string>((d, n) => DateValue(d) is not { } x ? ""
+            : x.DateOnly ? x.Wall.AddDays(Num(n)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : Jalali.FromTehran(x.Wall.AddDays(Num(n))).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)));
+        // rounded to hundredths as JavaScript's Math.round (half up), not .NET's banker's rounding: 3 hours is 0.13 in both
         e.SetValue("diffDays", new Func<JsValue, JsValue, double>((a, b) =>
-            ParseDate(a) is { } x && ParseDate(b) is { } y ? Math.Round((x - y).TotalDays, 2) : 0));
-        e.SetValue("jalali", new Func<JsValue, string>(d => ParseDate(d) is { } dt ? Jalali.Format(dt.Kind == DateTimeKind.Utc ? dt : Jalali.FromTehran(dt)) : ""));
+            DateValue(a) is { } x && DateValue(b) is { } y ? Math.Floor((x.Wall - y.Wall).TotalDays * 100 + 0.5) / 100 : 0));
+        e.SetValue("jalali", new Func<JsValue, string>(d => DateValue(d) is { } x ? JalaliText(x.Wall) : ""));
         e.SetValue("faDigits", new Func<JsValue, string>(v => PersianText.ToPersianDigits(v.ToString())));
         e.SetValue("enDigits", new Func<JsValue, string>(v => PersianText.ToLatinDigits(v.ToString())));
         e.SetValue("validNationalCode", new Func<JsValue, bool>(v => IranValidators.NationalCode(v.ToString())));
@@ -201,12 +239,30 @@ public sealed class ExpressionEngine
         e.SetValue("validPostalCode", new Func<JsValue, bool>(v => IranValidators.PostalCode(v.ToString())));
     }
 
-    private static DateTime? ParseDate(JsValue v)
+    /// <summary>
+    /// A value as the date helpers (addDays, diffDays, jalali) read it, on Tehran's wall clock — never the operating system's
+    /// zone: a Jalali date (1405/01/01, ۱۴۰۵/۰۱/۰۱) is its day and a Jalali time (1405/01/01 08:30) that time in Tehran; a
+    /// date (2026-03-21, or other text of ten characters or fewer) is its own day; a time is the instant it names
+    /// (<see cref="TehranClock.TryParseInstant"/>: Tehran's wall clock when it names no zone, so 2026-03-20T22:00 is 22:00 in
+    /// Tehran) as Tehran's clock reads it. web/src/lib/expr.ts reads them the same way
+    /// (tests/Raval.Tests/Core/date-text-cases.json).
+    /// </summary>
+    private static (DateTime Wall, bool DateOnly)? DateValue(JsValue v)
     {
-        var s = v.ToString();
-        if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d))
-            return s.Length <= 10 ? DateTime.SpecifyKind(d.Date, DateTimeKind.Unspecified) : d;
-        return Jalali.TryParse(s, out var j) ? j : null;
+        var s = PersianText.ToLatinDigits(v.ToString()).Trim();
+        // Jalali first: .NET's parser would read 1405/01/01 as a day of the Gregorian year 1405
+        if (Jalali.TryParse(s, out var j)) return s.Contains(':') ? (Jalali.ToTehran(j), false) : (Jalali.ToTehran(j).Date, true);
+        if (s.Length <= 10 && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out var day)
+            && day.Date != DateTime.MinValue.Date)
+            return (day.Date, true);
+        return TehranClock.TryParseInstant(s, out var utc) ? (Jalali.ToTehran(utc), false) : null;
+    }
+
+    /// <summary>1405/01/01: the Jalali date of a wall-clock day.</summary>
+    private static string JalaliText(DateTime wall)
+    {
+        var (y, m, d) = Jalali.ToJalali(wall);
+        return string.Create(CultureInfo.InvariantCulture, $"{y:0000}/{m:00}/{d:00}");
     }
 
     private static void SetJson(Engine engine, string name, JsonNode? value)

@@ -4,6 +4,7 @@ import ReactECharts from "echarts-for-react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { tehranOffset } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
 import { CAPABILITY_LABELS, stateColor, stateLabel } from "@/modules/ai/labels";
 import type { AiCapability } from "@/modules/ai/types";
@@ -35,7 +36,7 @@ export default function ResourcesPage() {
     grid: { left: 40, right: 16, top: 24, bottom: 24 },
     tooltip: { trigger: "axis" },
     legend: { data: ["پردازنده", "حافظه"], top: 0 },
-    xAxis: { type: "time", axisLabel: { formatter: (v: number) => faDigits(new Date(v + 210 * 60_000).toISOString().slice(11, 19)) } },
+    xAxis: { type: "time", axisLabel: { formatter: (v: number) => faDigits(new Date(v + tehranOffset(v) * 60_000).toISOString().slice(11, 19)) } },
     yAxis: { type: "value", min: 0, max: 100, axisLabel: { formatter: (v: number) => `${faDigits(v)}٪` } },
     series: [
       { name: "پردازنده", type: "line", showSymbol: false, smooth: true, data: history.map((h) => [h.t, h.cpu]) },

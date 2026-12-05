@@ -71,48 +71,137 @@ public static partial class PersianText
     [GeneratedRegex(@"\s+")] private static partial Regex MultiSpace();
 }
 
-/// <summary>Jalali (Solar Hijri) calendar on top of .NET's PersianCalendar; Tehran time (UTC+03:30, no DST since 1401).</summary>
+/// <summary>
+/// The Jalali (Solar Hijri) calendar in Tehran time, as SQL (core.g2j, core.j2g, core.tehran_time) and the browser
+/// (web/src/lib/jalali.ts) have it: the 33-year arithmetic (jdf), never .NET's PersianCalendar (directly or through a
+/// fa-IR culture), which differs from it in the leap years of 1502–1503, 1535–1536, 1601–1602, 1634–1635, 1667–1668 and 1700;
+/// Tehran time is <see cref="TehranClock"/>'s embedded table, never the operating system's zone.
+/// tests/Raval.Tests/Core/tehran-cases.json holds the instants and days all three convert alike.
+/// </summary>
 public static class Jalali
 {
-    private static readonly PersianCalendar Cal = new();
-    public static readonly TimeZoneInfo Tehran = FindTehran();
+    /// <summary>The years the calendar converts both ways: those whose every day a <see cref="DateTime"/> holds (9378 ends
+    /// in the Gregorian year 10000).</summary>
+    public const int MinYear = 1, MaxYear = 9377;
 
-    private static TimeZoneInfo FindTehran()
+    /// <summary>Tehran's clock as a <see cref="TimeZoneInfo"/> (Jint's Date objects): <see cref="TehranClock.Zone"/>, built from
+    /// the embedded table, never the operating system's zone.</summary>
+    public static readonly TimeZoneInfo Tehran = TehranClock.Zone;
+
+    /// <summary>Tehran's wall-clock time (kind Unspecified) of an instant: <see cref="TehranClock.ToTehran"/>.</summary>
+    public static DateTime ToTehran(DateTime utc) => TehranClock.ToTehran(utc);
+
+    /// <summary>Tehran wall-clock time as UTC (<see cref="TehranClock.FromTehran"/>). A time the clocks skipped (00:00–01:00 on
+    /// ۲ فروردین in the years of daylight saving, before 1401) reads with the offset before the change, i.e. as the change's
+    /// instant — a day that lost its midnight still starts, at 01:00 — and a time they repeated (the hour before 31 Shahrivar
+    /// 00:00) as the later of its two instants; nothing throws.</summary>
+    public static DateTime FromTehran(DateTime local) => TehranClock.FromTehran(local);
+
+    // ------------------------------------------------------------------ the calendar (the 33-year arithmetic)
+
+    private static readonly int[] GregorianMonthStarts = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+    /// <summary>The Jalali date of a Gregorian day (core.g2j, web toJalaali).</summary>
+    public static (int Year, int Month, int Day) ToJalali(int gy, int gm, int gd)
     {
-        foreach (var id in new[] { "Asia/Tehran", "Iran Standard Time" })
-            try { return TimeZoneInfo.FindSystemTimeZoneById(id); } catch { /* try next */ }
-        return TimeZoneInfo.CreateCustomTimeZone("Tehran", TimeSpan.FromMinutes(210), "Tehran", "Tehran");
+        var gy2 = gm > 2 ? gy + 1 : gy;
+        var days = 355666 + 365 * gy + (gy2 + 3) / 4 - (gy2 + 99) / 100 + (gy2 + 399) / 400 + gd + GregorianMonthStarts[gm - 1];
+        var jy = -1595 + 33 * (days / 12053);
+        days %= 12053;
+        jy += 4 * (days / 1461);
+        days %= 1461;
+        if (days > 365)
+        {
+            jy += (days - 1) / 365;
+            days = (days - 1) % 365;
+        }
+        return days < 186 ? (jy, 1 + days / 31, 1 + days % 31) : (jy, 7 + (days - 186) / 30, 1 + (days - 186) % 30);
     }
 
-    public static DateTime ToTehran(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), Tehran);
+    /// <summary>The Jalali date of a day (the date part of <paramref name="date"/>, whatever its kind: a Tehran wall-clock time
+    /// gives its Tehran day).</summary>
+    public static (int Year, int Month, int Day) ToJalali(DateTime date) => ToJalali(date.Year, date.Month, date.Day);
 
-    /// <summary>Tehran wall-clock time as UTC. A time the clocks skipped (00:00–01:00 on ۲ فروردین in the years of daylight
-    /// saving, before 1401) reads with the offset before the change, i.e. as the change's instant — a day that lost its
-    /// midnight still starts, at 01:00 — instead of throwing.</summary>
-    public static DateTime FromTehran(DateTime local)
+    /// <summary>The Gregorian day (midnight, kind Unspecified) of a Jalali date (core.j2g, web toGregorian).</summary>
+    /// <exception cref="ArgumentOutOfRangeException">No such day (1404/12/30, 1400/07/31) or a year outside
+    /// <see cref="MinYear"/>–<see cref="MaxYear"/>.</exception>
+    public static DateTime ToGregorian(int jy, int jm, int jd)
     {
-        var l = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
-        if (Tehran.IsInvalidTime(l)) return DateTime.SpecifyKind(l - Tehran.GetUtcOffset(l.AddDays(-1)), DateTimeKind.Utc);
-        return TimeZoneInfo.ConvertTimeToUtc(l, Tehran);
+        if (!IsValid(jy, jm, jd)) throw new ArgumentOutOfRangeException(nameof(jd), $"{jy}/{jm}/{jd} is no day of the Jalali calendar.");
+        var y = jy + 1595;
+        var days = -355668 + 365 * y + y / 33 * 8 + (y % 33 + 3) / 4 + jd + (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
+        var gy = 400 * (days / 146097);
+        days %= 146097;
+        if (days > 36524)
+        {
+            gy += 100 * (--days / 36524);
+            days %= 36524;
+            if (days >= 365) days++;
+        }
+        gy += 4 * (days / 1461);
+        days %= 1461;
+        if (days > 365)
+        {
+            gy += (days - 1) / 365;
+            days = (days - 1) % 365;
+        }
+        return new DateTime(gy, 1, 1).AddDays(days);
     }
 
-    public static (int Year, int Month, int Day) Parts(DateTime utc)
+    /// <summary>A leap year has 30 days in Esfand: 8 years of every 33 ((year + 1595) mod 33 is 0, 4, … 28).</summary>
+    /// <exception cref="ArgumentOutOfRangeException">A year outside <see cref="MinYear"/>–<see cref="MaxYear"/>.</exception>
+    public static bool IsLeap(int year)
     {
-        var l = ToTehran(utc);
-        return (Cal.GetYear(l), Cal.GetMonth(l), Cal.GetDayOfMonth(l));
+        if (year is < MinYear or > MaxYear) throw new ArgumentOutOfRangeException(nameof(year), year, "No year of the Jalali calendar.");
+        var r = (year + 1595) % 33;
+        return r % 4 == 0 && r != 32;
     }
+
+    /// <exception cref="ArgumentOutOfRangeException">No such month or year.</exception>
+    public static int DaysInMonth(int year, int month)
+    {
+        if (month is < 1 or > 12) throw new ArgumentOutOfRangeException(nameof(month), month, "No month of the Jalali calendar.");
+        return month <= 6 ? 31 : month <= 11 ? 30 : IsLeap(year) ? 30 : 29;
+    }
+
+    public static bool IsValid(int year, int month, int day) =>
+        year is >= MinYear and <= MaxYear && month is >= 1 and <= 12 && day >= 1 && day <= DaysInMonth(year, month);
+
+    /// <summary>The same wall-clock time whole Jalali months later (or earlier), the day clamped to the last of a shorter
+    /// month: 31 Shahrivar + 1 month = 30 Mehr, 30 Esfand 1403 + 12 months = 29 Esfand 1404. Kind and time of day stay.</summary>
+    public static DateTime AddMonths(DateTime local, int months)
+    {
+        var (y, m, d) = ToJalali(local);
+        var total = y * 12 + (m - 1) + months;
+        var ny = (int)Math.Floor(total / 12.0);
+        var nm = total - ny * 12 + 1;
+        return DateTime.SpecifyKind(ToGregorian(ny, nm, Math.Min(d, DaysInMonth(ny, nm))) + local.TimeOfDay, local.Kind);
+    }
+
+    /// <summary>The same wall-clock time whole Jalali years later (30 Esfand of a leap year becomes 29 Esfand).</summary>
+    public static DateTime AddYears(DateTime local, int years) => AddMonths(local, checked(years * 12));
+
+    // ------------------------------------------------------------------ Tehran time as Jalali
+
+    public static (int Year, int Month, int Day) Parts(DateTime utc) => ToJalali(ToTehran(utc));
 
     public static string Format(DateTime utc, bool withTime = false, bool persianDigits = false)
     {
         var l = ToTehran(utc);
-        var s = $"{Cal.GetYear(l):0000}/{Cal.GetMonth(l):00}/{Cal.GetDayOfMonth(l):00}";
-        if (withTime) s += $" {l:HH:mm}";
+        var (y, m, d) = ToJalali(l);
+        var s = $"{y:0000}/{m:00}/{d:00}";
+        if (withTime) s += " " + l.ToString("HH:mm", CultureInfo.InvariantCulture);
         return persianDigits ? PersianText.ToPersianDigits(s) : s;
     }
 
-    /// <summary>Start of a Jalali day (Tehran midnight) as UTC.</summary>
-    public static DateTime ToUtc(int year, int month, int day, int hour = 0, int minute = 0) =>
-        FromTehran(Cal.ToDateTime(year, month, day, hour, minute, 0, 0));
+    /// <summary>Start of a Jalali day (Tehran midnight), or a time of it, as UTC.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">No such day or time.</exception>
+    public static DateTime ToUtc(int year, int month, int day, int hour = 0, int minute = 0)
+    {
+        if (hour is < 0 or > 23) throw new ArgumentOutOfRangeException(nameof(hour), hour, "No hour of the day.");
+        if (minute is < 0 or > 59) throw new ArgumentOutOfRangeException(nameof(minute), minute, "No minute of the hour.");
+        return FromTehran(ToGregorian(year, month, day).AddHours(hour).AddMinutes(minute));
+    }
 
     /// <summary>Parses 1405/09/10 or 1405-09-10 (Persian or Latin digits) as Tehran midnight in UTC, with an optional time
     /// (1405/09/10 14:30). A time that is no time of day (25:00, 10:99) makes the text no date.</summary>
@@ -122,7 +211,7 @@ public static class Jalali
         if (string.IsNullOrWhiteSpace(s)) return false;
         var parts = PersianText.ToLatinDigits(s.Trim()).Split('/', '-', ' ', 'T');
         if (parts.Length < 3 || !int.TryParse(parts[0], out var y) || !int.TryParse(parts[1], out var m) || !int.TryParse(parts[2], out var d)) return false;
-        if (y < 1200 || y > 1600 || m is < 1 or > 12 || d < 1 || d > Cal.GetDaysInMonth(y, m)) return false;
+        if (y is < 1200 or > 1600 || !IsValid(y, m, d)) return false;
         int hh = 0, mm = 0;
         if (parts.Length > 3 && parts[3].Split(':') is { Length: >= 2 } t) { int.TryParse(t[0], out hh); int.TryParse(t[1], out mm); }
         if (hh is < 0 or > 23 || mm is < 0 or > 59) return false;
@@ -134,9 +223,6 @@ public static class Jalali
         ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"];
 
     public static readonly string[] WeekDayNames = ["یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه"];
-
-    public static int DaysInMonth(int year, int month) => Cal.GetDaysInMonth(year, month);
-    public static bool IsLeap(int year) => Cal.IsLeapYear(year);
 }
 
 /// <summary>Iranian identifiers: national code (کد ملی), legal national ID (شناسه ملی), Sheba (IBAN), bank card,

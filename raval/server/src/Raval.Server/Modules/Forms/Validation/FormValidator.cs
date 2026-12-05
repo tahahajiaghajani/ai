@@ -198,8 +198,9 @@ public sealed class FormValidator(ExprRunner expr)
     /// date centuries away («1405/09/101405/09/12» → 2304-07-12), which is no date anyone means.</summary>
     public static bool PlausibleYear(string iso) => iso.Length >= 4 && int.TryParse(iso[..4], out var y) && y is >= 1800 and <= 2299;
 
-    public static bool IsIsoDateTime(string s) =>
-        DateTimeRe.IsMatch(s) && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _);
+    /// <summary>An ISO date and time: with "Z" or an offset the instant it names, without one Tehran's wall clock
+    /// (<see cref="TehranClock.TryParseInstant"/>).</summary>
+    public static bool IsIsoDateTime(string s) => DateTimeRe.IsMatch(s) && TehranClock.TryParseInstant(s, out _);
 
     private static bool InOptions(FieldDef f, JsonNode? v) => f.Options!.Any(o => o.Value == JsString(v));
 
@@ -413,8 +414,9 @@ public static class ValueNormalizer
                 if (JalaliYear(s) && Jalali.TryParse(s, out var j))
                     return JsonValue.Create(Jalali.ToTehran(j).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                 if (FormValidator.IsIsoDate(s)) return JsonValue.Create(s);
-                if (FormValidator.IsIsoDateTime(s) && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto))
-                    return JsonValue.Create(Jalali.ToTehran(dto.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                // a time is the Tehran day it falls on: its own day when it names no zone (Tehran's wall clock)
+                if (FormValidator.IsIsoDateTime(s) && TehranClock.TryParseInstant(s, out var at))
+                    return JsonValue.Create(Jalali.ToTehran(at).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                 return JsonValue.Create(s);
             }
             case "datetime":
@@ -423,10 +425,10 @@ public static class ValueNormalizer
                 var s = PersianText.ToLatinDigits(ds).Trim();
                 if (JalaliYear(s) && Jalali.TryParse(s, out var j))
                     return JsonValue.Create(j.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
-                if (FormValidator.IsIsoDate(s))
-                    return JsonValue.Create(Jalali.FromTehran(DateTime.ParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture)).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
-                if (FormValidator.IsIsoDateTime(s) && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto))
-                    return JsonValue.Create(dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
+                // a date alone is its Tehran midnight, a time without a zone Tehran's wall clock — "2026-03-21" and
+                // "2026-03-21T00:00" are one instant — and one with "Z" or an offset the instant it names
+                if ((FormValidator.IsIsoDate(s) || FormValidator.IsIsoDateTime(s)) && TehranClock.TryParseInstant(s, out var at))
+                    return JsonValue.Create(at.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
                 return JsonValue.Create(s);
             }
             case "time":

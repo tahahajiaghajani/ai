@@ -203,6 +203,50 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Contains(tb.InstanceId, await Visible(monName));
     }
 
+    /// <summary>
+    /// The days of the case list (CasesPage sends the picked days as yyyy-mm-dd) and of the audit list are Tehran's days,
+    /// whatever the zone of the database session: a date or time without a zone is Tehran's wall clock (TehranClock.Instant).
+    /// 00:30 in Tehran on 2026-03-21 (1 Farvardin 1405) is 2026-03-20T21:00Z; 23:30 on the day before is 20:00Z.
+    /// </summary>
+    [DbFact]
+    public async Task ListDaysWithoutAZoneAreTehranDays()
+    {
+        var userName = Uniq("days_u");
+        var u = await app.CreateUser(userName);
+        var adminName = Uniq("days_admin");
+        await app.CreateUser(adminName, admin: true);
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "s", "end")}}"""));
+        var early = (await app.Start(p, u)).InstanceId;
+        var late = (await app.Start(p, u)).InstanceId;
+        await app.Database.Db.Exec("""
+            update bpm.instances set started_at = case when id = @early then timestamptz '2026-03-20T21:00:00Z' else timestamptz '2026-03-20T20:00:00Z' end
+            where id = any(@ids)
+            """, new { early, ids = new[] { early, late } });
+        var c = await app.Login(userName);
+        async Task<List<Guid>> Cases(string days) =>
+            (await c.GetJson($"/api/instances?processId={p.Id}&{days}"))["items"]!.AsArray().Select(x => x!["id"]!.GetValue<Guid>()).ToList();
+        Assert.Equal([early], await Cases("from=2026-03-21&to=2026-03-22"));
+        Assert.Equal([late], await Cases("from=2026-03-20&to=2026-03-21"));
+        Assert.Equal([early], await Cases("from=2026-03-21T00:00"));
+        Assert.Equal([late], await Cases("to=2026-03-20T23:59:59"));
+        // a time with a zone is that instant
+        Assert.Equal([early], await Cases("from=2026-03-20T20:30:00Z"));
+        Assert.Equal([early], await Cases("from=2026-03-21T00:00:00%2B03:30"));
+
+        // the audit list reads its days the same way
+        var objectId = Guid.NewGuid().ToString();
+        await app.Database.Db.Exec("""
+            insert into core.audit_log (at, action, object_type, object_id)
+            values (timestamptz '2026-03-20T21:00:00Z', 'days.early', 'days', @objectId), (timestamptz '2026-03-20T20:00:00Z', 'days.late', 'days', @objectId)
+            """, new { objectId });
+        var admin = await app.Login(adminName);
+        async Task<List<string>> Audited(string days) =>
+            (await admin.GetJson($"/api/admin/audit?objectType=days&objectId={objectId}&{days}"))["items"]!.AsArray().Select(x => x!["action"]!.GetValue<string>()).ToList();
+        Assert.Equal(["days.early"], await Audited("from=2026-03-21&to=2026-03-22"));
+        Assert.Equal(["days.late"], await Audited("from=2026-03-20&to=2026-03-21"));
+        Assert.Equal(["days.early"], await Audited("from=2026-03-20T20:30:00Z"));
+    }
+
     [DbFact]
     public async Task AdminActionsNeedManageInstances()
     {

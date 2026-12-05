@@ -5,6 +5,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Modules;
+using Raval.Core.Persian;
 using Raval.Core.Settings;
 using Raval.Modules.Automation.Model;
 using Raval.Modules.Automation.Services;
@@ -185,7 +186,8 @@ public static class AutomationEndpoints
         {
             if (workspaceId is null && ruleId is null && formId is null) throw ApiException.BadRequest("فضای کاری، فرم یا قاعده را مشخص کنید.");
             return Results.Ok(await runs.List(who, new RunFilter(workspaceId, ruleId, formId, recordId, status,
-                from?.ToUniversalTime(), to?.ToUniversalTime(), page ?? 1, pageSize ?? 50), ct));
+                // a time without a zone is Tehran's wall clock, not the server machine's
+                from is { } f ? TehranClock.Instant(f) : null, to is { } t ? TehranClock.Instant(t) : null, page ?? 1, pageSize ?? 50), ct));
         });
 
         g.MapGet("/runs/{id:guid}", async (Guid id, UserContext who, RunLog runs, CancellationToken ct) => Results.Ok(await runs.One(who, id, ct)));

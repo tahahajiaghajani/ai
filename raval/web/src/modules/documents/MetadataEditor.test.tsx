@@ -61,7 +61,8 @@ describe("document metadata dates", () => {
     await act(async () => { inputs[1].focus(); });
     expect(changes).toEqual([]);
     await type(inputs[1], "1405/09/12 14:30");
-    expect(changes.at(-1)).toEqual({ receivedAt: new Date(2026, 11, 3, 14, 30).toISOString() });
+    // Tehran's wall clock (+03:30), whatever the browser's time zone
+    expect(changes.at(-1)).toEqual({ receivedAt: "2026-12-03T11:00:00.000Z" });
   });
 
   it("closes only the calendar on Escape", async () => {

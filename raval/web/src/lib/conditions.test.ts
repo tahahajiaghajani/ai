@@ -166,8 +166,9 @@ describe("dates: a Jalali day is the Tehran day, as on the server", () => {
     // a Tehran time is an instant
     [{ field: "f", op: "gte", value: "1404/07/01 15:30" }, [3, 4, 5], [3, 4]],
     [{ field: "f", op: "lt", value: "۱۴۰۴/۰۷/۰۱ ۱۵:۳۰" }, [0, 1, 2], [0, 1, 2]],
-    // ISO literals keep their instants (a date alone is UTC midnight)
-    [{ field: "f", op: "gte", value: "2025-09-23" }, [3, 4, 5], [2, 3, 4]],
+    // ISO literals keep their instants (a date alone is its Tehran midnight, as a time without a zone is Tehran time)
+    [{ field: "f", op: "gte", value: "2025-09-23" }, [2, 3, 4, 5], [2, 3, 4]],
+    [{ field: "f", op: "lt", value: "2025-09-23T00:00" }, [0, 1], [0, 1]],
     [{ field: "f", op: "lte", value: "2025-09-23T12:00:00Z" }, [0, 1, 2, 3], [0, 1, 2]],
   ];
   const select = (c: Condition, values: string[]) => values.map((v, i) => (evaluate(c, () => v) ? i : -1)).filter((i) => i >= 0);

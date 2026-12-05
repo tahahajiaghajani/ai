@@ -69,7 +69,7 @@ public static class Analysis
             var quota = await Rows("""
                 select u.username::text, sum(coalesce(a.tokens_in,0) + coalesce(a.tokens_out,0))::bigint as today
                 from ai.usage a join iam.users u on u.id = a.user_id
-                where a.at >= date_trunc('day', now() at time zone 'Asia/Tehran') at time zone 'Asia/Tehran'
+                where a.at >= core.tehran_instant(date_trunc('day', core.tehran_time(now())))
                 group by 1 order by 2 desc limit 3
                 """);
             if (quota.Count > 0) sb.AppendLine($"  tokens used today (top): {string.Join(", ", quota.Select(r => $"{r[0]}={r[1]}"))}");

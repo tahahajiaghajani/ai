@@ -4,7 +4,42 @@
 import jsep from "jsep";
 import { enDigits, faDigits, normalize } from "./persian";
 import { validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "./validators";
-import { formatJalali } from "./jalali";
+import { fromTehran, parseInstant, tehranDay, tehranOffset, toJalaali } from "./jalali";
+import { jalaliDate } from "./conditions";
+
+const DAY_MS = 86_400_000;
+
+/**
+ * A value as the date helpers (addDays, diffDays, jalali) read it, on Tehran's wall clock (ms of the wall time read as
+ * UTC) — never the browser's zone, as the server's ExpressionEngine.DateValue: a Jalali date (1405/01/01, ۱۴۰۵/۰۱/۰۱) is
+ * its day and a Jalali time (1405/01/01 08:30) that time in Tehran; a date (2026-03-21, 2026/3/21) is its own day; an ISO
+ * time is the instant it names (parseInstant: Tehran's wall clock when it names no zone) as Tehran's clock reads it; null
+ * when it is no date (server/tests/Raval.Tests/Core/date-text-cases.json).
+ */
+function dateValue(v: unknown): { wall: number; dateOnly: boolean } | null {
+  const s = enDigits(String(v ?? "")).trim();
+  const j = jalaliDate(s);
+  if (j) {
+    const wall = j.start + tehranOffset(j.start) * 60_000;
+    return j.end === undefined ? { wall, dateOnly: false } : { wall: Math.floor(wall / DAY_MS) * DAY_MS, dateOnly: true };
+  }
+  const day = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(s);
+  if (day) {
+    const t = new Date(0);
+    t.setUTCFullYear(+day[1], +day[2] - 1, +day[3]);
+    const real = t.getUTCFullYear() === +day[1] && t.getUTCMonth() === +day[2] - 1 && t.getUTCDate() === +day[3];
+    return real ? { wall: t.getTime(), dateOnly: true } : null;
+  }
+  const at = parseInstant(s);
+  return Number.isNaN(at) ? null : { wall: at + tehranOffset(at) * 60_000, dateOnly: false };
+}
+
+/** 1405/01/01: the Jalali date of a wall-clock day. */
+function jalaliText(wall: number): string {
+  const t = new Date(wall);
+  const j = toJalaali(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+  return `${String(j.jy).padStart(4, "0")}/${String(j.jm).padStart(2, "0")}/${String(j.jd).padStart(2, "0")}`;
+}
 
 const toNum = (v: unknown): number => {
   if (typeof v === "number") return v;
@@ -16,10 +51,6 @@ const column = (rows: unknown, key: unknown): number[] =>
   Array.isArray(rows) ? rows.filter((r) => r && typeof r === "object").map((r: any) => toNum(r[String(key)])) : [];
 const items = (args: unknown[]) => (args.length === 1 && Array.isArray(args[0]) ? (args[0] as unknown[]) : args);
 const isBlank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
-const todayTehran = () => {
-  const t = new Date(Date.now() + 210 * 60000);
-  return t.toISOString().slice(0, 10);
-};
 
 export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   sum: (...a) => items(a).reduce((s: number, x) => s + toNum(x), 0),
@@ -45,11 +76,18 @@ export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   isEmpty: (v) => isBlank(v),
   coalesce: (...a) => a.find((x) => !isBlank(x)) ?? null,
   iif: (c, a, b) => (c ? a : b),
-  today: () => todayTehran(),
+  today: () => tehranDay(Date.now()),
   now: () => new Date().toISOString(),
-  addDays: (d, n) => { const t = Date.parse(String(d)); if (isNaN(t)) return ""; const r = new Date(t + toNum(n) * 86400000).toISOString(); return String(d).length <= 10 ? r.slice(0, 10) : r; },
-  diffDays: (a, b) => { const x = Date.parse(String(a)), y = Date.parse(String(b)); return isNaN(x) || isNaN(y) ? 0 : Math.round(((x - y) / 86400000) * 100) / 100; },
-  jalali: (d) => enDigits(formatJalali(String(d ?? ""))),
+  // dates on Tehran's wall clock (dateValue), as the server reads them: a date stays a date, a time moves by Tehran days
+  // and keeps its Tehran time of day, and is written back as the instant it then is
+  addDays: (d, n) => {
+    const x = dateValue(d);
+    if (!x) return "";
+    const wall = x.wall + toNum(n) * DAY_MS;
+    return x.dateOnly ? new Date(wall).toISOString().slice(0, 10) : new Date(fromTehran(wall)).toISOString();
+  },
+  diffDays: (a, b) => { const x = dateValue(a), y = dateValue(b); return x && y ? Math.round(((x.wall - y.wall) / DAY_MS) * 100) / 100 : 0; },
+  jalali: (d) => { const x = dateValue(d); return x ? jalaliText(x.wall) : ""; },
   faDigits: (v) => faDigits(v),
   enDigits: (v) => enDigits(v),
   validNationalCode, validLegalId, validSheba, validCard, validMobile, validPostalCode,

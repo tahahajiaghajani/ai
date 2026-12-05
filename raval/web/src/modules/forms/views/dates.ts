@@ -1,7 +1,7 @@
 // Days of calendars and timelines: ISO days (yyyy-mm-dd, Gregorian) of Tehran time, Jalali months, Saturday-first weeks.
 // Server twin: RecordQuery.DaySql (a date-only value is its own day, an instant falls on its Tehran day: core.tehran_time,
 // the same whole-minute clock as here).
-import { fromTehran, MONTHS, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
+import { fromTehran, MONTHS, parseInstant, tehranDay, tehranInstant, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 
 export const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
@@ -34,26 +34,15 @@ export const addDays = (iso: string, n: number): string => fromDayNumber(dayNumb
 export const diffDays = (a: string, b: string): number => dayNumber(b) - dayNumber(a);
 export const isIsoDay = (s: unknown): s is string => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s + "T00:00:00Z"));
 
-/** The Tehran day of an instant. */
-export function tehranDay(instant: Date | string): string {
-  const t = typeof instant === "string" ? new Date(instant) : instant;
-  const w = tehranWall(t.getTime());
-  return `${String(w.y).padStart(4, "0")}-${pad(w.m)}-${pad(w.d)}`;
-}
+/** The Tehran day of an instant, and the instant of a Tehran day at a time of day (lib/jalali). */
+export { tehranDay, tehranInstant };
 
 export const todayIso = (now: Date = new Date()): string => tehranDay(now);
 
-/** Minutes since Tehran midnight of an instant. */
+/** Minutes since Tehran midnight of an instant (ISO text as parseInstant reads it: Tehran's wall clock without a zone). */
 export function tehranMinutes(instant: Date | string): number {
-  const t = typeof instant === "string" ? new Date(instant) : instant;
-  const w = tehranWall(t.getTime());
+  const w = tehranWall(parseInstant(instant));
   return w.h * 60 + w.min;
-}
-
-/** The instant (ISO) of a Tehran day at a time of day, e.g. noon: tehranInstant("2025-12-01", 720). A time the clocks
- * skipped (00:00–01:00 on ۲ فروردین before 1401) reads with the offset before the change, as the server's Jalali.FromTehran. */
-export function tehranInstant(iso: string, minutes: number): string {
-  return new Date(fromTehran(dayNumber(iso) * DAY_MS + minutes * 60_000)).toISOString();
 }
 
 /** 0 = Saturday … 6 = Friday (the Iranian week). */
@@ -150,19 +139,21 @@ export const SYSTEM_DATES: Record<string, { label: string; prop: "createdAt" | "
   $updatedAt: { label: "آخرین تغییر", prop: "updatedAt" },
 };
 
-/** The Tehran day a stored value falls on: a date-only value is its own day; an instant, its day in Tehran. */
+/** The Tehran day a stored value falls on: a date-only value is its own day; an instant, its day in Tehran (one written
+ * without a zone is Tehran's wall clock: parseInstant, as the server's RecordQuery.DaySql reads it). */
 export function dayOf(kind: DateKind, value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
   if (kind === "date" || /^\d{4}-\d{2}-\d{2}$/.test(value)) return isIsoDay(value.slice(0, 10)) ? value.slice(0, 10) : null;
-  const t = new Date(value);
-  return isNaN(t.getTime()) ? null : tehranDay(t);
+  const t = parseInstant(value);
+  return Number.isNaN(t) ? null : tehranDay(t);
 }
 
 /** A value moved by whole days: a date stays a date; an instant moves by Tehran days and keeps its Tehran time of day, also
- * across a change of the clocks. */
+ * across a change of the clocks (a value that is no instant stays as it is). */
 export function shiftValue(kind: DateKind, value: string, days: number): string {
   if (kind === "date") return addDays(value.slice(0, 10), days);
-  const t = new Date(value).getTime();
+  const t = parseInstant(value);
+  if (Number.isNaN(t)) return value;
   const w = tehranWall(t);
   const ms = ((t % 1000) + 1000) % 1000;
   return new Date(fromTehran(Date.UTC(w.y, w.m - 1, w.d + days, w.h, w.min, w.s, ms))).toISOString();

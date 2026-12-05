@@ -1,4 +1,5 @@
 using System.ServiceProcess;
+using Raval.Core.Persian;
 
 namespace Raval.App.Install;
 
@@ -46,7 +47,7 @@ internal static class UninstallCommand
             if (Console.ReadLine()?.Trim() != "YES") { Console.WriteLine("cancelled"); return Task.FromResult(2); }
         }
         using var log = new InstallLog();
-        log.Open(LogFile(args, dataDir, purge, Path.GetTempPath()), $"raval uninstall {AppInfo.Version} {DateTime.Now:yyyy-MM-dd HH:mm:ss}{(purge ? " --purge" : "")}");
+        log.Open(LogFile(args, dataDir, purge, Path.GetTempPath()), $"raval uninstall {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}{(purge ? " --purge" : "")}");
         try
         {
             var installDir = InstallPaths.Normalize(Cli.Option(args, "--install-dir") ?? WinMachine.RegistryValue(names, "InstallDir") ?? AppContext.BaseDirectory);

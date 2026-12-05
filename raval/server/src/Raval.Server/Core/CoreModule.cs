@@ -395,7 +395,12 @@ public sealed class CoreModule : IModule
                   and (@objectType::text is null or object_type = @objectType) and (@objectId::text is null or object_id = @objectId)
                   and (@from::timestamptz is null or at >= @from) and (@to::timestamptz is null or at < @to)
                 """;
-            var args = new { action, actorId, objectType, objectId, from, to, p.SafeSize, p.Offset };
+            // a day or time without a zone is Tehran's (never the database session's zone)
+            var args = new
+            {
+                action, actorId, objectType, objectId, from = from is { } f ? TehranClock.Instant(f) : (DateTime?)null,
+                to = to is { } t ? TehranClock.Instant(t) : (DateTime?)null, p.SafeSize, p.Offset,
+            };
             var items = (await db.Rows($"select id, seq, at, actor_id, actor_name, action, object_type, object_id, ip, details from core.audit_log {where} order by id desc limit @SafeSize offset @Offset", args, ct)).ToList();
             var total = await db.Scalar<long>($"select count(*) from core.audit_log {where}", args, ct);
             return Results.Ok(new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize));

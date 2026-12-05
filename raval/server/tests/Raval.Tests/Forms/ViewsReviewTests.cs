@@ -203,7 +203,8 @@ public class ViewsReviewTests(TestApp app) : IClassFixture<TestApp>
     /// <summary>Before 1314 Tehran's clock is its local mean time, +03:25:44, which the calendar (web views/dates.ts),
     /// formatJalali and the server's .NET clock read as +03:26 (whole minutes). A calendar's window, the list's Jalali day
     /// groups and core.jalali_date read it the same way (core.tehran_time), so an instant within those 16 seconds of midnight
-    /// falls on one day everywhere; since 1314 the clock is Asia/Tehran's own, summer time before 1401 included.</summary>
+    /// falls on one day everywhere; since 1314 the clock is Asia/Tehran's own (the embedded table), summer time before 1401
+    /// included.</summary>
     [DbFact]
     public async Task AnInstantBefore1314FallsOnTheDayTheCalendarShowsIt()
     {

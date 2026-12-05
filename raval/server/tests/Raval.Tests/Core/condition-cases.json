@@ -247,8 +247,9 @@
     "about": [
       "Text holding a timestamp (ConditionConsumerTests: a form's text field, a process variable): a stored date by one grammar in memory,",
       "in SQL (core.cond_date) and in the browser — seven digits of a second cut to microseconds, «…UTC», «T24:00», a day the month lacks",
-      "or an offset after a space are text. A byte-order mark is text, a next-line character (U+0085) white space. now is the time",
-      "the cases run at."
+      "or an offset after a space are text. A byte-order mark is text, a next-line character (U+0085) white space. A date or time without",
+      "an offset is Tehran's wall clock, a date alone its Tehran midnight (date-text-cases.json): 2025-09-23T12:00 is 08:30Z and",
+      "2025-09-23 is 2025-09-22T20:30Z. now is the time the cases run at."
     ],
     "now": "2025-10-01T00:00:00Z",
     "records": [
@@ -259,19 +260,25 @@
       {"note": "2025-02-30"},
       {"note": "2025-09-23T12:00:00 +03:30"},
       {"note": "\ufeff"},
-      {"note": "\u0085"}
+      {"note": "\u0085"},
+      {"note": "2025-09-23T12:00"},
+      {"note": "2025-09-23"}
     ],
     "cases": [
       { "condition": {"field": "note", "op": "eq", "value": "2025-09-23T12:00:00.1234567Z"}, "matches": [0] },
-      { "condition": {"field": "note", "op": "lte", "value": "2025-09-23T12:00:00.1234567Z"}, "matches": [0, 3, 4, 5] },
-      { "condition": {"field": "note", "op": "eq", "value": "1404/07/01"}, "matches": [0, 3] },
+      { "condition": {"field": "note", "op": "lte", "value": "2025-09-23T12:00:00.1234567Z"}, "matches": [0, 3, 4, 5, 8, 9] },
+      { "condition": {"field": "note", "op": "eq", "value": "1404/07/01"}, "matches": [0, 3, 8, 9] },
       { "condition": {"field": "note", "op": "gt", "value": "1404-07-05"}, "matches": [1, 2, 4, 5, 6] },
-      { "condition": {"field": "note", "op": "withinLastDays", "value": 30}, "matches": [0, 3] },
-      { "condition": {"field": "note", "op": "olderThanDays", "value": "۳"}, "matches": [0, 3] },
+      { "condition": {"field": "note", "op": "withinLastDays", "value": 30}, "matches": [0, 3, 8, 9] },
+      { "condition": {"field": "note", "op": "olderThanDays", "value": "۳"}, "matches": [0, 3, 8, 9] },
       { "condition": {"field": "note", "op": "empty"}, "matches": [7] },
       { "condition": {"field": "note", "op": "in", "value": ["\u0085", "2025-09-23T12:00:00UTC"]}, "matches": [1, 7] },
       { "condition": {"field": "note", "op": "eq", "value": "2025-09-23T12:00:00.123456Z"}, "matches": [0] },
-      { "condition": {"field": "note", "op": "lt", "value": "2025-09-23T12:00:00.1235Z"}, "matches": [0, 3, 4, 5] }
+      { "condition": {"field": "note", "op": "lt", "value": "2025-09-23T12:00:00.1235Z"}, "matches": [0, 3, 4, 5, 8, 9] },
+      { "condition": {"field": "note", "op": "eq", "value": "2025-09-23T08:30:00Z"}, "matches": [3, 8] },
+      { "condition": {"field": "note", "op": "eq", "value": "2025-09-22T20:30:00Z"}, "matches": [9] },
+      { "condition": {"field": "note", "op": "lt", "value": "2025-09-23T00:00:00Z"}, "matches": [4, 9] },
+      { "condition": {"field": "note", "op": "eq", "value": "2025-09-23T12:00"}, "matches": [3, 8] }
     ]
   },
   "dates": {

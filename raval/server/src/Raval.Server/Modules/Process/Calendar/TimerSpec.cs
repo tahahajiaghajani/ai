@@ -102,21 +102,9 @@ public static class TimerSpec
         utc = default;
         if (string.IsNullOrWhiteSpace(text)) return false;
         var s = PersianText.ToLatinDigits(text.Trim());
-        if (s.Length >= 4 && int.TryParse(s[..4], out var year) && year > 1700)
-        {
-            var hasZone = s.EndsWith('Z') || s.EndsWith('z') || Regex.IsMatch(s, @"[+-]\d\d:?\d\d$") && s.Contains('T');
-            if (hasZone && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dto))
-            {
-                utc = dto.UtcDateTime;
-                return true;
-            }
-            if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var local))
-            {
-                utc = Jalali.FromTehran(DateTime.SpecifyKind(local, DateTimeKind.Unspecified));
-                return true;
-            }
-            return false;
-        }
+        // a time without a zone is Tehran's wall clock, one with "Z" or an offset the instant it names — never through the
+        // operating system's zone, which DateTimeStyles.None converted "2026-03-21 08:00+03:30" (no "T") to before
+        if (s.Length >= 4 && int.TryParse(s[..4], out var year) && year > 1700) return TehranClock.TryParseInstant(s, out utc);
         return Jalali.TryParse(s, out utc);
     }
 
@@ -210,13 +198,10 @@ public sealed class JalaliCron
         return true;
     }
 
-    private static readonly PersianCalendar Cal = new();
-
     private bool DayMatches(DateTime local)
     {
-        var jm = Cal.GetMonth(local);
+        var (_, jm, jd) = Jalali.ToJalali(local);
         if (!_month[jm]) return false;
-        var jd = Cal.GetDayOfMonth(local);
         var wd = ((int)local.DayOfWeek + 1) % 7;
         if (_dayAny && _weekdayAny) return true;
         if (_dayAny) return _weekday[wd];

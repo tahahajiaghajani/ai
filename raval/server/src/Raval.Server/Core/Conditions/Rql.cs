@@ -73,8 +73,8 @@ public sealed class RqlFormatOptions
 /// </code>
 /// No new evaluator: the compiled condition runs through <see cref="ConditionEvaluator"/> and <see cref="ConditionSql"/>.
 /// Persian digits, Arabic ی/ک and labels are accepted everywhere; dates are Jalali (1404/07/15) or ISO (2025-10-07),
-/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (<see cref="Jalali"/>: Asia/Tehran, +03:30
-/// and +04:30 in the summers of daylight saving before 1401).
+/// relative (-7d, -2w, -3m, +1d) or functions (today(), startOfMonth() …) in Tehran time (<see cref="Jalali"/>: the embedded
+/// clock, +03:30 and +04:30 in the summers of daylight saving before 1401).
 /// web/src/lib/rql.ts is the same parser, compiler and formatter; both pass tests/Raval.Tests/Core/rql-cases.json.
 /// Guide: docs/RQL_FA.md.
 /// </summary>
@@ -632,58 +632,18 @@ public static class Rql
         public int DaysSinceSaturday => ((int)Date.DayOfWeek + 1) % 7;
     }
 
-    // The Jalali calendar of web/src/lib/jalali.ts and SQL core.g2j (the 33-year arithmetic cycle), so that both parsers and
-    // the database read every year alike (.NET's PersianCalendar differs from it in 1502–1503 and 1535–1536).
-
-    private static readonly int[] GregorianMonthStarts = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    // The Jalali calendar of the server (Jalali: the 33-year arithmetic), SQL (core.g2j, core.j2g) and web/src/lib/jalali.ts,
+    // so that both parsers and the database read every year alike.
 
     private static Day FromJalali(int jy, int jm, int jd)
     {
-        jy += 1595;
-        var days = -355668 + 365 * jy + jy / 33 * 8 + (jy % 33 + 3) / 4 + jd + (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
-        var gy = 400 * (days / 146097);
-        days %= 146097;
-        if (days > 36524)
-        {
-            gy += 100 * (--days / 36524);
-            days %= 36524;
-            if (days >= 365) days++;
-        }
-        gy += 4 * (days / 1461);
-        days %= 1461;
-        if (days > 365)
-        {
-            gy += (days - 1) / 365;
-            days = (days - 1) % 365;
-        }
-        var gd = days + 1;
-        var leap = gy % 4 == 0 && gy % 100 != 0 || gy % 400 == 0;
-        var gm = 1;
-        for (; gm <= 12 && gd > GregorianMonthDays(gm, leap); gm++) gd -= GregorianMonthDays(gm, leap);
-        return new Day(gy, gm, gd);
+        var g = Jalali.ToGregorian(jy, jm, jd);
+        return new Day(g.Year, g.Month, g.Day);
     }
 
-    private static int GregorianMonthDays(int m, bool leap) => m == 2 ? (leap ? 29 : 28) : m is 4 or 6 or 9 or 11 ? 30 : 31;
+    private static (int Y, int M, int D) ToJalali(Day day) => Jalali.ToJalali(day.Y, day.M, day.D);
 
-    private static (int Y, int M, int D) ToJalali(Day day)
-    {
-        var gy2 = day.M > 2 ? day.Y + 1 : day.Y;
-        var days = 355666 + 365 * day.Y + (gy2 + 3) / 4 - (gy2 + 99) / 100 + (gy2 + 399) / 400 + day.D + GregorianMonthStarts[day.M - 1];
-        var jy = -1595 + 33 * (days / 12053);
-        days %= 12053;
-        jy += 4 * (days / 1461);
-        days %= 1461;
-        if (days > 365)
-        {
-            jy += (days - 1) / 365;
-            days = (days - 1) % 365;
-        }
-        return days < 186 ? (jy, 1 + days / 31, 1 + days % 31) : (jy, 7 + (days - 186) / 30, 1 + (days - 186) % 30);
-    }
-
-    private static bool JalaliLeap(int y) => ToJalali(FromJalali(y, 12, 30)) == (y, 12, 30);
-
-    private static int JalaliMonthDays(int y, int m) => m <= 6 ? 31 : m <= 11 ? 30 : JalaliLeap(y) ? 30 : 29;
+    private static int JalaliMonthDays(int y, int m) => Jalali.DaysInMonth(y, m);
 
     /// <summary>A computed day (relative dates, date functions) stays within the years written dates may name: Gregorian
     /// 1700–2999 (Jalali 1200–1600 lies inside them); null outside them.</summary>

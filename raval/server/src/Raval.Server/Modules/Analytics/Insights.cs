@@ -160,7 +160,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         foreach (var a in (await analytics.Anomalies(sc, p.Id, 2, ct)).Take(3))
         {
             var label = AnalyticsService.Metrics[a.Metric];
-            list.Add(new InsightDraft("anomaly", $"anomaly:{p.Id}:{a.Metric}:{a.Day:yyyyMMdd}", ScopeOf(p), p.SecurableId,
+            list.Add(new InsightDraft("anomaly", $"anomaly:{p.Id}:{a.Metric}:{a.Day.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)}", ScopeOf(p), p.SecurableId,
                 $"{(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی {label} در «{name}»",
                 $"{label} در {Jalali.Format(a.Day, persianDigits: true)}: {Fmt.Number(a.Value, 0)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} در روزهای مشابه.",
                 JsonSerializer.SerializeToNode(a, Json.Options), a.Severity, TimeSpan.FromDays(7)));
@@ -225,7 +225,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         var series = r.Rows.Select(x => (Day: Buckets.StartOf("day", x["d0"]?.ToString()) ?? today, Value: (double)(ReportEngine.Num(x["m0"]) ?? 0))).ToList();
         var list = new List<InsightDraft>();
         foreach (var a in AnomalyDetector.Scan("records", series, 2).Take(1))
-            list.Add(new InsightDraft("anomaly", $"anomaly:{ds.Key}:{a.Day:yyyyMMdd}", new JsonObject { ["formId"] = ds.FormId?.ToString(), ["dataset"] = ds.Key, ["formName"] = ds.Label },
+            list.Add(new InsightDraft("anomaly", $"anomaly:{ds.Key}:{a.Day.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)}", new JsonObject { ["formId"] = ds.FormId?.ToString(), ["dataset"] = ds.Key, ["formName"] = ds.Label },
                 ds.SecurableId, $"{(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی ثبت «{ds.Label}»",
                 $"{Fmt.Number(a.Value, 0)} مورد در {Jalali.Format(a.Day, persianDigits: true)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} در روزهای مشابه.",
                 JsonSerializer.SerializeToNode(a, Json.Options), a.Severity, TimeSpan.FromDays(7)));

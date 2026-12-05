@@ -4,6 +4,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Raval.Core.Persian;
 
 namespace Raval.App.Install;
 
@@ -136,14 +137,18 @@ internal static class TlsCertificates
         return dot > 0 && host[(dot + 1)..] == pattern[2..];
     }
 
+    /// <summary>The day of an instant (a certificate's validity) as setup's messages show it: Tehran's day in Gregorian
+    /// (2026-12-04), whatever the culture and the zone of the machine (<see cref="TehranClock.Format"/>).</summary>
+    public static string Day(DateTime instant) => TehranClock.Format(instant, "yyyy-MM-dd");
+
     /// <summary>Reasons the certificate cannot (or soon will not) serve this host; empty when it is fine.</summary>
     public static List<string> Problems(CertInfo info, string host, DateTime nowUtc, int warnDays = 30)
     {
         var p = new List<string>();
         if (!info.HasPrivateKey) p.Add("it has no private key");
-        if (info.NotAfterUtc <= nowUtc) p.Add($"it expired on {info.NotAfterUtc:yyyy-MM-dd}");
-        else if (info.NotAfterUtc <= nowUtc.AddDays(warnDays)) p.Add($"it expires on {info.NotAfterUtc:yyyy-MM-dd} ({(int)(info.NotAfterUtc - nowUtc).TotalDays} days)");
-        if (info.NotBeforeUtc > nowUtc.AddMinutes(5)) p.Add($"it is not valid before {info.NotBeforeUtc:yyyy-MM-dd}");
+        if (info.NotAfterUtc <= nowUtc) p.Add($"it expired on {Day(info.NotAfterUtc)}");
+        else if (info.NotAfterUtc <= nowUtc.AddDays(warnDays)) p.Add($"it expires on {Day(info.NotAfterUtc)} ({(int)(info.NotAfterUtc - nowUtc).TotalDays} days)");
+        if (info.NotBeforeUtc > nowUtc.AddMinutes(5)) p.Add($"it is not valid before {Day(info.NotBeforeUtc)}");
         if (!info.ServerAuth) p.Add("it is not issued for server authentication (TLS Web Server Authentication)");
         if (!Covers(info, host)) p.Add($"it does not name {host} (names: {string.Join(", ", info.DnsNames.Concat(info.IpAddresses).DefaultIfEmpty(info.Subject))})");
         return p;

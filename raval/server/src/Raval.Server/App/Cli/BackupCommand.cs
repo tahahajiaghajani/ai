@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Seed;
 using Raval.Core.Security;
@@ -91,7 +92,7 @@ internal static class Backups
         }
     }
 
-    public static string Stamp() => DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+    public static string Stamp() => TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss");
 
     /// <summary>A log for a command: console, and &lt;data&gt;\logs\&lt;name&gt;.log when the folder is writable.</summary>
     public static InstallLog OpenLog(string dataDir, string name, string header)
@@ -120,7 +121,7 @@ internal static class BackupCommand
         var dataDir = InstallPaths.ResolveDataDir(args, names);
         var o = RavalConfig.Load(dataDir);
         if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return Task.FromResult(1); }
-        using var log = Backups.OpenLog(dataDir, "backup", $"raval backup {AppInfo.Version} {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        using var log = Backups.OpenLog(dataDir, "backup", $"raval backup {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
         try
         {
             var label = Cli.Option(args, "--label") is { Length: > 0 } l ? "-" + string.Concat(l.Where(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')) : "";
@@ -197,7 +198,7 @@ internal static class RestoreCommand
             Console.Write($"This replaces the database '{o.Db.Database}' with {dump}. Everything written since that backup is lost. Type YES to continue: ");
             if (Console.ReadLine()?.Trim() != "YES") { Console.WriteLine("cancelled"); return 2; }
         }
-        using var log = Backups.OpenLog(dataDir, "restore", $"raval restore {AppInfo.Version} {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        using var log = Backups.OpenLog(dataDir, "restore", $"raval restore {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
         var serviceMode = OperatingSystem.IsWindows() && WinServices.Exists(names.AppService);
         var appWasRunning = false;
         var appHeld = false;

@@ -42,7 +42,7 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
     [InlineData("۱۴۰۴/۰۷/۰۱", "2025-09-22T20:30:00Z")]
     [InlineData(" 1404/07/01 ", "2025-09-22T20:30:00Z")]
     [InlineData("1404/07/01 08:30", "2025-09-23T05:00:00Z")]
-    [InlineData("2025-09-23", "2025-09-23T00:00:00Z")]
+    [InlineData("2025-09-23", "2025-09-22T20:30:00Z")]
     [InlineData("2025-09-23T05:00:00Z", "2025-09-23T05:00:00Z")]
     public void AJalaliYearIsReadAsJalali(string text, string utc)
     {
@@ -133,8 +133,9 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
         // a Tehran time is an instant
         { """{"field":"f","op":"gte","value":"1404/07/01 15:30"}""", [3, 4, 5], [3, 4] },
         { """{"field":"f","op":"lt","value":"۱۴۰۴/۰۷/۰۱ ۱۵:۳۰"}""", [0, 1, 2], [0, 1, 2] },
-        // ISO literals keep their instants (a date alone is UTC midnight)
-        { """{"field":"f","op":"gte","value":"2025-09-23"}""", [3, 4, 5], [2, 3, 4] },
+        // ISO literals keep their instants (a date alone is its Tehran midnight, as a time without a zone is Tehran time)
+        { """{"field":"f","op":"gte","value":"2025-09-23"}""", [2, 3, 4, 5], [2, 3, 4] },
+        { """{"field":"f","op":"lt","value":"2025-09-23T00:00"}""", [0, 1], [0, 1] },
         { """{"field":"f","op":"lte","value":"2025-09-23T12:00:00Z"}""", [0, 1, 2, 3], [0, 1, 2] },
     };
 
