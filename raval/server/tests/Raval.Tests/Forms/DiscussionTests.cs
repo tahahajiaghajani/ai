@@ -455,6 +455,57 @@ public class DiscussionTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(2, (await Notes(so, "forms.mention", rid)).Count);
     }
 
+    [DbFact]
+    public async Task WhatACommentNamedStaysNamedWhenItsTextIsEdited()
+    {
+        var s = await Init();
+        await Window(s, 60);
+        var sid = await FormsKit.SecurableOf(s.Admin, s.FormId);
+        var committee = await Group("کمیتهٔ بازبینی گفتگو", s.ReaderId);
+        var office = await Unit("دفتر بازبینی گفتگو");
+        var ux = await app.CreateUser("dc_ux", displayName: "کارشناس دفتر بازبینی");
+        await Place(office, ux);
+        await FormsKit.Grant(s.Admin, sid, ux, BuiltinLevels.ReadLevel.Id);
+        var leaver = await app.CreateUser("dc_leaver", displayName: "همکار رفتنی");
+        await FormsKit.Grant(s.Admin, sid, leaver, BuiltinLevels.ReadLevel.Id);
+        var rid = await Request(s, "درخواست نام‌های دگرگون‌شده");
+        // the comment box sends the groups a comment names, picked from the suggestions or (editing) kept from the comment
+        object[] picks = [new { type = "group", id = committee }, new { type = "org_unit", id = office }];
+        const string named = "@«کمیتهٔ بازبینی گفتگو» و @«دفتر بازبینی گفتگو» و @dc_leaver";
+        var cid = await Comment(s.Clerk, s, rid, named + " لطفا بررسی کنید", mentions: picks);
+        Guid[] told = [s.ReaderId, ux, leaver];
+        foreach (var id in told) Assert.Single(await Notes(id, "forms.mention", rid));
+        async Task<JsonNode> Shown() => (await s.Clerk.GetJson(Url(s, rid, "/comments"))).AsArray().Single(x => x!["id"]!.GetValue<string>() == cid)!;
+        static string[] GroupNames(JsonNode c) => c["groupMentions"]!.AsArray().Select(x => x!["name"]!.GetValue<string>()).Order(StringComparer.Ordinal).ToArray();
+
+        // within the edit window the group is renamed, the unit closed and the colleague leaves
+        await app.Database.Db.Exec("update iam.groups set name = 'کمیتهٔ اعتبارسنجی گفتگو' where id = @committee", new { committee });
+        await app.Database.Db.Exec("update iam.org_units set deleted_at = now() where id = @office", new { office });
+        await app.Database.Db.Exec("update iam.users set status = 'disabled' where id = @leaver", new { leaver });
+        app.Services.GetRequiredService<AccessService>().InvalidatePrincipals();
+
+        // the writer fixes a typo — through the comment box, and through the API without the picks: what the comment named
+        // stays named as it was written, and nobody hears of it again
+        await s.Clerk.PutJson(Url(s, rid, $"/comments/{cid}"), new { body = named + " لطفاً بررسی کنید", mentions = picks });
+        await s.Clerk.PutJson(Url(s, rid, $"/comments/{cid}"), new { body = named + " لطفاً بررسی کنید." });
+        var shown = await Shown();
+        Assert.Equal(named + " لطفاً بررسی کنید.", shown["body"]!.GetValue<string>());
+        Assert.Equal(["دفتر بازبینی گفتگو", "کمیتهٔ بازبینی گفتگو"], GroupNames(shown));
+        Assert.Equal(["dc_leaver"], Usernames(shown["mentions"]!));
+        foreach (var id in told) Assert.Single(await Notes(id, "forms.mention", rid));
+
+        // naming them anew is another matter: the group by the name it no longer has, the unit closed, the colleague gone
+        Assert.Equal("گروه یا واحدی با نام «کمیتهٔ بازبینی گفتگو» پیدا نشد.", await Refused(s.Clerk, s, rid, new { body = "@«کمیتهٔ بازبینی گفتگو» دوباره", mentions = picks }));
+        Assert.Equal("گروه یا واحدی با نام «دفتر بازبینی گفتگو» پیدا نشد.", await Refused(s.Clerk, s, rid, new { body = "@«دفتر بازبینی گفتگو» دوباره", mentions = picks }));
+        Assert.Equal("«⁦@dc_leaver⁩» را نمی‌توان در این نظر نام برد: همکاری با این نام کاربری که به این رکورد دسترسی داشته باشد پیدا نشد.",
+            await Refused(s.Clerk, s, rid, new { body = "@dc_leaver دوباره" }));
+        // and in the comment itself, the group's new name names it (its members heard of the comment already)
+        await s.Clerk.PutJson(Url(s, rid, $"/comments/{cid}"), new { body = "@«کمیتهٔ اعتبارسنجی گفتگو» لطفاً بررسی کنید." });
+        Assert.Equal(["کمیتهٔ اعتبارسنجی گفتگو"], GroupNames(await Shown()));
+        Assert.Empty((await Shown())["mentions"]!.AsArray());
+        foreach (var id in told) Assert.Single(await Notes(id, "forms.mention", rid));
+    }
+
     // ------------------------------------------------------------------ plain text of a comment
 
     [Theory]

@@ -136,7 +136,9 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   - *Edits:* the author changes a comment within `FormsSettings.CommentEditMinutes` (settings section `forms`,
     default 60, 0 = closed, at most a week; Administration → عملیات و پشتیبان → «فرم‌ها»); each replaced text is kept
     in `forms.comment_edits` and readable by the comment's readers («ویرایش‌شده»); audited (`record.comment_edited`);
-    only people newly named are notified.
+    only people newly named are notified. What the comment named before stays named as it was written and is not
+    checked again: a group or unit by the name it had then (`forms.comment_group_mentions.name`), though renamed or
+    removed since, a person whose account was disabled since; naming them anew (in another comment) is checked as usual.
   - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
     italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
     and e-mails carry the text without the marks (`Collaboration.Plain`).

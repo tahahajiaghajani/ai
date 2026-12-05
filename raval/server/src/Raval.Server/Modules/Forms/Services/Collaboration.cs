@@ -560,18 +560,23 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     private sealed record NamedGroup(string Type, Guid Id, string Label);
 
     /// <summary>The group or org unit an @«name» stands for: the one of that name the person picked from the suggestions,
-    /// else the only group or unit of that name (a unit also by its code); refused when there is none, or several and none
-    /// was picked.</summary>
-    private static async Task<NamedGroup> ResolveGroup(NpgsqlTransaction tx, string label, IReadOnlyList<MentionPick> picks, CancellationToken ct)
+    /// else the one the comment being edited named so already (<paramref name="named"/>, under the name it was written
+    /// with — whatever the group or unit is called now, even if it is gone: what a comment named stays named), else the
+    /// only group or unit of that name (a unit also by its code); refused when there is none, or several and none was
+    /// picked.</summary>
+    private static async Task<NamedGroup> ResolveGroup(NpgsqlTransaction tx, string label, IReadOnlyList<MentionPick> picks,
+        IReadOnlyList<NamedGroup> named, CancellationToken ct)
     {
+        var key = PersianText.Normalize(label);
+        var kept = named.Where(n => PersianText.Normalize(n.Label) == key).Select(n => (n.Type, n.Id)).Distinct().ToList();
         var found = (await tx.Connection!.QueryAsync<(string Type, Guid Id)>(tx.Cmd("""
             select 'group', g.id from iam.groups g where g.deleted_at is null and core.fa_normalize(g.name) = core.fa_normalize(@label)
             union all
             select 'org_unit', ou.id from iam.org_units ou
             where ou.deleted_at is null and (core.fa_normalize(ou.name) = core.fa_normalize(@label) or lower(ou.code) = lower(@label))
             """, new { label }, ct))).ToList();
-        var picked = found.Where(f => picks.Any(p => p.Type == f.Type && p.Id == f.Id)).ToList();
-        var (type, id) = picked.Count == 1 ? picked[0] : found.Count == 1 ? found[0] : default;
+        var picked = kept.Union(found).Where(f => picks.Any(p => p.Type == f.Type && p.Id == f.Id)).ToList();
+        var (type, id) = picked.Count == 1 ? picked[0] : kept.Count == 1 ? kept[0] : found.Count == 1 ? found[0] : default;
         if (type is null)
             throw Invalid("body", found.Count == 0
                 ? $"گروه یا واحدی با نام «{label}» پیدا نشد."
@@ -585,7 +590,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// <list type="bullet">
     /// <item>every @username must be an active person who can read the comment — the record, and an internal comment
     /// through its permissions — else the comment is refused with a message that names only what was typed (the same for
-    /// a missing account and one without access);</item>
+    /// a missing account and one without access); in an edit, someone the comment named already stays named even if their
+    /// account was disabled since;</item>
     /// <item>every @«name» must be a group or an org unit (<see cref="ResolveGroup"/>; a unit with its sub-units) of at most
     /// <see cref="MaxGroupMembers"/> active people, named by someone who may browse colleagues (ViewDirectory); its members
     /// who can read the comment are notified, and a group none of whose members can is refused;</item>
@@ -593,6 +599,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// record from now on unless they unwatched it.</item>
     /// </list>
     /// After an edit only what the text names for the first time is checked and notified: nobody hears of one comment twice.
+    /// What it named before stands as it was named — a group or unit by the name written then (renamed or removed since,
+    /// <see cref="ResolveGroup"/>), a person whose account was disabled — so a renamed group never locks a comment's text.
     /// </summary>
     public async Task Commented(NpgsqlTransaction tx, UserContext who, FormRow form, CommentWrite w, Notifier notifier, CancellationToken ct)
     {
@@ -604,13 +612,18 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (names.Count > MaxMentions) throw Invalid("body", $"در هر نظر حداکثر {Fa(MaxMentions)} نفر را می‌توان نام برد.");
         var labels = ParseGroupMentions(w.Body).Select(t => t.Name).Distinct(StringComparer.Ordinal).ToList();
         if (labels.Count > MaxGroupMentions) throw Invalid("body", $"در هر نظر حداکثر {Fa(MaxGroupMentions)} گروه یا واحد را می‌توان نام برد.");
-        // an edit: who heard of the comment already, and the groups and units it named
-        var before = w.Edit
-            ? (await c.QueryAsync<Guid>(tx.Cmd("select user_id from forms.comment_mentions where comment_id = @commentId", new { commentId }, ct))).ToHashSet()
+        // an edit: who heard of the comment already (and whom it named), and the groups and units it named, under the names
+        // it gave them
+        var heard = w.Edit
+            ? (await c.QueryAsync<(Guid UserId, bool Direct)>(tx.Cmd("select user_id, direct from forms.comment_mentions where comment_id = @commentId",
+                new { commentId }, ct))).ToList()
             : [];
+        var before = heard.Select(h => h.UserId).ToHashSet();
+        var namedBefore = heard.Where(h => h.Direct).Select(h => h.UserId).ToArray();
         var groupsBefore = w.Edit
-            ? (await c.QueryAsync<(string Type, Guid Id)>(tx.Cmd("select principal_type, principal_id from forms.comment_group_mentions where comment_id = @commentId",
-                new { commentId }, ct))).ToHashSet()
+            ? (await c.QueryAsync<(string Type, Guid Id, string Name)>(tx.Cmd(
+                "select principal_type, principal_id, name from forms.comment_group_mentions where comment_id = @commentId",
+                new { commentId }, ct))).Select(g => new NamedGroup(g.Type, g.Id, g.Name)).ToList()
             : [];
         var current = (await forms.Current(form, ct)).Parsed;
         Task<bool> MayRead(Guid id, string name) => CanRead(Reader(id, name), form, current, row.Id, false, ct, internalComments: w.Internal);
@@ -619,10 +632,12 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var named = new List<(Guid Id, string Username, string Name)>();
         if (names.Count > 0)
         {
+            // active people, and those the comment named before this edit (first, should a new account have their username)
             var found = (await c.QueryAsync<(Guid Id, string Username, string Name)>(tx.Cmd("""
                 select id, username::text, display_name from iam.users
-                where lower(username::text) = any(@names) and status = 'active' and deleted_at is null
-                """, new { names = names.Select(n => n.ToLowerInvariant()).ToArray() }, ct))).ToList();
+                where lower(username::text) = any(@names) and ((status = 'active' and deleted_at is null) or id = any(@namedBefore))
+                order by (id = any(@namedBefore)) desc
+                """, new { names = names.Select(n => n.ToLowerInvariant()).ToArray(), namedBefore }, ct))).ToList();
             var refused = new List<string>();
             foreach (var n in names)
             {
@@ -646,10 +661,10 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                 throw Invalid("body", "نام بردن گروه‌ها و واحدها برای شما باز نیست؛ همکاران را با نام کاربری‌شان نام ببرید.");
             foreach (var label in labels)
             {
-                var g = await ResolveGroup(tx, label, w.Picks, ct);
+                var g = await ResolveGroup(tx, label, w.Picks, groupsBefore, ct);
                 if (groups.Any(x => x.Group.Type == g.Type && x.Group.Id == g.Id)) continue;
                 // named before this edit: its members were checked and told then
-                if (groupsBefore.Contains((g.Type, g.Id))) { groups.Add((g, [])); continue; }
+                if (groupsBefore.Any(x => x.Type == g.Type && x.Id == g.Id)) { groups.Add((g, [])); continue; }
                 var members = g.Type == "group" ? await directory.GroupMembers(g.Id, ct) : await directory.UsersOf("org_unit", g.Id, null, includeDescendants: true, ct);
                 if (members.Count > MaxGroupMembers)
                     throw Invalid("body", $"«{label}» بیش از {Fa(MaxGroupMembers)} عضو دارد؛ گروه یا واحد کوچک‌تری را نام ببرید.");
