@@ -608,6 +608,53 @@ public class TehranSystemZoneTests
         }
     }
 
+    /// <summary>
+    /// Jint's Intl takes no zone provider: Intl.DateTimeFormat reads the operating system's zone (its default) and zone data,
+    /// and a Persian locale's calendar is .NET's PersianCalendar. Expressions and scripts have no Intl, and the designers'
+    /// check (SyntaxError, ScriptSyntaxError) refuses it and the toLocale…String calls given a locale or options; without
+    /// them a Date's toLocale…String is Tehran's clock (the engine's zone) on any server.
+    /// </summary>
+    [Fact]
+    public void IntlIsNotInExpressionsAndScripts()
+    {
+        var engine = new ExpressionEngine();
+        var vars = new Dictionary<string, JsonNode?>();
+        var tz = Environment.GetEnvironmentVariable("TZ");
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Environment.SetEnvironmentVariable("TZ", "America/Los_Angeles");
+                TimeZoneInfo.ClearCachedData();
+            }
+            Assert.Equal("undefined", engine.Evaluate("typeof Intl", vars)!.GetValue<string>());
+            Assert.Throws<ExpressionException>(() => engine.Evaluate("new Intl.DateTimeFormat('en-US', { hour: '2-digit' }).format(new Date())", vars));
+            Assert.Throws<ExpressionException>(() => engine.RunScript("return { zone: Intl.DateTimeFormat().resolvedOptions().timeZone };", new JsonObject()));
+            Assert.Equal("8:15:00 AM", engine.Evaluate("new Date(Date.UTC(2026, 2, 21, 4, 45)).toLocaleTimeString()", vars)!.GetValue<string>());
+            Assert.Equal("3/20/2026", engine.Evaluate("new Date(Date.UTC(2026, 2, 20, 20, 29)).toLocaleDateString()", vars)!.GetValue<string>());
+        }
+        finally
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Environment.SetEnvironmentVariable("TZ", tz);
+                TimeZoneInfo.ClearCachedData();
+            }
+        }
+        foreach (var code in new[]
+        {
+            "new Intl.DateTimeFormat('fa-IR').format(new Date())", "Intl.DateTimeFormat().resolvedOptions().timeZone",
+            "new Date().toLocaleString('en-US', { timeZone: 'Asia/Tehran' })", "new Date().toLocaleDateString('fa-IR')", "d.toLocaleTimeString([], { hour: '2-digit' })",
+        })
+        {
+            Assert.Contains("Intl", engine.SyntaxError(code));
+            Assert.Contains("Intl", engine.ScriptSyntaxError("var d = new Date();\nreturn { x: " + code + " };"));
+        }
+        foreach (var code in new[] { "jalali(now())", "vars.Intl", "({ Intl: 1 }).Intl", "new Date().toLocaleString()", "amount.toLocaleString" })
+            Assert.Null(engine.SyntaxError(code));
+        Assert.Null(engine.ScriptSyntaxError("var Intl = { n: 1 };\nreturn { n: Intl.n };"));
+    }
+
     /// <summary>A server whose culture is fa-IR (Persian regional settings) — whose calendar is .NET's PersianCalendar, so that
     /// "yyyy-MM-dd" writes 1403-01-01 for 20 March 2024 — writes and reads the same days.</summary>
     [Fact]

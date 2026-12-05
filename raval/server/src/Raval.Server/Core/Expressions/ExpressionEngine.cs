@@ -81,7 +81,8 @@ public sealed class ExpressionEngine
         }
     }
 
-    /// <summary>Checks syntax only (designer validation): null, or a Persian message pointing into the person's own text.</summary>
+    /// <summary>Checks syntax (designer validation): null, or a Persian message pointing into the person's own text — also
+    /// for what would read the operating system's clock or calendar (<see cref="HostClock"/>).</summary>
     public string? SyntaxError(string expression) => Prepare("(", expression, "\n)");
 
     /// <summary>Checks a script task body the way <see cref="RunScript"/> runs it.</summary>
@@ -89,7 +90,7 @@ public sealed class ExpressionEngine
 
     private string? Prepare(string prefix, string code, string suffix)
     {
-        try { Engine.PrepareScript(prefix + code + suffix); return null; }
+        try { return HostClock(Engine.PrepareScript(prefix + code + suffix, options: new ScriptPreparationOptions { CollectReferencedGlobals = true })); }
         catch (Exception e)
         {
             if ((e as Acornima.ParseErrorException ?? e.InnerException as Acornima.ParseErrorException) is not { } p) return "خطای نگارشی در عبارت.";
@@ -142,12 +143,37 @@ public sealed class ExpressionEngine
                 .Culture(CultureInfo.InvariantCulture)
                 .LocalTimeZone(Jalali.Tehran); // Date objects: Tehran's clock, the embedded table
             o.Temporal.TimeZoneProvider = TehranTimeZones.Instance; // Temporal: the same clock, its default zone too
-            // Jint's Intl takes no zone provider: Intl.DateTimeFormat (and toLocaleString with a timeZone) reads the host's
-            // zones, and its "persian" calendar, like Temporal's, is .NET's PersianCalendar — the helpers (today, jalali …) are
-            // the clock and the calendar of the server, SQL and the browser.
         });
+        // Jint's Intl takes no zone provider: Intl.DateTimeFormat reads the operating system's zone (its default) and zone
+        // data, and a Persian locale's calendar is .NET's PersianCalendar. So there is no Intl here, and the designers' check
+        // (HostClock) refuses it and toLocale…String given a locale or options; the helpers (today, jalali …) are the clock and
+        // the calendar of the server, SQL and the browser.
+        engine.Global.Delete("Intl");
         Helpers(engine);
         return engine;
+    }
+
+    private const string HostClockError =
+        "Intl و toLocaleString، toLocaleDateString و toLocaleTimeString با زبان یا گزینه، ساعت و تقویم سیستم‌عامل سرور را می‌خوانند، "
+        + "نه ساعت تهران و تقویم روال؛ تاریخ و ساعت را با today، now، jalali، addDays و diffDays بنویسید.";
+
+    /// <summary>
+    /// What would read the operating system's clock or calendar instead of Tehran's (designer validation): a reference to the
+    /// global Intl (not in the sandbox, <see cref="NewEngine"/>), or toLocaleString, toLocaleDateString or toLocaleTimeString
+    /// called with a locale or options (a timeZone reads the host's zone data, a Persian locale .NET's PersianCalendar).
+    /// Without arguments they write Tehran's clock (the engine's zone), so they stay allowed.
+    /// </summary>
+    private static string? HostClock(Prepared<Acornima.Ast.Script> prepared)
+    {
+        if (prepared.ReferencedGlobals?.Contains("Intl") == true) return HostClockError;
+        foreach (var n in Acornima.Ast.NodeExtensions.DescendantNodesAndSelf(prepared.Program))
+            if (n is Acornima.Ast.CallExpression
+                {
+                    Callee: Acornima.Ast.MemberExpression { Computed: false, Property: Acornima.Ast.Identifier { Name: "toLocaleString" or "toLocaleDateString" or "toLocaleTimeString" } },
+                    Arguments.Count: > 0,
+                })
+                return HostClockError;
+        return null;
     }
 
     private static void Helpers(Engine e)
