@@ -728,42 +728,15 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             """, new { term, status, unit = orgUnitId, subtree }, ct)).ToList();
         var attrKeys = rows.SelectMany(r => (r.Attributes ?? new JsonObject()).Select(kv => kv.Key)).Where(k => !UserService.ProfileAttributes.Contains(k)).Distinct().OrderBy(k => k).ToList();
         string[] headers = [.. Columns.Where(c => c.Key != "password").Select(c => c.Header), .. attrKeys.Select(k => "ویژگی:" + k), "منبع", "آخرین ورود"];
-        IEnumerable<string?[]> Data() => rows.Select(r => new string?[]
+        // every cell text (the importer reads the file back): codes keep their leading zeros
+        var data = rows.Select(r => new object?[]
         {
             r.Username, r.DisplayName, r.Email, r.Mobile, r.NationalCode, r.EmployeeNo, r.Title, r.OrgUnit, r.Manager, r.Groups,
             r.Status == "active" ? "فعال" : "غیرفعال",
         }.Concat(attrKeys.Select(k => AttributeText(r.Attributes?[k])))
          .Concat([r.Source == "ldap" ? "Active Directory" : "محلی", r.LastLoginAt is { } l ? Jalali.Format(l, true) : null]).ToArray());
-        var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
-        if (format == "csv")
-        {
-            var sb = new StringBuilder();
-            static string Esc(string? s) => s is null ? "" : s.Contains(',') || s.Contains('"') || s.Contains('\n') ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
-            sb.AppendLine(string.Join(',', headers.Select(Esc)));
-            foreach (var row in Data()) sb.AppendLine(string.Join(',', row.Select(Esc)));
-            return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"users-{stamp}.csv");
-        }
-        using var wb = new XLWorkbook();
-        var ws = wb.Worksheets.Add("کاربران");
-        ws.RightToLeft = true;
-        for (var i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
-        ws.Row(1).Style.Font.Bold = true;
-        var rowNo = 2;
-        foreach (var row in Data())
-        {
-            for (var i = 0; i < row.Length; i++)
-            {
-                var cell = ws.Cell(rowNo, i + 1);
-                cell.Value = row[i] ?? "";
-                cell.Style.NumberFormat.Format = "@"; // codes stay text (leading zeros of national codes)
-            }
-            rowNo++;
-        }
-        ws.Columns().AdjustToContents(1, Math.Min(rowNo, 200));
-        ws.SheetView.FreezeRows(1);
-        using var ms = new MemoryStream();
-        wb.SaveAs(ms);
-        return (ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"users-{stamp}.xlsx");
+        var file = TableExport.Write(format, "users", new TableExport.Sheet("کاربران", headers, data));
+        return (file.Content, file.Type, file.Name);
     }
 
     private sealed class ExportRow

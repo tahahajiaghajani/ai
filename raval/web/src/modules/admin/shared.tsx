@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button, Card, Form, Input, Modal, Space, Spin, Tag, Tooltip, TreeSelect, Typography, message, type FormInstance } from "antd";
-import { CopyOutlined, SaveOutlined } from "@ant-design/icons";
+import { CopyOutlined, DownloadOutlined, SaveOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
@@ -233,6 +233,17 @@ export function useUserFields(): FieldDef[] {
       ...(keys.data ?? []).filter((k) => !builtin.has(k.key)).map((k) => ({ key: `user.attributes.${k.key}`, label: `ویژگی: ${k.key}` })),
     ];
   }, [tree.data, roles.data, groups.data, keys.data]);
+}
+
+/**
+ * A file an export endpoint makes (GET /api{path}, the session cookie signs it): the browser downloads it under the
+ * name the server gives. Empty query values are left out.
+ */
+export function ExportButton({ path, query, children = "خروجی اکسل" }: { path: string; query?: Record<string, string | number | null | undefined>; children?: ReactNode }) {
+  const p = new URLSearchParams();
+  Object.entries(query ?? {}).forEach(([k, v]) => v !== null && v !== undefined && v !== "" && p.set(k, String(v)));
+  const qs = p.toString();
+  return <Button icon={<DownloadOutlined />} href={`/api${path}${qs ? `?${qs}` : ""}`}>{children}</Button>;
 }
 
 // ------------------------------------------------------------------------------------------ settings sections

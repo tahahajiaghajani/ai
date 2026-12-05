@@ -14,7 +14,7 @@ import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { faNum } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
 import { DelegationForm, DelegationList, RequestsTable, ReviewDrawer, ReviewsTable } from "../components/Workflows";
-import { ErrorAlert, PRINCIPAL_TYPES, ROOT_SECURABLE, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
+import { ErrorAlert, ExportButton, PRINCIPAL_TYPES, ROOT_SECURABLE, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
 
 export default function AccessPage() {
   const { can, canAny } = useAuth();
@@ -186,6 +186,7 @@ function Reviews() {
         {can("manage_security") && <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>بازبینی جدید</Button>}
         <Radio.Group value={status} onChange={(e) => setStatus(e.target.value)} optionType="button"
           options={[{ value: "open", label: "باز" }, { value: "completed", label: "کامل‌شده" }, { value: "", label: "همه" }]} />
+        <ExportButton path="/admin/access-reviews/export" query={{ status }} />
       </Space>
       <ReviewsTable rows={q.data ?? []} loading={q.isLoading} onOpen={setOpen}
         onCancel={can("manage_security") ? (id) => run(() => api.post(`/admin/access-reviews/${id}/cancel`), "لغو شد.", () => refresh("admin-access-reviews")) : undefined} />
@@ -286,6 +287,7 @@ function Oversharing() {
       <Space wrap style={{ marginBottom: 12 }}>
         <span>گروه بزرگ از</span><InputNumber min={1} value={largeGroup} onChange={(v) => setLargeGroup(v ?? 100)} /><span>نفر</span>
         <span>سقف دسترسی اختصاصی هر فضای کاری</span><InputNumber min={1} value={uniqueLimit} onChange={(v) => setUniqueLimit(v ?? 50)} />
+        <ExportButton path="/admin/access/oversharing/export" query={{ largeGroup, uniqueLimit }} />
       </Space>
       <ErrorAlert error={q.error} />
       {d && (
@@ -356,7 +358,8 @@ function Oversharing() {
 function UniqueDrawer({ workspace, onClose, onOpen }: { workspace: any | null; onClose: () => void; onOpen: (id: string, title: string) => void }) {
   const q = useQuery({ queryKey: ["unique", workspace?.workspaceId], queryFn: () => api.get<any[]>("/admin/access/unique", { workspaceId: workspace?.workspaceId }), enabled: !!workspace });
   return (
-    <Drawer title={`دسترسی‌های اختصاصی ${workspace?.workspaceName ? `«${workspace.workspaceName}»` : ""}`} open={!!workspace} onClose={onClose} size={860} destroyOnHidden>
+    <Drawer title={`دسترسی‌های اختصاصی ${workspace?.workspaceName ? `«${workspace.workspaceName}»` : ""}`} open={!!workspace} onClose={onClose} size={860} destroyOnHidden
+      extra={<ExportButton path="/admin/access/unique/export" query={{ workspaceId: workspace?.workspaceId }} />}>
       <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data ?? []} pagination={{ pageSize: 30 }}
         onRow={(r: any) => ({ onClick: () => onOpen(r.id, r.title ?? ""), style: { cursor: "pointer" } })}
         columns={[
@@ -408,7 +411,10 @@ function Sod() {
           { title: "اجرا", dataIndex: "enforcement", render: (e) => (e === "block" ? <Tag color="red">جلوگیری</Tag> : <Tag color="orange">هشدار</Tag>) },
           { title: "", width: 70, render: (_, r: any) => can("manage_security") && <Popconfirm title="قاعده حذف شود؟" onConfirm={() => run(() => api.del(`/admin/sod/rules/${r.id}`), "حذف شد.", after)}><Button size="small" type="link" danger>حذف</Button></Popconfirm> },
         ]} />
-      <Typography.Title level={5} style={{ marginTop: 16 }}>نقض‌های کنونی</Typography.Title>
+      <Space style={{ marginTop: 16, marginBottom: 8, width: "100%", justifyContent: "space-between" }}>
+        <Typography.Title level={5} style={{ margin: 0 }}>نقض‌های کنونی</Typography.Title>
+        <ExportButton path="/admin/sod/violations/export" />
+      </Space>
       {(violations.data ?? []).length === 0 ? (
         <Empty description="کسی هم‌زمان هر دو سوی یک قاعده را ندارد" />
       ) : (

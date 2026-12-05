@@ -3,7 +3,6 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using ClosedXML.Excel;
 using Dapper;
 using Raval.App;
 using Raval.Core.Access;
@@ -148,32 +147,9 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
         var rows = (await db.Query<ExportRow>(
             $"select id, seq, at, actor_name, action, object_type, object_id, ip, details::text as details from core.audit_log {Where} order by id desc limit 100000", args, ct)).ToList();
         string[] headers = ["شماره", "زنجیره", "زمان", "کاربر", "رویداد", "نوع", "شناسه", "نشانی", "جزئیات"];
-        IEnumerable<string?[]> Data() => rows.Select(r => new string?[]
-            { r.Id.ToString(), r.Seq?.ToString(), Jalali.Format(r.At, true), r.ActorName, r.Action, r.ObjectType, r.ObjectId, r.Ip, r.Details });
-        var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
-        if (format == "csv")
-        {
-            var sb = new StringBuilder();
-            static string Esc(string? s) => s is null ? "" : s.Contains(',') || s.Contains('"') || s.Contains('\n') ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
-            sb.AppendLine(string.Join(',', headers));
-            foreach (var r in Data()) sb.AppendLine(string.Join(',', r.Select(Esc)));
-            return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"audit-{stamp}.csv", rows.Count);
-        }
-        using var wb = new XLWorkbook();
-        var ws = wb.Worksheets.Add("رویدادنگار");
-        ws.RightToLeft = true;
-        for (var i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
-        ws.Row(1).Style.Font.Bold = true;
-        var n = 2;
-        foreach (var r in Data())
-        {
-            for (var i = 0; i < r.Length; i++) ws.Cell(n, i + 1).Value = r[i] ?? "";
-            n++;
-        }
-        ws.SheetView.FreezeRows(1);
-        using var ms = new MemoryStream();
-        wb.SaveAs(ms);
-        return (ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"audit-{stamp}.xlsx", rows.Count);
+        var file = TableExport.Write(format, "audit", new TableExport.Sheet("رویدادنگار", headers,
+            rows.Select(r => new object?[] { r.Id, r.Seq, r.At, r.ActorName, r.Action, r.ObjectType, r.ObjectId, r.Ip, r.Details })));
+        return (file.Content, file.Type, file.Name, rows.Count);
     }
 
     private sealed class ExportRow

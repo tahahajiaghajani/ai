@@ -33,6 +33,7 @@ public sealed class IdentityModule : IModule
         services.AddScoped<AccessRequestService>();
         services.AddScoped<AccessReviewService>();
         services.AddScoped<AccessReportService>();
+        services.AddScoped<EntitlementExport>();
         services.AddScoped<ApiTokenService>();
         services.AddSingleton<ApiTokenScopeCache>();
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
@@ -58,6 +59,7 @@ public sealed class IdentityModule : IModule
         AccessRequestService.Map(api);
         AccessReviewService.Map(api);
         AccessReportService.Map(api);
+        EntitlementExport.Map(api);
         ApiTokenService.Map(api);
         SessionAdmin.Map(api);
         SodService.Map(api);

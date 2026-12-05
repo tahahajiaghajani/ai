@@ -225,7 +225,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   confirmed first by the requester's manager, decided by the managers of the securable, expiring when nobody decides;
   see ACCESS.md), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
-  and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts).
+  and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts); these reports, the
+  separation-of-duties violations and access review decisions export to Excel for auditors (see ACCESS.md).
 - **Directory (LDAP/Active Directory):** settings section (server, port, LDAPS/StartTLS, bind DN/password secret,
   base DN, user/group filters, attribute map, default unit), test connection, `IDirectoryAuthenticator`
   implementation (bind as the user, create/refresh the user row, map groups), scheduled sync (users, groups,

@@ -87,6 +87,13 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
 - Every grant, revoke, inheritance change and level change is audited.
+- **Entitlement files for auditors** (`EntitlementExport`, Excel): everything a user, group, unit or role can access
+  (`GET /api/admin/access/principal/export`), the oversharing report (`…/access/oversharing/export`, one sheet per
+  finding), items with permissions of their own (`…/access/unique/export`), separation-of-duties violations
+  (`…/sod/violations/export`) and access review decisions (`…/access-reviews/export?id=|status=`). They need what the
+  reports need (security administration or the audit log), show Persian names, end with a «مشخصات» sheet (report,
+  organisation, Tehran time, who made it, filters) and are audited (`access_report.exported`, `sod.exported`,
+  `access_review.exported`).
 - **Settings changes** (security policy, directory, sharing, identity, AI and every other section the administration
   pages save) are audited field by field in the transaction of the save — `settings.changed` with the values before
   and after, a secret (`[Secret]`) only as changed — and kept as versions (`core.settings_history`, no secrets) that

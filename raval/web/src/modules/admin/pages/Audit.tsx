@@ -25,7 +25,9 @@ const ACTIONS: Record<string, string> = {
   "delegation.refused": "جانشینی ردشده",
   "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "settings.restored": "بازگردانی نسخهٔ تنظیمات", "backup.completed": "پشتیبان‌گیری",
   "backup.failed": "خطای پشتیبان‌گیری", "audit.verified": "بررسی زنجیره", "audit.exported": "خروجی رویدادنگار", "audit.pruned": "بایگانی رویدادنگار",
-  "sod.warning": "هشدار تفکیک وظایف", "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
+  "sod.warning": "هشدار تفکیک وظایف", "sod.exported": "خروجی نقض تفکیک وظایف", "access_report.exported": "خروجی گزارش دسترسی",
+  "access_review.exported": "خروجی بازبینی دسترسی", "access_request.endorsed": "تأیید مدیرِ درخواست‌دهنده", "access_request.expired": "انقضای درخواست دسترسی",
+  "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
 };
 
 export default function AuditPage() {

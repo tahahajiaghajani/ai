@@ -2,10 +2,11 @@ import { useState } from "react";
 import { Alert, Button, Drawer, Form, Input, Modal, Popconfirm, Radio, Select, Space, Spin, Table, Tag, Typography } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
+import { useAuth } from "@/app/auth";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "./DateInput";
 import { faNum } from "@/lib/persian";
-import { ErrorAlert, PRINCIPAL_TYPES, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
+import { ErrorAlert, ExportButton, PRINCIPAL_TYPES, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
 
 // ------------------------------------------------------------------------------------------ delegations
 const STATES: Record<string, { label: string; color: string }> = {
@@ -244,12 +245,14 @@ export function ReviewsTable({ rows, loading, onOpen, onCancel }: { rows: any[];
 export function ReviewDrawer({ id, onClose }: { id: string | null; onClose: () => void }) {
   const q = useQuery({ queryKey: ["access-review", id], queryFn: () => api.get<any>(`/access-reviews/${id}`), enabled: !!id });
   const refresh = useRefresh();
+  const { canAny } = useAuth();
   const r = q.data;
   const after = () => refresh("access-review", "access-reviews", "admin-access-reviews");
   const decide = (itemId: string, decision: string | null, note?: string) =>
     run(() => api.put(`/access-reviews/${id}/items/${itemId}`, { decision, note }), undefined, after);
   return (
-    <Drawer open={!!id} onClose={onClose} size={980} destroyOnHidden title={r?.name ?? "بازبینی دسترسی"}>
+    <Drawer open={!!id} onClose={onClose} size={980} destroyOnHidden title={r?.name ?? "بازبینی دسترسی"}
+      extra={id && canAny(["manage_security", "audit_log"]) && <ExportButton path="/admin/access-reviews/export" query={{ id }} />}>
       <ErrorAlert error={q.error} />
       {q.isLoading && <Spin />}
       {r && (
