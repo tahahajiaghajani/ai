@@ -84,8 +84,8 @@ public class RetrievalTests(TestApp app) : IClassFixture<TestApp>
         }
         var list = await admin.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString("رییس")}");
         Assert.Equal([board], list["items"]!.AsArray().Select(d => d!["id"].G()));
-        Assert.Empty((await admin.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString("مسوول")}"))["items"]!.AsArray()
-            .Where(d => d!["id"].G() == other));
+        Assert.DoesNotContain((await admin.GetJson($"/api/documents?libraryId={lib}&q={Uri.EscapeDataString("مسوول")}"))["items"]!.AsArray(),
+            d => d!["id"].G() == other);
     }
 
     [DbFact]

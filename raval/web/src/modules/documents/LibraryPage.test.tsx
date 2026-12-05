@@ -17,7 +17,7 @@ vi.mock("@/app/auth", () => ({ useAuth: () => ({ me: { id: "u1", name: "مریم
 const library: Library = {
   id: "l1", workspaceId: "w1", securableId: "s1", key: "letters", name: "نامه‌ها", createdAt: "2026-01-01T00:00:00Z",
   permissions: ["view", "add", "edit"],
-  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, columns: [], allowedExtensions: [] },
+  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, sensitivity: "internal", columns: [], allowedExtensions: [] },
 };
 
 interface Sent { method: string; url: string; headers: Record<string, string>; body: FormData }

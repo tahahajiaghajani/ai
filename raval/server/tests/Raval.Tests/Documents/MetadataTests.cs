@@ -64,7 +64,8 @@ public class MetadataTests
         Assert.Contains("columns[1].options", e.Errors!.Keys);
         var ok = LibraryService.ValidateSettings(JsonNode.Parse("""{"allowedExtensions":["PDF",".docx"]}""")!.AsObject());
         Assert.Equal([".pdf", ".docx"], ok.AllowedExtensions);
-        Assert.True(ok.AiEnabled);
+        Assert.False(ok.AiEnabled); // a new library's AI is off until an administrator turns it on
+        Assert.Equal("internal", ok.Sensitivity);
         Assert.Equal("major", ok.Versioning);
     }
 }

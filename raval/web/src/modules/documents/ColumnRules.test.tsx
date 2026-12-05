@@ -21,7 +21,7 @@ const columns: ColumnDef[] = [
 const library: Library = {
   id: "l1", workspaceId: "w1", securableId: "s1", key: "letters", name: "نامه‌ها", createdAt: "2026-01-01T00:00:00Z",
   permissions: ["view", "add", "edit"],
-  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, columns, allowedExtensions: [] },
+  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, sensitivity: "internal", columns, allowedExtensions: [] },
 };
 
 const doc = (id: string, name: string, permissions: string[]): DocItem => ({

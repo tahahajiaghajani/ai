@@ -10,6 +10,7 @@ import { api, errorMessage } from "@/app/api";
 import { FIELD_TYPE_LABELS } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { faNum, normalize } from "@/lib/persian";
+import { AiSettings, AiTags } from "./AiSettings";
 import { FileIcon } from "./bits";
 import { ColumnInput, isBlankValue } from "./MetadataEditor";
 import { COLUMN_TYPES, fileSize, type ColumnDef, type Library, type LibrarySettings } from "./types";
@@ -19,8 +20,9 @@ export const DEFAULT_SETTINGS: LibrarySettings = {
   maxVersions: 0,
   requireCheckout: false,
   contentApproval: false,
-  aiEnabled: true,
+  aiEnabled: false,
   autoSummary: false,
+  sensitivity: "internal",
   columns: [],
   allowedExtensions: [],
 };
@@ -86,7 +88,7 @@ export function ColumnsEditor({ value, onChange }: { value: ColumnDef[]; onChang
   );
 }
 
-/** Versioning, check-out, approval, AI switch, allowed types and metadata columns of a library. */
+/** Versioning, check-out, approval, allowed types and metadata columns of a library (its AI: AiSettings). */
 export function LibrarySettingsForm({ value, onChange }: { value: LibrarySettings; onChange: (v: LibrarySettings) => void }) {
   const set = (patch: Partial<LibrarySettings>) => onChange({ ...value, ...patch });
   return (
@@ -109,12 +111,6 @@ export function LibrarySettingsForm({ value, onChange }: { value: LibrarySetting
         </Col>
         <Col xs={24} md={12}>
           <Form.Item label="قفل اجباری پیش از ویرایش"><Switch checked={value.requireCheckout} onChange={(v) => set({ requireCheckout: v })} /></Form.Item>
-        </Col>
-        <Col xs={24} md={12}>
-          <Form.Item label="استفاده در «پرسش از اسناد»"><Switch checked={value.aiEnabled} onChange={(v) => set({ aiEnabled: v })} /></Form.Item>
-        </Col>
-        <Col xs={24} md={12}>
-          <Form.Item label="خلاصهٔ خودکار اسناد"><Switch checked={value.autoSummary} onChange={(v) => set({ autoSummary: v })} /></Form.Item>
         </Col>
       </Row>
       <Form.Item label="پسوندهای مجاز (خالی = همه)">
@@ -155,6 +151,10 @@ export function LibrarySettingsDrawer({ library, open, onClose }: { library: Lib
         <Form.Item label="توضیح"><Input.TextArea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} /></Form.Item>
       </Form>
       <LibrarySettingsForm value={settings} onChange={setSettings} />
+      <Divider titlePlacement="start">هوش مصنوعی</Divider>
+      <Form layout="vertical" component="div">
+        <AiSettings value={settings} onChange={setSettings} canGovern={library.permissions.includes("manage_permissions")} libraryId={library.id} />
+      </Form>
       <Divider />
       <Space wrap>
         <Popconfirm title="همهٔ اسناد این کتابخانه دوباره نمایه شوند؟ (در ساعت‌های کم‌کار انجام می‌شود)" onConfirm={async () => {
@@ -339,7 +339,7 @@ export function LibrariesTab({ ws }: { ws: Workspace }) {
                       <Space size={4} wrap>
                         <Tag>{faNum(l.documents ?? 0)} سند</Tag>
                         {l.settings.contentApproval && <Tag color="gold">تأیید محتوا</Tag>}
-                        {l.settings.aiEnabled ? <Tag color="blue">پرسش از اسناد</Tag> : <Tag>بدون هوش مصنوعی</Tag>}
+                        <AiTags settings={l.settings} />
                       </Space>
                     </>
                   }
@@ -362,6 +362,9 @@ export function LibrariesTab({ ws }: { ws: Workspace }) {
           <Form.Item name="description" label="توضیح"><Input.TextArea rows={2} /></Form.Item>
         </Form>
         <LibrarySettingsForm value={settings} onChange={setSettings} />
+        <Form layout="vertical" component="div">
+          <AiSettings value={settings} onChange={setSettings} canGovern={ws.permissions.includes("manage_permissions")} />
+        </Form>
       </Modal>
     </div>
   );

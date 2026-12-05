@@ -17,7 +17,7 @@ public class RagTests(TestApp app) : IClassFixture<TestApp>
         await app.CreateUser(key + "_admin", admin: true);
         var admin = await app.Login(key + "_admin");
         var ws = await Workspace(admin, key);
-        var lib = await Library(admin, ws, key + "-docs");
+        var lib = await Library(admin, ws, key + "-docs", new { aiEnabled = true });
         return (admin, ws, lib, (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G());
     }
 

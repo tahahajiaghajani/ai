@@ -12,7 +12,7 @@ public class SummaryTests(TestApp app) : IClassFixture<TestApp>
         await app.CreateUser("sum_admin", admin: true);
         var admin = await app.Login("sum_admin");
         var ws = await Workspace(admin, "sum");
-        var auto = await Library(admin, ws, "sum-auto", new { autoSummary = true });
+        var auto = await Library(admin, ws, "sum-auto", new { aiEnabled = true, autoSummary = true });
         var plain = await Library(admin, ws, "sum-plain");
         app.Ai.Responder = req => req.JsonSchema is not null ? "{}" :
             req.Messages[0].Content.Contains("خلاصه‌نویس") ? "</think>\n\nاین آیین‌نامه سقف وام مسکن کارکنان را دو میلیارد ریال تعیین می‌کند." : "پاسخ";
@@ -37,7 +37,7 @@ public class SummaryTests(TestApp app) : IClassFixture<TestApp>
         await app.CreateUser("sum_slow", admin: true);
         var admin = await app.Login("sum_slow");
         var ws = await Workspace(admin, "sumslow");
-        var lib = await Library(admin, ws, "sum-slow", new { autoSummary = true });
+        var lib = await Library(admin, ws, "sum-slow", new { aiEnabled = true, autoSummary = true });
         // the model works on the summary until the call's deadline (a CPU model and a long document)
         app.Ai.Responder = req => req.Messages[0].Content.Contains("خلاصه‌نویس")
             ? throw new Raval.Core.Ai.AiBusyException(30, "پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.") { ModelTimedOut = true }

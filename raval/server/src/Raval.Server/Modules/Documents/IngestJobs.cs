@@ -172,10 +172,12 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
             delete from docs.chunks c using docs.documents d
             where d.id = @doc and c.document_id = d.id and c.version_id <> d.current_version_id and c.version_id is distinct from d.published_version_id
             """, new { doc = t.DocumentId }, ct);
-        if (count > 0 && ai.IsAvailable(AiCapability.Embed) && ai.EmbeddingModel is not null)
+        // confidential and secret libraries never reach a model: full-text search only, no summaries
+        var library = Raval.Modules.Documents.LibrarySettings.From(t.LibrarySettings);
+        if (count > 0 && !library.Closed && ai.IsAvailable(AiCapability.Embed) && ai.EmbeddingModel is not null)
             await queue.Enqueue(Lanes.Ingest, EmbedJob.KindName, new { versionId, bulk },
                 new EnqueueOptions(bulk ? -10 : 0, OwnerId: job.OwnerId, DedupeKey: "docs.embed:" + versionId), ct: ct);
-        if (count > 0 && Raval.Modules.Documents.LibrarySettings.From(t.LibrarySettings).AutoSummary && ai.IsAvailable(AiCapability.Chat))
+        if (count > 0 && library.AutoSummary && library.AiOpen && ai.IsAvailable(AiCapability.Chat))
             await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId = t.DocumentId },
                 new EnqueueOptions(0, OwnerId: job.OwnerId, DedupeKey: "docs.summarize:" + t.DocumentId), ct: ct);
         await Changed(job, t, "indexed");
@@ -200,7 +202,8 @@ public sealed class IngestJob(Db db, BlobStore blobs, IAiGateway ai, JobQueue qu
 }
 
 /// <summary>docs.embed (lane ingest): embeddings of a version's chunks in batches through the AI gateway
-/// (Background, or Bulk for re-indexing). Without an embedding model the chunks stay full-text only.</summary>
+/// (Background, or Bulk for re-indexing). Without an embedding model the chunks stay full-text only, as do those of
+/// confidential and secret libraries (never given to a model).</summary>
 public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, SettingsService settings) : IJobHandler
 {
     public const string KindName = "docs.embed";
@@ -214,6 +217,11 @@ public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, Settin
         if (!ai.IsAvailable(AiCapability.Embed) || ai.EmbeddingModel is not { Length: > 0 } model || ai.EmbeddingDimensions <= 0)
             return JobOutcome.Done(new JsonObject { ["skipped"] = "no embedding model" });
         var dims = ai.EmbeddingDimensions;
+        if (await db.Scalar<bool>($"""
+            select exists(select 1 from docs.document_versions v join docs.documents d on d.id = v.document_id join docs.libraries l on l.id = d.library_id
+                          where v.id = @versionId and {LibrarySettings.ClosedSql("l")})
+            """, new { versionId }, ct))
+            return JobOutcome.Done(new JsonObject { ["skipped"] = "confidential library" });
         await vectors.Ensure(model, dims, ct);
         var size = Math.Clamp((await settings.Get<DocumentSettings>(ct)).EmbedBatch, 1, 256);
         var rows = (await db.Query<(long Id, string? Heading, string Content)>("""
@@ -253,7 +261,8 @@ public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, Settin
 }
 
 /// <summary>docs.embed-sweep (recurring): makes sure the active model has its vector index, queues chunks that were
-/// never embedded (model was down) and re-embeds chunks of an older model (Bulk), then drops unused indexes.</summary>
+/// never embedded (model was down) and re-embeds chunks of an older model (Bulk), then drops unused indexes. Chunks
+/// of confidential and secret libraries are left alone.</summary>
 public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIndexes vectors) : IJobHandler
 {
     public const string KindName = "docs.embed-sweep";
@@ -268,13 +277,16 @@ public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIn
             return new JsonObject { ["skipped"] = "no embedding model" };
         await vectors.Ensure(model, ai.EmbeddingDimensions, ct);
         var old = (await db.Query<string>("select distinct model from docs.vector_indexes where model <> @model", new { model }, ct)).ToArray();
-        var stale = old.Length == 0 ? [] : (await db.Query<Guid>("""
+        var open = $"not {LibrarySettings.ClosedSql("l")}";
+        var stale = old.Length == 0 ? [] : (await db.Query<Guid>($"""
             select distinct c.version_id from docs.chunks c join docs.documents d on d.id = c.document_id and d.deleted_at is null
-            where c.embed_model = any(@old) limit 500
+            join docs.libraries l on l.id = d.library_id
+            where c.embed_model = any(@old) and {open} limit 500
             """, new { old }, ct)).ToList();
-        var missing = (await db.Query<Guid>("""
+        var missing = (await db.Query<Guid>($"""
             select distinct c.version_id from docs.chunks c join docs.documents d on d.id = c.document_id and d.deleted_at is null
-            where c.embedding is null limit 500
+            join docs.libraries l on l.id = d.library_id
+            where c.embedding is null and {open} limit 500
             """, ct: ct)).ToList();
         foreach (var v in missing.Except(stale))
             await queue.Enqueue(Lanes.Ingest, EmbedJob.KindName, new { versionId = v, bulk = false }, new EnqueueOptions(0, DedupeKey: "docs.embed:" + v), ct: ct);
@@ -286,7 +298,8 @@ public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIn
 }
 
 /// <summary>docs.summarize (lane ai, Background): a short Persian summary of the version readers see. Without a chat
-/// model nothing happens (the document page simply shows no summary).</summary>
+/// model nothing happens (the document page simply shows no summary), nor while the library's AI is off or the library
+/// is confidential or secret (a summary queued before it was).</summary>
 public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
 {
     public const string KindName = "docs.summarize";
@@ -300,6 +313,8 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
         if (!ai.IsAvailable(AiCapability.Chat)) return JobOutcome.Done(new JsonObject { ["skipped"] = "no chat model" });
         var d = await db.One<DocumentRow>("select * from docs.documents where id = @documentId and deleted_at is null", new { documentId }, ct);
         if (d is null) return JobOutcome.Done();
+        var library = await db.One<LibraryRow>("select * from docs.libraries where id = @id", new { id = d.LibraryId }, ct);
+        if (library is not { Parsed.AiOpen: true }) return JobOutcome.Done(new JsonObject { ["skipped"] = "library AI off" });
         var vid = d.PublishedVersionId ?? d.CurrentVersionId;
         if (vid is null || (!force && d.SummaryVersionId == vid)) return JobOutcome.Done();
         var state = await db.Scalar<string>("select index_status from docs.document_versions where id = @vid", new { vid }, ct);

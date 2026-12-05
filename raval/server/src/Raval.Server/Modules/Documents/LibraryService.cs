@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dapper;
@@ -26,7 +27,7 @@ public sealed record RecycleRequest(List<RecycleItem> Items);
 /// permissions), securables on demand for folders and documents, and the recycle bin in two stages: a library's own
 /// bin, and the workspace's bin for its administrators with what the libraries' bins emptied and the deleted libraries.</summary>
 public sealed partial class LibraryService(Db db, AccessService access, Securables securables, DocAccess docAccess, AuditService audit,
-    BlobStore blobs, JobQueue queue)
+    BlobStore blobs, JobQueue queue, AiGovernance governance)
 {
     public static readonly string[] AllowedColumnTypes =
     [
@@ -52,7 +53,18 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
 
     public static LibrarySettings ValidateSettings(JsonObject? json, LibrarySettings? current = null)
     {
-        var s = json is null ? current ?? new LibrarySettings() : LibrarySettings.From(json);
+        LibrarySettings s;
+        if (json is null) s = current ?? new LibrarySettings();
+        else
+        {
+            // a value of the wrong type is refused (it never resets the library's settings to the defaults)
+            try { s = json.Deserialize<LibrarySettings>(Json.Options) ?? new LibrarySettings(); }
+            catch (JsonException e)
+            {
+                var field = (e.Path ?? "").TrimStart('$', '.');
+                throw ApiException.Validation(new Dictionary<string, string[]> { [field.Length > 0 ? field : "settings"] = ["تنظیمات کتابخانه معتبر نیست."] });
+            }
+        }
         var errors = new Dictionary<string, string[]>();
         if (s.Versioning is not ("none" or "major" or "major_minor")) errors["versioning"] = ["نسخه‌بندی باید «بدون نسخه»، «اصلی» یا «اصلی و فرعی» باشد."];
         if (s.MaxVersions is < 0 or > 1000) errors["maxVersions"] = ["تعداد نسخه‌های نگه‌داشته باید بین ۰ تا ۱۰۰۰ باشد."];
@@ -88,6 +100,12 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }
         s.AllowedExtensions = s.AllowedExtensions.Select(e => e.Trim().ToLowerInvariant()).Where(e => e.Length > 0)
             .Select(e => e.StartsWith('.') ? e : "." + e).Distinct().ToList();
+        // AI governance: confidential and secret libraries never reach a model; summaries are AI
+        s.Sensitivity = (s.Sensitivity ?? "").Trim();
+        s.AiExcluded ??= [];
+        if (!AiGovernance.Sensitivities.Contains(s.Sensitivity)) errors["sensitivity"] = ["طبقه‌بندی باید «عمومی»، «داخلی»، «محرمانه» یا «سری» باشد."];
+        else if (s.Closed && s.AiEnabled) errors["aiEnabled"] = ["هوش مصنوعی برای کتابخانهٔ محرمانه یا سری روشن نمی‌شود."];
+        if (s.AutoSummary && !s.AiOpen && !errors.ContainsKey("aiEnabled")) errors["autoSummary"] = ["خلاصهٔ خودکار به روشن بودن هوش مصنوعی کتابخانه نیاز دارد."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         return s;
     }
@@ -107,6 +125,9 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, ws.SecurableId, Perm.ManageLists, ct, "برای ساخت کتابخانه دسترسی «طراحی فرم و فهرست» در این فضای کاری لازم است.");
         ValidateName(input.Name, input.Key);
         var settings = ValidateSettings(input.Settings);
+        await governance.Resolve(settings, null, ct);
+        // the AI on, a classification or exclusions from the start: decided by those who manage the workspace's permissions
+        if (AiGovernance.Chosen(settings)) await access.Demand(who, ws.SecurableId, Perm.ManagePermissions, ct, AiGovernance.NeedsManagePermissions);
         if (await db.Scalar<bool>("select exists(select 1 from docs.libraries where key = @key and deleted_at is null)", new { key = input.Key }, ct))
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["این کلید پیش‌تر استفاده شده است."] });
         var id = Guid.CreateVersion7();
@@ -118,6 +139,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 values (@id, @ws, @sid, @key, @name, @description, @settings, @by)
                 """, new { id, ws = ws.Id, sid, key = input.Key, name = input.Name.Trim(), description = input.Description?.Trim(), settings = new Jsonb(settings.ToJson()), by = who.User?.Id }, ct));
             await audit.Write(who, "documents.library_created", "library", id.ToString(), new { input.Key, input.Name, settings = settings.ToJson() }, ws.Id, tx, ct);
+            await governance.Record(who, audit, new LibraryRow { Id = id, WorkspaceId = ws.Id, SecurableId = sid, Name = input.Name.Trim() }, null, settings, tx, ct);
         }, ct);
         access.InvalidateSecurables();
         return id;
@@ -128,13 +150,16 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var lib = await Library(id, ct);
         await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
         if (input.Name is not null) ValidateName(input.Name, null);
-        var settings = ValidateSettings(input.Settings, lib.Parsed);
+        var settings = ValidateSettings(AiGovernance.KeepUnsent(input.Settings, lib.Parsed), lib.Parsed);
+        await governance.Resolve(settings, lib.Parsed, ct);
+        if (AiGovernance.Changed(lib.Parsed, settings)) await access.Demand(who, lib.SecurableId, Perm.ManagePermissions, ct, AiGovernance.NeedsManagePermissions);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update docs.libraries set name = coalesce(@name, name), description = coalesce(@description, description), settings = @settings where id = @id",
                 new { id, name = input.Name?.Trim(), description = input.Description, settings = new Jsonb(settings.ToJson()) }, ct));
             if (input.Name is not null) await securables.Rename(tx, lib.SecurableId, input.Name.Trim(), ct);
             await audit.Write(who, "documents.library_updated", "library", id.ToString(), new { input.Name, settings = settings.ToJson() }, lib.WorkspaceId, tx, ct);
+            await governance.Record(who, audit, lib, lib.Parsed, settings, tx, ct);
             // summaries just switched on: summarise what is already there (in the background)
             if (settings.AutoSummary && !lib.Parsed.AutoSummary)
                 await c.ExecuteAsync(tx.Cmd("""
@@ -164,6 +189,19 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 throw ApiException.NotFound("کتابخانه پیدا نشد.");
             await audit.Write(who, "documents.library_deleted", "library", id.ToString(), new { lib.Key, lib.Name }, lib.WorkspaceId, tx, ct);
         }, ct);
+    }
+
+    /// <summary>The access review shown before a library's AI is turned on (holders of «مدیریت دسترسی» on it).</summary>
+    public async Task<AiReview> AiReview(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        who.Require();
+        var lib = await Library(id, ct);
+        var p = await access.Effective(who, lib.SecurableId, ct);
+        if (!p.Has(Perm.ManagePermissions))
+            throw p.Has(Perm.BrowseStructure) || p.Has(Perm.ViewItems)
+                ? ApiException.Forbidden("بازبینی دسترسی‌ها پیش از روشن کردن هوش مصنوعی دسترسی «مدیریت دسترسی» می‌خواهد.")
+                : ApiException.NotFound("کتابخانه پیدا نشد.");
+        return await governance.Review(lib, ct);
     }
 
     /// <summary>Queues re-indexing of every visible version of the library (bulk priority: off-peak or idle).</summary>
@@ -343,6 +381,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             var current = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select securable_id from docs.folders where id = @id for update", new { id }, ct));
             if (current is { } already) return already;
             var s = await securables.Create(tx, "folder", parentSec, folder.Name, who.User?.Id, lib.WorkspaceId, ct: ct);
+            await AiGovernance.Label(tx, s, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.folders set securable_id = @s where id = @id", new { s, id }, ct));
             // securables below the folder now hang under it (same ACL while everything inherits)
             await c.ExecuteAsync(tx.Cmd("""

@@ -192,8 +192,23 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   `securable_id`/`acl_id` via `AccessService.AclIdsWith`), never filter after top-k; answer generation with
   numbered citations validated against retrieved chunks, "در اسناد پیدا نشد" below a score threshold, streaming
   (SSE, same event shape as `/api/ai/chat`), conversations (`docs.conversations/messages`) with feedback,
-  per-library AI switch, summaries of documents (Background), "ask this document".
+  summaries of documents (Background), "ask this document".
   Without embeddings (no model): full-text + trigram only, still with citations.
+- **AI governance (`AiGovernance`):** a library's AI switch (`settings.aiEnabled`) is **off for a new library**;
+  answers («پرسش از اسناد», "ask this document") and summaries (automatic or asked for) draw on its documents only
+  while it is on. Its **classification** (`settings.sensitivity`: public | internal | confidential | secret, also
+  written to `iam.securables.sensitivity` of the library and of its folders and documents with their own
+  permissions, which the access reports show): confidential and secret libraries never reach a model — no answers,
+  summaries, embeddings or reranking — and their AI cannot be turned on; plain search still finds their documents
+  for their readers (full-text and trigram). `settings.aiExcluded` names users, groups, units (with their sub-units)
+  and roles for whom the AI of the library is off. Changing the switch, the classification or the exclusions needs
+  «مدیریت دسترسی» (`ManagePermissions`) on the library (on the workspace for a library created with them) and is
+  audited (`documents.library_ai_enabled` with the review's findings, `documents.library_ai_disabled`,
+  `documents.library_classified`); only those holders get the exclusions in the library's settings, and a change
+  that leaves the three keys out keeps them. Before the switch is turned on the settings show the **access review**
+  (`GET /api/libraries/{id}/ai-review`): the read grants on the library's ACL with the people behind each, grants to
+  everyone or to large groups (≥ 100 people or half of the active users) and the number of folders and documents with
+  their own permissions. Libraries and documents carry `aiOff`, the Persian reason the AI is not open to the person.
 - **API** `/api/libraries`, `/api/documents`, `/api/rag` (search, ask SSE, conversations).
 - **Web:** workspace tab «اسناد» (with the workspace's recycle bin for its administrators), library page (folders,
   list, upload, metadata, versions, check-out, permissions, the library's recycle bin), document page (preview, versions, metadata, summary, ask), nav «پرسش از اسناد» (insights) chat

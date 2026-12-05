@@ -666,6 +666,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             var current = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select securable_id from docs.documents where id = @documentId for update", new { documentId }, ct));
             if (current is { } already) return already;
             var s = await securables.Create(tx, "document", parent, doc.Name, who.User?.Id, lib.WorkspaceId, ct: ct);
+            await AiGovernance.Label(tx, s, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.documents set securable_id = @s, scope_securable_id = @s where id = @documentId", new { s, documentId }, ct));
             await audit.Write(who, "documents.securable", "document", documentId.ToString(), new { securable = s, doc.Name }, lib.WorkspaceId, tx, ct);
             return s;
@@ -690,6 +691,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای ساخت خلاصه دسترسی «ویرایش» لازم است.");
+        if (await docAccess.AiRefusal(who, lib, ct) is { } why) throw ApiException.BadRequest(why, "ai_disabled");
         await db.Tx(async (_, tx) =>
         {
             await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId, force = true }, new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: "docs.summarize:" + documentId), tx, ct);

@@ -14,7 +14,7 @@ vi.mock("@/app/auth", () => ({ useAuth: () => ({ me: { user: { id: "u1" } }, can
 
 const library = (permissions: string[]): Library => ({
   id: "l1", workspaceId: "w1", securableId: "s1", key: "archive", name: "بایگانی کل", createdAt: "2026-01-01T00:00:00Z", permissions,
-  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, columns: [], allowedExtensions: [] },
+  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, sensitivity: "internal", columns: [], allowedExtensions: [] },
 });
 
 const workspace = (permissions: string[]): Workspace => ({ id: "w1", securableId: "ws1", key: "legal", name: "حقوقی", permissions });

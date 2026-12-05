@@ -52,5 +52,10 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   message) instead of offering «تأیید»/«رد».
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
+- **AI over documents** needs, besides reading the document, «استفاده از هوش مصنوعی» (`UseAi`) and a library whose AI
+  is open to the person: its switch on (off for a new library), neither confidential nor secret, and the person not
+  among its AI exclusions — decided in the same SQL (`DocAccess.Scope(forAi)`, `DocAccess.AiRefusal`). The switch,
+  the classification and the exclusions are changed by holders of `ManagePermissions` on the library; the library's
+  classification is written to `sensitivity` of its securables (docs/spec/MODULES.md §4).
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
 - Every grant, revoke, inheritance change and level change is audited.

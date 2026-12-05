@@ -16,15 +16,55 @@ export interface ColumnDef {
   showInList?: boolean;
 }
 
+/** A library's classification: confidential and secret libraries never reach a model. */
+export type Sensitivity = "public" | "internal" | "confidential" | "secret";
+
+/** Whom a library's AI is off for (a user, a group, a unit with its sub-units, a role). */
+export interface AiExclusion {
+  type: "user" | "group" | "org_unit" | "role";
+  id: string;
+  name?: string | null;
+}
+
 export interface LibrarySettings {
   versioning: Versioning;
   maxVersions: number;
   requireCheckout: boolean;
   contentApproval: boolean;
+  /** answers and summaries from the library's documents (off for a new library; «مدیریت دسترسی» turns it on) */
   aiEnabled: boolean;
   autoSummary: boolean;
+  sensitivity: Sensitivity;
+  /** sent only to those who manage the library's permissions (left out of a change, it is kept) */
+  aiExcluded?: AiExclusion[];
   columns: ColumnDef[];
   allowedExtensions: string[];
+}
+
+/** A read grant of the review shown before a library's AI is turned on (GET /libraries/{id}/ai-review). */
+export interface AiReviewGrant {
+  principalType: "user" | "group" | "org_unit" | "role" | "everyone";
+  principalId?: string | null;
+  name: string;
+  level: string;
+  people: number;
+  /** the level includes «استفاده از هوش مصنوعی» */
+  ai: boolean;
+  /** a condition or a row filter limits it */
+  conditional: boolean;
+  /** everyone, or a group, unit or role of many people */
+  large: boolean;
+}
+
+export interface AiReview {
+  sensitivity: Sensitivity;
+  aiEnabled: boolean;
+  activeUsers: number;
+  readers: number;
+  grants: AiReviewGrant[];
+  uniqueFolders: number;
+  uniqueDocuments: number;
+  warnings: string[];
 }
 
 export interface Library {
@@ -37,6 +77,8 @@ export interface Library {
   settings: LibrarySettings;
   createdAt: string;
   permissions: string[];
+  /** why the library's AI is not open to this person (off, confidential or secret, off for them); null when it is */
+  aiOff?: string | null;
   documents?: number;
   workspace?: { id: string; name: string; key: string };
   uniquePermissions?: boolean;
@@ -115,7 +157,7 @@ export interface DocDetail extends DocItem {
   indexError?: string | null;
   summary?: string | null;
   summaryAt?: string | null;
-  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings };
+  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings; aiOff?: string | null };
   folderPath: { id: string; name: string }[];
   permissions: string[];
   effectiveSecurableId: string;

@@ -24,6 +24,7 @@ public sealed class DocumentsModule : IModule
         services.AddScoped<DocumentService>();
         services.AddSingleton<RagService>();
         services.AddSingleton<DocumentActivity>();
+        services.AddSingleton<AiGovernance>();
         // no IBlobAccess: /api/files/{id} shows a file inline with the type its uploader gave and skips the documents'
         // audit, so document files are served only by /api/documents/{id}/preview (safe types, sandbox, «خروجی و چاپ»)
         // and /download (attachment, audited)

@@ -18,7 +18,7 @@ export function AskPage() {
   const [libraryIds, setLibraryIds] = useState<string[]>([]);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const current = convs.data?.find((c) => c.id === conversationId);
-  const aiLibraries = (libs.data ?? []).filter((l) => l.settings.aiEnabled);
+  const aiLibraries = (libs.data ?? []).filter((l) => !l.aiOff);
 
   const rename = async () => {
     if (!renaming) return;

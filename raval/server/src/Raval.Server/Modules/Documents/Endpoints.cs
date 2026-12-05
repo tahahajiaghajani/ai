@@ -29,7 +29,9 @@ internal static class LibraryEndpoints
             {
                 var p = await access.Effective(who, l.SecurableId, ct);
                 if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) continue;
-                list.Add(LibraryJson(l, p));
+                var json = LibraryJson(l, p);
+                json["aiOff"] = await docAccess.AiRefusal(who, l, ct);
+                list.Add(json);
             }
             if (list.Count > 0)
             {
@@ -49,12 +51,14 @@ internal static class LibraryEndpoints
         g.MapPost("/", async (LibraryInput input, UserContext who, LibraryService libraries, CancellationToken ct) =>
             Results.Ok(new { id = await libraries.CreateLibrary(who, input, ct) }));
 
-        g.MapGet("/{id:guid}", async (Guid id, UserContext who, LibraryService libraries, DocumentService documents, AccessService access, Db db, CancellationToken ct) =>
+        g.MapGet("/{id:guid}", async (Guid id, UserContext who, LibraryService libraries, DocumentService documents, DocAccess docAccess, AccessService access, Db db,
+            CancellationToken ct) =>
         {
             var l = await libraries.Library(id, ct);
             var p = await access.Effective(who, l.SecurableId, ct);
             if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) throw ApiException.NotFound("کتابخانه پیدا نشد.");
             var json = LibraryJson(l, p);
+            json["aiOff"] = await docAccess.AiRefusal(who, l, ct);
             json["workspace"] = (await Workspaces(who, access, db, [l.WorkspaceId], ct)).GetValueOrDefault(l.WorkspaceId);
             json["uniquePermissions"] = await access.Securable(l.SecurableId, ct) is { Inherits: false };
             json["stats"] = await documents.Stats(who, l, ct);
@@ -92,6 +96,10 @@ internal static class LibraryEndpoints
 
         g.MapPost("/{id:guid}/reindex", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
             Results.Ok(new { queued = await libraries.Reindex(who, id, ct) }));
+
+        // what turning the library's AI on would open up (shown before it is turned on; «مدیریت دسترسی»)
+        g.MapGet("/{id:guid}/ai-review", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
+            Results.Ok(await libraries.AiReview(who, id, ct)));
 
         g.MapGet("/{id:guid}/folders", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
             Results.Ok(await libraries.FolderTree(who, await libraries.Library(id, ct), ct)));
@@ -153,10 +161,19 @@ internal static class LibraryEndpoints
         ["key"] = l.Key,
         ["name"] = l.Name,
         ["description"] = l.Description,
-        ["settings"] = l.Parsed.ToJson(),
+        ["settings"] = SettingsJson(l, p.Has(Perm.ManagePermissions)),
         ["createdAt"] = l.CreatedAt,
         ["permissions"] = new JsonArray(Perms.Codes(p).Select(c => (JsonNode?)c).ToArray()),
     };
+
+    /// <summary>A library's settings as people see them: whom its AI is off for only for those who manage its
+    /// permissions (others leave it out of their changes, which keeps it).</summary>
+    internal static JsonObject SettingsJson(LibraryRow l, bool managesPermissions)
+    {
+        var json = l.Parsed.ToJson();
+        if (!managesPermissions) json.Remove("aiExcluded");
+        return json;
+    }
 }
 
 internal static class DocumentEndpoints
@@ -457,7 +474,10 @@ internal static class DocumentEndpoints
         if (d.SummaryVersionId != visible) { json["summary"] = null; json["summaryAt"] = null; }
         json["library"] = new JsonObject
         {
-            ["id"] = lib.Id, ["name"] = lib.Name, ["workspaceId"] = lib.WorkspaceId, ["securableId"] = lib.SecurableId, ["settings"] = lib.Parsed.ToJson(),
+            ["id"] = lib.Id, ["name"] = lib.Name, ["workspaceId"] = lib.WorkspaceId, ["securableId"] = lib.SecurableId,
+            ["settings"] = LibraryEndpoints.SettingsJson(lib, false),
+            // why answers and summaries are not offered for this document to this person (null: they are)
+            ["aiOff"] = await docAccess.AiRefusal(who, lib, ct),
         };
         json["folderPath"] = d.FolderId is { } fid
             ? new JsonArray((await db.Rows("""

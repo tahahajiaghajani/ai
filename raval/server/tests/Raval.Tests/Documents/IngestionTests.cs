@@ -10,12 +10,12 @@ namespace Raval.Tests.Documents;
 
 public class IngestionTests(TestApp app) : IClassFixture<TestApp>
 {
-    private async Task<(HttpClient Admin, Guid Ws, Guid Lib)> Setup(string key)
+    private async Task<(HttpClient Admin, Guid Ws, Guid Lib)> Setup(string key, object? settings = null)
     {
         await app.CreateUser(key + "_admin", admin: true);
         var admin = await app.Login(key + "_admin");
         var ws = await Workspace(admin, key);
-        return (admin, ws, await Library(admin, ws, key + "-lib"));
+        return (admin, ws, await Library(admin, ws, key + "-lib", settings));
     }
 
     [DbFact]
@@ -96,7 +96,7 @@ public class IngestionTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task AVersionWhoseFileIsGoneFailsAtOnceAndNoSummaryWaitsForIt()
     {
-        var (admin, _, lib) = await Setup("gone");
+        var (admin, _, lib) = await Setup("gone", new { aiEnabled = true });
         var doc = await UploadId(admin, lib, "یادداشت.txt", "متن یکتای آزمون فایل گم‌شده " + Guid.NewGuid());
         await WaitJobs(app);
         Guid version;

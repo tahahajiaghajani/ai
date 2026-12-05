@@ -188,13 +188,13 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
     }
   };
   return (
-    <Card size="small" extra={can(doc.permissions, "edit") && status.data?.chat && <Button loading={waiting} onClick={make}>{doc.summary ? "ساخت دوباره" : "ساخت خلاصه"}</Button>}>
+    <Card size="small" extra={can(doc.permissions, "edit") && status.data?.chat && !doc.library.aiOff && <Button loading={waiting} onClick={make}>{doc.summary ? "ساخت دوباره" : "ساخت خلاصه"}</Button>}>
       {doc.summary ? (
         <>
           <Typography.Paragraph style={{ whiteSpace: "pre-wrap", lineHeight: 2 }}>{doc.summary}</Typography.Paragraph>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>خلاصهٔ ماشینی نسخهٔ {label(doc.version?.label)}، {doc.summaryAt ? relativeTime(doc.summaryAt) : ""}؛ برای تصمیم‌گیری به متن سند مراجعه کنید.</Typography.Text>
         </>
-      ) : <Empty description={status.data?.chat ? "خلاصه‌ای ساخته نشده است" : "مدل هوش مصنوعی در دسترس نیست"} />}
+      ) : <Empty description={doc.library.aiOff ?? (status.data?.chat ? "خلاصه‌ای ساخته نشده است" : "مدل هوش مصنوعی در دسترس نیست")} />}
     </Card>
   );
 }
@@ -202,7 +202,7 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
 function AskTab({ doc }: { doc: DocDetail }) {
   const convs = useQuery({ queryKey: ["rag-conversations", doc.id], queryFn: () => api.get<Conversation[]>("/rag/conversations", { documentId: doc.id }) });
   const [conversationId, setConversationId] = useState<string | null>(null);
-  if (!doc.library.settings.aiEnabled) return <Alert type="info" showIcon title="پرسش از اسناد این کتابخانه خاموش است." />;
+  if (doc.library.aiOff) return <Alert type="info" showIcon title={doc.library.aiOff} />;
   if (!can(doc.permissions, "ai")) return <Alert type="info" showIcon title="دسترسی «استفاده از هوش مصنوعی» برای این سند را ندارید." />;
   return (
     <Card size="small" extra={

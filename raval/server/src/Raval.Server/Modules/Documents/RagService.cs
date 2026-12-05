@@ -70,11 +70,11 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
             : ScopeFrom(conv.Scope);
         if (scope.DocumentId is { } docId)
         {
-            // «پرسش از همین سند»: the document must be visible and its library's AI switch on (404 hides existence)
+            // «پرسش از همین سند»: the document must be visible and its library's AI open to the person (404 hides existence)
             var lib = await db.One<LibraryRow>("select l.* from docs.libraries l join docs.documents d on d.library_id = l.id where d.id = @docId and l.deleted_at is null", new { docId }, ct)
                       ?? throw ApiException.NotFound("سند پیدا نشد.");
             if (await docAccess.VisibleVersion(who, docId, lib, ct: ct) is null) throw ApiException.NotFound("سند پیدا نشد.");
-            if (!lib.Parsed.AiEnabled) throw ApiException.BadRequest("پرسش از اسناد این کتابخانه خاموش است.", "ai_disabled");
+            if (await docAccess.AiRefusal(who, lib, ct) is { } why) throw ApiException.BadRequest(why, "ai_disabled");
         }
 
         var history = conv is null ? [] : await History(who, conv.Id, ct);

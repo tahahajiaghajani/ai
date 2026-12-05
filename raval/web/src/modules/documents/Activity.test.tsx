@@ -22,7 +22,7 @@ const detail = (permissions: string[]) => ({
   version: { id: "v2", label: "2.0", status: "published", size: 10, createdAt: "2026-12-01T08:00:00Z", indexStatus: "indexed" },
   library: {
     id: "l1", name: "قراردادها", workspaceId: "w1", securableId: "s1",
-    settings: { versioning: "major", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, columns: [], allowedExtensions: [] },
+    settings: { versioning: "major", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, sensitivity: "internal", columns: [], allowedExtensions: [] },
   },
   folderPath: [], permissions, effectiveSecurableId: "s1", preview: "text",
 }) as DocDetail;
