@@ -253,6 +253,90 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("pending_approval", (await admin.GetJson($"/api/documents/{doc}"))["status"].S());
     }
 
+    /// <summary>A person decides only on a version they read (docs/spec/ACCESS.md). An approver whose «تأیید محتوا» is
+    /// limited by a row filter (files under 1000 bytes) reads the pending versions the filter admits — the document page,
+    /// the list and the file show them, so they approve what they opened — and only the published version of the others,
+    /// on which they decide nothing.</summary>
+    [DbFact]
+    public async Task RowFilteredApproversDecideOnlyOnVersionsTheyRead()
+    {
+        var (admin, ws) = await Setup("rfr");
+        var lib = await Library(admin, ws, "rfr-circulars", new { contentApproval = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (chiefId, chief) = await Person("rfr_chief");
+        await Grant(admin, libSec, chiefId, Approve);
+        var (smallId, small) = await Person("rfr_small");
+        await Grant(admin, libSec, smallId, Read);
+        var approveSmall = (await admin.PostJson("/api/permission-levels", new { code = "rfr_small", name = "تأیید بخشنامه‌های کوتاه (آزمون)", permissions = new[] { "approve" } }))["id"].G();
+        await Grant(admin, libSec, smallId, approveSmall, rowFilter: JsonNode.Parse("""{"field":"size","op":"lt","value":1000}"""));
+
+        var doc = (await Upload(admin, lib, "بخشنامه.txt", TestFiles.Utf8("کوتاه"), query: "&publish=true"))["documentId"].G();
+        await chief.PostJson($"/api/documents/{doc}/approve", new { versionId = await CurrentVersion(admin, doc), comment = "تأیید" });
+        async Task<int> Status(Task<HttpResponseMessage> call) => (int)(await call).StatusCode;
+        async Task<Guid> Waiting(string text)
+        {
+            (await NewVersion(admin, doc, "بخشنامه.txt", TestFiles.Utf8(text))).EnsureSuccessStatusCode();
+            var d = await admin.GetJson($"/api/documents/{doc}");
+            Assert.Equal("pending_approval", d["status"].S());
+            return d["currentVersionId"].G();
+        }
+
+        // a short new version waits: the approver reads it (the page, the list, the file) and approves what they opened
+        var shortOne = await Waiting("متن تازهٔ بخشنامه");
+        var page = await small.GetJson($"/api/documents/{doc}");
+        var listed = (await small.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray().Single()!;
+        var opens = await Status(small.GetAsync($"/api/documents/{doc}/preview?versionId={shortOne}"));
+        var approves = await Status(small.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = shortOne, comment = "تأیید" }));
+        Assert.Equal((200, 200), (opens, approves));
+        Assert.Equal((shortOne, "pending_approval"), (page["visibleVersionId"].G(), page["status"].S()));
+        Assert.Contains("approve", page["permissions"]!.AsArray().Select(p => p.S()));
+        Assert.Equal("pending_approval", listed["status"].S());
+        Assert.Equal("published", (await admin.GetJson($"/api/documents/{doc}"))["status"].S());
+
+        // a long one waits: the approver reads the published version, cannot open the long one and decides nothing on it
+        var longOne = await Waiting(new string('ب', 5_000));
+        page = await small.GetJson($"/api/documents/{doc}");
+        Assert.Equal((shortOne, "published"), (page["visibleVersionId"].G(), page["status"].S()));
+        Assert.Equal(404, await Status(small.GetAsync($"/api/documents/{doc}/preview?versionId={longOne}")));
+        Assert.Equal(403, await Status(small.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = longOne, comment = "تأیید" })));
+        Assert.Equal(403, await Status(small.PostAsJsonAsync($"/api/documents/{doc}/reject", new { versionId = longOne, comment = "بلند است" })));
+        Assert.Equal("pending_approval", (await admin.GetJson($"/api/documents/{doc}"))["status"].S());
+    }
+
+    /// <summary>Deleting old versions follows the same rule as approving: never a version the person cannot open. A
+    /// rejected version is a draft only people who see drafts open; someone who may delete versions but reads only the
+    /// published ones deletes only those.</summary>
+    [DbFact]
+    public async Task OldVersionsAreDeletedOnlyByPeopleWhoMayOpenThem()
+    {
+        var (admin, ws) = await Setup("ovd");
+        var lib = await Library(admin, ws, "ovd-circulars", new { contentApproval = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (chiefId, chief) = await Person("ovd_chief");
+        await Grant(admin, libSec, chiefId, Approve);
+        var (cleanerId, cleaner) = await Person("ovd_cleaner");
+        await Grant(admin, libSec, cleanerId, Read);
+        var level = (await admin.PostJson("/api/permission-levels", new { code = "ovd_cleaner", name = "حذف نسخه‌های پیشین (آزمون)", permissions = new[] { "delete_versions" } }))["id"].G();
+        await Grant(admin, libSec, cleanerId, level);
+
+        // 1.0 and 2.0 approved, 3.0 rejected, 4.0 waiting
+        var doc = (await Upload(admin, lib, "بخشنامه.txt", TestFiles.Utf8("متن نخست"), query: "&publish=true"))["documentId"].G();
+        foreach (var (text, approve) in new[] { ("", true), ("متن دوم", true), ("متن سوم", false), ("متن چهارم", (bool?)null) })
+        {
+            if (text.Length > 0) (await NewVersion(admin, doc, "بخشنامه.txt", TestFiles.Utf8(text))).EnsureSuccessStatusCode();
+            if (approve is { } a)
+                await chief.PostJson($"/api/documents/{doc}/{(a ? "approve" : "reject")}", new { versionId = await CurrentVersion(admin, doc), comment = "بررسی شد" });
+        }
+        var all = (await admin.GetJson($"/api/documents/{doc}/versions")).AsArray().ToDictionary(v => v!["label"].S(), v => (v!["id"].G(), v["status"].S()));
+        Assert.Equal(("rejected", "pending_approval"), (all["3.0"].Item2, all["4.0"].Item2));
+
+        // the version history shows the published versions only; the rejected one cannot be deleted from outside it
+        Assert.Equal(["2.0", "1.0"], (await cleaner.GetJson($"/api/documents/{doc}/versions")).AsArray().Select(v => v!["label"].S()));
+        Assert.Equal(404, (int)(await cleaner.DeleteAsync($"/api/documents/{doc}/versions/{all["3.0"].Item1}")).StatusCode);
+        Assert.Equal(200, (int)(await cleaner.DeleteAsync($"/api/documents/{doc}/versions/{all["1.0"].Item1}")).StatusCode);
+        Assert.Equal(["4.0", "3.0", "2.0"], (await admin.GetJson($"/api/documents/{doc}/versions")).AsArray().Select(v => v!["label"].S()));
+    }
+
     /// <summary>«مشاهدهٔ نسخه‌ها» and «حذف نسخه‌ها» given with a row filter: the rights codes of the document page (the
     /// versions tab, the delete buttons) offer them only on documents where the server allows them.</summary>
     [DbFact]

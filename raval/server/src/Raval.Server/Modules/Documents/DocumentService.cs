@@ -321,9 +321,11 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         return await AddVersion(who, documentId, blob, $"بازگردانی نسخهٔ {DocText.Fa(v.Label)}", null, v.Id, false, ct);
     }
 
+    /// <summary>Deletes an old version: one the person may open (<see cref="OpenVersion"/>: their version history shows
+    /// it, drafts and rejected versions only to those who see drafts), never the current or the published one.</summary>
     public async Task DeleteVersion(UserContext who, Guid documentId, Guid versionId, CancellationToken ct = default)
     {
-        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, _) = await OpenVersion(who, documentId, versionId, ct);
         await docAccess.Demand(who, doc, lib, Perm.DeleteVersions, ct, "دسترسی «حذف نسخه‌ها» را ندارید.");
         if (versionId == doc.CurrentVersionId || versionId == doc.PublishedVersionId) throw ApiException.BadRequest("نسخهٔ جاری یا منتشرشده را نمی‌توان حذف کرد.");
         await db.Tx(async (c, tx) =>
@@ -387,9 +389,10 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     /// a newer one saved meanwhile is not published in its place.</summary>
     public async Task Submit(UserContext who, Guid documentId, Guid? versionId, string? comment, CancellationToken ct = default)
     {
-        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct);
         var reviewed = ReviewedVersion(versionId);
+        ReadsCurrent(doc, visible, reviewed, "نسخه‌ای را که منتشر می‌شود نمی‌توانید ببینید؛ فقط نسخه‌ای را می‌توان منتشر کرد که آن را می‌بینید.");
         var s = lib.Parsed;
         await db.Tx(async (c, tx) =>
         {
@@ -413,12 +416,14 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     }
 
     /// <summary>Approves (publishes) or rejects the pending version <paramref name="versionId"/>, the one the approver
-    /// reviewed: if another version became current meanwhile, nothing is decided (409).</summary>
+    /// reviewed and reads (403 for someone who reads only the published version): if another version became current
+    /// meanwhile, nothing is decided (409).</summary>
     public async Task Approve(UserContext who, Guid documentId, bool approve, Guid? versionId, string? comment, CancellationToken ct = default)
     {
-        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.ApproveItems, ct, "دسترسی «تأیید محتوا» را ندارید.");
         var reviewed = ReviewedVersion(versionId);
+        ReadsCurrent(doc, visible, reviewed, "نسخهٔ در انتظار تأیید را نمی‌توانید ببینید؛ فقط نسخه‌ای را می‌توان تأیید یا رد کرد که آن را می‌بینید.");
         if (!approve && string.IsNullOrWhiteSpace(comment)) throw ApiException.Validation(new Dictionary<string, string[]> { ["comment"] = ["دلیل رد را بنویسید."] });
         await db.Tx(async (c, tx) =>
         {
@@ -448,6 +453,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
 
     private static Guid ReviewedVersion(Guid? versionId) =>
         versionId ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["versionId"] = ["نسخه‌ای را که بررسی کردید مشخص کنید."] });
+
+    /// <summary>
+    /// A person decides only on a version they read (docs/spec/ACCESS.md): the current version — the draft or pending one
+    /// that would be published — is the one they see (<see cref="LoadVisible"/>; not only the published version while a
+    /// newer one waits), and the one they reviewed. Checked again under the lock (<see cref="SameVersion"/>), so the
+    /// version decided on is the one they read.
+    /// </summary>
+    private static void ReadsCurrent(DocumentRow d, Guid visible, Guid reviewed, string message)
+    {
+        if (visible != d.CurrentVersionId) throw ApiException.Forbidden(message);
+        SameVersion(d, reviewed);
+    }
 
     /// <summary>Inside the locked transaction: the version acted on is still the current one.</summary>
     private static void SameVersion(DocumentRow d, Guid reviewed)

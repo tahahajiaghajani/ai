@@ -21,8 +21,10 @@ namespace Raval.Modules.Documents;
 /// <item>Documents under unique permissions (own securable or a folder's): the ACL roots where the person holds the
 /// right (<c>AccessService.AclIdsWith</c>); where the granting assignments carry row filters (copied there when
 /// inheritance was broken, or given on the folder), the filters apply as they do under the library's ACL.</item>
-/// <item>Content approval: readers see the last published version; people who can edit or approve (and the author of
-/// the current version) see the current draft or pending version.</item>
+/// <item>Content approval: readers see the last published version; people who may edit or approve the document — with a
+/// row filter on that right, where it admits the document itself (<see cref="DocAccess.Field"/>), as when they act on
+/// it — and the author of the current version see the current draft or pending version, so a person publishes or
+/// approves only a version they read (docs/spec/ACCESS.md).</item>
 /// <item>Filters, sorts and the row filters of read rights read the version the person sees (<see cref="DocAccess.ReadField"/>):
 /// a reader of the published version finds nothing by the status, size or time of a newer draft. Rights that change the
 /// document (edit, delete, approve) decide on the document itself (<see cref="DocAccess.OnVersionRead"/>).</item>
@@ -34,11 +36,18 @@ public sealed class ReadScope
     public required bool Bypass { get; init; }
     public Guid[] AllLibs { get; init; } = [];
     public List<(Guid Lib, string Sql)> Filtered { get; init; } = [];
+    /// <summary>Libraries where the person sees every current draft or pending version (an unfiltered edit or approve right).</summary>
     public Guid[] DraftLibs { get; init; } = [];
+    /// <summary>Libraries where the person sees the drafts their row-filtered edit or approve rights admit: (library, SQL
+    /// over the document itself).</summary>
+    public List<(Guid Lib, string Sql)> FilteredDrafts { get; init; } = [];
     public Guid[] Acls { get; init; } = [];
     /// <summary>Unique ACLs read only through row filters: (ACL root, SQL over the document).</summary>
     public List<(Guid Acl, string Sql)> FilteredAcls { get; init; } = [];
     public Guid[] DraftAcls { get; init; } = [];
+    /// <summary>Unique ACLs whose drafts the person sees through row-filtered edit or approve rights: (ACL root, SQL over
+    /// the document itself).</summary>
+    public List<(Guid Acl, string Sql)> FilteredDraftAcls { get; init; } = [];
     /// <summary>Answers only: libraries whose AI switch is on (null = no restriction).</summary>
     public Guid[]? AiLibs { get; init; }
     public DynamicParameters FilterArgs { get; init; } = new();
@@ -48,10 +57,20 @@ public sealed class ReadScope
     private const string SameAcl = "(ds.id is null or ds.acl_id = ls.acl_id)";
     private const string OwnAcl = "(ds.id is not null and ds.acl_id <> ls.acl_id)";
 
-    /// <summary>The draft-visibility condition (true → the person sees the current version).</summary>
-    public string DraftSql =>
-        $"(@rs_bypass or ({SameAcl} and l.id = any(@rs_dlibs)) or ({OwnAcl} and ds.acl_id = any(@rs_dacls))" +
-        " or exists (select 1 from docs.document_versions cv where cv.id = d.current_version_id and cv.created_by = @rs_uid))";
+    /// <summary>The draft-visibility condition (true → the person sees the current version): bypass, an edit or approve
+    /// right on the document itself (row filters over its own columns), or the author of the current version.</summary>
+    public string DraftSql
+    {
+        get
+        {
+            var lib = new StringBuilder("l.id = any(@rs_dlibs)");
+            foreach (var (_, sql) in FilteredDrafts) lib.Append(" or ").Append(sql);
+            var own = new StringBuilder("ds.acl_id = any(@rs_dacls)");
+            foreach (var (_, sql) in FilteredDraftAcls) own.Append(" or ").Append(sql);
+            return $"(@rs_bypass or ({SameAcl} and ({lib})) or ({OwnAcl} and ({own}))" +
+                " or exists (select 1 from docs.document_versions cv where cv.id = d.current_version_id and cv.created_by = @rs_uid))";
+        }
+    }
 
     /// <summary>Joins after "from docs.documents d".</summary>
     public string Joins =>
@@ -136,8 +155,22 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         var all = new List<Guid>();
         var drafts = new List<Guid>();
         var filtered = new List<(Guid, string)>();
+        var filteredDrafts = new List<(Guid, string)>();
         var args = new DynamicParameters();
         var i = 0;
+        // the drafts and pending versions a person may change or approve, and so reads, where the edit or approve right
+        // carries row filters: the filters read the document itself (Field), as when the person acts on it (Allows)
+        async Task<string?> ChangeFilters(RowAccess edit, RowAccess approve, LibrarySettings s)
+        {
+            var parts = new List<string>();
+            foreach (var rows in new[] { edit, approve })
+            {
+                if (!rows.Allowed) continue;
+                var ctx = (rows.Principals ?? await access.Principals(uid, ct)).Context(who.Ip);
+                foreach (var f in rows.Filters) parts.Add(new ConditionSql(name => Field(name, s), ctx, args, $"rd{i++}_").Compile(f));
+            }
+            return parts.Count == 0 ? null : string.Join(" or ", parts);
+        }
         foreach (var lib in libraries)
         {
             if (forAi && !lib.Parsed.AiEnabled) continue;
@@ -160,8 +193,15 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
                     filtered.Add((lib.Id, $"(l.id = @{libParam} and ({string.Join(" or ", parts)}))"));
                 }
             }
-            if ((await access.Rows(who, lib.SecurableId, Perm.EditItems, ct)).All || (await access.Rows(who, lib.SecurableId, Perm.ApproveItems, ct)).All)
-                drafts.Add(lib.Id);
+            var edit = await access.Rows(who, lib.SecurableId, Perm.EditItems, ct);
+            var approve = await access.Rows(who, lib.SecurableId, Perm.ApproveItems, ct);
+            if (edit.All || approve.All) drafts.Add(lib.Id);
+            else if (await ChangeFilters(edit, approve, lib.Parsed) is { } changes)
+            {
+                var libParam = $"rl{i++}";
+                args.Add(libParam, lib.Id);
+                filteredDrafts.Add((lib.Id, $"(l.id = @{libParam} and ({changes}))"));
+            }
         }
         var acls = await access.AclIdsWith(who, forAi ? Perm.ViewItems | Perm.UseAi : Perm.ViewItems, ct);
         var draftAcls = await access.AclIdsWith(who, Perm.EditItems, ct);
@@ -169,6 +209,7 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         // AclIdsWith does not look at row filters: unique ACLs where an assignment carries one (breaking inheritance
         // copies them, folders offer them) are decided like the library's ACL, so a filtered grant never reads every item
         var filteredAcls = new List<(Guid, string)>();
+        var filteredDraftAcls = new List<(Guid, string)>();
         var withFilters = await AclsWithRowFilters([.. acls.Union(draftAcls)], ct);
         if (withFilters.Count > 0)
         {
@@ -177,16 +218,29 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
             if (missing.Count > 0) foreach (var l in await Libraries(ids: missing, ct: ct)) known[l.Id] = l;
             foreach (var (acl, libId) in withFilters)
             {
-                // drafts only with the unfiltered right, as for libraries
-                if (draftAcls.Contains(acl) && !(await access.Rows(who, acl, Perm.EditItems, ct)).All && !(await access.Rows(who, acl, Perm.ApproveItems, ct)).All)
-                    draftAcls.Remove(acl);
+                var librarySettings = libId is { } li && known.TryGetValue(li, out var lr) ? lr.Parsed : new LibrarySettings();
+                // every draft with the unfiltered right; with a filtered one those its filters admit, as for libraries
+                if (draftAcls.Contains(acl))
+                {
+                    var edit = await access.Rows(who, acl, Perm.EditItems, ct);
+                    var approve = await access.Rows(who, acl, Perm.ApproveItems, ct);
+                    if (!edit.All && !approve.All)
+                    {
+                        draftAcls.Remove(acl);
+                        if (await ChangeFilters(edit, approve, librarySettings) is { } changes)
+                        {
+                            var draftParam = $"rc{i++}";
+                            args.Add(draftParam, acl);
+                            filteredDraftAcls.Add((acl, $"(ds.acl_id = @{draftParam} and ({changes}))"));
+                        }
+                    }
+                }
                 if (!acls.Contains(acl)) continue;
                 var rows = await access.Rows(who, acl, Perm.ViewItems, ct);
                 if (forAi && rows.Allowed && !await access.Has(who, acl, Perm.UseAi, ct)) rows = RowAccess.None;
                 if (rows.All) continue;
                 acls.Remove(acl);
                 if (!rows.Allowed) continue;
-                var librarySettings = libId is { } li && known.TryGetValue(li, out var lr) ? lr.Parsed : new LibrarySettings();
                 var ctx = (rows.Principals ?? await access.Principals(uid, ct)).Context(who.Ip);
                 var parts = new List<string>();
                 foreach (var f in rows.Filters)
@@ -201,8 +255,9 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         }
         return new ReadScope
         {
-            UserId = uid, Bypass = false, AllLibs = [.. all], Filtered = filtered, DraftLibs = [.. drafts],
-            Acls = [.. acls], FilteredAcls = filteredAcls, DraftAcls = [.. draftAcls], AiLibs = aiLibs, FilterArgs = args,
+            UserId = uid, Bypass = false, AllLibs = [.. all], Filtered = filtered, DraftLibs = [.. drafts], FilteredDrafts = filteredDrafts,
+            Acls = [.. acls], FilteredAcls = filteredAcls, DraftAcls = [.. draftAcls], FilteredDraftAcls = filteredDraftAcls,
+            AiLibs = aiLibs, FilterArgs = args,
         };
     }
 
