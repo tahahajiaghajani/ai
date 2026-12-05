@@ -735,10 +735,11 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
         if (format == "csv")
         {
+            // CRLF line ends (RFC 4180) on every system, not the OS's NewLine: the file the Windows service writes is the one tests read
             var sb = new StringBuilder();
-            static string Esc(string? s) => s is null ? "" : s.Contains(',') || s.Contains('"') || s.Contains('\n') ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
-            sb.AppendLine(string.Join(',', headers.Select(Esc)));
-            foreach (var row in Data()) sb.AppendLine(string.Join(',', row.Select(Esc)));
+            static string Esc(string? s) => s is null ? "" : s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
+            sb.Append(string.Join(',', headers.Select(Esc))).Append("\r\n");
+            foreach (var row in Data()) sb.Append(string.Join(',', row.Select(Esc))).Append("\r\n");
             return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"users-{stamp}.csv");
         }
         using var wb = new XLWorkbook();

@@ -153,10 +153,11 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
         var stamp = Jalali.Format(DateTime.UtcNow).Replace("/", "");
         if (format == "csv")
         {
+            // CRLF line ends (RFC 4180) on every system, not the OS's NewLine
             var sb = new StringBuilder();
-            static string Esc(string? s) => s is null ? "" : s.Contains(',') || s.Contains('"') || s.Contains('\n') ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
-            sb.AppendLine(string.Join(',', headers));
-            foreach (var r in Data()) sb.AppendLine(string.Join(',', r.Select(Esc)));
+            static string Esc(string? s) => s is null ? "" : s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
+            sb.Append(string.Join(',', headers)).Append("\r\n");
+            foreach (var r in Data()) sb.Append(string.Join(',', r.Select(Esc))).Append("\r\n");
             return ([.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())], "text/csv; charset=utf-8", $"audit-{stamp}.csv", rows.Count);
         }
         using var wb = new XLWorkbook();

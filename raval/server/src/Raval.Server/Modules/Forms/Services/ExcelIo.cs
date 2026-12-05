@@ -92,9 +92,10 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         string type;
         if (format == "csv")
         {
+            // CRLF line ends (RFC 4180) on every system, not the OS's NewLine
             var sb = new StringBuilder();
-            sb.AppendLine(string.Join(",", columns.Select(c => Csv(Header(c)))));
-            for (var r = 0; r < items.Count; r++) sb.AppendLine(string.Join(",", columns.Select(c => CsvCell(Cell(r, c)))));
+            sb.Append(string.Join(",", columns.Select(c => Csv(Header(c))))).Append("\r\n");
+            for (var r = 0; r < items.Count; r++) sb.Append(string.Join(",", columns.Select(c => CsvCell(Cell(r, c))))).Append("\r\n");
             bytes = [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())];
             name = form.Key + ".csv";
             type = "text/csv; charset=utf-8";

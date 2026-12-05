@@ -289,6 +289,9 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.True(found["total"]!.GetValue<int>() >= 1);
         var csv = await admin.GetStringAsync("/api/admin/audit/export?format=csv&action=test.");
         Assert.Contains("test.tamper", csv);
+        // RFC 4180 line ends whichever system the server runs on
+        Assert.EndsWith("\r\n", csv);
+        Assert.DoesNotMatch("(?<!\r)\n", csv);
     }
 
     [DbFact]
