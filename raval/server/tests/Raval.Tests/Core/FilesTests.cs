@@ -128,3 +128,17 @@ public class FilesTests(TestApp app) : IClassFixture<TestApp>
         return check();
     }
 }
+
+public class BlobNameTests
+{
+    [Theory]
+    [InlineData(@"C:\Users\clerk\Desktop\گزارش.pdf", "گزارش.pdf")]
+    [InlineData("../../etc/passwd", "passwd")]
+    [InlineData("a:b?.pdf", "a_b_.pdf")] // Windows' Path.GetFileName dropped "a:", Linux kept ':' and '?'
+    [InlineData("نامه «فوری»|نسخه*2 <نهایی>.docx", "نامه «فوری»_نسخه_2 _نهایی_.docx")]
+    [InlineData("tab\tname\".txt", "tab_name_.txt")]
+    [InlineData("", "file")]
+    [InlineData("folder/", "file")]
+    public void Stored_names_are_the_same_on_every_system(string uploaded, string stored) =>
+        Assert.Equal(stored, Raval.Core.Storage.BlobStore.SafeName(uploaded));
+}
