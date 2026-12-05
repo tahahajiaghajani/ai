@@ -1,0 +1,270 @@
+using Raval.Core.Expressions;
+using Raval.Modules.Bpm.Model;
+
+namespace Raval.Tests.Bpm;
+
+public class ModelTests
+{
+    private static readonly ExpressionEngine Expr = new();
+
+    private sealed class Refs : IReferenceChecker
+    {
+        public bool FormsAvailable => true;
+        public Task<IReadOnlyCollection<string>?> FormFields(string key, int? version, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyCollection<string>?>(key == "loan" ? ["amount", "nationalCode"] : null);
+        public Task<bool> DecisionExists(string key, CancellationToken ct) => Task.FromResult(key == "authority");
+        public Task<int[]?> ProcessVersions(string key, CancellationToken ct) => Task.FromResult<int[]?>(key == "child" ? [1, 2] : null);
+    }
+
+    private static readonly Guid U = Guid.NewGuid();
+
+    [Fact]
+    public void ParsesEventsGatewaysMultiInstanceBoundariesAndConfig()
+    {
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = "loan" } })}}
+            {{B.User("review", new { assignment = B.ToUser(U), approval = true, due = new { duration = "P2D" } }, "بررسی", B.Mi(false, null, "nrOfCompletedInstances >= 2"))}}
+            {{B.BoundaryTimer("late", "review", "P3D", interrupting: false)}}
+            {{B.Xor("gw", "f_gw_end")}}
+            {{B.Sub("sub", B.Start("s2") + B.Task("inner") + B.End("e2") + B.Flows("s2", "inner", "e2"))}}
+            {{B.End("end")}}
+            {{B.End("lateEnd")}}
+            {{B.Flows("start", "review", "gw")}}
+            {{B.Flow("gw", "sub", "amount > 1000")}}
+            {{B.Flow("gw", "end")}}
+            {{B.Flows("sub", "end")}}
+            {{B.Flow("late", "lateEnd")}}
+            """, config: new { numbering = new { prefix = "LN" } });
+        var r = BpmnParser.Parse(xml);
+        Assert.True(r.Ok, string.Join(" | ", r.Issues.Select(i => i.Message)));
+        var m = r.Model!;
+        Assert.Equal("LN", m.Config["numbering"]!["prefix"]!.GetValue<string>());
+        var review = m.Node("review");
+        Assert.Equal("بررسی", review.Name);
+        Assert.NotNull(review.MultiInstance);
+        Assert.False(review.MultiInstance!.Sequential);
+        Assert.Equal("nrOfCompletedInstances >= 2", review.MultiInstance.CompletionCondition);
+        Assert.Contains("late", review.Boundaries);
+        Assert.False(m.Node("late").CancelActivity);
+        Assert.Equal("P3D", m.Node("late").Event!.Timer!.Value);
+        Assert.Equal("f_gw_end", m.Node("gw").DefaultFlow);
+        Assert.Equal("amount > 1000", m.Flow("f_gw_sub").Expression);
+        Assert.Equal("sub", m.Node("inner").Scope);
+        Assert.Single(m.NoneStarts("sub"));
+        Assert.Equal("loan", m.Node("start").Obj("form")!["key"]!.GetValue<string>());
+        // the model survives the JSON round trip of process_versions.model
+        var copy = ProcessModel.FromJson(m.ToJson());
+        Assert.Equal(m.Nodes.Count, copy.Nodes.Count);
+        Assert.Equal("P2D", copy.Node("review").Obj("due")!["duration"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void RefusesDtdsAndNonBpmn()
+    {
+        var xxe = """<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">&e;</bpmn:definitions>""";
+        var r = BpmnParser.Parse(xxe);
+        Assert.Null(r.Model);
+        Assert.Equal("xml", r.Issues[0].Code);
+        Assert.Equal("not_bpmn", BpmnParser.Parse("<a/>").Issues[0].Code);
+        Assert.Equal("empty", BpmnParser.Parse("").Issues[0].Code);
+    }
+
+    [Fact]
+    public async Task LintMessagesArePersianAndPointIntoThePersonsText()
+    {
+        var u = Guid.NewGuid();
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.Xor("gw", "f_gw_b")}}{{B.Script("calc", "vars.total = 1;\nvars.a = ;")}}
+            {{B.User("b", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "gw")}}{{B.Flow("gw", "calc", "amount >", name: "شرط ناقص")}}{{B.Flow("gw", "b", id: "f_gw_b")}}{{B.Flows("calc", "end")}}{{B.Flows("b", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, null);
+        var condition = Assert.Single(r.Issues, i => i.ElementId == "f_gw_calc").Message;
+        var script = Assert.Single(r.Issues, i => i.Code == "script_syntax").Message;
+        foreach (var m in new[] { condition, script })
+        {
+            Assert.Contains("خطای نگارشی", m);
+            Assert.DoesNotContain("<anonymous>", m);
+            Assert.DoesNotContain("Could not prepare", m);
+        }
+        Assert.Contains("ناتمام", condition); // the person typed no ')' — the expression just ends too early
+        Assert.Contains("سطر ۲", script); // the second line of the script, not of a wrapper around it
+        Assert.Contains("«;»", script);
+
+        // XML that cannot be read: Persian, with the place in the file
+        var truncated = BpmnParser.Parse(xml[..(xml.Length / 2)]).Issues.Single();
+        Assert.Equal("xml", truncated.Code);
+        Assert.Contains("سطر", truncated.Message);
+        Assert.DoesNotContain("Unexpected", truncated.Message);
+        var dtd = BpmnParser.Parse("""<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e "x">]><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"/>""").Issues.Single();
+        Assert.Contains("DTD", dtd.Message);
+        Assert.DoesNotContain("XmlReaderSettings", dtd.Message);
+    }
+
+    [Fact]
+    public async Task LintFindsTheUsualMistakes()
+    {
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = "unknownForm" } })}}
+            <bpmn:userTask id="noAssign" name="بی‌انجام‌دهنده"/>
+            {{B.Xor("gw")}}
+            {{B.Service("http", new { connector = new { type = "http", url = "https://esb.bank/api" } })}}
+            {{B.Script("bad", "return {")}}
+            {{B.Rule("rule", new { decisionKey = "nope" })}}
+            {{B.Call("call", "missing")}}
+            {{B.Timer("wait", "Pnonsense")}}
+            {{B.User("approve", new { assignment = new { rule = "initiator" }, approval = true })}}
+            <bpmn:complexGateway id="cx"/>
+            {{B.And("dead")}}
+            {{B.End("end")}}
+            {{B.Flows("start", "noAssign", "gw")}}
+            {{B.Flow("gw", "http", "amount > 10")}}
+            {{B.Flow("gw", "bad")}}
+            {{B.Flows("http", "rule", "call", "wait", "approve", "dead")}}
+            {{B.Flows("bad", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        var codes = r.Issues.Select(i => (i.Code, i.ElementId)).ToList();
+        Assert.False(r.CanPublish);
+        Assert.Contains(("no_assignment", "noAssign"), codes);
+        Assert.Contains(("no_condition", "gw"), codes);
+        Assert.Contains(("no_default", "gw"), codes);
+        Assert.Contains(("no_error_path", "http"), codes);
+        Assert.Contains(("script_syntax", "bad"), codes);
+        Assert.Contains(("unknown_decision", "rule"), codes);
+        Assert.Contains(("unknown_process", "call"), codes);
+        Assert.Contains(("timer", "wait"), codes);
+        Assert.Contains(("maker_checker", "approve"), codes);
+        Assert.Contains(("unsupported", "cx"), codes);
+        Assert.Contains(("dead_end", "dead"), codes);
+        Assert.Contains(("unknown_form", "start"), codes);
+        Assert.Contains(r.Issues, i => i.Code == "no_due" && i.ElementId == "approve" && !i.IsError);
+        Assert.All(r.Issues, i => Assert.False(string.IsNullOrWhiteSpace(i.Message)));
+    }
+
+    [Fact]
+    public async Task ValidModelPublishesAndFieldStatesAreChecked()
+    {
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = "loan" } })}}
+            {{B.User("review", new { assignment = B.ToUser(U), due = new { duration = "P1D" }, form = new { key = "loan" }, fieldStates = new { amount = "readonly", ghost = "hidden" } })}}
+            {{B.End("end")}}
+            {{B.Flows("start", "review", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        Assert.True(r.CanPublish, string.Join(" | ", r.Issues.Select(i => i.Message)));
+        Assert.Contains(r.Issues, i => i.Code == "unknown_field" && i.Message.Contains("ghost"));
+    }
+
+    [Fact]
+    public async Task EventGatewayTargetsAndSubprocessStartsAreChecked()
+    {
+        var xml = B.Doc($$"""
+            {{B.Start("start")}}
+            {{B.EventGw("eg")}}
+            {{B.User("notAnEvent", new { assignment = B.ToUser(U) })}}
+            {{B.Timer("t", "PT1H")}}
+            <bpmn:subProcess id="sub"><bpmn:task id="lonely"/></bpmn:subProcess>
+            <bpmn:subProcess id="evsub" triggeredByEvent="true"><bpmn:startEvent id="es"/></bpmn:subProcess>
+            {{B.End("end")}}
+            {{B.Flows("start", "eg")}}
+            {{B.Flow("eg", "notAnEvent")}}
+            {{B.Flow("eg", "t")}}
+            {{B.Flows("notAnEvent", "sub", "end")}}
+            {{B.Flows("t", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, null);
+        Assert.Contains(r.Issues, i => i.Code == "event_gateway_target" && i.ElementId == "eg");
+        Assert.Contains(r.Issues, i => i.Code == "subprocess_start" && i.ElementId == "sub");
+        Assert.Contains(r.Issues, i => i.Code == "event_subprocess" && i.ElementId == "evsub");
+    }
+
+    [Fact]
+    public async Task GeneratedApprovalChainIsValidBpmnWithDiagram()
+    {
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            Key = "leave",
+            Steps =
+            [
+                new ApprovalStep { Name = "تأیید مدیر", Assignment = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject(), Due = "P1D" },
+                new ApprovalStep { Name = "تأیید منابع انسانی", Assignment = System.Text.Json.Nodes.JsonNode.Parse($$"""{"rule":"user","principals":[{"type":"user","id":"{{U}}"}]}""")!.AsObject(),
+                    Condition = "days > 3", OnReject = "initiator", Due = "P2D" },
+            ],
+        });
+        var xml = BpmnWriter.Write(model);
+        Assert.Contains("bpmndi:BPMNShape", xml);
+        Assert.Contains("bpmndi:BPMNEdge", xml);
+        var r = await Linter.Run(xml, Expr, null);
+        Assert.True(r.CanPublish, string.Join(" | ", r.Issues.Select(i => i.Message)));
+        Assert.Equal(2, r.Model!.Nodes.Values.Count(n => n.Type == NodeTypes.UserTask && n.Bool("approval")));
+        Assert.Contains(r.Model.Nodes.Values, n => n.Type == NodeTypes.ExclusiveGateway && n.Name == "نیاز به این مرحله؟");
+    }
+
+    [Fact]
+    public void ApprovalStepsOfTheSimpleDesignerAreReadOnlyUnlessSaidOtherwise()
+    {
+        // the simple designer shows «فقط خواندنی» as a step's default and does not always send it
+        var form = System.Text.Json.Nodes.JsonNode.Parse("""{"key":"leave_request"}""")!.AsObject();
+        var manager = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject();
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            StartForm = (System.Text.Json.Nodes.JsonObject)form.DeepClone(),
+            Steps =
+            [
+                new ApprovalStep { Name = "تأیید مدیر مستقیم", Assignment = manager, Due = "P1D", Form = (System.Text.Json.Nodes.JsonObject)form.DeepClone() },
+                new ApprovalStep { Name = "تکمیل کارگزینی", Assignment = (System.Text.Json.Nodes.JsonObject)manager.DeepClone(), Form = (System.Text.Json.Nodes.JsonObject)form.DeepClone(), DefaultFieldState = "editable" },
+            ],
+        });
+        Assert.Equal("readonly", model.Nodes.Single(n => n.Id == "Activity_Step1").Config!["defaultFieldState"]!.GetValue<string>());
+        Assert.Equal("editable", model.Nodes.Single(n => n.Id == "Activity_Step2").Config!["defaultFieldState"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void FlowLabelsOfTheAutoLayoutSitOnTheirOwnFlow()
+    {
+        var model = BpmnWriter.ApprovalChain(new ApprovalChainInput
+        {
+            Name = "درخواست مرخصی",
+            Steps = [new ApprovalStep { Name = "تأیید مدیر مستقیم", Assignment = System.Text.Json.Nodes.JsonNode.Parse("""{"rule":"initiatorManager"}""")!.AsObject() }],
+        });
+        var doc = System.Xml.Linq.XDocument.Parse(BpmnWriter.Write(model));
+        (double X, double Y) Label(string flowName)
+        {
+            var id = doc.Descendants(BpmnParser.Bpmn + "sequenceFlow").Single(f => (string?)f.Attribute("name") == flowName).Attribute("id")!.Value;
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNEdge").Single(e => (string?)e.Attribute("bpmnElement") == id)
+                .Element(BpmnParser.BpmnDi + "BPMNLabel")!.Element(BpmnParser.Dc + "Bounds")!;
+            return (double.Parse(b.Attribute("x")!.Value), double.Parse(b.Attribute("y")!.Value));
+        }
+        double Row(string nodeId)
+        {
+            var b = doc.Descendants(BpmnParser.BpmnDi + "BPMNShape").Single(s => (string?)s.Attribute("bpmnElement") == nodeId).Element(BpmnParser.Dc + "Bounds")!;
+            return double.Parse(b.Attribute("y")!.Value) + double.Parse(b.Attribute("height")!.Value) / 2;
+        }
+        var approve = Label("تأیید");
+        var reject = Label("رد");
+        var gatewayRow = Row("Gateway_Outcome1");
+        var rejectedRow = Row("EndEvent_Rejected");
+        Assert.True(rejectedRow > gatewayRow);
+        // the reject label sits on the part of its flow that goes down to «رد شد», not on the approve row
+        Assert.InRange(reject.Y, gatewayRow + 1, rejectedRow - 1);
+        Assert.True(Math.Abs(approve.Y - reject.Y) > 20 || Math.Abs(approve.X - reject.X) > 90, $"labels overlap: {approve} {reject}");
+    }
+
+    [Fact]
+    public void NormalizeRepairsAiOutput()
+    {
+        var m = BpmnWriter.Normalize(new SimpleModel
+        {
+            Name = "x",
+            Nodes = [new SimpleNode { Id = "بررسی", Type = "task", Name = "بررسی" }, new SimpleNode { Id = "a", Type = "weird", Name = "دوم" }],
+            Flows = [new SimpleFlow { From = "بررسی", To = "a" }, new SimpleFlow { From = "a", To = "ghost" }],
+        });
+        Assert.Single(m.Nodes, n => n.Type == "start");
+        Assert.Contains(m.Nodes, n => n.Type == "end");
+        Assert.All(m.Nodes, n => Assert.Matches("^[A-Za-z_][A-Za-z0-9_-]*$", n.Id));
+        Assert.DoesNotContain(m.Flows, f => f.To == "ghost");
+    }
+}

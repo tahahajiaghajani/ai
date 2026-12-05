@@ -1,0 +1,259 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Conditions;
+using Raval.Core.Data;
+using Raval.Core.Http;
+
+namespace Raval.Core.Access;
+
+public sealed record AssignmentInput(
+    string PrincipalType,
+    Guid? PrincipalId,
+    Guid PermissionLevelId,
+    string Effect = "allow",
+    Guid? ScopeUnitId = null,
+    bool IncludeDescendants = false,
+    JsonNode? Condition = null,
+    JsonNode? RowFilter = null,
+    DateTime? ValidFrom = null,
+    DateTime? ValidTo = null,
+    string? Reason = null,
+    bool BreakInheritance = true);
+
+public sealed record PrincipalRef(string Type, Guid? Id, string Name, string? Detail);
+
+public sealed record AssignmentView(
+    Guid Id, PrincipalRef Principal, Guid LevelId, string LevelCode, string LevelName, string Effect, Guid? ScopeUnitId, string? ScopeUnitName,
+    bool IncludeDescendants, JsonNode? Condition, JsonNode? RowFilter, DateTime? ValidFrom, DateTime? ValidTo,
+    Guid? GrantedBy, string? GrantedByName, DateTime GrantedAt, string? Reason);
+
+/// <summary>Creates securables and manages their ACLs (inheritance, assignments). Every change is audited.</summary>
+public sealed class Securables(Db db, AccessService access, AuditService audit)
+{
+    /// <summary>Creates a securable inheriting from <paramref name="parentId"/> (default: the system root).</summary>
+    public async Task<Guid> Create(NpgsqlTransaction tx, string type, Guid? parentId, string? title, Guid? ownerId, Guid? workspaceId, Guid? id = null, CancellationToken ct = default)
+    {
+        var parent = parentId ?? WellKnown.SystemSecurable;
+        var c = tx.Connection!;
+        var aclId = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select acl_id from iam.securables where id = @parent", new { parent }, ct))
+            ?? throw new InvalidOperationException($"parent securable {parent} not found");
+        var newId = id ?? Guid.CreateVersion7();
+        await c.ExecuteAsync(tx.Cmd("""
+            insert into iam.securables (id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title)
+            values (@newId, @type, @parent, @aclId, true, @workspaceId, @ownerId, @title)
+            """, new { newId, type, parent, aclId, workspaceId, ownerId, title }, ct));
+        return newId;
+    }
+
+    public async Task Rename(NpgsqlTransaction tx, Guid id, string title, CancellationToken ct = default)
+    {
+        await tx.Connection!.ExecuteAsync(tx.Cmd("update iam.securables set title = @title where id = @id", new { id, title }, ct));
+        access.InvalidateSecurables();
+    }
+
+    /// <summary>Gives the securable its own ACL. With <paramref name="copy"/> the inherited assignments are copied (SharePoint's default).</summary>
+    public async Task BreakInheritance(UserContext who, Guid id, bool copy, CancellationToken ct = default)
+    {
+        await access.Demand(who, id, Perm.ManagePermissions, ct);
+        await db.Tx(async (c, tx) => await BreakInTx(who, tx, id, copy, ct), ct);
+        access.InvalidateSecurables();
+    }
+
+    private async Task BreakInTx(UserContext who, NpgsqlTransaction tx, Guid id, bool copy, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @id for update", new { id }, ct))
+            ?? throw ApiException.NotFound();
+        if (!s.Inherits) return;
+        if (copy)
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, scope_unit_id, include_descendants,
+                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, granted_at, reason)
+                select gen_random_uuid(), @id, principal_type, principal_id, scope_unit_id, include_descendants,
+                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, granted_at, reason
+                from iam.role_assignments where securable_id = @acl
+                """, new { id, acl = s.AclId }, ct));
+        await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false where id = @id", new { id }, ct));
+        await RepointSubtree(tx, id, id, ct);
+        await audit.Write(who, "permissions.inheritance_broken", s.Type, id.ToString(), new { copy, title = s.Title }, s.WorkspaceId, tx, ct);
+    }
+
+    public async Task RestoreInheritance(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        await access.Demand(who, id, Perm.ManagePermissions, ct);
+        if (id == WellKnown.SystemSecurable) throw ApiException.BadRequest("ریشهٔ سامانه وراثت ندارد.");
+        await db.Tx(async (c, tx) =>
+        {
+            var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @id for update", new { id }, ct))
+                ?? throw ApiException.NotFound();
+            if (s.Inherits) return;
+            var parentAcl = await c.ExecuteScalarAsync<Guid>(tx.Cmd("select acl_id from iam.securables where id = @p", new { p = s.ParentId }, ct));
+            await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where securable_id = @id", new { id }, ct));
+            await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = true where id = @id", new { id }, ct));
+            await RepointSubtree(tx, id, parentAcl, ct);
+            await audit.Write(who, "permissions.inheritance_restored", s.Type, id.ToString(), new { title = s.Title }, s.WorkspaceId, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+    }
+
+    /// <summary>Sets acl_id of the securable and of every descendant that still inherits.</summary>
+    private static Task RepointSubtree(NpgsqlTransaction tx, Guid root, Guid aclId, CancellationToken ct) =>
+        tx.Connection!.ExecuteAsync(tx.Cmd("""
+            with recursive sub(id) as (
+              select @root::uuid
+              union all
+              select s.id from iam.securables s join sub on s.parent_id = sub.id where s.inherits)
+            update iam.securables set acl_id = @aclId where id in (select id from sub)
+            """, new { root, aclId }, ct));
+
+    /// <summary>
+    /// Who may change the ACL of a securable: ManagePermissions on it — on the system root also ManageSecurity
+    /// (the security administrator manages global grants). On the root nobody but a system administrator may grant
+    /// or revoke a level carrying rights they do not hold themselves (no self-escalation to system administrator).
+    /// </summary>
+    public static bool CanManageAcl(Perm mine, Guid securableId) =>
+        mine.Has(Perm.ManagePermissions) || (securableId == WellKnown.SystemSecurable && mine.Has(Perm.ManageSecurity));
+
+    private static void GuardRootLevel(UserContext who, Guid securableId, Perm mine, Perm levelPerms)
+    {
+        if (securableId != WellKnown.SystemSecurable || who.IsSystem || who.User?.IsSystemAdmin == true) return;
+        if ((levelPerms & ~mine) != Perm.None)
+            throw ApiException.Forbidden("سطحی با دسترسی‌هایی بیش از دسترسی خودتان را نمی‌توانید بدهید یا بگیرید.");
+    }
+
+    /// <summary>A date without time ("2027-01-01") is a Tehran calendar day: valid from its start, valid to its end.</summary>
+    public static DateTime? NormalizeValidity(DateTime? value, bool endOfDay)
+    {
+        if (value is not { } v) return null;
+        if (v.Kind != DateTimeKind.Unspecified) return v.ToUniversalTime();
+        if (v.TimeOfDay != TimeSpan.Zero) return Persian.Jalali.FromTehran(v);
+        return endOfDay ? Persian.Jalali.FromTehran(v.Date.AddDays(1)).AddSeconds(-1) : Persian.Jalali.FromTehran(v.Date);
+    }
+
+    /// <summary>Securable types that are items (one record, document, folder or case): what "share" may open up.
+    /// Containers (workspace, form, library, process, report, …) need ManagePermissions.</summary>
+    public static readonly IReadOnlySet<string> ItemTypes = new HashSet<string> { "record", "document", "folder", "instance" };
+
+    public async Task<Guid> AddAssignment(UserContext who, Guid securableId, AssignmentInput input, CancellationToken ct = default)
+    {
+        who.Require();
+        var target = await access.Securable(securableId, ct) ?? throw ApiException.NotFound();
+        var mine = await access.Effective(who, securableId, ct);
+        var level = await db.One<(Guid Id, long Permissions, string Scope, string Code)>(
+            "select id, permissions, scope, code from iam.permission_levels where id = @id", new { id = input.PermissionLevelId }, ct);
+        if (level.Id == Guid.Empty) throw ApiException.BadRequest("سطح دسترسی پیدا نشد.");
+        var levelPerms = (Perm)level.Permissions;
+        if (!CanManageAcl(mine, securableId))
+        {
+            // sharing: only allow, only levels within the person's own rights, only on items
+            if (!mine.Has(Perm.ShareItems) || input.Effect != "allow" || (levelPerms & ~mine) != Perm.None || !ItemTypes.Contains(target.Type))
+                throw ApiException.Forbidden("برای این اشتراک‌گذاری دسترسی کافی ندارید.");
+        }
+        GuardRootLevel(who, securableId, mine, levelPerms);
+        input = input with { ValidFrom = NormalizeValidity(input.ValidFrom, endOfDay: false), ValidTo = NormalizeValidity(input.ValidTo, endOfDay: true) };
+        if (input.ValidFrom is { } vf && input.ValidTo is { } vt && vt <= vf) throw ApiException.BadRequest("پایان اعتبار باید بعد از آغاز آن باشد.");
+        if (input.ValidTo is { } end && end <= DateTime.UtcNow) throw ApiException.BadRequest("پایان اعتبار گذشته است؛ این دسترسی هرگز برقرار نمی‌شد.");
+        if (level.Scope == "global" && securableId != WellKnown.SystemSecurable)
+            throw ApiException.BadRequest("سطح‌های سامانه‌ای فقط روی ریشهٔ سامانه داده می‌شوند.");
+        if (input.Effect is not ("allow" or "deny")) throw ApiException.BadRequest("نوع دسترسی باید «اجازه» یا «منع» باشد.");
+        if (input.PrincipalType != "everyone" && input.PrincipalId is null) throw ApiException.BadRequest("گیرندهٔ دسترسی مشخص نیست.");
+        foreach (var cond in new[] { input.Condition, input.RowFilter })
+            if (Condition.Validate(cond) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
+
+        var id = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId for update", new { securableId }, ct))
+                ?? throw ApiException.NotFound();
+            if (s.Inherits)
+            {
+                if (!input.BreakInheritance) throw ApiException.Conflict("این مورد دسترسی‌ها را از والد به ارث می‌برد؛ ابتدا وراثت را قطع کنید.", "inherits");
+                await BreakInTx(who, tx, securableId, copy: true, ct);
+            }
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, scope_unit_id, include_descendants,
+                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, reason)
+                values (@id, @securableId, @pt, @pid, @scope, @desc, @level, @effect, @cond, @rf, @vf, @vt, @by, @reason)
+                """, new
+            {
+                id, securableId, pt = input.PrincipalType, pid = input.PrincipalId, scope = input.ScopeUnitId, desc = input.IncludeDescendants,
+                level = input.PermissionLevelId, effect = input.Effect, cond = new Jsonb(input.Condition), rf = new Jsonb(input.RowFilter),
+                vf = input.ValidFrom, vt = input.ValidTo, by = who.User!.Id, reason = input.Reason,
+            }, ct));
+            await audit.Write(who, "permissions.granted", s.Type, securableId.ToString(),
+                new { assignment = id, input.PrincipalType, input.PrincipalId, level = level.Code, input.Effect, input.ValidTo, input.Reason, title = s.Title }, s.WorkspaceId, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+        return id;
+    }
+
+    public async Task RemoveAssignment(UserContext who, Guid securableId, Guid assignmentId, CancellationToken ct = default)
+    {
+        who.Require();
+        var mine = await access.Effective(who, securableId, ct);
+        if (!CanManageAcl(mine, securableId)) throw ApiException.Forbidden();
+        var levelPerms = (Perm)await db.Scalar<long>("""
+            select pl.permissions from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+            where ra.id = @assignmentId and ra.securable_id = @securableId
+            """, new { assignmentId, securableId }, ct);
+        GuardRootLevel(who, securableId, mine, levelPerms);
+        await db.Tx(async (c, tx) =>
+        {
+            var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId", new { securableId }, ct))
+                ?? throw ApiException.NotFound();
+            var n = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where id = @assignmentId and securable_id = @securableId", new { assignmentId, securableId }, ct));
+            if (n == 0) throw ApiException.NotFound();
+            await audit.Write(who, "permissions.revoked", s.Type, securableId.ToString(), new { assignment = assignmentId, title = s.Title }, s.WorkspaceId, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+    }
+
+    public async Task<List<AssignmentView>> List(Guid aclId, CancellationToken ct = default) =>
+        (await db.Query<AssignmentViewRow>("""
+            select ra.id, ra.principal_type, ra.principal_id, ra.permission_level_id as level_id, pl.code as level_code, pl.name as level_name,
+                   ra.effect, ra.scope_unit_id, su.name as scope_unit_name, ra.include_descendants, ra.condition, ra.row_filter,
+                   ra.valid_from, ra.valid_to, ra.granted_by, gb.display_name as granted_by_name, ra.granted_at, ra.reason,
+                   coalesce(u.display_name, g.name, ou.name, r.name, 'همه') as principal_name,
+                   coalesce(u.username::text, g.kind, ou.kind, r.code) as principal_detail
+            from iam.role_assignments ra
+            join iam.permission_levels pl on pl.id = ra.permission_level_id
+            left join iam.users u on ra.principal_type = 'user' and u.id = ra.principal_id
+            left join iam.groups g on ra.principal_type = 'group' and g.id = ra.principal_id
+            left join iam.org_units ou on ra.principal_type = 'org_unit' and ou.id = ra.principal_id
+            left join iam.roles r on ra.principal_type = 'role' and r.id = ra.principal_id
+            left join iam.org_units su on su.id = ra.scope_unit_id
+            left join iam.users gb on gb.id = ra.granted_by
+            where ra.securable_id = @aclId
+            order by ra.effect desc, pl.sort, principal_name
+            """, new { aclId }, ct))
+        .Select(r => new AssignmentView(r.Id, new PrincipalRef(r.PrincipalType, r.PrincipalId, r.PrincipalName, r.PrincipalDetail),
+            r.LevelId, r.LevelCode, r.LevelName, r.Effect, r.ScopeUnitId, r.ScopeUnitName, r.IncludeDescendants, r.Condition, r.RowFilter,
+            r.ValidFrom, r.ValidTo, r.GrantedBy, r.GrantedByName, r.GrantedAt, r.Reason)).ToList();
+
+    private sealed class AssignmentViewRow
+    {
+        public Guid Id { get; set; }
+        public string PrincipalType { get; set; } = "";
+        public Guid? PrincipalId { get; set; }
+        public string PrincipalName { get; set; } = "";
+        public string? PrincipalDetail { get; set; }
+        public Guid LevelId { get; set; }
+        public string LevelCode { get; set; } = "";
+        public string LevelName { get; set; } = "";
+        public string Effect { get; set; } = "";
+        public Guid? ScopeUnitId { get; set; }
+        public string? ScopeUnitName { get; set; }
+        public bool IncludeDescendants { get; set; }
+        public JsonNode? Condition { get; set; }
+        public JsonNode? RowFilter { get; set; }
+        public DateTime? ValidFrom { get; set; }
+        public DateTime? ValidTo { get; set; }
+        public Guid? GrantedBy { get; set; }
+        public string? GrantedByName { get; set; }
+        public DateTime GrantedAt { get; set; }
+        public string? Reason { get; set; }
+    }
+}

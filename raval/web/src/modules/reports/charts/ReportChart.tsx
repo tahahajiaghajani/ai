@@ -1,0 +1,206 @@
+import { forwardRef, useMemo } from "react";
+import ReactECharts from "echarts-for-react";
+import { Empty, Table, Typography } from "antd";
+import type { QueryResult, ResultColumn, Row } from "../api";
+import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
+import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, SURFACE, TEXT2, type ChartSettings } from "./options";
+
+/**
+ * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart. The ref is the ECharts component
+ * (PNG export through getEchartsInstance().getDataURL()).
+ */
+export const ReportChart = forwardRef<ReactECharts, {
+  result: QueryResult;
+  type: string;
+  settings?: ChartSettings;
+  height?: number;
+}>(function ReportChart({ result, type, settings, height = 340 }, ref) {
+  const option = useMemo(() => (type === "kpi" || type === "table" || type === "pivot" ? null : buildOption(result, type, settings)), [result, type, settings]);
+  if (type === "kpi") return <KpiTiles result={result} />;
+  if (type === "table") return <ResultTable result={result} />;
+  if (type === "pivot") return <PivotTable result={result} />;
+  if (!result.rows.length) return <Empty description="داده‌ای برای نمایش نیست" />;
+  if (!option) return <Empty description="این نمودار برای این داده مناسب نیست؛ نوع دیگری را انتخاب کنید." />;
+  return (
+    <ReactECharts
+      ref={ref}
+      option={option}
+      notMerge
+      lazyUpdate
+      style={{ height: type === "calendar" ? CALENDAR_HEIGHT : height, width: "100%" }}
+      opts={{ renderer: "canvas" }}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------------------------- KPI tiles
+/** Stat tiles: label, compact value, change against the named previous period, and a sparkline when time is a dimension. */
+export function KpiTiles({ result, accent }: { result: QueryResult; accent?: string }) {
+  const ms = measuresOf(result.columns);
+  const ds = dimsOf(result.columns);
+  const timeDim = ds.find((d) => d.bucket && ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"].includes(d.bucket));
+  const values: Row | undefined = result.totals ?? (ds.length === 0 ? result.rows[0] : undefined);
+  if (!ms.length) return <Empty description="سنجه‌ای نیست" />;
+  return (
+    <div className="rpt-kpis">
+      {ms.slice(0, 4).map((m, i) => {
+        const v = values?.[m.key];
+        const change = num(values?.[m.key + "Change"]);
+        return (
+          <div className="rpt-kpi" key={m.key} style={accent ? { borderTopColor: accent } : undefined}>
+            <div className="rpt-kpi-label">{m.label}</div>
+            <div className="rpt-kpi-value" title={fmt(v, m.format, m.unit)}>{m.format === "date" ? fmt(v, "date") : fmtCompact(v, m.format)}</div>
+            {change !== null && result.comparePeriod && (
+              <div className="rpt-kpi-delta">
+                {fmtChange(change)} <span className="muted">نسبت به {result.comparePeriod.label}</span>
+              </div>
+            )}
+            {result.period && !change && <div className="rpt-kpi-delta muted">{result.period.label}</div>}
+            {timeDim && i === 0 && result.rows.length > 1 && <Sparkline result={result} column={m} timeKey={timeDim.key} />}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Sparkline({ result, column, timeKey }: { result: QueryResult; column: ResultColumn; timeKey: string }) {
+  const points = useMemo(() => {
+    const by = new Map<string, number>();
+    for (const r of result.rows) by.set(String(r[timeKey]), (by.get(String(r[timeKey])) ?? 0) + (num(r[column.key]) ?? 0));
+    return [...by.entries()];
+  }, [result, column, timeKey]);
+  const option = {
+    grid: { left: 2, right: 2, top: 4, bottom: 2 },
+    xAxis: { type: "category", show: false, inverse: true, data: points.map((p) => p[0]) },
+    yAxis: { type: "value", show: false, scale: true },
+    tooltip: { show: false },
+    series: [{
+      type: "line",
+      data: points.map((p, i) => (i === points.length - 1 ? { value: p[1], symbol: "circle", symbolSize: 8, itemStyle: { color: SERIES[0], borderColor: SURFACE, borderWidth: 2 } } : p[1])),
+      showSymbol: false,
+      lineStyle: { width: 2, color: MUTED },
+      areaStyle: { opacity: 0.08, color: MUTED },
+    }],
+  };
+  return <ReactECharts option={option} style={{ height: 44, width: "100%" }} opts={{ renderer: "svg" }} />;
+}
+
+// ---------------------------------------------------------------------------------------------- table
+/** Rows with Persian labels and formatted numbers, the previous period next to each measure, and a grand-total row. */
+export function ResultTable({ result, pageSize = 20, size = "small" }: { result: QueryResult; pageSize?: number; size?: "small" | "middle" }) {
+  const ds = dimsOf(result.columns);
+  const ms = measuresOf(result.columns);
+  const compare = !!result.comparePeriod;
+  const columns: any[] = [
+    ...ds.map((d) => ({
+      key: d.key,
+      title: d.label,
+      dataIndex: d.key,
+      render: (_: any, row: Row) => (row.isOther ? <Typography.Text type="secondary">{cellLabel(row, d.key)}</Typography.Text> : cellLabel(row, d.key)),
+      sorter: (a: Row, b: Row) => cellLabel(a, d.key).localeCompare(cellLabel(b, d.key), "fa"),
+    })),
+    ...ms.flatMap((m) => [
+      {
+        key: m.key,
+        title: m.label,
+        dataIndex: m.key,
+        align: "left" as const,
+        className: "num",
+        render: (v: any) => fmt(v, m.format, m.unit),
+        sorter: (a: Row, b: Row) => (num(a[m.key]) ?? -Infinity) - (num(b[m.key]) ?? -Infinity),
+      },
+      ...(compare
+        ? [
+            { key: m.key + "Prev", title: `${m.label} (${result.comparePeriod!.label})`, dataIndex: m.key + "Prev", align: "left" as const, className: "num", render: (v: any) => fmt(v, m.format, m.unit) },
+            { key: m.key + "Change", title: "تغییر", dataIndex: m.key + "Change", align: "left" as const, className: "num", render: (v: any) => fmtChange(num(v)) },
+          ]
+        : []),
+    ]),
+  ];
+  const showTotals = !!result.totals && ds.length > 0 && ms.length > 0;
+  return (
+    <Table
+      size={size}
+      rowKey={(_, i) => String(i)}
+      columns={columns}
+      dataSource={result.rows}
+      pagination={faPagination(pageSize)}
+      scroll={{ x: "max-content" }}
+      summary={showTotals ? () => (
+        <Table.Summary fixed>
+          <Table.Summary.Row>
+            {ds.map((d, i) => <Table.Summary.Cell key={d.key} index={i}>{i === 0 ? <b>جمع کل</b> : null}</Table.Summary.Cell>)}
+            {ms.flatMap((m, j) => {
+              const base = ds.length + j * (compare ? 3 : 1);
+              const cells = [<Table.Summary.Cell key={m.key} index={base} align="left"><b className="num">{fmt(result.totals![m.key], m.format, m.unit)}</b></Table.Summary.Cell>];
+              if (compare) {
+                cells.push(<Table.Summary.Cell key={m.key + "p"} index={base + 1} align="left"><span className="num">{fmt(result.totals![m.key + "Prev"], m.format, m.unit)}</span></Table.Summary.Cell>);
+                cells.push(<Table.Summary.Cell key={m.key + "c"} index={base + 2} align="left"><span className="num">{fmtChange(num(result.totals![m.key + "Change"]))}</span></Table.Summary.Cell>);
+              }
+              return cells;
+            })}
+          </Table.Summary.Row>
+        </Table.Summary>
+      ) : undefined}
+    />
+  );
+}
+
+// ---------------------------------------------------------------------------------------------- pivot
+/** First dimension(s) as rows, the last dimension as columns, the first measure in the cells, totals on both edges. */
+export function PivotTable({ result }: { result: QueryResult }) {
+  const ds = dimsOf(result.columns);
+  const m = measuresOf(result.columns)[0];
+  if (ds.length < 2 || !m) return <ResultTable result={result} />;
+  const colDim = ds[ds.length - 1];
+  const rowDims = ds.slice(0, -1);
+  const rowLabel = (r: Row) => rowDims.map((d) => cellLabel(r, d.key)).join(" / ");
+  const cols = Array.from(new Set(result.rows.map((r) => cellLabel(r, colDim.key))));
+  const rowsMap = new Map<string, Map<string, number>>();
+  for (const r of result.rows) {
+    const rl = rowLabel(r);
+    if (!rowsMap.has(rl)) rowsMap.set(rl, new Map());
+    const cell = rowsMap.get(rl)!;
+    cell.set(cellLabel(r, colDim.key), (cell.get(cellLabel(r, colDim.key)) ?? 0) + (num(r[m.key]) ?? 0));
+  }
+  const additive = m.agg === "count" || m.agg === "sum";
+  const data = [...rowsMap.entries()].map(([label, cells]) => ({
+    key: label,
+    label,
+    ...Object.fromEntries(cols.map((c) => [c, cells.get(c) ?? null])),
+    __total: additive ? [...cells.values()].reduce((a, b) => a + b, 0) : null,
+  }));
+  const columns: any[] = [
+    { key: "label", dataIndex: "label", title: rowDims.map((d) => d.label).join(" / "), fixed: "right" },
+    ...cols.map((c) => ({ key: c, dataIndex: c, title: c, align: "left" as const, className: "num", render: (v: any) => (v === null ? "—" : fmt(v, m.format, m.unit)) })),
+    ...(additive ? [{ key: "__total", dataIndex: "__total", title: "جمع", align: "left" as const, className: "num", render: (v: any) => <b>{fmt(v, m.format, m.unit)}</b> }] : []),
+  ];
+  return (
+    <div>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>{m.label} · ستون‌ها: {colDim.label}</Typography.Text>
+      <Table
+        size="small"
+        columns={columns}
+        dataSource={data}
+        pagination={faPagination(25)}
+        scroll={{ x: "max-content" }}
+        summary={additive ? () => (
+          <Table.Summary fixed>
+            <Table.Summary.Row>
+              <Table.Summary.Cell index={0}><b>جمع</b></Table.Summary.Cell>
+              {cols.map((c, i) => (
+                <Table.Summary.Cell key={c} index={i + 1} align="left">
+                  <b className="num">{fmt(data.reduce((a, r: any) => a + (r[c] ?? 0), 0), m.format, m.unit)}</b>
+                </Table.Summary.Cell>
+              ))}
+              <Table.Summary.Cell index={cols.length + 1} align="left"><b className="num">{fmt(data.reduce((a, r: any) => a + (r.__total ?? 0), 0), m.format, m.unit)}</b></Table.Summary.Cell>
+            </Table.Summary.Row>
+          </Table.Summary>
+        ) : undefined}
+      />
+    </div>
+  );
+}
+
+export { FONT, TEXT2 };

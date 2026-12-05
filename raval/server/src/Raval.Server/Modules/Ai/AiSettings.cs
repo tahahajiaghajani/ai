@@ -1,0 +1,248 @@
+using System.Globalization;
+using Raval.Core.Access;
+using Raval.Core.Http;
+using Raval.Core.Settings;
+
+namespace Raval.Modules.Ai;
+
+/// <summary>
+/// Runtime settings of the AI platform (core.settings key "ai", edited by people with ManageAi): features,
+/// scheduler limits, quotas, timeouts, the bundled runtime's launch options and the sensitive-data rule.
+/// Prompt overrides live in ai.prompts (<see cref="AiPrompts"/>). Zero means "from the hardware profile".
+/// </summary>
+[SettingsSection("ai", Perm.ManageAi)]
+public sealed class AiSettings : IValidatedSettings
+{
+    /// <summary>Checked when an administrator saves the section (stored values are filtered again at launch).</summary>
+    public Dictionary<string, string[]> Validate() => LlamaServerArgs.Errors(ExtraArgs, "extraArgs");
+
+    /// <summary>Master switch: off = every feature takes its non-AI path.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Feature key (e.g. "assistant", "forms.generate") or its area ("forms") → on/off. Missing = on.</summary>
+    public Dictionary<string, bool> Features { get; set; } = [];
+
+    // ---------------------------------------------------------------------------------------- scheduler
+    /// <summary>Parallel slots of the local chat model (llama-server --parallel); 0 = HardwareProfile.AiSlots.</summary>
+    public int Slots { get; set; }
+    /// <summary>Slots of every model kept free for people waiting on screen (Interactive).</summary>
+    public int ReservedInteractiveSlots { get; set; } = 1;
+    /// <summary>Calls of one person running at the same time (more wait in the queue).</summary>
+    public int PerUserConcurrency { get; set; } = 2;
+    /// <summary>Calls waiting for one model (every provider's model — chat, large chat, embeddings, rerank — has its own
+    /// queue); beyond it new calls for that model are refused with "busy".</summary>
+    public int MaxQueue { get; set; } = 200;
+    /// <summary>Calls one person asked for (Interactive, Standard) waiting in the queue.</summary>
+    public int MaxQueuePerUser { get; set; } = 20;
+    /// <summary>An interactive call whose estimated wait is longer is refused at once (the person gets the non-AI path).</summary>
+    public int MaxInteractiveWaitSeconds { get; set; } = 120;
+    /// <summary>Waiting this long raises a call one priority class (no starvation of lower classes).</summary>
+    public int AgingSeconds { get; set; } = 60;
+    /// <summary>Lower the parallelism below the slots when the model slows down (AIMD on first-token latency and speed).</summary>
+    public bool AdaptiveConcurrency { get; set; } = true;
+    /// <summary>First-token latency above this (and well above the uncontended latency) counts as overload.</summary>
+    public int TargetFirstTokenMs { get; set; } = 8000;
+    /// <summary>Generation speed per answer below this counts as overload.</summary>
+    public double MinTokensPerSecond { get; set; } = 2;
+    /// <summary>Embedding texts sent in one request (calls of several people are merged up to this size).</summary>
+    public int EmbedBatchSize { get; set; } = 32;
+
+    // ---------------------------------------------------------------------------------------- quotas
+    /// <summary>Tokens (in + out) one person may use per Tehran day; 0 = unlimited. Only what a person asks for counts
+    /// (Interactive, Standard): system work — Background and Bulk calls such as their documents' embeddings and summaries
+    /// or their cases' AI tasks — is not counted, though ai.usage keeps their id for reports.</summary>
+    public long DailyTokenQuota { get; set; } = 300_000;
+
+    // ---------------------------------------------------------------------------------------- timeouts (queue + answer)
+    public int InteractiveTimeoutSeconds { get; set; } = 180;
+    public int StandardTimeoutSeconds { get; set; } = 600;
+    public int BackgroundTimeoutSeconds { get; set; } = 1800;
+    public int BulkTimeoutSeconds { get; set; } = 3600;
+    /// <summary>A model that sends nothing for this long is treated as failed (fallback to the next provider): before
+    /// its first byte (providers other than the bundled runtime, which answers only after reading the prompt) and
+    /// between the lines of an answer.</summary>
+    public int StallTimeoutSeconds { get; set; } = 120;
+
+    // ---------------------------------------------------------------------------------------- brownout (critical memory pressure)
+    public int BrownoutMaxTokens { get; set; } = 512;
+    public int BrownoutContextTokens { get; set; } = 3000;
+
+    // ---------------------------------------------------------------------------------------- bundled runtime (llama.cpp)
+    /// <summary>auto | cpu | vulkan | cuda</summary>
+    public string Backend { get; set; } = "auto";
+    /// <summary>Layers on the GPU; -1 = from free video memory.</summary>
+    public int GpuLayers { get; set; } = -1;
+    /// <summary>Context tokens per slot; 0 = HardwareProfile.AiContext (capped by the model).</summary>
+    public int ContextPerSlot { get; set; }
+    /// <summary>CPU threads of the chat model; 0 = HardwareProfile.AiThreads.</summary>
+    public int Threads { get; set; }
+    /// <summary>Start the chat model with the service (otherwise on the first call).</summary>
+    public bool PreloadChat { get; set; } = true;
+    /// <summary>Unload a model unused for this long (0 = never).</summary>
+    public int IdleUnloadMinutes { get; set; } = 20;
+    /// <summary>Unload idle models only under memory pressure (otherwise whenever idle).</summary>
+    public bool UnloadIdleOnlyUnderPressure { get; set; } = true;
+    public int LoadTimeoutSeconds { get; set; } = 600;
+    /// <summary>Extra llama-server arguments for every model (e.g. "--jinja", "-fa", "on").</summary>
+    public List<string> ExtraArgs { get; set; } = [];
+
+    // ---------------------------------------------------------------------------------------- data protection
+    /// <summary>none | redact_external | redact_all: mask national codes, card numbers, Sheba, mobiles and e-mails before
+    /// they reach a provider marked external (or any provider).</summary>
+    public string SensitiveData { get; set; } = "redact_external";
+    /// <summary>Providers marked external (outside the bank's network) are used only when this is on.</summary>
+    public bool AllowExternalProviders { get; set; }
+
+    // ---------------------------------------------------------------------------------------- general assistant
+    public int AssistantMaxTokens { get; set; } = 1500;
+    public int AssistantMaxInputChars { get; set; } = 16000;
+
+    public bool FeatureEnabled(string feature)
+    {
+        if (!Enabled) return false;
+        if (Features.TryGetValue(feature, out var on)) return on;
+        if (LegacyFeatureKeys.TryGetValue(feature, out var legacy) && Features.TryGetValue(legacy, out var saved)) return saved;
+        var dot = feature.IndexOf('.');
+        return dot <= 0 || !Features.TryGetValue(feature[..dot], out var area) || area;
+    }
+
+    /// <summary>Switches the settings page saved under earlier keys, which no call sent (current key → earlier key):
+    /// an administrator who turned one off meant the feature it was labelled with.</summary>
+    public static readonly IReadOnlyDictionary<string, string> LegacyFeatureKeys = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["process.case_summary"] = "process.summary",
+        ["process.ai_task"] = "process.task",
+    };
+
+    public TimeSpan TimeoutFor(Core.Ai.AiPriority p) => TimeSpan.FromSeconds(Math.Max(5, p switch
+    {
+        Core.Ai.AiPriority.Interactive => InteractiveTimeoutSeconds,
+        Core.Ai.AiPriority.Standard => StandardTimeoutSeconds,
+        Core.Ai.AiPriority.Background => BackgroundTimeoutSeconds,
+        _ => BulkTimeoutSeconds,
+    }));
+
+    /// <summary>Every feature AI calls are made for — the exact key of its <c>AiCaller</c> (switches on the admin page,
+    /// web <c>FEATURE_LABELS</c>; <c>FeatureKeyTests</c> checks the calls against this list).</summary>
+    public static readonly IReadOnlyList<(string Key, string Title)> KnownFeatures =
+    [
+        ("assistant", "دستیار هوشمند (گفتگو)"),
+        ("forms.generate", "ساخت فرم از توضیح"),
+        ("forms.extract", "پرکردن فرم از سند"),
+        ("process.generate", "ساخت فرایند از توضیح"),
+        ("process.case_summary", "خلاصهٔ پرونده"),
+        ("process.ai_task", "وظیفهٔ هوش مصنوعی در فرایند"),
+        ("docs.ask", "پرسش از اسناد"),
+        ("docs.search", "جست‌وجوی معنایی اسناد"),
+        ("docs.rerank", "رتبه‌بندی دوبارهٔ نتایج جست‌وجوی اسناد"),
+        ("docs.embed", "نمایه‌سازی معنایی اسناد"),
+        ("docs.summary", "خلاصهٔ اسناد"),
+        ("reports.nl", "گزارش‌ساز زبان طبیعی"),
+        ("reports.narrative", "روایت و پیشنهاد گزارش‌ها"),
+        ("reports.insights", "پیشنهادهای بهبود از بینش‌ها"),
+        ("query.rql", "تبدیل پرسش فارسی به جست‌وجوی پیشرفته (RQL)"),
+    ];
+}
+
+/// <summary>
+/// Extra llama-server arguments (settings <see cref="AiSettings.ExtraArgs"/>, a model's own args) are limited to an
+/// allow-list of tuning options. The bundled runtime must stay on 127.0.0.1 behind its random API key and keep the
+/// model, alias, context and slots Raval planned; options that bind other addresses, add keys, read, write or fetch
+/// files or reach other hosts would run with the service account's rights (--host, --api-key, --path, --log-file,
+/// -mu, -hf, --rpc, --chat-template-file …) and are refused on save and dropped at launch.
+/// </summary>
+public static class LlamaServerArgs
+{
+    /// <summary>Allowed option → whether it takes a value (llama.cpp takes the next argument as the value).</summary>
+    private static readonly Dictionary<string, bool> Allowed = Build(
+        flags:
+        [
+            "--jinja", "--no-jinja", "--mlock", "--no-mmap", "-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--metrics",
+            "--slots", "--no-slots", "--no-webui", "--swa-full", "-kvu", "--kv-unified", "-nkvo", "--no-kv-offload", "-cmoe", "--cpu-moe",
+            "--context-shift", "--no-context-shift", "--no-warmup", "--check-tensors", "--no-op-offload", "-sp", "--special", "--ignore-eos",
+        ],
+        withValue:
+        [
+            // memory, devices and threads
+            "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "-b", "--batch-size", "-ub", "--ubatch-size", "-t", "--threads",
+            "-tb", "--threads-batch", "-ngl", "--gpu-layers", "--n-gpu-layers", "-sm", "--split-mode", "-ts", "--tensor-split",
+            "-mg", "--main-gpu", "-dev", "--device", "-ot", "--override-tensor", "-ncmoe", "--n-cpu-moe", "--numa", "--prio", "--poll",
+            "-C", "--cpu-mask", "-Cr", "--cpu-range", "--cpu-strict", "-dt", "--defrag-thold", "-cram", "--cache-ram", "--cache-reuse",
+            "-sps", "--slot-prompt-similarity", "--keep", "-to", "--timeout", "--threads-http",
+            // sampling defaults
+            "--temp", "--top-k", "--top-p", "--min-p", "--top-nsigma", "--typical", "--xtc-probability", "--xtc-threshold",
+            "--repeat-last-n", "--repeat-penalty", "--presence-penalty", "--frequency-penalty", "--dry-multiplier", "--dry-base",
+            "--dry-allowed-length", "--dry-penalty-last-n", "--dynatemp-range", "--dynatemp-exp", "--mirostat", "--mirostat-lr",
+            "--mirostat-ent", "-s", "--seed", "--samplers", "--sampling-seq", "-n", "--n-predict", "--predict",
+            // chat template and reasoning (templates inline or built in, never from a file)
+            "--reasoning-format", "--reasoning-budget", "--chat-template", "--chat-template-kwargs",
+            // rope and pooling
+            "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor",
+            "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast", "--pooling", "--attention",
+        ]);
+
+    /// <summary>Flash attention takes on|off|auto in current builds and nothing in older ones.</summary>
+    private static readonly HashSet<string> FlashAttention = new(["-fa", "--flash-attn"], StringComparer.Ordinal);
+    private static readonly HashSet<string> FlashAttentionValues = new(["on", "off", "auto", "true", "false", "1", "0", "enabled", "disabled"], StringComparer.OrdinalIgnoreCase);
+
+    private static Dictionary<string, bool> Build(string[] flags, string[] withValue)
+    {
+        var d = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var f in flags) d[f] = false;
+        foreach (var f in withValue) d[f] = true;
+        return d;
+    }
+
+    /// <summary>llama.cpp reads "--a_b" as "--a-b".</summary>
+    private static string Canonical(string arg) => arg.StartsWith("--", StringComparison.Ordinal) ? arg.Replace('_', '-') : arg;
+
+    /// <summary>A value may not look like an option (a negative number may): what llama.cpp would read as an option
+    /// is judged as one.</summary>
+    private static bool IsValue(string arg) =>
+        !arg.StartsWith('-') || double.TryParse(arg, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+
+    /// <summary>The arguments that may be passed and the ones that may not (a value is only ever passed right after the
+    /// allowed option it belongs to; the value of a refused option is refused with it).</summary>
+    public static (List<string> Allowed, List<string> Rejected) Split(IEnumerable<string?>? args)
+    {
+        var allowed = new List<string>();
+        var rejected = new List<string>();
+        var list = (args ?? []).Select(a => a?.Trim() ?? "").Where(a => a.Length > 0).ToList();
+        for (var i = 0; i < list.Count; i++)
+        {
+            var arg = list[i];
+            var name = Canonical(arg);
+            var next = i + 1 < list.Count ? list[i + 1] : null;
+            if (FlashAttention.Contains(name))
+            {
+                allowed.Add(arg);
+                if (next is not null && FlashAttentionValues.Contains(next)) allowed.Add(list[++i]);
+                continue;
+            }
+            if (!Allowed.TryGetValue(name, out var takesValue))
+            {
+                rejected.Add(arg);
+                continue;
+            }
+            allowed.Add(arg);
+            if (takesValue && next is not null && IsValue(next)) allowed.Add(list[++i]);
+        }
+        return (allowed, rejected);
+    }
+
+    /// <summary>Arguments outside the allow-list as validation errors (field → Persian message); empty when all are allowed.</summary>
+    public static Dictionary<string, string[]> Errors(IEnumerable<string?>? args, string field)
+    {
+        var (_, rejected) = Split(args);
+        return rejected.Count == 0 ? [] : new Dictionary<string, string[]>
+        {
+            [field] = [$"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند."],
+        };
+    }
+
+    /// <summary>Refuses arguments outside the allow-list (settings and model entries, on save).</summary>
+    public static void Validate(IEnumerable<string?>? args, string field)
+    {
+        if (Errors(args, field) is { Count: > 0 } errors) throw ApiException.Validation(errors);
+    }
+}

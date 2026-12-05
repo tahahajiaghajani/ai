@@ -1,0 +1,111 @@
+// Browser side of the validation parity: the same cases as server tests/Raval.Tests/Forms/FormValidatorTests.cs must give the same answers.
+// Run: npx vitest run --dir src/components/forms
+import { describe, expect, it } from "vitest";
+import { applyCalcs, validateForm } from "@/components/forms/FormRenderer";
+import type { FormSchema } from "@/components/forms/schema";
+
+const S = (json: string) => JSON.parse(json) as FormSchema;
+
+describe("parity with the server's FormValidator", () => {
+  it("required and Iranian validators", () => {
+    const s = S(`{"components":[
+      {"type":"text","key":"name","label":"نام","required":true},
+      {"type":"nationalCode","key":"nc","label":"کد ملی"},
+      {"type":"legalId","key":"lid","label":"شناسهٔ ملی"},
+      {"type":"sheba","key":"sheba","label":"شبا"},
+      {"type":"card","key":"card","label":"کارت"},
+      {"type":"mobile","key":"mobile","label":"همراه"},
+      {"type":"postalCode","key":"postal","label":"کد پستی"},
+      {"type":"email","key":"email","label":"ایمیل"},
+      {"type":"phone","key":"phone","label":"تلفن"},
+      {"type":"date","key":"day","label":"تاریخ"},
+      {"type":"time","key":"at","label":"ساعت"},
+      {"type":"number","key":"n","label":"عدد"}]}`);
+    expect(validateForm(s, { nc: "0499370898", lid: "10101234567", sheba: "IR820540102680020817909001", card: "6037991234567890", mobile: "0912123456",
+      postal: "0123456789", email: "a@b", phone: "12", day: "2026-13-01", at: "25:00", n: "abc" })).toEqual({
+      name: "«نام» لازم است.", nc: "کد ملی درست نیست.", lid: "شناسهٔ ملی درست نیست.", sheba: "شمارهٔ شبا درست نیست.", card: "شمارهٔ کارت درست نیست.",
+      mobile: "شمارهٔ همراه درست نیست.", postal: "کد پستی درست نیست.", email: "ایمیل درست نیست.", phone: "شمارهٔ تلفن درست نیست.",
+      day: "تاریخ درست نیست.", at: "ساعت درست نیست.", n: "عدد درست نیست.",
+    });
+    expect(validateForm(s, { name: "علی", nc: "0499370899", lid: "10100331014", sheba: "IR820540102680020817909002", card: "6219861034529007",
+      mobile: "+989121234567", postal: "1193653471", email: "ali@bank.ir", phone: "021-88776655", day: "2026-12-01", at: "09:30", n: "۱۲٬۵۰۰" })).toEqual({});
+  });
+
+  it("single-value fields take one value", () => {
+    const s = S(`{"components":[
+      {"type":"text","key":"name","label":"نام","validation":{"pattern":"^\\\\d{3}$","maxLength":3}},
+      {"type":"nationalCode","key":"nc","label":"کد ملی"},
+      {"type":"phone","key":"phone","label":"تلفن"},
+      {"type":"select","key":"city","label":"شهر","options":[{"value":"thr","label":"تهران"}]},
+      {"type":"checkbox","key":"vip","label":"ویژه"},
+      {"type":"number","key":"n","label":"عدد"},
+      {"type":"date","key":"day","label":"روز"}]}`);
+    expect(validateForm(s, { name: { x: 1 }, nc: ["0499370899"], phone: ["02188776655"], city: ["thr"], vip: ["x"], n: [1], day: ["2026-12-01"] })).toEqual({
+      name: "مقدار درست نیست.", nc: "کد ملی درست نیست.", phone: "شمارهٔ تلفن درست نیست.", city: "گزینهٔ انتخاب‌شده معتبر نیست.",
+      vip: "مقدار درست نیست.", n: "عدد درست نیست.", day: "تاریخ درست نیست.",
+    });
+    expect(validateForm(s, { name: true }).name).toBe("مقدار درست نیست.");
+    // a mistyped Jalali date that overflowed centuries away is no date
+    expect(validateForm(s, { day: "2304-07-12" }).day).toBe("تاریخ درست نیست.");
+    expect(validateForm(s, { day: "1799-12-31" }).day).toBe("تاریخ درست نیست.");
+    expect(validateForm(s, { day: "1925-03-21" }).day).toBeUndefined();
+    expect(validateForm(s, { name: "12a" }).name).toBe("قالب مقدار درست نیست.");
+    expect(validateForm(s, { name: "123", nc: "0499370899", phone: "02188776655", city: "thr", vip: true, n: 1, day: "2026-12-01" })).toEqual({});
+  });
+
+  it("conditions, states and containers", () => {
+    const s = S(`{"components":[
+      {"type":"checkbox","key":"married","label":"متأهل"},
+      {"type":"text","key":"spouse","label":"نام همسر","required":true,"visibleIf":"married"},
+      {"type":"number","key":"amount","label":"مبلغ"},
+      {"type":"text","key":"reason","label":"دلیل","requiredIf":"amount > 1000"},
+      {"type":"text","key":"locked","label":"قفل","required":true,"readOnlyIf":"amount > 5"},
+      {"type":"section","key":"extra","visibleIf":"amount > 100","components":[{"type":"text","key":"guarantor","label":"ضامن","required":true}]},
+      {"type":"checkbox","key":"agree","label":"قبول دارم","required":true}]}`);
+    expect(validateForm(s, { married: false, amount: 50, agree: true })).toEqual({});
+    expect(Object.keys(validateForm(s, { married: false, amount: 3, agree: true }))).toEqual(["locked"]);
+    const e2 = validateForm(s, { married: true, amount: 2000, agree: false });
+    expect(Object.keys(e2).sort()).toEqual(["agree", "guarantor", "reason", "spouse"]);
+    expect(e2.agree).toBe("«قبول دارم» لازم است.");
+    const states = { spouse: "hidden", guarantor: "readonly", locked: "editable", agree: "readonly", reason: "required" } as const;
+    expect(Object.keys(validateForm(s, { married: true, amount: 2000 }, states as any)).sort()).toEqual(["locked", "reason"]);
+  });
+
+  it("rules", () => {
+    const s = S(`{"components":[
+      {"type":"number","key":"age","label":"سن","validation":{"min":18,"max":65}},
+      {"type":"text","key":"code","label":"کد","validation":{"minLength":3,"maxLength":5,"pattern":"^[A-Z]+\\\\d*$","patternMessage":"با حرف بزرگ شروع شود."}},
+      {"type":"multiselect","key":"tags","label":"برچسب","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"},{"value":"c","label":"ج"}],"validation":{"min":2}},
+      {"type":"currency","key":"loan","label":"وام","validation":{"expr":"value <= age * 1000000","exprMessage":"وام بیش از سقف است."}},
+      {"type":"select","key":"city","label":"شهر","options":[{"value":"thr","label":"تهران"}]}]}`);
+    expect(validateForm(s, { age: "۱۷", code: "ab", tags: ["a"], loan: 30000000, city: "shz" })).toEqual({
+      age: "حداقل ۱۸ است.", code: "دست‌کم ۳ نویسه لازم است.", tags: "دست‌کم ۲ مورد انتخاب کنید.", loan: "وام بیش از سقف است.", city: "گزینهٔ انتخاب‌شده معتبر نیست.",
+    });
+    expect(validateForm(s, { age: 70, code: "abc", tags: ["a", "x"] })).toEqual({ age: "حداکثر ۶۵ است.", code: "با حرف بزرگ شروع شود.", tags: "گزینهٔ انتخاب‌شده معتبر نیست." });
+    expect(validateForm(s, { age: 30, code: "AB12", tags: ["a", "c"], loan: 30000000, city: "thr" })).toEqual({});
+  });
+
+  it("calculations and grids", () => {
+    const s = S(`{"components":[
+      {"type":"text","key":"first","label":"نام"},{"type":"text","key":"last","label":"نام خانوادگی"},
+      {"type":"calc","key":"full","label":"نام کامل","calc":"first + ' ' + last"},
+      {"type":"currency","key":"amount","label":"مبلغ"},{"type":"percent","key":"rate","label":"نرخ"},
+      {"type":"calc","key":"fee","label":"کارمزد","calc":"round(amount * rate / 100)"},
+      {"type":"calc","key":"total","label":"جمع","calc":"amount + fee"},
+      {"type":"calc","key":"managerName","label":"مدیر","calc":"manager.name"},
+      {"type":"user","key":"manager","label":"مدیر"},
+      {"type":"grid","key":"items","label":"اقلام","minRows":1,"maxRows":3,"components":[
+        {"type":"text","key":"title","label":"شرح","required":true},{"type":"number","key":"qty","label":"تعداد"},
+        {"type":"currency","key":"price","label":"قیمت"},{"type":"calc","key":"line","label":"جمع ردیف","calc":"qty * price"}]}]}`);
+    const d = applyCalcs(s, { first: "علی", amount: 1000000, rate: 2.5, items: [{ title: "میز", qty: 2, price: 500 }, { title: "صندلی", qty: 4, price: 100 }] });
+    expect(d.full).toBe("علی ");
+    expect(d.fee).toBe(25000);
+    expect(d.total).toBe(1025000);
+    expect(d.managerName ?? null).toBeNull(); // the browser leaves "no value" out of the object; JSON sends it as missing, the server stores null
+    expect(d.items.map((r: any) => r.line)).toEqual([1000, 400]);
+    expect(validateForm(s, { items: [{ qty: 1 }] }).items).toBe("ردیف ۱: «شرح» لازم است.");
+    expect(validateForm(s, { items: [] }).items).toBeUndefined();
+    expect(validateForm(s, { items: [{ title: "a" }, { title: "b" }, { title: "c" }, { title: "d" }] }).items).toBe("حداکثر ۳ ردیف مجاز است.");
+    expect(validateForm(s, { items: [{ title: "a", qty: "x" }] }).items).toBe("ردیف ۱: عدد درست نیست.");
+  });
+});

@@ -1,0 +1,98 @@
+{
+  "$comment": "Pinned third-party files of Raval's Windows installer, downloaded and verified (SHA-256, size) by scripts/fetch-deps.ps1 on the build machine (the Windows CI runner) only — never on a bank's server. Change a version together with its sha256 and size computed from the downloaded file. The CI cache key is this file's hash. Model files are optional (fetch-deps.ps1 -Models laptop|server|all) and never part of the installer: they are copied into a 'models' folder next to it.",
+  "postgresql": {
+    "version": "17.11",
+    "url": "https://get.enterprisedb.com/postgresql/postgresql-17.11-1-windows-x64-binaries.zip",
+    "sha256": "6eabdf00d2893713b75db4336a23c3fdf505f056e217ec6e2e95d901750cfea3",
+    "size": 340719294,
+    "ship": ["bin", "lib", "share"],
+    "licenseFiles": ["server_license.txt", "commandlinetools_3rd_party_licenses.txt"],
+    "copyright": {
+      "url": "https://raw.githubusercontent.com/postgres/postgres/083ac033419f690758508e08c1736089384bbee8/COPYRIGHT",
+      "sha256": "3d6af92ff8a4c2cdf69afb1cf44edea727922f5cd0cf8b5f72b11cdecac8fdfd"
+    }
+  },
+  "pgvector": {
+    "tag": "v0.8.7",
+    "commit": "f37c13f68b57d2c3472b2214fbcff699d6d34876",
+    "repo": "https://github.com/pgvector/pgvector.git"
+  },
+  "llamacpp": {
+    "build": "b12870",
+    "commit": "c2d2fc6a1066f773b57ff63d4aaec32132240186",
+    "variants": {
+      "cpu": {
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-win-cpu-x64.zip",
+        "sha256": "438a0cd2fb300cc5c98ca9297b7be1f28a9325580ba4aed303b26ee3dc7c1332",
+        "size": 25420815
+      },
+      "vulkan": {
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-win-vulkan-x64.zip",
+        "sha256": "7f24623bb33948e04ca9310343cb9da4bc7c4a46e3993a58ff011d02ff201ed0",
+        "size": 39466617
+      }
+    },
+    "license": {
+      "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/c2d2fc6a1066f773b57ff63d4aaec32132240186/LICENSE",
+      "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+    }
+  },
+  "innosetup": {
+    "version": "6.7.4",
+    "url": "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe",
+    "sha256": "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c",
+    "size": 10604576,
+    "farsi": {
+      "$comment": "The maintained unofficial Persian translation of Inno Setup's standard messages (same tag as the compiler); Raval's own wizard texts are the [CustomMessages] of windows/raval.iss.",
+      "url": "https://raw.githubusercontent.com/jrsoftware/issrc/c2913c993858a781fcb455bac8b8949c1c366cb8/Files/Languages/Unofficial/Farsi.isl",
+      "sha256": "ba899101b51cffffca04c7d6404e898a7a70be71c438051dbafedb7b7756649a",
+      "size": 31394
+    }
+  },
+  "models": {
+    "$comment": "Optional model pack: Persian-capable instruct models (Apache-2.0) and the multilingual embedding model (MIT), GGUF, pinned to a repository revision. 'tier' matches HardwareProfile.ModelTier (lite = laptop). Packs name what `fetch-deps.ps1 -Models <pack>` downloads into packaging/out/models (with a models.json in Raval's manifest format).",
+    "items": [
+      {
+        "name": "qwen3-4b-instruct-2507",
+        "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "role": "chat",
+        "tier": "standard",
+        "url": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        "sizeBytes": 2497281120,
+        "contextLength": 262144,
+        "license": "Apache-2.0",
+        "source": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"
+      },
+      {
+        "name": "qwen3-1.7b",
+        "file": "Qwen3-1.7B-Q4_K_M.gguf",
+        "role": "chat",
+        "tier": "lite",
+        "url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf",
+        "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+        "sizeBytes": 1107409472,
+        "contextLength": 40960,
+        "license": "Apache-2.0",
+        "source": "https://huggingface.co/Qwen/Qwen3-1.7B"
+      },
+      {
+        "name": "bge-m3",
+        "file": "bge-m3-Q8_0.gguf",
+        "role": "embed",
+        "tier": "any",
+        "url": "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/2d48f1737679ad900d5c26c5aad5410e9c70fdca/bge-m3-Q8_0.gguf",
+        "sha256": "950f4a8e5e19477a6d3c26d2f162233c20002c601f75e4b002e3239997821167",
+        "sizeBytes": 634553760,
+        "contextLength": 8192,
+        "license": "MIT",
+        "source": "https://huggingface.co/BAAI/bge-m3"
+      }
+    ],
+    "packs": {
+      "laptop": ["qwen3-1.7b", "bge-m3"],
+      "server": ["qwen3-4b-instruct-2507", "bge-m3"],
+      "all": ["qwen3-4b-instruct-2507", "qwen3-1.7b", "bge-m3"]
+    }
+  }
+}

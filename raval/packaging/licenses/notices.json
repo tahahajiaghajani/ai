@@ -1,0 +1,35 @@
+{
+  "$comment": "Curated data for the third-party notices scripts/third-party-notices.mjs writes at build time (licenses\\server-packages.txt for the NuGet packages compiled into raval.exe, licenses\\web-packages.txt for wwwroot). 'copyright' is a package's copyright line where its metadata has none, or a less precise one than its own licence file, copied from that licence file at the release the package ships ('source'). 'notice' names a file in this folder with the notices of components inside the package that its licence file adds. The bundled licence texts are the <SPDX id>.txt files of this folder, printed under each package's copyright line. A package without a licence text, or without the copyright line its licence asks to reproduce, fails the build (and the Packaging tests) until it gets one here.",
+  "nuget": {
+    "Acornima": {
+      "copyright": "Copyright (c) Adam Simon. All rights reserved.",
+      "source": "https://github.com/adams85/acornima/blob/6261d94091f18d6ab31eebc149916b6ba070d427/LICENSE"
+    },
+    "ClosedXML": {
+      "copyright": "Copyright (c) 2016 ClosedXML",
+      "source": "https://github.com/ClosedXML/ClosedXML/blob/b4ebe47bd3ecebf8480dea7422188d16b35b9d9a/LICENSE"
+    },
+    "ClosedXML.Parser": {
+      "copyright": "Copyright (c) 2023, Jan Havlíček",
+      "source": "https://github.com/ClosedXML/ClosedXML.Parser/blob/658973aeedc2fe289e0ccba2bb9959f67692ded5/LICENSE.txt"
+    },
+    "ExcelNumberFormat": {
+      "copyright": "Copyright (c) 2017 andersnm",
+      "source": "https://github.com/andersnm/ExcelNumberFormat/blob/v1.1.0/LICENSE"
+    },
+    "Jint": {
+      "copyright": "Copyright (c) 2013, Sebastien Ros. All rights reserved.",
+      "source": "https://github.com/sebastienros/jint/blob/3670c1bdad156f150bee7f1b397c6e02a1927e70/LICENSE.txt"
+    },
+    "PdfPig": {
+      "notice": "nuget/PdfPig-NOTICE.txt",
+      "source": "https://github.com/UglyToad/PdfPig/blob/a7bb35662bbbf405efddad50aedc9bcdcf515afc/LICENSE"
+    }
+  },
+  "npm": {
+    "@ant-design/icons-svg": {
+      "copyright": "Copyright (c) 2018-present Ant UED, https://xtech.antfin.com/",
+      "source": "https://github.com/ant-design/ant-design-icons/blob/master/LICENSE"
+    }
+  }
+}

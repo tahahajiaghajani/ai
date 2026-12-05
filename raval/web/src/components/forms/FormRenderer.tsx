@@ -1,0 +1,805 @@
+// Renders a FormSchema (owned by the forms module; process tasks and records use it as is).
+// Controlled: `value` is the record data object, `onChange` gets the whole new object (calculated fields included).
+// The logic half (exprScope, fieldMode, applyCalcs, validateForm) has a line-by-line twin on the server
+// (Modules/Forms/Validation/FormValidator.cs): same rules, fallbacks and Persian messages — change both together.
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  AutoComplete, Badge, Button, Card, Checkbox, Col, Collapse, Divider, Form, Image, Input, InputNumber, Radio, Rate, Row, Select,
+  Slider, Space, Switch, Table, Tabs, Tag, Typography, Upload, message,
+} from "antd";
+import { DeleteOutlined, EditOutlined, PaperClipOutlined, PlusOutlined, UploadOutlined } from "@ant-design/icons";
+import { useQuery } from "@tanstack/react-query";
+import { api, errorMessage } from "@/app/api";
+import { JalaliInput } from "./JalaliInput";
+import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
+import { tryEval } from "@/lib/expr";
+import { enDigits, faNum, numberToWords } from "@/lib/persian";
+import { cardBank, validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "@/lib/validators";
+import {
+  COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
+  type Component, type FieldComponent, type FieldStates, type FormSchema,
+} from "./schema";
+
+export type FormErrors = Record<string, string>;
+
+// ============================================================================ logic (server twin: FormValidator)
+
+/** The data with every field present: missing or null values read as "" (text-like), [] (lists) or null. */
+export function exprScope(schema: FormSchema, data: Record<string, any>): Record<string, any> {
+  const scope: Record<string, any> = { ...data };
+  for (const f of flattenFields(schema.components)) if (scope[f.key] === undefined || scope[f.key] === null) scope[f.key] = missingValue(f.type);
+  return scope;
+}
+
+function rowScope(grid: FieldComponent, row: unknown): Record<string, any> {
+  const scope: Record<string, any> = row && typeof row === "object" && !Array.isArray(row) ? { ...(row as any) } : {};
+  for (const c of grid.components ?? []) if (scope[c.key] === undefined || scope[c.key] === null) scope[c.key] = missingValue(c.type);
+  return scope;
+}
+
+const blank = (s: string | undefined | null) => !s || !s.trim();
+/** A calculation's result as stored: undefined and non-finite numbers become null (the server's JSON). */
+const stored = (v: unknown) => (v === undefined || (typeof v === "number" && !isFinite(v)) ? null : v);
+const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/** Grid row calculations, then calc fields until values settle (at most three passes). */
+export function applyCalcs(schema: FormSchema, data: Record<string, any>): Record<string, any> {
+  const fields = flattenFields(schema.components);
+  let next = { ...data };
+  for (const g of fields) {
+    if (g.type !== "grid" || !(g.components ?? []).some((c) => !blank(c.calc)) || !Array.isArray(next[g.key])) continue;
+    const scope = exprScope(schema, next);
+    const rows = (next[g.key] as unknown[]).map((row) => {
+      let r: Record<string, any> = row && typeof row === "object" && !Array.isArray(row) ? { ...(row as any) } : {};
+      for (const c of g.components!.filter((c) => !blank(c.calc))) {
+        const rs = rowScope(g, r);
+        r = { ...r, [c.key]: stored(tryEval(c.calc, { ...scope, ...rs, row: rs }, null)) };
+      }
+      return r;
+    });
+    if (!same(rows, next[g.key])) next = { ...next, [g.key]: rows };
+  }
+  const calcs = fields.filter((f) => !blank(f.calc) && f.type !== "grid");
+  if (calcs.length === 0) return next;
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    for (const f of calcs) {
+      const v = stored(tryEval(f.calc, exprScope(schema, next), null));
+      if (!same(v, next[f.key])) {
+        next = { ...next, [f.key]: v };
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return next;
+}
+
+/** Visibility, required and read-only of a field; `data` should be exprScope(schema, data). */
+export function fieldMode(f: FieldComponent, data: Record<string, any>, states?: FieldStates, readOnly?: boolean, parentVisible = true): { visible: boolean; required: boolean; readOnly: boolean } {
+  const s = states?.[f.key];
+  const visible = !parentVisible ? false : s === "hidden" ? false : f.type === "hidden" ? false : !blank(f.visibleIf) ? !!tryEval(f.visibleIf, data, true) : true;
+  const forcedEditable = s === "editable" || s === "required";
+  const computed = COMPUTED_TYPES.includes(f.type);
+  const ro = !!readOnly || computed || s === "readonly" || (!forcedEditable && (!blank(f.readOnlyIf) ? !!tryEval(f.readOnlyIf, data, false) : false));
+  const required = !ro && visible && (s === "required" || !!f.required || (!blank(f.requiredIf) ? !!tryEval(f.requiredIf, data, false) : false));
+  return { visible, required, readOnly: ro };
+}
+
+const empty = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
+const requiredMessage = (f: FieldComponent) => `«${f.label}» لازم است.`;
+
+/** Client-side validation; the server validates again with the same rules. `skip`: masked values left unchanged. */
+export function validateForm(schema: FormSchema, data: Record<string, any>, states?: FieldStates, opts?: { skip?: string[] }): FormErrors {
+  const errors: FormErrors = {};
+  const scope = exprScope(schema, data);
+  for (const { field: f, conditions } of fieldEntries(schema.components)) {
+    const parentVisible = conditions.every((c) => !!tryEval(c, scope, true));
+    const m = fieldMode(f, scope, states, false, parentVisible);
+    if (!m.visible || m.readOnly) continue;
+    if (opts?.skip?.includes(f.key)) continue;
+    const v = data[f.key];
+    if (m.required && (f.type === "checkbox" ? v !== true : empty(v))) {
+      errors[f.key] = requiredMessage(f);
+      continue;
+    }
+    if (empty(v)) continue;
+    const err = checkValue(f, v, scope);
+    if (err) errors[f.key] = err;
+  }
+  return errors;
+}
+
+/** String(v) of JavaScript. */
+const jsString = (v: unknown): string => (v === null || v === undefined ? "" : Array.isArray(v) ? v.map(jsString).join(",") : typeof v === "object" ? "[object Object]" : String(v));
+
+/** Number(enDigits(String(v)).replace(/[,٬]/g, "")) when finite. */
+function jsNumber(v: unknown): number | null {
+  if (typeof v === "number") return isFinite(v) ? v : null;
+  if (v !== null && typeof v === "object") return null;
+  const s = enDigits(jsString(v)).replace(/[,٬]/g, "").trim();
+  if (s === "") return 0;
+  const n = Number(s);
+  return isFinite(n) ? n : null;
+}
+
+function isIsoDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(Date.UTC(2000, m - 1, d));
+  dt.setUTCFullYear(y);
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+const isIsoDateTime = (s: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !isNaN(Date.parse(s));
+/** Years a date may have: 1800–2299 (≈ Jalali 1179–1678); a mistyped Jalali date can overflow centuries away. */
+const plausibleYear = (s: string) => { const y = Number(s.slice(0, 4)); return y >= 1800 && y <= 2299; };
+const hasStaticOptions = (f: FieldComponent) => (f.options?.length ?? 0) > 0 && !f.optionsSource;
+const inOptions = (f: FieldComponent, v: unknown) => f.options!.some((o) => o.value === jsString(v));
+const CHOICE_ERROR = "گزینهٔ انتخاب‌شده معتبر نیست.";
+const VALUE_ERROR = "مقدار درست نیست.";
+
+/** Types whose value is one scalar: a list or an object is never theirs (String(["x"]) is "x"). */
+const ONE_VALUE = new Set([
+  "text", "textarea", "richtext", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode",
+  "number", "currency", "percent", "rating", "slider", "date", "datetime", "time", "select", "radio", "checkbox", "switch",
+]);
+
+/** The message of a value that is not of the field's type. */
+export function typeError(type: string): string {
+  switch (type) {
+    case "number": case "currency": case "percent": case "rating": case "slider": return "عدد درست نیست.";
+    case "nationalCode": return "کد ملی درست نیست.";
+    case "legalId": return "شناسهٔ ملی درست نیست.";
+    case "sheba": return "شمارهٔ شبا درست نیست.";
+    case "card": return "شمارهٔ کارت درست نیست.";
+    case "mobile": return "شمارهٔ همراه درست نیست.";
+    case "postalCode": return "کد پستی درست نیست.";
+    case "email": return "ایمیل درست نیست.";
+    case "phone": return "شمارهٔ تلفن درست نیست.";
+    case "date": return "تاریخ درست نیست.";
+    case "datetime": return "تاریخ و ساعت درست نیست.";
+    case "time": return "ساعت درست نیست.";
+    case "select": case "radio": case "multiselect": case "checkboxes": return CHOICE_ERROR;
+    default: return VALUE_ERROR;
+  }
+}
+
+function checkValue(f: FieldComponent, v: unknown, scope: Record<string, any>): string | null {
+  return checkType(f, v) ?? (f.type === "grid" ? checkGrid(f, v as unknown[], scope) : checkRules(f, v, scope));
+}
+
+export function checkType(f: FieldComponent, v: unknown): string | null {
+  const s = typeof v === "string" ? v : "";
+  if (v !== null && typeof v === "object" && ONE_VALUE.has(f.type)) return typeError(f.type);
+  switch (f.type) {
+    case "text": case "textarea": case "richtext":
+      if (typeof v === "boolean") return VALUE_ERROR;
+      break;
+    case "checkbox": case "switch":
+      if (typeof v !== "boolean") return VALUE_ERROR;
+      break;
+    case "number": case "currency": case "percent": case "rating": case "slider":
+      if (jsNumber(v) === null) return "عدد درست نیست.";
+      break;
+    case "nationalCode": if (!validNationalCode(jsString(v))) return "کد ملی درست نیست."; break;
+    case "legalId": if (!validLegalId(jsString(v))) return "شناسهٔ ملی درست نیست."; break;
+    case "sheba": if (!validSheba(jsString(v))) return "شمارهٔ شبا درست نیست."; break;
+    case "card": if (!validCard(jsString(v))) return "شمارهٔ کارت درست نیست."; break;
+    case "mobile": if (!validMobile(jsString(v))) return "شمارهٔ همراه درست نیست."; break;
+    case "postalCode": if (!validPostalCode(jsString(v))) return "کد پستی درست نیست."; break;
+    case "email": if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return "ایمیل درست نیست."; break;
+    case "phone": if (!/^\+?\d{4,15}$/.test(enDigits(jsString(v)).replace(/ /g, "").replace(/-/g, ""))) return "شمارهٔ تلفن درست نیست."; break;
+    case "date": if (!isIsoDate(s) || !plausibleYear(s)) return "تاریخ درست نیست."; break;
+    case "datetime": if (!isIsoDateTime(s) || !plausibleYear(s)) return "تاریخ و ساعت درست نیست."; break;
+    case "time": if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(s)) return "ساعت درست نیست."; break;
+    case "select": case "radio":
+      if (hasStaticOptions(f) && !inOptions(f, v)) return CHOICE_ERROR;
+      break;
+    case "multiselect": case "checkboxes":
+      if (!Array.isArray(v) || v.some((x) => x !== null && typeof x === "object")) return CHOICE_ERROR;
+      if (hasStaticOptions(f) && v.some((x) => !inOptions(f, x))) return CHOICE_ERROR;
+      break;
+    case "grid":
+      if (!Array.isArray(v)) return "مقدار جدول درست نیست.";
+      break;
+  }
+  return null;
+}
+
+const patterns = new Map<string, RegExp | null>();
+function pattern(p: string): RegExp | null {
+  if (!patterns.has(p)) {
+    try {
+      patterns.set(p, new RegExp(p));
+    } catch {
+      patterns.set(p, null);
+    }
+  }
+  return patterns.get(p)!;
+}
+
+function checkRules(f: FieldComponent, v: unknown, scope: Record<string, any>): string | null {
+  const val = f.validation;
+  if (!val) return null;
+  const has = (x: unknown): x is number => x !== undefined && x !== null && (x as any) !== "";
+  if (Array.isArray(v)) {
+    if (has(val.min) && v.length < val.min) return `دست‌کم ${faNum(val.min)} مورد انتخاب کنید.`;
+    if (has(val.max) && v.length > val.max) return `حداکثر ${faNum(val.max)} مورد مجاز است.`;
+  } else {
+    const n = jsNumber(v);
+    if (has(val.min) && n !== null && n < val.min) return `حداقل ${faNum(val.min)} است.`;
+    if (has(val.max) && n !== null && n > val.max) return `حداکثر ${faNum(val.max)} است.`;
+    const s = typeof v === "string" ? v : "";
+    if (has(val.minLength) && s.length < val.minLength) return `دست‌کم ${faNum(val.minLength)} نویسه لازم است.`;
+    if (has(val.maxLength) && s.length > val.maxLength) return `حداکثر ${faNum(val.maxLength)} نویسه مجاز است.`;
+    if (val.pattern && s.length > 0) {
+      const re = pattern(val.pattern);
+      if (re && !re.test(enDigits(s))) return val.patternMessage || "قالب مقدار درست نیست.";
+    }
+  }
+  if (!blank(val.expr) && !tryEval(val.expr, { ...scope, value: v }, true)) return val.exprMessage || "مقدار پذیرفته نیست.";
+  return null;
+}
+
+function checkGrid(f: FieldComponent, rows: unknown[], scope: Record<string, any>): string | null {
+  if (f.minRows !== undefined && f.minRows !== null && rows.length < f.minRows) return `دست‌کم ${faNum(f.minRows)} ردیف لازم است.`;
+  if (f.maxRows !== undefined && f.maxRows !== null && rows.length > f.maxRows) return `حداکثر ${faNum(f.maxRows)} ردیف مجاز است.`;
+  const cols = (f.components ?? []).filter((c) => !COMPUTED_TYPES.includes(c.type) && c.type !== "hidden");
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i] && typeof rows[i] === "object" && !Array.isArray(rows[i]) ? (rows[i] as Record<string, any>) : null;
+    const rs = rowScope(f, row);
+    const sc = { ...scope, ...rs, row: rs };
+    for (const c of cols) {
+      const cv = row?.[c.key];
+      const prefix = `ردیف ${faNum(i + 1)}: `;
+      if (c.required && (c.type === "checkbox" ? cv !== true : empty(cv))) return prefix + requiredMessage(c);
+      if (empty(cv)) continue;
+      const err = checkType(c, cv) ?? checkRules(c, cv, sc);
+      if (err) return prefix + err;
+    }
+  }
+  return checkRules(f, rows, scope);
+}
+
+/** Fields whose options depend on `key` (cascades) are cleared when it changes. */
+function clearDependents(schema: FormSchema, key: string, data: Record<string, any>): Record<string, any> {
+  let next = data;
+  for (const f of flattenFields(schema.components)) {
+    if (f.optionsSource?.dependsOn?.field === key && !empty(next[f.key])) next = clearDependents(schema, f.key, { ...next, [f.key]: null });
+  }
+  return next;
+}
+
+/** The value a cascade compares: a lookup's value, a person's id, otherwise the text. */
+export function keyValue(v: unknown): string | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  if (typeof v === "object" && !Array.isArray(v)) return String((v as any).value ?? (v as any).id ?? "");
+  return String(v);
+}
+
+// ============================================================================ renderer
+
+interface Props {
+  schema: FormSchema;
+  value: Record<string, any>;
+  onChange?: (v: Record<string, any>) => void;
+  fieldStates?: FieldStates;
+  readOnly?: boolean;
+  errors?: FormErrors;
+  /** the form: lookups load options from the server and text fields suggest earlier values */
+  formId?: string;
+  /** version of the rendered schema ("draft" in the designer's preview) */
+  version?: number | "draft";
+  /** keys whose values are masked (sensitive fields the person may not see) */
+  masked?: string[];
+}
+
+interface Ctx {
+  schema: FormSchema;
+  data: Record<string, any>;
+  scope: Record<string, any>;
+  set: (key: string, v: unknown) => void;
+  states?: FieldStates;
+  readOnly?: boolean;
+  errors?: FormErrors;
+  formId?: string;
+  version?: number | "draft";
+  masked?: string[];
+}
+
+const RenderCtx = createContext<Ctx | null>(null);
+const DEFAULT_CTX: Ctx = { schema: { components: [] }, data: {}, scope: {}, set: () => {} };
+/** FieldInput also works on its own (e.g. a designer's default value): then there is no form around it. */
+const useCtx = () => useContext(RenderCtx) ?? DEFAULT_CTX;
+
+export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, errors, formId, version, masked }: Props) {
+  const data = value ?? {};
+  const set = (key: string, v: unknown) => onChange?.(applyCalcs(schema, clearDependents(schema, key, { ...data, [key]: v })));
+  useEffect(() => {
+    // defaults and calculations on first render
+    if (readOnly) return;
+    const withDefaults = { ...data };
+    let changed = false;
+    for (const f of flattenFields(schema.components)) {
+      if (withDefaults[f.key] === undefined && f.default !== undefined && f.default !== null && !COMPUTED_TYPES.includes(f.type)) {
+        withDefaults[f.key] = f.default;
+        changed = true;
+      }
+    }
+    const calc = applyCalcs(schema, withDefaults);
+    if (changed || JSON.stringify(calc) !== JSON.stringify(data)) onChange?.(calc);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [schema]);
+  const scope = useMemo(() => exprScope(schema, data), [schema, data]);
+  const ctx: Ctx = { schema, data, scope, set, states: fieldStates, readOnly, errors, formId, version, masked };
+  return (
+    <RenderCtx.Provider value={ctx}>
+      <Form layout="vertical" component="div">
+        <Nodes list={schema.components} />
+      </Form>
+    </RenderCtx.Provider>
+  );
+}
+
+/** Keys of value fields inside a list of components (errors shown on tabs that hide them). */
+const keysIn = (list: Component[]) => new Set(flattenFields(list).map((f) => f.key));
+
+function Nodes({ list }: { list: Component[] }) {
+  const { scope, errors } = useCtx();
+  return (
+    <Row gutter={12}>
+      {list.map((c) => {
+        if (isContainer(c)) {
+          if (!blank(c.visibleIf) && !tryEval(c.visibleIf, scope, true)) return null;
+          let body: ReactNode;
+          if (c.type === "section") {
+            const inner = <Nodes list={c.components ?? []} />;
+            body = c.collapsible ? (
+              <Collapse style={{ marginBottom: 12 }} defaultActiveKey={[c.key]} items={[{ key: c.key, label: c.label, children: inner }]} />
+            ) : (
+              <Card size="small" title={c.label} style={{ marginBottom: 12 }}>{inner}</Card>
+            );
+          } else if (c.type === "columns") {
+            body = (
+              <Row gutter={12}>
+                {(c.columns ?? []).map((col, i) => (
+                  <Col key={i} xs={24} md={col.width || Math.floor(24 / Math.max(1, c.columns.length))}>
+                    <Nodes list={col.components ?? []} />
+                  </Col>
+                ))}
+              </Row>
+            );
+          } else {
+            body = (
+              <Tabs
+                style={{ marginBottom: 12 }}
+                items={(c.tabs ?? []).map((t) => {
+                  const hasError = !!errors && Object.keys(errors).some((k) => keysIn(t.components ?? []).has(k));
+                  return { key: t.key, label: hasError ? <Badge dot>{t.label}</Badge> : t.label, children: <Nodes list={t.components ?? []} />, forceRender: true };
+                })}
+              />
+            );
+          }
+          return <Col key={c.key} span={24}>{body}</Col>;
+        }
+        const f = c as FieldComponent;
+        if (f.type === "hidden") return null;
+        return (
+          <Col key={f.key} xs={24} md={f.width && f.width >= 1 && f.width <= 24 ? f.width : 24}>
+            <Field f={f} />
+          </Col>
+        );
+      })}
+    </Row>
+  );
+}
+
+function Field({ f }: { f: FieldComponent }) {
+  const { scope, data, set, states, readOnly, errors, masked } = useCtx();
+  if (f.type === "divider") return <Divider>{f.label}</Divider>;
+  if (f.type === "html") return <Html content={f.content ?? f.label} />;
+  const mode = fieldMode(f, scope, states, readOnly);
+  if (!mode.visible) return null;
+  const v = data[f.key];
+  const err = errors?.[f.key];
+  const isMasked = !!masked?.includes(f.key) && typeof v === "string" && v.startsWith("••");
+  return (
+    <Form.Item label={f.label} required={mode.required} help={err ?? f.help} validateStatus={err ? "error" : undefined}>
+      {isMasked ? (
+        <Space>
+          <Input className="ltr" value={v} disabled style={{ width: 200 }} />
+          {!mode.readOnly && <Button size="small" icon={<EditOutlined />} onClick={() => set(f.key, null)}>مقدار تازه</Button>}
+        </Space>
+      ) : (
+        <FieldInput f={f} v={v} onChange={(x) => set(f.key, x)} disabled={mode.readOnly} path={f.key} />
+      )}
+    </Form.Item>
+  );
+}
+
+const ltr = { direction: "ltr" as const, textAlign: "left" as const };
+
+/** One input for any field type (also grid cells: `path` "grid.column", `row` the cell's row). */
+export function FieldInput({ f, v, onChange, disabled, path, row }: { f: FieldComponent; v: any; onChange: (v: unknown) => void; disabled: boolean; path: string; row?: Record<string, any> }) {
+  const options = useMemo(() => f.options ?? [], [f.options]);
+  switch (f.type) {
+    case "text":
+      return <TextInput f={f} v={v} onChange={onChange} disabled={disabled} />;
+    case "textarea": return <Input.TextArea rows={4} value={v ?? ""} onChange={(e) => onChange(e.target.value)} disabled={disabled} placeholder={f.placeholder} />;
+    case "richtext": return <Input.TextArea rows={8} value={v ?? ""} onChange={(e) => onChange(e.target.value)} disabled={disabled} placeholder={f.placeholder} />;
+    case "number": case "percent":
+      return <InputNumber style={{ width: "100%" }} value={v} onChange={onChange} disabled={disabled} precision={f.decimals} suffix={f.type === "percent" ? "٪" : undefined}
+        min={f.validation?.min} max={f.validation?.max} placeholder={f.placeholder} />;
+    case "currency":
+      return (
+        <>
+          <InputNumber style={{ width: "100%" }} value={v} onChange={onChange} disabled={disabled} suffix="ریال" placeholder={f.placeholder}
+            formatter={(x) => (x === undefined || x === null || x === "" ? "" : String(x).replace(/\B(?=(\d{3})+(?!\d))/g, ","))}
+            parser={(x) => Number(enDigits(x ?? "").replace(/[,٬]/g, "")) as any} />
+          {f.showWords !== false && typeof v === "number" && v !== 0 ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>{numberToWords(v)} ریال</Typography.Text> : null}
+        </>
+      );
+    case "email":
+      return <Input style={ltr} value={v ?? ""} onChange={(e) => onChange(e.target.value.trim())} disabled={disabled} placeholder={f.placeholder ?? "name@example.com"} />;
+    case "mobile": case "phone": case "nationalCode": case "legalId": case "postalCode":
+      return <Input style={ltr} inputMode="numeric" value={v ?? ""} onChange={(e) => onChange(enDigits(e.target.value))} disabled={disabled} placeholder={f.placeholder}
+        maxLength={f.type === "nationalCode" ? 10 : f.type === "legalId" ? 11 : f.type === "postalCode" ? 10 : undefined} />;
+    case "sheba": {
+      const bank = validSheba(v) ? shebaBank(v) : undefined;
+      return (
+        <>
+          <Input style={ltr} prefix="IR" value={String(v ?? "").replace(/^IR/i, "")} disabled={disabled} maxLength={24} inputMode="numeric"
+            onChange={(e) => { const d = enDigits(e.target.value).replace(/\D/g, ""); onChange(d ? "IR" + d : null); }} />
+          {bank && <Typography.Text type="secondary" style={{ fontSize: 12 }}>بانک {bank}</Typography.Text>}
+        </>
+      );
+    }
+    case "card":
+      return (
+        <>
+          <Input style={ltr} value={v ?? ""} onChange={(e) => onChange(enDigits(e.target.value).replace(/\D/g, ""))} disabled={disabled} maxLength={16} inputMode="numeric" />
+          {validCard(v) && cardBank(v) && <Typography.Text type="secondary" style={{ fontSize: 12 }}>بانک {cardBank(v)}</Typography.Text>}
+        </>
+      );
+    case "date": return <JalaliInput value={v} onChange={onChange} disabled={disabled} placeholder={f.placeholder} />;
+    case "datetime": return <JalaliInput value={v} onChange={onChange} disabled={disabled} withTime placeholder={f.placeholder} />;
+    case "time": return <Input style={ltr} type="time" value={v ?? ""} onChange={(e) => onChange(e.target.value || null)} disabled={disabled} />;
+    case "select": case "radio": case "multiselect": case "checkboxes":
+      if (f.optionsSource) return <RemoteChoice f={f} v={v} onChange={onChange} disabled={disabled} path={path} row={row} />;
+      if (f.type === "select") return <Select value={v ?? undefined} onChange={(x) => onChange(x ?? null)} disabled={disabled} options={options} allowClear showSearch optionFilterProp="label" placeholder={f.placeholder} style={{ width: "100%" }} />;
+      if (f.type === "multiselect") return <Select mode="multiple" value={v ?? []} onChange={onChange} disabled={disabled} options={options} optionFilterProp="label" placeholder={f.placeholder} style={{ width: "100%" }} />;
+      if (f.type === "radio") return <Radio.Group value={v} onChange={(e) => onChange(e.target.value)} disabled={disabled} options={options} />;
+      return <Checkbox.Group value={v ?? []} onChange={onChange} disabled={disabled} options={options} />;
+    case "checkbox": return <Checkbox checked={v === true} onChange={(e) => onChange(e.target.checked)} disabled={disabled}>{f.placeholder}</Checkbox>;
+    case "switch": return <Switch checked={!!v} onChange={onChange} disabled={disabled} />;
+    case "rating": return <Rate value={v ?? 0} onChange={onChange} disabled={disabled} count={f.validation?.max && f.validation.max <= 10 ? f.validation.max : 5} />;
+    case "slider": return <Slider value={v ?? f.validation?.min ?? 0} onChange={onChange} disabled={disabled} min={f.validation?.min ?? 0} max={f.validation?.max ?? 100} />;
+    case "user": case "users": case "group": case "orgUnit": {
+      const types = f.type === "group" ? (["group"] as const) : f.type === "orgUnit" ? (["org_unit"] as const) : (["user"] as const);
+      if (disabled) {
+        const list: Principal[] = Array.isArray(v) ? v : v ? [v] : [];
+        return list.length ? <Space wrap>{list.map((p, i) => <Tag key={p.id ?? i}>{p.name}</Tag>)}</Space> : <Typography.Text type="secondary">—</Typography.Text>;
+      }
+      return <PrincipalPicker types={[...types]} multiple={f.type === "users"} value={v ?? (f.type === "users" ? [] : null)} onChange={onChange} placeholder={f.placeholder} style={{ width: "100%" }} />;
+    }
+    case "file": case "files": case "image":
+      return <FilesInput f={f} value={v} onChange={onChange} disabled={disabled} />;
+    case "signature":
+      return <SignatureInput value={v} onChange={onChange} disabled={disabled} />;
+    case "lookup":
+      return <LookupInput f={f} v={v} onChange={onChange} disabled={disabled} path={path} row={row} />;
+    case "grid":
+      return <Grid f={f} v={Array.isArray(v) ? v : []} onChange={onChange} disabled={disabled} />;
+    case "calc": case "autonumber":
+      return <Input value={v === null || v === undefined ? "" : typeof v === "number" ? faNum(v) : typeof v === "object" ? JSON.stringify(v) : String(v)} disabled style={typeof v === "number" ? ltr : undefined} />;
+    default:
+      return <Input value={v ?? ""} onChange={(e) => onChange(e.target.value)} disabled={disabled} placeholder={f.placeholder} />;
+  }
+}
+
+/** Short text with the person's earlier values of this field as suggestions (no model involved). */
+function TextInput({ f, v, onChange, disabled }: { f: FieldComponent; v: any; onChange: (v: unknown) => void; disabled: boolean }) {
+  const { formId, version } = useCtx();
+  const [open, setOpen] = useState(false);
+  const enabled = !!formId && version !== "draft" && !f.sensitive && !disabled && open;
+  const q = typeof v === "string" ? v : "";
+  const suggest = useQuery({
+    queryKey: ["form-suggest", formId, f.key, q],
+    queryFn: () => api.get<{ value: string }[]>(`/forms/${formId}/suggest`, { field: f.key, q, scope: "mine", limit: 6 }),
+    enabled,
+    staleTime: 60_000,
+  });
+  if (!formId || f.sensitive) return <Input value={v ?? ""} onChange={(e) => onChange(e.target.value)} disabled={disabled} placeholder={f.placeholder} />;
+  return (
+    <AutoComplete
+      value={v ?? ""}
+      onChange={(x) => onChange(x)}
+      disabled={disabled}
+      placeholder={f.placeholder}
+      onFocus={() => setOpen(true)}
+      options={(suggest.data ?? []).filter((s) => s.value !== v).map((s) => ({ value: s.value, label: s.value }))}
+      style={{ width: "100%" }}
+    />
+  );
+}
+
+interface RemoteOption { value: string; label: string; recordId?: string }
+
+/** Options of a field from another form's records (security-trimmed by the server), cascading on `dependsOn`. */
+function useRemoteOptions(f: FieldComponent, path: string, q: string, row?: Record<string, any>) {
+  const { formId, version, scope } = useCtx();
+  const dep = f.optionsSource?.dependsOn?.field;
+  const depends = dep ? keyValue(row?.[dep] ?? scope[dep]) : undefined;
+  const query = useQuery({
+    queryKey: ["form-options", formId, version, path, depends ?? "", q],
+    queryFn: () => api.get<RemoteOption[]>(`/forms/${formId}/options/${path}`, { q, depends, version: version === undefined ? undefined : String(version) }),
+    enabled: !!formId && !!f.optionsSource?.formKey && !!f.optionsSource?.valueField && (!dep || !!depends),
+    staleTime: 60_000,
+  });
+  return { ...query, waiting: !!dep && !depends };
+}
+
+function RemoteChoice({ f, v, onChange, disabled, path, row }: { f: FieldComponent; v: any; onChange: (v: unknown) => void; disabled: boolean; path: string; row?: Record<string, any> }) {
+  const [q, setQ] = useState("");
+  const { data, isFetching, waiting } = useRemoteOptions(f, path, q, row);
+  const options = (data ?? []).map((o) => ({ value: o.value, label: o.label }));
+  const multiple = f.type === "multiselect" || f.type === "checkboxes";
+  if (!multiple && f.type === "radio" && options.length <= 8 && !q) return <Radio.Group value={v} onChange={(e) => onChange(e.target.value)} disabled={disabled} options={options} />;
+  return (
+    <Select
+      mode={multiple ? "multiple" : undefined}
+      value={v ?? (multiple ? [] : undefined)}
+      onChange={(x) => onChange(x ?? null)}
+      disabled={disabled || waiting}
+      placeholder={waiting ? "ابتدا فیلد وابسته را پر کنید" : f.placeholder}
+      showSearch
+      filterOption={false}
+      onSearch={setQ}
+      loading={isFetching}
+      allowClear
+      options={options}
+      style={{ width: "100%" }}
+    />
+  );
+}
+
+/** A record of another form: value {value, label, recordId}; labels come from the server. */
+function LookupInput({ f, v, onChange, disabled, path, row }: { f: FieldComponent; v: any; onChange: (v: unknown) => void; disabled: boolean; path: string; row?: Record<string, any> }) {
+  const [q, setQ] = useState("");
+  const { data, isFetching, waiting } = useRemoteOptions(f, path, q, row);
+  const current = v && typeof v === "object" ? (v as RemoteOption) : v ? { value: String(v), label: String(v) } : null;
+  const options = [...(current && !(data ?? []).some((o) => o.value === current.value) ? [current] : []), ...(data ?? [])];
+  if (disabled) return <Input value={current?.label ?? current?.value ?? ""} disabled />;
+  return (
+    <Select
+      showSearch
+      filterOption={false}
+      onSearch={setQ}
+      loading={isFetching}
+      allowClear
+      disabled={waiting}
+      placeholder={waiting ? "ابتدا فیلد وابسته را پر کنید" : f.placeholder ?? "جستجو…"}
+      value={current?.value}
+      options={options.map((o) => ({ value: o.value, label: o.label }))}
+      onChange={(val) => {
+        const o = options.find((x) => x.value === val);
+        onChange(o ? { value: o.value, label: o.label, recordId: o.recordId ?? null } : null);
+      }}
+      style={{ width: "100%" }}
+    />
+  );
+}
+
+interface FileRef { id: string; name: string; size?: number; contentType?: string }
+
+function FilesInput({ f, value, onChange, disabled }: { f: FieldComponent; value: any; onChange: (v: unknown) => void; disabled: boolean }) {
+  const multiple = f.type === "files";
+  const image = f.type === "image";
+  const list: FileRef[] = Array.isArray(value) ? value : value ? [value] : [];
+  const accept = f.accept ?? (image ? "image/*" : undefined);
+  return (
+    <Upload
+      accept={accept}
+      multiple={multiple}
+      disabled={disabled}
+      listType={image ? "picture-card" : "text"}
+      fileList={list.map((x) => ({ uid: x.id, name: x.name, status: "done" as const, url: api.fileUrl(x.id), thumbUrl: image ? api.fileUrl(x.id) : undefined }))}
+      beforeUpload={(file) => {
+        if (f.maxSizeMb && file.size > f.maxSizeMb * 1024 * 1024) {
+          message.error(`حجم «${file.name}» بیش از ${faNum(f.maxSizeMb)} مگابایت است.`);
+          return Upload.LIST_IGNORE;
+        }
+        return true;
+      }}
+      customRequest={async ({ file, onSuccess, onError }) => {
+        try {
+          const [up] = await api.upload([file as File]);
+          const item: FileRef = { id: up.id, name: up.name, size: up.size, contentType: up.contentType };
+          onChange(multiple ? [...list, item] : item);
+          onSuccess?.(up);
+        } catch (e: any) {
+          message.error(errorMessage(e));
+          onError?.(e);
+        }
+      }}
+      onRemove={(file) => {
+        const rest = list.filter((x) => x.id !== file.uid);
+        onChange(multiple ? rest : null);
+      }}
+    >
+      {!disabled && (multiple || list.length === 0) && (image
+        ? <div><PlusOutlined /><div style={{ marginTop: 4 }}>تصویر</div></div>
+        : <Button icon={<UploadOutlined />}>انتخاب فایل</Button>)}
+    </Upload>
+  );
+}
+
+/** Handwritten signature on a canvas, stored as a PNG upload (or an uploaded image). */
+function SignatureInput({ value, onChange, disabled }: { value: any; onChange: (v: unknown) => void; disabled: boolean }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const drawing = useRef(false);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const current = value && typeof value === "object" ? (value as FileRef) : null;
+  if (current || disabled)
+    return current ? (
+      <Space orientation="vertical">
+        <Image src={api.fileUrl(current.id)} alt="امضا" width={240} style={{ background: "#fff", border: "1px solid #eee" }} />
+        {!disabled && <Button size="small" onClick={() => onChange(null)}>امضای دوباره</Button>}
+      </Space>
+    ) : <Typography.Text type="secondary">—</Typography.Text>;
+  const point = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) * e.currentTarget.width) / r.width, y: ((e.clientY - r.top) * e.currentTarget.height) / r.height };
+  };
+  const save = async () => {
+    const c = canvas.current;
+    if (!c) return;
+    setSaving(true);
+    try {
+      const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve, "image/png"));
+      if (!blob) return;
+      const [up] = await api.upload([new File([blob], "signature.png", { type: "image/png" })]);
+      onChange({ id: up.id, name: up.name, size: up.size, contentType: up.contentType });
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <Space orientation="vertical" style={{ width: "100%" }}>
+      <canvas
+        ref={canvas}
+        width={480}
+        height={160}
+        style={{ width: "100%", maxWidth: 480, height: 160, background: "#fff", border: "1px dashed #c9cdd4", borderRadius: 6, touchAction: "none", cursor: "crosshair" }}
+        onPointerDown={(e) => {
+          drawing.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const ctx = e.currentTarget.getContext("2d")!;
+          const p = point(e);
+          ctx.lineWidth = 2.2;
+          ctx.lineCap = "round";
+          ctx.strokeStyle = "#1a2b4c";
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+        }}
+        onPointerMove={(e) => {
+          if (!drawing.current) return;
+          const ctx = e.currentTarget.getContext("2d")!;
+          const p = point(e);
+          ctx.lineTo(p.x, p.y);
+          ctx.stroke();
+          setDirty(true);
+        }}
+        onPointerUp={() => { drawing.current = false; }}
+      />
+      <Space>
+        <Button size="small" onClick={() => { const c = canvas.current; c?.getContext("2d")?.clearRect(0, 0, c.width, c.height); setDirty(false); }}>پاک کردن</Button>
+        <Button size="small" type="primary" disabled={!dirty} loading={saving} onClick={save}>ثبت امضا</Button>
+        <Upload accept="image/*" showUploadList={false} customRequest={async ({ file }) => {
+          try {
+            const [up] = await api.upload([file as File]);
+            onChange({ id: up.id, name: up.name, size: up.size, contentType: up.contentType });
+          } catch (e) {
+            message.error(errorMessage(e));
+          }
+        }}>
+          <Button size="small" icon={<PaperClipOutlined />}>تصویر امضا</Button>
+        </Upload>
+      </Space>
+    </Space>
+  );
+}
+
+function Grid({ f, v, onChange, disabled }: { f: FieldComponent; v: any[]; onChange: (v: unknown) => void; disabled: boolean }) {
+  const cols = (f.components ?? []).filter((c) => !NON_VALUE_TYPES.includes(c.type) && c.type !== "hidden");
+  const setCell = (i: number, key: string, x: unknown) => onChange(v.map((r, j) => (j === i ? { ...(r ?? {}), [key]: x } : r)));
+  const totals = f.totals ?? [];
+  return (
+    <>
+      <Table
+        size="small"
+        pagination={false}
+        rowKey="__row"
+        dataSource={v.map((r, i) => ({ ...(r ?? {}), __row: i }))}
+        scroll={{ x: true }}
+        locale={{ emptyText: "ردیفی نیست" }}
+        columns={[
+          { title: "#", key: "_n", width: 40, render: (_: any, __: any, i: number) => faNum(i + 1) },
+          ...cols.map((c) => ({
+            title: c.label + (c.required ? " *" : ""),
+            key: c.key,
+            render: (_: any, row: any, i: number) => (
+              <div style={{ minWidth: c.type === "textarea" ? 220 : 140 }}>
+                <FieldInput f={c} v={row?.[c.key]} row={row ?? {}} path={`${f.key}.${c.key}`} onChange={(x) => setCell(i, c.key, x)}
+                  disabled={disabled || COMPUTED_TYPES.includes(c.type)} />
+              </div>
+            ),
+          })),
+          ...(disabled ? [] : [{
+            title: "", key: "_x", width: 40,
+            render: (_: any, __: any, i: number) => <Button type="text" danger icon={<DeleteOutlined />} onClick={() => onChange(v.filter((_, j) => j !== i))} />,
+          }]),
+        ]}
+        summary={() => totals.length > 0 && v.length > 0 ? (
+          <Table.Summary.Row>
+            <Table.Summary.Cell index={0}>جمع</Table.Summary.Cell>
+            {cols.map((c, i) => (
+              <Table.Summary.Cell key={c.key} index={i + 1}>
+                {totals.includes(c.key) ? <b>{faNum(v.reduce((s, r) => s + (Number(enDigits(String(r?.[c.key] ?? "")).replace(/[,٬]/g, "")) || 0), 0))}</b> : null}
+              </Table.Summary.Cell>
+            ))}
+          </Table.Summary.Row>
+        ) : null}
+      />
+      {!disabled && (!f.maxRows || v.length < f.maxRows) && (
+        <Button size="small" icon={<PlusOutlined />} style={{ marginTop: 8 }} onClick={() => onChange([...v, {}])}>افزودن ردیف</Button>
+      )}
+    </>
+  );
+}
+
+// ---- static content
+
+const ALLOWED_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "UL", "OL", "LI", "H1", "H2", "H3", "H4", "SPAN", "DIV", "A", "SMALL", "BLOCKQUOTE", "HR", "TABLE", "THEAD", "TBODY", "TR", "TD", "TH"]);
+
+/** Keeps a small set of formatting tags and safe links; scripts, styles, events and other attributes are dropped. */
+export function sanitizeHtml(html: string): string {
+  if (typeof DOMParser === "undefined") return html.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c]!);
+  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
+  const clean = (node: Element) => {
+    for (const child of Array.from(node.children)) {
+      if (!ALLOWED_TAGS.has(child.tagName)) {
+        if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "SVG", "MATH"].includes(child.tagName)) child.remove();
+        else child.replaceWith(...Array.from(child.childNodes));
+        continue;
+      }
+      for (const attr of Array.from(child.attributes)) {
+        const keep = child.tagName === "A" && attr.name === "href" && /^(https?:|mailto:|\/)/i.test(attr.value.trim());
+        if (!keep) child.removeAttribute(attr.name);
+      }
+      if (child.tagName === "A") { child.setAttribute("target", "_blank"); child.setAttribute("rel", "noopener noreferrer"); }
+      clean(child);
+    }
+  };
+  const root = doc.body.firstElementChild!;
+  // repeat until stable: unwrapping can expose nested disallowed tags
+  for (let i = 0; i < 5; i++) clean(root);
+  return root.innerHTML;
+}
+
+function Html({ content }: { content: string }) {
+  const html = useMemo(() => sanitizeHtml(content ?? ""), [content]);
+  return <div className="form-html" style={{ marginBottom: 12, lineHeight: 1.9 }} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+/** Bank of a Sheba number (the three digits after the check digits). */
+const SHEBA_BANKS: Record<string, string> = {
+  "010": "مرکزی", "011": "صنعت و معدن", "012": "ملت", "013": "رفاه", "014": "مسکن", "015": "سپه", "016": "کشاورزی", "017": "ملی",
+  "018": "تجارت", "019": "صادرات", "020": "توسعه صادرات", "021": "پست بانک", "022": "توسعه تعاون", "053": "کارآفرین", "054": "پارسیان",
+  "055": "اقتصاد نوین", "056": "سامان", "057": "پاسارگاد", "058": "سرمایه", "059": "سینا", "060": "مهر ایران", "061": "شهر", "062": "آینده",
+  "064": "گردشگری", "066": "دی", "069": "ایران زمین", "070": "رسالت", "078": "خاورمیانه",
+};
+export const shebaBank = (v: unknown): string | undefined => SHEBA_BANKS[enDigits(String(v ?? "")).toUpperCase().replace(/^IR/, "").slice(2, 5)];

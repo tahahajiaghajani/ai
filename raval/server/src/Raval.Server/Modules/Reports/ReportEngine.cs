@@ -1,0 +1,435 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Settings;
+using Raval.Modules.Documents;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
+
+namespace Raval.Modules.Reports;
+
+public sealed record PeriodInfo(DateTime From, DateTime To, string Label)
+{
+    public static PeriodInfo? Of(Period? p) => p is null ? null : new(p.From, p.To, p.Label);
+}
+
+/// <summary>Rows of one executed query, as read (cached briefly).</summary>
+public sealed record RawRows(List<object?[]> Rows, long ElapsedMs, bool Cached);
+
+/// <summary>A report result: columns, rows (d0, d0Label, m0, m0Prev, m0Change …), grand totals and the period.</summary>
+public sealed class QueryResult
+{
+    public string Dataset { get; init; } = "";
+    public string DatasetLabel { get; init; } = "";
+    public string Noun { get; init; } = "";
+    public List<ResultColumn> Columns { get; init; } = [];
+    public List<JsonObject> Rows { get; set; } = [];
+    public JsonObject? Totals { get; set; }
+    public PeriodInfo? Period { get; init; }
+    public PeriodInfo? ComparePeriod { get; set; }
+    public bool Truncated { get; init; }
+    public bool Cached { get; init; }
+    public long ElapsedMs { get; init; }
+    /// <summary>The moment the result describes ("today" for partial periods).</summary>
+    public DateTime AsOf { get; init; } = DateTime.UtcNow;
+    public List<string> Warnings { get; init; } = [];
+
+    public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
+    public IEnumerable<ResultColumn> Measures => Columns.Where(c => c.Role == "measure");
+}
+
+/// <summary>Short-lived result cache keyed by compiled SQL + parameters (i.e. by spec and the person's access).</summary>
+public sealed class ReportCache
+{
+    private readonly ConcurrentDictionary<string, (DateTime Expires, RawRows Rows)> _items = new();
+    private const int MaxEntries = 400;
+
+    public bool TryGet(string key, out RawRows rows)
+    {
+        if (_items.TryGetValue(key, out var e) && e.Expires > DateTime.UtcNow) { rows = e.Rows; return true; }
+        rows = null!;
+        return false;
+    }
+
+    public void Set(string key, RawRows rows, TimeSpan ttl)
+    {
+        if (ttl <= TimeSpan.Zero) return;
+        if (_items.Count >= MaxEntries)
+        {
+            var now = DateTime.UtcNow;
+            foreach (var k in _items.Where(x => x.Value.Expires <= now).Select(x => x.Key).ToList()) _items.TryRemove(k, out _);
+            if (_items.Count >= MaxEntries)
+                foreach (var k in _items.OrderBy(x => x.Value.Expires).Take(MaxEntries / 4).Select(x => x.Key).ToList()) _items.TryRemove(k, out _);
+        }
+        _items[key] = (DateTime.UtcNow + ttl, rows);
+    }
+
+    public void Clear() => _items.Clear();
+}
+
+/// <summary>
+/// Runs report specs: validation, compilation with the dataset's row scope, execution in a read-only
+/// transaction with a statement timeout, then labels (options, people, units, Jalali buckets), zero-filled time
+/// gaps, a «سایر» row, grand totals and the comparison with the previous period.
+/// </summary>
+public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, SettingsService settings, ReportCache cache, DocAccess documents,
+    RecordSecurity records, ILogger<ReportEngine> log)
+{
+    public const string Empty = "(خالی)";
+
+    /// <param name="containerOnly">see <see cref="ScopeContext.ContainerOnly"/></param>
+    public ScopeContext Context(UserContext who, bool containerOnly = false) =>
+        new(who, access, db) { ContainerOnly = containerOnly, Documents = documents, Records = records };
+
+    public Task<(DatasetDef Dataset, Scope Scope)> Resolve(ScopeContext sc, string? key, CancellationToken ct = default) => catalog.Resolve(sc, key, ct);
+
+    /// <summary>The spec as it runs for this person: its RQL text (if any) parsed with their fields and names and AND-ed to
+    /// the filters (400 with the parser's Persian messages when it is wrong for them).</summary>
+    public static async Task<QuerySpec> WithRql(ScopeContext sc, QuerySpec spec, DatasetDef ds, Scope scope, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(spec.Rql)) return spec;
+        var applied = await RqlFilter.Apply(spec, ds, scope, spec.Rql, sc, ct);
+        applied.Rql = null;
+        return applied;
+    }
+
+    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default)
+    {
+        var s = await settings.Get<ReportSettings>(ct);
+        var (ds, scope) = await catalog.Resolve(sc, spec.Dataset, ct);
+        spec = await WithRql(sc, spec, ds, scope, ct);
+        QueryCompiler.Validate(ds, spec, scope, s.MaxRows);
+        var ctx = await sc.Condition(ct);
+        var period = Periods.Resolve(spec.TimeRange, sc.NowUtc);
+        var q = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows);
+        var raw = await Execute(q, s, ct);
+        var truncated = raw.Rows.Count > q.Limit;
+        var rows = ToRows(q, raw.Rows.Take(q.Limit));
+
+        JsonObject? totals = null;
+        if (spec.Measures.Count > 0 && spec.Dimensions.Count > 0)
+        {
+            var tq = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, grandTotal: true);
+            totals = ToRows(tq, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
+        }
+        else if (spec.Measures.Count > 0 && spec.Dimensions.Count == 0) totals = rows.FirstOrDefault()?.DeepClone() as JsonObject;
+
+        var result = new QueryResult
+        {
+            Dataset = ds.Key, DatasetLabel = ds.Label, Noun = ds.Noun, Columns = q.Columns, Rows = rows, Totals = totals,
+            Period = PeriodInfo.Of(period), Truncated = truncated, Cached = raw.Cached, ElapsedMs = raw.ElapsedMs, AsOf = sc.NowUtc,
+        };
+        await Label(result.Columns, result.Rows, ct);
+        if (!truncated) GapFill(result, spec, period, sc.NowUtc);
+        if (spec.Others && truncated) AddOthers(result, spec);
+
+        if (spec.Compare is { } mode && period is not null && spec.Measures.Count > 0)
+        {
+            var prevPeriod = Periods.Previous(period, mode);
+            if (period.From < sc.NowUtc && period.To > sc.NowUtc)
+            {
+                // the current period is not over: compare with the same elapsed part of the previous one
+                var cut = prevPeriod.From + (sc.NowUtc - period.From);
+                if (cut < prevPeriod.To) prevPeriod = new Period(prevPeriod.From, cut, prevPeriod.Label + " تا روز مشابه");
+            }
+            var pq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows);
+            var prevRows = ToRows(pq, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
+            var prev = new QueryResult { Columns = pq.Columns, Rows = prevRows };
+            GapFill(prev, spec, prevPeriod, sc.NowUtc);
+            MergePrevious(result, prev, spec, period, prevPeriod);
+            if (spec.Dimensions.Count > 0)
+            {
+                var ptq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows, grandTotal: true);
+                var ptot = ToRows(ptq, (await Execute(ptq, s, ct)).Rows).FirstOrDefault();
+                if (ptot is not null && result.Totals is not null) Change(result.Totals, ptot, result.Measures);
+            }
+            else if (result.Totals is not null && result.Rows.FirstOrDefault() is { } r0)
+                foreach (var m in result.Measures) { result.Totals[m.Key + "Prev"] = r0[m.Key + "Prev"]?.DeepClone(); result.Totals[m.Key + "Change"] = r0[m.Key + "Change"]?.DeepClone(); }
+            result.ComparePeriod = PeriodInfo.Of(prevPeriod);
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------------------------------------ execution
+    public async Task<RawRows> Execute(CompiledQuery q, ReportSettings s, CancellationToken ct)
+    {
+        var key = q.CacheKey;
+        if (cache.TryGet(key, out var hit)) return hit with { Cached = true };
+        var sw = Stopwatch.StartNew();
+        var rows = new List<object?[]>();
+        await using var c = await db.OpenAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(ct);
+        var timeout = Math.Clamp(s.QueryTimeoutSeconds, 1, 600) * 1000;
+        await c.ExecuteAsync(new CommandDefinition($"set transaction read only; set local statement_timeout = {timeout}; set local lock_timeout = 3000",
+            transaction: tx, cancellationToken: ct));
+        try
+        {
+            await using var reader = (DbDataReader)await c.ExecuteReaderAsync(new CommandDefinition(q.Sql, q.Params.ToDapper(), tx, cancellationToken: ct));
+            while (await reader.ReadAsync(ct))
+            {
+                var values = new object?[reader.FieldCount];
+                for (var i = 0; i < reader.FieldCount; i++)
+                    values[i] = await reader.IsDBNullAsync(i, ct) ? null : Plain(reader.GetValue(i));
+                rows.Add(values);
+            }
+        }
+        catch (PostgresException e) when (e.SqlState == "57014")
+        {
+            throw new ApiException(503, "report_timeout", "اجرای گزارش بیش از حد طول کشید؛ بازهٔ زمانی را کوتاه‌تر یا فیلترها را دقیق‌تر کنید.");
+        }
+        catch (PostgresException e) when (e.SqlState is "22P02" or "22003" or "22008" or "22007")
+        {
+            log.LogWarning(e, "report query failed on a value cast");
+            throw ApiException.BadRequest("مقدار یکی از فیلترها با نوع فیلد سازگار نیست.", "bad_value");
+        }
+        catch (PostgresException e) when (e.SqlState is "42883" or "42804")
+        {
+            // an operator or comparison that does not fit a field's type (validation should have refused it): the
+            // definition is wrong, not the database — 422, so a question falls back to the rule-based reading
+            log.LogWarning(e, "report query compared unlike types");
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["spec"] = ["یکی از فیلترها با نوع فیلد خود سازگار نیست."] },
+                "تعریف گزارش کامل یا درست نیست.");
+        }
+        await tx.RollbackAsync(ct);
+        var result = new RawRows(rows, sw.ElapsedMilliseconds, false);
+        cache.Set(key, result, TimeSpan.FromSeconds(s.CacheSeconds));
+        return result;
+    }
+
+    private static object? Plain(object v) => v switch
+    {
+        Guid g => g.ToString(),
+        DateTime d => DateTime.SpecifyKind(d, DateTimeKind.Utc),
+        DateTimeOffset o => o.UtcDateTime,
+        double x when double.IsNaN(x) || double.IsInfinity(x) => null,
+        float x => (double)x,
+        short x => (long)x,
+        _ => v,
+    };
+
+    private static JsonNode? Json(object? v) => v switch
+    {
+        null => null,
+        string s => JsonValue.Create(s),
+        decimal d => JsonValue.Create(d),
+        double x => JsonValue.Create(Math.Round(x, 6)),
+        long l => JsonValue.Create(l),
+        int i => JsonValue.Create(i),
+        bool b => JsonValue.Create(b),
+        DateTime t => JsonValue.Create(t.ToString("O", CultureInfo.InvariantCulture)),
+        _ => JsonValue.Create(Convert.ToString(v, CultureInfo.InvariantCulture)),
+    };
+
+    /// <summary>Rows of a query's result: each column's value, and on the rows that do not show a dimension's value its mask in
+    /// its place (<see cref="CompiledQuery.Masks"/>).</summary>
+    private static List<JsonObject> ToRows(CompiledQuery q, IEnumerable<object?[]> raw) =>
+        raw.Select(values =>
+        {
+            var o = new JsonObject();
+            var cols = q.Columns;
+            for (var i = 0; i < cols.Count && i < values.Length; i++)
+            {
+                var v = values[i];
+                if (cols[i].Role == "measure" && v is decimal d && cols[i].Agg is "avg" or "median" or "p90") v = Math.Round(d, 6);
+                o[cols[i].Key] = Json(v);
+            }
+            foreach (var (index, key) in q.Masks)
+                if (index < values.Length && values[index] is string mask) o[key] = mask;
+            return o;
+        }).ToList();
+
+    // ------------------------------------------------------------------------------------------ labels
+    /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>
+    private static bool IsMask(string s) => s.StartsWith("••••", StringComparison.Ordinal);
+
+    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names, «بله/خیر». A masked
+    /// column keeps the mask; the values it shows on rows the person reads them on are labelled as anywhere else.</summary>
+    public async Task Label(List<ResultColumn> cols, List<JsonObject> rows, CancellationToken ct)
+    {
+        foreach (var c in cols.Where(c => c.Role == "dimension"))
+        {
+            var f = c.Def;
+            var type = f is null ? FieldType.Text : f.Type == FieldType.Multi ? f.ElementType : f.Type;
+            Dictionary<string, string>? names = null;
+            if (c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
+                names = await Names(type, rows.Select(r => r[c.Key] is JsonValue v ? ConditionStr(v) : null).Where(x => x is not null && !(c.Masked && IsMask(x)))!, ct);
+            foreach (var r in rows)
+            {
+                var v = r[c.Key];
+                string label;
+                if (v is null) label = Empty;
+                else if (c.Bucket is { } b) label = Buckets.KeyLabel(b, ScalarOf(v));
+                else
+                {
+                    var s = ConditionStr(v);
+                    label = c.Masked && (IsMask(s) || s.Length == 0) ? s
+                        : type == FieldType.Bool ? (s == "true" ? "بله" : s == "false" ? "خیر" : s)
+                        : names is not null ? names.GetValueOrDefault(s.ToLowerInvariant()) ?? s
+                        : f?.OptionLabel(s) ?? OptionLabelLoose(f, s) ?? (type == FieldType.Number ? Raval.Core.Persian.PersianText.ToPersianDigits(s) : s);
+                }
+                r[c.Key + "Label"] = label;
+            }
+        }
+    }
+
+    private static string? OptionLabelLoose(FieldDef? f, string s) =>
+        f?.Options?.FirstOrDefault(o => string.Equals(o.Value, s, StringComparison.OrdinalIgnoreCase))?.Label;
+
+    private static object? ScalarOf(JsonNode v) => v is JsonValue jv
+        ? (jv.TryGetValue<string>(out var s) ? s : jv.TryGetValue<long>(out var l) ? l : jv.TryGetValue<int>(out var i) ? i : jv.ToJsonString())
+        : v.ToJsonString();
+
+    private static string ConditionStr(JsonNode v) => Raval.Core.Conditions.ConditionEvaluator.Str(v);
+
+    /// <summary>Display names of people, units, groups, processes, libraries or workspaces by id (lower-case keys).</summary>
+    public async Task<Dictionary<string, string>> Names(FieldType type, IEnumerable<string> ids, CancellationToken ct)
+    {
+        var guids = ids.Select(x => Guid.TryParse(x, out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).Distinct().ToArray();
+        if (guids.Length == 0) return [];
+        var sql = type switch
+        {
+            FieldType.User => "select id::text as id, display_name as name from iam.users where id = any(@ids)",
+            FieldType.Unit => "select id::text as id, name from iam.org_units where id = any(@ids)",
+            FieldType.Group => "select id::text as id, name from iam.groups where id = any(@ids)",
+            FieldType.Process => "select id::text as id, name from bpm.processes where id = any(@ids)",
+            FieldType.Library => "select id::text as id, name from docs.libraries where id = any(@ids)",
+            FieldType.Workspace => "select id::text as id, name from core.workspaces where id = any(@ids)",
+            _ => null,
+        };
+        if (sql is null) return [];
+        return (await db.Query<(string Id, string Name)>(sql, new { ids = guids }, ct)).ToDictionary(x => x.Id.ToLowerInvariant(), x => x.Name);
+    }
+
+    // ------------------------------------------------------------------------------------------ post-processing
+    private static string RowKey(JsonObject r, IEnumerable<ResultColumn> dims, Func<int, string, string>? translate = null) =>
+        string.Join("\u001f", dims.Select((c, i) =>
+        {
+            var v = r[c.Key] is JsonNode n ? ConditionStr(n) : "\u0000";
+            return translate is null ? v : translate(i, v);
+        }));
+
+    /// <summary>Zero rows for time buckets without data (one continuous time dimension, optionally with one more dimension).</summary>
+    public static void GapFill(QueryResult res, QuerySpec spec, Period? period, DateTime nowUtc)
+    {
+        if (spec.Measures.Count == 0) return;
+        var dims = res.Dimensions.ToList();
+        var ti = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
+        if (ti < 0 || dims.Count > 2) return;
+        if (spec.Sort.Count > 0 && QueryCompiler.SortPosition(spec, spec.Sort[0].By) != ti + 1) return;
+        var bucket = dims[ti].Bucket!;
+        var tkey = dims[ti].Key;
+        DateTime from, to;
+        var nowEnd = Buckets.Next(bucket, Buckets.StartOf(bucket, Buckets.KeyOf(bucket, nowUtc))!.Value);
+        if (period is not null)
+        {
+            from = period.From;
+            to = period.To < nowEnd ? period.To : nowEnd;
+        }
+        else
+        {
+            var keys = res.Rows.Select(r => r[tkey] is JsonNode n ? ConditionStr(n) : null).Where(k => k is not null).OrderBy(k => k, StringComparer.Ordinal).ToList();
+            if (keys.Count == 0) return;
+            var a = Buckets.StartOf(bucket, keys[0]);
+            var b = Buckets.StartOf(bucket, keys[^1]);
+            if (a is null || b is null) return;
+            from = a.Value;
+            to = Buckets.Next(bucket, b.Value);
+        }
+        var seq = Buckets.Sequence(bucket, from, to);
+        if (seq.Count == 0 || seq.Count > 4000) return;
+        var other = dims.Where((_, i) => i != ti).ToList();
+        var combos = res.Rows
+            .GroupBy(r => RowKey(r, other))
+            .Select(g => g.First())
+            .ToList();
+        if (other.Count == 0) combos = [new JsonObject()];
+        if (combos.Count == 0 || combos.Count > 50 || combos.Count * seq.Count > 20000) return;
+        var existing = new Dictionary<string, JsonObject>();
+        foreach (var r in res.Rows) existing.TryAdd(RowKey(r, dims), r);
+        var filled = new List<JsonObject>();
+        foreach (var combo in combos)
+            foreach (var key in seq)
+            {
+                var row = new JsonObject();
+                foreach (var c in dims)
+                {
+                    if (c.Key == tkey) { row[c.Key] = key; row[c.Key + "Label"] = Buckets.KeyLabel(bucket, key); }
+                    else { row[c.Key] = combo[c.Key]?.DeepClone(); row[c.Key + "Label"] = combo[c.Key + "Label"]?.DeepClone(); }
+                }
+                var k = RowKey(row, dims);
+                if (existing.TryGetValue(k, out var hit)) { filled.Add(hit); continue; }
+                foreach (var m in res.Measures) row[m.Key] = m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+                filled.Add(row);
+            }
+        // rows outside the period (should not exist) and null time keys are kept at the end
+        var seen = filled.ToHashSet();
+        filled.AddRange(res.Rows.Where(r => !seen.Contains(r)));
+        res.Rows = filled;
+    }
+
+    /// <summary>«سایر»: the grand total minus the listed groups (count and sum only).</summary>
+    private static void AddOthers(QueryResult res, QuerySpec spec)
+    {
+        var dims = res.Dimensions.ToList();
+        if (dims.Count != 1 || dims[0].Bucket is not null || res.Totals is null) return;
+        if (!res.Measures.All(m => Aggregations.Additive(m.Agg ?? ""))) return;
+        var row = new JsonObject { [dims[0].Key] = null, [dims[0].Key + "Label"] = "سایر", ["isOther"] = true };
+        var any = false;
+        foreach (var m in res.Measures)
+        {
+            var total = Num(res.Totals[m.Key]) ?? 0;
+            var shown = res.Rows.Sum(r => Num(r[m.Key]) ?? 0);
+            var rest = total - shown;
+            if (rest > 0) any = true;
+            row[m.Key] = JsonValue.Create(Math.Max(0, rest));
+        }
+        if (any) res.Rows.Add(row);
+    }
+
+    public static decimal? Num(JsonNode? n) => n is JsonValue v
+        ? (v.TryGetValue<decimal>(out var d) ? d : v.TryGetValue<long>(out var l) ? l : v.TryGetValue<int>(out var i) ? i : v.TryGetValue<double>(out var x) ? (decimal)x : null)
+        : null;
+
+    private static void Change(JsonObject cur, JsonObject prev, IEnumerable<ResultColumn> measures)
+    {
+        foreach (var m in measures)
+        {
+            var a = Num(cur[m.Key]);
+            var b = Num(prev[m.Key]);
+            cur[m.Key + "Prev"] = b is null ? null : JsonValue.Create(b.Value);
+            cur[m.Key + "Change"] = a is null || b is null || b == 0 ? null : JsonValue.Create(Math.Round((double)((a.Value - b.Value) / Math.Abs(b.Value)), 4));
+        }
+    }
+
+    /// <summary>Previous-period values next to current ones (m0Prev, m0Change); time buckets are aligned by position.</summary>
+    private static void MergePrevious(QueryResult cur, QueryResult prev, QuerySpec spec, Period period, Period prevPeriod)
+    {
+        var dims = cur.Dimensions.ToList();
+        var ti = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
+        Func<int, string, string>? translate = null;
+        if (ti >= 0)
+        {
+            var bucket = dims[ti].Bucket!;
+            var a = Buckets.Sequence(bucket, period.From, period.To);
+            var b = Buckets.Sequence(bucket, prevPeriod.From, prevPeriod.To);
+            var map = new Dictionary<string, string>();
+            for (var i = 0; i < Math.Min(a.Count, b.Count); i++) map[b[i]] = a[i];
+            translate = (i, v) => i == ti ? map.GetValueOrDefault(v, "\u0001" + v) : v;
+        }
+        var byKey = new Dictionary<string, JsonObject>();
+        foreach (var r in prev.Rows) byKey.TryAdd(RowKey(r, dims, translate), r);
+        foreach (var r in cur.Rows)
+        {
+            if (r["isOther"] is not null) continue;
+            if (byKey.TryGetValue(RowKey(r, dims), out var p)) Change(r, p, cur.Measures);
+            else foreach (var m in cur.Measures) { r[m.Key + "Prev"] = null; r[m.Key + "Change"] = null; }
+        }
+    }
+}

@@ -1,0 +1,357 @@
+// Small editors of the properties panel. Inputs commit on blur (one undo step per edit, not per key).
+import { useEffect, useState, type ReactNode } from "react";
+import { Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip } from "antd";
+import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
+import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
+
+/**
+ * Commits what is still being typed: a LazyInput writes to the diagram only on blur, so anything that reads the diagram
+ * while one has focus (Ctrl+S, which does not move the focus) blurs it first. React runs the blur handler synchronously.
+ */
+export function flushPendingEdits() {
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.blur();
+}
+
+export function LazyInput({ value, onCommit, placeholder, ltr, textarea, rows = 3, disabled }: {
+  value?: string | null;
+  onCommit: (v: string) => void;
+  placeholder?: string;
+  ltr?: boolean;
+  textarea?: boolean;
+  rows?: number;
+  disabled?: boolean;
+}) {
+  const [v, setV] = useState(value ?? "");
+  useEffect(() => setV(value ?? ""), [value]);
+  const commit = () => { if ((value ?? "") !== v) onCommit(v); };
+  const style = ltr ? { direction: "ltr" as const, textAlign: "left" as const, fontFamily: "monospace" } : undefined;
+  return textarea ? (
+    <Input.TextArea rows={rows} value={v} onChange={(e) => setV(e.target.value)} onBlur={commit} placeholder={placeholder} style={style} disabled={disabled} />
+  ) : (
+    <Input value={v} onChange={(e) => setV(e.target.value)} onBlur={commit} onPressEnter={commit} placeholder={placeholder} style={style} disabled={disabled} />
+  );
+}
+
+export function Field({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+  return (
+    <Form.Item
+      label={
+        <span>
+          {label}
+          {help && (
+            <Tooltip title={help}>
+              <QuestionCircleOutlined style={{ marginInlineStart: 4, color: "#999" }} />
+            </Tooltip>
+          )}
+        </span>
+      }
+    >
+      {children}
+    </Form.Item>
+  );
+}
+
+/** Rows of small objects (mappings, headers, outcomes …) with add/remove. */
+export function ListEditor<T extends Record<string, any>>({ value, onChange, columns, empty, addLabel = "افزودن" }: {
+  value?: T[] | null;
+  onChange: (v: T[]) => void;
+  columns: { key: keyof T & string; placeholder: string; width?: number; ltr?: boolean; render?: (v: any, set: (x: any) => void) => ReactNode }[];
+  empty: T;
+  addLabel?: string;
+}) {
+  const rows = value ?? [];
+  const set = (i: number, key: string, x: any) => onChange(rows.map((r, j) => (j === i ? { ...r, [key]: x } : r)));
+  return (
+    <div>
+      {rows.map((r, i) => (
+        <Row key={i} gutter={4} style={{ marginBottom: 4 }} wrap={false}>
+          {columns.map((c) => (
+            <Col key={c.key} flex={c.width ? `${c.width}px` : 1}>
+              {c.render ? c.render(r[c.key], (x) => set(i, c.key, x)) : (
+                <LazyInput value={r[c.key] ?? ""} placeholder={c.placeholder} ltr={c.ltr} onCommit={(x) => set(i, c.key, x)} />
+              )}
+            </Col>
+          ))}
+          <Col flex="32px">
+            <Button type="text" danger icon={<DeleteOutlined />} onClick={() => onChange(rows.filter((_, j) => j !== i))} />
+          </Col>
+        </Row>
+      ))}
+      <Button size="small" icon={<PlusOutlined />} onClick={() => onChange([...rows, { ...empty }])}>
+        {addLabel}
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * The number and unit the picker shows for a duration: only when it has exactly one part (P3D, PT4H, PT30M). A combined
+ * one (P1DT4H, PT1H30M), months or an expression is edited as text, or the picker would show a part and drop the rest.
+ */
+export function durationParts(value?: string | null): { n: number | null; unit: "D" | "H" | "M" } | null {
+  if (!value) return { n: null, unit: "D" };
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(value);
+  if (!m) return null;
+  const parts = ([[m[1], "D"], [m[2], "H"], [m[3], "M"]] as const).filter(([x]) => x !== undefined);
+  if (parts.length > 1) return null;
+  return parts.length ? { n: +parts[0][0]!, unit: parts[0][1] } : { n: null, unit: "D" };
+}
+
+/** ISO 8601 duration with a friendly picker: number + unit (P3D, PT4H, PT30M); other durations as text. */
+export function DurationInput({ value, onChange: change, allowEmpty = true }: { value?: string | null; onChange?: (v: string | undefined) => void; allowEmpty?: boolean }) {
+  const onChange = (v: string | undefined) => change?.(v);
+  const parsed = durationParts(value);
+  const write = (num: number | null, u: string) => {
+    if (num === null || num === undefined) return onChange(allowEmpty ? undefined : "P1D");
+    onChange(u === "D" ? `P${num}D` : u === "H" ? `PT${num}H` : `PT${num}M`);
+  };
+  if (!parsed) return <LazyInput value={value} ltr onCommit={(x) => onChange(x || undefined)} />;
+  const { n, unit } = parsed;
+  return (
+    <Row gutter={4} wrap={false}>
+      <Col flex={1}>
+        <InputNumber min={1} value={n} onChange={(x) => write(x as number | null, unit)} style={{ width: "100%" }} placeholder="—" />
+      </Col>
+      <Col flex="110px">
+        <Select value={unit} onChange={(u) => write(n ?? 1, u)} options={[{ value: "D", label: "روز" }, { value: "H", label: "ساعت" }, { value: "M", label: "دقیقه" }]} />
+      </Col>
+    </Row>
+  );
+}
+
+export const RULES: { value: string; label: string }[] = [
+  { value: "user", label: "کاربر مشخص" },
+  { value: "candidates", label: "صف (کاربران، گروه‌ها، واحدها، سمت‌ها)" },
+  { value: "initiator", label: "آغازگر پرونده" },
+  { value: "initiatorRole", label: "سمت در واحد یا شعبهٔ آغازگر" },
+  { value: "initiatorManager", label: "مدیر مستقیم آغازگر" },
+  { value: "previousAssigneeManager", label: "مدیر انجام‌دهندهٔ مرحلهٔ قبل" },
+  { value: "managerChain", label: "زنجیرهٔ مدیران (چند سطح بالاتر)" },
+  { value: "unitManager", label: "رئیس یک واحد" },
+  { value: "sameAs", label: "همان انجام‌دهندهٔ مرحلهٔ دیگر" },
+  { value: "roundRobin", label: "چرخشی بین افراد" },
+  { value: "leastLoaded", label: "کم‌بارترین فرد" },
+  { value: "expression", label: "عبارت (پیشرفته)" },
+  { value: "variable", label: "از یک متغیر یا فیلد فرم" },
+  { value: "lane", label: "قاعدهٔ خط (lane)" },
+];
+
+/** Who does a task: the assignment rule and its parameters. */
+export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks, allowNone }: {
+  value?: Record<string, any> | null;
+  onChange: (v: Record<string, any> | undefined) => void;
+  roles: { id: string; name: string }[];
+  unitKinds: string[];
+  userTasks: { id: string; name: string }[];
+  allowNone?: boolean;
+}) {
+  const v = value ?? {};
+  const rule: string | undefined = v.rule;
+  const set = (patch: Record<string, any>) => onChange({ ...v, ...patch });
+  const principals: Principal[] = (v.principals ?? []).map((p: any) => ({ type: p.type, id: p.id, name: p.name ?? p.id }));
+  return (
+    <div>
+      <Select
+        style={{ width: "100%", marginBottom: 8 }}
+        value={rule}
+        allowClear={allowNone}
+        placeholder="قاعدهٔ تخصیص"
+        options={RULES}
+        onChange={(r) => (r ? onChange({ rule: r }) : onChange(undefined))}
+      />
+      {(rule === "user" || rule === "candidates" || rule === "roundRobin" || rule === "leastLoaded") && (
+        <PrincipalPicker
+          multiple
+          types={rule === "user" ? ["user"] : ["user", "group", "org_unit", "role"]}
+          value={principals}
+          style={{ width: "100%" }}
+          onChange={(ps: Principal[]) => set({ principals: ps.map((p) => ({ type: p.type, id: p.id, name: p.name })) })}
+        />
+      )}
+      {rule === "initiatorRole" && (
+        <>
+          <Select style={{ width: "100%", marginBottom: 6 }} placeholder="سمت" value={v.roleId} showSearch optionFilterProp="label"
+            options={roles.map((r) => ({ value: r.id, label: r.name }))}
+            onChange={(roleId) => set({ roleId, roleName: roles.find((r) => r.id === roleId)?.name })} />
+          <Select style={{ width: "100%" }} allowClear placeholder="نزدیک‌ترین واحد از نوع … (اختیاری، مثلاً branch)" value={v.unitKind}
+            options={unitKinds.map((k) => ({ value: k, label: k }))} onChange={(unitKind) => set({ unitKind })} />
+        </>
+      )}
+      {rule === "managerChain" && (
+        <InputNumber min={1} max={10} value={v.levels ?? 1} onChange={(levels) => set({ levels })} prefix="سطح" style={{ width: "100%" }} />
+      )}
+      {rule === "unitManager" && (
+        <PrincipalPicker types={["org_unit"]} style={{ width: "100%" }}
+          value={v.unitId ? { type: "org_unit", id: v.unitId, name: v.unitName ?? "" } : null}
+          onChange={(p: Principal | null) => set({ unitId: p?.id, unitName: p?.name })} />
+      )}
+      {rule === "sameAs" && (
+        <Select style={{ width: "100%" }} placeholder="مرحله" value={v.nodeId} options={userTasks.map((t) => ({ value: t.id, label: t.name }))} onChange={(nodeId) => set({ nodeId })} />
+      )}
+      {rule === "expression" && <LazyInput textarea rows={2} ltr value={v.expression} placeholder='approverId یا ["ali", "sara"]' onCommit={(expression) => set({ expression })} />}
+      {rule === "variable" && <LazyInput ltr value={v.variable} placeholder="approver" onCommit={(variable) => set({ variable })} />}
+    </div>
+  );
+}
+
+export const CONNECTORS = [
+  { value: "http", label: "فراخوانی REST/HTTP" },
+  { value: "soap", label: "فراخوانی SOAP (ESB بانک)" },
+  { value: "email", label: "ارسال ایمیل" },
+  { value: "notification", label: "اعلان درون‌برنامه‌ای" },
+  { value: "formRecord", label: "ثبت یا به‌روزرسانی رکورد فرم" },
+  { value: "ai", label: "کار هوش مصنوعی" },
+  { value: "setVariables", label: "مقداردهی متغیرها" },
+  { value: "dmn", label: "جدول تصمیم" },
+];
+
+/** Service task connectors. Templates use {{expression}} over the process variables. */
+export function ConnectorEditor({ value, onChange, decisions }: { value?: Record<string, any> | null; onChange: (v: Record<string, any> | undefined) => void; decisions: { key: string; name: string }[] }) {
+  const c = value ?? {};
+  const set = (patch: Record<string, any>) => onChange({ ...c, ...patch });
+  const type = c.type as string | undefined;
+  const retries = (
+    <Row gutter={8}>
+      <Col span={12}><Field label="مهلت پاسخ (ثانیه)"><InputNumber min={1} max={600} value={c.timeoutSeconds} onChange={(timeoutSeconds) => set({ timeoutSeconds })} style={{ width: "100%" }} /></Field></Col>
+      <Col span={12}><Field label="تعداد تلاش"><InputNumber min={1} max={20} value={c.retries} onChange={(retries) => set({ retries })} style={{ width: "100%" }} /></Field></Col>
+    </Row>
+  );
+  return (
+    <div>
+      <Field label="نوع اتصال">
+        <Select value={type} options={CONNECTORS} placeholder="انتخاب کنید" onChange={(t) => onChange({ type: t })} />
+      </Field>
+      {type === "http" && (
+        <>
+          <Row gutter={8}>
+            <Col flex="110px"><Field label="روش"><Select value={c.method ?? "GET"} onChange={(method) => set({ method })} options={["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }))} /></Field></Col>
+            <Col flex={1}><Field label="نشانی" help="مثل https://esb.bank/api/customers/{{nationalCode}}"><LazyInput ltr value={c.url} onCommit={(url) => set({ url })} /></Field></Col>
+          </Row>
+          <Field label="سرآیندها">
+            <ListEditor value={Object.entries(c.headers ?? {}).map(([k, v]) => ({ k, v }))} empty={{ k: "", v: "" }}
+              onChange={(rows) => set({ headers: Object.fromEntries(rows.filter((r) => r.k).map((r) => [r.k, r.v])) })}
+              columns={[{ key: "k", placeholder: "نام", ltr: true }, { key: "v", placeholder: "مقدار", ltr: true }]} />
+          </Field>
+          <Field label="بدنهٔ JSON" help="مقادیر {{…}} به صورت JSON درج می‌شوند"><LazyInput textarea ltr rows={4} value={c.body} onCommit={(body) => set({ body })} /></Field>
+          <Field label="ذخیرهٔ کل پاسخ در متغیر"><LazyInput ltr value={c.resultVariable} onCommit={(resultVariable) => set({ resultVariable })} /></Field>
+          <Field label="نگاشت پاسخ" help="عبارت روی response (status، headers، body)">
+            <ListEditor value={c.mappings} empty={{ target: "", expression: "" }} onChange={(mappings) => set({ mappings })}
+              columns={[{ key: "target", placeholder: "متغیر", ltr: true, width: 120 }, { key: "expression", placeholder: "response.body.name", ltr: true }]} />
+          </Field>
+          <Field label="خطاهای کسب‌وکار" help="وقتی شرط برقرار است خطای BPMN با این کد رخ می‌دهد">
+            <ListEditor value={c.errorMapping} empty={{ when: "", errorCode: "" }} onChange={(errorMapping) => set({ errorMapping })}
+              columns={[{ key: "when", placeholder: "response.status == 404", ltr: true }, { key: "errorCode", placeholder: "NOT_FOUND", ltr: true, width: 120 }]} />
+          </Field>
+          {retries}
+        </>
+      )}
+      {type === "soap" && (
+        <>
+          <Field label="نشانی سرویس"><LazyInput ltr value={c.url} onCommit={(url) => set({ url })} /></Field>
+          <Row gutter={8}>
+            <Col flex={1}><Field label="SOAPAction"><LazyInput ltr value={c.soapAction} onCommit={(soapAction) => set({ soapAction })} /></Field></Col>
+            <Col flex="100px"><Field label="نسخه"><Select value={c.soapVersion ?? "1.1"} onChange={(soapVersion) => set({ soapVersion })} options={[{ value: "1.1", label: "1.1" }, { value: "1.2", label: "1.2" }]} /></Field></Col>
+          </Row>
+          <Field label="پاکت (Envelope)" help="مقادیر {{…}} با escape درج می‌شوند"><LazyInput textarea ltr rows={6} value={c.envelope} onCommit={(envelope) => set({ envelope })} /></Field>
+          <Field label="فضاهای نام">
+            <ListEditor value={Object.entries(c.namespaces ?? {}).map(([k, v]) => ({ k, v }))} empty={{ k: "", v: "" }}
+              onChange={(rows) => set({ namespaces: Object.fromEntries(rows.filter((r) => r.k).map((r) => [r.k, r.v])) })}
+              columns={[{ key: "k", placeholder: "پیشوند", ltr: true, width: 80 }, { key: "v", placeholder: "http://…", ltr: true }]} />
+          </Field>
+          <Field label="نگاشت XPath">
+            <ListEditor value={c.mappings} empty={{ target: "", xpath: "" }} onChange={(mappings) => set({ mappings })}
+              columns={[{ key: "target", placeholder: "متغیر", ltr: true, width: 120 }, { key: "xpath", placeholder: "string(//ns:Name)", ltr: true }]} />
+          </Field>
+          {retries}
+        </>
+      )}
+      {type === "email" && (
+        <>
+          <Field label="گیرندگان" help="نشانی‌ها با ، جدا شوند؛ {{email}} مجاز است"><LazyInput ltr value={typeof c.to === "string" ? c.to : ""} onCommit={(to) => set({ to })} /></Field>
+          <Field label="رونوشت"><LazyInput ltr value={c.cc} onCommit={(cc) => set({ cc })} /></Field>
+          <Field label="موضوع"><LazyInput value={c.subject} onCommit={(subject) => set({ subject })} /></Field>
+          <Field label="متن"><LazyInput textarea rows={4} value={c.body} onCommit={(body) => set({ body })} /></Field>
+          <Checkbox checked={!!c.html} onChange={(e) => set({ html: e.target.checked })}>HTML</Checkbox>
+          {retries}
+        </>
+      )}
+      {type === "notification" && (
+        <>
+          <Field label="گیرندگان">
+            <Checkbox.Group style={{ marginBottom: 6 }}
+              value={(c.to ?? []).filter((x: any) => typeof x === "string")}
+              onChange={(special) => set({ to: [...special, ...(c.to ?? []).filter((x: any) => typeof x !== "string")] })}
+              options={[{ value: "initiator", label: "آغازگر" }, { value: "participants", label: "همهٔ شرکت‌کنندگان" }, { value: "assignees", label: "انجام‌دهندگان جاری" }]} />
+            <PrincipalPicker multiple style={{ width: "100%" }}
+              value={(c.to ?? []).filter((x: any) => typeof x !== "string")}
+              onChange={(ps: Principal[]) => set({ to: [...(c.to ?? []).filter((x: any) => typeof x === "string"), ...ps.map((p) => ({ type: p.type, id: p.id, name: p.name }))] })} />
+          </Field>
+          <Field label="عنوان"><LazyInput value={c.title} onCommit={(title) => set({ title })} /></Field>
+          <Field label="متن"><LazyInput textarea value={c.body} onCommit={(body) => set({ body })} /></Field>
+        </>
+      )}
+      {type === "formRecord" && (
+        <>
+          <Field label="کلید فرم"><LazyInput ltr value={c.formKey} onCommit={(formKey) => set({ formKey })} /></Field>
+          <Field label="کار">
+            <Select value={c.mode ?? "create"} onChange={(mode) => set({ mode })} options={[{ value: "create", label: "ثبت رکورد تازه" }, { value: "update", label: "به‌روزرسانی رکورد" }]} />
+          </Field>
+          {c.mode === "update" && <Field label="متغیر شناسهٔ رکورد"><LazyInput ltr value={c.recordIdVariable} placeholder="recordId" onCommit={(recordIdVariable) => set({ recordIdVariable })} /></Field>}
+          <Field label="نگاشت فیلدها" help="خالی = فیلدهای هم‌نام از متغیرها">
+            <ListEditor value={Array.isArray(c.mapping) ? c.mapping : []} empty={{ field: "", expression: "" }} onChange={(mapping) => set({ mapping })}
+              columns={[{ key: "field", placeholder: "فیلد", ltr: true, width: 120 }, { key: "expression", placeholder: "عبارت", ltr: true }]} />
+          </Field>
+          <Field label="متغیر نتیجه"><LazyInput ltr value={c.resultVariable} placeholder="recordId" onCommit={(resultVariable) => set({ resultVariable })} /></Field>
+        </>
+      )}
+      {type === "ai" && (
+        <>
+          <Field label="درخواست از مدل" help="{{…}} از متغیرها؛ فیلدهای حساس هرگز به مدل نمی‌رسند"><LazyInput textarea rows={5} value={c.prompt} onCommit={(prompt) => set({ prompt })} /></Field>
+          <Field label="دستور سامانه (اختیاری)"><LazyInput textarea rows={2} value={c.system} onCommit={(system) => set({ system })} /></Field>
+          <Field label="ساختار JSON خروجی (اختیاری)">
+            <LazyInput textarea ltr rows={4} value={c.schema ? JSON.stringify(c.schema, null, 1) : ""} onCommit={(x) => { try { set({ schema: x ? JSON.parse(x) : undefined }); } catch { /* invalid JSON is not saved */ } }} />
+          </Field>
+          <Row gutter={8}>
+            <Col span={12}><Field label="متغیر نتیجه"><LazyInput ltr value={c.resultVariable} onCommit={(resultVariable) => set({ resultVariable })} /></Field></Col>
+            <Col span={12}>
+              <Field label="خودمختاری">
+                <Select value={c.autonomy ?? "suggest"} onChange={(autonomy) => set({ autonomy })} options={[{ value: "suggest", label: "فقط پیشنهاد" }, { value: "act", label: "اعمال در متغیرها" }]} />
+              </Field>
+            </Col>
+          </Row>
+          {c.autonomy === "act" && (
+            <Field label="نگاشت نتیجه">
+              <ListEditor value={c.mappings} empty={{ target: "", expression: "" }} onChange={(mappings) => set({ mappings })}
+                columns={[{ key: "target", placeholder: "متغیر", ltr: true, width: 120 }, { key: "expression", placeholder: "result.riskLevel", ltr: true }]} />
+            </Field>
+          )}
+          <Field label="وقتی هوش مصنوعی در دسترس نیست">
+            <Select value={c.onUnavailable ?? "skip"} onChange={(onUnavailable) => set({ onUnavailable })} options={[{ value: "skip", label: "بدون نتیجه ادامه بده" }, { value: "wait", label: "صبر کن و دوباره تلاش کن" }]} />
+          </Field>
+        </>
+      )}
+      {type === "setVariables" && (
+        <Field label="مقداردهی‌ها">
+          <ListEditor value={c.assignments} empty={{ target: "", expression: "" }} onChange={(assignments) => set({ assignments })}
+            columns={[{ key: "target", placeholder: "متغیر", ltr: true, width: 120 }, { key: "expression", placeholder: "amount * 0.1", ltr: true }]} />
+        </Field>
+      )}
+      {type === "dmn" && (
+        <>
+          <Field label="جدول تصمیم">
+            <Select showSearch optionFilterProp="label" value={c.decisionKey} onChange={(decisionKey) => set({ decisionKey })} options={decisions.map((d) => ({ value: d.key, label: d.name }))} />
+          </Field>
+          <Field label="متغیر نتیجه"><LazyInput ltr value={c.resultVariable} placeholder="decision" onCommit={(resultVariable) => set({ resultVariable })} /></Field>
+          <Checkbox checked={!!c.spreadOutputs} onChange={(e) => set({ spreadOutputs: e.target.checked })}>خروجی‌ها جداگانه در متغیرها</Checkbox>
+        </>
+      )}
+      {type && ["http", "soap", "email", "ai"].includes(type) && (
+        <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>این اتصال در پس‌زمینه اجرا می‌شود؛ خطای فنی پس از تلاش‌های دوباره به «رخداد» تبدیل می‌شود.</div>
+      )}
+      {type && !["http", "soap", "email", "ai"].includes(type) && (
+        <Field label="اجرای ناهمگام"><Switch checked={!!c.async} onChange={(async) => set({ async })} /></Field>
+      )}
+    </div>
+  );
+}

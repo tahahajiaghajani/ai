@@ -1,0 +1,56 @@
+# Access model (engineers)
+
+Combines SharePoint (securables, inheritance, permission levels, item-level permissions, security trimming) with
+Project Web App (global permissions, allow/deny with deny winning, security templates = permission levels) and
+adds ABAC conditions, item-level row filters, validity windows and separation of duties.
+
+## Objects
+- `iam.securables(id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity)`. The
+  system root `00000000-0000-0000-0000-000000000001` (type `system`) holds global permissions and is the top of
+  every chain. Workspaces are children of the root; forms, processes, libraries, reports and dashboards are
+  children of their workspace; folders/documents/records/instances get a securable **only when** they need unique
+  permissions (otherwise the item row's `securable_id` is null and it inherits from its container).
+- `acl_id` = the securable whose assignments apply (itself when `inherits = false`). `Securables.BreakInheritance`
+  (copy or not) / `RestoreInheritance` re-point the inheriting subtree in one statement.
+- `iam.role_assignments`: principal (`user | group | org_unit | role | everyone`), permission level, `effect`
+  allow/deny, `include_descendants` (org units: subtree; roles: holders in units under `scope_unit_id`),
+  `condition` (ABAC over `user.*`/`env.*`, e.g. office hours or `user.attributes.grade >= 5`), `row_filter`
+  (condition over item fields, e.g. `{"field":"branch","op":"eq","ref":"user.attributes.branch"}`),
+  `valid_from/valid_to`, `granted_by`, `reason`.
+- Permission levels: named bit sets (`Perm`), built-in ones in `BuiltinLevels` (object: full control, design,
+  edit, approve, contribute, read, submit, view only, monitor; global: system admin, security admin, auditor,
+  AI admin, operator, help desk, workspace creator, member). Custom levels via `/api/permission-levels`.
+
+## Decisions
+- Principals of a person: user id, groups (direct, nested via `group_groups`, dynamic rules), org unit + its
+  ancestors, business roles per unit (`iam.user_roles`). Cached 60 s, `InvalidatePrincipals` on membership changes.
+- Effective = OR(allow levels of matching assignments on the ACL) AND NOT OR(deny levels). Global bits count only on
+  the root. System administrators get everything unless `SecuritySettings.SeparationOfDuties` — then only
+  management bits (`Perms.AdminManagement`), never business data.
+- Items: `AccessService.Rows(who, container, Perm.ViewItems)` → `All`, or the list of row filters to OR together
+  (compile each with `ConditionSql`); plus items with their own securable: `AclIdsWith(who, perm)` → the item is
+  visible when `securables.acl_id ∈ set`. Combine: `(item.securable_id is null and (<all> or <row filters>)) or
+  exists(select 1 from iam.securables s where s.id = item.securable_id and s.acl_id = any(@acls))`. Participants
+  of a process case (initiator, assignees, candidates, CC) see it through the process module's own rule.
+- Documents under versioning or content approval: the row filters of the rights used on the version a person reads
+  (view, export, version history) read that version — its status, size, file type and last change — in lists, search
+  and single documents alike; those of the rights that change the document (edit, delete, approve, delete versions)
+  read the document itself, a newer draft or pending version included (`DocAccess.OnVersionRead`).
+- Drafts and pending versions (`ReadScope.DraftSql`): readers read the last published version; the current draft or
+  pending version is read by whoever may change or approve the document (an edit or approve right, its row filters
+  reading the document itself as when they act on it) and by its author. **A person decides only on a version they
+  read:** publishing, approving and rejecting need the current version to be the one they read and reviewed
+  (`versionId`: 403 when they read only the published version, 409 when a newer one was saved meanwhile); deleting an
+  old version needs one they may open (their version history shows it: drafts and rejected versions only to people who
+  read drafts, 404 otherwise). The rights codes the document page reads (`DocAccess.Codes`) are decided as the server
+  decides each action: the item rights (view, edit, delete, approve, export, version history, delete versions) with
+  their row filters, «manage_lists» on the library (it lets a person discard someone else's lock). Every row of a
+  document list carries its document's codes the same way (the version-read rights over the version that row shows),
+  so the library's row menu offers per document what the document page offers, never the library's codes. Under the
+  four-eyes rule (`SecuritySettings.MakerChecker`) the author of the pending version keeps «approve» (it also lets them
+  discard a lock) but does not decide on that version: the page and the row carry `makerChecker` (the server's
+  message) instead of offering «تأیید»/«رد».
+- **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
+  (dataset row security), notifications and links never reveal items a person cannot read.
+- "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
+- Every grant, revoke, inheritance change and level change is audited.
