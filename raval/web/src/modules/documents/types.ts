@@ -11,6 +11,8 @@ export interface ColumnDef {
   required?: boolean;
   options?: { value: string; label: string }[] | null;
   help?: string | null;
+  /** the value a new document gets when its upload leaves the column empty (typed like a value of the column) */
+  default?: unknown;
   showInList?: boolean;
 }
 
@@ -136,6 +138,14 @@ export interface UploadItem {
   documentId?: string | null;
   version?: string | null;
   status?: DocStatus | null;
+  error?: string | null;
+}
+
+/** One document of a bulk change (PATCH /documents/bulk): saved, or refused with its status and reason. */
+export interface BulkResult {
+  id: string;
+  ok: boolean;
+  status?: number | null;
   error?: string | null;
 }
 

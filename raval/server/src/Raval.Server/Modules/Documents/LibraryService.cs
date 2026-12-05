@@ -5,6 +5,7 @@ using Npgsql;
 using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
+using Raval.Core.Conditions;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
@@ -60,7 +61,10 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             if (!ColumnKeyRegex().IsMatch(c.Key) || ReservedKeys.Contains(c.Key)) errors[field + ".key"] = [$"کلید ستون «{c.Key}» معتبر نیست (حرف لاتین، عدد و _؛ نام‌های رزروشده مجاز نیست)."];
             else if (!keys.Add(c.Key)) errors[field + ".key"] = [$"کلید ستون «{c.Key}» تکراری است."];
             if (c.Label.Length == 0) errors[field + ".label"] = ["عنوان ستون لازم است."];
-            if (!AllowedColumnTypes.Contains(c.Type)) errors[field + ".type"] = [$"نوع «{c.Type}» برای ستون کتابخانه مجاز نیست."];
+            c.Help = string.IsNullOrWhiteSpace(c.Help) ? null : c.Help.Trim();
+            if (c.Help is { Length: > 500 }) errors[field + ".help"] = ["راهنمای ستون حداکثر ۵۰۰ نویسه است."];
+            var typed = AllowedColumnTypes.Contains(c.Type);
+            if (!typed) errors[field + ".type"] = [$"نوع «{c.Type}» برای ستون کتابخانه مجاز نیست."];
             if (c.Type is "select" or "multiselect" or "radio" or "checkboxes")
             {
                 c.Options = (c.Options ?? []).Where(o => !string.IsNullOrWhiteSpace(o.Value)).ToList();
@@ -68,6 +72,14 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 if (c.Options.Count == 0) errors[field + ".options"] = ["گزینه‌های ستون را وارد کنید."];
             }
             else c.Options = null;
+            // a default is kept as a value of the column (what an upload would store), so it is checked like one
+            if (ConditionEvaluator.IsBlank(c.Default)) c.Default = null;
+            else if (typed && !errors.ContainsKey(field + ".options"))
+            {
+                var (value, error) = DocumentService.Coerce(c, c.Default!);
+                if (error is not null) errors[field + ".default"] = [$"مقدار پیش‌فرض «{c.Label}»: {error}"];
+                else c.Default = value;
+            }
         }
         s.AllowedExtensions = s.AllowedExtensions.Select(e => e.Trim().ToLowerInvariant()).Where(e => e.Length > 0)
             .Select(e => e.StartsWith('.') ? e : "." + e).Distinct().ToList();

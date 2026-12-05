@@ -8,6 +8,7 @@ import type { Workspace } from "@/app/modules";
 import { api, errorMessage } from "@/app/api";
 import { FIELD_TYPE_LABELS } from "@/components/forms/schema";
 import { faNum } from "@/lib/persian";
+import { ColumnInput, isBlankValue } from "./MetadataEditor";
 import { COLUMN_TYPES, type ColumnDef, type Library, type LibrarySettings } from "./types";
 
 export const DEFAULT_SETTINGS: LibrarySettings = {
@@ -23,7 +24,25 @@ export const DEFAULT_SETTINGS: LibrarySettings = {
 
 const OPTION_TYPES = ["select", "multiselect", "radio", "checkboxes"];
 
-function ColumnsEditor({ value, onChange }: { value: ColumnDef[]; onChange: (v: ColumnDef[]) => void }) {
+/** A column's help text and default value (the row's expanded part). */
+function ColumnDetails({ col, onChange }: { col: ColumnDef; onChange: (patch: Partial<ColumnDef>) => void }) {
+  return (
+    <Row gutter={16}>
+      <Col xs={24} md={12}>
+        <Form.Item label="راهنما (زیر فیلد نمایش داده می‌شود)">
+          <Input.TextArea rows={2} maxLength={500} value={col.help ?? ""} onChange={(e) => onChange({ help: e.target.value })} />
+        </Form.Item>
+      </Col>
+      <Col xs={24} md={12}>
+        <Form.Item label="مقدار پیش‌فرض سند جدید">
+          <ColumnInput col={col} value={col.default} onChange={(v) => onChange({ default: isBlankValue(v) ? null : v })} />
+        </Form.Item>
+      </Col>
+    </Row>
+  );
+}
+
+export function ColumnsEditor({ value, onChange }: { value: ColumnDef[]; onChange: (v: ColumnDef[]) => void }) {
   const set = (i: number, patch: Partial<ColumnDef>) => onChange(value.map((c, j) => (j === i ? { ...c, ...patch } : c)));
   return (
     <>
@@ -34,13 +53,14 @@ function ColumnsEditor({ value, onChange }: { value: ColumnDef[]; onChange: (v: 
         dataSource={value}
         scroll={{ x: true }}
         locale={{ emptyText: "ستونی تعریف نشده است" }}
+        expandable={{ expandedRowRender: (c, i) => <ColumnDetails col={c} onChange={(patch) => set(i, patch)} /> }}
         columns={[
           { title: "عنوان", render: (_, c, i) => <Input value={c.label} onChange={(e) => set(i, { label: e.target.value })} style={{ minWidth: 120 }} /> },
           { title: "کلید", render: (_, c, i) => <Input className="ltr" value={c.key} onChange={(e) => set(i, { key: e.target.value.replace(/[^a-zA-Z0-9_]/g, "") })} style={{ minWidth: 100 }} /> },
           {
             title: "نوع",
             render: (_, c, i) => (
-              <Select value={c.type} style={{ minWidth: 130 }} onChange={(t) => set(i, { type: t, options: OPTION_TYPES.includes(t) ? c.options ?? [] : null })}
+              <Select value={c.type} style={{ minWidth: 130 }} onChange={(t) => set(i, { type: t, options: OPTION_TYPES.includes(t) ? c.options ?? [] : null, default: null })}
                 options={COLUMN_TYPES.map((t) => ({ value: t, label: FIELD_TYPE_LABELS[t] }))} />
             ),
           },

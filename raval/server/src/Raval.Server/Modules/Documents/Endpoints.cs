@@ -187,6 +187,10 @@ internal static class DocumentEndpoints
             return Results.Ok(await documents.Upload(who, input.LibraryId, input.FolderId, blobs.Select(b => (b, (string?)null)).ToList(), o, ct));
         });
 
+        // the same columns and tags on many documents: a result per document (saved, or refused with its status and reason)
+        g.MapPatch("/bulk", async (BulkUpdate input, UserContext who, DocumentService documents, CancellationToken ct) =>
+            Results.Ok(await documents.BulkUpdate(who, input, ct)));
+
         g.MapGet("/{id:guid}", async (Guid id, UserContext who, DocumentService documents, DocAccess docAccess, AccessService access, Db db, CancellationToken ct) =>
             Results.Ok(await Detail(id, who, documents, docAccess, access, db, ct)));
 

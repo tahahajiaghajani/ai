@@ -23,6 +23,10 @@ public sealed record UploadOptions(string? Comment = null, bool? Publish = null,
 public sealed record UploadItem(string Name, string Outcome, Guid? DocumentId = null, string? Version = null, string? Status = null, string? Error = null);
 
 public sealed record DocumentUpdate(string? Name, string? Title, JsonObject? Metadata, List<string>? Tags);
+/// <summary>The same change to many documents: the columns given (an empty value clears one; the others keep theirs) and tags added or removed.</summary>
+public sealed record BulkUpdate(List<Guid>? Ids, JsonObject? Metadata, List<string>? AddTags = null, List<string>? RemoveTags = null);
+/// <summary>One document of a bulk change: saved, or refused with the status and reason a change of it alone would get.</summary>
+public sealed record BulkResult(Guid Id, bool Ok, int? Status = null, string? Error = null);
 public sealed record MoveRequest(Guid? FolderId);
 /// <summary>Submit / approve / reject: a comment and the version the person reviewed (the current one when they acted).</summary>
 public sealed record CommentRequest(string? Comment, Guid? VersionId = null);
@@ -97,7 +101,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             }
             catch (ApiException e)
             {
-                results.Add(new UploadItem(blob.FileName, "error", Error: e.Message));
+                results.Add(new UploadItem(blob.FileName, "error", Error: Describe(e)));
             }
         }
         return results;
@@ -150,12 +154,14 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             var v = await AddVersion(who, existing.Id, blob, o.Comment, o.Publish, null, false, ct);
             return new UploadItem(name, "versioned", existing.Id, v.Label, v.Status);
         }
-        var metadata = ValidateMetadata(lib.Parsed, o.Metadata, requireAll: false);
-        var tags = CleanTags(o.Tags);
         var s = lib.Parsed;
         var major = !s.Minor || o.Publish == true;
         var (M, m) = major ? (1, 0) : (0, 1);
         var status = StatusFor(s, major);
+        // the columns' defaults fill what the upload left empty; a version readers could see (published, or sent for
+        // approval) needs every required column, a draft may lack them until it is published
+        var metadata = ValidateMetadata(s, WithDefaults(s, o.Metadata), requireAll: status != DocStatus.Draft);
+        var tags = CleanTags(o.Tags);
         var id = Guid.CreateVersion7();
         var vid = Guid.CreateVersion7();
         try
@@ -230,6 +236,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             var isMajor = !s.Minor || major == true;
             var (M, m) = isMajor ? (cur.Major + 1, 0) : (cur.Major, cur.Minor + 1);
             var status = StatusFor(s, isMajor);
+            if (status != DocStatus.Draft) RequireComplete(s, d.Metadata);
             var vid = Guid.CreateVersion7();
             await InsertVersion(tx, vid, documentId, M, m, blob, comment, status, who, restoredFrom, ct);
             var published = status == DocStatus.Published ? vid : d.PublishedVersionId;
@@ -400,6 +407,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             SameVersion(d, reviewed);
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, s, who, ct);
             if (d.Status is DocStatus.Published or DocStatus.Pending) throw ApiException.BadRequest(d.Status == DocStatus.Pending ? "سند در انتظار تأیید است." : "سند منتشر شده است.");
+            RequireComplete(s, d.Metadata);
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
             var (M, m) = cur.Minor == 0 ? (cur.Major, 0) : (cur.Major + 1, 0);
             var status = s.ContentApproval ? DocStatus.Pending : DocStatus.Published;
@@ -432,6 +440,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             if (d.Status != DocStatus.Pending) throw ApiException.BadRequest("این سند در انتظار تأیید نیست.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
             if (await MakerChecker(who, d.Status, cur.CreatedBy, ct) is { } fourEyes) throw ApiException.Forbidden(fourEyes);
+            if (approve) RequireComplete(lib.Parsed, d.Metadata);
             var status = approve ? DocStatus.Published : DocStatus.Rejected;
             await c.ExecuteAsync(tx.Cmd("""
                 update docs.document_versions set status = @status, approved_by = @me, approved_at = now(), approval_comment = @comment where id = @id
@@ -492,7 +501,6 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای ویرایش مشخصات سند دسترسی «ویرایش» لازم است.");
-        var metadata = input.Metadata is null ? null : ValidateMetadata(lib.Parsed, input.Metadata, requireAll: true);
         var tags = input.Tags is null ? null : CleanTags(input.Tags);
         string? name = null;
         if (input.Name is not null)
@@ -507,6 +515,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             {
                 var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
                 await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
+                // required columns against the status under the lock: what readers could see keeps them
+                var metadata = input.Metadata is null ? null : ValidateMetadata(lib.Parsed, input.Metadata, requireAll: ReadersSee(d));
                 await c.ExecuteAsync(tx.Cmd("""
                     update docs.documents set name = coalesce(@name, name), title = case when @setTitle then @title else title end,
                       metadata = coalesce(@metadata, metadata), tags = coalesce(@tags, tags), updated_by = @by, updated_at = now()
@@ -525,6 +535,69 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             throw ApiException.Conflict($"سندی با نام «{name}» در این پوشه هست.", "exists");
         }
+    }
+
+    /// <summary>Most documents one bulk change takes.</summary>
+    public const int BulkLimit = 500;
+
+    /// <summary>
+    /// The same change to many documents (the library list's «ویرایش گروهی»). Each document is checked and saved on its
+    /// own as <see cref="Update"/> would — visible to the person, «ویرایش» on it (its row filter included), its lock, its
+    /// required columns — so one refused is reported with its status and reason while the others are saved. A document
+    /// the person cannot see is reported as not found, as opening it would be.
+    /// </summary>
+    public async Task<List<BulkResult>> BulkUpdate(UserContext who, BulkUpdate input, CancellationToken ct = default)
+    {
+        who.Require();
+        var ids = (input.Ids ?? []).Distinct().ToList();
+        if (ids.Count == 0) throw ApiException.BadRequest("سندی انتخاب نشده است.");
+        if (ids.Count > BulkLimit) throw ApiException.BadRequest($"در هر بار حداکثر {DocText.Fa(BulkLimit)} سند را می‌توان ویرایش کرد.");
+        var add = CleanTags(input.AddTags);
+        var remove = CleanTags(input.RemoveTags);
+        if (input.Metadata is not { Count: > 0 } && add.Count == 0 && remove.Count == 0) throw ApiException.BadRequest("تغییری مشخص نشده است.");
+        var results = new List<BulkResult>(ids.Count);
+        foreach (var id in ids)
+        {
+            try
+            {
+                await Patch(who, id, input.Metadata, add, remove, ct);
+                results.Add(new BulkResult(id, true));
+            }
+            catch (ApiException e)
+            {
+                results.Add(new BulkResult(id, false, e.Status, Describe(e)));
+            }
+        }
+        return results;
+    }
+
+    /// <summary>One document of <see cref="BulkUpdate"/>: the values merged into its own under its lock.</summary>
+    private async Task Patch(UserContext who, Guid documentId, JsonObject? values, List<string> add, List<string> remove, CancellationToken ct)
+    {
+        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای ویرایش مشخصات سند دسترسی «ویرایش» لازم است.");
+        var s = lib.Parsed;
+        await db.Tx(async (c, tx) =>
+        {
+            var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
+            await CheckOutRule(c, tx, d, s, who, ct);
+            JsonObject? metadata = null;
+            if (values is { Count: > 0 })
+            {
+                var merged = d.Metadata?.DeepClone().AsObject() ?? new JsonObject();
+                foreach (var (key, value) in values)
+                    if (s.Columns.Any(col => col.Key == key)) merged[key] = value?.DeepClone();
+                metadata = ValidateMetadata(s, merged, requireAll: ReadersSee(d));
+            }
+            var tags = add.Count == 0 && remove.Count == 0 ? null
+                : CleanTags(d.Tags.Concat(add).Where(t => !remove.Contains(t, StringComparer.OrdinalIgnoreCase)));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set metadata = coalesce(@metadata, metadata), tags = coalesce(@tags, tags), updated_by = @by, updated_at = now()
+                where id = @documentId
+                """, new { metadata = new Jsonb(metadata), tags = tags?.ToArray(), by = who.User?.Id, documentId }, ct));
+            await audit.Write(who, "documents.updated", "document", documentId.ToString(),
+                new { metadata, tags, bulk = true, previous = new { d.Metadata, d.Tags } }, lib.WorkspaceId, tx, ct);
+        }, ct);
     }
 
     public async Task Move(UserContext who, Guid documentId, Guid? folderId, CancellationToken ct = default)
@@ -619,6 +692,33 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         (tags ?? []).Select(t => PersianText.Clean(t).Trim().TrimStart('#')).Where(t => t.Length is > 0 and <= 50)
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(30).ToList();
 
+    public const string PublishNeedsMetadata = "پیش از انتشار، مشخصات لازم سند را پر کنید.";
+
+    /// <summary>Whether readers could see the document's metadata: it has a published version, or one waits for approval.
+    /// Such a document keeps every required column; a draft never published may lack them until it is published.</summary>
+    public static bool ReadersSee(DocumentRow d) => d.PublishedVersionId is not null || d.Status == DocStatus.Pending;
+
+    /// <summary>A version readers could see (published, or sent for approval) needs every required column: 422 naming the empty ones.</summary>
+    public static void RequireComplete(LibrarySettings s, JsonObject? metadata)
+    {
+        var errors = s.Columns.Where(c => c.Required && ConditionEvaluator.IsBlank(metadata?[c.Key]))
+            .ToDictionary(c => c.Key, c => new[] { $"«{c.Label}» لازم است." });
+        if (errors.Count > 0) throw ApiException.Validation(errors, PublishNeedsMetadata);
+    }
+
+    /// <summary>The values of an upload, with each column's default where it left the column empty.</summary>
+    public static JsonObject WithDefaults(LibrarySettings s, JsonObject? input)
+    {
+        var merged = input?.DeepClone().AsObject() ?? new JsonObject();
+        foreach (var col in s.Columns)
+            if (!ConditionEvaluator.IsBlank(col.Default) && ConditionEvaluator.IsBlank(merged[col.Key])) merged[col.Key] = col.Default!.DeepClone();
+        return merged;
+    }
+
+    /// <summary>A refusal as one line, as the web's errorMessage shows it: the message and the reasons per field.</summary>
+    public static string Describe(ApiException e) =>
+        e.Errors is { Count: > 0 } errors ? string.Join(" ", [e.Message, .. errors.Values.SelectMany(x => x)]) : e.Message;
+
     /// <summary>Values of the library's columns, typed and checked (unknown keys dropped); errors per column.</summary>
     public static JsonObject ValidateMetadata(LibrarySettings s, JsonObject? input, bool requireAll)
     {
@@ -640,7 +740,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         return result;
     }
 
-    private static (JsonNode? Value, string? Error) Coerce(ColumnDef col, JsonNode raw)
+    /// <summary>A value of a column as stored (the form renderer's shape), or why it is not one.</summary>
+    internal static (JsonNode? Value, string? Error) Coerce(ColumnDef col, JsonNode raw)
     {
         var str = ConditionEvaluator.Str(raw).Trim();
         switch (col.Type)

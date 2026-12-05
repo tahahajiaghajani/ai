@@ -45,7 +45,11 @@ public sealed class ColumnDef
     public string Type { get; set; } = "text";
     public bool Required { get; set; }
     public List<ColumnOption>? Options { get; set; }
+    /// <summary>A line under the field telling people what to enter.</summary>
     public string? Help { get; set; }
+    /// <summary>The value a new document gets when its upload leaves the column empty (typed like a value of the column;
+    /// it also fills a required column).</summary>
+    public JsonNode? Default { get; set; }
     /// <summary>Shown as a column of the library's document list.</summary>
     public bool ShowInList { get; set; } = true;
 }

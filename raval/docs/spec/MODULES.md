@@ -151,7 +151,12 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
 
 - **Libraries** (securable per library, child of workspace), folders (optional unique permissions), documents
   (unique permissions possible), versions major/minor with comments, check-out/check-in, content approval
-  (draft → pending → published, `ApproveItems`), metadata columns per library (typed, using the form field types),
+  (draft → pending → published, `ApproveItems`), metadata columns per library (typed, using the form field types;
+  help text and a default value that fills new documents; a **required** column holds whenever readers could see
+  the document — an upload published at once, a new major version, a submit or an approval is refused (422 per
+  column) without it, only a draft never published may lack it), metadata entered on upload (the `metadata` field,
+  applied to every new document of that upload), bulk edit of columns and tags (`PATCH /api/documents/bulk`, each
+  document checked and saved on its own, the refused ones reported with status and reason),
   tags, recycle bin (soft delete + restore), upload (single/multi/zip), preview (PDF in browser, text, images),
   download (audited; `ExportData`). Document files are served only by the documents endpoints (`/preview`,
   `/download`, which apply the document's own access and audit), never through `/api/files`.
