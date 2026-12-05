@@ -7,9 +7,10 @@ namespace Raval.Modules.Workspaces;
 
 /// <summary>
 /// An archived workspace is frozen until it is restored: nothing is written into its forms and records (records,
-/// comments, links, imports, design), its processes start no case and its automation rules run nothing; what it holds
-/// stays readable at its address. Every such write asks here inside its own transaction (forms through
-/// <c>FormStore.RequireWritable</c>): the workspace rows are key-share locked until that transaction ends (writes do not
+/// comments, links, imports, design) or its document libraries, its processes start no case and its automation rules
+/// run nothing; what it holds stays readable at its address. Every such write asks here inside its own transaction
+/// (forms through <c>FormStore.RequireWritable</c>, libraries through <c>LibraryService.RequireWritable</c>): the
+/// workspace rows are key-share locked until that transaction ends (writes do not
 /// wait for each other, nor for a rename), and <see cref="WorkspacesModule"/> archives under the row's update lock, so an
 /// archive waits for the writes in flight and a write that comes after it sees it.
 /// </summary>

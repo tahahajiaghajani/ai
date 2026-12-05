@@ -19,18 +19,23 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   audited `workspace.updated`; the key stays: another one is refused, 422 on `key`) and archives or restores the workspace after a confirmation
   (`POST /api/workspaces/{id}/archive[?restore=true]`: idempotent, answers `archivedAt`, audited
   `workspace.archived` / `workspace.restored`). The list has a «بایگانی‌شده» filter (`GET /api/workspaces?archived=true`).
-- **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records and
-  processes are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
+- **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records,
+  processes and document libraries are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
   restore, owner, Excel/CSV import and its preview), record comments, links (from either end), form design and
-  publishing, process design, publishing and archiving, decision tables, case comments and files, and case starts by
-  hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation.
-  What is the reader's own stays open: saved views, watching a record, permissions (`PermissionsPanel`).
+  publishing, process design, publishing and archiving, decision tables, case comments and files, case starts by
+  hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation, and
+  in its libraries uploads (refused before the file is read; a file sent through `POST /api/documents` names the
+  refusal on its line), new versions, check-out and check-in, publishing and approval, metadata, moves, summaries,
+  deletes, version restore and removal, folders, the recycle bin (restore, purge), library settings and removal, and
+  new libraries (`LibraryService.RequireWritable`).
+  What is the reader's own stays open: saved views, watching a record, permissions (`PermissionsPanel`); re-indexing
+  a library or a document and the recycle bin's retention purge (`docs.purge`) keep running.
   Each write asks inside its own transaction (`FormStore.RequireWritable(form, tx)`, `WorkspaceGuard.RequireWritable(tx, ids)`:
   the workspace row key-share locked until it commits; archiving takes it for update, so an archive waits for the writes
   in flight). Its content stays readable at its address and in lists scoped to it (`?workspaceId=`; the record page
   answers `form.archived` and no edit, delete or comment rights, list items `editable: false`, form summaries
   `workspaceArchived`, decision tables `canEdit: false`); global lists — workspaces, `/api/forms`, `/api/forms/mine`,
-  `/api/processes`, startable processes, `/api/decisions` — leave it out.
+  `/api/processes`, startable processes, `/api/decisions`, `/api/libraries` — leave it out.
 - Archiving is refused (409 `in_use`) while cases of its processes are active or suspended, and while cases of other
   workspaces' processes that work with its forms are (a form key is unique across workspaces: their version shows one
   at a start or a step or saves records in one, their case record is in one, or an open step shows one). While it is archived a
@@ -38,7 +43,8 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   restored), a call activity of another workspace's process into one of its processes stops as an incident (retried
   after the restore), automation runs are skipped with `workspace_archived` and a schedule's occurrence passes with
   the reason on the rule (`last_error`); its rules are not created, changed, switched or deleted.
-- Not covered yet: document libraries (their uploads and edits do not ask `WorkspaceGuard`), new reports in an
+- Not covered yet: the documents pages still offer their write actions in an archived workspace (the server refuses
+  them; the permission codes they read are not trimmed), new reports in an
   archived workspace are refused as «not found» (`Reports/Saved.cs`), and a case another workspace's process starts
   after the archive still reaches the archived workspace's forms (the step is refused with `workspace_archived`, a record
   task stops as an incident) until it is restored.

@@ -72,6 +72,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var sec = await docAccess.FolderSecurable(folderId, lib, ct);
         var p = await access.Effective(who, sec, ct);
         if (!p.Has(Perm.AddItems) && !(replace && p.Has(Perm.EditItems))) throw ApiException.Forbidden("برای بارگذاری در اینجا دسترسی «افزودن» لازم است.");
+        await libraries.RequireWritableNow(lib, ct);
     }
 
     /// <summary>Checked before a new version's file is read: the document is visible and editable.</summary>
@@ -79,6 +80,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای نسخهٔ جدید دسترسی «ویرایش» لازم است.");
+        await libraries.RequireWritableNow(lib, ct);
     }
 
     public async Task<List<UploadItem>> Upload(UserContext who, Guid libraryId, Guid? folderId, IReadOnlyList<(BlobInfo Blob, string? RelativeDir)> files,
@@ -162,6 +164,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                await LibraryService.RequireWritable(tx, lib, ct);
                 if (folderId is { } target) await LibraryService.LockLiveFolder(tx, target, ct);
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into docs.documents (id, library_id, folder_id, name, title, extension, current_version_id, published_version_id, version_label, status,
@@ -224,6 +227,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var pruned = new List<Guid>();
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
             await CheckOutRule(c, tx, d, s, who, ct);
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
@@ -330,6 +334,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         if (versionId == doc.CurrentVersionId || versionId == doc.PublishedVersionId) throw ApiException.BadRequest("نسخهٔ جاری یا منتشرشده را نمی‌توان حذف کرد.");
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             var label = await c.ExecuteScalarAsync<string?>(tx.Cmd("delete from docs.document_versions where id = @versionId and document_id = @documentId returning label",
                 new { versionId, documentId }, ct)) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
             await c.ExecuteAsync(tx.Cmd("delete from docs.chunks where version_id = @versionId", new { versionId }, ct));
@@ -345,6 +350,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای قفل کردن سند دسترسی «ویرایش» لازم است.");
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
             if (d.CheckedOutBy == who.User?.Id) return;
             if (d.CheckedOutBy is not null) await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
@@ -361,6 +367,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         if (blob is not null) return await AddVersion(who, documentId, blob, comment, major, null, releaseCheckout: true, ct);
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.documents set checked_out_by = null, checked_out_at = null where id = @documentId and checked_out_by = @me",
                 new { documentId, me = who.User?.Id }, ct));
             await audit.Write(who, "documents.checked_in", "document", documentId.ToString(), new { doc.Name, comment }, lib.WorkspaceId, tx, ct);
@@ -377,6 +384,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             throw ApiException.Forbidden("فقط کسی که سند را قفل کرده یا مدیر کتابخانه می‌تواند قفل را لغو کند.");
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.documents set checked_out_by = null, checked_out_at = null where id = @documentId", new { documentId }, ct));
             await audit.Write(who, "documents.checkout_discarded", "document", documentId.ToString(), new { doc.Name, holder = doc.CheckedOutBy }, lib.WorkspaceId, tx, ct);
         }, ct);
@@ -396,6 +404,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var s = lib.Parsed;
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
             SameVersion(d, reviewed);
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, s, who, ct);
@@ -427,6 +436,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         if (!approve && string.IsNullOrWhiteSpace(comment)) throw ApiException.Validation(new Dictionary<string, string[]> { ["comment"] = ["دلیل رد را بنویسید."] });
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
             SameVersion(d, reviewed);
             if (d.Status != DocStatus.Pending) throw ApiException.BadRequest("این سند در انتظار تأیید نیست.");
@@ -505,6 +515,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                await LibraryService.RequireWritable(tx, lib, ct);
                 var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
                 await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
                 await c.ExecuteAsync(tx.Cmd("""
@@ -539,6 +550,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             await db.Tx(async (c, tx) =>
             {
+                await LibraryService.RequireWritable(tx, lib, ct);
                 if (folderId is { } into) await LibraryService.LockLiveFolder(tx, into, ct);
                 var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
                 await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
@@ -564,6 +576,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         await docAccess.Demand(who, doc, lib, Perm.DeleteItems, ct, "برای حذف سند دسترسی «حذف» لازم است.");
         await db.Tx(async (c, tx) =>
         {
+            await LibraryService.RequireWritable(tx, lib, ct);
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
             await c.ExecuteAsync(tx.Cmd("""
@@ -610,6 +623,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     {
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای ساخت خلاصه دسترسی «ویرایش» لازم است.");
+        await libraries.RequireWritableNow(lib, ct);
         await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId, force = true }, new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: "docs.summarize:" + documentId), ct: ct);
     }
 

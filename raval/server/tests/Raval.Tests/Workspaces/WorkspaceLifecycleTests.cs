@@ -10,6 +10,7 @@ using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Workspaces;
 using Raval.Tests.Automation;
 using Raval.Tests.Bpm;
+using Raval.Tests.Documents;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
@@ -17,8 +18,9 @@ namespace Raval.Tests.Workspaces;
 
 /// <summary>
 /// A workspace's life as its managers see it from the web: its settings (name, description), archive and restore. An
-/// archived workspace is frozen: it leaves the lists, nothing is written into its forms and records, its processes start
-/// no cases (by hand, message, timer or call) and its rules run nothing — refused with 409 workspace_archived or skipped —
+/// archived workspace is frozen: it leaves the lists, nothing is written into its forms and records or its document
+/// libraries, its processes start no cases (by hand, message, timer or call) and its rules run nothing — refused with
+/// 409 workspace_archived or skipped —
 /// while what it holds stays readable at its address; restoring it gives everything back.
 /// </summary>
 public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
@@ -217,6 +219,94 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         await AutomationWorld.Comment(w.Clerk, form, record, "پس از بازگردانی");
         await w.Clerk.PostJson($"/api/processes/{process}/start", new { data = new { } });
         Assert.Equal(1, await Cases(process));
+    }
+
+    /// <summary>The document libraries of an archived workspace are frozen with it: nothing is uploaded, versioned,
+    /// locked or unlocked, published, renamed, moved, summarised, deleted, restored or purged in them, their folders and
+    /// settings stay and no library is made in it — refused with 409 workspace_archived (a file of an upload from
+    /// /api/files names the refusal on its line) — while their documents stay readable at their address and in the
+    /// workspace's own list; the global list of libraries leaves them out, and permissions stay open.</summary>
+    [DbFact]
+    public async Task AnArchivedWorkspacesLibrariesKeepTheirDocumentsReadableAndRefuseEveryWriteUntilRestored()
+    {
+        var w = await AutomationWorld.Of(app);
+        var s = await NewSpace(w, "shelf");
+        var libName = "کتابخانهٔ shelf-" + s.Tag;
+        var lib = await DocsApi.Library(w.Admin, s.Id, "shelf-" + s.Tag);
+        var folder = (await w.Clerk.PostJson($"/api/libraries/{lib}/folders", new { name = "قراردادها" }))["id"]!.GetValue<Guid>();
+        var doc = await DocsApi.UploadId(w.Clerk, lib, "contract.txt", "متن قرارداد", folder);
+        (await DocsApi.NewVersion(w.Clerk, doc, "contract.txt", TestFiles.Utf8("متن دوم قرارداد"))).EnsureSuccessStatusCode();
+        var current = await DocsApi.CurrentVersion(w.Admin, doc);
+        var old = (await w.Admin.GetJson($"/api/documents/{doc}/versions")).AsArray()
+            .Single(v => !v!["isCurrent"]!.GetValue<bool>())!["id"]!.GetValue<Guid>();
+        var locked = await DocsApi.UploadId(w.Clerk, lib, "note.txt", "یادداشت");
+        (await w.Clerk.PostAsync($"/api/documents/{locked}/checkout", null)).EnsureSuccessStatusCode();
+        var binned = await DocsApi.UploadId(w.Admin, lib, "old.txt", "کهنه");
+        (await w.Admin.DeleteAsync($"/api/documents/{binned}")).EnsureSuccessStatusCode();
+        var blob = await FormsKit.Upload(w.Clerk, "late.txt", TestFiles.Utf8("دیر رسید"), "text/plain");
+        var bin = new { items = new[] { new { type = "document", id = binned } } };
+
+        (await Archive(w.Admin, s.Id)).EnsureSuccessStatusCode();
+
+        // readable at their address and in the workspace's own list; the global list leaves them out
+        Assert.Contains(lib.ToString(), Ids(await w.Clerk.GetJson($"/api/libraries?workspaceId={s.Id}")));
+        Assert.DoesNotContain(lib.ToString(), Ids(await w.Clerk.GetJson("/api/libraries")));
+        Assert.Equal("contract.txt", (await w.Clerk.GetJson($"/api/documents/{doc}"))["name"]!.GetValue<string>());
+        Assert.Contains(doc.ToString(), Ids((await w.Clerk.GetJson($"/api/documents?libraryId={lib}&recursive=true"))["items"]));
+        (await w.Admin.GetAsync($"/api/documents/{doc}/download")).EnsureSuccessStatusCode();
+        Assert.Single((await w.Admin.GetJson($"/api/libraries/{lib}/recycle-bin")).AsArray());
+
+        // every write is refused
+        await Frozen(DocsApi.UploadRaw(w.Clerk, lib, "late.txt", TestFiles.Utf8("دیر رسید"), folder), s, "upload");
+        await Frozen(DocsApi.UploadRaw(w.Clerk, lib, "late.zip", TestFiles.Utf8("PK"), path: "upload-zip"), s, "zip upload");
+        var fromFiles = (await (await w.Clerk.PostAsJsonAsync("/api/documents", new { libraryId = lib, blobIds = new[] { blob } })).Json()).AsArray().Single()!;
+        Assert.Equal("error", fromFiles["outcome"]!.GetValue<string>());
+        Assert.Contains($"«{s.Name}»", fromFiles["error"]!.GetValue<string>());
+        await Frozen(DocsApi.NewVersion(w.Clerk, doc, "contract.txt", TestFiles.Utf8("متن سوم")), s, "new version");
+        await Frozen(w.Clerk.PutAsJsonAsync($"/api/documents/{doc}", new { name = "renamed" }), s, "rename");
+        await Frozen(w.Clerk.PostAsJsonAsync($"/api/documents/{doc}/move", new { folderId = (Guid?)null }), s, "move");
+        await Frozen(w.Clerk.PostAsync($"/api/documents/{doc}/checkout", null), s, "check-out");
+        await Frozen(w.Clerk.PostAsJsonAsync($"/api/documents/{locked}/checkin", new { comment = "تمام" }), s, "check-in");
+        await Frozen(w.Clerk.PostAsync($"/api/documents/{locked}/discard-checkout", null), s, "lock release");
+        await Frozen(w.Clerk.PostAsJsonAsync($"/api/documents/{doc}/submit", new { versionId = current }), s, "submit");
+        await Frozen(w.Admin.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = current }), s, "approve");
+        await Frozen(w.Admin.PostAsync($"/api/documents/{doc}/versions/{old}/restore", null), s, "version restore");
+        await Frozen(w.Admin.DeleteAsync($"/api/documents/{doc}/versions/{old}"), s, "version removal");
+        await Frozen(w.Clerk.PostAsync($"/api/documents/{doc}/summarize", null), s, "summary");
+        await Frozen(w.Clerk.DeleteAsync($"/api/documents/{doc}"), s, "delete");
+        await Frozen(w.Clerk.PostAsJsonAsync($"/api/libraries/{lib}/folders", new { name = "تازه" }), s, "new folder");
+        await Frozen(w.Clerk.PutAsJsonAsync($"/api/libraries/{lib}/folders/{folder}", new { name = "نام تازه" }), s, "folder rename");
+        await Frozen(w.Admin.DeleteAsync($"/api/libraries/{lib}/folders/{folder}"), s, "folder removal");
+        await Frozen(w.Admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/restore", bin), s, "restore from the recycle bin");
+        await Frozen(w.Admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/purge", bin), s, "purge");
+        await Frozen(w.Admin.PutAsJsonAsync($"/api/libraries/{lib}", new { name = "کتابخانهٔ دیگر" }), s, "library settings");
+        await Frozen(w.Admin.DeleteAsync($"/api/libraries/{lib}"), s, "library removal");
+        await Frozen(w.Admin.PostAsJsonAsync("/api/libraries", new { workspaceId = s.Id, key = "late-" + s.Tag, name = "دیر" }), s, "new library");
+        // … what is the reader's own, permissions, stays open
+        (await w.Admin.PostAsync($"/api/documents/{doc}/securable", null)).EnsureSuccessStatusCode();
+        // nothing was written
+        Assert.Equal(2, await app.Count("select count(*) from docs.document_versions where document_id = @doc", new { doc }));
+        Assert.Equal(1, await app.Count("""
+            select count(*) from docs.documents
+            where id = @doc and name = 'contract.txt' and folder_id = @folder and deleted_at is null and checked_out_by is null and current_version_id = @current
+            """, new { doc, folder, current }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.documents where id = @locked and checked_out_by = @clerk", new { locked, clerk = w.ClerkId }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.documents where id = @binned and deleted_at is not null", new { binned }));
+        Assert.Equal(0, await app.Count("select count(*) from docs.documents where library_id = @lib and name = 'late.txt'", new { lib }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.folders where library_id = @lib", new { lib }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.folders where id = @folder and name = 'قراردادها' and deleted_at is null", new { folder }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.libraries where workspace_id = @ws", new { ws = s.Id }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.libraries where id = @lib and name = @libName and deleted_at is null", new { lib, libName }));
+        Assert.Equal(0, await app.Count("select count(*) from core.jobs where kind = 'docs.summarize' and payload->>'documentId' = @doc", new { doc = doc.ToString() }));
+
+        // restored, they take writes again
+        (await Archive(w.Admin, s.Id, restore: true)).EnsureSuccessStatusCode();
+        Assert.Contains(lib.ToString(), Ids(await w.Clerk.GetJson("/api/libraries")));
+        await DocsApi.UploadId(w.Clerk, lib, "late.txt", "دیر رسید", folder);
+        (await w.Clerk.PutAsJsonAsync($"/api/documents/{doc}", new { name = "renamed" })).EnsureSuccessStatusCode();
+        (await w.Clerk.PostAsJsonAsync($"/api/documents/{locked}/checkin", new { comment = "تمام" })).EnsureSuccessStatusCode();
+        (await w.Admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/restore", bin)).EnsureSuccessStatusCode();
+        Assert.Equal(1, await app.Count("select count(*) from docs.documents where id = @binned and deleted_at is null", new { binned }));
     }
 
     [DbFact]
