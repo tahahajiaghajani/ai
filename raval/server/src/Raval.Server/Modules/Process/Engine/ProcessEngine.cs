@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
@@ -627,23 +626,18 @@ public sealed partial class ProcessEngine(
         return JobOutcome.Done(new JsonObject { ["result"] = final });
     }
 
-    private static readonly ConcurrentDictionary<Guid, HashSet<string>> SensitiveCache = new();
-
-    /// <summary>Variables never sent to a model: process config sensitiveVariables + fields marked sensitive in the forms of the process.</summary>
+    /// <summary>Variables never sent to a model: process config sensitiveVariables + the fields the forms of the process mark
+    /// sensitive in their current version or in any older one (<see cref="IFormRecords.SensitiveKeys"/>: a case's data may
+    /// have been captured under any of them). Read on every call, never kept: a newer form version or a change of the
+    /// process settings applies to the next summary or AI task at once.</summary>
     public async Task<HashSet<string>> SensitiveKeys(InstanceState inst, CancellationToken ct)
     {
-        if (SensitiveCache.TryGetValue(inst.Row.VersionId, out var hit)) return hit;
         var keys = new HashSet<string>();
         foreach (var k in inst.Model.Config["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
         foreach (var k in inst.Process.Settings["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
         if (Forms is { } forms)
-        {
-            var formKeys = inst.Model.Nodes.Values.Select(n => n.Obj("form")?["key"].S()).Where(k => k is not null).Distinct();
-            foreach (var key in formKeys)
-                if (await forms.GetFormByKey(key!, null, ct) is { } def)
-                    foreach (var f in forms.Fields(def.Schema).Where(f => f.Sensitive)) keys.Add(f.Key);
-        }
-        SensitiveCache[inst.Row.VersionId] = keys;
+            foreach (var key in inst.Model.Nodes.Values.Select(n => n.Obj("form")?["key"].S()).OfType<string>().Distinct())
+                keys.UnionWith(await forms.SensitiveKeys(key, ct));
         return keys;
     }
 

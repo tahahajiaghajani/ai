@@ -145,6 +145,88 @@ public class RecordQueryVersionTests(TestApp app) : IClassFixture<TestApp>
         Assert.Empty(await Query(clerk, formId, new { filter = guess }));
     }
 
+    // ------------------------------------------------------------------ board columns and lanes, calendar and timeline windows
+
+    /// <summary>Version 1 protects (<paramref name="protect"/>) the stage and the desk (board columns and lanes) and the due
+    /// date and the meeting (calendar and timeline days), and holds «الف» (stage a, desk d1, due ۱۰ آذر ۱۴۰۴) and «ب»
+    /// (stage b, desk d2, due ۱۹ آذر); version 2 lifts it and holds «ج» (stage b, desk d2, due ۱۴ آذر). Everyone starts
+    /// on ۲۹ آبان, «ج» on ۱۳ آذر.</summary>
+    private async Task<(Guid FormId, HttpClient Clerk)> LayoutSetup(string key, Func<Guid, string> protect)
+    {
+        var admin = await Admin();
+        var clerkId = await app.CreateUser(key + "_clerk");
+        var ws = await FormsKit.Workspace(admin, key + "ws");
+        string Schema(string extra) => $$"""
+            {"components":[
+              {"type":"text","key":"fullName","label":"نام"},
+              {"type":"select","key":"stage","label":"مرحله","options":[{"value":"a","label":"آغاز"},{"value":"b","label":"بررسی"}]{{extra}}},
+              {"type":"select","key":"desk","label":"میز","options":[{"value":"d1","label":"میز یک"},{"value":"d2","label":"میز دو"}]{{extra}}},
+              {"type":"date","key":"start","label":"آغاز"},
+              {"type":"date","key":"due","label":"سررسید"{{extra}}},
+              {"type":"datetime","key":"meeting","label":"جلسه"{{extra}}}
+            ]}
+            """;
+        var formId = await FormsKit.Form(admin, ws, key + "-cases", Schema(protect(clerkId)));
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), clerkId, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Create(admin, formId, new { fullName = "الف", stage = "a", desk = "d1", start = "2025-11-20", due = "2025-12-01", meeting = "2025-12-01T06:30:00Z" });
+        await FormsKit.Create(admin, formId, new { fullName = "ب", stage = "b", desk = "d2", start = "2025-11-20", due = "2025-12-10", meeting = "2025-12-10T06:30:00Z" });
+        var rev = (await admin.GetJson($"/api/forms/{formId}"))["draftRev"]!.GetValue<int>();
+        await admin.PutJson($"/api/forms/{formId}", new { schema = JsonNode.Parse(Schema("")), rev });
+        await admin.PostJson($"/api/forms/{formId}/publish", new { note = "نسخهٔ دوم" });
+        await FormsKit.Create(admin, formId, new { fullName = "ج", stage = "b", desk = "d2", start = "2025-12-04", due = "2025-12-05", meeting = "2025-12-05T06:30:00Z" });
+        return (formId, await app.Login(key + "_clerk"));
+    }
+
+    private static string Cells(JsonNode board) => string.Join(" | ", board["groups"]!.AsArray().Select(g =>
+        $"{g!["value"]?.GetValue<string>() ?? "-"}/{g["lane"]?.GetValue<string>() ?? "-"}: {g["count"]!.GetValue<long>()} " +
+        $"[{string.Join(" ", g["records"]!.AsArray().Select(r => r!["data"]!["fullName"]!.GetValue<string>()))}]"));
+
+    private static async Task<List<string>> Window(HttpClient c, Guid formId, object window) =>
+        Names(await FormsKit.List(c, formId, new { window })).Order(StringComparer.Ordinal).ToList();
+
+    /// <summary>Neither a board's columns, lanes and counts nor a calendar's or timeline's days place «الف» and «ب» by the
+    /// values the list does not show the clerk: on them the fields read as empty («بدون مقدار», no day).</summary>
+    private static async Task NoLayoutProbing(HttpClient clerk, Guid formId)
+    {
+        Assert.Equal("b/-: 1 [ج] | -/-: 2 [ب الف]", Cells(await FormsKit.List(clerk, formId, new { group = new { field = "stage" } })));
+        // the records of one column, as a column's next page asks for them
+        Assert.Equal("", Cells(await FormsKit.List(clerk, formId, new { group = new { field = "stage", values = new[] { "a" } } })));
+        Assert.Equal("b/-: 1 [ج]", Cells(await FormsKit.List(clerk, formId, new { group = new { field = "stage", values = new[] { "b" } } })));
+        // swimlanes
+        Assert.Equal("submitted/d2: 1 [ج] | submitted/-: 2 [ب الف]", Cells(await FormsKit.List(clerk, formId, new { group = new { field = "$status", lane = "desk" } })));
+        Assert.Equal("", Cells(await FormsKit.List(clerk, formId, new { group = new { field = "$status", lane = "desk", lanes = new[] { "d1" } } })));
+        Assert.Equal("b/d2: 1 [ج] | -/-: 2 [ب الف]", Cells(await FormsKit.List(clerk, formId, new { group = new { field = "stage", lane = "desk" } })));
+        // calendar and timeline days
+        Assert.Equal(["ج"], await Window(clerk, formId, new { field = "due", from = "1404/09/01", to = "1404/09/30" }));
+        Assert.Empty(await Window(clerk, formId, new { field = "due", from = "2025-12-01", to = "2025-12-01" }));
+        Assert.Empty(await Window(clerk, formId, new { field = "meeting", from = "2025-12-01", to = "2025-12-01" }));
+        Assert.Equal(["ج"], await Window(clerk, formId, new { field = "meeting", from = "2025-11-01", to = "2025-12-31" }));
+        // a span ends with its start when its end reads as empty: «ب» (۲۹ آبان … ۱۹ آذر) is not on ۱۶ آذر
+        Assert.Empty(await Window(clerk, formId, new { field = "start", end = "due", from = "2025-12-07", to = "2025-12-07" }));
+        Assert.Equal(["الف", "ب"], await Window(clerk, formId, new { field = "start", end = "due", from = "2025-11-20", to = "2025-11-20" }));
+    }
+
+    [DbFact]
+    public async Task BoardsAndCalendarsDoNotPlaceOlderRecordsByAFieldTheirVersionHides()
+    {
+        var (formId, clerk) = await LayoutSetup("hl", id => $$""","access":{"hiddenFor":[{"type":"user","id":"{{id}}","name":"clerk"}]}""");
+        Assert.Null((await FormsKit.List(clerk, formId))["items"]![2]!["data"]!["stage"]);
+        await NoLayoutProbing(clerk, formId);
+        // the administrator reads every record's values
+        var admin = await Admin();
+        Assert.Equal("a/-: 1 [الف] | b/-: 2 [ج ب]", Cells(await FormsKit.List(admin, formId, new { group = new { field = "stage" } })));
+        Assert.Equal(["ب", "ج"], await Window(admin, formId, new { field = "start", end = "due", from = "2025-12-05", to = "2025-12-05" }));
+    }
+
+    [DbFact]
+    public async Task BoardsAndCalendarsDoNotPlaceOlderRecordsByAFieldTheirVersionMakesSensitive()
+    {
+        var (formId, clerk) = await LayoutSetup("sl", _ => ""","sensitive":true""");
+        var masked = (await FormsKit.List(clerk, formId))["items"]![2]!["masked"]!.AsArray().Select(m => m!.GetValue<string>());
+        Assert.Equal(["desk", "due", "meeting", "stage"], masked.Order(StringComparer.Ordinal));
+        await NoLayoutProbing(clerk, formId);
+    }
+
     [DbFact]
     public async Task LookupsDoNotOfferWhatTheirSourceHidesOnOlderRecords()
     {

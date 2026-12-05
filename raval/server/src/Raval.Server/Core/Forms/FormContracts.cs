@@ -48,8 +48,16 @@ public interface IFormRecords
 
     /// <summary>Form data as this person may read it in another module's page (a task form), exactly as on the record
     /// page: fields hidden for them removed, sensitive values masked without ViewSensitive (on the record when it has
-    /// unique permissions, else on the form).</summary>
+    /// unique permissions, else on the form). With <paramref name="recordId"/> the data is read by the version that record
+    /// was saved under (and the current one), whatever <paramref name="version"/> the caller's step is bound to; without,
+    /// by <paramref name="version"/> and the current one.</summary>
     Task<JsonObject> ForReader(UserContext who, Guid formId, int? version, Guid? recordId, JsonObject data, CancellationToken ct = default);
+
+    /// <summary>Keys of a form's fields whose values never go to a model (case summaries, AI tasks): marked sensitive — or, for
+    /// a grid, with a sensitive cell — in its current version or in any older one, since data captured under an older version
+    /// keeps that version's rule (its record masks it). Empty when no published form has the key. Read afresh on every call,
+    /// so a publish applies at once.</summary>
+    Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default);
 
     /// <summary>Validation only: field key → messages (empty = valid).</summary>
     IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates);

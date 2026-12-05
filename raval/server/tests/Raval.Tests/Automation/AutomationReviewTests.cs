@@ -148,6 +148,74 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.DoesNotContain("\"account\"", hook);
     }
 
+    /// <summary>
+    /// Field access a later version adds — fields hidden from the rule's identity, one read-only for it — holds on the
+    /// records of older versions too, as the record page applies it (RecordSecurity.FieldAccess(who, schema, current)):
+    /// templates leave the hidden fields out, expressions and notify recipients do not read them, webhooks do not send
+    /// them, and setField does not change the read-only field.
+    /// </summary>
+    [DbFact]
+    public async Task FieldAccessALaterVersionAddsHoldsForRulesOnOlderRecords()
+    {
+        var w = await World();
+        await app.AllowHosts("hooks.bank.local");
+        string Schema(string hide, string readOnly) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"ریسک","options":[{"value":"low","label":"کم"},{"value":"high","label":"زیاد"}]{{hide}}},
+              {"type":"user","key":"reviewer","label":"کارشناس"{{hide}}},
+              {"type":"text","key":"officer","label":"مسئول"{{readOnly}}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "fa_" + Guid.NewGuid().ToString("N")[..8], Schema("", ""));
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", risk = "high", reviewer = new { type = "user", id = w.ManagerId }, officer = "نخست" });
+        // saved while version 1 restricted nothing
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "دسترسی نسخهٔ تازه",
+            trigger = new { type = "record.updated", fields = new[] { "customer" } },
+            actions = new object[]
+            {
+                new { type = "comment", body = "ریسک: {{risk}}؛ کارشناس: {{reviewer}}" },
+                new { type = "setField", field = "note", mode = "expression", expression = "'ریسک ' + risk + ' ' + reviewer" },
+                new { type = "setField", field = "officer", mode = "value", value = "قاعده" },
+                new { type = "notify", fields = new[] { "reviewer" }, title = "بررسی {{$number}}" },
+                new { type = "webhook", url = "https://hooks.bank.local/records" },
+            },
+        });
+        var designer = $$"""[{"type":"user","id":"{{w.DesignerId}}","name":"designer"}]""";
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new
+        {
+            schema = JsonNode.Parse(Schema($$""","access":{"hiddenFor":{{designer}}}""", $$""","access":{"readOnlyFor":{{designer}}}""")),
+            rev = detail["draftRev"]!.GetValue<int>(),
+        });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "دسترسی تازه" });
+        // the record (version 1) as its page shows it to the designer
+        var page = await w.Designer.GetJson($"/api/forms/{form}/records/{rec}");
+        Assert.Equal("hidden", Str(page["fieldAccess"]!["risk"]));
+        Assert.Equal("readonly", Str(page["fieldAccess"]!["officer"]));
+        Assert.Null(page["record"]!["data"]!["risk"]);
+
+        app.Webhooks.Clear();
+        await AutomationWorld.Update(w.Clerk, form, rec, new { customer = "الف ۲" });
+        await app.Automate();
+        var run = Assert.Single(await app.Runs(rule));
+        var data = await app.Record(rec);
+        var comment = Str(Assert.Single((await w.Admin.GetJson($"/api/forms/{form}/records/{rec}/comments")).AsArray())!["body"]);
+        var hook = Assert.Single(app.Webhooks.Requests).Body;
+        var leaks = new List<string>();
+        if (comment.Contains("زیاد") || comment.Contains("مدیر شعبه")) leaks.Add("comment: " + comment);
+        if (Str(data["note"]).Contains("high") || Str(data["note"]).Contains(w.ManagerId.ToString())) leaks.Add("note written by an expression: " + Str(data["note"]));
+        if (Str(data["officer"]) != "نخست") leaks.Add("the read-only officer was changed to " + Str(data["officer"]));
+        if ((await app.Notifications(w.ManagerId, form)).Count > 0) leaks.Add("the reviewer (a hidden field) was notified");
+        if (hook.Contains("\"risk\"") || hook.Contains("\"reviewer\"")) leaks.Add("webhook body: " + hook);
+        Assert.True(leaks.Count == 0, string.Join("\n", leaks));
+        Assert.Equal("failed", run.Status);
+        Assert.Contains("«مسئول» برای نویسندهٔ قاعده در این رکورد قابل ویرایش نبود", run.Error);
+    }
+
     /// <summary>Sensitive columns of a grid: the forms module masks their cells for people without ViewSensitive
     /// (RecordSecurity.ForReader); expressions (and conditions) of an author without ViewSensitive must not read the
     /// cells unmasked and copy them into a visible field.</summary>
@@ -806,6 +874,200 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Contains("«شعبه»", Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]));
         Assert.Contains("«branch»", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
         Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
+    }
+
+    // ------------------------------------------------------------------------------------------ fields older versions hide
+
+    /// <summary>Version 1 of a form protects the salary from the designer (<paramref name="protect"/> gives the field's extra
+    /// JSON) and holds «الف» (100,000,000) and «ب» (900,000,000); version 2 lifts it and holds «ج» (700,000,000).</summary>
+    private async Task<(Guid Form, Dictionary<Guid, string> Names)> OlderVersionHides(AutomationWorld w, string key, string protect)
+    {
+        string Schema(string extra) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"currency","key":"salary","label":"حقوق"{{extra}}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, key + "_" + Guid.NewGuid().ToString("N")[..6], Schema(protect));
+        var a = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", salary = 100_000_000 });
+        var b = await AutomationWorld.Record(w.Clerk, form, new { customer = "ب", salary = 900_000_000 });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(Schema("")), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "حقوق آشکار شد" });
+        var c = await AutomationWorld.Record(w.Clerk, form, new { customer = "ج", salary = 700_000_000 });
+        await app.Automate();
+        return (form, new Dictionary<Guid, string> { [a] = "الف", [b] = "ب", [c] = "ج" });
+    }
+
+    /// <summary>
+    /// A schedule selects its records in SQL. A field hidden from the rule's identity, or sensitive without ViewSensitive,
+    /// in the version older records were saved under (and lifted since) must not decide which of those records it
+    /// selects: a run reads a condition over such a field as false there (RuleContext.Prepare), and so must the selection
+    /// — or a run skipped for the condition, or a record left out, tells the identity the value the record page hides.
+    /// </summary>
+    [DbFact]
+    public async Task AScheduleDoesNotSelectOlderRecordsByWhatTheirVersionHidesFromItsIdentity()
+    {
+        var w = await World();
+        var problems = new List<string>();
+        foreach (var (kind, protect) in new[]
+        {
+            ("hidden", $$""","access":{"hiddenFor":[{"type":"user","id":"{{w.DesignerId}}","name":"designer"}]}"""),
+            ("sensitive", ""","sensitive":true"""),
+        })
+        {
+            var (form, names) = await OlderVersionHides(w, "sch" + kind[..3], protect);
+            var shown = (await w.Designer.GetJson($"/api/forms/{form}/records/{names.Keys.First()}"))["record"]!["data"]!["salary"];
+            Assert.True(shown is null || Str(shown).StartsWith('•'), $"{kind}: the record page shows the designer the salary of «الف»: {shown?.ToJsonString()}");
+            var i = 0;
+            foreach (var (condition, expected) in new (string, string[])[]
+            {
+                ("""{"field":"salary","op":"gt","value":500000000}""", ["ج"]),
+                ("""{"not":{"field":"salary","op":"gt","value":500000000}}""", ["الف", "ب"]),
+                ("""{"field":"salary","op":"ne","value":900000000}""", ["ج"]),
+                ("""{"field":"salary","op":"empty"}""", []),
+                ("""{"any":[{"field":"salary","op":"lt","value":500000000},{"field":"customer","op":"eq","value":"ب"}]}""", ["ب"]),
+            })
+            {
+                var rule = await Create(w.Designer, new
+                {
+                    workspaceId = w.Workspace, formId = form, name = $"حقوق {++i}",
+                    trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+                    condition = J(condition),
+                    actions = new object[] { new { type = "comment", body = "دیده شد" } },
+                });
+                await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @rule", new { rule });
+                await app.Schedule();
+                await app.RunJobs();
+                var runs = (await app.Runs(rule)).Select(r => $"{names[r.RecordId]}:{r.Status}{(r.SkipCode is null ? "" : "/" + r.SkipCode)}")
+                    .Order(StringComparer.Ordinal).ToList();
+                var want = expected.Select(n => n + ":ok").ToList();
+                if (!runs.SequenceEqual(want))
+                    problems.Add($"{kind}, {condition}: runs [{string.Join(", ", runs)}], expected [{string.Join(", ", want)}]");
+            }
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>A grid column sensitive in the version of an older record (not since): a schedule of an identity without
+    /// ViewSensitive reads that record's rows without it, as the records list does — a row guessed whole would otherwise
+    /// select the record, and the run it gets would confirm the masked value.</summary>
+    [DbFact]
+    public async Task AScheduleDoesNotSearchGridCellsAnOlderVersionMadeSensitive()
+    {
+        var w = await World();
+        string Schema(bool sensitive) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"title","label":"شرح"},
+                {"type":"number","key":"price","label":"بها","sensitive":{{(sensitive ? "true" : "false")}}}]}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "schgrid_" + Guid.NewGuid().ToString("N")[..6], Schema(sensitive: true));
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", items = new[] { new { title = "میز", price = 123456789 } } });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(Schema(sensitive: false)), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { });
+        await app.Automate();
+        Assert.Equal("••••6789", Str((await w.Designer.GetJson($"/api/forms/{form}/records/{rec}"))["record"]!["data"]!["items"]![0]!["price"]));
+
+        var rule = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "حدس ردیف",
+            trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+            condition = J("""{"field":"items","op":"contains","value":"{\"price\": 123456789, \"title\": \"میز\"}"}"""),
+            actions = new object[] { new { type = "comment", body = "پیدا شد" } },
+        });
+        await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @rule", new { rule });
+        await app.Schedule();
+        await app.RunJobs();
+        Assert.Empty(await app.Runs(rule));
+    }
+
+    /// <summary>
+    /// ViewSensitive on the form does not reach a record whose own permissions withhold it: a run of an identity with
+    /// ViewSensitive on the form reads that record's sensitive fields as unknown and its grids without their sensitive
+    /// columns (RuleContext, by the record's permissions), and the schedule's selection must read them so too — or the run
+    /// a record gets (skipped for the condition) tells its masked value. A field sensitive only in the version of older
+    /// records is so on those records only.
+    /// </summary>
+    [DbFact]
+    public async Task AScheduleReadsSensitiveFieldsAsTheRecordsOwnPermissionsAllow()
+    {
+        var w = await World();
+        var username = "a_off_" + Guid.NewGuid().ToString("N")[..6];
+        var officerId = await app.CreateUser(username, displayName: "کارشناس داده‌های حساس");
+        string Schema(bool salarySensitive) => $$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"currency","key":"salary","label":"حقوق","sensitive":{{(salarySensitive ? "true" : "false")}}},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"title","label":"شرح"},
+                {"type":"number","key":"price","label":"بها","sensitive":true}]}
+            ]}
+            """;
+        // version 1 makes the salary sensitive; «ب» (version 1) and «د» (version 2) have permissions of their own that let
+        // the officer read them but withhold ViewSensitive, which the form gives the officer
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "schvs_" + Guid.NewGuid().ToString("N")[..6], Schema(salarySensitive: true));
+        await app.Grant(await FormsKit.SecurableOf(w.Admin, form), officerId, BuiltinLevels.FullControl.Id);
+        var items = new[] { new { title = "میز", price = 123456789 } };
+        var a = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", salary = 100_000_000, items });
+        var b = await AutomationWorld.Record(w.Clerk, form, new { customer = "ب", salary = 900_000_000, items });
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(Schema(salarySensitive: false)), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { });
+        var c = await AutomationWorld.Record(w.Clerk, form, new { customer = "ج", salary = 700_000_000, items });
+        var d = await AutomationWorld.Record(w.Clerk, form, new { customer = "د", salary = 800_000_000, items });
+        foreach (var record in new[] { b, d })
+        {
+            var sid = (await w.Admin.PostJson($"/api/forms/{form}/records/{record}/securable", new { }))["securableId"]!.GetValue<string>();
+            await w.Admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = false });
+            await FormsKit.Grant(w.Admin, Guid.Parse(sid), officerId, BuiltinLevels.ReadLevel.Id);
+        }
+        await app.Automate();
+        var officer = await app.Login(username);
+        var names = new Dictionary<Guid, string> { [a] = "الف", [b] = "ب", [c] = "ج", [d] = "د" };
+        // as the record pages show them to the officer
+        Assert.StartsWith("••••", Str((await officer.GetJson($"/api/forms/{form}/records/{b}"))["record"]!["data"]!["salary"]));
+        Assert.Equal(800_000_000, (await officer.GetJson($"/api/forms/{form}/records/{d}"))["record"]!["data"]!["salary"]!.GetValue<long>());
+        Assert.Equal("••••6789", Str((await officer.GetJson($"/api/forms/{form}/records/{d}"))["record"]!["data"]!["items"]![0]!["price"]));
+        Assert.Equal(123456789, (await officer.GetJson($"/api/forms/{form}/records/{c}"))["record"]!["data"]!["items"]![0]!["price"]!.GetValue<long>());
+
+        var problems = new List<string>();
+        var i = 0;
+        async Task<List<AutomationTestApp.RunView>> Scheduled(string condition)
+        {
+            var rule = await Create(officer, new
+            {
+                workspaceId = w.Workspace, formId = form, name = $"حساس {++i}",
+                trigger = new { type = "schedule", schedule = new { frequency = "daily", time = "08:30" } },
+                condition = J(condition),
+                actions = new object[] { new { type = "notify", special = new[] { "owner" }, title = "سررسید {{$number}}" } },
+            });
+            await app.Database.Db.Exec("update auto.rules set next_run_at = now() - interval '1 minute' where id = @rule", new { rule });
+            await app.Schedule();
+            await app.RunJobs();
+            return await app.Runs(rule);
+        }
+        foreach (var (condition, expected) in new (string, string[])[]
+        {
+            ("""{"field":"salary","op":"gt","value":500000000}""", ["ج", "د"]),
+            ("""{"not":{"field":"salary","op":"gt","value":500000000}}""", ["الف", "ب"]),
+            ("""{"field":"salary","op":"ne","value":900000000}""", ["الف", "ج", "د"]),
+        })
+        {
+            var runs = (await Scheduled(condition)).Select(r => $"{names[r.RecordId]}:{r.Status}{(r.SkipCode is null ? "" : "/" + r.SkipCode)}")
+                .Order(StringComparer.Ordinal).ToList();
+            var want = expected.Select(n => n + ":ok").ToList();
+            if (!runs.SequenceEqual(want)) problems.Add($"{condition}: runs [{string.Join(", ", runs)}], expected [{string.Join(", ", want)}]");
+        }
+        // a row guessed whole selects only the records whose price the officer may read
+        const string guess = """{"field":"items","op":"contains","value":"{\"price\": 123456789, \"title\": \"میز\"}"}""";
+        var selected = (await Scheduled(guess)).Select(r => names[r.RecordId]).Order(StringComparer.Ordinal).ToList();
+        if (!selected.SequenceEqual(["الف", "ج"])) problems.Add($"{guess}: runs on [{string.Join(", ", selected)}], expected on [الف, ج]");
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
     }
 
     // ------------------------------------------------------------------------------------------ builder metadata

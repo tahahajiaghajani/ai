@@ -309,6 +309,22 @@ public sealed class RecordSecurity(Db db, AccessService access)
             cells.ToDictionary(x => x.Key, x => x.Value.ToArray(), StringComparer.Ordinal));
     }
 
+    /// <summary>The keys of the form's fields marked sensitive — or grids with a sensitive cell — in the current version or in
+    /// an older one (also fields an older version had and the current one dropped): what never goes to a model, whichever
+    /// version the data was captured under.</summary>
+    public async Task<IReadOnlySet<string>> SensitiveInAnyVersion(FormRow form, ParsedSchema current, CancellationToken ct = default)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        void Note(FieldDef f)
+        {
+            if (f.Sensitive || (f.Type == "grid" && f.Components?.Any(c => c.Sensitive) == true)) keys.Add(f.Key);
+        }
+        foreach (var f in current.Fields) Note(f);
+        foreach (var (_, fields) in await Restrictions(form, ct))
+            foreach (var f in fields) Note(f);
+        return keys;
+    }
+
     // what each older version restricts, kept small per version (versions never change; their schemas are not kept for it)
     private readonly ConcurrentDictionary<(Guid Form, int Version), FieldDef[]> _restrictions = new();
 
@@ -410,7 +426,8 @@ public sealed class RecordSecurity(Db db, AccessService access)
 /// The fields one person may not read on the records of some older versions of a form only: hidden for them, or
 /// sensitive without ViewSensitive, in the version a record was saved under — lists leave such a field out or mask it on
 /// those records although a newer version lifted that (<see cref="RecordSecurity.ForReader"/>). Filters, sorts, groups,
-/// suggestions and lookup options read it there as empty (<see cref="Wrap"/>), so none of them reveals a value the list
+/// board columns and lanes, calendar days, suggestions and lookup options read it there as empty (<see cref="Wrap"/>), and
+/// automation's schedules a condition over it as false (<see cref="Shown"/>), so none of them reveals a value the list
 /// does not show. The current version's rules hold for every record and are applied apart.
 /// </summary>
 public sealed class VersionGuard(IReadOnlyDictionary<string, int[]> closedIn, IReadOnlySet<string> sensitive, IReadOnlyDictionary<string, string[]> secretCells)
@@ -422,10 +439,15 @@ public sealed class VersionGuard(IReadOnlyDictionary<string, int[]> closedIn, IR
     public bool Closed(string field) => closedIn.ContainsKey(field);
 
     /// <summary>The SQL of a field's value as the person reads it: null on the records of the versions that do not show it.</summary>
-    public string Wrap(string field, string sql) =>
-        closedIn.TryGetValue(field, out var versions)
-            ? $"(case when r.form_version in ({string.Join(", ", versions.Select(v => v.ToString(CultureInfo.InvariantCulture)))}) then null else {sql} end)"
-            : sql;
+    public string Wrap(string field, string sql) => Versions(field) is { } list ? $"(case when r.form_version in ({list}) then null else {sql} end)" : sql;
+
+    /// <summary>SQL: the record's version shows the field to the person (null when every version does). Automation reads a
+    /// condition leaf over the field as false where it does not, as its runs do — a value read as empty (<see cref="Wrap"/>)
+    /// would still make "is empty" or "≠" hold there.</summary>
+    public string? Shown(string field) => Versions(field) is { } list ? $"(r.form_version not in ({list}))" : null;
+
+    private string? Versions(string field) =>
+        closedIn.TryGetValue(field, out var versions) ? string.Join(", ", versions.Select(v => v.ToString(CultureInfo.InvariantCulture))) : null;
 
     /// <summary>Whether the field, or a cell of the grid, is sensitive in the current version or in an older one.</summary>
     public bool Sensitive(string field) => sensitive.Contains(field);

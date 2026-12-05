@@ -106,18 +106,64 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
         var principal = who.User is { } u ? (await access.Principals(u.Id, ct)).Context() : new ConditionContext();
         var canSensitive = who.IsSystem || (await access.Effective(who, form.SecurableId, ct)).Has(Perm.ViewSensitive);
         IReadOnlyDictionary<string, string> hidden = who.IsSystem ? new Dictionary<string, string>() : await forms.FieldAccess(who, current, ct);
+        // records keep their form version: what the identity may not read on the records of some older versions only
+        // (hidden for it there, or sensitive without ViewSensitive) is unknown on those records, as a run reads it
+        var guard = await forms.Guard(who, form, current, canSensitive, ct);
+        // nor does ViewSensitive on the form reach records whose own permissions withhold it: a run decides by the record's
+        // rights, and reads the fields sensitive on such a record as unknown and its grids without their sensitive columns
+        string? maySeeSensitive = null;
+        var sensitiveIn = guard;
+        if (canSensitive && !who.IsSystem)
+        {
+            args.Add("sensitiveAcls", (await access.AclIdsWith(who, Perm.ViewSensitive, ct)).ToArray());
+            maySeeSensitive = "((r.securable_id is null or rs.inherits) or rs.acl_id = any(@sensitiveAcls))";
+            // the older versions that make a field sensitive (or hide it from the identity: unknown there anyway)
+            sensitiveIn = await forms.Guard(who, form, current, canSensitive: false, ct);
+        }
         (string Sql, FieldKind Kind)? Resolve(string name)
         {
             if (name.StartsWith('$')) return FormsBridge.IsSystemField(name) ? FormsBridge.Resolve(current, name, allowSensitive: true) : null;
             if (current.Field(name) is not { } f || (f.Sensitive && !canSensitive) || hidden.GetValueOrDefault(name) == "hidden") return null;
-            // without ViewSensitive a grid's rows are read without their sensitive cells (as a run reads them)
-            return FormsBridge.Resolve(current, name, allowSensitive: canSensitive);
+            // without ViewSensitive a grid's rows are read without their sensitive cells (as a run reads them), those of
+            // older versions too
+            var cells = guard.SecretCells(name);
+            var rows = FormsBridge.Resolve(current, name, allowSensitive: canSensitive, cells);
+            if (maySeeSensitive is not null && f.Type == "grid" && cells.Count > 0 && rows is { } whole
+                && FormsBridge.Resolve(current, name, allowSensitive: false, cells) is { } trimmed)
+                return ($"(case when {maySeeSensitive} then {whole.Sql} else {trimmed.Sql} end)", whole.Kind);
+            return rows;
+        }
+        // where a leaf over the field reads the record (null: on every record the identity reads the field on at all)
+        string? Reads(string field)
+        {
+            var parts = new List<string>();
+            if (guard.Shown(field) is { } shown) parts.Add(shown);
+            if (maySeeSensitive is not null && current.Field(field) is { } f)
+            {
+                if (f.Sensitive) parts.Add(maySeeSensitive);
+                else if (sensitiveIn.Shown(field) is { } notSensitive) parts.Add($"({notSensitive} or {maySeeSensitive})");
+            }
+            return parts.Count == 0 ? null : "(" + string.Join(" and ", parts) + ")";
+        }
+        var compiler = new ConditionSql(Resolve, principal, args, "asc");
+        // a leaf over such a field is false on those records — not the leaf over an empty value ("is empty" and "≠" would
+        // hold there) — so the records a schedule selects are the ones its runs act on, and neither those it selects nor
+        // those it leaves out tell the values the record page hides from the identity. all/any/not as ConditionSql reads them
+        string Compile(JsonNode? c)
+        {
+            if (c is JsonObject o)
+            {
+                if (o["all"] is JsonArray all) return all.Count == 0 ? "true" : "(" + string.Join(" and ", all.Select(Compile)) + ")";
+                if (o["any"] is JsonArray any) return any.Count == 0 ? "true" : "(" + string.Join(" or ", any.Select(Compile)) + ")";
+                if (o.ContainsKey("not")) return "((" + Compile(o["not"]) + ") is not true)";
+                if (Js.Str(o, "field") is { } field && Reads(field) is { } reads) return $"({reads} and {compiler.Compile(o)})";
+            }
+            return compiler.Compile(c);
         }
         string condition;
         try
         {
-            condition = Condition.IsEmpty(effective) ? "true"
-                : new ConditionSql(Resolve, principal, args, "asc").Compile(FormsBridge.NormalizeCondition(effective, current.Field));
+            condition = Condition.IsEmpty(effective) ? "true" : Compile(FormsBridge.NormalizeCondition(effective, current.Field));
         }
         catch (Exception e) when (e is InvalidOperationException or FormatException)
         {

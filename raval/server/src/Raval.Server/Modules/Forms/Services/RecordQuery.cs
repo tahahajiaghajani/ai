@@ -47,9 +47,9 @@ public sealed record LayoutSql(string? GroupField = null, string? GroupKey = nul
 /// <summary>
 /// Lists of records: the person's visibility predicate (<see cref="RecordSecurity"/>) AND the view's filter AND the
 /// request's filter, full-text search (<c>search @@ core.fa_tsquery</c>) or number, sort, group counts and paging.
-/// Sensitive fields are neither filterable, sortable nor groupable without ViewSensitive (no probing by filter), and
-/// values come back masked; nor are fields hidden from the person — on the records of older versions too, where such a
-/// field reads as empty (<see cref="VersionGuard"/>).
+/// Sensitive fields are neither filterable, sortable nor groupable (board columns and lanes, calendar days included)
+/// without ViewSensitive (no probing by filter), and values come back masked; nor are fields hidden from the person — on
+/// the records of older versions too, where such a field reads as empty (<see cref="VersionGuard"/>).
 /// </summary>
 public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security, ViewStore views, AccessService access)
 {
@@ -166,7 +166,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         order.Add("r.id desc");
 
         // board columns and lanes, calendar and timeline days (docs/spec/WORK.md §A): only by a field the person can read —
-        // columns, their counts and a date window over a hidden or (without ViewSensitive) sensitive field would show its values
+        // columns, their counts and a date window over a hidden or (without ViewSensitive) sensitive field would show its values;
+        // on the records of older versions that hide or mask it from them the field reads as empty there too («بدون مقدار», no day)
         LayoutSql? layout = null;
         if (q.Group is not null && q.Window is not null) throw ApiException.BadRequest("ستون‌های بورد و بازهٔ زمانی با هم خواسته نمی‌شوند.");
         void Readable(string name, string use)
@@ -182,13 +183,13 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (string.IsNullOrWhiteSpace(gq.Field) || !ViewLayouts.IsBoardField(schema, gq.Field))
                 throw ApiException.BadRequest("ستون‌های بورد با این فیلد ساخته نمی‌شوند.");
             Readable(gq.Field, "ستون‌بندی بورد");
-            var (groupKey, groupLabel) = KeySql(schema, gq.Field);
+            var (groupKey, groupLabel) = KeySql(schema, gq.Field, guard);
             string? laneKey = null, laneLabel = null;
             if (!string.IsNullOrWhiteSpace(gq.Lane))
             {
                 if (gq.Lane == gq.Field || !ViewLayouts.IsLaneField(schema, gq.Lane)) throw ApiException.BadRequest("ردیف‌های بورد با این فیلد ساخته نمی‌شوند.");
                 Readable(gq.Lane, "ردیف‌بندی بورد");
-                (laneKey, laneLabel) = KeySql(schema, gq.Lane);
+                (laneKey, laneLabel) = KeySql(schema, gq.Lane, guard);
             }
             if (gq.Values is { } values) where.Add(InValues(groupKey, values, args, "gvals"));
             if (laneKey is not null && gq.Lanes is { } lanes) where.Add(InValues(laneKey, lanes, args, "lvals"));
@@ -198,13 +199,13 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         {
             if (string.IsNullOrWhiteSpace(wq.Field) || !ViewLayouts.IsDateField(schema, wq.Field)) throw ApiException.BadRequest("بازهٔ زمانی فقط روی فیلد تاریخ است.");
             Readable(wq.Field, "نمایش در تقویم");
-            var start = DaySql(schema, wq.Field)!;
+            var start = DaySql(schema, wq.Field, guard)!;
             string? end = null;
             if (!string.IsNullOrWhiteSpace(wq.End) && wq.End != wq.Field)
             {
                 if (!ViewLayouts.IsDateField(schema, wq.End)) throw ApiException.BadRequest("پایان بازه فقط فیلد تاریخ است.");
                 Readable(wq.End, "نمایش در تقویم");
-                end = DaySql(schema, wq.End);
+                end = DaySql(schema, wq.End, guard);
             }
             var from = ParseDay(wq.From) ?? throw ApiException.BadRequest("آغاز بازهٔ زمانی درست نیست.");
             var to = ParseDay(wq.To) ?? throw ApiException.BadRequest("پایان بازهٔ زمانی درست نیست.");
@@ -229,8 +230,9 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         return new Built(string.Join(" and ", where), args, string.Join(", ", order), groupExpr, groupField, groupSystem, schema, canSensitive, view, def, layout);
     }
 
-    /// <summary>A board column's or lane's value (text; null = «بدون مقدار») and, for people and units, its label.</summary>
-    private static (string Key, string? Label) KeySql(ParsedSchema schema, string field)
+    /// <summary>A board column's or lane's value (text; null = «بدون مقدار») and, for people and units, its label — both
+    /// empty on the records of the versions that do not show the field to the person (<paramref name="guard"/>).</summary>
+    private static (string Key, string? Label) KeySql(ParsedSchema schema, string field, VersionGuard guard)
     {
         switch (field)
         {
@@ -241,13 +243,14 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         }
         var f = schema.Field(field)!;
         var k = RecordSecurity.Lit(f.Key);
-        return f.Type switch
+        var (key, label) = f.Type switch
         {
             "user" or "group" or "orgUnit" => ($"nullif(r.data->{k}->>'id', '')", $"(r.data->{k}->>'name')"),
             "lookup" => ($"nullif(case when jsonb_typeof(r.data->{k}) = 'object' then r.data->{k}->>'value' else r.data->>{k} end, '')",
                 $"(case when jsonb_typeof(r.data->{k}) = 'object' then r.data->{k}->>'label' end)"),
-            _ => ($"nullif(r.data->>{k}, '')", null),
+            _ => ($"nullif(r.data->>{k}, '')", (string?)null),
         };
+        return (guard.Wrap(f.Key, key), label is null ? null : guard.Wrap(f.Key, label));
     }
 
     /// <summary>The value is one of the given ones (JSON null in the list = no value).</summary>
@@ -260,23 +263,26 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         return "(" + string.Join(" or ", parts) + ")";
     }
 
-    /// <summary>The Tehran day of a date field (a date-only value is its own day), datetime field or system timestamp.</summary>
-    private static string? DaySql(ParsedSchema schema, string field)
+    /// <summary>The Tehran day of a date field (a date-only value is its own day), datetime field or system timestamp — none
+    /// on the records of the versions that do not show the field to the person (<paramref name="guard"/>). Tehran time is
+    /// core.tehran_time, the clock the calendar (web views/dates.ts), formatJalali and core.jalali_date read.</summary>
+    private static string? DaySql(ParsedSchema schema, string field, VersionGuard guard)
     {
         switch (field)
         {
-            case "$createdAt": return "(r.created_at at time zone 'Asia/Tehran')::date";
-            case "$updatedAt": return "(r.updated_at at time zone 'Asia/Tehran')::date";
+            case "$createdAt": return "core.tehran_time(r.created_at)::date";
+            case "$updatedAt": return "core.tehran_time(r.updated_at)::date";
         }
         var f = schema.Field(field);
         if (f is null) return null;
         var k = RecordSecurity.Lit(f.Key);
-        return f.Type switch
+        var day = f.Type switch
         {
             "date" => $"(core.try_timestamptz(left(r.data->>{k}, 10) || 'T00:00:00Z') at time zone 'UTC')::date",
-            "datetime" => $"(core.try_timestamptz(r.data->>{k}) at time zone 'Asia/Tehran')::date",
+            "datetime" => $"core.tehran_time(core.try_timestamptz(r.data->>{k}))::date",
             _ => null,
         };
+        return day is null ? null : guard.Wrap(f.Key, day);
     }
 
     /// <summary>A day of a window: 2025-12-01 or Jalali 1404/09/10 (Persian digits too).</summary>

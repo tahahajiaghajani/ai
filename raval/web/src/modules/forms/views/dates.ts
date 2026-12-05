@@ -1,53 +1,25 @@
 // Days of calendars and timelines: ISO days (yyyy-mm-dd, Gregorian) of Tehran time, Jalali months, Saturday-first weeks.
-// Server twin: RecordQuery.DaySql (a date-only value is its own day, an instant falls on its Tehran day).
-import { MONTHS, toGregorian, toJalaali } from "@/lib/jalali";
+// Server twin: RecordQuery.DaySql (a date-only value is its own day, an instant falls on its Tehran day: core.tehran_time,
+// the same whole-minute clock as here).
+import { fromTehran, MONTHS, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 
 export const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
 export const WEEKDAYS_SHORT = ["ش", "ی", "د", "س", "چ", "پ", "ج"];
 
-/** Tehran's offset since 1401 (no daylight saving any more): only for an engine without time-zone data. */
-const TEHRAN_MINUTES = 210;
 const DAY_MS = 86_400_000;
 const pad = (n: number) => String(n).padStart(2, "0");
 
-/**
- * Tehran's wall clock as the server's Asia/Tehran (RecordQuery.DaySql) sees it: +03:30, and +04:30 in the summers of
- * daylight saving until 1401 — from the browser's own time-zone data (ICU, no network involved).
- */
-const TEHRAN: Intl.DateTimeFormat | null = (() => {
-  try {
-    return new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Tehran", hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
-    });
-  } catch {
-    return null;
-  }
-})();
-
 interface Wall { y: number; m: number; d: number; h: number; min: number; s: number }
 
+/**
+ * Tehran's wall clock at an instant — the one clock of the web app (lib/jalali: tehranOffset, as formatJalali and RQL read
+ * it, and as the server's .NET clock and SQL core.tehran_time): +03:30, and +04:30 in the summers of daylight saving before
+ * 1401; whole minutes (+03:26 for the local mean time before 1314).
+ */
 function tehranWall(t: number): Wall {
-  if (!TEHRAN) {
-    const l = new Date(t + TEHRAN_MINUTES * 60_000);
-    return { y: l.getUTCFullYear(), m: l.getUTCMonth() + 1, d: l.getUTCDate(), h: l.getUTCHours(), min: l.getUTCMinutes(), s: l.getUTCSeconds() };
-  }
-  const p: Record<string, number> = {};
-  for (const part of TEHRAN.formatToParts(t)) if (part.type !== "literal") p[part.type] = Number(part.value);
-  return { y: p.year, m: p.month, d: p.day, h: p.hour % 24, min: p.minute, s: p.second };
-}
-
-/** How far Tehran's clock is ahead of UTC at an instant (ms). */
-function tehranOffset(t: number): number {
-  const w = tehranWall(t);
-  return Date.UTC(w.y, w.m - 1, w.d, w.h, w.min, w.s) - Math.floor(t / 1000) * 1000;
-}
-
-/** The instant of a Tehran wall-clock time (given as if it were UTC). A time the clocks skipped (00:00–01:00 on ۲ فروردین
- * before 1401) reads with the offset before the change, as the server's Jalali.FromTehran. */
-function fromTehranWall(wall: number): number {
-  const guess = wall - tehranOffset(wall);
-  return wall - tehranOffset(guess);
+  const l = new Date(t + tehranOffset(t) * 60_000);
+  return { y: l.getUTCFullYear(), m: l.getUTCMonth() + 1, d: l.getUTCDate(), h: l.getUTCHours(), min: l.getUTCMinutes(), s: l.getUTCSeconds() };
 }
 
 /** An ISO day as days since 1970-01-01 (calendar arithmetic only, no time zone involved). */
@@ -78,9 +50,10 @@ export function tehranMinutes(instant: Date | string): number {
   return w.h * 60 + w.min;
 }
 
-/** The instant (ISO) of a Tehran day at a time of day, e.g. noon: tehranInstant("2025-12-01", 720). */
+/** The instant (ISO) of a Tehran day at a time of day, e.g. noon: tehranInstant("2025-12-01", 720). A time the clocks
+ * skipped (00:00–01:00 on ۲ فروردین before 1401) reads with the offset before the change, as the server's Jalali.FromTehran. */
 export function tehranInstant(iso: string, minutes: number): string {
-  return new Date(fromTehranWall(dayNumber(iso) * DAY_MS + minutes * 60_000)).toISOString();
+  return new Date(fromTehran(dayNumber(iso) * DAY_MS + minutes * 60_000)).toISOString();
 }
 
 /** 0 = Saturday … 6 = Friday (the Iranian week). */
@@ -192,5 +165,5 @@ export function shiftValue(kind: DateKind, value: string, days: number): string 
   const t = new Date(value).getTime();
   const w = tehranWall(t);
   const ms = ((t % 1000) + 1000) % 1000;
-  return new Date(fromTehranWall(Date.UTC(w.y, w.m - 1, w.d + days, w.h, w.min, w.s, ms))).toISOString();
+  return new Date(fromTehran(Date.UTC(w.y, w.m - 1, w.d + days, w.h, w.min, w.s, ms))).toISOString();
 }
