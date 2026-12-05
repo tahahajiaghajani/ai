@@ -234,7 +234,8 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         return list;
     }
 
-    /// <summary>Up to three recommendations per process from its warning insights; numbers must come from the insights.</summary>
+    /// <summary>Up to three recommendations per process from its warning insights; a recommendation is kept only when it keeps
+    /// to them (<see cref="FactCheck"/>: their numbers, each with its process, step or day, and their directions).</summary>
     private async Task<List<InsightDraft>> Recommend(List<InsightDraft> drafts, CancellationToken ct)
     {
         var result = new List<InsightDraft>();
@@ -248,7 +249,12 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
             try
             {
                 var answer = await ai.ChatJson([
-                    ChatMessage.System("تو مشاور بهبود فرایندهای یک بانک هستی. از روی یافته‌ها حداکثر سه پیشنهاد عملی و کوتاه به فارسی بده. هیچ عدد تازه‌ای ننویس؛ اگر عددی می‌آوری باید دقیقاً در یافته‌ها باشد."),
+                    ChatMessage.System("""
+                        تو مشاور بهبود فرایندهای یک بانک هستی. از روی یافته‌ها حداکثر سه پیشنهاد عملی و کوتاه به فارسی بده.
+                        هیچ عدد تازه‌ای ننویس؛ اگر عددی می‌آوری باید دقیقاً همان عدد یافته‌ها باشد، با رقم (نه با حروف) و کنار همان
+                        فرایند، مرحله یا روزی که در یافته‌ها کنارش آمده؛ نسبت تازه مثل «دو برابر» یا «نیمی» نساز و افزایش و کاهشِ یافته‌ها
+                        را وارونه نگو.
+                        """),
                     ChatMessage.User("یافته‌ها:\n" + string.Join("\n", facts.Select(f => "- " + f.Text))),
                 ], schema, new AiCaller(null, "reports.insights", AiPriority.Background), 600, ct: ct);
                 var first = g.First();
@@ -258,7 +264,11 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
                     var title = PersianText.Clean(rec.Str("title"));
                     var body = PersianText.Clean(rec.Str("body"));
                     if (title.Length == 0 || title.Length > 200 || body.Length > 1000) continue;
-                    if (!Narrative.Verify(title + " " + body, facts)) continue;
+                    if (FactCheck.Problem(title + "\n" + body, facts, advice: true) is { } problem)
+                    {
+                        log.LogDebug("AI recommendation «{Title}» dropped: {Problem}", title, problem);
+                        continue;
+                    }
                     result.Add(new InsightDraft("recommendation", $"recommendation:{g.Key}:{i++}", (JsonObject)first.Scope.DeepClone(), first.SecurableId, title, body,
                         new JsonObject { ["source"] = "ai" }, "info", TimeSpan.FromDays(2)));
                 }

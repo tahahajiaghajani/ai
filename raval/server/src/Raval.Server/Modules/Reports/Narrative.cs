@@ -1,13 +1,33 @@
-using System.Globalization;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 using Raval.Core.Ai;
 using Raval.Core.Persian;
 
 namespace Raval.Modules.Reports;
 
-/// <summary>One deterministic statement about a result, with the numbers it states.</summary>
-public sealed record Fact(string Kind, string Text);
+/// <summary>One deterministic statement about a result, with the numbers it states, and what <see cref="FactCheck"/> needs
+/// to see that a text keeps each of them with what it is of (none of it is sent to the browser).</summary>
+public sealed record Fact(string Kind, string Text)
+{
+    /// <summary>The values the fact is about: a grouping's value, a time bucket, a period it compares with.</summary>
+    [JsonIgnore] public IReadOnlyList<string> Labels { get; init; } = [];
+
+    /// <summary>The measure it is about: its label and what it counts («تعداد درخواست», «درخواست»), «روند» for a trend.</summary>
+    [JsonIgnore] public IReadOnlyList<string> Terms { get; init; } = [];
+
+    /// <summary>Each number of the fact, as written in it, with the label it belongs to.</summary>
+    [JsonIgnore] public IReadOnlyList<(string Label, string Value)> Pairs { get; init; } = [];
+
+    /// <summary>The scope every fact shares (the report's period): its words and numbers may be written; they belong to no value.</summary>
+    [JsonIgnore] public IReadOnlyList<string> Context { get; init; } = [];
+
+    /// <summary>Every value of the result's groupings (every branch, every month), the fact's or not: tied to a number, one that
+    /// is not the fact's own label says the number is someone else's.</summary>
+    [JsonIgnore] public IReadOnlyList<string> Values { get; init; } = [];
+
+    /// <summary>The fact says the measure took no clear direction.</summary>
+    [JsonIgnore] public bool Flat { get; init; }
+}
 
 public sealed record NarrativeResult(List<Fact> Facts, string Text, bool Polished, string? Note);
 
@@ -148,21 +168,25 @@ public static class Fmt
 /// <summary>
 /// Deterministic narrative insights computed from the result (total, maximum/minimum with share, concentration,
 /// trend, first-to-last change, peaks, unusual values, change against the previous period), optionally polished
-/// by the model: the polished text is accepted only when every number in it appears in the facts.
+/// by the model: the polished text is accepted only when it keeps to the facts (<see cref="FactCheck"/>).
 /// </summary>
-public static partial class Narrative
+public static class Narrative
 {
     private const int MaxFacts = 7;
+
+    /// <summary>The most grouping values the facts carry for checking a text (<see cref="Fact.Values"/>).</summary>
+    private const int MaxValues = 5000;
 
     private static double? D(JsonNode? n) => ReportEngine.Num(n) is decimal d ? (double)d : null;
 
     public static List<Fact> Facts(QueryResult r, QuerySpec spec)
     {
         var facts = new List<Fact>();
+        string[] context = r.Period is null ? [] : [r.Period.Label];
         var measures = r.Measures.ToList();
         if (measures.Count == 0)
         {
-            facts.Add(new Fact("rows", $"{Periods.Fa(r.Rows.Count)} ردیف از «{r.DatasetLabel}» فهرست شد{(r.Truncated ? " (فقط بخشی از ردیف‌ها)" : "")}."));
+            facts.Add(new Fact("rows", $"{Periods.Fa(r.Rows.Count)} ردیف از «{r.DatasetLabel}» فهرست شد{(r.Truncated ? " (فقط بخشی از ردیف‌ها)" : "")}.") { Context = context });
             return facts;
         }
         var m = measures[0];
@@ -170,6 +194,15 @@ public static partial class Narrative
         var dims = r.Dimensions.ToList();
         var rows = r.Rows.Where(x => x["isOther"] is null).ToList();
         var period = r.Period is null ? "" : $" در {r.Period.Label}";
+        var compare = r.ComparePeriod?.Label;
+        string[] everyValue = [.. rows.SelectMany(x => dims.Select(d => x[d.Key + "Label"]?.ToString() ?? "")).Where(x => x.Length > 0).Distinct().Take(MaxValues)];
+        // a fact about the first measure: what it is of, and which label each of its numbers belongs to
+        Fact Of(string kind, string text, string[]? labels = null, (string, string)[]? pairs = null, ResultColumn? measure = null, string? term = null, bool flat = false) =>
+            new(kind, text)
+            {
+                Labels = labels ?? [], Pairs = pairs ?? [], Terms = term is null ? TermsOf(measure ?? m) : [.. TermsOf(measure ?? m), term],
+                Context = context, Values = everyValue, Flat = flat,
+            };
 
         if (dims.Count == 0)
         {
@@ -177,13 +210,18 @@ public static partial class Narrative
             {
                 if (mm.Format == "date") continue;
                 var v = D(rows.FirstOrDefault()?[mm.Key]);
-                if (v is null) { facts.Add(new Fact("empty", $"برای «{mm.Label}»{period} داده‌ای نیست.")); continue; }
-                facts.Add(new Fact("value", $"{mm.Label}{period}: {Fmt.Value(v.Value, mm.Format, mm.Unit)}."));
+                if (v is null) { facts.Add(Of("empty", $"برای «{mm.Label}»{period} داده‌ای نیست.", measure: mm)); continue; }
+                facts.Add(Of("value", $"{mm.Label}{period}: {Fmt.Value(v.Value, mm.Format, mm.Unit)}.", measure: mm));
                 var prev = D(rows.FirstOrDefault()?[mm.Key + "Prev"]);
-                if (prev is not null && r.ComparePeriod is not null)
-                    facts.Add(new Fact("compare", prev.Value == 0
-                        ? $"در {r.ComparePeriod.Label} مقدار آن صفر بود."
-                        : $"نسبت به {r.ComparePeriod.Label} ({Fmt.Value(prev.Value, mm.Format, mm.Unit)})، {Fmt.Change((v.Value - prev.Value) / Math.Abs(prev.Value))} داشته است."));
+                if (prev is not null && compare is not null)
+                {
+                    if (prev.Value == 0) facts.Add(Of("compare", $"در {compare} مقدار آن صفر بود.", [compare], measure: mm));
+                    else
+                    {
+                        var (was, change) = (Fmt.Value(prev.Value, mm.Format, mm.Unit), Fmt.Change((v.Value - prev.Value) / Math.Abs(prev.Value)));
+                        facts.Add(Of("compare", $"نسبت به {compare} ({was})، {change} داشته است.", [compare], [(compare, was), (compare, change)], mm));
+                    }
+                }
             }
             return facts.Take(MaxFacts).ToList();
         }
@@ -198,12 +236,12 @@ public static partial class Narrative
         if (timeIdx >= 0 && dims.Count > 1 && !additive) timeIdx = -1;
         if (rows.Count == 0)
         {
-            facts.Add(new Fact("empty", $"برای این گزارش{period} داده‌ای پیدا نشد."));
+            facts.Add(Of("empty", $"برای این گزارش{period} داده‌ای پیدا نشد."));
             return facts;
         }
         var what = Subject(m);
         if (total is not null && m.Format != "date")
-            facts.Add(new Fact("total", m.Agg switch
+            facts.Add(Of("total", m.Agg switch
             {
                 "count" => $"تعداد کل {what}{period}: {V(total.Value)}.",
                 "sum" => $"جمع کل {what}{period}: {V(total.Value)}.",
@@ -227,31 +265,41 @@ public static partial class Narrative
             var partialFirst = all.Count > 1 && r.Period is not null && Buckets.StartOf(bucket, all[0].Key) is { } firstStart && firstStart < r.Period.From;
             var series = all.Skip(partialFirst ? 1 : 0).Take(Math.Max(0, all.Count - (partialFirst ? 1 : 0) - (partialLast ? 1 : 0))).ToList();
             if (partialLast)
-                facts.Add(new Fact("partial", $"{all[^1].Label} هنوز تمام نشده است ({V(all[^1].Value)} تا امروز) و در روند حساب نشده است."));
+            {
+                var (label, value) = (all[^1].Label, V(all[^1].Value));
+                facts.Add(Of("partial", $"{label} هنوز تمام نشده است ({value} تا امروز) و در روند حساب نشده است.", [label], [(label, value)]));
+            }
             if (series.Count >= 2)
             {
                 var first = series[0];
                 var last = series[^1];
                 if (first.Value != 0)
-                    facts.Add(new Fact("change", $"از {V(first.Value)} در {first.Label} به {V(last.Value)} در {last.Label} رسیده است ({Fmt.Change((last.Value - first.Value) / Math.Abs(first.Value))})."));
+                {
+                    var (from, to, change) = (V(first.Value), V(last.Value), Fmt.Change((last.Value - first.Value) / Math.Abs(first.Value)));
+                    facts.Add(Of("change", $"از {from} در {first.Label} به {to} در {last.Label} رسیده است ({change}).", [first.Label, last.Label],
+                        [(first.Label, from), (last.Label, to), (first.Label, change), (last.Label, change)]));
+                }
                 var (slope, _, r2) = Stats.Trend(series.Select(x => x.Value).ToList());
                 var mean = series.Average(x => x.Value);
                 if (series.Count >= 4 && mean != 0 && r2 >= 0.3 && Math.Abs(slope / mean) >= 0.02)
-                    facts.Add(new Fact("trend", $"روند {(slope > 0 ? "افزایشی" : "کاهشی")} است: به‌طور میانگین در هر {Buckets.Name(dims[timeIdx].Bucket!)} حدود {Fmt.Percent(Math.Abs(slope / mean))} {(slope > 0 ? "افزایش" : "کاهش")}."));
+                    facts.Add(Of("trend", $"روند {(slope > 0 ? "افزایشی" : "کاهشی")} است: به‌طور میانگین در هر {Buckets.Name(dims[timeIdx].Bucket!)} حدود {Fmt.Percent(Math.Abs(slope / mean))} {(slope > 0 ? "افزایش" : "کاهش")}.", term: "روند"));
                 else if (series.Count >= 4)
-                    facts.Add(new Fact("trend", "روند مشخص افزایشی یا کاهشی دیده نمی‌شود."));
+                    facts.Add(Of("trend", "روند مشخص افزایشی یا کاهشی دیده نمی‌شود.", term: "روند", flat: true));
                 var peak = series.MaxBy(x => x.Value);
-                facts.Add(new Fact("max", $"بیشترین مقدار در {peak.Label} ({V(peak.Value)}) بوده است."));
+                facts.Add(Of("max", $"بیشترین مقدار در {peak.Label} ({V(peak.Value)}) بوده است.", [peak.Label], [(peak.Label, V(peak.Value))]));
                 var prev = series[^2];
                 if (prev.Value != 0)
-                    facts.Add(new Fact("last", $"{last.Label} نسبت به {prev.Label} {Fmt.Change((last.Value - prev.Value) / Math.Abs(prev.Value))} داشته است."));
+                {
+                    var change = Fmt.Change((last.Value - prev.Value) / Math.Abs(prev.Value));
+                    facts.Add(Of("last", $"{last.Label} نسبت به {prev.Label} {change} داشته است.", [last.Label, prev.Label], [(last.Label, change), (prev.Label, change)]));
+                }
                 if (series.Count >= 8)
                 {
                     var values = series.Select(x => x.Value).ToList();
                     var odd = series.Select((x, i) => (x, z: Stats.RobustZ(x.Value, values.Where((_, j) => j != i).ToList())))
                         .Where(t => Math.Abs(t.z) >= 3.5).OrderByDescending(t => Math.Abs(t.z)).FirstOrDefault();
                     if (odd.x.Label is not null)
-                        facts.Add(new Fact("anomaly", $"مقدار {odd.x.Label} ({V(odd.x.Value)}) به‌طور غیرعادی {(odd.z > 0 ? "بالا" : "پایین")} است."));
+                        facts.Add(Of("anomaly", $"مقدار {odd.x.Label} ({V(odd.x.Value)}) به‌طور غیرعادی {(odd.z > 0 ? "بالا" : "پایین")} است.", [odd.x.Label], [(odd.x.Label, V(odd.x.Value))]));
                 }
             }
             if (dims.Count == 2 && additive)
@@ -260,28 +308,38 @@ public static partial class Narrative
                 var groups = rows.GroupBy(x => x[ok + "Label"]?.ToString() ?? "").Select(g => (Label: g.Key, Sum: g.Sum(x => D(x[m.Key]) ?? 0))).OrderByDescending(x => x.Sum).ToList();
                 var sum = groups.Sum(x => x.Sum);
                 if (groups.Count >= 2 && sum > 0)
-                    facts.Add(new Fact("share", $"«{groups[0].Label}» با {Fmt.Percent(groups[0].Sum / sum)} بیشترین سهم را دارد."));
+                {
+                    var pct = Fmt.Percent(groups[0].Sum / sum);
+                    facts.Add(Of("share", $"«{groups[0].Label}» با {pct} بیشترین سهم را دارد.", [groups[0].Label], [(groups[0].Label, pct)]));
+                }
             }
         }
         else
         {
-            var dk = dims[0].Key;
-            var items = rows.Select(x => (Label: Labels(x, dims), Value: D(x[m.Key]))).Where(x => x.Value is not null).Select(x => (x.Label, Value: x.Value!.Value)).ToList();
+            var items = rows.Select(x => (Label: Labels(x, dims), Parts: Parts(x, dims), Value: D(x[m.Key])))
+                .Where(x => x.Value is not null).Select(x => (x.Label, x.Parts, Value: x.Value!.Value)).ToList();
+            // a row is named by its labels together («فروردین ۱۴۰۵ / الف») or by each of them
+            string[] Named(string label, string[] parts) => parts.Length > 1 ? [label, .. parts] : [label];
+            (string, string)[] PairsOf(string[] named, params string[] values) => [.. named.SelectMany(l => values.Select(v => (l, v)))];
             if (items.Count > 0 && m.Format != "date")
             {
                 var share = additive && total is > 0 && items.Count > 1;
                 var max = items.MaxBy(x => x.Value);
                 var maxWhat = m.Agg is "count" or "sum" ? what : m.Label;
-                facts.Add(new Fact("max", $"بیشترین {maxWhat} مربوط به «{max.Label}» با {V(max.Value)}{(share ? $" ({Fmt.Percent(max.Value / total!.Value)} از کل)" : "")} است."));
+                var (maxValue, maxShare) = (V(max.Value), share ? Fmt.Percent(max.Value / total!.Value) : null);
+                var maxNamed = Named(max.Label, max.Parts);
+                facts.Add(Of("max", $"بیشترین {maxWhat} مربوط به «{max.Label}» با {maxValue}{(maxShare is null ? "" : $" ({maxShare} از کل)")} است.", maxNamed,
+                    maxShare is null ? PairsOf(maxNamed, maxValue) : PairsOf(maxNamed, maxValue, maxShare)));
                 if (items.Count >= 3)
                 {
                     var min = items.MinBy(x => x.Value);
-                    facts.Add(new Fact("min", $"کمترین مقدار مربوط به «{min.Label}» با {V(min.Value)} است."));
+                    var minNamed = Named(min.Label, min.Parts);
+                    facts.Add(Of("min", $"کمترین مقدار مربوط به «{min.Label}» با {V(min.Value)} است.", minNamed, PairsOf(minNamed, V(min.Value))));
                 }
                 if (share && items.Count >= 5)
                 {
                     var top3 = items.OrderByDescending(x => x.Value).Take(3).Sum(x => x.Value);
-                    facts.Add(new Fact("concentration", $"سه مورد اول {Fmt.Percent(top3 / total!.Value)} از کل را تشکیل می‌دهند."));
+                    facts.Add(Of("concentration", $"سه مورد اول {Fmt.Percent(top3 / total!.Value)} از کل را تشکیل می‌دهند."));
                 }
                 if (items.Count >= 6)
                 {
@@ -289,26 +347,46 @@ public static partial class Narrative
                     var odd = items.Select((x, i) => (x, z: Stats.RobustZ(x.Value, values.Where((_, j) => j != i).ToList())))
                         .Where(t => Math.Abs(t.z) >= 3.5).OrderByDescending(t => Math.Abs(t.z)).FirstOrDefault();
                     if (odd.x.Label is not null && odd.x.Label != max.Label)
-                        facts.Add(new Fact("anomaly", $"«{odd.x.Label}» با {V(odd.x.Value)} به‌طور غیرعادی {(odd.z > 0 ? "بالاتر" : "پایین‌تر")} از بقیه است."));
+                    {
+                        var oddNamed = Named(odd.x.Label, odd.x.Parts);
+                        facts.Add(Of("anomaly", $"«{odd.x.Label}» با {V(odd.x.Value)} به‌طور غیرعادی {(odd.z > 0 ? "بالاتر" : "پایین‌تر")} از بقیه است.", oddNamed, PairsOf(oddNamed, V(odd.x.Value))));
+                    }
                 }
-                if (r.ComparePeriod is not null)
+                if (compare is not null)
                 {
-                    var changes = rows.Select(x => (Label: Labels(x, dims), Change: D(x[m.Key + "Change"]))).Where(x => x.Change is not null).ToList();
+                    var changes = rows.Select(x => (Label: Labels(x, dims), Parts: Parts(x, dims), Change: D(x[m.Key + "Change"]))).Where(x => x.Change is not null).ToList();
                     if (changes.Count > 0)
                     {
                         var up = changes.MaxBy(x => x.Change!.Value);
                         var down = changes.MinBy(x => x.Change!.Value);
-                        if (up.Change > 0) facts.Add(new Fact("compare", $"بیشترین رشد نسبت به {r.ComparePeriod.Label}: «{up.Label}» ({Fmt.Change(up.Change!.Value)})."));
-                        if (down.Change < 0 && down.Label != up.Label) facts.Add(new Fact("compare", $"بیشترین افت: «{down.Label}» ({Fmt.Change(down.Change!.Value)})."));
+                        // the change is against the compared period: it belongs to the group and to that period
+                        if (up.Change > 0)
+                        {
+                            var (named, change) = (Named(up.Label, up.Parts), Fmt.Change(up.Change!.Value));
+                            facts.Add(Of("compare", $"بیشترین رشد نسبت به {compare}: «{up.Label}» ({change}).", [.. named, compare], PairsOf([.. named, compare], change)));
+                        }
+                        if (down.Change < 0 && down.Label != up.Label)
+                        {
+                            var (named, change) = (Named(down.Label, down.Parts), Fmt.Change(down.Change!.Value));
+                            facts.Add(Of("compare", $"بیشترین افت: «{down.Label}» ({change}).", [.. named, compare], PairsOf([.. named, compare], change)));
+                        }
                     }
                 }
             }
-            if (r.Truncated) facts.Add(new Fact("truncated", $"فقط {Periods.Fa(rows.Count)} مورد اول نمایش داده شده است."));
+            if (r.Truncated) facts.Add(Of("truncated", $"فقط {Periods.Fa(rows.Count)} مورد اول نمایش داده شده است.") with { Terms = [] });
         }
-        if (r.ComparePeriod is not null && D(r.Totals?[m.Key]) is { } t && D(r.Totals?[m.Key + "Prev"]) is { } p && p != 0)
-            facts.Add(new Fact("compare", $"کل دوره نسبت به {r.ComparePeriod.Label} {Fmt.Change((t - p) / Math.Abs(p))} داشته است."));
+        if (compare is not null && D(r.Totals?[m.Key]) is { } t && D(r.Totals?[m.Key + "Prev"]) is { } p && p != 0)
+        {
+            var change = Fmt.Change((t - p) / Math.Abs(p));
+            facts.Add(Of("compare", $"کل دوره نسبت به {compare} {change} داشته است.", [compare], [(compare, change)]));
+        }
         return facts.Take(MaxFacts).ToList();
     }
+
+    /// <summary>What a fact about a measure may name it by: its label and what it counts or sums.</summary>
+    private static string[] TermsOf(ResultColumn m) => [.. new[] { m.Label, Subject(m) }.Where(x => x.Length > 0).Distinct()];
+
+    private static string[] Parts(JsonObject row, List<ResultColumn> dims) => [.. dims.Select(d => row[d.Key + "Label"]?.ToString() ?? "")];
 
     /// <summary>What a count or a sum is of: «درخواست وام» for «تعداد درخواست وام», «مبلغ وام» for «مجموع مبلغ وام».</summary>
     private static string Subject(ResultColumn m)
@@ -324,26 +402,9 @@ public static partial class Narrative
     public static string Text(IEnumerable<Fact> facts) => string.Join(" ", facts.Select(f => f.Text));
 
     // ------------------------------------------------------------------------------------------ verified polishing
-    [GeneratedRegex(@"[0-9۰-۹٠-٩]+(?:[٬,][0-9۰-۹٠-٩]{3})*(?:[٫.][0-9۰-۹٠-٩]+)?")] private static partial Regex NumberRegex();
-
-    /// <summary>Numbers written in a text, normalised ("۱٬۲۳۴٫۵" → "1234.5").</summary>
-    public static HashSet<string> NumbersIn(string text)
-    {
-        var set = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match m in NumberRegex().Matches(text))
-        {
-            var s = PersianText.ToLatinDigits(m.Value).Replace("٬", "").Replace(",", "").Replace('٫', '.');
-            if (decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out var d)) set.Add(d.ToString(CultureInfo.InvariantCulture));
-        }
-        return set;
-    }
-
-    /// <summary>True when every number in <paramref name="text"/> also appears in the facts.</summary>
-    public static bool Verify(string text, IEnumerable<Fact> facts)
-    {
-        var allowed = NumbersIn(Text(facts));
-        return NumbersIn(text).All(allowed.Contains);
-    }
+    /// <summary>True when <paramref name="text"/> keeps to the facts: their numbers only, each with the label, measure and
+    /// direction it has there (<see cref="FactCheck"/>; <paramref name="advice"/> for recommendations).</summary>
+    public static bool Verify(string text, IEnumerable<Fact> facts, bool advice = false) => FactCheck.Problem(text, [.. facts], advice) is null;
 
     /// <summary>Rewrites the facts as a short paragraph with the model; falls back to the deterministic text.</summary>
     public static async Task<NarrativeResult> Polish(IAiGateway ai, AiCaller caller, string title, List<Fact> facts, CancellationToken ct)
@@ -354,8 +415,10 @@ public static partial class Narrative
         {
             ChatMessage.System("""
                 تو تحلیلگر داده‌های یک بانک هستی. از «واقعیت‌ها» یک خلاصهٔ روان و کوتاه (حداکثر چهار جمله) به فارسی بنویس.
-                قواعد: هیچ عدد تازه‌ای نساز و محاسبه نکن؛ هر عددی می‌نویسی باید دقیقاً همان عدد واقعیت‌ها باشد؛ چیزی حدس نزن؛
-                توصیهٔ بی‌پشتوانه نده؛ فقط متن خلاصه را بنویس.
+                قواعد: هیچ عدد تازه‌ای نساز و محاسبه نکن؛ هر عدد را همان‌طور که در واقعیت‌ها آمده با رقم بنویس (نه با حروف، نه گردشده،
+                نه با بزرگی یا واحد دیگر) و کنار همان شعبه، ماه، دوره یا سنجه‌ای بگذار که در واقعیت‌ها کنارش آمده؛ نسبت تازه مثل
+                «دو برابر» یا «نیمی» نساز؛ افزایش و کاهش را همان‌طور که در واقعیت‌ها آمده بگو؛ چیزی حدس نزن؛ توصیهٔ بی‌پشتوانه نده؛
+                فقط متن خلاصه را بنویس.
                 """),
             ChatMessage.User($"عنوان گزارش: {title}\nواقعیت‌ها:\n" + string.Join("\n", facts.Select(f => "- " + f.Text))),
         };
@@ -364,7 +427,7 @@ public static partial class Narrative
             var r = await ai.Chat(new ChatRequest { Messages = messages, Temperature = 0.2, MaxTokens = 400 }, caller, ct);
             var text = r.Content.Trim();
             if (text.Length == 0 || text.Length > 1500) return new NarrativeResult(facts, plain, false, "پاسخ مدل قابل استفاده نبود.");
-            if (!Verify(text, facts)) return new NarrativeResult(facts, plain, false, "متن مدل عددی خارج از داده‌ها داشت و کنار گذاشته شد.");
+            if (!Verify(text, facts)) return new NarrativeResult(facts, plain, false, "متن مدل عدد، برچسب یا جهتی خارج از داده‌ها داشت و کنار گذاشته شد.");
             return new NarrativeResult(facts, text, true, null);
         }
         catch (AiUnavailableException) { return new NarrativeResult(facts, plain, false, "هوش مصنوعی در دسترس نیست."); }

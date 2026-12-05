@@ -425,9 +425,11 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
     [DbFact]
     public async Task DailyInsightsWithVerifiedRecommendations()
     {
+        // an invented number, in digits or in words, or a ratio the insights do not state, drops a recommendation
         fx.App.Ai.Responder = req => req.JsonSchema is null ? "" : """
             {"recommendations":[{"title":"بازتقسیم کارهای باز","body":"کارهای از موعد گذشته را بین همکاران پخش کنید."},
-                                {"title":"افزایش ۹۹۹ درصدی","body":"عددی ساختگی"}]}
+                                {"title":"افزایش ۹۹۹ درصدی","body":"عددی ساختگی"},
+                                {"title":"نیروی بیشتر","body":"نیروی این فرایند را دو برابر کنید تا نهصد و نود و نه کار باز تمام شود."}]}
             """;
         try
         {

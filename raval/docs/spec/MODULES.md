@@ -195,7 +195,15 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
   «به تفکیک …», chart words «دایره‌ای/میله‌ای/خطی/…»). Chart recommendation heuristics; narrative insights
   computed deterministically (max/min/share/trend/change %) and optionally polished by the LLM using only those
-  numbers (verified: every number in the text must appear in the result set).
+  numbers. The polished text is kept only when it keeps to the facts (`FactCheck`), else the rule-based text is shown:
+  every number — in digits or in words («چهارصد و پنجاه»), with its magnitude («میلیون»، «هزار میلیارد») and unit
+  («٪»، «برابر»، ریال/تومان, durations), fraction words («نیمی»، «یک سوم») too — is a number of a fact; a grouping value
+  (any of the result's, not only those the facts name), time bucket, compared period or measure is tied to the nearest
+  number of its clause (unless another value is nearer to it) and that number must be its own (`Fact.Pairs`); a change
+  word («افزایش»، «کاهش»، «رشد»، «افت» …) with numbers must be the direction of a fact they are of, none may turn a fact's
+  direction or give one to a flat trend, and «بالا/پایین» may not turn a level a fact calls unusual. The report's period
+  may be named freely. The insights' AI recommendations pass the same check as advice (a change word no insight gives a
+  direction to is a goal there) and are dropped otherwise.
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
   RTL legends. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
@@ -238,7 +246,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   held back) only a drop, and with less than four weeks of history a working day is compared with working days and a
   day off with days off — in `/api/analytics/anomalies` and the daily insights alike; an `insights` job
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
-  (Background priority).
+  (Background priority), each kept only when it keeps to the insights' numbers, names and directions (`FactCheck`, as
+  for narratives).
 - **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»

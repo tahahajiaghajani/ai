@@ -493,6 +493,120 @@ public class ReportPureTests
         Assert.DoesNotContain(mf, f => f.Text.Contains("کاهش") || f.Text.Contains("تیر"));
     }
 
+    /// <summary>A polished text keeps the facts' numbers as they are — written in words or digits, with their magnitude, with
+    /// the value (branch, month, period) and the measure they are of, and with their direction.</summary>
+    [Fact]
+    public void VerifiedNumbersKeepTheirWordsLabelsAndDirections()
+    {
+        var branch = new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "branch" }] };
+        var facts = Narrative.Facts(Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]), branch);
+        bool Ok(string text) => Narrative.Verify(text, facts);
+
+        // numbers written as words are read
+        Assert.True(Ok("چهارصد و پنجاه درخواست از تهران بوده است."));
+        Assert.False(Ok("پانصد درخواست از تهران بوده است."));
+        Assert.False(Ok("تهران تقریباً دو برابر اصفهان درخواست دارد."));
+        Assert.False(Ok("تهران دوبرابر اصفهان درخواست دارد."));
+        Assert.False(Ok("نیمی از درخواست‌ها از تهران است."));
+        Assert.False(Ok("چهار شعبه بیشتر درخواست‌ها را دارند."));
+        Assert.False(Ok("تهران ۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹ درخواست دارد."));
+        // a magnitude word changes the number
+        Assert.False(Ok("تهران ۴۵۰ هزار درخواست دارد."));
+        // a true number tied to another branch
+        Assert.True(Ok("بیشترین درخواست در تهران با ۴۵۰ و کمترین در شیراز با ۴۰ است."));
+        Assert.False(Ok("بیشترین درخواست در شیراز با ۴۵۰ و کمترین در تهران با ۴۰ است."));
+        Assert.False(Ok("شیراز با ۴۵٪ بیشترین سهم را دارد."));
+        Assert.False(Ok("اصفهان با ۴۵۰ درخواست در صدر است.")); // a branch no fact names is a branch still
+        Assert.True(Ok("اصفهان پس از تهران با ۴۵۰ درخواست دوم است."));
+        Assert.False(Ok("شیراز، با ۴۵٪ از کل، بیشترین سهم را دارد."));
+        Assert.True(Ok("تهران، با ۴۵٪ از کل، بیشترین سهم را دارد."));
+        Assert.True(Ok("تهران با ٪۴۵ بیشترین سهم را دارد."));
+        Assert.True(Ok("تهران ۴۵٪ از کل ۱٬۰۰۰ درخواست را دارد."));
+        Assert.True(Ok("تهران در صدر است و سه مورد اول ۹۰٪ کل را دارند."));
+        // branches have no direction to tell
+        Assert.False(Ok("درخواست‌های تهران افزایش یافته است."));
+        // the report's period may be named, in digits or words, and is no branch's number
+        var cats = Result(null, [("teh", "تهران", 450), ("isf", "اصفهان", 300), ("msh", "مشهد", 150), ("tbz", "تبریز", 60), ("shz", "شیراز", 40)]);
+        var recent = Narrative.Facts(new QueryResult
+        {
+            Dataset = cats.Dataset, DatasetLabel = cats.DatasetLabel, Noun = cats.Noun, Columns = cats.Columns, Rows = cats.Rows, Totals = cats.Totals,
+            AsOf = Now, Period = new PeriodInfo(Now.AddDays(-30), Now, "۳۰ روز اخیر"),
+        }, branch);
+        Assert.True(Narrative.Verify("در ۳۰ روز اخیر تهران با ۴۵۰ درخواست در صدر است.", recent));
+        Assert.True(Narrative.Verify("تهران در سی روز اخیر ۴۵۰ درخواست داشته است.", recent));
+        Assert.False(Narrative.Verify("تهران در ۳۰ روز اخیر ۴۰ درخواست داشته است.", recent));
+
+        // amounts: the same amount in other words, not another magnitude or currency
+        var amounts = Narrative.Facts(Result(null, [("teh", "تهران", 12_500_000_000), ("isf", "اصفهان", 3_200_000_000), ("msh", "مشهد", 900_000_000)], "sum", "currency"), branch);
+        Assert.Contains(amounts, f => f.Kind == "max" && f.Text.Contains("۱۲٫۵ میلیارد ریال"));
+        Assert.True(Narrative.Verify("تهران با ۱۲٫۵ میلیارد ریال در صدر است.", amounts));
+        Assert.True(Narrative.Verify("تهران با ۱۲۵۰۰ میلیون ریال در صدر است.", amounts));
+        Assert.False(Narrative.Verify("تهران با ۱۲٫۵ میلیون ریال در صدر است.", amounts));
+        Assert.False(Narrative.Verify("تهران با ۱۲٫۵ هزار میلیارد ریال در صدر است.", amounts));
+        Assert.False(Narrative.Verify("تهران با ۱۲٫۵ میلیارد تومان در صدر است.", amounts));
+        Assert.False(Narrative.Verify("مشهد با ۱۲٫۵ میلیارد ریال در صدر است.", amounts));
+
+        // a series: months and directions
+        var growth = Result("jalali_month", Enumerable.Range(1, 8).Select(i => ($"1405-{i:00}", Buckets.KeyLabel("jalali_month", $"1405-{i:00}"), 100.0 + i * 20)).ToArray());
+        var gf = Narrative.Facts(growth, new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.Contains(gf, f => f.Kind == "last" && f.Text.Contains("۸٫۳٪ افزایش"));
+        Assert.True(Narrative.Verify("درخواست‌ها از ۱۲۰ در فروردین به ۲۶۰ در آبان رسیده‌اند (۱۱۷٪ افزایش) و روند افزایشی است.", gf));
+        Assert.True(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ رشد داشته و بیشترین مقدار در آبان (۲۶۰) بوده است.", gf));
+        Assert.False(Narrative.Verify("درخواست‌ها از ۱۲۰ در فروردین به ۲۶۰ در آبان رسیده‌اند (۱۱۷٪ کاهش).", gf));
+        Assert.False(Narrative.Verify("آبان نسبت به مهر ۸٫۳٪ افت داشته است.", gf));
+        Assert.False(Narrative.Verify("روند درخواست‌ها کاهشی است.", gf));
+        Assert.False(Narrative.Verify("درخواست‌ها از ۲۶۰ در فروردین به ۱۲۰ در آبان رسیده‌اند.", gf));
+        Assert.False(Narrative.Verify("بیشترین مقدار در فروردین (۲۶۰) بوده است.", gf));
+        Assert.False(Narrative.Verify("تیر با ۲۶۰ درخواست بیشترین مقدار را داشته است.", gf));
+        // a low month in a rising series is no fall
+        Assert.True(Narrative.Verify("فروردین با ۱۲۰ درخواست پایین‌ترین ماه بوده است.", gf));
+        // without a clear trend none may be told, and an unusual month keeps its side
+        double[] flat = [100, 102, 98, 101, 99, 100, 300, 101];
+        var of = Narrative.Facts(Result("jalali_month", flat.Select((v, i) => ($"1405-{i + 1:00}", Buckets.KeyLabel("jalali_month", $"1405-{i + 1:00}"), v)).ToArray()),
+            new QuerySpec { Dataset = "x", Measures = [new()], Dimensions = [new() { Field = "t", Bucket = "jalali_month" }] });
+        Assert.Contains(of, f => f.Kind == "anomaly" && f.Text.Contains("مهر ۱۴۰۵"));
+        Assert.False(Narrative.Verify("روند درخواست‌ها افزایشی است.", of));
+        Assert.True(Narrative.Verify("مهر با ۳۰۰ درخواست به‌طور غیرعادی بالا بوده است.", of));
+        Assert.False(Narrative.Verify("مهر با ۳۰۰ درخواست به‌طور غیرعادی پایین بوده است.", of));
+        Assert.False(Narrative.Verify("تیر با ۳۰۰ درخواست به‌طور غیرعادی بالا بوده است.", of));
+
+        // two measures: a number of one is not the other's
+        var two = new QueryResult
+        {
+            Dataset = "x", DatasetLabel = "درخواست‌ها", Noun = "درخواست", AsOf = Now,
+            Columns = [new ResultColumn { Key = "m0", Label = "تعداد درخواست", Role = "measure", Agg = "count", Format = "integer", Type = "number" },
+                       new ResultColumn { Key = "m1", Label = "میانگین مبلغ", Role = "measure", Agg = "avg", Format = "currency", Type = "number" }],
+            Rows = [new JsonObject { ["m0"] = 450, ["m1"] = 120_000_000 }],
+        };
+        var tf = Narrative.Facts(two, new QuerySpec { Dataset = "x", Measures = [new(), new() { Agg = "avg", Field = "amount" }] });
+        Assert.True(Narrative.Verify("تعداد درخواست‌ها ۴۵۰ و میانگین مبلغ ۱۲۰ میلیون ریال است.", tf));
+        Assert.False(Narrative.Verify("میانگین مبلغ ۴۵۰ ریال و تعداد درخواست‌ها ۱۲۰ میلیون است.", tf));
+    }
+
+    /// <summary>A recommendation is advice: a change word there is a goal, but it keeps the insights' numbers, their process,
+    /// step or day, and their directions as a narrative does.</summary>
+    [Fact]
+    public void RecommendationsKeepTheInsightsNumbers()
+    {
+        List<Fact> insights =
+        [
+            new("bottleneck", "گلوگاه «تأیید وام»: مرحلهٔ «بررسی اسناد»: ۴۵٪ از زمان پرونده‌ها در ۶۰ روز اخیر صرف «بررسی اسناد» شده است (میانگین ۳٫۲ روز برای هر بار)."),
+            new("sla_risk", "۱۲ کار «تأیید وام» در خطر نقض موعد: ۵ کار از موعد گذشته و ۷ کار با احتمال زیاد از موعد می‌گذرد."),
+            new("anomaly", "کاهش غیرعادی پرونده‌های تازه در «تأیید وام»: پرونده‌های تازه در ۱۴۰۵/۰۸/۱۰: ۳ در برابر میانهٔ ۲۰ در روزهای مشابه."),
+        ];
+        bool Ok(string title, string body) => Narrative.Verify(title + "\n" + body, insights, advice: true);
+        Assert.True(Ok("کاهش زمان «بررسی اسناد»", "برای کاهش ۴۵٪ زمانی که صرف «بررسی اسناد» می‌شود، یک کارشناس دیگر به این مرحله اضافه کنید."));
+        Assert.True(Ok("رسیدگی به کارهای معوق", "۵ کار از موعد گذشته را امروز بین همکاران پخش کنید."));
+        Assert.True(Ok("بررسی افت ۱۰ آبان", "علت کاهش پرونده‌های تازه در ۱۰ آبان (۳ در برابر ۲۰) را بررسی کنید."));
+        // invented numbers, in words, as ratios or fractions
+        Assert.False(Ok("کاهش زمان «بررسی اسناد»", "زمان این مرحله را به نصف برسانید."));
+        Assert.False(Ok("تقویت نیرو", "نیروی «بررسی اسناد» را دو برابر کنید."));
+        Assert.False(Ok("رسیدگی", "پانزده کار معوق را بررسی کنید."));
+        // a true number given to another step, and a direction turned
+        Assert.False(Ok("رسیدگی به «بررسی اسناد»", "۵ کار از موعد گذشتهٔ «بررسی اسناد» را پخش کنید."));
+        Assert.False(Ok("بررسی جهش پرونده‌ها", "علت افزایش پرونده‌های تازه در ۱۰ آبان (۳ در برابر ۲۰) را بررسی کنید."));
+    }
+
     [Fact]
     public async Task PolishFallsBackWhenTheModelInventsNumbers()
     {
