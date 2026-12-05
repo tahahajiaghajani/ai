@@ -174,6 +174,10 @@ internal static class Win32
     [DllImport("kernel32.dll", ExactSpelling = true)]
     public static extern IntPtr GetCurrentProcess();
 
+    /// <summary>The system's OEM code page: what console programs write in.</summary>
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    public static extern uint GetOEMCP();
+
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     public static extern IntPtr CreateJobObjectW(IntPtr jobAttributes, string? name);
 

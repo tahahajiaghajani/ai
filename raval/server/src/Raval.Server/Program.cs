@@ -21,6 +21,7 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        ProcessCulture.UseInvariant();
         var verb = args.Length > 0 && !args[0].StartsWith('-') ? args[0].ToLowerInvariant()
             : args.Length > 0 && args[0] is "--help" or "-h" or "/?" ? "help" : "serve";
         var rest = args.Length > 0 && !args[0].StartsWith('-') ? args[1..] : args;
