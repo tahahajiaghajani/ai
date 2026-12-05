@@ -46,6 +46,41 @@ public sealed class TimingOutJob : IJobHandler
     }
 }
 
+/// <summary>Its first run is in a call that does not watch the token (a library call, a child process) until the test lets
+/// it return; a later run stops when it is asked to.</summary>
+public sealed class StubbornJob : IJobHandler
+{
+    private static readonly ConcurrentDictionary<Guid, int> Runs = new();
+    private static readonly ConcurrentDictionary<(Guid, int, string), TaskCompletionSource> Signals = new();
+    private static TaskCompletionSource Signal(Guid id, int run, string what) =>
+        Signals.GetOrAdd((id, run, what), _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+    public static TaskCompletionSource Started(Guid id, int run) => Signal(id, run, "started");
+    public static TaskCompletionSource Stopped(Guid id, int run) => Signal(id, run, "stopped");
+    /// <summary>Lets the first run's call return.</summary>
+    public static TaskCompletionSource Release(Guid id) => Signal(id, 1, "release");
+
+    public string Kind => "test.stubborn";
+    public string Lane => Lanes.Engine;
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        var run = Runs.AddOrUpdate(job.Id, 1, (_, n) => n + 1);
+        Started(job.Id, run).TrySetResult();
+        if (run == 1)
+        {
+            Release(job.Id).Task.Wait();
+            return JobOutcome.Done(new JsonObject { ["run"] = 1 });
+        }
+        try { await Task.Delay(Timeout.Infinite, ct); }
+        catch (OperationCanceledException)
+        {
+            Stopped(job.Id, run).TrySetResult();
+            throw;
+        }
+        return JobOutcome.Done(new JsonObject { ["run"] = run });
+    }
+}
+
 /// <summary>A delivery whose payload names its target — what the queue page may show of it — beside its recipient.</summary>
 public sealed class WebhookJob : IJobHandler
 {
@@ -142,6 +177,65 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         // what the stopped run would record is not written over the other server's run
         Assert.Equal(("running", "other-server:1"), await Db.One<(string, string)>("select status, locked_by from core.jobs where id = @id", new { id }));
         await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now(), locked_by = null, locked_until = null where id = @id", new { id });
+    }
+
+    [DbFact]
+    public async Task ARunCancelledThatReturnsLateRecordsNothingOverTheRunAfterItWhichStaysStoppable()
+    {
+        Registry.Add(new StubbornJob());
+        var worker = app.Services.GetRequiredService<JobWorker>();
+        await app.CreateUser("dlq_canceller", admin: true);
+        var admin = await app.Login("dlq_canceller");
+        var id = await Queue.Enqueue(Lanes.Engine, "test.stubborn", new { }, new EnqueueOptions(MaxAttempts: 3));
+        await StubbornJob.Started(id, 1).Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // cancelled while its handler is in a call that does not watch the token, and run again at once from the page
+        (await admin.PostAsync($"/api/admin/queue/jobs/{id}/cancel", null)).EnsureSuccessStatusCode();
+        (await admin.PostAsync($"/api/admin/queue/jobs/{id}/retry", null)).EnsureSuccessStatusCode();
+        await StubbornJob.Started(id, 2).Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // the first run's call returns: its outcome belongs to a run the job no longer has (this server runs both)
+        int Running() => worker.States().Single(l => l.Lane == Lanes.Engine).Running;
+        StubbornJob.Release(id).TrySetResult();
+        var until = DateTime.UtcNow.AddSeconds(15);
+        while (Running() > 1 && DateTime.UtcNow < until) await Task.Delay(20);
+        Assert.Equal(1, Running());
+        var job = (await Queue.Get(id))!;
+        Assert.Equal(("running", null), (job.Status, job.Result?.ToJsonString()));
+
+        // the run after it is the job's: a heartbeat keeps it, and cancelling stops it
+        Assert.True(await worker.Renew(id));
+        (await admin.PostAsync($"/api/admin/queue/jobs/{id}/cancel", null)).EnsureSuccessStatusCode();
+        await StubbornJob.Stopped(id, 2).Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var cancelled = await Until(id, j => j.Status != "running", 10);
+        Assert.Equal(("cancelled", null), (cancelled.Status, cancelled.Result?.ToJsonString()));
+    }
+
+    [DbFact]
+    public async Task AnAbortNoticeThatArrivesAfterTheJobRanAgainDoesNotStopTheNewRun()
+    {
+        Registry.Add("test.abortable", Lanes.Engine, typeof(AbortableJob));
+        var worker = app.Services.GetRequiredService<JobWorker>();
+        var id = await Queue.Enqueue(Lanes.Engine, "test.abortable", new { });
+        Assert.Equal("running", (await Until(id, j => j.Status == "running", 10)).Status);
+        var started = (await Queue.Get(id))!.RunStartedAt;
+        // cancelled and run again on another server's page; this server's run of the cancel is stopped by the notice
+        Assert.Equal(1, await Queue.Cancel(id));
+        await AbortableJob.Stopped(id).Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, await Queue.Retry(id));
+        var again = await Until(id, j => j.Status == "running" && j.RunStartedAt != started, 10);
+        Assert.Equal("running", again.Status);
+
+        // the cancel's notice, late (a listener reconnecting): the job is the new run's, which goes on
+        Assert.True(worker.Abort(id));
+        await Task.Delay(500);
+        var after = (await Queue.Get(id))!;
+        Assert.Equal(("running", again.RunStartedAt), (after.Status, after.RunStartedAt));
+        Assert.True(await worker.Renew(id));
+        // cancelled now: the heartbeat (or the notice) stops it
+        Assert.Equal(1, await Queue.Cancel(id));
+        Assert.False(await worker.Renew(id));
+        Assert.Equal("cancelled", (await Queue.Get(id))!.Status);
     }
 
     /// <summary>A job that failed or ran out of attempts, finished <paramref name="minutesAgo"/> minutes ago, in a lane no

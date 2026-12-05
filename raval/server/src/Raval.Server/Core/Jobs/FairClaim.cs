@@ -40,6 +40,10 @@ internal sealed class FairClaim
         public long Round { get; set; }
         /// <summary>Its owner's place in the order of turns of this claim.</summary>
         public int Turn { get; set; }
+        /// <summary>When this claim started the run: the run's own mark on the job (<c>run_started_at</c>). The worker
+        /// renews the lease and records the outcome only while the job still bears it, so a run of a job that was
+        /// cancelled and then run again never writes over the run after it, even on the same server.</summary>
+        public DateTime RunStartedAt { get; set; }
     }
 
     /// <summary>The priorities with due jobs in the lane, highest first: one index probe each, never a scan of the backlog
@@ -115,7 +119,7 @@ internal sealed class FairClaim
            set status = 'running', locked_by = @worker, locked_until = now() + @lease, attempts = j.attempts + 1,
                started_at = coalesce(j.started_at, now()), run_started_at = now()
           from pick where j.id = pick.id and j.status = 'queued'
-        returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.priority, j.owner_id, pick.round, pick.turn
+        returning j.id, j.lane, j.kind, j.payload, j.attempts, j.max_attempts, j.priority, j.owner_id, pick.round, pick.turn, j.run_started_at
         """;
 
     /// <summary>Claims up to <paramref name="n"/> due jobs of the lane for <paramref name="worker"/> (see the class).</summary>

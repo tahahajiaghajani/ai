@@ -65,8 +65,15 @@ public sealed class JobWorker(
     public void Wake(string lane) { if (_wake.TryGetValue(lane, out var s) && s.CurrentCount == 0) s.Release(); }
 
     /// <summary>Stops the run of a cancelled job if this process runs it (the handler sees its token cancelled; the job
-    /// stays cancelled: <see cref="JobQueue.Cancel"/>).</summary>
-    public bool Abort(Guid id) { if (_inflight.TryGetValue(id, out var run)) { run.Stop(StopReason.Abort); return true; } return false; }
+    /// stays cancelled: <see cref="JobQueue.Cancel"/>); true if it runs one. The run stops once the database shows the job
+    /// no longer its (<see cref="Renew(Running)"/>, a round trip): a notice that arrives after the job was run again never
+    /// stops the run after it.</summary>
+    public bool Abort(Guid id)
+    {
+        if (!_inflight.TryGetValue(id, out var run)) return false;
+        _ = Renew(run);
+        return true;
+    }
 
     /// <summary>A notice on the queue's channel: a lane with work due, or a cancelled job whose run stops (<see cref="JobQueue.AbortNotice"/>).</summary>
     private void OnNotice(string payload)
@@ -178,15 +185,17 @@ public sealed class JobWorker(
     private enum StopReason { None = 0, TimeLimit = 1, Abort = 2 }
 
     /// <summary>
-    /// A run of this process: the handler's token (cancelled at the time limit, by an abort and when the server stops)
-    /// and <see cref="GiveUp"/>, cancelled when the worker stops waiting for a handler that does not stop: the grace
-    /// after the limit or the abort (<see cref="JobLimits.Grace"/>).
+    /// A run of this process: the job as its claim found it (<see cref="Claimed.RunStartedAt"/> marks the run), the
+    /// handler's token (cancelled at the time limit, by an abort and when the server stops) and <see cref="GiveUp"/>,
+    /// cancelled when the worker stops waiting for a handler that does not stop: the grace after the limit or the abort
+    /// (<see cref="JobLimits.Grace"/>).
     /// </summary>
-    private sealed class Running(CancellationTokenSource cts) : IDisposable
+    private sealed class Running(CancellationTokenSource cts, Claimed job) : IDisposable
     {
         private int _reason;
         private volatile bool _settled;
         private Timer? _clock;
+        public Claimed Job { get; } = job;
         public CancellationTokenSource Cts { get; } = cts;
         public CancellationTokenSource GiveUp { get; } = new();
         public TimeSpan Limit { get; private set; } = JobLimits.OtherLanes;
@@ -227,10 +236,11 @@ public sealed class JobWorker(
     {
         _running.AddOrUpdate(job.Lane, 1, (_, v) => v + 1);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        using var run = new Running(cts);
+        using var run = new Running(cts, job);
+        // the job's run here from now on: a run before it (cancelled, then run again) may not have returned yet
         _inflight[job.Id] = run;
         var sw = Stopwatch.StartNew();
-        using var heartbeat = new Timer(_ => _ = Renew(job.Id), null, Heartbeat, Heartbeat);
+        using var heartbeat = new Timer(_ => _ = Renew(run), null, Heartbeat, Heartbeat);
         JobOutcome? outcome; // null: stopped because the job was cancelled
         try
         {
@@ -247,7 +257,7 @@ public sealed class JobWorker(
             run.Settled = true;
             // shutting down: give it back without counting the attempt
             await Finish(job, JobOutcome.Continue(TimeSpan.Zero), sw.Elapsed, countAttempt: false);
-            Done(job, sw, ok: null);
+            Done(run, sw, ok: null);
             return;
         }
         catch (GivenUpException)
@@ -278,7 +288,7 @@ public sealed class JobWorker(
         run.Settled = true;
         try { await (outcome is null ? FinishCancelled(job) : Finish(job, outcome, sw.Elapsed, countAttempt: true)); }
         catch (Exception e) { log.LogError(e, "could not record outcome of job {Id}", job.Id); }
-        Done(job, sw, outcome is null ? null : outcome.Kind is JobOutcomeKind.Done or JobOutcomeKind.Continue);
+        Done(run, sw, outcome is null ? null : outcome.Kind is JobOutcomeKind.Done or JobOutcomeKind.Continue);
     }
 
     /// <summary>
@@ -300,8 +310,8 @@ public sealed class JobWorker(
             {
                 Id = job.Id, Kind = job.Kind, Lane = job.Lane, Payload = job.Payload ?? new JsonObject(), Attempt = job.Attempts,
                 MaxAttempts = job.MaxAttempts, OwnerId = job.OwnerId, Services = scope.ServiceProvider,
-                ProgressWriter = p => db.Exec("update core.jobs set progress = @p where id = @id",
-                    new { id = job.Id, p = new Jsonb(JsonSerializer.SerializeToNode(p, Json.Options)) }),
+                ProgressWriter = p => db.Exec("update core.jobs set progress = @p where id = @id" + OwnRun,
+                    new { id = job.Id, p = new Jsonb(JsonSerializer.SerializeToNode(p, Json.Options)), w = _worker, run = job.RunStartedAt }),
             };
             var token = run.Cts.Token;
             // the handler's statements run under the job path's database limits (Core/Data/DbLimits.cs)
@@ -332,9 +342,11 @@ public sealed class JobWorker(
 
     /// <summary>A run ended: <paramref name="ok"/> counts it done or failed in the lane's numbers (null: neither, as a
     /// cancelled run or one given back at shutdown).</summary>
-    private void Done(Claimed job, Stopwatch sw, bool? ok)
+    private void Done(Running run, Stopwatch sw, bool? ok)
     {
-        _inflight.TryRemove(job.Id, out _);
+        var job = run.Job;
+        // this run only: the job may have a run after it here by now (cancelled, then run again), which must stay stoppable
+        _inflight.TryRemove(KeyValuePair.Create(job.Id, run));
         _running.AddOrUpdate(job.Lane, 0, (_, v) => Math.Max(0, v - 1));
         if (ok is { } success)
             _stats.AddOrUpdate(job.Lane, success ? (1, 0, sw.ElapsedMilliseconds) : (0, 1, sw.ElapsedMilliseconds),
@@ -342,54 +354,64 @@ public sealed class JobWorker(
         Wake(job.Lane);
     }
 
+    /// <summary>The job is still this run's: running, claimed by this worker, and by this claim (@w, @run). Every write a
+    /// run makes carries it, so a run whose job was cancelled — or taken back by the reaper — and then claimed again, by
+    /// this very worker too, writes nothing over the run after it.</summary>
+    private const string OwnRun = " and status = 'running' and locked_by = @w and run_started_at = @run";
+
+    /// <summary>The heartbeat of this process's run of the job, if it runs it (<see cref="Renew(Running)"/>; false if not).</summary>
+    internal Task<bool> Renew(Guid id) => _inflight.TryGetValue(id, out var run) ? Renew(run) : Task.FromResult(false);
+
     /// <summary>
-    /// The heartbeat of a run: renews its lease, and returns whether the run goes on. A run whose job is no longer this
-    /// worker's — cancelled on any server (a notice that did not arrive), or taken back by the reaper after the lease ran
-    /// out while the database was out of reach — is stopped: what it would record is refused anyway (<see cref="Finish"/>'s
-    /// guard), and the job may run elsewhere by now.
+    /// The heartbeat of a run: renews its lease, and returns whether the run goes on. A run whose job is no longer its own —
+    /// cancelled on any server (a notice that did not arrive), taken back by the reaper after the lease ran out while the
+    /// database was out of reach, or claimed again since — is stopped: what it would record is refused anyway
+    /// (<see cref="OwnRun"/>), and the job may run elsewhere by now.
     /// </summary>
-    internal async Task<bool> Renew(Guid id)
+    private async Task<bool> Renew(Running run)
     {
+        var job = run.Job;
         int renewed;
         try
         {
-            renewed = await db.Exec("update core.jobs set locked_until = now() + @lease where id = @id and status = 'running' and locked_by = @w",
-                new { id, lease = Lease, w = _worker });
+            renewed = await db.Exec("update core.jobs set locked_until = now() + @lease where id = @id" + OwnRun,
+                new { id = job.Id, lease = Lease, w = _worker, run = job.RunStartedAt });
         }
         catch (Exception e)
         {
             // the database is out of reach: the lease runs on, and the reaper decides once it has run out
-            log.LogDebug(e, "the lease of job {Id} was not renewed", id);
+            log.LogDebug(e, "the lease of job {Id} was not renewed", job.Id);
             return true;
         }
         if (renewed > 0) return true;
-        if (_inflight.TryGetValue(id, out var run) && !run.Settled)
+        if (!run.Settled)
         {
-            log.LogWarning("job {Id} is no longer this worker's (cancelled, or taken back after its lease ran out): its run is stopped", id);
+            log.LogWarning("job {Id} is no longer this run's (cancelled, or taken back after its lease ran out): its run is stopped", job.Id);
             run.Stop(StopReason.Abort);
         }
         return false;
     }
 
-    /// <summary>A run stopped because its job was cancelled: cancelled, unless the job is no longer this worker's (the
-    /// cancel itself said so, or another worker has it).</summary>
+    /// <summary>A run stopped because its job was cancelled: cancelled, unless the job is no longer this run's (the cancel
+    /// itself said so, another worker has it, or it was run again).</summary>
     private Task FinishCancelled(Claimed job) =>
         db.Exec("""
             update core.jobs set status = 'cancelled', finished_at = now(), locked_by = null, locked_until = null
-            where id = @id and status = 'running' and locked_by = @w
-            """, new { id = job.Id, w = _worker });
+            where id = @id
+            """ + OwnRun, new { id = job.Id, w = _worker, run = job.RunStartedAt });
 
     public static TimeSpan Backoff(int attempt) =>
         TimeSpan.FromSeconds(Math.Min(3600, 10 * Math.Pow(2, Math.Max(0, attempt - 1))) * (0.8 + Random.Shared.NextDouble() * 0.4));
 
+    /// <summary>Records a run's outcome while the job is still the run's (<see cref="OwnRun"/>).</summary>
     private async Task Finish(Claimed job, JobOutcome o, TimeSpan elapsed, bool countAttempt)
     {
-        const string guard = " and status = 'running' and locked_by = @w";
+        var run = job.RunStartedAt;
         switch (o.Kind)
         {
             case JobOutcomeKind.Done:
-                await db.Exec("update core.jobs set status = 'done', finished_at = now(), result = @r, locked_by = null, locked_until = null, last_error = null where id = @id" + guard,
-                    new { id = job.Id, r = new Jsonb(o.Result), w = _worker });
+                await db.Exec("update core.jobs set status = 'done', finished_at = now(), result = @r, locked_by = null, locked_until = null, last_error = null where id = @id" + OwnRun,
+                    new { id = job.Id, r = new Jsonb(o.Result), w = _worker, run });
                 break;
             case JobOutcomeKind.Continue:
                 // a finished step starts the attempts again; "not now" (Defer) and a shutdown give back this run's attempt only
@@ -397,16 +419,16 @@ public sealed class JobWorker(
                     update core.jobs set status = 'queued', run_at = now() + @delay, locked_by = null, locked_until = null,
                       attempts = case when @reset then 0 else greatest(attempts - 1, 0) end, payload = coalesce(@p, payload)
                     where id = @id
-                    """ + guard,
-                    new { id = job.Id, delay = o.Delay ?? TimeSpan.Zero, p = new Jsonb(o.Payload), w = _worker, reset = countAttempt && !o.GivesBackAttempt });
+                    """ + OwnRun,
+                    new { id = job.Id, delay = o.Delay ?? TimeSpan.Zero, p = new Jsonb(o.Payload), w = _worker, run, reset = countAttempt && !o.GivesBackAttempt });
                 break;
             case JobOutcomeKind.Retry when job.Attempts < job.MaxAttempts:
-                await db.Exec("update core.jobs set status = 'queued', run_at = now() + @delay, last_error = @e, locked_by = null, locked_until = null where id = @id" + guard,
-                    new { id = job.Id, delay = o.Delay ?? Backoff(job.Attempts), e = o.Error, w = _worker });
+                await db.Exec("update core.jobs set status = 'queued', run_at = now() + @delay, last_error = @e, locked_by = null, locked_until = null where id = @id" + OwnRun,
+                    new { id = job.Id, delay = o.Delay ?? Backoff(job.Attempts), e = o.Error, w = _worker, run });
                 break;
             default: // Fail, or Retry after the last attempt
-                await db.Exec("update core.jobs set status = @s, finished_at = now(), last_error = @e, locked_by = null, locked_until = null where id = @id" + guard,
-                    new { id = job.Id, s = o.Kind == JobOutcomeKind.Fail ? "failed" : "dead", e = o.Error, w = _worker });
+                await db.Exec("update core.jobs set status = @s, finished_at = now(), last_error = @e, locked_by = null, locked_until = null where id = @id" + OwnRun,
+                    new { id = job.Id, s = o.Kind == JobOutcomeKind.Fail ? "failed" : "dead", e = o.Error, w = _worker, run });
                 break;
         }
     }
