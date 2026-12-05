@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Dapper;
 using Raval.Core.Persian;
 
@@ -24,6 +25,12 @@ namespace Raval.Core.Conditions;
 /// no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty one
 /// equals a blank value. A text that is the JSON of an array (a process variable SQL reads as text) holds rows as the array
 /// does and, when the array is not empty, is no single value either.
+/// Dates: a value stored as an ISO date or instant (2025-09-23, 2025-09-23T08:00:00Z) compares with a date literal — ISO,
+/// or Jalali as people type it (1404/07/01, ۱۴۰۴/۰۷/۰۱, 1404/07/01 08:30) — as instants, a Jalali day being its Tehran day
+/// from midnight to midnight ("&lt;= 1404/07/01" holds all through that day); a Date-kind column the same way in SQL.
+/// Numbers: a JSON number (a literal, or a ref's value) equals text holding that number ("0123" is 123), other text as text.
+/// Both are rules for one value: an array, or the JSON text of a non-empty one, equals and orders against no date and no
+/// number either, and the rows an array holds compare as JSON values (a date in a row is the text it is).
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -105,6 +112,16 @@ public sealed class ConditionContext
             _ => null,
         };
     }
+}
+
+/// <summary>
+/// A date a condition names: a Jalali day — the Tehran day from its midnight (<see cref="Start"/>) to the next
+/// (<see cref="End"/>) — or an instant (no <see cref="End"/>).
+/// </summary>
+public readonly record struct ConditionDate(DateTime Start, DateTime? End)
+{
+    /// <summary>Where an instant lies: before the date (-1), within its day or on its instant (0), after it (1).</summary>
+    public int Order(DateTime t) => t < Start ? -1 : End is { } end ? (t >= end ? 1 : 0) : (t > Start ? 1 : 0);
 }
 
 public static class ConditionEvaluator
@@ -208,12 +225,51 @@ public static class ConditionEvaluator
         }
     }
 
+    /// <summary>
+    /// A value as an instant (UTC): ISO and other Gregorian dates as .NET reads them (a date alone is UTC midnight), and a
+    /// text whose year is 1200–1600 as a Jalali date in Tehran time (1404/07/01, 1404-07-01, ۱۴۰۴/۰۷/۰۱ and 1404/07/01 08:30
+    /// alike, as RQL and the forms read them) — never as that year of the Gregorian calendar.
+    /// </summary>
     public static DateTime? AsDate(JsonNode? n)
     {
         var s = Str(n);
         if (string.IsNullOrEmpty(s)) return null;
-        if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d)) return d;
-        return Jalali.TryParse(s, out var j) ? j : null;
+        var latin = PersianText.ToLatinDigits(s).Trim();
+        if (JalaliYear(latin)) return JalaliDate(latin)?.Start ?? (Jalali.TryParse(latin, out var j) ? j : null);
+        return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
+    }
+
+    /// <summary>Whether a text (Latin digits) starts with a year of the Jalali calendar's range, 1200–1600.</summary>
+    private static bool JalaliYear(string latin) =>
+        latin.Length >= 4 && char.IsAsciiDigit(latin[0]) && char.IsAsciiDigit(latin[1]) && char.IsAsciiDigit(latin[2]) && char.IsAsciiDigit(latin[3])
+        && string.CompareOrdinal(latin, 0, "1200", 0, 4) >= 0 && string.CompareOrdinal(latin, 0, "1600", 0, 4) <= 0;
+
+    private static readonly Regex JalaliPattern =
+        new("^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})(?:[ T]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?)?$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// A date written the Jalali way — 1404/07/01, 1404-7-1, ۱۴۰۴/۰۷/۰۱ — as its day: the Tehran day from its midnight to the
+    /// next, as RQL reads a day; with a Tehran time (1404/07/01 08:30, seconds optional) as that instant. Null when the text
+    /// is no such date (the year must be 1200–1600 and the day one of the month's). web/src/lib/conditions.ts reads them alike.
+    /// </summary>
+    public static ConditionDate? JalaliDate(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var m = JalaliPattern.Match(PersianText.ToLatinDigits(text.Trim()));
+        if (!m.Success) return null;
+        int y = int.Parse(m.Groups[1].ValueSpan, CultureInfo.InvariantCulture), mo = int.Parse(m.Groups[2].ValueSpan, CultureInfo.InvariantCulture),
+            d = int.Parse(m.Groups[3].ValueSpan, CultureInfo.InvariantCulture);
+        if (y is < 1200 or > 1600 || mo is < 1 or > 12 || d < 1 || d > Jalali.DaysInMonth(y, mo)) return null;
+        if (m.Groups[4].Success)
+        {
+            int hh = int.Parse(m.Groups[4].ValueSpan, CultureInfo.InvariantCulture), mm = int.Parse(m.Groups[5].ValueSpan, CultureInfo.InvariantCulture),
+                ss = m.Groups[6].Success ? int.Parse(m.Groups[6].ValueSpan, CultureInfo.InvariantCulture) : 0;
+            if (hh > 23 || mm > 59 || ss > 59) return null;
+            return new ConditionDate(Jalali.ToUtc(y, mo, d, hh, mm).AddSeconds(ss), null);
+        }
+        var start = Jalali.ToUtc(y, mo, d);
+        // the next Tehran midnight: a day was 23 or 25 hours long where the clocks changed (before 1401)
+        return new ConditionDate(start, Jalali.FromTehran(Jalali.ToTehran(start).Date.AddDays(1)));
     }
 
     /// <summary>
@@ -229,14 +285,20 @@ public static class ConditionEvaluator
         return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
     }
 
-    /// <summary>eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text
-    /// that is the JSON of a non-empty array (<see cref="Several"/>) — it equals none, an empty array only a blank value
-    /// (contains asks what it holds); anything else as <see cref="EqualsLoose"/> has it. ConditionSql compiles these to
-    /// constants for array columns (text[] = text would fail) and leaves such texts out of text comparisons.</summary>
-    private static bool Equal(JsonNode? left, JsonNode? right) => !Several(left) && EqualsLoose(left, right);
+    /// <summary>
+    /// Equality of eq, ne, in and nin — the one rule, which ConditionSql's own Equal compiles value by value and
+    /// web/src/lib/conditions.ts's equal follows: a stored date equals a date literal on its instant or within its Jalali day
+    /// (<see cref="DateOrder"/>), anything else as <see cref="EqualsLoose"/> has it (a number equals text holding it). An
+    /// array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text that is the JSON of a
+    /// non-empty array (<see cref="Several"/>): it equals none — no date and no number either — and an empty array only a
+    /// blank value (contains asks what it holds). ConditionSql compiles these to constants for array columns (text[] = text
+    /// would fail) and leaves such texts out of text comparisons.
+    /// </summary>
+    private static bool Equal(JsonNode? left, JsonNode? right) =>
+        !Several(left) && (DateOrder(left, right) is { } c ? c == 0 : EqualsLoose(left, right));
 
-    /// <summary>Ordering needs one value on each side: a missing or blank value, or several (<see cref="Several"/>), is
-    /// neither smaller nor larger.</summary>
+    /// <summary>Ordering (gt, gte, lt, lte, between) needs one value on each side: a missing or blank value, or several
+    /// (<see cref="Several"/>), is neither smaller nor larger — before any rule for numbers or dates (<see cref="Compare"/>).</summary>
     private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && !Several(left);
 
     /// <summary>Several values: a non-empty array, or a text that is the JSON of one (<see cref="ArrayText"/>). A process's
@@ -405,17 +467,46 @@ public static class ConditionEvaluator
 
     private static bool IsNumber(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.Number;
 
-    private static readonly System.Text.RegularExpressions.Regex IsoDay = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly Regex IsoDay = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}", RegexOptions.CultureInvariant);
 
-    /// <summary>A value written as an ISO date or instant (2025-10-07, 2025-10-07T10:00:00Z), as date fields store them.</summary>
-    private static bool IsIsoDate(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.String && IsoDay.IsMatch(v.GetValue<string>());
+    /// <summary>
+    /// A value as date fields store it — written as an ISO date or instant (2025-10-07, 2025-10-07T10:00:00Z) of the
+    /// Gregorian calendar, not with a Jalali year (1200–1600) — as its instant (a date alone is UTC midnight); null for other
+    /// values, an array or the JSON text of one among them. <see cref="ConditionSql"/> recognises text holding one the same
+    /// way (<c>isStored</c>), web/src/lib/conditions.ts too.
+    /// </summary>
+    public static DateTime? StoredDate(JsonNode? n)
+    {
+        if (n is not JsonValue v || v.GetValueKind() != JsonValueKind.String) return null;
+        var s = v.GetValue<string>();
+        if (!IsoDay.IsMatch(s) || JalaliYear(s)) return null;
+        return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
+    }
 
-    /// <summary>Ordering: numbers (or text of numbers) as numbers, ISO dates as instants, other text by code points — as a
+    /// <summary>A literal (or a ref's value) as a date: a Jalali day or time (<see cref="JalaliDate"/>), or an ISO date or
+    /// instant (<see cref="StoredDate"/>; a date alone is its UTC midnight, as date fields read it); null when it is no date.</summary>
+    public static ConditionDate? DateLiteral(JsonNode? n)
+    {
+        if (n is not JsonValue v || v.GetValueKind() != JsonValueKind.String) return null;
+        if (JalaliDate(v.GetValue<string>()) is { } j) return j;
+        return StoredDate(n) is { } t ? new ConditionDate(t, null) : null;
+    }
+
+    /// <summary>
+    /// A stored date (the row's value) against a date literal, as instants: before (-1), within the literal's Jalali day or on
+    /// its instant (0), after it (1) — so «&lt;= ۱۴۰۴/۰۷/۰۱» holds all through that Tehran day, for an instant and for the date
+    /// 2025-09-23 alike. Null when the two are not a stored date and a date.
+    /// </summary>
+    private static int? DateOrder(JsonNode? value, JsonNode? literal) =>
+        StoredDate(value) is { } t && DateLiteral(literal) is { } d ? d.Order(t) : null;
+
+    /// <summary>Ordering of the row's value against a literal, once <see cref="Orderable"/>: numbers (or text of numbers) as
+    /// numbers, a stored date against a date literal as instants (<see cref="DateOrder"/>), other text by code points — as a
     /// text column orders in SQL and as web/src/lib/conditions.ts does (1404/7/5 or 10/2/2025 in a text field are text).</summary>
     private static int Compare(JsonNode? a, JsonNode? b)
     {
         if (Num(a) is { } x && Num(b) is { } y) return x.CompareTo(y);
-        if (IsIsoDate(a) && IsIsoDate(b) && AsDate(a) is { } d1 && AsDate(b) is { } d2) return d1.CompareTo(d2);
+        if (DateOrder(a, b) is { } c) return c;
         return string.CompareOrdinal(Norm(a), Norm(b));
     }
 }
@@ -486,17 +577,69 @@ public sealed class ConditionSql
                    $"then (case when jsonb_typeof({t}::jsonb) = 'array' then jsonb_array_length({t}::jsonb) = 0 else true end) else true end)";
         }
         static bool LikeArray(JsonNode? v) => PersianText.Normalize(ConditionEvaluator.Str(v)).AsSpan().TrimStart(" \t\r\n").StartsWith("[");
-        // ordering as the evaluator does it: a blank value on either side never compares; text holding numbers compares
-        // as numbers, other text by code points (collate "C" is the evaluator's ordinal order, whatever the database's collation)
+        // a date literal (ConditionEvaluator.DateLiteral) against an instant: a Jalali day is its Tehran day, from its midnight
+        // to the next ("> day" is from the next midnight on, "<= day" up to it, "= day" within it), as the evaluator's DateOrder
+        string Dated(string ts, string cmp, ConditionDate d)
+        {
+            var at = P(d.Start) + "::timestamptz";
+            if (d.End is not { } end) return $"({ts} {cmp} {at})";
+            var next = P(end) + "::timestamptz";
+            return cmp switch
+            {
+                ">" => $"({ts} >= {next})",
+                ">=" => $"({ts} >= {at})",
+                "<" => $"({ts} < {at})",
+                "<=" => $"({ts} < {next})",
+                _ => $"({ts} >= {at} and {ts} < {next})",
+            };
+        }
+        // text holding a stored date (ConditionEvaluator.StoredDate: ISO, a Gregorian year) is compared with a date literal
+        // as that instant (a date alone at UTC midnight), other text as text; the JSON text of an array never starts so, so
+        // it is no stored date (and Ordered's present leaves it out of every ordering)
+        var asText = $"{col}::text";
+        var stored = $"core.try_timestamptz(case when length({asText}) = 10 then {asText} || 'T00:00:00Z' else {asText} end)";
+        var isStored = $"({asText} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' and {asText} !~ '^1([2-5][0-9][0-9]|600)' and {stored} is not null)";
+        // ordering as the evaluator does it (ConditionEvaluator.Orderable, then Compare): a blank value on either side, an
+        // array column or a text that is the JSON of a non-empty array never compares; then text holding numbers compares as
+        // numbers, a stored date against a date literal as instants, other text by code points (collate "C" is the
+        // evaluator's ordinal order, whatever the database's collation)
         string Ordered(string cmp, JsonNode? v)
         {
             if (ConditionEvaluator.IsBlank(v) || isArray) return "false";
+            if (kind == FieldKind.Date && ConditionEvaluator.DateLiteral(v) is { } date) return Dated(col, cmp, date);
             if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
             var present = $"(coalesce({col}::text ~ '[^[:space:]]', false) and {NotSeveral()})";
             var text = $"(core.fa_normalize({col}) collate \"C\" {cmp} core.fa_normalize({P(ConditionEvaluator.Str(v))}) collate \"C\")";
-            return ConditionEvaluator.Num(v) is { } n
-                ? $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)"
-                : $"({present} and {text})";
+            if (ConditionEvaluator.Num(v) is { } n)
+                return $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)";
+            if (ConditionEvaluator.DateLiteral(v) is { } d)
+                return $"({present} and case when {isStored} then {Dated(stored, cmp, d)} else {text} end)";
+            return $"({present} and {text})";
+        }
+        // a number (a JSON number: a literal, or a person's attribute imported from a spreadsheet cell) against text: text
+        // holding a number equals it as that number, other text compares as text — the evaluator's EqualsLoose (a branch
+        // code "0123" equals the attribute 123; the text "0123" still is not "123")
+        decimal? NumberOf(JsonNode? v) => v is JsonValue jv && jv.GetValueKind() == JsonValueKind.Number ? ConditionEvaluator.Num(v) : null;
+        // values eq/ne/in/nin compare by a rule of their own on this column (Equal below): a date literal, a number against text
+        bool Special(JsonNode? v) =>
+            !ConditionEvaluator.IsBlank(v) && ((kind is FieldKind.Date or FieldKind.Text && ConditionEvaluator.DateLiteral(v) is not null)
+                                               || (kind == FieldKind.Text && NumberOf(v) is not null));
+        // equality of eq/ne/in/nin as the evaluator's Equal, one value at a time: a blank value is IS EMPTY (an empty array
+        // too); an array column equals nothing else; a date literal as Dated, a number against text as above; a value that
+        // could be the JSON text of an array leaves such texts out (NotSeveral) — a date literal or a number never could, and
+        // text holding a number or a stored date is no JSON array either
+        string Equal(JsonNode? v)
+        {
+            if (ConditionEvaluator.IsBlank(v)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
+            if (isArray) return "false";
+            var d = ConditionEvaluator.DateLiteral(v);
+            if (kind == FieldKind.Date && d is { } date) return Dated(col, "=", date);
+            if (kind == FieldKind.Text && d is { } dt)
+                return $"(case when {isStored} then {Dated(stored, "=", dt)} else {lhs} = {Typed(v)} end)";
+            if (kind == FieldKind.Text && NumberOf(v) is { } n)
+                return $"(case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) = {P(n)}::numeric else {lhs} = {Typed(v)} end)";
+            if (kind == FieldKind.Text && LikeArray(v)) return $"(({lhs} = {Typed(v)}) and {NotSeveral()})";
+            return $"({lhs} = {Typed(v)})";
         }
 
         switch (op)
@@ -535,7 +678,10 @@ public sealed class ConditionSql
             {
                 var items = right as JsonArray ?? [];
                 string expr;
+                // an array column equals no value but a blank one (Equal), and only while it is empty
                 if (isArray) expr = items.Any(ConditionEvaluator.IsBlank) ? emptyArray : "false";
+                // a date column, or a date literal or a number against text among the values: each value as eq compares it
+                else if (kind == FieldKind.Date || items.Any(Special)) expr = items.Count == 0 ? "false" : "(" + string.Join(" or ", items.Select(Equal)) + ")";
                 else
                 {
                     string list = kind switch
@@ -552,7 +698,7 @@ public sealed class ConditionSql
             case "between":
             {
                 if (right is not JsonArray { Count: 2 } b || ConditionEvaluator.IsBlank(b[0]) || ConditionEvaluator.IsBlank(b[1]) || isArray) return "false";
-                return kind == FieldKind.Text ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
+                return kind is FieldKind.Text or FieldKind.Date ? $"({Ordered(">=", b[0])} and {Ordered("<=", b[1])})" : $"({lhs} between {Typed(b[0])} and {Typed(b[1])})";
             }
             case "contains":
             case "ncontains":
@@ -584,14 +730,11 @@ public sealed class ConditionSql
             case "endsWith":
                 return $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "eq":
-                if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
-                if (isArray) return "false";
-                if (kind == FieldKind.Text && LikeArray(right)) return $"(({lhs} = {Typed(right)}) and {NotSeveral()})";
-                return $"({lhs} = {Typed(right)})";
+                return Equal(right);
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
                 if (isArray) return "true";
-                if (kind == FieldKind.Text && LikeArray(right)) return $"(({lhs} is distinct from {Typed(right)}) or not {NotSeveral()})";
+                if (Special(right) || kind == FieldKind.Text && LikeArray(right)) return $"(({Equal(right)}) is not true)";
                 return $"({lhs} is distinct from {Typed(right)})";
             case "gt": return Ordered(">", right);
             case "gte": return Ordered(">=", right);

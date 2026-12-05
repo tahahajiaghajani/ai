@@ -1,5 +1,6 @@
 // Same language and semantics as the server's ConditionEvaluator (Core/Conditions/Condition.cs).
 import { normalize, enDigits } from "./persian";
+import { fromTehran, toGregorian, toJalaali } from "./jalali";
 
 export type Condition =
   | { all: Condition[] }
@@ -58,6 +59,61 @@ const date = (v: unknown): number | null => {
   const t = Date.parse(v);
   return isNaN(t) ? null : t;
 };
+
+/** A date a condition names: a Jalali day (the Tehran day from `start` to `end`, the next midnight) or an instant. */
+type NamedDate = { start: number; end?: number };
+
+const JALALI = /^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})(?:[ T]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?)?$/;
+
+/** 1404/07/01, 1404-7-1, ۱۴۰۴/۰۷/۰۱ as its Tehran day; with a time (1404/07/01 08:30) as that instant (server: JalaliDate). */
+export function jalaliDate(text: string): NamedDate | null {
+  const m = JALALI.exec(enDigits(text).trim());
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (y < 1200 || y > 1600 || mo < 1 || mo > 12 || d < 1) return null;
+  const g = toGregorian(y, mo, d);
+  const back = toJalaali(g.gy, g.gm, g.gd);
+  if (back.jy !== y || back.jm !== mo || back.jd !== d) return null; // no such day in that month
+  if (m[4] !== undefined) {
+    const hh = Number(m[4]), mm = Number(m[5]), ss = m[6] === undefined ? 0 : Number(m[6]);
+    if (hh > 23 || mm > 59 || ss > 59) return null;
+    return { start: fromTehran(Date.UTC(g.gy, g.gm - 1, g.gd, hh, mm)) + ss * 1000 };
+  }
+  return { start: fromTehran(Date.UTC(g.gy, g.gm - 1, g.gd)), end: fromTehran(Date.UTC(g.gy, g.gm - 1, g.gd + 1)) };
+}
+
+/** A value as date fields store it — ISO, a Gregorian year (not 1200–1600) — as its instant; a date alone and a time
+ * without a zone are UTC, as the server reads them (server: StoredDate). An array, or the JSON text of one, is none. */
+const storedDate = (v: unknown): number | null => {
+  if (typeof v !== "string" || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}/.test(v)) return null;
+  const year = v.slice(0, 4);
+  if (year >= "1200" && year <= "1600") return null;
+  const text = v.length === 10 ? `${v}T00:00:00Z` : /(?:[zZ]|[+-][0-9]{2}:?[0-9]{2})$/.test(v) ? v : `${v}Z`;
+  const t = Date.parse(text);
+  return isNaN(t) ? null : t;
+};
+
+/** A literal as a date: a Jalali day or time, or an ISO date or instant (server: DateLiteral). */
+const dateLiteral = (v: unknown): NamedDate | null => {
+  if (typeof v !== "string") return null;
+  const j = jalaliDate(v);
+  if (j) return j;
+  const t = storedDate(v);
+  return t === null ? null : { start: t };
+};
+
+/** A stored date against a date literal: before (-1), within its Jalali day or on its instant (0), after (1); null when
+ * they are not a stored date and a date (server: DateOrder). */
+const dateOrder = (value: unknown, literal: unknown): number | null => {
+  const t = storedDate(value);
+  if (t === null) return null;
+  const d = dateLiteral(literal);
+  if (!d) return null;
+  if (t < d.start) return -1;
+  if (d.end !== undefined) return t >= d.end ? 1 : 0;
+  return t > d.start ? 1 : 0;
+};
+
 // a number equals a number or text of that number; two texts are equal as normalised text, as the server's evaluator and a
 // text column in SQL compare them (09121234567 is not 9121234567, 1,500 not 1500)
 const eq = (a: unknown, b: unknown) => {
@@ -66,10 +122,16 @@ const eq = (a: unknown, b: unknown) => {
   if ((typeof a === "number" || typeof b === "number") && x !== null && y !== null) return x === y;
   return normalize(str(a)) === normalize(str(b));
 };
-// eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text that is the
-// JSON of a non-empty array — it equals none, an empty array only a blank value (contains asks what it holds); ordering
-// needs one value on each side
-const equal = (left: unknown, right: unknown) => !several(left) && eq(left, right);
+// eq, ne, in and nin (server: Equal): a stored date equals a date literal on its instant or within its Jalali day, anything
+// else as eq has it; an array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text that
+// is the JSON of a non-empty array — it equals none, no date and no number either, an empty array only a blank value
+// (contains asks what it holds)
+const equal = (left: unknown, right: unknown) => {
+  if (several(left)) return false;
+  const o = dateOrder(left, right);
+  return o !== null ? o === 0 : eq(left, right);
+};
+// ordering needs one value on each side, before any rule for numbers or dates (cmp)
 const orderable = (left: unknown, right: unknown) => !blank(left) && !blank(right) && !several(left);
 
 // ---------------------------------------------------------------- rows (ConditionEvaluator.Row, Holds, SameJson)
@@ -191,8 +253,8 @@ function arrayInText(text: unknown, value: unknown): unknown[] | null {
 const cmp = (a: unknown, b: unknown) => {
   const x = num(a), y = num(b);
   if (x !== null && y !== null) return x - y;
-  const d1 = date(a), d2 = date(b);
-  if (d1 !== null && d2 !== null) return d1 - d2;
+  const o = dateOrder(a, b);
+  if (o !== null) return o;
   // code-unit order, like the server's ordinal comparison (not the browser's locale order)
   const s1 = normalize(str(a)), s2 = normalize(str(b));
   return s1 < s2 ? -1 : s1 > s2 ? 1 : 0;

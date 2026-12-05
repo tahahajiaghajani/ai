@@ -194,10 +194,13 @@ public sealed class AuthModule : IModule
         SessionStore sessions, AuditService audit, CancellationToken ct)
     {
         var u = who.Require();
-        var row = await db.One<(string? Hash, string Source)>("select password_hash, source from iam.users where id = @id", new { id = u.Id }, ct);
+        var row = await db.One<(string? Hash, string Source, DateTime? LockedUntil)>("select password_hash, source, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
         if (row.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های دامنه در Active Directory تغییر می‌کند.");
         if (string.IsNullOrEmpty(req.Current)) throw ApiException.Validation(new Dictionary<string, string[]> { ["current"] = ["گذرواژهٔ فعلی را وارد کنید."] });
         if (string.IsNullOrEmpty(req.New)) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = ["گذرواژهٔ جدید را وارد کنید."] });
+        // a locked account checks no password, as sign-in and the two-step endpoints: the lock ends the account's sessions,
+        // but an API token (not a session) would otherwise keep guessing through it and change the password while it lasts
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
         // a wrong current password counts like a failed sign-in: whoever holds a stolen session cannot find the password
         if (!await PasswordHasher.VerifyAsync(req.Current, row.Hash, ct))
         {

@@ -39,10 +39,7 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     // returned but not cached, so the cache never holds a section older than the last save
     private readonly Lock _sync = new();
     private long _saves;
-    // read-change-write of one section (Update, SetFromClient) one at a time: two that cross never lose either change
-    private readonly ConcurrentDictionary<Type, SemaphoreSlim> _gates = new();
     private SecretProtector? Protector => services.GetService<SecretProtector>();
-    private SemaphoreSlim Gate(Type t) => _gates.GetOrAdd(t, _ => new SemaphoreSlim(1, 1));
 
     public static string KeyOf(Type t) => t.GetCustomAttribute<SettingsSectionAttribute>()?.Key
         ?? throw new InvalidOperationException($"{t.Name} has no [SettingsSection]");
@@ -66,41 +63,61 @@ public sealed class SettingsService(Db db, IServiceProvider services)
         return value;
     }
 
-    public async Task Set<T>(T value, Guid? by, CancellationToken ct = default) where T : class, new()
+    public Task Set<T>(T value, Guid? by, CancellationToken ct = default) where T : class, new() => Save(typeof(T), value, by, ct);
+
+    private async Task Save(Type t, object value, Guid? by, CancellationToken ct)
     {
-        var copy = JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(value, Json.Options), Json.Options)!;
+        var copy = JsonSerializer.Deserialize(JsonSerializer.Serialize(value, t, Json.Options), t, Json.Options)!;
         EncryptSecrets(copy);
         await db.Exec("""
             insert into core.settings(key, value, updated_at, updated_by) values (@k, @v, now(), @by)
             on conflict (key) do update set value = excluded.value, updated_at = now(), updated_by = excluded.updated_by
-            """, new { k = KeyOf(typeof(T)), v = new Jsonb(JsonSerializer.Serialize(copy, Json.Options)), by }, ct);
-        Invalidate<T>();
+            """, new { k = KeyOf(t), v = new Jsonb(JsonSerializer.Serialize(copy, t, Json.Options)), by }, ct);
+        Invalidate(t);
         // written inside a transaction: until it commits other requests still read the old value and may cache it
-        db.AfterCommit(Invalidate<T>);
+        db.AfterCommit(() => Invalidate(t));
     }
 
     /// <summary>Drops the cached section and counts a save, so that a read that started before it is not cached.</summary>
-    private void Invalidate<T>()
+    private void Invalidate(Type t)
     {
         lock (_sync)
         {
             _saves++;
-            _cache.TryRemove(typeof(T), out _);
+            _cache.TryRemove(t, out _);
         }
     }
 
     /// <summary>Changes a copy of the stored section and saves it (never the instance <see cref="Get{T}"/> shares).</summary>
-    public async Task Update<T>(Action<T> change, Guid? by, CancellationToken ct = default) where T : class, new()
-    {
-        var gate = Gate(typeof(T));
-        await gate.WaitAsync(ct);
-        try
+    public Task Update<T>(Action<T> change, Guid? by, CancellationToken ct = default) where T : class, new() =>
+        ReadChangeWrite(typeof(T), current =>
         {
-            var copy = JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(await Get<T>(ct), Json.Options), Json.Options)!;
-            change(copy);
-            await Set(copy, by, ct);
+            change((T)current);
+            return current;
+        }, by, ct);
+
+    /// <summary>
+    /// Read-change-write of one section (<see cref="Update{T}"/>, <see cref="SetFromClient"/>) that never loses a change
+    /// made at the same time, by this server or another: the section's row is locked (select … for update) and read as last
+    /// committed, changed and written — in the caller's transaction when one is open, so the lock lasts until it commits or
+    /// rolls back (a change released before the commit would let another read the older section and overwrite this one),
+    /// otherwise in a transaction of its own.
+    /// </summary>
+    private async Task ReadChangeWrite(Type t, Func<object, object> change, Guid? by, CancellationToken ct)
+    {
+        async Task Run()
+        {
+            var key = KeyOf(t);
+            // a section never saved gets its row first, so two first changes wait for each other as well (an empty value
+            // reads as the defaults, and the write below replaces it)
+            await db.Exec("insert into core.settings(key, value, updated_by) values (@key, '{}'::jsonb, @by) on conflict (key) do nothing", new { key, by }, ct);
+            var json = await db.Scalar<string>("select value::text from core.settings where key = @key for update", new { key }, ct);
+            var current = (json is null ? null : JsonSerializer.Deserialize(json, t, Json.Options)) ?? Activator.CreateInstance(t)!;
+            DecryptSecrets(current);
+            await Save(t, change(current), by, ct);
         }
-        finally { gate.Release(); }
+        if (db.InTransaction) await Run();
+        else await db.Tx(async (_, _) => await Run(), ct);
     }
 
     public void Invalidate()
@@ -131,20 +148,15 @@ public sealed class SettingsService(Db db, IServiceProvider services)
     public async Task SetFromClient(Type t, JsonNode body, Guid? by, CancellationToken ct = default)
     {
         var incoming = body.Deserialize(t, Json.Options) ?? throw ApiException.BadRequest("تنظیمات خالی است.");
-        var gate = Gate(t);
-        await gate.WaitAsync(ct);
-        try
+        await ReadChangeWrite(t, current =>
         {
-            var current = await (dynamic)typeof(SettingsService).GetMethod(nameof(Get))!.MakeGenericMethod(t).Invoke(this, [ct])!;
             foreach (var p in SecretProps(t))
-                if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue((object)current));
+                if (p.GetValue(incoming) as string == Mask) p.SetValue(incoming, p.GetValue(current));
             foreach (var p in t.GetProperties().Where(p => p.CanWrite && p.GetCustomAttribute<KeptOnSaveAttribute>() is not null))
-                p.SetValue(incoming, p.GetValue((object)current));
+                p.SetValue(incoming, p.GetValue(current));
             if (incoming is IValidatedSettings v && v.Validate() is { Count: > 0 } errors) throw ApiException.Validation(errors);
-            var set = typeof(SettingsService).GetMethod(nameof(Set))!.MakeGenericMethod(t);
-            await (Task)set.Invoke(this, [incoming, by, ct])!;
-        }
-        finally { gate.Release(); }
+            return incoming;
+        }, by, ct);
     }
 
     private static IEnumerable<PropertyInfo> SecretProps(Type t) =>
