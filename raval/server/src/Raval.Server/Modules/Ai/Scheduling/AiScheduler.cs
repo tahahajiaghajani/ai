@@ -292,20 +292,38 @@ internal sealed class AiScheduler : IDisposable
     /// same class that holds clearly more of this model than the newcomer's — at least two more places waiting or calls
     /// served lately (longest-queue drop, so a client that resubmits at once or runs several calls cannot keep the queue to
     /// itself, and people refused earlier get in ahead of those served again and again). Null: the newcomer is refused.
+    /// <para>
+    /// Aging still holds: of a lower class that may run now, the call that has waited longest is never dropped (aging brings
+    /// it to the front, so the class keeps moving under a queue that stays full), nor is a call aging has already put ahead
+    /// of the newcomer (it is served first anyway). A class held back by memory pressure or off-peak rules gives way.
+    /// </para>
     /// </summary>
     private WorkItem? Victim(SchedTarget t, WorkItem item, DateTimeOffset now)
     {
+        var pressure = _resources.Pressure;
+        var bulk = _resources.BulkMayRun;
+        // the newcomer's place in line: a class waits AgingSeconds more per class below Interactive (NextClass)
+        var place = now + Aging(item.Class);
         for (var c = 3; c > item.Class; c--)
         {
-            if (t.Queues[c].Count == 0) continue;
-            ClassQueue.FlowQueue? lower = null;
+            var q = t.Queues[c];
+            if (q.Count == 0) continue;
+            var moving = Admits(c, pressure, bulk, now);
+            var head = moving ? q.Oldest() : null;
+            WorkItem? lower = null;
             var most = double.MinValue;
-            foreach (var f in t.Queues[c].Flows)
+            foreach (var f in q.Flows)
             {
+                if (f.Items.Last?.Value is not { } newest || ReferenceEquals(newest, head)) continue;
+                if (moving && newest.EnqueuedAt + Aging(c) <= place) continue;
                 var h = Holding(t, f.Key, c, now);
-                if (h > most) { most = h; lower = f; }
+                if (lower is null || h > most)
+                {
+                    most = h;
+                    lower = newest;
+                }
             }
-            return lower?.Items.Last?.Value;
+            if (lower is not null) return lower;
         }
         ClassQueue.FlowQueue? victim = null;
         var threshold = Holding(t, item.Flow, item.Class, now) + FairShareMargin;
@@ -452,6 +470,9 @@ internal sealed class AiScheduler : IDisposable
             _ = Task.Run(() => RunBatch(t, batch, running));
     }
 
+    /// <summary>How much later than its enqueue time a call of this class is due to be served (priority with aging).</summary>
+    private TimeSpan Aging(int cls) => TimeSpan.FromSeconds((double)cls * _policy.AgingSeconds);
+
     private bool Admits(int cls, Pressure pressure, bool bulk, DateTimeOffset now) =>
         cls == (int)AiPriority.Bulk
             ? pressure == Pressure.Normal && (bulk || now < _bulkLatchUntil)
@@ -513,7 +534,6 @@ internal sealed class AiScheduler : IDisposable
     /// time (ties go to the higher class); -1 when none may start now.</summary>
     private (int Class, DateTimeOffset Key) NextClass(SchedTarget t, int limit, DateTimeOffset now, Pressure pressure, bool bulk, Func<WorkItem, bool>? filter, bool rider)
     {
-        var p = _policy;
         var nonInteractiveOk = rider || (t.Running - t.RunningByClass[0] < limit - Reserved(limit) && ProviderAdmitsNonInteractive(t.Spec));
         var due = Due(now, filter);
         var bestClass = -1;
@@ -526,7 +546,7 @@ internal sealed class AiScheduler : IDisposable
             var cls = c;
             var oldest = q.OldestEligible(f => FlowEligible(f, cls), due);
             if (oldest is null) continue;
-            var key = oldest.Value + TimeSpan.FromSeconds((double)c * p.AgingSeconds);
+            var key = oldest.Value + Aging(c);
             if (key < bestKey)
             {
                 bestClass = c;

@@ -410,6 +410,101 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ALowerClassCallThatAgedToTheFrontIsNotDroppedForANewcomer()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 2, PerUserConcurrency = 1 };
+        Targets(Target(capacity: 1));
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        await Wait.Until(() => _exec.IsRunning(blocker), what: "the model is busy");
+        // a case's AI task (Background) has waited five minutes: aged by 2 × 60 s it is ahead of any interactive call that
+        // came less than three minutes after it — the next call this model serves
+        var task = Chat(1, AiPriority.Background, timeout: TimeSpan.FromMinutes(30));
+        _s.Enqueue(task);
+        _time.Advance(TimeSpan.FromMinutes(5));
+        var ask = Chat(2);
+        _s.Enqueue(ask);
+        // a newcomer finds the queue full: the call next in line is not thrown out for it (nor is the person who holds no
+        // more than the newcomer), so the newcomer is refused
+        Assert.Throws<AiBusyException>(() => _s.Enqueue(Chat(3)));
+        Assert.False(task.IsFinished);
+        Assert.False(ask.IsFinished);
+        _exec.Finish(blocker);
+        await Wait.Until(() => _exec.IsRunning(task), what: "the aged call is served next");
+        _s.Dispose();
+    }
+
+    [Fact]
+    public async Task UnderAQueueThatStaysFullAProcessAiTaskStillGetsServed()
+    {
+        // peak hour: twelve people keep the chat model's queue full (each asks again 2-5 s after an answer, 6 s an answer on
+        // two slots); a process AI task (Background) asks again after each refusal's Retry-After, at least 30 s, as the AI
+        // task job does. Once it is in the queue, aging must bring it to the front instead of the next person pushing it out
+        _s.Policy = _s.Policy with { MaxQueue = 6, PerUserConcurrency = 1, ReservedInteractiveSlots = 0 };
+        Targets(Target(capacity: 2));
+        var rng = new Random(3);
+        ChatWork Ask(Guid who, AiPriority priority) =>
+            new(new ChatRequest { Messages = [ChatMessage.User("q")] }, AiCapability.Chat, new AiCaller(who, "assistant", priority), 2048,
+                TimeSpan.FromMinutes(30), visible: false, default) { Candidates = [new Candidate("t1", 0)] };
+        var people = Enumerable.Range(0, 12).Select(_ => (Id: Guid.NewGuid(), Next: rng.NextDouble() * 5, Current: (ChatWork?)null)).ToList();
+        var owner = Guid.NewGuid();
+        ChatWork? task = null;
+        double taskNext = 20; // the people fill the queue first
+        int tries = 0, admitted = 0, pushedOut = 0, answered = 0;
+        var started = new Dictionary<long, double>();
+        var t = 0.0;
+        for (; t < 900 && task is not { Outcome: WorkOutcome.Ok }; t += 0.5)
+        {
+            _time.Advance(TimeSpan.FromSeconds(0.5));
+            foreach (var w in _exec.Started.SelectMany(s => s.Batch).Where(_exec.IsRunning).ToList())
+            {
+                if (!started.TryGetValue(w.Id, out var at)) started[w.Id] = at = t;
+                if (t - at < 6) continue;
+                _exec.Finish(w);
+                answered++;
+            }
+            await Task.Delay(5);
+            for (var i = 0; i < people.Count; i++)
+            {
+                var p = people[i];
+                if (p.Current is { IsFinished: true }) p = p with { Current = null, Next = t + 2 + rng.NextDouble() * 3 };
+                if (p.Current is null && p.Next <= t)
+                {
+                    var w = Ask(p.Id, AiPriority.Interactive);
+                    try { _s.Enqueue(w); p = p with { Current = w }; }
+                    catch (AiBusyException e) { p = p with { Next = t + Math.Min(e.RetryAfterSeconds, 20) }; }
+                }
+                people[i] = p;
+            }
+            if (task is { IsFinished: true, Outcome: not WorkOutcome.Ok })
+            {
+                pushedOut++;
+                task = null;
+                taskNext = t + 30;
+            }
+            if (task is null && taskNext <= t)
+            {
+                var w = Ask(owner, AiPriority.Background);
+                tries++;
+                try
+                {
+                    _s.Enqueue(w);
+                    task = w;
+                    admitted++;
+                }
+                catch (AiBusyException e) { taskNext = t + Math.Max(30, e.RetryAfterSeconds); }
+            }
+            await Task.Delay(5);
+            if (Math.Abs(t % 1) < 1e-9) _s.Tick();
+        }
+        _output?.WriteLine($"{t:0} s: {answered} answers to people; the AI task asked {tries} times, got into the queue {admitted} times, pushed out {pushedOut} times, served: {task is { Outcome: WorkOutcome.Ok }}");
+        _s.Dispose();
+        Assert.Equal(WorkOutcome.Ok, task?.Outcome);
+        Assert.Equal(0, pushedOut);
+        Assert.True(answered >= t / 6, $"{answered} answers in {t:0} s");
+    }
+
+    [Fact]
     public async Task SystemWorkUnderAPersonsNameAndOtherModelsDoNotCostThemTheirPlaceAtAFullQueue()
     {
         _s.Policy = _s.Policy with { MaxQueue = 100, PerUserConcurrency = 1 };

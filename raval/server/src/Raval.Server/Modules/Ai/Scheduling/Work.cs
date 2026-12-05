@@ -317,6 +317,16 @@ internal sealed class ClassQueue
         f.Credited = false;
     }
 
+    /// <summary>The call of this class that has waited longest (aging brings it to the front first).</summary>
+    public WorkItem? Oldest()
+    {
+        WorkItem? oldest = null;
+        foreach (var f in _ring)
+            foreach (var i in f.Items)
+                if (oldest is null || i.EnqueuedAt < oldest.EnqueuedAt) oldest = i;
+        return oldest;
+    }
+
     /// <summary>Enqueue time of the oldest call a dispatch could take now.</summary>
     public DateTimeOffset? OldestEligible(Func<string, bool> flowEligible, Func<WorkItem, bool>? filter)
     {
