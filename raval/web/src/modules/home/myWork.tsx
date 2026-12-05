@@ -101,8 +101,9 @@ export function RecordName({ item }: { item: WorkItem }) {
 
 /**
  * «به من بسپار»: puts the person into the record's first «مسئول» field they may change (or makes them its owner) with the
- * version they saw; the server decides again — a record changed meanwhile answers with its Persian message — and the
- * lists are read again either way.
+ * version they saw; the server decides again — a record changed meanwhile answers with its Persian message, or puts them
+ * where its rules allow now, which is what the person is told (the answer's field, not the list's) — and the lists are
+ * read again either way.
  */
 export function AssignToMe({ item, size = "small" }: { item: WorkItem; size?: "small" | "middle" }) {
   const qc = useQueryClient();
@@ -114,7 +115,7 @@ export function AssignToMe({ item, size = "small" }: { item: WorkItem; size?: "s
     try {
       const r = await myWorkApi.assign(item);
       if (!r.changed) message.info("این رکورد پیش از این به شما سپرده شده بود.");
-      else message.success(target.field === "$owner" ? "مالک این رکورد شدید." : `در «${target.label}» گذاشته شدید.`);
+      else message.success(r.field === "$owner" ? "مالک این رکورد شدید." : `در «${r.label}» گذاشته شدید.`);
     } catch (e) {
       message.error(errorMessage(e));
     } finally {

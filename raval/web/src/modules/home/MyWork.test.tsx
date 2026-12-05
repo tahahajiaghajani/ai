@@ -122,6 +122,24 @@ describe("MyWorkPage", () => {
     expect([...rows()[0].querySelectorAll(".ant-tag")].map((t) => t.textContent)).toContain("مسئول");
   });
 
+  // the record changed after the list was read: the server puts the person where its rules allow now
+  it.each([
+    ["a field, not the owner", { field: "$owner", label: "مالک" }, { field: "reviewer", label: "بررسی‌کننده" }, "در «بررسی‌کننده» گذاشته شدید."],
+    ["another field", { field: "approver", label: "تأییدکننده" }, { field: "reviewer", label: "بررسی‌کننده" }, "در «بررسی‌کننده» گذاشته شدید."],
+    ["the owner, not a field", { field: "reviewer", label: "بررسی‌کننده" }, { field: "$owner", label: "مالک" }, "مالک این رکورد شدید."],
+  ])("tells what the server did — %s — not what the list offered", async (_case, offered, done, said) => {
+    fakeApi({
+      "GET /me/work": (_b, q) => ({ ...answer(q), items: [item("r2", { reasons: ["mentioned"], assign: offered })] }),
+      "POST /me/work/assign": (body) => ({ id: body.recordId, readable: true, version: 4, ...done, changed: true }),
+    });
+    const success = vi.spyOn(message, "success");
+    page = await renderRoutes(routes, "/my-work");
+    await waitFor(() => assignButtons().length === 1, "the button");
+    await click(button(document, "به من بسپار"));
+    await waitFor(() => success.mock.calls.length > 0, "the toast");
+    expect(success.mock.calls).toEqual([[said]]);
+  });
+
   it("says why a record could not be taken, in the server's words, and reads the list again", async () => {
     const conflict = "این رکورد را شخص دیگری در این فاصله تغییر داده است؛ صفحه را دوباره بارگذاری کنید.";
     const seen: string[] = [];
