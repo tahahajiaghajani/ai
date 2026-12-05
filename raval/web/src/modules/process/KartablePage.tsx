@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
-import { formatJalali } from "@/lib/jalali";
+import { formatJalali, tehranInstant } from "@/lib/jalali";
 import { processApi, useKartable, useKartableCounts, useKartableLive, type TaskListItem } from "./api";
 import { CaseNumber, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND } from "./shared";
 
@@ -190,7 +190,7 @@ function DelegationsModal({ open, onClose }: { open: boolean; onClose: () => voi
     try {
       await api.post("/kartable/delegations", {
         toUserId: to.id, validFrom: from ? new Date(from).toISOString() : new Date().toISOString(),
-        validTo: new Date(until.length <= 10 ? until + "T23:59:00" : until).toISOString(), reason, processes: processes.length ? processes : undefined,
+        validTo: until.length <= 10 ? tehranInstant(until, 23 * 60 + 59) : new Date(until).toISOString(), reason, processes: processes.length ? processes : undefined,
       });
       setTo(null); setUntil(null); setReason(""); setProcesses([]);
       qc.invalidateQueries({ queryKey: ["delegations"] });

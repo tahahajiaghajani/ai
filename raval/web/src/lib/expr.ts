@@ -4,7 +4,7 @@
 import jsep from "jsep";
 import { enDigits, faDigits, normalize } from "./persian";
 import { validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "./validators";
-import { formatJalali } from "./jalali";
+import { formatJalali, tehranDay } from "./jalali";
 
 const toNum = (v: unknown): number => {
   if (typeof v === "number") return v;
@@ -16,10 +16,6 @@ const column = (rows: unknown, key: unknown): number[] =>
   Array.isArray(rows) ? rows.filter((r) => r && typeof r === "object").map((r: any) => toNum(r[String(key)])) : [];
 const items = (args: unknown[]) => (args.length === 1 && Array.isArray(args[0]) ? (args[0] as unknown[]) : args);
 const isBlank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
-const todayTehran = () => {
-  const t = new Date(Date.now() + 210 * 60000);
-  return t.toISOString().slice(0, 10);
-};
 
 export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   sum: (...a) => items(a).reduce((s: number, x) => s + toNum(x), 0),
@@ -45,7 +41,7 @@ export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   isEmpty: (v) => isBlank(v),
   coalesce: (...a) => a.find((x) => !isBlank(x)) ?? null,
   iif: (c, a, b) => (c ? a : b),
-  today: () => todayTehran(),
+  today: () => tehranDay(Date.now()),
   now: () => new Date().toISOString(),
   addDays: (d, n) => { const t = Date.parse(String(d)); if (isNaN(t)) return ""; const r = new Date(t + toNum(n) * 86400000).toISOString(); return String(d).length <= 10 ? r.slice(0, 10) : r; },
   diffDays: (a, b) => { const x = Date.parse(String(a)), y = Date.parse(String(b)); return isNaN(x) || isNaN(y) ? 0 : Math.round(((x - y) / 86400000) * 100) / 100; },

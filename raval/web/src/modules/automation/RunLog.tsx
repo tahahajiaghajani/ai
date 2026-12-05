@@ -5,18 +5,11 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { errorMessage } from "@/app/api";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
-import { formatJalali } from "@/lib/jalali";
+import { formatJalali, tehranInstant } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { automationApi, type RuleSummary, type RunItem } from "./api";
 import { RUN_STATUS, durationLabel, triggerLabel } from "./model";
 import { ActionLogView, RunStatusTag } from "./parts";
-
-/** The day after a Jalali-picked "yyyy-mm-dd" (the «to» filter includes its whole day). */
-const nextDay = (d: string) => {
-  const x = new Date(d + "T00:00:00");
-  x.setDate(x.getDate() + 1);
-  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
-};
 
 /** «گزارش اجرا»: runs of the workspace's rules about records the person may read, with filters. */
 export function RunLog({ workspaceId, rules, ruleId: initialRule }: { workspaceId: string; rules: RuleSummary[]; ruleId?: string }) {
@@ -28,11 +21,11 @@ export function RunLog({ workspaceId, rules, ruleId: initialRule }: { workspaceI
   const pageSize = 30;
   const runs = useQuery({
     queryKey: ["automation-runs", workspaceId, ruleId, status, from, to, page],
-    // days picked in the browser (Tehran) are sent as instants: from the start of «from» to the end of «to»
+    // Tehran days picked are sent as instants: from the start of «from» to the end of «to» (the next day's start)
     queryFn: () => automationApi.runs({
       workspaceId, ruleId, status, page, pageSize,
-      from: from ? new Date(from + "T00:00:00").toISOString() : undefined,
-      to: to ? new Date(nextDay(to) + "T00:00:00").toISOString() : undefined,
+      from: from ? tehranInstant(from, 0) : undefined,
+      to: to ? tehranInstant(to, 24 * 60) : undefined,
     }),
   });
   const reset = () => setPage(1);

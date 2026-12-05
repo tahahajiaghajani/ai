@@ -2,7 +2,7 @@
 // and SQL read too: the same instants, wall-clock times and days convert the same way everywhere.
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formatJalali, fromTehran, tehranOffset, toGregorian, toJalaali } from "./jalali";
+import { formatJalali, fromTehran, TEHRAN_CLOCK, tehranDay, tehranInstant, tehranOffset, toGregorian, toJalaali } from "./jalali";
 import { faDigits } from "./persian";
 
 interface Cases {
@@ -66,6 +66,12 @@ function casesJalali(iso: string): { jy: number; jm: number; jd: number } {
 }
 
 describe("Tehran's clock (tehran-cases.json)", () => {
+  it("is the cases' table, embedded", () => {
+    expect(TEHRAN_CLOCK.initialOffset).toBe(cases.clock.initialOffset);
+    expect(TEHRAN_CLOCK.transitions).toEqual(transitions);
+    expect(tehranOffset(NaN)).toBeNaN();
+  });
+
   it("gives the cases' instants their Tehran time", () => {
     const wrong = cases.instants
       .filter((x) => tehranOffset(Date.parse(x.at)) !== x.offset)
@@ -87,6 +93,22 @@ describe("Tehran's clock (tehran-cases.json)", () => {
   it("is the table every three hours from 1900 to 2040 and around every transition", () => {
     const wrong = grid(3).filter((t) => tehranOffset(t) !== offsetAt(t));
     expect(wrong.slice(0, 20).map((t) => `${new Date(t).toISOString()}: ${tehranOffset(t)}, the table ${offsetAt(t)}`)).toEqual([]);
+  });
+
+  it("gives every day from 1900 to 2040 its Tehran midnight, and every instant its Tehran day", () => {
+    const wrong: string[] = [];
+    for (let g = Date.UTC(1900, 0, 1); g < Date.UTC(2041, 0, 1); g += DAY) {
+      const day = isoDay(g);
+      const start = Date.parse(tehranInstant(day, 0));
+      if (start !== fromTehran(g) || tehranDay(start) !== day || Date.parse(tehranInstant(day, 24 * 60)) !== fromTehran(g + DAY))
+        wrong.push(`${day}: ${tehranInstant(day, 0)}`);
+    }
+    expect(wrong.slice(0, 20)).toEqual([]);
+    expect(tehranInstant("1978-03-25", 0)).toBe("1978-03-24T20:00:00.000Z"); // the clocks skipped that midnight: 01:00
+    expect(tehranInstant("1978-08-05", 0)).toBe("1978-08-04T20:00:00.000Z"); // they repeated it: the later one
+    expect(tehranInstant("1930-06-14", 0)).toBe("1930-06-13T20:34:00.000Z"); // +03:26
+    expect(tehranDay("2021-03-21T20:29:59Z")).toBe("2021-03-21");
+    expect(tehranDay(new Date("2021-03-21T20:30:00Z"))).toBe("2021-03-22");
   });
 });
 

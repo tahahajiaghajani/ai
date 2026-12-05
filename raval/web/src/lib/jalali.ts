@@ -1,4 +1,5 @@
-// Jalali calendar (jalaali-js algorithm) and formatting in Tehran time.
+// The Jalali calendar (the 33-year arithmetic, as the server's Jalali and SQL's core.g2j/core.j2g) and Tehran's clock (an
+// embedded table, as theirs: never the browser's zone data), and formatting in Tehran time.
 import { faDigits } from "./persian";
 
 function div(a: number, b: number) {
@@ -47,34 +48,76 @@ export function toGregorian(jy: number, jm: number, jd: number): { gy: number; g
 
 export const MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"];
 
-/** Tehran's clock from the browser's own time-zone data (ICU, no network): Asia/Tehran, as the server and PostgreSQL. */
-const TEHRAN_CLOCK: Intl.DateTimeFormat | null = (() => {
-  try {
-    return new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Tehran", hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
-    });
-  } catch {
-    return null;
-  }
-})();
-
 /**
- * Minutes Tehran's clock is ahead of UTC at an instant (ms): 210 (+03:30), and 270 in the summers of daylight saving before
- * 1401. Whole minutes, as the server's TimeZoneInfo rounds them (the local mean time before 1314 is +03:26). An engine
- * without time-zone data falls back to +03:30.
+ * Tehran's clock, embedded: from each instant on, the minutes Tehran is ahead of UTC — the same table as the server's
+ * TehranClock (Core/Persian/TehranClock.cs) and SQL's core.tehran_offset (Migrations/0008_tehran_clock_table.sql), IANA's
+ * Asia/Tehran in whole minutes: the local mean time (+03:25:44) reads +03:26 until June 1935 (1314), daylight saving as Iran
+ * kept it until it abolished it in 1401 (2022), +03:30 since. The browser's own zone data (Intl, the operating system's
+ * Tehran) is never read: a browser on an unpatched Windows, or without zone data, shows the server's times.
+ * server/tests/Raval.Tests/Core/tehran-cases.json holds the table for the tests of all three (jalali.test.ts here).
  */
+export const TEHRAN_CLOCK: { readonly initialOffset: number; readonly transitions: readonly { readonly at: number; readonly offset: number }[] } = {
+  initialOffset: 206,
+  transitions: ([
+    ["1935-06-12T20:34:16Z", 210], ["1977-03-21T19:30:00Z", 270], ["1977-10-20T19:30:00Z", 240],
+    ["1978-03-24T20:00:00Z", 300], ["1978-08-04T20:00:00Z", 240], ["1978-11-10T20:00:00Z", 210],
+    ["1979-05-25T20:30:00Z", 270], ["1979-09-18T19:30:00Z", 210], ["1980-03-20T20:30:00Z", 270],
+    ["1980-09-22T19:30:00Z", 210], ["1991-05-02T20:30:00Z", 270], ["1991-09-21T19:30:00Z", 210],
+    ["1992-03-21T20:30:00Z", 270], ["1992-09-21T19:30:00Z", 210], ["1993-03-21T20:30:00Z", 270],
+    ["1993-09-21T19:30:00Z", 210], ["1994-03-21T20:30:00Z", 270], ["1994-09-21T19:30:00Z", 210],
+    ["1995-03-21T20:30:00Z", 270], ["1995-09-21T19:30:00Z", 210], ["1996-03-20T20:30:00Z", 270],
+    ["1996-09-20T19:30:00Z", 210], ["1997-03-21T20:30:00Z", 270], ["1997-09-21T19:30:00Z", 210],
+    ["1998-03-21T20:30:00Z", 270], ["1998-09-21T19:30:00Z", 210], ["1999-03-21T20:30:00Z", 270],
+    ["1999-09-21T19:30:00Z", 210], ["2000-03-20T20:30:00Z", 270], ["2000-09-20T19:30:00Z", 210],
+    ["2001-03-21T20:30:00Z", 270], ["2001-09-21T19:30:00Z", 210], ["2002-03-21T20:30:00Z", 270],
+    ["2002-09-21T19:30:00Z", 210], ["2003-03-21T20:30:00Z", 270], ["2003-09-21T19:30:00Z", 210],
+    ["2004-03-20T20:30:00Z", 270], ["2004-09-20T19:30:00Z", 210], ["2005-03-21T20:30:00Z", 270],
+    ["2005-09-21T19:30:00Z", 210], ["2008-03-20T20:30:00Z", 270], ["2008-09-20T19:30:00Z", 210],
+    ["2009-03-21T20:30:00Z", 270], ["2009-09-21T19:30:00Z", 210], ["2010-03-21T20:30:00Z", 270],
+    ["2010-09-21T19:30:00Z", 210], ["2011-03-21T20:30:00Z", 270], ["2011-09-21T19:30:00Z", 210],
+    ["2012-03-20T20:30:00Z", 270], ["2012-09-20T19:30:00Z", 210], ["2013-03-21T20:30:00Z", 270],
+    ["2013-09-21T19:30:00Z", 210], ["2014-03-21T20:30:00Z", 270], ["2014-09-21T19:30:00Z", 210],
+    ["2015-03-21T20:30:00Z", 270], ["2015-09-21T19:30:00Z", 210], ["2016-03-20T20:30:00Z", 270],
+    ["2016-09-20T19:30:00Z", 210], ["2017-03-21T20:30:00Z", 270], ["2017-09-21T19:30:00Z", 210],
+    ["2018-03-21T20:30:00Z", 270], ["2018-09-21T19:30:00Z", 210], ["2019-03-21T20:30:00Z", 270],
+    ["2019-09-21T19:30:00Z", 210], ["2020-03-20T20:30:00Z", 270], ["2020-09-20T19:30:00Z", 210],
+    ["2021-03-21T20:30:00Z", 270], ["2021-09-21T19:30:00Z", 210], ["2022-03-21T20:30:00Z", 270],
+    ["2022-09-21T19:30:00Z", 210],
+  ] as [string, number][]).map(([at, offset]) => ({ at: Date.parse(at), offset })),
+};
+
+/** Minutes Tehran's clock is ahead of UTC at an instant (ms): 210 (+03:30), 270 in the summers of daylight saving before
+ * 1401, 206 before 1314 (NaN for NaN). */
 export function tehranOffset(t: number): number {
-  if (!TEHRAN_CLOCK) return 210;
-  const p: Record<string, number> = {};
-  for (const part of TEHRAN_CLOCK.formatToParts(t)) if (part.type !== "literal") p[part.type] = Number(part.value);
-  const wall = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
-  return Math.round((wall - Math.floor(t / 1000) * 1000) / 60_000);
+  if (Number.isNaN(t)) return NaN;
+  const list = TEHRAN_CLOCK.transitions;
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].at <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo === 0 ? TEHRAN_CLOCK.initialOffset : list[lo - 1].offset;
 }
 
-/** The instant (ms) of a Tehran wall-clock time given as if it were UTC. A time the clocks skipped (00:00–01:00 on
- * ۲ فروردین before 1401) reads with the offset before the change, as the server's Jalali.FromTehran. */
+/** The instant (ms) of a Tehran wall-clock time given as if it were UTC. A time the clocks skipped (00:00–01:00 on the
+ * first day of summer time before 1401) reads with the offset before the change, a repeated one with the offset after it
+ * (the later instant), as the server's Jalali.FromTehran and SQL's core.tehran_instant. */
 export function fromTehran(wall: number): number {
   return wall - tehranOffset(wall - tehranOffset(wall) * 60_000) * 60_000;
+}
+
+/** The Tehran day (yyyy-mm-dd, Gregorian) of an instant. */
+export function tehranDay(instant: Date | string | number): string {
+  const t = instant instanceof Date ? instant.getTime() : typeof instant === "string" ? Date.parse(instant) : instant;
+  return new Date(t + tehranOffset(t) * 60_000).toISOString().slice(0, 10);
+}
+
+/** The instant (ISO) of a Tehran day (yyyy-mm-dd) at a time of day in minutes (1440: the next day's start), e.g. noon:
+ * tehranInstant("2025-12-01", 720). A day whose midnight the clocks skipped starts at the change (01:00). */
+export function tehranInstant(day: string, minutes: number): string {
+  return new Date(fromTehran(Date.parse(day.slice(0, 10) + "T00:00:00Z") + minutes * 60_000)).toISOString();
 }
 
 /** Tehran wall-clock parts of an instant. */
