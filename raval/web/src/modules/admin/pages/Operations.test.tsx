@@ -1,6 +1,7 @@
 // «عملیات و پشتیبان» edits the documents and reports settings sections (permission manage_system, as the server's
 // DocumentSettings and ReportSettings require): before these tabs they could only be changed through the API.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { message } from "antd";
 import OperationsPage from "./Operations";
 import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
 
@@ -84,11 +85,79 @@ describe("operations settings tabs", () => {
 
   it("are shown only with the sections' permission", async () => {
     auth.codes.add("health");
-    fakeApi({ "GET /admin/health": () => ({ status: "ok", version: "1.0.0", machine: "SRV", uptimeSeconds: 3600, checks: [] }) });
+    fakeApi({
+      "GET /admin/health": () => ({ status: "ok", version: "1.0.0", machine: "SRV", uptimeSeconds: 3600, checks: [] }),
+      "GET /admin/alerts": () => ({ items: [] }),
+    });
     const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops");
     await waitFor(() => tabs(page.div).length > 0, "the tabs");
     expect(tabs(page.div)).not.toContain("اسناد");
     expect(tabs(page.div)).not.toContain("گزارش‌ها");
+    await page.unmount();
+  });
+});
+
+describe("health alerts and monitoring", () => {
+  afterEach(() => {
+    // the saved toast's close timer would fire after the test environment is gone
+    message.destroy();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+    auth.codes.clear();
+  });
+
+  it("lists the open and the resolved alerts on the health tab", async () => {
+    auth.codes.add("health");
+    fakeApi({
+      "GET /admin/health": () => ({ status: "warning", version: "1.0.0", machine: "SRV", uptimeSeconds: 7200, checks: [] }),
+      "GET /admin/alerts": () => ({
+        items: [
+          {
+            key: "queue:ingest", rule: "queue", severity: "critical", title: "صف کارهای ingest پیش نمی‌رود",
+            message: "قدیمی‌ترین کار آماده در این خط ۷۵ دقیقه است که منتظر است.", since: "2026-12-01T08:00:00Z",
+            checkedAt: "2026-12-01T09:15:00Z", checkedBy: "SRV-APP1", notifiedAt: "2026-12-01T08:30:00Z", notifiedSeverity: "critical", notices: 2,
+          },
+          {
+            key: "disk:data@SRV-APP1", rule: "disk", severity: "ok", title: "فضای دیسک داده‌ها رو به پایان است",
+            message: "۴۰ گیگابایت آزاد (۲۰٪) برای پوشهٔ D:\\Raval روی SRV-APP1.", since: "2026-12-01T07:00:00Z",
+            checkedAt: "2026-12-01T09:15:00Z", checkedBy: "SRV-APP1", notifiedAt: "2026-12-01T07:10:00Z", notifiedSeverity: "ok", notices: 2,
+          },
+        ],
+      }),
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=health");
+    await waitFor(() => !!page.div.textContent?.includes("صف کارهای ingest پیش نمی‌رود"), "the alerts");
+    const text = page.div.textContent ?? "";
+    expect(text).toContain("بحرانی");
+    expect(text).toContain("رفع شد");
+    expect(text).toContain("SRV-APP1");
+    expect(tabs(page.div)).not.toContain("پایش و هشدار");
+    await page.unmount();
+  });
+
+  it("saves the monitoring settings and shows where monitoring tools read", async () => {
+    auth.codes.add("manage_system");
+    let state: Record<string, any> = {
+      alertsEnabled: true, alertEmail: true, repeatHours: 12, queueStuckMinutes: 30, memoryPressureMinutes: 10, aiDownMinutes: 10,
+      certificateWarnDays: 30, diskWarnPercent: 10, diskWarnGb: 10,
+    };
+    const calls = fakeApi({
+      "GET /admin/settings/monitoring": () => state,
+      "PUT /admin/settings/monitoring": (body) => (state = { ...body }),
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=monitoring");
+    await waitFor(() => !!page.div.querySelector("input#queueStuckMinutes"), "the monitoring settings");
+    expect(tabs(page.div)).toContain("پایش و هشدار");
+    expect(page.div.textContent).toContain("/api/health/ready");
+    expect(page.div.textContent).toContain("/api/admin/metrics");
+    expect(input(page.div, "repeatHours").value).toBe("12");
+    typeInto(input(page.div, "queueStuckMinutes"), "45");
+    await click(input(page.div, "alertEmail"));
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    const put = calls.find((c) => c.method === "PUT")!;
+    expect(put.path).toBe("/admin/settings/monitoring");
+    expect(put.body).toMatchObject({ queueStuckMinutes: 45, alertEmail: false, alertsEnabled: true, repeatHours: 12, diskWarnGb: 10 });
     await page.unmount();
   });
 });

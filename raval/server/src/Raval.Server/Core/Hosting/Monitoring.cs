@@ -1,0 +1,170 @@
+using System.Diagnostics;
+using Npgsql;
+using Raval.Core.Access;
+using Raval.Core.Data;
+using Raval.Core.Persian;
+using Raval.Core.Settings;
+
+namespace Raval.Core.Hosting;
+
+/// <summary>
+/// Monitoring: when the health checks, the readiness probe and the alerts call something a problem, and how the alerts
+/// reach administrators (in the app, and by email through the notification template «system.alert»).
+/// </summary>
+[SettingsSection("monitoring", Perm.ManageSystem)]
+public sealed class MonitoringSettings : IValidatedSettings
+{
+    /// <summary>Alerts are raised (every minute) and sent to the administrators who can act on them.</summary>
+    public bool AlertsEnabled { get; set; } = true;
+    /// <summary>Alerts also go out by email (as the person's notification preferences allow); off = only in the app.</summary>
+    public bool AlertEmail { get; set; } = true;
+    /// <summary>A problem that lasts is told again after this many hours.</summary>
+    public int RepeatHours { get; set; } = 12;
+    /// <summary>A lane whose oldest due job has waited this long is stuck (twice as long: critical).</summary>
+    public int QueueStuckMinutes { get; set; } = 30;
+    /// <summary>Memory pressure (background lanes paused) that lasts this long is an alert.</summary>
+    public int MemoryPressureMinutes { get; set; } = 10;
+    /// <summary>AI switched on but unavailable this long is an alert (models load for a few minutes after a start).</summary>
+    public int AiDownMinutes { get; set; } = 10;
+    /// <summary>The HTTPS certificate is a warning this many days before it expires (critical a week before).</summary>
+    public int CertificateWarnDays { get; set; } = 30;
+    /// <summary>Free disk below this share (percent) or this size (GB) is a warning; below half the share or 2 GB critical.</summary>
+    public int DiskWarnPercent { get; set; } = 10;
+    public int DiskWarnGb { get; set; } = 10;
+
+    public Dictionary<string, string[]> Validate()
+    {
+        var e = new Dictionary<string, string[]>();
+        void Range(string key, int value, int min, int max)
+        {
+            if (value < min || value > max)
+                e[key] = [$"مقدار باید بین {PersianText.ToPersianDigits(min.ToString())} و {PersianText.ToPersianDigits(max.ToString())} باشد."];
+        }
+        Range("repeatHours", RepeatHours, 1, 168);
+        Range("queueStuckMinutes", QueueStuckMinutes, 5, 1440);
+        Range("memoryPressureMinutes", MemoryPressureMinutes, 1, 1440);
+        Range("aiDownMinutes", AiDownMinutes, 1, 1440);
+        Range("certificateWarnDays", CertificateWarnDays, 7, 365);
+        Range("diskWarnPercent", DiskWarnPercent, 2, 50);
+        Range("diskWarnGb", DiskWarnGb, 2, 10_000);
+        return e;
+    }
+}
+
+/// <summary>The thresholds the health page, the readiness probe, the metrics and the alerts share.</summary>
+public static class HealthRules
+{
+    public const string Ok = "ok", Warning = "warning", Critical = "critical";
+
+    public static int Rank(string status) => status switch { Critical => 2, Warning => 1, _ => 0 };
+
+    public static string Worst(IEnumerable<string> statuses) => statuses.MaxBy(Rank) ?? Ok;
+
+    /// <summary>Free disk: critical under 2 GB or half the warning share, warning under the settings' size or share.</summary>
+    public static string Disk(long freeBytes, long totalBytes, MonitoringSettings s)
+    {
+        var freeGb = freeBytes / 1073741824.0;
+        var pct = totalBytes > 0 ? 100.0 * freeBytes / totalBytes : 100;
+        return freeGb < 2 || pct < s.DiskWarnPercent / 2.0 ? Critical : freeGb < s.DiskWarnGb || pct < s.DiskWarnPercent ? Warning : Ok;
+    }
+
+    /// <summary>The oldest due job of a lane has waited this long: stuck after the settings' minutes, critical after twice.</summary>
+    public static string QueueWait(double oldestSeconds, MonitoringSettings s) =>
+        oldestSeconds >= 2 * 60.0 * s.QueueStuckMinutes ? Critical : oldestSeconds >= 60.0 * s.QueueStuckMinutes ? Warning : Ok;
+
+    /// <summary>The HTTPS certificate: critical when expired or within a week, warning within the settings' days.</summary>
+    public static string Certificate(double daysLeft, MonitoringSettings s) =>
+        daysLeft < 7 ? Critical : daysLeft < s.CertificateWarnDays ? Warning : Ok;
+
+    /// <summary>Free and total bytes of the volume a folder is on (it is created when missing), or null.</summary>
+    public static (long Free, long Total)? Volume(string folder)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            var d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
+            return (d.AvailableFreeSpace, d.TotalSize);
+        }
+        catch { return null; }
+    }
+}
+
+public sealed record DbProbeResult(bool Up, double LatencyMs, string? Error, DateTime CheckedAt);
+
+/// <summary>
+/// Is PostgreSQL up? A connection of its own (outside the pool, so a pool busy with people's requests is not taken for
+/// a database that is down, and the probe takes no connection from them) runs <c>select 1</c> within 3 seconds. A
+/// result is reused for 5 seconds (1 second while the database is down, so its return is seen at once); a probe asked
+/// meanwhile joins the one running, and once there is an earlier result it waits for a new one only 50 ms: a probe
+/// answers at once even when the machine is busy, at worst with the result of a few seconds ago.
+/// </summary>
+public sealed class DatabaseProbe
+{
+    private static readonly TimeSpan Fresh = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan FreshWhileDown = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan Patience = TimeSpan.FromMilliseconds(50);
+    private readonly string _connectionString;
+    private readonly ILogger<DatabaseProbe> _log;
+    private readonly Lock _sync = new();
+    private DbProbeResult? _last;
+    private Task<DbProbeResult>? _running;
+
+    public DatabaseProbe(Db db, ILogger<DatabaseProbe> log)
+    {
+        _connectionString = new NpgsqlConnectionStringBuilder(db.ConnectionString)
+        {
+            Pooling = false, Timeout = 3, CommandTimeout = 3, ApplicationName = "raval-probe",
+        }.ConnectionString;
+        _log = log;
+    }
+
+    public DbProbeResult? Last => _last;
+
+    public async Task<DbProbeResult> Check(CancellationToken ct = default)
+    {
+        Task<DbProbeResult> running;
+        DbProbeResult? last;
+        lock (_sync)
+        {
+            last = _last;
+            if (last is not null && DateTime.UtcNow - last.CheckedAt < (last.Up ? Fresh : FreshWhileDown)) return last;
+            running = _running ??= Run();
+        }
+        if (last is null) return await running.WaitAsync(ct);
+        var first = await Task.WhenAny(running, Task.Delay(Patience, ct));
+        return first == running ? await running : last;
+    }
+
+    private async Task<DbProbeResult> Run()
+    {
+        await Task.Yield();
+        var sw = Stopwatch.StartNew();
+        DbProbeResult result;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await using var c = new NpgsqlConnection(_connectionString);
+            await c.OpenAsync(timeout.Token);
+            await using var cmd = new NpgsqlCommand("select 1", c);
+            await cmd.ExecuteScalarAsync(timeout.Token);
+            result = new DbProbeResult(true, Math.Round(sw.Elapsed.TotalMilliseconds, 1), null, DateTime.UtcNow);
+        }
+        catch (Exception e)
+        {
+            var error = e is OperationCanceledException ? "no answer within 3 seconds" : e.Message;
+            result = new DbProbeResult(false, Math.Round(sw.Elapsed.TotalMilliseconds, 1), error, DateTime.UtcNow);
+        }
+        lock (_sync)
+        {
+            if (_last is { } before && before.Up != result.Up)
+            {
+                if (result.Up) _log.LogInformation("database probe: PostgreSQL answers again");
+                else _log.LogWarning("database probe: PostgreSQL does not answer: {Error}", result.Error);
+            }
+            else if (_last is null && !result.Up) _log.LogWarning("database probe: PostgreSQL does not answer: {Error}", result.Error);
+            _last = result;
+            _running = null;
+        }
+        return result;
+    }
+}

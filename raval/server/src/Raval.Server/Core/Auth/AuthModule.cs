@@ -66,7 +66,6 @@ public sealed class AuthModule : IModule
             g.MapGet("/sso", Sso).RequireAuthorization(p => p.AddAuthenticationSchemes(NegotiateDefaults.AuthenticationScheme).RequireAuthenticatedUser());
 
         api.MapGet("/meta", Meta).AllowAnonymous();
-        api.MapGet("/health", () => Results.Ok(new { ok = true, version = AppInfo.Version })).AllowAnonymous();
         api.MapPost("/setup/first-admin", FirstAdmin).AllowAnonymous().RequireRateLimiting("login");
     }
 

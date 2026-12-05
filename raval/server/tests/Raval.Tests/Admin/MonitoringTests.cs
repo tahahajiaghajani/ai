@@ -1,0 +1,371 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Ai;
+using Raval.Core.Data;
+using Raval.Core.Hosting;
+using Raval.Core.Resources;
+using Raval.Core.Settings;
+using Raval.Modules.Admin;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Admin;
+
+/// <summary>When a problem is told, again, and resolved (pure: no database).</summary>
+public class AlertPolicyTests
+{
+    private static readonly DateTime T0 = new(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+
+    private static AlertState Step(AlertState? state, string severity, DateTime at, out AlertNotice notice, TimeSpan delay = default)
+    {
+        (var next, notice) = AlertPolicy.Decide(state, severity, delay, at, repeatHours: 12);
+        return next;
+    }
+
+    [Fact]
+    public void AProblemIsToldOnceAndAgainAfterTheRepeatHours()
+    {
+        var s = Step(null, "warning", T0, out var n);
+        Assert.Equal(AlertNotice.Fire, n);
+        s = Step(s, "warning", T0.AddMinutes(1), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddHours(11.9), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddHours(12), out n);
+        Assert.Equal(AlertNotice.Repeat, n);
+        Assert.Equal(T0, s.Since);
+        Step(s, "warning", T0.AddHours(12).AddMinutes(1), out n);
+        Assert.Equal(AlertNotice.None, n);
+    }
+
+    [Fact]
+    public void AWorseningIsToldAtOnceAndTheResolutionAfterTenQuietMinutes()
+    {
+        var s = Step(null, "warning", T0, out var n);
+        Assert.Equal(AlertNotice.Fire, n);
+        s = Step(s, "critical", T0.AddMinutes(2), out n);
+        Assert.Equal(AlertNotice.Escalate, n);
+        Assert.Equal("critical", s.NotifiedSeverity);
+        s = Step(s, "warning", T0.AddMinutes(3), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "ok", T0.AddMinutes(4), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "ok", T0.AddMinutes(13), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "ok", T0.AddMinutes(14), out n);
+        Assert.Equal(AlertNotice.Resolve, n);
+        Assert.Equal("ok", s.NotifiedSeverity);
+        Step(s, "ok", T0.AddMinutes(40), out n);
+        Assert.Equal(AlertNotice.None, n);
+    }
+
+    [Fact]
+    public void AFlappingCheckIsToldAtMostEveryHalfHour()
+    {
+        var s = Step(null, "warning", T0, out var n);
+        Assert.Equal(AlertNotice.Fire, n);
+        s = Step(s, "ok", T0.AddMinutes(1), out _);
+        s = Step(s, "ok", T0.AddMinutes(11), out n);
+        Assert.Equal(AlertNotice.Resolve, n);
+        s = Step(s, "warning", T0.AddMinutes(12), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddMinutes(40), out n);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddMinutes(41), out n);
+        Assert.Equal(AlertNotice.Fire, n);
+        // fine for less than ten minutes: the same problem, not a new one
+        s = Step(s, "ok", T0.AddMinutes(42), out _);
+        Step(s, "warning", T0.AddMinutes(45), out n);
+        Assert.Equal(AlertNotice.None, n);
+    }
+
+    [Fact]
+    public void ARuleWithADelayIsToldOnlyWhenTheProblemLasts()
+    {
+        var delay = TimeSpan.FromMinutes(10);
+        var s = Step(null, "warning", T0, out var n, delay);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddMinutes(9), out n, delay);
+        Assert.Equal(AlertNotice.None, n);
+        // gone before it was told: nothing to resolve, and it starts over
+        s = Step(s, "ok", T0.AddMinutes(9.5), out n, delay);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "warning", T0.AddMinutes(10), out n, delay);
+        Assert.Equal(AlertNotice.None, n);
+        s = Step(s, "critical", T0.AddMinutes(20), out n, delay);
+        Assert.Equal(AlertNotice.Fire, n);
+        Assert.Equal("critical", s.NotifiedSeverity);
+    }
+}
+
+/// <summary>The thresholds the health page, the probe and the alerts share, and what each rule calls a problem.</summary>
+public class HealthRuleTests
+{
+    private const long Gb = 1L << 30;
+
+    [Theory]
+    [InlineData(1.5, 100, "critical")]   // under 2 GB
+    [InlineData(4, 100, "critical")]     // under half the warning share
+    [InlineData(8, 60, "warning")]       // under 10 GB
+    [InlineData(30, 400, "warning")]     // under 10 %
+    [InlineData(50, 100, "ok")]
+    public void DiskSpace(double freeGb, double totalGb, string expected) =>
+        Assert.Equal(expected, HealthRules.Disk((long)(freeGb * Gb), (long)(totalGb * Gb), new MonitoringSettings()));
+
+    [Fact]
+    public void TheThresholdsFollowTheSettings()
+    {
+        var s = new MonitoringSettings { DiskWarnPercent = 20, QueueStuckMinutes = 10, CertificateWarnDays = 60 };
+        Assert.Equal("warning", HealthRules.Disk(15 * Gb, 100 * Gb, s));
+        Assert.Equal("critical", HealthRules.Disk(9 * Gb, 100 * Gb, s));
+        Assert.Equal("ok", HealthRules.QueueWait(9 * 60, s));
+        Assert.Equal("warning", HealthRules.QueueWait(10 * 60, s));
+        Assert.Equal("critical", HealthRules.QueueWait(20 * 60, s));
+        Assert.Equal("warning", HealthRules.Certificate(59, s));
+    }
+
+    [Fact]
+    public void QueueAndCertificateDefaults()
+    {
+        var s = new MonitoringSettings();
+        Assert.Equal("ok", HealthRules.QueueWait(29 * 60, s));
+        Assert.Equal("warning", HealthRules.QueueWait(30 * 60, s));
+        Assert.Equal("critical", HealthRules.QueueWait(60 * 60, s));
+        Assert.Equal("ok", HealthRules.Certificate(40, s));
+        Assert.Equal("warning", HealthRules.Certificate(29, s));
+        Assert.Equal("critical", HealthRules.Certificate(6, s));
+        Assert.Equal("critical", HealthRules.Certificate(-1, s));
+    }
+
+    [Fact]
+    public void AiIsAnAlertOnlyWhenSwitchedOnAndNotServing()
+    {
+        var s = new MonitoringSettings();
+        AiCapabilityStatus Cap(AiCapability c, bool up) => new(c, up, "m", "local", up ? "ready" : "failed", up ? null : "exited");
+        Assert.Equal("ok", AlertRules.Ai(new AiStatus(false, [Cap(AiCapability.Chat, false)], 0, 0, "normal"), s, "M").Severity);
+        Assert.Equal("critical", AlertRules.Ai(new AiStatus(true, [Cap(AiCapability.Chat, false), Cap(AiCapability.Embed, false)], 0, 0, "normal"), s, "M").Severity);
+        var chatDown = AlertRules.Ai(new AiStatus(true, [Cap(AiCapability.Chat, false), Cap(AiCapability.Embed, true)], 0, 0, "normal"), s, "M");
+        Assert.Equal("warning", chatDown.Severity);
+        Assert.Contains("chat", chatDown.Message);
+        Assert.Equal(TimeSpan.FromMinutes(s.AiDownMinutes), chatDown.Delay);
+        Assert.Equal("ai@M", chatDown.Key);
+        Assert.Equal("ok", AlertRules.Ai(new AiStatus(true, [Cap(AiCapability.Chat, true)], 0, 0, "normal"), s, "M").Severity);
+    }
+
+    [Fact]
+    public void MemoryPressureAndTheCertificate()
+    {
+        var s = new MonitoringSettings { MemoryPressureMinutes = 15 };
+        var high = new ResourceSnapshot(DateTime.UtcNow, 20, 16000, 900, 94.4, 800, 200, Pressure.High, false, 3);
+        var m = AlertRules.Memory(high, s, "M");
+        Assert.Equal(("warning", TimeSpan.FromMinutes(15), "memory@M"), (m.Severity, m.Delay, m.Key));
+        Assert.Equal("critical", AlertRules.Memory(high with { Pressure = Pressure.Critical }, s, "M").Severity);
+        Assert.Equal("ok", AlertRules.Memory(high with { Pressure = Pressure.Normal }, s, "M").Severity);
+
+        var now = DateTime.UtcNow;
+        Assert.Equal("ok", AlertRules.Certificate(null, now, s, "M").Severity);
+        Assert.Equal("warning", AlertRules.Certificate(now.AddDays(20), now, s, "M").Severity);
+        Assert.Equal("critical", AlertRules.Certificate(now.AddDays(-2), now, s, "M").Severity);
+        Assert.Equal("critical", AlertRules.Queue("ingest", 3 * 3600, paused: true, s).Severity);
+        Assert.Contains("متوقف", AlertRules.Queue("ingest", 3 * 3600, paused: true, s).Message);
+        Assert.Equal("ok", AlertRules.Queue("ingest", null, paused: false, s).Severity);
+    }
+}
+
+/// <summary>Alerts reach the people who can act on them, once, in the app and by email, and are listed for operators.</summary>
+public class HealthAlertTests(TestApp app) : IClassFixture<TestApp>
+{
+    private Db Db => app.Database.Db;
+    private HealthAlertService Alerts => app.Services.GetRequiredService<HealthAlertService>();
+
+    /// <summary>The background round stays out of the way: the tests run the rounds themselves, at times they choose.</summary>
+    private async Task Quiet() =>
+        await app.Services.GetRequiredService<SettingsService>().Set(new MonitoringSettings { AlertsEnabled = false }, null);
+
+    private async Task<Guid> Operator(string username)
+    {
+        var id = await app.CreateUser(username);
+        await Db.Exec("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @root, 'user', @id, @level)",
+            new { root = WellKnown.SystemSecurable, id, level = BuiltinLevels.Operator.Id });
+        var access = app.Services.GetRequiredService<AccessService>();
+        access.InvalidateAcl();
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+        return id;
+    }
+
+    private Task<IEnumerable<(Guid Id, Guid UserId, string Title, string? Body, string? Link)>> Notices(string key) =>
+        Db.Query<(Guid, Guid, string, string?, string?)>("""
+            select id, user_id, title, body, link from core.notifications where kind = 'system.alert' and data->>'key' = @key order by created_at, id
+            """, new { key });
+
+    /// <summary>The signal of the test's lane (the other tests' keys are left alone).</summary>
+    private async Task<List<AlertSignal>> Archive(MonitoringSettings s, DateTime now) =>
+        (await Alerts.Signals(s, now, default)).Where(x => x.Key == "queue:archive").ToList();
+
+    [DbFact]
+    public async Task AStuckLaneIsToldToTheQueueOperatorsOnceThenWorseThenResolved()
+    {
+        await Quiet();
+        var admin = await app.CreateUser("alert_admin", admin: true);
+        var op = await Operator("alert_operator");
+        var bystander = await app.CreateUser("alert_bystander");
+        // a lane no worker serves: nothing takes the job, it only waits
+        var job = Guid.CreateVersion7();
+        await Db.Exec("insert into core.jobs (id, lane, kind, payload, run_at) values (@job, 'archive', 'test.stuck', '{}', now() - interval '45 minutes')", new { job });
+        var s = new MonitoringSettings();
+        var now = DateTime.UtcNow;
+
+        var all = await Alerts.Signals(s, now, default);
+        Assert.Equal("ok", all.Single(x => x.Key == "queue:engine").Severity);
+        var signals = all.Where(x => x.Key == "queue:archive").ToList();
+        Assert.Equal("warning", Assert.Single(signals).Severity);
+        Assert.Equal(1, await Alerts.Apply(signals, s, now, default));
+        // the operators and the system administrators (the other tests' administrators among them), nobody else
+        var told = (await Notices("queue:archive")).ToList();
+        var people = told.Count;
+        Assert.Contains(told, n => n.UserId == admin);
+        Assert.Contains(told, n => n.UserId == op);
+        Assert.DoesNotContain(told, n => n.UserId == bystander);
+        Assert.All(told, n =>
+        {
+            Assert.StartsWith("هشدار: ", n.Title);
+            Assert.Contains("archive", n.Title);
+            Assert.Equal("/admin/ops?tab=health", n.Link);
+        });
+        // and by email: a delivery job per notice (sent as the template «system.alert» and the person's choices allow)
+        var ids = told.Select(n => n.Id).ToArray();
+        Assert.Equal(ids.Length, await Db.Scalar<long>("select count(*) from core.jobs where kind = 'notify.deliver' and (payload->>'notificationId')::uuid = any(@ids)", new { ids }));
+
+        // the next rounds: the same problem is not told again
+        Assert.Equal(0, await Alerts.Apply(await Archive(s, now.AddMinutes(1)), s, now.AddMinutes(1), default));
+        Assert.Equal(people, (await Notices("queue:archive")).Count());
+        // twice the threshold: worse, told at once
+        await Db.Exec("update core.jobs set run_at = now() - interval '2 hours' where id = @job", new { job });
+        Assert.Equal(1, await Alerts.Apply(await Archive(s, now.AddMinutes(2)), s, now.AddMinutes(2), default));
+        var worse = (await Notices("queue:archive")).Skip(people).ToList();
+        Assert.Equal(people, worse.Count);
+        Assert.All(worse, n => Assert.StartsWith("بحرانی: ", n.Title));
+        // the job is gone: resolved after ten quiet minutes, then the lane is no longer watched
+        await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where id = @job", new { job });
+        Assert.Equal(0, await Alerts.Apply(await Archive(s, now.AddMinutes(3)), s, now.AddMinutes(3), default));
+        Assert.Equal(1, await Alerts.Apply(await Archive(s, now.AddMinutes(14)), s, now.AddMinutes(14), default));
+        var resolved = (await Notices("queue:archive")).Skip(2 * people).ToList();
+        Assert.Equal(people, resolved.Count);
+        Assert.All(resolved, n => Assert.StartsWith("رفع شد: ", n.Title));
+        Assert.Empty(await Archive(s, now.AddMinutes(15)));
+
+        // the operators' list shows it resolved; people without «سلامت سامانه» do not see it
+        var opClient = await app.Login("alert_operator");
+        var row = (await opClient.GetJson("/api/admin/alerts"))["items"]!.AsArray().Single(x => x!["key"]!.GetValue<string>() == "queue:archive")!;
+        Assert.Equal("ok", row["severity"]!.GetValue<string>());
+        Assert.Equal("ok", row["notifiedSeverity"]!.GetValue<string>());
+        Assert.Equal(3, row["notices"]!.GetValue<int>());
+        Assert.Equal(HttpStatusCode.Forbidden, (await (await app.Login("alert_bystander")).GetAsync("/api/admin/alerts")).StatusCode);
+    }
+
+    [DbFact]
+    public async Task ServersCheckingTheSameProblemAtOnceSendOneNotice()
+    {
+        await Quiet();
+        await app.CreateUser("race_admin", admin: true);
+        var signal = new AlertSignal("queue:race", "queue", "critical", "صف کارهای race پیش نمی‌رود", "آزمایش", Perm.ManageQueue);
+        var s = new MonitoringSettings();
+        var now = DateTime.UtcNow;
+        var sent = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => Alerts.Apply([signal], s, now, default))));
+        Assert.Equal(1, sent.Sum());
+        Assert.Equal(1, await Db.Scalar<int>("select notices from core.health_alerts where key = 'queue:race'"));
+    }
+
+    [DbFact]
+    public async Task WithEmailOffAlertsStayInTheApp()
+    {
+        await Quiet();
+        await app.CreateUser("inapp_admin", admin: true);
+        var s = new MonitoringSettings { AlertEmail = false };
+        var signal = new AlertSignal("disk:data@TEST", "disk", "warning", "فضای دیسک داده‌ها رو به پایان است", "آزمایش", Perm.ManageSystem);
+        Assert.Equal(1, await Alerts.Apply([signal], s, DateTime.UtcNow, default));
+        var ids = (await Notices("disk:data@TEST")).Select(n => n.Id).ToArray();
+        Assert.NotEmpty(ids);
+        Assert.Equal(0, await Db.Scalar<long>("select count(*) from core.jobs where kind = 'notify.deliver' and (payload->>'notificationId')::uuid = any(@ids)", new { ids }));
+    }
+
+    [DbFact]
+    public async Task TheMonitoringSettingsAreValidated()
+    {
+        await app.CreateUser("mon_admin", admin: true);
+        var admin = await app.Login("mon_admin");
+        var current = (await admin.GetJson("/api/admin/settings/monitoring")).AsObject();
+        Assert.Equal(12, current["repeatHours"]!.GetValue<int>());
+        current["repeatHours"] = 0;
+        current["diskWarnPercent"] = 80;
+        var refused = await admin.PutAsJsonAsync("/api/admin/settings/monitoring", current);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        var errors = JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["errors"]!;
+        Assert.NotNull(errors["repeatHours"]);
+        Assert.NotNull(errors["diskWarnPercent"]);
+        current["repeatHours"] = 24;
+        current["diskWarnPercent"] = 15;
+        current["alertsEnabled"] = false;
+        Assert.Equal(24, (await admin.PutJson("/api/admin/settings/monitoring", current))["repeatHours"]!.GetValue<int>());
+    }
+}
+
+/// <summary>Metrics for monitoring tools: signed in with «سلامت سامانه» (an API token of a service account in practice).</summary>
+public class MetricsTests(TestApp app) : IClassFixture<TestApp>
+{
+    private static readonly Regex Sample = new(@"^[a-zA-Z_:][a-zA-Z0-9_:]*(\{([a-zA-Z_][a-zA-Z0-9_]*=""([^""\\]|\\.)*"",?)*\})? (-?[0-9.]+([eE][+-]?[0-9]+)?|NaN|[+-]Inf)$");
+
+    [DbFact]
+    public async Task MetricsAreForSystemHealthInThePrometheusFormat()
+    {
+        Assert.Equal(HttpStatusCode.Unauthorized, (await app.Client().GetAsync("/api/admin/metrics")).StatusCode);
+        await app.CreateUser("metrics_plain");
+        Assert.Equal(HttpStatusCode.Forbidden, (await (await app.Login("metrics_plain")).GetAsync("/api/admin/metrics")).StatusCode);
+
+        await app.CreateUser("metrics_admin", admin: true);
+        var admin = await app.Login("metrics_admin");
+        var r = await admin.GetAsync("/api/admin/metrics");
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("text/plain", r.Content.Headers.ContentType!.MediaType);
+        Assert.Contains(r.Content.Headers.ContentType.Parameters, p => p.Name == "version" && p.Value == "0.0.4");
+        var text = await r.Content.ReadAsStringAsync();
+        Assert.Contains("# TYPE raval_database_up gauge\n", text);
+        Assert.Contains("\nraval_database_up 1\n", text);
+        Assert.Contains("raval_jobs{lane=\"engine\",status=\"queued\"} ", text);
+        Assert.Contains("raval_jobs_oldest_due_seconds{lane=\"ingest\"} ", text);
+        Assert.Contains("raval_disk_free_bytes{folder=\"data\"} ", text);
+        Assert.Contains("# TYPE raval_jobs_finished_total counter\n", text);
+        Assert.Contains("raval_alerts_open{severity=\"critical\"} 0\n", text);
+        Assert.Matches("raval_info\\{version=\"[^\"]+\",machine=\"[^\"]+\",tier=\"[a-z]+\"\\} 1\n", text);
+        foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(l => !l.StartsWith('#')))
+            Assert.Matches(Sample, line);
+
+        // a monitoring tool reads them with an API token (read-only, administration area)
+        var created = await admin.PostJson("/api/me/api-tokens", new { name = "Prometheus", scopes = new[] { "read", "admin" } });
+        var tool = app.App.GetTestClient();
+        tool.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", created["token"]!.GetValue<string>());
+        var scraped = await tool.GetAsync("/api/admin/metrics");
+        Assert.Equal(HttpStatusCode.OK, scraped.StatusCode);
+        Assert.Contains("raval_database_up 1", await scraped.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public void LabelValuesAndNumbersAreWrittenAsTheFormatSays()
+    {
+        var w = new PrometheusWriter()
+            .Gauge("x_value", "Help with \\ and\nline.", 1.5, ("a", "q\"uo\\te\nnl"))
+            .Gauge("x_value", "ignored second help", double.NaN, ("a", "b"))
+            .Counter("x_total", "c", 3);
+        Assert.Equal("# HELP x_value Help with \\\\ and\\nline.\n# TYPE x_value gauge\nx_value{a=\"q\\\"uo\\\\te\\nnl\"} 1.5\nx_value{a=\"b\"} NaN\n"
+            + "# HELP x_total c\n# TYPE x_total counter\nx_total 3\n", w.ToString());
+        Assert.Throws<ArgumentException>(() => new PrometheusWriter().Gauge("bad-name", "h", 1));
+        Assert.Equal("+Inf", PrometheusWriter.Number(double.PositiveInfinity));
+        Assert.Equal("1E-07", PrometheusWriter.Number(1e-7));
+    }
+}

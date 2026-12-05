@@ -233,7 +233,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`), retention cleanup job (`RetentionSettings`), audit verify
-  weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry).
+  weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry),
+  health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / lasting memory pressure / AI
+  down / certificate expiry, throttled per key in `core.health_alerts`, notification kind `system.alert`), metrics
+  in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
+  `/api/health/ready`.
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,

@@ -18,9 +18,9 @@ public sealed record HolidayInput(DateOnly? Day, string? Jalali, string? Title, 
 public sealed record HolidayImportInput(string? Text, bool Replace);
 
 /// <summary>
-/// Operations and system administration: health checks, backups, data retention, audit-chain verification and
-/// export, the holiday calendar and the administration overview. Settings sections themselves are served by the
-/// core (/api/admin/settings/{key}).
+/// Operations and system administration: health checks, health alerts, metrics for monitoring tools, backups, data
+/// retention, audit-chain verification and export, the holiday calendar and the administration overview. Settings
+/// sections themselves are served by the core (/api/admin/settings/{key}).
 /// </summary>
 public sealed class AdminModule : IModule
 {
@@ -30,6 +30,9 @@ public sealed class AdminModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<HealthService>();
+        services.AddSingleton<MetricsService>();
+        services.AddSingleton<HealthAlertService>();
+        services.AddHostedService(sp => sp.GetRequiredService<HealthAlertService>());
         services.AddSingleton<BackupService>();
         services.AddSingleton<AuditChainService>();
         services.AddScoped<RetentionService>();
@@ -51,6 +54,8 @@ public sealed class AdminModule : IModule
         BackupService.Map(api);
         RetentionService.Map(api);
         AuditChainService.Map(api);
+        HealthAlertService.Map(api);
+        MetricsService.Map(api);
 
         var g = api.Group("/admin", "admin");
         g.MapGet("/health", async (UserContext who, AccessService access, HealthService health, CancellationToken ct) =>

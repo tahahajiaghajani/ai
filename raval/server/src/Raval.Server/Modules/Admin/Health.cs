@@ -3,6 +3,7 @@ using System.Security.Cryptography.X509Certificates;
 using Raval.App;
 using Raval.Core.Ai;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Security;
@@ -16,7 +17,9 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 /// <summary>
 /// Health of the installation for administrators: database latency and size, free disk on the data and backup
 /// folders, queue backlog and failures, AI availability, resource pressure, backup age, audit chain, directory
-/// sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message.
+/// sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message; disks, the
+/// queue's wait and the certificate use the thresholds of the monitoring settings (<see cref="HealthRules"/>), which
+/// the alerts share.
 /// </summary>
 public sealed class HealthService(Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, IServiceProvider services)
 {
@@ -45,6 +48,8 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
             return new { status = "critical", checks, version = AppInfo.Version, uptimeSeconds = (long)(DateTime.UtcNow - Started).TotalSeconds };
         }
 
+        var monitoring = await settings.Get<MonitoringSettings>(ct);
+
         // disks
         void Disk(string key, string name, string folder)
         {
@@ -54,7 +59,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
                 var d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
                 var freeGb = d.AvailableFreeSpace / 1073741824.0;
                 var pct = d.TotalSize > 0 ? 100.0 * d.AvailableFreeSpace / d.TotalSize : 100;
-                var status = freeGb < 2 || pct < 5 ? "critical" : freeGb < 10 || pct < 10 ? "warning" : "ok";
+                var status = HealthRules.Disk(d.AvailableFreeSpace, d.TotalSize, monitoring);
                 checks.Add(new(key, name, status, $"{Fa(freeGb, 1)} گیگابایت آزاد ({Fa(pct)}٪)", new { folder, freeBytes = d.AvailableFreeSpace, totalBytes = d.TotalSize }));
             }
             catch (Exception e) { checks.Add(new(key, name, "warning", "فضای دیسک خوانده نشد: " + e.Message, new { folder })); }
@@ -63,11 +68,11 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         var backup = await settings.Get<BackupSettings>(ct);
         Disk("disk_backup", "دیسک پشتیبان", string.IsNullOrWhiteSpace(backup.Path) ? options.BackupsDir : backup.Path!);
 
-        // queue
+        // queue (the wait of bulk work, which waits for off-peak hours on purpose, aside)
         var queue = await db.Query<(string Lane, int Due, double? OldestSeconds, int Failed)>("""
             select lane,
                    count(*) filter (where status = 'queued' and run_at <= now())::int,
-                   extract(epoch from now() - min(run_at) filter (where status = 'queued' and run_at <= now()))::float8,
+                   extract(epoch from now() - min(run_at) filter (where status = 'queued' and run_at <= now() and priority >= 0))::float8,
                    count(*) filter (where status in ('failed', 'dead') and finished_at > now() - interval '1 day')::int
             from core.jobs where status in ('queued', 'failed', 'dead') group by lane
             """, ct: ct);
@@ -75,7 +80,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         var oldest = q.Max(x => x.OldestSeconds) ?? 0;
         var failed = q.Sum(x => x.Failed);
         var due = q.Sum(x => x.Due);
-        checks.Add(new("queue", "صف کارها", oldest > 3600 ? "critical" : oldest > 600 || failed > 20 ? "warning" : "ok",
+        checks.Add(new("queue", "صف کارها", HealthRules.Worst([HealthRules.QueueWait(oldest, monitoring), failed > 20 ? HealthRules.Warning : HealthRules.Ok]),
             $"{Fa(due)} کار در انتظار، قدیمی‌ترین {Fa(oldest / 60)} دقیقه؛ {Fa(failed)} کار ناموفق در ۲۴ ساعت",
             new { due, oldestSeconds = Math.Round(oldest), failedLastDay = failed, lanes = q.Select(x => new { x.Lane, x.Due, x.OldestSeconds, x.Failed }) }));
 
@@ -126,7 +131,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         }
 
         // HTTPS certificate
-        checks.Add(Certificate());
+        checks.Add(Certificate(monitoring));
 
         var worst = checks.Any(c => c.Status == "critical") ? "critical" : checks.Any(c => c.Status == "warning") ? "warning" : "ok";
         return new
@@ -140,7 +145,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         };
     }
 
-    private HealthCheck Certificate()
+    private HealthCheck Certificate(MonitoringSettings monitoring)
     {
         var path = options.Server.CertificatePath ?? Path.Combine(options.DataDir, "tls", "raval.pfx");
         if (options.Server.HttpsPort <= 0 && !File.Exists(path))
@@ -152,7 +157,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
             if (password is not null && password.StartsWith("v1:", StringComparison.Ordinal) && services.GetService<SecretProtector>() is { } p) password = p.Unprotect(password);
             using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password);
             var days = (cert.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays;
-            var status = days < 7 ? "critical" : days < 30 ? "warning" : "ok";
+            var status = HealthRules.Certificate(days, monitoring);
             var message = days < 0 ? "گواهی منقضی شده است." : $"اعتبار تا {Jalali.Format(cert.NotAfter.ToUniversalTime(), false, true)} ({PersianText.ToPersianDigits(((int)days).ToString())} روز دیگر)";
             return new("tls", "گواهی HTTPS", status, message, new { notAfter = cert.NotAfter.ToUniversalTime(), subject = cert.Subject, issuer = cert.Issuer, daysLeft = (int)days, selfSigned = cert.Subject == cert.Issuer });
         }

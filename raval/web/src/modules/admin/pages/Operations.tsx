@@ -14,6 +14,8 @@ export default function OperationsPage() {
   const [params, setParams] = useSearchParams();
   const items = [
     ...(can("health") ? [{ key: "health", label: "سلامت سامانه", children: <Health /> }] : []),
+    // settings section «monitoring» (server: MonitoringSettings, Perm.ManageSystem)
+    ...(can("manage_system") ? [{ key: "monitoring", label: "پایش و هشدار", children: <Monitoring /> }] : []),
     ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
     // the settings sections «storage», «general», «documents» and «reports» (server: Perm.ManageSystem)
@@ -37,6 +39,7 @@ function Health() {
   const d = q.data;
   return (
     <>
+      <Alerts />
       <ErrorAlert error={q.error} />
       {d && (
         <>
@@ -62,6 +65,63 @@ function Health() {
         </>
       )}
     </>
+  );
+}
+
+/** Health alerts (server: HealthAlertService): open ones, and those told or resolved in the last week. */
+function Alerts() {
+  const q = useQuery({ queryKey: ["admin-alerts"], queryFn: () => api.get<any>("/admin/alerts"), refetchInterval: 60_000 });
+  const items: any[] = q.data?.items ?? [];
+  if (q.error) return <ErrorAlert error={q.error} />;
+  if (!items.length) return null;
+  return (
+    <Card size="small" title="هشدارها" style={{ marginBottom: 12 }}>
+      <Table size="small" rowKey="key" dataSource={items} pagination={{ pageSize: 10, hideOnSinglePage: true }}
+        columns={[
+          {
+            title: "وضعیت",
+            width: 90,
+            render: (_, a: any) => (a.severity === "ok" ? <Tag color="green">رفع شد</Tag> : <Tag color={HEALTH[a.severity]?.color}>{HEALTH[a.severity]?.label}</Tag>),
+          },
+          { title: "هشدار", render: (_, a: any) => <><div>{a.title}</div><div className="muted">{a.message}</div></> },
+          { title: "از", render: (_, a: any) => <When value={a.since} /> },
+          { title: "آخرین اعلان", render: (_, a: any) => (a.notifiedAt ? <When value={a.notifiedAt} /> : <span className="muted">هنوز اعلان نشده</span>) },
+          { title: "آخرین بررسی", render: (_, a: any) => <><When value={a.checkedAt} /> {a.checkedBy && <span className="muted">({a.checkedBy})</span>}</> },
+        ]} />
+    </Card>
+  );
+}
+
+/** Settings section «monitoring» (MonitoringSettings): the alerts and the thresholds the health checks share. */
+function Monitoring() {
+  return (
+    <Row gutter={16}>
+      <Col xs={24} xl={14}>
+        <SettingsForm section="monitoring" title="هشدارهای خودکار">
+          <Form.Item name="alertsEnabled" valuePropName="checked" style={{ marginBottom: 4 }}><Checkbox>هشدار به مدیرانی که کار از آن‌ها برمی‌آید</Checkbox></Form.Item>
+          <Form.Item name="alertEmail" valuePropName="checked"><Checkbox>فرستادن هشدارها با ایمیل هم</Checkbox></Form.Item>
+          <Space wrap size="large">
+            <NumberItem name="repeatHours" label="یادآوری مشکلی که ادامه دارد (ساعت)" min={1} max={168} />
+            <NumberItem name="queueStuckMinutes" label="انتظار کار در صف تا هشدار (دقیقه)" min={5} max={1440} />
+            <NumberItem name="memoryPressureMinutes" label="کمبود حافظه تا هشدار (دقیقه)" min={1} max={1440} />
+            <NumberItem name="aiDownMinutes" label="از کار افتادن هوش مصنوعی تا هشدار (دقیقه)" min={1} max={1440} />
+            <NumberItem name="certificateWarnDays" label="هشدار پیش از انقضای گواهی (روز)" min={7} max={365} />
+            <NumberItem name="diskWarnPercent" label="کمترین فضای آزاد دیسک (درصد)" min={2} max={50} />
+            <NumberItem name="diskWarnGb" label="کمترین فضای آزاد دیسک (گیگابایت)" min={2} max={10_000} />
+          </Space>
+        </SettingsForm>
+      </Col>
+      <Col xs={24} xl={10}>
+        <Card size="small" title="نشانی‌های ابزارهای پایش">
+          <Typography.Paragraph style={{ marginBottom: 4 }}>زنده بودن سرور و پایگاه داده (بدون ورود):</Typography.Paragraph>
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>GET /api/health</pre>
+          <Typography.Paragraph style={{ marginBottom: 4 }}>آمادهٔ پذیرش درخواست (برای توزیع‌کنندهٔ بار، بدون ورود):</Typography.Paragraph>
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>GET /api/health/ready</pre>
+          <Typography.Paragraph style={{ marginBottom: 4 }}>شاخص‌ها به قالب Prometheus، با توکن API یک حساب سرویس که «سلامت سامانه» دارد:</Typography.Paragraph>
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, marginBottom: 0 }}>GET /api/admin/metrics{"\n"}Authorization: Bearer rv_…</pre>
+        </Card>
+      </Col>
+    </Row>
   );
 }
 
