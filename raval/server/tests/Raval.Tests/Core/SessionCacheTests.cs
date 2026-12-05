@@ -14,10 +14,30 @@ namespace Raval.Tests.Core;
 /// administrator flag) must win over a validation that read the session before the change and would keep what it read
 /// after it: otherwise a revoked session keeps working, or a demoted administrator keeps acting as one, until the entry
 /// expires. Each race is held at the point between the validation's read and its store (<see cref="SessionStore.AfterRead"/>).
+/// Changes written outside the server (the command line, a statement run by hand) reach the cache once the database
+/// announces them (<see cref="SessionListener"/>): those tests wait until the listener has heard the change.
 /// </summary>
 public class SessionCacheTests(TestApp app) : IClassFixture<TestApp>
 {
     private SessionStore Sessions => app.Services.GetRequiredService<SessionStore>();
+    private SessionListener Listener => app.Services.GetRequiredService<SessionListener>();
+
+    /// <summary>Makes <paramref name="change"/> and waits until the session listener has heard <paramref name="payload"/>.</summary>
+    private async Task HeardAfter(string payload, Func<Task> change)
+    {
+        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnHeard(string p)
+        {
+            if (p == payload) heard.TrySetResult();
+        }
+        Listener.Heard += OnHeard;
+        try
+        {
+            await change();
+            await heard.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally { Listener.Heard -= OnHeard; }
+    }
 
     /// <summary>A validation of <paramref name="token"/> in a flow of its own (outside any transaction of the caller) that
     /// stops once it has read the session, until the returned release is called.</summary>
@@ -165,10 +185,96 @@ public class SessionCacheTests(TestApp app) : IClassFixture<TestApp>
         }
     }
 
+    /// <summary>
+    /// «raval reset-admin» runs in a process of its own: it revokes the account's sessions with a statement of its own,
+    /// and the server, which cached a validation of one of them, hears of it from the database.
+    /// </summary>
+    [DbFact]
+    public async Task ARevocationByTheCommandLineReachesTheRunningServer()
+    {
+        var userId = await app.CreateUser("sc_cli", admin: true);
+        var token = await Sessions.Create(userId, true, null, null);
+        Assert.Equal(200, await StatusWithCookie(token)); // validated, and cached
+        RavalConfig.Save(app.Options);
+
+        await HeardAfter("s:" + Tokens.Sha256(token), async () => Assert.Equal(0, await Cli.ResetAdmin(["sc_cli", "--data-dir", app.Options.DataDir])));
+        Assert.Equal(401, await StatusWithCookie(token));
+        Assert.Null(await Sessions.Validate(token));
+    }
+
+    /// <summary>An account changed outside the server (demoted by a statement run by hand): the next validation sees it.</summary>
+    [DbFact]
+    public async Task AnAccountChangedOutsideTheServerIsSeenOnceAnnounced()
+    {
+        var userId = await app.CreateUser("sc_outside_demoted", admin: true);
+        var token = await Sessions.Create(userId, true, null, null);
+        Assert.True((await Sessions.Validate(token))!.IsSystemAdmin); // cached
+
+        await HeardAfter("u:" + userId, () => app.Database.Db.Exec("update iam.users set is_system_admin = false where id = @userId", new { userId }));
+        Assert.False((await Sessions.Validate(token))!.IsSystemAdmin);
+    }
+
+    /// <summary>A revocation written outside the server while a validation of the server held the session's row.</summary>
+    [DbFact]
+    public async Task ARevocationWrittenOutsideWhileAValidationHeldItsRowIsNotKeptAfterwards()
+    {
+        var userId = await app.CreateUser("sc_outside_held");
+        var token = await Sessions.Create(userId, true, null, null);
+
+        var (validation, release) = await HeldValidation(token);
+        await HeardAfter("s:" + Tokens.Sha256(token),
+            () => app.Database.Db.Exec("update iam.sessions set revoked_at = now() where id = @id", new { id = Tokens.Sha256(token) }));
+        release();
+
+        Assert.NotNull(await validation);
+        Assert.Null(await Sessions.Validate(token));
+    }
+
+    /// <summary>
+    /// A change announced while the listener had no connection (the database restarted, the connection was cut) is never
+    /// heard: once the listener listens again, nothing cached before is served.
+    /// </summary>
+    [DbFact]
+    public async Task AChangeMissedWhileTheListenerWasAwayIsNotServedOnceItListensAgain()
+    {
+        await Listener.Settled();
+        var userId = await app.CreateUser("sc_away");
+        var token = await Sessions.Create(userId, true, null, null);
+        Assert.NotNull(await Sessions.Validate(token)); // cached
+        var listened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnListened() => listened.TrySetResult();
+        Listener.Listened += OnListened;
+        try
+        {
+            // the listener's connection is cut, and the revocation is announced once it is gone
+            const string listener = "select pid from pg_stat_activity where datname = current_database() and application_name = @name";
+            await app.Database.Db.Exec($"select pg_terminate_backend(pid) from ({listener}) l", new { name = SessionListener.ApplicationName });
+            Assert.True(await Eventually(async () => !(await app.Database.Db.Query<int>(listener, new { name = SessionListener.ApplicationName })).Any()));
+            await app.Database.Db.Exec("update iam.sessions set revoked_at = now() where id = @id", new { id = Tokens.Sha256(token) });
+
+            await listened.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        finally { Listener.Listened -= OnListened; }
+        Assert.Null(await Sessions.Validate(token));
+    }
+
+    private static async Task<bool> Eventually(Func<Task<bool>> check, int seconds = 30)
+    {
+        var until = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < until)
+        {
+            if (await check()) return true;
+            await Task.Delay(50);
+        }
+        return await check();
+    }
+
     /// <summary>Control: what nothing changed stays cached (the same instance is served).</summary>
     [DbFact]
     public async Task AValidationNothingOvertookIsCached()
     {
+        // what earlier tests changed has been heard (hearing it later would count as a change in between)
+        await Listener.Settled();
         var userId = await app.CreateUser("sc_kept");
         var token = await Sessions.Create(userId, true, null, null);
         var (validation, release) = await HeldValidation(token);

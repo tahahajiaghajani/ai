@@ -24,6 +24,12 @@ public sealed class AuthModule : IModule
     public int Order => 0;
     public string Name => "auth";
 
+    public void ConfigureServices(IServiceCollection services, RavalOptions options)
+    {
+        services.AddSingleton<SessionListener>();
+        services.AddHostedService(sp => sp.GetRequiredService<SessionListener>());
+    }
+
     public void MapEndpoints(IEndpointRouteBuilder api)
     {
         var g = api.MapGroup("/auth").WithTags("auth");

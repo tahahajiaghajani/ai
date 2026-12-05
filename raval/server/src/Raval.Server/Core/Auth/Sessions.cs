@@ -18,11 +18,12 @@ namespace Raval.Core.Auth;
 /// can be listed and revoked. Idle and absolute timeouts come from the security settings. Validations are cached
 /// for 20 seconds; last_seen_at is written at most once a minute. A revocation or a change of what a session carries
 /// wins over a validation that read the session before it, however late that validation would keep what it read.
+/// Changes written outside this process reach the cache through <see cref="SessionListener"/>.
 /// </summary>
 public sealed class SessionStore(Db db, SettingsService settings)
 {
     private static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(20);
-    private sealed record Entry(SessionUser User, DateTime CachedAt, DateTime LastSeenWrite, long SessionGen, long UserGen);
+    private sealed record Entry(SessionUser User, DateTime CachedAt, DateTime LastSeenWrite, long SessionGen, long UserGen, long Epoch);
     private readonly ConcurrentDictionary<string, Entry> _cache = new();
 
     // Changes count up in striped generations (by hash: bounded memory, and a count never goes back, so a captured value
@@ -36,6 +37,8 @@ public sealed class SessionStore(Db db, SettingsService settings)
     private readonly long[] _sessionGens = new long[4096];
     private readonly long[] _userGens = new long[4096];
     private long _userChanges;
+    // every change at once (ForgetAll): read before the database read, like a session's count
+    private long _epoch;
 
     /// <summary>Tests: awaited by a validation of this flow once it has read the session, before it decides what to keep
     /// (a barrier for races with revocations).</summary>
@@ -108,9 +111,10 @@ public sealed class SessionStore(Db db, SettingsService settings)
         var id = Tokens.Sha256(token);
         var now = DateTime.UtcNow;
         var sessionStripe = Stripe(id, _sessionGens);
+        var epoch = Interlocked.Read(ref _epoch);
         var sessionGen = Interlocked.Read(ref _sessionGens[sessionStripe]);
         var hit = _cache.TryGetValue(id, out var cached) ? cached : null;
-        if (hit is not null && hit.SessionGen == sessionGen && hit.UserGen == Interlocked.Read(ref _userGens[Stripe(hit.User.Id, _userGens)])
+        if (hit is not null && hit.Epoch == epoch && hit.SessionGen == sessionGen && hit.UserGen == Interlocked.Read(ref _userGens[Stripe(hit.User.Id, _userGens)])
             && now - hit.CachedAt < CacheFor)
             return hit.User;
         var userChanges = Interlocked.Read(ref _userChanges);
@@ -138,8 +142,9 @@ public sealed class SessionStore(Db db, SettingsService settings)
         // kept only when no change of the session or of its person came after the read (the age counts from the read);
         // the person's count is read before that check (see _userChanges)
         var userGen = Interlocked.Read(ref _userGens[Stripe(user.Id, _userGens)]);
-        if (Interlocked.Read(ref _userChanges) == userChanges && Interlocked.Read(ref _sessionGens[sessionStripe]) == sessionGen)
-            _cache[id] = new Entry(user, now, lastWrite, sessionGen, userGen);
+        if (Interlocked.Read(ref _userChanges) == userChanges && Interlocked.Read(ref _sessionGens[sessionStripe]) == sessionGen
+            && Interlocked.Read(ref _epoch) == epoch)
+            _cache[id] = new Entry(user, now, lastWrite, sessionGen, userGen, epoch);
         return user;
     }
 
@@ -169,6 +174,18 @@ public sealed class SessionStore(Db db, SettingsService settings)
     /// not served again, nor what a validation read before the change and keeps later. Call it once the change is
     /// written (inside its transaction it counts again at the commit).</summary>
     public void Forget(Guid userId) => UserChanged(userId);
+
+    /// <summary>The session changed (revoked, two-step sign-in passed) outside this store: as <see cref="Revoke"/> does
+    /// for its own change.</summary>
+    public void ForgetSession(string sessionId) => SessionChanged(sessionId);
+
+    /// <summary>Nothing cached before now is served, nor what a validation read before now and keeps later: for changes
+    /// that may have been missed (the session listener, once it listens again).</summary>
+    public void ForgetAll()
+    {
+        Interlocked.Increment(ref _epoch);
+        _cache.Clear();
+    }
 
     /// <summary>API tokens: "Authorization: Bearer rv_…" for integrations (scoped to the owner's permissions).</summary>
     public async Task<SessionUser?> ValidateApiToken(string token, CancellationToken ct = default)
