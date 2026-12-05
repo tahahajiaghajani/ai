@@ -15,7 +15,7 @@ import { faNum } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
 import { AttributesEditor } from "../components/AttributesEditor";
 import { canActOn } from "../containment";
-import { usersExportUrl } from "../usersExport";
+import { importCommitParams, importFileProblem, usersExportUrl } from "../usersExport";
 import { ErrorAlert, GROUP_KINDS, GROUP_KIND_COLORS, Ltr, OrgUnitSelect, UserStatusTags, When, run, showSecret, useRefresh } from "../shared";
 
 const STATUS_FILTERS = [
@@ -416,10 +416,14 @@ function ImportUsers({ open, onClose }: { open: boolean; onClose: () => void }) 
     setBusy(false);
     if (r) { setPreview(r); setStep(1); }
   };
+  // the commit sends the file the preview read (the server reads it again within the same limits and applies the rows
+  // without errors): the rows as JSON repeat every attribute's name on every row and can be many times the file
   const commit = async () => {
+    if (!file) return;
     setBusy(true);
-    const rows = (preview.rows as any[]).filter((r) => r.action !== "error").map((r) => r.data);
-    const r = await run(() => api.post<any>("/admin/users/import", { rows, mode, generatePasswords: generate, source }), undefined, () => refresh("admin-users"));
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    const r = await run(() => api.post<any>("/admin/users/import/file", fd, importCommitParams(mode, source, generate)), undefined, () => refresh("admin-users"));
     setBusy(false);
     if (r) { setResult(r); setStep(2); }
   };
@@ -437,7 +441,13 @@ function ImportUsers({ open, onClose }: { open: boolean; onClose: () => void }) 
         <Space orientation="vertical" style={{ width: "100%" }}>
           <Alert type="info" showIcon title="سطر اول فایل نام ستون‌هاست (فارسی یا انگلیسی): نام کاربری، نام نمایشی، ایمیل، موبایل، کد ملی، شماره پرسنلی، سمت، کد واحد، مدیر مستقیم، گروه‌ها، وضعیت، گذرواژه؛ ستون‌های «ویژگی:نام» ویژگی‌های ABAC هستند."
             action={<Button size="small" href="/api/admin/users/import/template" icon={<DownloadOutlined />}>دریافت نمونه</Button>} />
-          <Upload.Dragger accept=".xlsx,.csv" maxCount={1} beforeUpload={(f) => { setFile(f); return false; }} onRemove={() => setFile(null)}>
+          <Upload.Dragger accept=".xlsx,.csv" maxCount={1} onRemove={() => setFile(null)}
+            beforeUpload={(f) => {
+              const problem = importFileProblem(f, faNum);
+              if (problem) { message.error(problem); return Upload.LIST_IGNORE; }
+              setFile(f);
+              return false;
+            }}>
             <p><UploadOutlined style={{ fontSize: 28 }} /></p>
             <p>فایل اکسل (.xlsx) یا CSV را اینجا بکشید یا انتخاب کنید</p>
           </Upload.Dragger>

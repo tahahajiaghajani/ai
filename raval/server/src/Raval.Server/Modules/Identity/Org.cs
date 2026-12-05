@@ -8,6 +8,8 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
+using Raval.Core.Settings;
+using Raval.Modules.Identity.Directory;
 
 namespace Raval.Modules.Identity;
 
@@ -23,9 +25,119 @@ public sealed record HolderUpdateInput(DateTime? ValidTo, string? Note);
 /// path is kept by the database (trigger) so moves re-point the whole subtree; every structural change clears the
 /// access engine's principal cache because org-unit and role grants follow it.
 /// </summary>
-public sealed class OrgService(Db db, AccessService access, AuditService audit, SodService sod)
+public sealed class OrgService(Db db, AccessService access, AuditService audit, SodService sod, SettingsService settings)
 {
     public static readonly string[] Kinds = ["organization", "region", "branch", "department", "team"];
+
+    // ------------------------------------------------------------------------------------------ directory placement
+    // With departments matched to units (DirectorySettings.MapDepartments), the org chart decides where the directory
+    // places people: at its next sign-in or sync a directory account lands in its department's mapped unit, else in the
+    // shallowest unit with the department's name or code, else in the default unit — wherever those units are then. A
+    // change of a unit's name, code, place or existence that moves a department elsewhere is an implicit mapping change
+    // and follows the directory section's rules (DirectorySettingsGuard): the people of that department may gain or
+    // lose only global rights the administrator holds; and an administrator whose own account comes from the directory
+    // (measured as if departments were matched: switching that on is not theirs to do) gains or loses nothing on any
+    // securable beyond what they already hold, as with any change of their own unit — nor does anyone through a move of
+    // the unit they are in today.
+
+    /// <summary>A unit and its path (ancestors from the root, the unit last) as the change's transaction sees it.</summary>
+    private sealed record Spot(Guid Id, Guid[] Path);
+
+    /// <summary>The acting administrator: whether their account comes from the directory, the department its last
+    /// sign-in recorded (<see cref="UserService.Department"/>), and their unit today.</summary>
+    private sealed record Actor(bool Directory, string? Department, Guid? OrgUnitId);
+
+    /// <summary>Where each department lands, where the directory would place the actor, and the actor's unit today.</summary>
+    private sealed record Placements(Dictionary<string, Spot?> Departments, Spot? Mine, Spot? Today);
+
+    /// <summary>The actor to measure, or null for a system administrator (who brings anyone anything).</summary>
+    private async Task<Actor?> ActorOf(UserContext who, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User is not { IsSystemAdmin: false } me) return null;
+        var a = await db.One<(bool Ldap, string? Department, Guid? OrgUnitId)>(
+            "select source = 'ldap', attributes->>'department', org_unit_id from iam.users where id = @id and deleted_at is null", new { id = me.Id }, ct);
+        return new Actor(a.Ldap, a.Department, a.OrgUnitId);
+    }
+
+    /// <summary>Placements in the transaction's view of the org chart (<see cref="DirectoryService.Placement"/>, all departments in one query).</summary>
+    private static async Task<Placements> Place(NpgsqlConnection c, NpgsqlTransaction tx, DirectorySettings s, Actor actor, string[] departments, CancellationToken ct)
+    {
+        var keys = departments.Append(actor.Department ?? "").Where(d => d.Length > 0).Distinct().ToArray();
+        var named = (await c.QueryAsync<(string Department, Guid Id)>(tx.Cmd(DirectoryService.UnitsNamedSql, new { departments = keys }, ct)))
+            .ToDictionary(x => x.Department, x => x.Id);
+        Task<Guid?> Named(string d) => Task.FromResult(named.TryGetValue(d, out var u) ? u : (Guid?)null);
+        var units = new Dictionary<string, Guid?>();
+        foreach (var d in departments) units[d] = await DirectoryService.Placement(s, d, Named);
+        var mine = actor.Directory ? await DirectoryService.Placement(s, actor.Department, Named, mapDepartments: true) ?? actor.OrgUnitId : null;
+        var ids = units.Values.Append(mine).Append(actor.OrgUnitId).Where(u => u is not null).Select(u => u!.Value).Distinct().ToArray();
+        var paths = (await c.QueryAsync<(Guid Id, Guid[] Path)>(tx.Cmd("select id, path from iam.org_units where id = any(@ids)", new { ids }, ct)))
+            .ToDictionary(x => x.Id, x => x.Path);
+        Spot? At(Guid? unit) => unit is { } id ? new Spot(id, paths.GetValueOrDefault(id) ?? [id]) : null;
+        return new Placements(units.ToDictionary(x => x.Key, x => At(x.Value)), At(mine), At(actor.OrgUnitId));
+    }
+
+    /// <summary>What the people of a unit gain or lose when it moves: the grants "with sub-units" of the parents it leaves and joins.</summary>
+    private async Task<List<AccessService.Carried>> Moved(Spot? before, Spot? after, CancellationToken ct)
+    {
+        if (before is null || after is null || before.Id != after.Id || before.Path.SequenceEqual(after.Path)) return [];
+        HashSet<Guid> was = [.. before.Path.Where(u => u != before.Id)], now = [.. after.Path.Where(u => u != after.Id)];
+        return await access.CarriedToSubUnits(was.Union(now).Except(was.Intersect(now)), everywhere: true, ct);
+    }
+
+    /// <summary>The change between <paramref name="before"/> and <paramref name="after"/>, held to the rules above.</summary>
+    private async Task DemandPlacementGrantable(UserContext who, Actor actor, Placements before, Placements after, CancellationToken ct)
+    {
+        foreach (var (department, from) in before.Departments)
+        {
+            var to = after.Departments[department];
+            if (from?.Id == to?.Id) continue;
+            var global = Perm.None;
+            foreach (var spot in new[] { from, to })
+                if (spot is not null) global |= AccessService.GlobalPart(await access.CarriedByUnit(spot.Id, spot.Path, everywhere: false, ct));
+            try { await access.DemandGrantable(who, global, ct); }
+            catch (ApiException e) when (e.Status == 403)
+            {
+                throw ApiException.Forbidden($"دایرکتوری کاربران ادارهٔ «{department}» را در واحدی با همین نام یا کد می‌گذارد و این تغییر واحد آنان را عوض می‌کند؛ " + e.Message);
+            }
+        }
+        // their unit today, moved under other parents
+        var today = await Moved(before.Today, after.Today, ct);
+        if (today.Count > 0) await access.DemandGrantable(who, today, self: true, ct);
+        if (!actor.Directory) return;
+        // the unit the directory places them in
+        var mine = new List<AccessService.Carried>();
+        if (before.Mine?.Id != after.Mine?.Id)
+        {
+            foreach (var spot in new[] { before.Mine, after.Mine })
+                if (spot is not null) mine.AddRange(await access.CarriedByUnit(spot.Id, spot.Path, everywhere: true, ct));
+        }
+        else mine.AddRange(await Moved(before.Mine, after.Mine, ct));
+        if (mine.Count == 0) return;
+        try { await access.DemandGrantable(who, mine, self: true, ct); }
+        catch (ApiException e) when (e.Status == 403)
+        {
+            var which = string.IsNullOrWhiteSpace(actor.Department) ? "" : $" (ادارهٔ «{actor.Department}»)";
+            throw ApiException.Forbidden($"حساب شما از دایرکتوری می‌آید و این تغییر واحدی را که دایرکتوری شما را{which} در آن می‌گذارد عوض می‌کند؛ " + e.Message);
+        }
+    }
+
+    /// <summary>
+    /// Runs a change of the org chart in one transaction: the placements of <paramref name="departments"/> (the names and
+    /// codes it touches) and of the actor are read before and after it, and what moved is held to the rules above before
+    /// the change is committed.
+    /// </summary>
+    private async Task Placing(UserContext who, IEnumerable<string?> departments, Func<NpgsqlConnection, NpgsqlTransaction, Task> change, CancellationToken ct)
+    {
+        var actor = await ActorOf(who, ct);
+        var keys = departments.Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d!).Distinct().ToArray();
+        var s = actor is null ? null : await settings.Get<DirectorySettings>(ct);
+        await db.Tx(async (c, tx) =>
+        {
+            var before = actor is null ? null : await Place(c, tx, s!, actor, keys, ct);
+            await change(c, tx);
+            if (actor is not null) await DemandPlacementGrantable(who, actor, before!, await Place(c, tx, s!, actor, keys, ct), ct);
+        }, ct);
+    }
 
     private sealed class UnitRow
     {
@@ -83,7 +195,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (errors.Count > 0) throw ApiException.Validation(errors);
         var parent = await Unit(input.ParentId!.Value, ct);
         var id = Guid.CreateVersion7();
-        await db.Tx(async (c, tx) =>
+        await Placing(who, [name, code], async (c, tx) =>
         {
             await CheckUnitRefs(c, tx, null, code, input.ManagerId, ct);
             await c.ExecuteAsync(tx.Cmd("""
@@ -100,7 +212,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         var cur = await Unit(id, ct);
         var errors = Validate(input, out var name, out var code, out var kind);
         if (errors.Count > 0) throw ApiException.Validation(errors);
-        await db.Tx(async (c, tx) =>
+        await Placing(who, [cur.Name, cur.Code, name, code], async (c, tx) =>
         {
             await CheckUnitRefs(c, tx, id, code, input.ManagerId, ct);
             await c.ExecuteAsync(tx.Cmd("""
@@ -124,13 +236,14 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (unit.ParentId is null) throw ApiException.BadRequest("ریشهٔ سازمان جابه‌جا نمی‌شود.");
         var parent = await Unit(input.ParentId, ct);
         if (parent.Path.Contains(id)) throw ApiException.BadRequest($"«{parent.Name}» زیرمجموعهٔ «{unit.Name}» است؛ واحد را نمی‌توان زیر زیرمجموعهٔ خودش برد.");
-        // the subtree's people (the actor among them when their unit is in it) gain what the new parents grant "with
-        // sub-units" and lose what the old ones did
+        // the subtree's people gain what the new parents grant "with sub-units" and lose what the old ones did (the
+        // actor's own unit, today's or the one the directory places them in, is measured with the placements); and the
+        // subtree's units, deeper or shallower now, may become or stop being the unit a department's name picks
         var oldParents = unit.Path.Where(u => u != id).ToHashSet();
         var newParents = parent.Path.ToHashSet();
-        var self = await access.ActorIn(who, "org_unit", id, ct);
-        await access.DemandGrantable(who, await access.CarriedToSubUnits(oldParents.Union(newParents).Except(oldParents.Intersect(newParents)), everywhere: self, ct), self, ct);
-        await db.Tx(async (c, tx) =>
+        await access.DemandGrantable(who, await access.GlobalCarriedToSubUnits(oldParents.Union(newParents).Except(oldParents.Intersect(newParents)), ct), ct);
+        var names = await db.Query<(string Name, string? Code)>("select name, code from iam.org_units where @id = any(path) and deleted_at is null", new { id }, ct);
+        await Placing(who, names.SelectMany(n => new[] { n.Name, n.Code }), async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.org_units set parent_id = @p, sort = coalesce(@s, sort), updated_at = now() where id = @id",
                 new { id, p = parent.Id, s = input.Sort }, ct));
@@ -156,7 +269,8 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (use.Holders > 0) reasons.Add($"{PersianText.ToPersianDigits(use.Holders.ToString())} سمت");
         if (use.Grants > 0) reasons.Add($"{PersianText.ToPersianDigits(use.Grants.ToString())} دسترسی");
         if (reasons.Count > 0) throw ApiException.Conflict($"این واحد هنوز {string.Join("، ", reasons)} دارد؛ ابتدا آن‌ها را منتقل یا حذف کنید.", "in_use");
-        await db.Tx(async (c, tx) =>
+        // a department of its name or code goes to the next unit that has it (or to the default unit)
+        await Placing(who, [unit.Name, unit.Code], async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("update iam.org_units set deleted_at = now(), code = null where id = @id", new { id }, ct));
             await audit.Log(who, "org.unit_deleted", "org_unit", id.ToString(), new { unit.Name, unit.Code }, tx: tx, ct: ct);

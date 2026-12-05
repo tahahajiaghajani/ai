@@ -20,6 +20,7 @@ const ACTIONS: Record<string, string> = {
   "permissions.granted": "دادن دسترسی", "permissions.revoked": "گرفتن دسترسی", "permissions.inheritance_broken": "قطع وراثت", "permissions.inheritance_restored": "بازگرداندن وراثت",
   "access_request.created": "درخواست دسترسی", "access_request.approved": "تأیید درخواست دسترسی", "access_request.rejected": "رد درخواست دسترسی",
   "access_review.created": "ساخت بازبینی", "access_review.completed": "پایان بازبینی", "delegation.created": "جانشینی", "delegation.revoked": "لغو جانشینی",
+  "delegation.refused": "جانشینی ردشده",
   "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "backup.completed": "پشتیبان‌گیری",
   "backup.failed": "خطای پشتیبان‌گیری", "audit.verified": "بررسی زنجیره", "audit.exported": "خروجی رویدادنگار", "audit.pruned": "بایگانی رویدادنگار",
   "sod.warning": "هشدار تفکیک وظایف", "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",

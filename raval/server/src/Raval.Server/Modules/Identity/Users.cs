@@ -80,6 +80,14 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         return errors.ToDictionary(x => x.Key, x => x.Value.ToArray());
     }
 
+    /// <summary>
+    /// The department the directory recorded for the person (<c>attributes.department</c>, written only by a directory
+    /// sign-in or sync): the directory places the account in an org unit by it, and the guards of the directory settings
+    /// and the org chart measure a directory administrator by it, so the user form and the import keep it as stored.
+    /// </summary>
+    public static string? Department(JsonObject? attributes) =>
+        attributes?["department"] is JsonValue v && v.TryGetValue<string>(out var d) ? d : null;
+
     /// <summary>Custom attributes plus the profile-mirrored ones.</summary>
     public static JsonObject MergeAttributes(JsonObject? custom, UserProfile p, string? department = null)
     {
@@ -317,8 +325,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
             if (!(who.User?.IsSystemAdmin ?? who.IsSystem)) throw ApiException.Forbidden("فقط مدیر سامانه می‌تواند این نقش را تغییر دهد.");
             if (who.User?.Id == id) throw ApiException.BadRequest("نقش مدیر سامانه را برای حساب خودتان نمی‌توانید تغییر دهید.");
         }
-        var department = cur.Attributes?["department"]?.GetValue<string>();
-        var attrs = MergeAttributes(input.Attributes ?? cur.Attributes, p, department);
+        var attrs = MergeAttributes(input.Attributes ?? cur.Attributes, p, Department(cur.Attributes));
         var changed = new List<string>();
         if (cur.Username != p.Username) changed.Add("username");
         if (cur.DisplayName != p.DisplayName) changed.Add("displayName");
@@ -366,7 +373,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         var errs = IdentityText.ValidateAttributes(attributes);
         if (errs.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["attributes"] = [.. errs] });
         var p = new UserProfile(cur.Username, cur.DisplayName, cur.Email, cur.Mobile, cur.NationalCode, cur.EmployeeNo, cur.Title);
-        var attrs = MergeAttributes(attributes, p, cur.Attributes?["department"]?.GetValue<string>());
+        var attrs = MergeAttributes(attributes, p, Department(cur.Attributes));
         await DemandProfileGrantable(who, id, p, cur.ManagerId, cur.OrgUnitId, attrs, ct);
         await db.Tx(async (c, tx) =>
         {

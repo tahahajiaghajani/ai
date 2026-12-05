@@ -437,7 +437,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     }
 
     /// <summary>The groups and every (non-deleted) group they are nested in.</summary>
-    private async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct) =>
+    public async Task<HashSet<Guid>> GroupsAndParents(Guid[] ids, CancellationToken ct = default) =>
         (await db.Query<Guid>("""
             with recursive up(id) as (
               select unnest(@ids::uuid[])
@@ -466,13 +466,21 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
                     a => a.PrincipalType == "role" && a.PrincipalId == principalId, ct));
             case "org_unit":
                 var path = await db.Scalar<Guid[]>("select path from iam.org_units where id = @principalId", new { principalId }, ct) ?? [principalId];
-                return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and (ra.principal_id = @principalId or ra.principal_id = any(@path))",
-                    new { principalId, path },
-                    a => a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == principalId || (a.IncludeDescendants && path.Contains(u))), ct));
+                return await CarriedByUnit(principalId, path, everywhere, ct);
             default:
                 throw new ArgumentOutOfRangeException(nameof(principalType), principalType, null);
         }
     }
+
+    /// <summary>
+    /// What an org unit brings to whoever is placed in it (<see cref="CarriedBy"/>) with the units above it given by
+    /// <paramref name="path"/> (ancestors from the root, the unit last): a unit as a change about to be committed leaves
+    /// it, moved under other parents or not yet created, for which the stored path does not tell.
+    /// </summary>
+    public async Task<List<Carried>> CarriedByUnit(Guid unitId, Guid[] path, bool everywhere, CancellationToken ct = default) =>
+        PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and (ra.principal_id = @unitId or ra.principal_id = any(@path))",
+            new { unitId, path },
+            a => a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == unitId || (a.IncludeDescendants && path.Contains(u))), ct));
 
     /// <summary>Global rights a group, business role or org unit brings or takes (<see cref="CarriedBy"/> on the system root).</summary>
     public async Task<Perm> GlobalCarriedBy(string principalType, Guid principalId, CancellationToken ct = default) =>

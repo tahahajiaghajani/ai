@@ -415,7 +415,8 @@ public static class KartableEndpoints
                 order by d.valid_from desc
                 """, new { me }, ct));
         });
-        g.MapPost("/delegations", async (DelegationRequest input, UserContext who, Db db, AuditService audit, CancellationToken ct) =>
+        g.MapPost("/delegations", async (DelegationRequest input, UserContext who, Db db, AuditService audit, Raval.Modules.Identity.DelegationService delegations,
+            CancellationToken ct) =>
         {
             var me = who.Require().Id;
             if (input.ToUserId == me) throw ApiException.BadRequest("جانشین نمی‌تواند خودتان باشید.");
@@ -431,6 +432,8 @@ public static class KartableEndpoints
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.delegations (id, from_user, to_user, scope, valid_from, valid_to, reason, created_by) values (@id, @me, @to, @scope, @from, @until, @reason, @me)
                     """, new { id, me, to = input.ToUserId, scope = new Jsonb(scope), from = input.ValidFrom.ToUniversalTime(), until = input.ValidTo.ToUniversalTime(), reason = input.Reason }, ct));
+                // not a link that passes work an administrator delegated on someone's behalf on to that administrator
+                await delegations.DemandNoChainToRecorder(who, tx, id, ct);
                 await audit.Write(who, "delegation.created", "delegation", id.ToString(), new { to = input.ToUserId, input.ValidFrom, input.ValidTo, input.Processes }, null, tx, ct);
             }, ct);
             return Results.Ok(new { id });

@@ -201,19 +201,29 @@ public static partial class IdentityText
         throw new InvalidOperationException("could not generate a password for the policy");
     }
 
-    /// <summary>ABAC attributes: keys like branch_code, values scalars or arrays of scalars.</summary>
+    /// <summary>The ABAC attributes one person may have.</summary>
+    public const int MaxAttributes = 100;
+
+    /// <summary>
+    /// ABAC attributes: keys like branch_code, values scalars or arrays of scalars. More than <see cref="MaxAttributes"/>
+    /// is one message (the keys are not looked at one by one), and past five problems one more says how many more there are.
+    /// </summary>
     public static List<string> ValidateAttributes(JsonObject? attrs)
     {
         var errors = new List<string>();
         if (attrs is null) return errors;
-        if (attrs.Count > 100) errors.Add("ویژگی‌ها بیش از ۱۰۰ مورد است.");
+        if (attrs.Count > MaxAttributes) return [$"ویژگی‌ها بیش از {PersianText.FormatNumber(MaxAttributes)} مورد است."];
+        var more = 0;
+        void Add(string message) { if (errors.Count < 5) errors.Add(message); else more++; }
         foreach (var (k, v) in attrs)
         {
-            if (!AttributeKeyPattern().IsMatch(k)) errors.Add($"نام ویژگی «{k}» باید با حرف لاتین شروع شود و فقط حرف، عدد و _ داشته باشد.");
-            if (v is JsonObject) errors.Add($"مقدار ویژگی «{k}» نمی‌تواند شیء باشد.");
-            if (v is JsonArray a && a.Any(x => x is JsonObject or JsonArray)) errors.Add($"فهرست ویژگی «{k}» فقط مقدار ساده می‌پذیرد.");
-            if (v is JsonValue sv && sv.ToJsonString().Length > 1000) errors.Add($"مقدار ویژگی «{k}» بیش از حد بلند است.");
+            var key = k.Length > 60 ? k[..60] + "…" : k;
+            if (!AttributeKeyPattern().IsMatch(k)) Add($"نام ویژگی «{key}» باید با حرف لاتین شروع شود و فقط حرف، عدد و _ داشته باشد.");
+            if (v is JsonObject) Add($"مقدار ویژگی «{key}» نمی‌تواند شیء باشد.");
+            if (v is JsonArray a && a.Any(x => x is JsonObject or JsonArray)) Add($"فهرست ویژگی «{key}» فقط مقدار ساده می‌پذیرد.");
+            if (v is JsonValue sv && sv.ToJsonString().Length > 1000) Add($"مقدار ویژگی «{key}» بیش از حد بلند است.");
         }
+        if (more > 0) errors.Add($"و {PersianText.FormatNumber(more)} مورد دیگر در ویژگی‌ها.");
         return errors;
     }
 }

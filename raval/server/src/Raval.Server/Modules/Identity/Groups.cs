@@ -8,6 +8,8 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
+using Raval.Core.Settings;
+using Raval.Modules.Identity.Directory;
 
 namespace Raval.Modules.Identity;
 
@@ -23,7 +25,7 @@ public sealed record OwnersInput(List<Guid>? UserIds);
 /// engine) and directory groups (kind ldap, kept by the directory sync and read-only here). Groups nest without
 /// cycles (a child's members are members of the parent). Owners manage the members of their local group.
 /// </summary>
-public sealed class GroupService(Db db, AccessService access, AuditService audit, PrincipalDirectory directory, SodService sod)
+public sealed class GroupService(Db db, AccessService access, AuditService audit, PrincipalDirectory directory, SodService sod, SettingsService settings)
 {
     private sealed class GroupRow
     {
@@ -48,18 +50,60 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         throw ApiException.Forbidden();
     }
 
-    /// <summary>Whether a dynamic group's new rule takes the acting person in or out.</summary>
+    /// <summary>
+    /// What the next sign-in or sync may change for an administrator whose own account comes from the directory (the
+    /// directory, not Raval, says which directory groups and department they have): the local groups the group
+    /// mappings fill, with every group those are nested in, and the unit their department lands in (as if departments
+    /// were matched: switching that on is not theirs to do) with its path. Null for anyone else.
+    /// </summary>
+    private sealed record Pending(HashSet<Guid> Groups, Guid? UnitId, Guid[] UnitPath);
+
+    private async Task<Pending?> PendingFor(UserContext who, CancellationToken ct)
+    {
+        if (who.User is not { IsSystemAdmin: false } me) return null;
+        var a = await db.One<(bool Ldap, string? Department, Guid? OrgUnitId)>(
+            "select source = 'ldap', attributes->>'department', org_unit_id from iam.users where id = @id and deleted_at is null", new { id = me.Id }, ct);
+        if (!a.Ldap) return null;
+        var s = await settings.Get<DirectorySettings>(ct);
+        var targets = s.GroupMappings.Where(m => !string.IsNullOrWhiteSpace(m.DirectoryGroup)).Select(m => m.GroupId).Distinct().ToArray();
+        var groups = targets.Length == 0 ? [] : await access.GroupsAndParents(targets, ct);
+        var unit = await DirectoryService.Placement(s, a.Department, d => db.Scalar<Guid?>(DirectoryService.UnitNamedSql, new { department = d }, ct), mapDepartments: true)
+                   ?? a.OrgUnitId;
+        var path = unit is { } u ? await db.Scalar<Guid[]>("select path from iam.org_units where id = @u", new { u }, ct) ?? [u] : [];
+        return new Pending(groups, unit, path);
+    }
+
+    /// <summary>
+    /// Whether a change of what the group carries concerns the acting administrator: they are in it today (directly,
+    /// nested or by a dynamic rule), or the directory may put them in it at their next sign-in (<see cref="PendingFor"/>).
+    /// </summary>
+    private async Task<bool> ConcernsActor(UserContext who, Guid groupId, CancellationToken ct) =>
+        await access.ActorIn(who, "group", groupId, ct) || (await PendingFor(who, ct))?.Groups.Contains(groupId) == true;
+
+    /// <summary>
+    /// Whether a dynamic group's new rule takes the acting person in or out: as they are today, or as the directory may
+    /// make them at their next sign-in (<see cref="PendingFor"/>: in the groups mappings fill, in the unit their
+    /// department lands in).
+    /// </summary>
     private async Task<bool> RuleFlipsForActor(UserContext who, JsonNode? before, JsonNode? after, CancellationToken ct)
     {
         if (who.User is not { } me) return false;
-        var ctx = (await access.Principals(me.Id, ct)).Context(who.Ip);
+        var p = await access.Principals(me.Id, ct);
         static bool Eval(JsonNode? rule, ConditionContext c)
         {
             if (rule is null) return false;
             try { return ConditionEvaluator.Evaluate(rule, _ => null, c); }
             catch { return false; } // a broken rule matches nobody (as the access engine reads it)
         }
-        return Eval(before, ctx) != Eval(after, ctx);
+        bool Flips(ConditionContext c) => Eval(before, c) != Eval(after, c);
+        if (Flips(p.Context(who.Ip))) return true;
+        if (await PendingFor(who, ct) is not { } next) return false;
+        return Flips(new PrincipalSet
+        {
+            UserId = p.UserId, Username = p.Username, Title = p.Title, EmployeeNo = p.EmployeeNo, ManagerId = p.ManagerId, Active = p.Active,
+            IsSystemAdmin = p.IsSystemAdmin, OrgUnitId = next.UnitId, OrgUnitPath = next.UnitPath, Groups = [.. p.Groups, .. next.Groups],
+            Roles = p.Roles, Attributes = p.Attributes, UnitPaths = p.UnitPaths,
+        }.Context(who.Ip));
     }
 
     public static List<string> ValidateRule(JsonNode? rule)
@@ -223,7 +267,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         var name = PersianText.Clean(input.Name);
         await CheckName(name, id, ct);
         // a new rule changes who is in the group, and so who holds what the group carries (the actor too, when the
-        // rule answers differently for them)
+        // rule answers differently for them, today or after their next directory sign-in)
         if (g.Kind == "dynamic" && !JsonNode.DeepEquals(g.Rule, input.Rule))
             await access.DemandGrantable(who, "group", id, ct, self: await RuleFlipsForActor(who, g.Rule, input.Rule, ct));
         await db.Tx(async (c, tx) =>
@@ -262,7 +306,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     public async Task Delete(UserContext who, Guid id, CancellationToken ct)
     {
         var g = await Load(id, ct);
-        await access.DemandGrantable(who, "group", id, ct, self: await access.ActorIn(who, "group", id, ct));
+        await access.DemandGrantable(who, "group", id, ct, self: await ConcernsActor(who, id, ct));
         await db.Tx(async (c, tx) =>
         {
             var grants = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where principal_type = 'group' and principal_id = @id", new { id }, ct));
@@ -341,8 +385,9 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (parentId == childId) throw ApiException.BadRequest("گروه نمی‌تواند عضو خودش باشد.");
         if (parent.Kind != "local") throw ApiException.Conflict("فقط گروه محلی گروه زیرمجموعه می‌پذیرد.", "read_only");
         if (child.Kind == "dynamic") throw ApiException.BadRequest("گروه پویا عضو گروه دیگر نمی‌شود؛ قاعدهٔ آن را در گروه پویای والد بنویسید.");
-        // every member of the child becomes a member of the parent and of the groups above it
-        await access.DemandGrantable(who, "group", parentId, ct, self: await access.ActorIn(who, "group", childId, ct));
+        // every member of the child becomes a member of the parent and of the groups above it (the actor too when
+        // they are, or the directory may make them, one of the child's people)
+        await access.DemandGrantable(who, "group", parentId, ct, self: await ConcernsActor(who, childId, ct));
         await db.Tx(async (c, tx) =>
         {
             // cycle: the parent must not already be inside the child's subtree
@@ -363,7 +408,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
     {
         var parent = await Load(parentId, ct);
         if (parent.Kind == "ldap") throw ApiException.Conflict("ساختار گروه‌های Active Directory از دامنه همگام می‌شود.", "read_only");
-        await access.DemandGrantable(who, "group", parentId, ct, self: await access.ActorIn(who, "group", childId, ct));
+        await access.DemandGrantable(who, "group", parentId, ct, self: await ConcernsActor(who, childId, ct));
         await db.Tx(async (c, tx) =>
         {
             var n = await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = @parentId and child_id = @childId", new { parentId, childId }, ct));
