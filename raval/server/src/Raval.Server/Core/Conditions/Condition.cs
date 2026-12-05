@@ -20,19 +20,23 @@ namespace Raval.Core.Conditions;
 /// isMe inMyGroups inMyUnit inMyUnitTree withinLastDays olderThanDays.
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
-/// Arrays (tags, multi-selects, a grid's rows): contains/ncontains ask what they hold — a row (an object, or its JSON text: a
-/// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none). An array is
-/// no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty one
-/// equals a blank value. A text that is the JSON of an array (a process variable SQL reads as text) holds rows as the array
-/// does and, when the array is not empty, is no single value either. Several values given as the value (an array literal
+/// Arrays (tags, multi-selects, a grid's rows, a variable holding a list) hold values: eq, in and contains ask whether one
+/// is held, ne, nin and ncontains whether none is («هیچ‌کدام از [محرمانه]» on tags leaves the records tagged so out) — a row
+/// (an object, or its JSON text: a grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot
+/// hold is held by none), other values as eq compares them without dates; an empty array is a blank value. An array orders
+/// against nothing and is no date and no text (startsWith, endsWith never hold for it). An object is a row: it equals the
+/// same row, holds nothing, orders against nothing. A text that is the JSON of an array holds rows as the array does and,
+/// when the array is not empty, is no single value: it equals nothing. Several values given as the value (an array literal
 /// or ref, or such a text) are no end of a range either: nothing orders against them.
-/// Dates: a value stored as an ISO date or instant (2025-09-23, 2025-09-23T08:00:00Z) compares with a date literal — ISO,
-/// or Jalali as people type it (1404/07/01, ۱۴۰۴/۰۷/۰۱, 1404/07/01 08:30) — as instants, a Jalali day being its Tehran day
-/// from midnight to midnight ("&lt;= 1404/07/01" holds all through that day); a Date-kind column the same way in SQL.
-/// Numbers: a JSON number (a literal, or a ref's value) equals text holding that number ("0123" is 123), other text as text;
-/// an array holding such text holds the number (contains).
-/// Both are rules for one value: an array, or the JSON text of a non-empty one, equals and orders against no date and no
-/// number either, and the rows an array holds compare as JSON values (a date in a row is the text it is).
+/// Dates: a value stored as an ISO date or instant (2025-09-23, 2025-09-23T08:00:00Z; <see cref="ConditionEvaluator.StoredDate"/>)
+/// compares with a date literal — ISO, or Jalali as people type it (1404/07/01, ۱۴۰۴/۰۷/۰۱, 1404/07/01 08:30) — as instants,
+/// a Jalali day being its Tehran day from midnight to midnight ("&lt;= 1404/07/01" holds all through that day), and with
+/// nothing else (2025/10/02, 10/2/2025, 1404/12/30 are no date: a stored date neither equals nor orders against them), as a
+/// date column in SQL. withinLastDays and olderThanDays ask it of stored dates only.
+/// Numbers: exact (<see cref="ConditionEvaluator.Number"/>, PostgreSQL's numeric). A JSON number (a literal, a ref's value,
+/// a variable) equals a number or text holding that number ("0123" is 123) and nothing else, and orders against numbers only;
+/// text holding a number orders against a number as a number, other text as text.
+/// Yes/no values compare as their text, true or false.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -159,29 +163,23 @@ public static class ConditionEvaluator
                 return unit == mine.ToString()
                     || (Guid.TryParse(unit, out var g) && g.ToString() == unit && ctx.UnitPaths is { } paths && paths.TryGetValue(g, out var up) && up.Contains(mine));
             }
-            // an array (tags, a multi-select, a grid's rows) is no date, no single value and no end of a range
-            case "withinLastDays":
-                return left is not JsonArray && AsDate(left) is { } d1 && Num(right) is { } n1 && d1 >= ctx.NowUtc.AddDays(-(double)n1);
-            case "olderThanDays":
-                return left is not JsonArray && AsDate(left) is { } d2 && Num(right) is { } n2 && d2 < ctx.NowUtc.AddDays(-(double)n2);
+            // the row's value as date fields store it (StoredDate) — other text, numbers and arrays are no date — against a
+            // number of days (no number: nothing)
+            case "withinLastDays": return StoredDate(left) is { } d1 && Since(right, ctx) is { } s1 && d1 >= s1;
+            case "olderThanDays": return StoredDate(left) is { } d2 && Since(right, ctx) is { } s2 && d2 < s2;
             case "in": return right is JsonArray ra && ra.Any(x => Equal(left, x));
             case "nin": return right is not JsonArray rn || !rn.Any(x => Equal(left, x));
             case "between":
                 return right is JsonArray { Count: 2 } b && Orderable(left, b[0]) && Orderable(left, b[1]) && Compare(left, b[0]) >= 0 && Compare(left, b[1]) <= 0;
-            case "contains":
-                if (left is JsonArray la) return Holds(la, right);
-                if (ArrayInText(left, right) is { } lt) return Holds(lt, right);
-                return Norm(left).Contains(Norm(right), StringComparison.Ordinal);
-            case "ncontains":
-                if (left is JsonArray la2) return !Holds(la2, right);
-                if (ArrayInText(left, right) is { } lt2) return !Holds(lt2, right);
-                return !Norm(left).Contains(Norm(right), StringComparison.Ordinal);
-            case "startsWith": return Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
-            case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
+            case "contains": return Contains(left, right);
+            case "ncontains": return !Contains(left, right);
+            // an array or an object is no text: it starts and ends with nothing (SQL has no text of it that memory has)
+            case "startsWith": return left is not (JsonArray or JsonObject) && Norm(left).StartsWith(Norm(right), StringComparison.Ordinal);
+            case "endsWith": return left is not (JsonArray or JsonObject) && Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
             case "eq": return Equal(left, right);
             case "ne": return !Equal(left, right);
-            // ordering needs one value on each side: a missing or empty value, or several (an array, or the JSON text of
-            // one) — the row's or the literal's — is neither smaller nor larger (as in SQL and the browser)
+            // ordering needs one value on each side (Orderable): a missing or empty value, several values, an object, a stored
+            // date against what is no date, a number against what is no number is neither smaller nor larger
             case "gt": return Orderable(left, right) && Compare(left, right) > 0;
             case "gte": return Orderable(left, right) && Compare(left, right) >= 0;
             case "lt": return Orderable(left, right) && Compare(left, right) < 0;
@@ -190,6 +188,8 @@ public static class ConditionEvaluator
         }
     }
 
+    /// <summary>A missing value, JSON null, an empty array or object, or text of white space only (.NET's white space:
+    /// ConditionSql's <c>NonBlank</c> and web/src/lib/conditions.ts list the same characters).</summary>
     public static bool IsBlank(JsonNode? n) => n switch
     {
         null => true,
@@ -212,6 +212,8 @@ public static class ConditionEvaluator
 
     private static string Norm(JsonNode? n) => PersianText.Normalize(Str(n));
 
+    /// <summary>A value as a decimal, leniently (callers outside the condition language: counts, formats, decision
+    /// tables). Conditions read numbers with <see cref="Number"/>, exactly and by one grammar with SQL and the browser.</summary>
     public static decimal? Num(JsonNode? n)
     {
         if (n is not JsonValue v) return null;
@@ -227,24 +229,28 @@ public static class ConditionEvaluator
         }
     }
 
-    /// <summary>
-    /// A value as an instant (UTC): ISO and other Gregorian dates as .NET reads them (a date alone is UTC midnight), and a
-    /// text whose year is 1200–1600 as a Jalali date in Tehran time (1404/07/01, 1404-07-01, ۱۴۰۴/۰۷/۰۱ and 1404/07/01 08:30
-    /// alike, as RQL and the forms read them) — never as that year of the Gregorian calendar.
-    /// </summary>
-    public static DateTime? AsDate(JsonNode? n)
-    {
-        var s = Str(n);
-        if (string.IsNullOrEmpty(s)) return null;
-        var latin = PersianText.ToLatinDigits(s).Trim();
-        if (JalaliYear(latin)) return JalaliDate(latin)?.Start ?? (Jalali.TryParse(latin, out var j) ? j : null);
-        return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
-    }
+    private static readonly Regex NumberText = new(@"^[ \t\n\v\f\r]*([-+]?)([0-9]*)(?:\.([0-9]*))?[ \t\n\v\f\r]*\z", RegexOptions.CultureInvariant);
 
-    /// <summary>Whether a text (Latin digits) starts with a year of the Jalali calendar's range, 1200–1600.</summary>
-    private static bool JalaliYear(string latin) =>
-        latin.Length >= 4 && char.IsAsciiDigit(latin[0]) && char.IsAsciiDigit(latin[1]) && char.IsAsciiDigit(latin[2]) && char.IsAsciiDigit(latin[3])
-        && string.CompareOrdinal(latin, 0, "1200", 0, 4) >= 0 && string.CompareOrdinal(latin, 0, "1600", 0, 4) <= 0;
+    /// <summary>
+    /// A value as a number of the condition language, exactly (<see cref="ExactNumber"/>, as PostgreSQL's numeric holds it —
+    /// no decimal's 28 digits): a JSON number, or text of one as people write it — Persian or Arabic digits, «٬» or ","
+    /// between thousands, «٫» or "." before decimals, one leading sign, white space around it; no exponent and no other
+    /// form ("1e3", "5-" are text). SQL reads text the same way (core.cond_number), web/src/lib/conditions.ts too (num).
+    /// Null for anything else, and for a number numeric cannot hold.
+    /// </summary>
+    internal static ExactNumber? Number(JsonNode? n)
+    {
+        if (n is not JsonValue v) return null;
+        switch (v.GetValueKind())
+        {
+            case JsonValueKind.Number: return ExactNumber.Parse(v.ToJsonString());
+            case JsonValueKind.String:
+                var m = NumberText.Match(PersianText.ToLatinDigits(v.GetValue<string>()).Replace(",", "").Replace("٬", "").Replace('٫', '.'));
+                if (!m.Success || m.Groups[2].Length + m.Groups[3].Length == 0) return null;
+                return ExactNumber.Parse((m.Groups[1].Value == "-" ? "-" : "") + m.Groups[2].Value + (m.Groups[3].Success ? "." + m.Groups[3].Value : ""));
+            default: return null;
+        }
+    }
 
     private static readonly Regex JalaliPattern =
         new("^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})(?:[ T]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?)?$", RegexOptions.CultureInvariant);
@@ -276,55 +282,77 @@ public static class ConditionEvaluator
 
     /// <summary>
     /// Equality as <see cref="ConditionSql"/> and web/src/lib/conditions.ts see it: a missing or blank value equals only
-    /// another one (SQL turns eq/ne with a blank side into empty/notEmpty); a number equals a number or text of that number;
-    /// two texts are equal as normalised text, as a text column compares (09121234567 is not 9121234567, 1,500 not 1500).
+    /// another one (SQL turns eq/ne with a blank side into empty/notEmpty); a JSON number equals a number or text of that
+    /// number (<see cref="Number"/>) and nothing else; two texts are equal as normalised text, as a text column compares
+    /// (09121234567 is not 9121234567, 1,500 not 1500).
     /// </summary>
     private static bool EqualsLoose(JsonNode? a, JsonNode? b)
     {
         if (IsBlank(a) || IsBlank(b)) return IsBlank(a) && IsBlank(b);
-        if ((IsNumber(a) || IsNumber(b)) && Num(a) is { } x && Num(b) is { } y && a is JsonValue && b is JsonValue && !IsBoolean(a!) && !IsBoolean(b!))
-            return x == y;
+        if (IsNumber(a) || IsNumber(b))
+            return a is JsonValue && b is JsonValue && !IsBoolean(a!) && !IsBoolean(b!) && Number(a) is { } x && Number(b) is { } y && x == y;
         return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
     }
 
     /// <summary>
     /// Equality of eq, ne, in and nin — the one rule, which ConditionSql's own Equal compiles value by value and
-    /// web/src/lib/conditions.ts's equal follows: a stored date equals a date literal on its instant or within its Jalali day
-    /// (<see cref="DateOrder"/>), anything else as <see cref="EqualsLoose"/> has it (a number equals text holding it). An
-    /// array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text that is the JSON of a
-    /// non-empty array (<see cref="Several"/>): it equals none — no date and no number either — and an empty array only a
-    /// blank value (contains asks what it holds). ConditionSql compiles these to constants for array columns (text[] = text
-    /// would fail) and leaves such texts out of text comparisons.
+    /// web/src/lib/conditions.ts's equal follows. A blank value equals a blank one only. An array (tags, a multi-select, a
+    /// grid's rows) equals a value it holds (<see cref="Holds"/>): «یکی از [محرمانه]» on a multi-select holds for the records
+    /// tagged so, «هیچ‌کدام از» for the others. An object equals the same row (<see cref="SameJson"/>), nothing else. A text
+    /// that is the JSON of a non-empty array (<see cref="Several"/>) is no single value: it equals none. A stored date
+    /// (<see cref="StoredDate"/>) equals a date literal on its instant or within its Jalali day and nothing else, as a date
+    /// column in SQL; anything else as <see cref="EqualsLoose"/> has it.
     /// </summary>
-    private static bool Equal(JsonNode? left, JsonNode? right) =>
-        !Several(left) && (DateOrder(left, right) is { } c ? c == 0 : EqualsLoose(left, right));
+    private static bool Equal(JsonNode? left, JsonNode? right)
+    {
+        if (IsBlank(right)) return IsBlank(left);
+        if (left is JsonArray a) return Holds(a, right);
+        if (left is JsonObject) return Row(left) is { } l && Row(right) is { } r && Storable(l) && Storable(r) && SameJson(l, r);
+        if (Several(left)) return false;
+        if (StoredDate(left) is { } t) return DateLiteral(right) is { } d && d.Order(t) == 0;
+        return EqualsLoose(left, right);
+    }
 
-    /// <summary>Ordering (gt, gte, lt, lte, and each end of between) needs one value on each side: a missing or blank value,
-    /// or several (<see cref="Several"/>) — the row's, or the literal's or ref's — is neither smaller nor larger, before any
-    /// rule for numbers or dates (<see cref="Compare"/>). SQL could not order a typed column against an array at all.</summary>
-    private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && !Several(left) && !Several(right);
+    /// <summary>Ordering (gt, gte, lt, lte, and each end of between) needs one value on each side: neither may be missing or
+    /// blank, several values (<see cref="Several"/>: the row's, or the literal's or ref's) or an object; a stored date orders
+    /// against a date literal only and a JSON number against a number only, as a date or number column in SQL. Then
+    /// <see cref="Compare"/>.</summary>
+    private static bool Orderable(JsonNode? left, JsonNode? right) =>
+        !IsBlank(left) && !IsBlank(right) && !Several(left) && !Several(right) && left is not JsonObject
+        && (StoredDate(left) is null || DateLiteral(right) is not null)
+        && (!IsNumber(left) || Number(right) is not null);
 
-    /// <summary>Several values: a non-empty array, or a text that is the JSON of one (<see cref="ArrayText"/>). A process's
-    /// variable holding an array reaches memory as the array (ProcessEngine.InstanceField) and SQL as its JSON text
-    /// (ProcessQueries.InstanceColumn); both are several values. ConditionSql asks it of literals.</summary>
+    /// <summary>Several values: a non-empty array, or a text that is the JSON of one (<see cref="ArrayText"/>). ConditionSql
+    /// asks it of literals.</summary>
     internal static bool Several(JsonNode? n) => n is JsonArray { Count: > 0 } || ArrayText(n) is { Count: > 0 };
+
+    /// <summary>What contains asks: whether an array holds the value (<see cref="Holds"/>), a text that is the JSON of an
+    /// array a row (<see cref="ArrayInText"/>), other text the value's text; an object holds nothing.</summary>
+    private static bool Contains(JsonNode? left, JsonNode? right) => left switch
+    {
+        JsonArray a => Holds(a, right),
+        JsonObject => false,
+        _ => ArrayInText(left, right) is { } t ? Holds(t, right) : Norm(left).Contains(Norm(right), StringComparison.Ordinal),
+    };
 
     /// <summary>
     /// Whether an array holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element is the
     /// same JSON value (<see cref="SameJson"/>): a grid's rows, which SQL reads as jsonb text ({"price": 1}) and automation's
     /// runs as compact JSON ({"price":1}), match whatever the order of their cells, the spacing or the form of their numbers
     /// (ConditionSql compares them as jsonb). A row jsonb cannot hold (<see cref="Storable"/>) is held by none and an element
-    /// jsonb cannot hold holds none, as SQL can read neither. Other values are held as <see cref="EqualsLoose"/> has it.
+    /// jsonb cannot hold holds none, as SQL can read neither. Other values are held by an element equal to them as
+    /// <see cref="EqualsLoose"/> has it (a date in an array is the text it is); an element that is itself an array or an
+    /// object holds no such value.
     /// </summary>
     private static bool Holds(JsonArray elements, JsonNode? value) =>
         Row(value) is { } row
             ? Storable(row) && elements.Any(x => Row(x) is { } r && Storable(r) && SameJson(r, row))
-            : elements.Any(x => EqualsLoose(x, value));
+            : elements.Any(x => x is not (JsonArray or JsonObject) && EqualsLoose(x, value));
 
     /// <summary>
     /// The elements of a text that is the JSON of an array, as ConditionSql reads such a text (normalised, then as jsonb): a
-    /// process's variables reach SQL as their JSON text (ProcessQueries.InstanceColumn) and memory as JSON
-    /// (ProcessEngine.InstanceField). Null for any other value, and for JSON jsonb cannot hold, which SQL reads as text.
+    /// text field or a process variable holding such a text. Null for any other value, and for JSON jsonb cannot hold, which
+    /// SQL reads as text.
     /// </summary>
     private static JsonArray? ArrayText(JsonNode? text)
     {
@@ -420,12 +448,12 @@ public static class ConditionEvaluator
     };
 
     /// <summary>
-    /// A JSON number as PostgreSQL's numeric holds it, which is how jsonb compares numbers: exactly, by its sign, its
+    /// A number as PostgreSQL's numeric holds it, which is how SQL and jsonb compare numbers: exactly, by its sign, its
     /// significant digits and the place of the first one (1.0 is 1 and -0 is 0; 1e400 is not 2e400, nor is a 32-digit
     /// reference the one after it). <see cref="Parse"/> gives null for a number numeric cannot hold: more than 131072
     /// digits before the point, more than 16383 after it as written, or an exponent beyond ±1073741823 (numeric_in).
     /// </summary>
-    private readonly record struct ExactNumber(bool Negative, string Digits, long Place)
+    internal readonly record struct ExactNumber(bool Negative, string Digits, long Place) : IComparable<ExactNumber>
     {
         public static ExactNumber? Parse(string s)
         {
@@ -464,36 +492,88 @@ public static class ConditionEvaluator
             var place = whole.Length - 1 - first + exponent;
             return place >= 131072 ? null : new ExactNumber(negative, digits[first..].TrimEnd('0'), place);
         }
+
+        private int Sign => Digits.Length == 0 ? 0 : Negative ? -1 : 1;
+
+        public int CompareTo(ExactNumber other)
+        {
+            if (Sign != other.Sign) return Sign.CompareTo(other.Sign);
+            if (Sign == 0) return 0;
+            if (Place != other.Place) return Place > other.Place ? Sign : -Sign;
+            var width = Math.Max(Digits.Length, other.Digits.Length);
+            return Math.Sign(string.CompareOrdinal(Digits.PadRight(width, '0'), other.Digits.PadRight(width, '0'))) * Sign;
+        }
+
+        /// <summary>numeric's text of the number (0.15E4 is 1500), exactly, for an SQL parameter.</summary>
+        public string ToSql() => Digits.Length == 0 ? "0" : $"{(Negative ? "-" : "")}0.{Digits}E{Place + 1}";
+
+        public double ToDouble() => double.Parse(ToSql(), NumberStyles.Float, CultureInfo.InvariantCulture);
     }
 
-    private static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
+    internal static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
 
     private static bool IsNumber(JsonNode? n) => n is JsonValue v && v.GetValueKind() == JsonValueKind.Number;
 
-    private static readonly Regex IsoDay = new("^[0-9]{4}-[0-9]{2}-[0-9]{2}", RegexOptions.CultureInvariant);
+    private static readonly Regex StoredPattern = new(
+        @"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(Z|[-+][0-9]{2}(?::?[0-9]{2})?)?)?\z",
+        RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// A value as date fields store it — written as an ISO date or instant (2025-10-07, 2025-10-07T10:00:00Z) of the
-    /// Gregorian calendar, not with a Jalali year (1200–1600) — as its instant (a date alone is UTC midnight); null for other
-    /// values, an array or the JSON text of one among them. <see cref="ConditionSql"/> recognises text holding one the same
-    /// way (<c>isStored</c>), web/src/lib/conditions.ts too.
+    /// A value as date fields store it — an ISO date (UTC midnight) or instant of the Gregorian calendar: 2025-10-07,
+    /// 2025-10-07T10:00, 2025-10-07 10:00:00.1234567Z, …+03:30, …+0330, …+03 — as its instant: a real day of its month,
+    /// hours 00–23, minutes and seconds 00–59, an offset up to 14:59, a time without one in UTC, fractions of a second cut to
+    /// microseconds (as PostgreSQL keeps them). A year of 1200–1600 is the Jalali calendar's, never a stored date. Null for
+    /// anything else — other text (2025/10/07, 10/7/2025, "Oct 7, 2025"), a number, an array. ConditionSql reads text the same
+    /// way (core.cond_date), web/src/lib/conditions.ts too (storedDate).
     /// </summary>
-    public static DateTime? StoredDate(JsonNode? n)
+    public static DateTime? StoredDate(JsonNode? n) =>
+        n is JsonValue v && v.GetValueKind() == JsonValueKind.String ? StoredDate(v.GetValue<string>()) : null;
+
+    private static DateTime? StoredDate(string s)
     {
-        if (n is not JsonValue v || v.GetValueKind() != JsonValueKind.String) return null;
-        var s = v.GetValue<string>();
-        if (!IsoDay.IsMatch(s) || JalaliYear(s)) return null;
-        return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
+        var m = StoredPattern.Match(s);
+        if (!m.Success) return null;
+        int Part(int g) => int.Parse(m.Groups[g].ValueSpan, CultureInfo.InvariantCulture);
+        int y = Part(1), mo = Part(2), d = Part(3);
+        if (y == 0 || y is >= 1200 and <= 1600 || mo is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo)) return null;
+        int hh = 0, mi = 0, ss = 0, us = 0, offset = 0;
+        if (m.Groups[4].Success)
+        {
+            hh = Part(4); mi = Part(5); ss = m.Groups[6].Success ? Part(6) : 0;
+            if (hh > 23 || mi > 59 || ss > 59) return null;
+            if (m.Groups[7].Success) us = int.Parse(m.Groups[7].Value.PadRight(6, '0')[..6], CultureInfo.InvariantCulture);
+            if (m.Groups[8].Success && m.Groups[8].Value != "Z")
+            {
+                var z = m.Groups[8].Value;
+                int oh = int.Parse(z.AsSpan(1, 2), CultureInfo.InvariantCulture), om = z.Length > 3 ? int.Parse(z.Replace(":", "").AsSpan(3), CultureInfo.InvariantCulture) : 0;
+                if (oh > 14 || om > 59) return null;
+                offset = (z[0] == '-' ? -1 : 1) * (oh * 60 + om);
+            }
+        }
+        var local = new DateTime(y, mo, d, hh, mi, ss, DateTimeKind.Utc).AddTicks(us * 10L);
+        var ticks = local.Ticks - offset * TimeSpan.TicksPerMinute;
+        return ticks is < 0 || ticks > DateTime.MaxValue.Ticks ? null : new DateTime(ticks, DateTimeKind.Utc);
     }
 
     /// <summary>A literal (or a ref's value) as a date: a Jalali day or time (<see cref="JalaliDate"/>), or an ISO date or
-    /// instant (<see cref="StoredDate"/>; a date alone is its UTC midnight, as date fields read it); null when it is no date.</summary>
+    /// instant as <see cref="StoredDate"/> reads it (a date alone is its UTC midnight, as date fields read it), its digits
+    /// Persian or Latin; null when it is no date.</summary>
     public static ConditionDate? DateLiteral(JsonNode? n)
     {
         if (n is not JsonValue v || v.GetValueKind() != JsonValueKind.String) return null;
-        if (JalaliDate(v.GetValue<string>()) is { } j) return j;
-        return StoredDate(n) is { } t ? new ConditionDate(t, null) : null;
+        var s = v.GetValue<string>();
+        if (JalaliDate(s) is { } j) return j;
+        return StoredDate(PersianText.ToLatinDigits(s).Trim()) is { } t ? new ConditionDate(t, null) : null;
     }
+
+    private static readonly Regex StoredNormalized = new(
+        @"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[t ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:z|[-+][0-9]{2}(?::?[0-9]{2})?)?)?\z", RegexOptions.CultureInvariant);
+
+    /// <summary>Whether a literal that is no date could still be equal as text, once normalised, to a stored date (a
+    /// lower-case "t" or "z", a ZWNJ for the space): a stored date equals no such literal, so ConditionSql cannot compare
+    /// it with a text column plainly.</summary>
+    internal static bool MayEqualAStoredDate(JsonNode? v) =>
+        v is JsonValue jv && jv.GetValueKind() == JsonValueKind.String && StoredNormalized.IsMatch(Norm(v));
 
     /// <summary>
     /// A stored date (the row's value) against a date literal, as instants: before (-1), within the literal's Jalali day or on
@@ -504,17 +584,38 @@ public static class ConditionEvaluator
         StoredDate(value) is { } t && DateLiteral(literal) is { } d ? d.Order(t) : null;
 
     /// <summary>Ordering of the row's value against a literal, once <see cref="Orderable"/>: numbers (or text of numbers) as
-    /// numbers, a stored date against a date literal as instants (<see cref="DateOrder"/>), other text by code points — as a
-    /// text column orders in SQL and as web/src/lib/conditions.ts does (1404/7/5 or 10/2/2025 in a text field are text).</summary>
+    /// numbers, exactly, a stored date against a date literal as instants (<see cref="DateOrder"/>), other text by code points
+    /// — as a text column orders in SQL and as web/src/lib/conditions.ts does (1404/7/5 in a text field is text).</summary>
     private static int Compare(JsonNode? a, JsonNode? b)
     {
-        if (Num(a) is { } x && Num(b) is { } y) return x.CompareTo(y);
+        if (Number(a) is { } x && Number(b) is { } y) return x.CompareTo(y);
         if (DateOrder(a, b) is { } c) return c;
         return string.CompareOrdinal(Norm(a), Norm(b));
     }
+
+    /// <summary>The instant a number of days (withinLastDays, olderThanDays) reaches back to from now; null when the value
+    /// is no number (<see cref="Number"/>). Beyond the calendar it is its first or last instant: every date, or none.</summary>
+    public static DateTime? Since(JsonNode? days, ConditionContext ctx)
+    {
+        if (Number(days) is not { } n) return null;
+        var d = n.ToDouble();
+        if (d >= (ctx.NowUtc - DateTime.MinValue).TotalDays - 1) return DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+        if (-d >= (DateTime.MaxValue - ctx.NowUtc).TotalDays - 1) return DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+        return ctx.NowUtc.AddDays(-d);
+    }
+
+    /// <summary>A literal as a unit's, a person's or an item's id, as a uuid column compares it: the text of one in its
+    /// usual form (36 characters with hyphens, either case) and nothing else — the evaluator compares such ids as text.</summary>
+    internal static Guid? Uuid(JsonNode? v)
+    {
+        if (v is not JsonValue jv || jv.GetValueKind() != JsonValueKind.String) return null;
+        var s = Norm(v);
+        return Guid.TryParseExact(s, "D", out var g) && g.ToString("D") == s ? g : null;
+    }
 }
 
-/// <summary>Kinds of a field as SQL sees it (decides casts and comparisons).</summary>
+/// <summary>Kinds of a field as SQL sees it (decides casts and comparisons). Json is a jsonb value (a process's
+/// variable): each JSON type compares as the evaluator reads that value.</summary>
 public enum FieldKind { Text, Number, Date, Bool, Uuid, TextArray, UuidArray, Json }
 
 /// <summary>
@@ -525,6 +626,11 @@ public enum FieldKind { Text, Number, Date, Bool, Uuid, TextArray, UuidArray, Js
 /// </summary>
 public sealed class ConditionSql
 {
+    /// <summary>A regular expression a text that is not blank matches: a character other than white space — the evaluator's
+    /// IsBlank (.NET's white space; web/src/lib/conditions.ts lists the same). PostgreSQL's [:space:] depends on the locale
+    /// (it missed a no-break space).</summary>
+    private const string NonBlank = @"'[^\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]'";
+
     private readonly Func<string, (string Sql, FieldKind Kind)?> _resolve;
     private readonly ConditionContext _ctx;
     private readonly DynamicParameters _args;
@@ -557,22 +663,45 @@ public sealed class ConditionSql
         }
         if (_resolve(name) is not { } f) return "false";
         var (col, kind) = f;
-        string P(object? v) { var p = $"{_prefix}{_n++}"; _args.Add(p, v); return "@" + p; }
+        // a yes/no column compares as its text, "true" or "false", as the evaluator reads JSON true and false (Str): «بله»
+        // or 1 is not true there either, and lists of values compile as for text
+        if (kind == FieldKind.Bool) (col, kind) = ($"({col})::text", FieldKind.Text);
+        return kind == FieldKind.Json ? JsonLeaf(op, right, col) : Leaf(op, right, col, kind);
+    }
+
+    private string P(object? v) { var p = $"{_prefix}{_n++}"; _args.Add(p, v); return "@" + p; }
+
+    /// <summary>An exact number as a parameter: numeric's own text, so no digit is lost whatever its size.</summary>
+    private string Num(ConditionEvaluator.ExactNumber n) => P(n.ToSql()) + "::numeric";
+
+    private static bool IsJsonNumber(JsonNode? v) => v is JsonValue jv && jv.GetValueKind() == JsonValueKind.Number;
+
+    /// <summary>Whether a row (ConditionEvaluator.Row) is among <paramref name="rows"/> (a query of jsonb rows); a row jsonb
+    /// cannot hold (ConditionEvaluator.Storable) is among none.</summary>
+    private string Held(JsonObject row, string rows) =>
+        ConditionEvaluator.Storable(row) ? $"{P(row.ToJsonString())}::jsonb = any({rows})" : "false";
+
+    /// <summary>One leaf on a column of the given kind (a yes/no column already read as text).</summary>
+    private string Leaf(string op, JsonNode? right, string col, FieldKind kind)
+    {
         string Typed(JsonNode? v) => kind switch
         {
-            FieldKind.Number => P(ConditionEvaluator.Num(v)) + "::numeric",
-            FieldKind.Date => P(ConditionEvaluator.AsDate(v)) + "::timestamptz",
-            FieldKind.Bool => P(ConditionEvaluator.Str(v) == "true") + "::boolean",
-            FieldKind.Uuid => P(Guid.TryParse(ConditionEvaluator.Str(v), out var g) ? g : null) + "::uuid",
+            FieldKind.Number => ConditionEvaluator.Number(v) is { } n ? Num(n) : "null::numeric",
+            FieldKind.Uuid => P(ConditionEvaluator.Uuid(v)) + "::uuid",
             _ => "core.fa_normalize(" + P(ConditionEvaluator.Str(v)) + ")",
         };
         var lhs = kind is FieldKind.Text ? $"core.fa_normalize({col})" : col;
-        // an array column (tags, a multi-select, a grid's rows) holds values but is no single value: it equals none (only a
-        // blank one while empty), orders against none and is no date, as ConditionEvaluator.Equal and Orderable have it
+        // an array column (tags, a multi-select, a grid's rows) holds values: eq and in ask whether it holds one (Holds),
+        // ordering and the date and text operators never hold for it, as ConditionEvaluator has it
         var isArray = kind is FieldKind.TextArray or FieldKind.UuidArray;
-        var emptyArray = $"coalesce(cardinality({col}), 0) = 0";
-        // nor is a text that is the JSON of a non-empty array (a process variable, read as text; ConditionEvaluator.Several):
-        // text comparisons leave it out — those with a value that could be such a text (eq, in) and every ordering
+        string Empty() => kind switch
+        {
+            FieldKind.Text => $"(coalesce({col}::text ~ {NonBlank}, false) is not true)",
+            FieldKind.TextArray or FieldKind.UuidArray => $"(coalesce(cardinality({col}), 0) = 0)",
+            _ => $"({col} is null)",
+        };
+        // a text that is the JSON of a non-empty array (ConditionEvaluator.Several) is no single value: text comparisons
+        // leave it out — those with a value that could be such a text (eq, in) and every ordering
         string NotSeveral()
         {
             var t = $"core.fa_normalize({col}::text)";
@@ -596,105 +725,112 @@ public sealed class ConditionSql
                 _ => $"({ts} >= {at} and {ts} < {next})",
             };
         }
-        // text holding a stored date (ConditionEvaluator.StoredDate: ISO, a Gregorian year) is compared with a date literal
-        // as that instant (a date alone at UTC midnight), other text as text; the JSON text of an array never starts so, so
-        // it is no stored date (and Ordered's present leaves it out of every ordering)
-        var asText = $"{col}::text";
-        var stored = $"core.try_timestamptz(case when length({asText}) = 10 then {asText} || 'T00:00:00Z' else {asText} end)";
-        var isStored = $"({asText} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' and {asText} !~ '^1([2-5][0-9][0-9]|600)' and {stored} is not null)";
+        // text holding a stored date (ConditionEvaluator.StoredDate) as that instant, null for other text: a stored date
+        // compares with a date literal as instants and with nothing else (the JSON text of an array is never one)
+        var stored = $"core.cond_date({col}::text)";
         // ordering as the evaluator does it (ConditionEvaluator.Orderable, then Compare): a blank value on either side, an
         // array column or a text that is the JSON of a non-empty array never compares, nor does a literal that is several
-        // values (an array, or such a text); then text holding numbers compares as numbers, a stored date against a date
-        // literal as instants, other text by code points (collate "C" is the evaluator's ordinal order, whatever the
-        // database's collation)
+        // values; a date column, or a stored date, only against a date literal; then text holding numbers compares as
+        // numbers, other text by code points (collate "C" is the evaluator's ordinal order, whatever the database's collation)
         string Ordered(string cmp, JsonNode? v)
         {
             if (ConditionEvaluator.IsBlank(v) || ConditionEvaluator.Several(v) || isArray) return "false";
-            if (kind == FieldKind.Date && ConditionEvaluator.DateLiteral(v) is { } date) return Dated(col, cmp, date);
+            var date = ConditionEvaluator.DateLiteral(v);
+            if (kind == FieldKind.Date) return date is { } at ? Dated(col, cmp, at) : "false";
             if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
-            var present = $"(coalesce({col}::text ~ '[^[:space:]]', false) and {NotSeveral()})";
+            var present = $"(coalesce({col}::text ~ {NonBlank}, false) and {NotSeveral()})";
             var text = $"(core.fa_normalize({col}) collate \"C\" {cmp} core.fa_normalize({P(ConditionEvaluator.Str(v))}) collate \"C\")";
-            if (ConditionEvaluator.Num(v) is { } n)
-                return $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)";
-            if (ConditionEvaluator.DateLiteral(v) is { } d)
-                return $"({present} and case when {isStored} then {Dated(stored, cmp, d)} else {text} end)";
-            return $"({present} and {text})";
+            if (date is { } d) return $"({present} and case when {stored} is not null then {Dated(stored, cmp, d)} else {text} end)";
+            if (ConditionEvaluator.Number(v) is { } n)
+                return $"({present} and {stored} is null and case when core.cond_number({col}::text) is not null then core.cond_number({col}::text) {cmp} {Num(n)} else {text} end)";
+            return $"({present} and {stored} is null and {text})";
         }
-        // a number (a JSON number: a literal, or a person's attribute imported from a spreadsheet cell) against text: text
-        // holding a number equals it as that number, other text compares as text — the evaluator's EqualsLoose (a branch
-        // code "0123" equals the attribute 123; the text "0123" still is not "123")
-        decimal? NumberOf(JsonNode? v) => v is JsonValue jv && jv.GetValueKind() == JsonValueKind.Number ? ConditionEvaluator.Num(v) : null;
-        // values eq/ne/in/nin compare by a rule of their own on this column (Equal below): a date literal, a number against text
+        // whether an array column holds the value, as the evaluator's Holds: a row as jsonb among the elements that are JSON
+        // rows, a blank value a blank element, a JSON number an element holding that number, another value an element of the
+        // same normalised text (an id column: the same id)
+        string Holds(JsonNode? v)
+        {
+            var row = ConditionEvaluator.Row(v);
+            if (kind == FieldKind.UuidArray)
+            {
+                if (row is not null || IsJsonNumber(v)) return "false";
+                if (ConditionEvaluator.IsBlank(v)) return $"exists (select 1 from unnest({col}) x where x is null)";
+                return ConditionEvaluator.Uuid(v) is { } g ? $"{P(g)}::uuid = any({col})" : "false";
+            }
+            if (row is not null) return Held(row, $"select {RowOfText("x")} from unnest({col}) x");
+            if (ConditionEvaluator.IsBlank(v)) return $"exists (select 1 from unnest({col}) x where coalesce(x ~ {NonBlank}, false) is not true)";
+            if (IsJsonNumber(v))
+                return ConditionEvaluator.Number(v) is { } n ? $"exists (select 1 from unnest({col}) x where core.cond_number(x) = {Num(n)})" : "false";
+            return $"core.fa_normalize({P(ConditionEvaluator.Str(v))}) = any(select core.fa_normalize(x) from unnest({col}) x)";
+        }
+        // values eq/ne/in/nin compare by a rule of their own on a text column (Equal below): a date literal, a JSON number,
+        // and a text a stored date could be equal to once normalised (which no stored date equals)
         bool Special(JsonNode? v) =>
-            !ConditionEvaluator.IsBlank(v) && ((kind is FieldKind.Date or FieldKind.Text && ConditionEvaluator.DateLiteral(v) is not null)
-                                               || (kind == FieldKind.Text && NumberOf(v) is not null));
+            kind == FieldKind.Text && !ConditionEvaluator.IsBlank(v)
+            && (ConditionEvaluator.DateLiteral(v) is not null || IsJsonNumber(v) || ConditionEvaluator.MayEqualAStoredDate(v));
         // equality of eq/ne/in/nin as the evaluator's Equal, one value at a time: a blank value is IS EMPTY (an empty array
-        // too); an array column equals nothing else; a date literal as Dated, a number against text as above; a value that
-        // could be the JSON text of an array leaves such texts out (NotSeveral) — a date literal or a number never could, and
-        // text holding a number or a stored date is no JSON array either
+        // too); an array column holds the value or not; a date column, and text holding a stored date, equal a date literal
+        // within its day or on its instant and nothing else; a JSON number equals text holding that number and nothing else;
+        // a value that could be the JSON text of an array leaves such texts out (NotSeveral)
         string Equal(JsonNode? v)
         {
-            if (ConditionEvaluator.IsBlank(v)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
-            if (isArray) return "false";
+            if (ConditionEvaluator.IsBlank(v)) return Empty();
+            if (isArray) return Holds(v);
             var d = ConditionEvaluator.DateLiteral(v);
-            if (kind == FieldKind.Date && d is { } date) return Dated(col, "=", date);
-            if (kind == FieldKind.Text && d is { } dt)
-                return $"(case when {isStored} then {Dated(stored, "=", dt)} else {lhs} = {Typed(v)} end)";
-            if (kind == FieldKind.Text && NumberOf(v) is { } n)
-                return $"(case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) = {P(n)}::numeric else {lhs} = {Typed(v)} end)";
-            if (kind == FieldKind.Text && LikeArray(v)) return $"(({lhs} = {Typed(v)}) and {NotSeveral()})";
+            if (kind == FieldKind.Date) return d is { } date ? Dated(col, "=", date) : "false";
+            if (kind != FieldKind.Text) return $"({lhs} = {Typed(v)})";
+            if (d is { } dt) return $"(case when {stored} is not null then {Dated(stored, "=", dt)} else {lhs} = {Typed(v)} end)";
+            if (IsJsonNumber(v)) return ConditionEvaluator.Number(v) is { } n ? $"(core.cond_number({col}::text) = {Num(n)})" : "false";
+            if (ConditionEvaluator.MayEqualAStoredDate(v)) return $"({stored} is null and {lhs} = {Typed(v)})";
+            if (LikeArray(v)) return $"(({lhs} = {Typed(v)}) and {NotSeveral()})";
             return $"({lhs} = {Typed(v)})";
         }
 
         switch (op)
         {
-            // text of spaces only is empty, as the evaluator's IsBlank reads it
-            case "empty":
-                return kind switch
-                {
-                    FieldKind.Text => $"(coalesce({col}::text ~ '[^[:space:]]', false) is not true)",
-                    FieldKind.TextArray or FieldKind.UuidArray => $"coalesce(cardinality({col}), 0) = 0",
-                    _ => $"{col} is null",
-                };
-            case "notEmpty":
-                return kind switch
-                {
-                    FieldKind.Text => $"coalesce({col}::text ~ '[^[:space:]]', false)",
-                    FieldKind.TextArray or FieldKind.UuidArray => $"coalesce(cardinality({col}), 0) > 0",
-                    _ => $"{col} is not null",
-                };
+            // text of white space only is empty, as the evaluator's IsBlank reads it
+            case "empty": return Empty();
+            case "notEmpty": return $"({Empty()} is not true)";
             case "isMe": return $"{col}::text = {P(_ctx.UserId.ToString())}";
             case "inMyGroups": return $"{col}::text = any({P(_ctx.Groups.Select(g => g.ToString()).ToArray())})";
             case "inMyUnit": return _ctx.OrgUnitId is { } u ? $"{col}::text = {P(u.ToString())}" : "false";
             case "inMyUnitTree":
                 if (_ctx.OrgUnitId is not { } tu) return "false";
-                return kind == FieldKind.UuidArray
-                    ? $"{P(tu)}::uuid = any({col})"
-                    : $"exists (select 1 from iam.org_units ou where ou.id::text = {col}::text and {P(tu)}::uuid = any(ou.path))";
+                return kind switch
+                {
+                    FieldKind.UuidArray => $"{P(tu)}::uuid = any({col})",
+                    FieldKind.TextArray => $"{P(tu.ToString())} = any({col})",
+                    _ => $"exists (select 1 from iam.org_units ou where ou.id::text = {col}::text and {P(tu)}::uuid = any(ou.path))",
+                };
             case "withinLastDays":
-                if (isArray) return "false";
-                return $"{col} >= {P(_ctx.NowUtc.AddDays(-(double)(ConditionEvaluator.Num(right) ?? 0)))}::timestamptz";
             case "olderThanDays":
-                if (isArray) return "false";
-                return $"{col} < {P(_ctx.NowUtc.AddDays(-(double)(ConditionEvaluator.Num(right) ?? 0)))}::timestamptz";
+            {
+                // a date column, or text holding a stored date (as the evaluator's StoredDate); a number of days or nothing
+                if (ConditionEvaluator.Since(right, _ctx) is not { } since) return "false";
+                var cmp = op == "withinLastDays" ? ">=" : "<";
+                return kind switch
+                {
+                    FieldKind.Date => $"({col} {cmp} {P(since)}::timestamptz)",
+                    FieldKind.Text => $"({stored} {cmp} {P(since)}::timestamptz)",
+                    _ => "false",
+                };
+            }
             case "in":
             case "nin":
             {
                 var items = right as JsonArray ?? [];
                 string expr;
-                // an array column equals no value but a blank one (Equal), and only while it is empty
-                if (isArray) expr = items.Any(ConditionEvaluator.IsBlank) ? emptyArray : "false";
-                // a date column, or a date literal or a number against text among the values, or a blank one (which is IS EMPTY:
-                // a missing value or text of spaces, which the list below would not find, nor a null number or uuid):
-                // each value as eq compares it
-                else if (kind == FieldKind.Date || items.Any(Special) || items.Any(ConditionEvaluator.IsBlank))
-                    expr = items.Count == 0 ? "false" : "(" + string.Join(" or ", items.Select(Equal)) + ")";
+                if (items.Count == 0) expr = "false";
+                // each value as eq compares it: on an array column (holds), a date column, with a blank value (IS EMPTY — a
+                // missing value or text of spaces, which the list below would not find) or a value with a rule of its own
+                else if (isArray || kind == FieldKind.Date || items.Any(ConditionEvaluator.IsBlank) || items.Any(Special))
+                    expr = "(" + string.Join(" or ", items.Select(Equal)) + ")";
                 else
                 {
                     string list = kind switch
                     {
-                        FieldKind.Number => P(items.Select(ConditionEvaluator.Num).Where(x => x is not null).Select(x => x!.Value).ToArray()) + "::numeric[]",
-                        FieldKind.Uuid => P(items.Select(x => Guid.TryParse(ConditionEvaluator.Str(x), out var g) ? g : Guid.Empty).ToArray()) + "::uuid[]",
+                        FieldKind.Number => P(items.Select(ConditionEvaluator.Number).Where(x => x is not null).Select(x => x!.Value.ToSql()).ToArray()) + "::numeric[]",
+                        FieldKind.Uuid => P(items.Select(ConditionEvaluator.Uuid).Where(x => x is not null).Select(x => x!.Value).ToArray()) + "::uuid[]",
                         _ => P(items.Select(x => PersianText.Normalize(ConditionEvaluator.Str(x))).ToArray()) + "::text[]",
                     };
                     expr = $"{lhs} = any({list})";
@@ -715,39 +851,30 @@ public sealed class ConditionSql
                 // and the form of numbers do not matter; elements that are no JSON hold no row, and a row jsonb cannot hold
                 // (ConditionEvaluator.Storable) is held by none
                 var row = ConditionEvaluator.Row(right);
-                string Held(string rows) => row is not null && ConditionEvaluator.Storable(row) ? $"{P(row.ToJsonString())}::jsonb = any({rows})" : "false";
                 string expr = kind switch
                 {
-                    FieldKind.TextArray when row is not null => Held($"select {RowOfText("x")} from unnest({col}) x"),
-                    // a JSON number is held by an element holding that number ("0123" holds 123), other elements as text —
-                    // the evaluator's Holds compares elements as EqualsLoose, as Equal does without dates
-                    FieldKind.TextArray when NumberOf(right) is { } number =>
-                        $"exists (select 1 from unnest({col}) x where case when core.try_numeric(x) is not null then core.try_numeric(x) = {P(number)}::numeric " +
-                        $"else core.fa_normalize(x) = core.fa_normalize({P(ConditionEvaluator.Str(right))}) end)",
-                    FieldKind.TextArray => $"core.fa_normalize({P(ConditionEvaluator.Str(right))}) = any(select core.fa_normalize(x) from unnest({col}) x)",
-                    FieldKind.UuidArray when row is not null => "false",
-                    FieldKind.UuidArray => $"{P(Guid.TryParse(ConditionEvaluator.Str(right), out var g) ? g : Guid.Empty)}::uuid = any({col})",
-                    // a text that is the JSON of an array (a process variable, read as text) holds rows as the array does
-                    // (ConditionEvaluator.ArrayInText); other text holds the row's text, as any text
-                    FieldKind.Text or FieldKind.Json when row is not null =>
-                        $"(select case when jsonb_typeof(j.v) = 'array' then {Held($"select {RowOfElement("e")} from jsonb_array_elements(j.v) e")} " +
+                    FieldKind.TextArray or FieldKind.UuidArray => Holds(right),
+                    // a text that is the JSON of an array holds rows as the array does (ConditionEvaluator.ArrayInText);
+                    // other text holds the row's text, as any text
+                    FieldKind.Text when row is not null =>
+                        $"(select case when jsonb_typeof(j.v) = 'array' then {Held(row, $"select {RowOfElement("e")} from jsonb_array_elements(j.v) e")} " +
                         $"else strpos(j.t, core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0 end " +
                         $"from (select n.t, case when pg_input_is_valid(n.t, 'jsonb') then n.t::jsonb end as v from (select core.fa_normalize({col}::text) as t) n) j)",
                     _ => $"strpos(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))})) > 0",
                 };
                 return op == "contains" ? $"({expr})" : $"(({expr}) is not true)";
             }
+            // an array is no text (the evaluator has no text of it SQL has)
             case "startsWith":
-                return $"starts_with(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
+                return isArray ? "false" : $"starts_with(core.fa_normalize({col}::text), core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "endsWith":
-                return $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
+                return isArray ? "false" : $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "eq":
                 return Equal(right);
             // the negation of eq, as the evaluator's !Equal: a missing value differs from every value — also from one the
-            // column's type cannot read (an array, or text that is no date on a Date column), which Typed makes null and
-            // "is distinct from" would find equal to a missing value
+            // column's type cannot read (text that is no date on a date column), which "is distinct from" would find equal
+            // to a missing value
             case "ne":
-                if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
                 return $"(({Equal(right)}) is not true)";
             case "gt": return Ordered(">", right);
             case "gte": return Ordered(">=", right);
@@ -755,6 +882,93 @@ public sealed class ConditionSql
             case "lte": return Ordered("<=", right);
             default: return "false";
         }
+    }
+
+    /// <summary>
+    /// One leaf on a jsonb value (a process's variable: <see cref="FieldKind.Json"/>), each JSON type as the evaluator reads
+    /// that value: a text as a text column, a number as a number column, true and false as their text, an array as an array
+    /// whose elements keep their types (<see cref="JsonArrayLeaf"/>), an object as a row (<see cref="JsonObjectLeaf"/>), a
+    /// missing value or JSON null as a missing value. A case list in SQL and one case in memory then read a variable alike.
+    /// </summary>
+    private string JsonLeaf(string op, JsonNode? right, string j)
+    {
+        // a missing value and JSON null read as SQL null here too; not a constant null, which the planner would fold into
+        // the branch (a cast of a constant in it, guarded by pg_input_is_valid, would then fail while planning)
+        var scalar = $"({j} #>> '{{}}')";
+        return $"(case jsonb_typeof({j}) when 'string' then {Leaf(op, right, scalar, FieldKind.Text)} " +
+               $"when 'boolean' then {Leaf(op, right, scalar, FieldKind.Text)} " +
+               $"when 'number' then {Leaf(op, right, $"{scalar}::numeric", FieldKind.Number)} " +
+               $"when 'array' then {JsonArrayLeaf(op, right, j)} " +
+               $"when 'object' then {JsonObjectLeaf(op, right, j)} " +
+               $"else {Leaf(op, right, scalar, FieldKind.Text)} end)";
+    }
+
+    /// <summary>A jsonb array: empty when it has no element; eq, in and contains ask whether it holds the value
+    /// (<see cref="JsonHolds"/>), ne, nin and ncontains whether it holds none; it is my unit tree when it holds my unit;
+    /// ordering, the text and date operators and the person's operators never hold for it.</summary>
+    private string JsonArrayLeaf(string op, JsonNode? right, string j)
+    {
+        string Equal(JsonNode? v) => ConditionEvaluator.IsBlank(v) ? $"(jsonb_array_length({j}) = 0)" : JsonHolds(j, v);
+        string Any(JsonNode? list) => list is JsonArray { Count: > 0 } items ? "(" + string.Join(" or ", items.Select(Equal)) + ")" : "false";
+        switch (op)
+        {
+            case "empty": return $"(jsonb_array_length({j}) = 0)";
+            case "notEmpty": return $"(jsonb_array_length({j}) > 0)";
+            case "eq": return Equal(right);
+            case "ne": return $"(({Equal(right)}) is not true)";
+            case "in": return Any(right);
+            case "nin": return $"(({Any(right)}) is not true)";
+            case "contains": return $"({JsonHolds(j, right)})";
+            case "ncontains": return $"(({JsonHolds(j, right)}) is not true)";
+            case "inMyUnitTree":
+                return _ctx.OrgUnitId is { } u ? $"exists (select 1 from jsonb_array_elements({j}) e where (e #>> '{{}}') = {P(u.ToString())})" : "false";
+            default: return "false";
+        }
+    }
+
+    /// <summary>Whether a jsonb array holds a value, as the evaluator's Holds: a row as jsonb among its elements that are
+    /// rows (or their JSON text); a blank value a JSON null or a text of white space; a JSON number an element that is that
+    /// number or text of it; another value a text or true/false element of the same normalised text, or a number element
+    /// when the value is text of that number. An element that is an array or an object holds no such value.</summary>
+    private string JsonHolds(string j, JsonNode? v)
+    {
+        if (ConditionEvaluator.Row(v) is { } row) return Held(row, $"select {RowOfElement("e")} from jsonb_array_elements({j}) e");
+        string Any(string test) => $"exists (select 1 from jsonb_array_elements({j}) e where {test})";
+        const string text = "(e #>> '{}')";
+        if (ConditionEvaluator.IsBlank(v))
+            return Any($"(jsonb_typeof(e) = 'null' or (jsonb_typeof(e) = 'string' and coalesce({text} ~ {NonBlank}, false) is not true))");
+        if (IsJsonNumber(v))
+            return ConditionEvaluator.Number(v) is { } n
+                ? Any($"(case jsonb_typeof(e) when 'number' then {text}::numeric = {Num(n)} when 'string' then core.cond_number({text}) = {Num(n)} else false end)")
+                : "false";
+        var s = P(PersianText.Normalize(ConditionEvaluator.Str(v)));
+        var number = ConditionEvaluator.IsBoolean(v!) ? null : ConditionEvaluator.Number(v);
+        return Any($"(case jsonb_typeof(e) when 'string' then core.fa_normalize({text}) = {s} when 'boolean' then {text} = {s} " +
+                   $"when 'number' then {(number is { } x ? $"{text}::numeric = {Num(x)}" : "false")} else false end)");
+    }
+
+    /// <summary>A jsonb object: a row, empty when it has no name; eq and in ask for the same row (ConditionEvaluator.Row and
+    /// SameJson: names and texts normalised, numbers by value), ne and nin for another; it holds, starts and ends with
+    /// nothing, orders against nothing and is no date, no person and no unit.</summary>
+    private string JsonObjectLeaf(string op, JsonNode? right, string j)
+    {
+        string Equal(JsonNode? v)
+        {
+            if (ConditionEvaluator.IsBlank(v)) return $"({j} = '{{}}'::jsonb)";
+            return ConditionEvaluator.Row(v) is { } r && ConditionEvaluator.Storable(r) ? $"(core.fa_normalize({j}::text)::jsonb = {P(r.ToJsonString())}::jsonb)" : "false";
+        }
+        string Any(JsonNode? list) => list is JsonArray { Count: > 0 } items ? "(" + string.Join(" or ", items.Select(Equal)) + ")" : "false";
+        return op switch
+        {
+            "empty" => $"({j} = '{{}}'::jsonb)",
+            "notEmpty" => $"({j} <> '{{}}'::jsonb)",
+            "eq" => Equal(right),
+            "ne" => $"(({Equal(right)}) is not true)",
+            "in" => Any(right),
+            "nin" => $"(({Any(right)}) is not true)",
+            "ncontains" => "true",
+            _ => "false",
+        };
     }
 
     /// <summary>The row a text holds, as <see cref="ConditionEvaluator.Row"/> reads it: the jsonb of its normalised text,

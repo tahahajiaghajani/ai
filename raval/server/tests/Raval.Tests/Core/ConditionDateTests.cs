@@ -46,16 +46,28 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
     [InlineData("2025-09-23T05:00:00Z", "2025-09-23T05:00:00Z")]
     public void AJalaliYearIsReadAsJalali(string text, string utc)
     {
-        var d = ConditionEvaluator.AsDate(JsonValue.Create(text));
-        Assert.True(d == Utc(utc), $"AsDate(\"{text}\") = {d:O}, expected {utc}");
+        var d = ConditionEvaluator.DateLiteral(JsonValue.Create(text))?.Start;
+        Assert.True(d == Utc(utc), $"DateLiteral(\"{text}\") = {d:O}, expected {utc}");
     }
 
+    /// <summary>No date literal of the language, though .NET's parser reads some of them (2025/10/02, 10/2/2025, Oct 2,
+    /// 2025): a stored date neither equals nor orders against them, in memory and in SQL (ConditionConsumerTests).</summary>
     [Theory]
     [InlineData("1404/13/01")]
     [InlineData("1404/07/32")]
+    [InlineData("1404/12/30")]
+    [InlineData("1404/07")]
     [InlineData("1500")]
     [InlineData("1404")]
-    public void TextThatIsNoJalaliDateIsNoDate(string text) => Assert.Null(ConditionEvaluator.AsDate(JsonValue.Create(text)));
+    [InlineData("2025/10/02")]
+    [InlineData("10/2/2025")]
+    [InlineData("2025-10-2")]
+    [InlineData("Oct 2, 2025")]
+    [InlineData("2025-02-30")]
+    [InlineData("2025-09-23T24:00:00Z")]
+    [InlineData("2025-09-23T12:00:00UTC")]
+    [InlineData("1404-07-01T00:00:00Z")]
+    public void TextThatIsNoDateLiteralIsNoDate(string text) => Assert.Null(ConditionEvaluator.DateLiteral(JsonValue.Create(text)));
 
     /// <summary>The days web/src/lib/conditions.ts (jalaliDate) accepts and refuses too.</summary>
     [Fact]
@@ -141,7 +153,7 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
         var cond = Rename(json, "startedAt");
         var rows = Instants.Select(t => new Raval.Modules.Bpm.Engine.InstanceRow { StartedAt = t }).ToList();
         var memory = Memory(rows, cond, Raval.Modules.Bpm.Engine.ProcessEngine.InstanceField);
-        var sql = await SqlMatches(cond!, k => Raval.Modules.Bpm.Api.ProcessQueries.InstanceColumn("i", k, []),
+        var sql = await SqlMatches(cond!, k => Raval.Modules.Bpm.Api.ProcessQueries.InstanceColumn("i", k),
             "from unnest(@rows::timestamptz[]) with ordinality as i(started_at, n)", Instants);
         Assert.True(memory.SequenceEqual(instants) && sql.SequenceEqual(instants),
             $"{json}: one case (memory) [{string.Join(",", memory)}], the list (SQL) [{string.Join(",", sql)}], expected [{string.Join(",", instants)}]");
@@ -191,11 +203,13 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
         _ = instants;
         var f = new FieldDef { Key = "due", Type = "date", Label = "سررسید" };
         var records = Days.Select(d => new JsonObject { ["due"] = d }).ToList();
-        // the normalisers read a Jalali time of a date field as its day (JalaliToIso), so only days are checked through them
-        var timed = System.Text.RegularExpressions.Regex.IsMatch(Raval.Core.Persian.PersianText.ToLatinDigits(json), "[0-9]:[0-9]{2}");
-        var conditions = timed
-            ? [Rename(json, "due")]
-            : new[] { Rename(json, "due"), Raval.Modules.Automation.Services.FormsBridge.NormalizeCondition(Rename(json, "due"), k => k == "due" ? f : null) };
+        // the normalisers turn a Jalali day into the ISO date and leave a Jalali time the instant it is
+        var schema = ParsedSchema.Parse(new JsonObject { ["components"] = new JsonArray(new JsonObject { ["key"] = "due", ["type"] = "date", ["label"] = "سررسید" }) });
+        var conditions = new[]
+        {
+            Rename(json, "due"), Raval.Modules.Automation.Services.FormsBridge.NormalizeCondition(Rename(json, "due"), k => k == "due" ? f : null),
+            RecordSecurity.NormalizeCondition(Rename(json, "due"), schema),
+        };
         foreach (var cond in conditions)
         {
             var memory = Memory(records, cond, (r, k) => r[k]?.DeepClone());
@@ -206,7 +220,7 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
         }
     }
 
-    /// <summary>A case variable holding a date (a date field of the start form): SQL reads variables as text
+    /// <summary>A case variable holding a date (a date field of the start form): SQL reads variables as jsonb
     /// (ProcessQueries.InstanceColumn), memory as the stored value — text holding an ISO date compares as that date.</summary>
     [DbTheory]
     [MemberData(nameof(DayCases))]
@@ -216,7 +230,7 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
         var cond = Rename(json, "dueDate");
         var rows = Days.Select(d => new Raval.Modules.Bpm.Engine.InstanceRow { Variables = new JsonObject { ["dueDate"] = d } }).ToList();
         var memory = Memory(rows, cond, Raval.Modules.Bpm.Engine.ProcessEngine.InstanceField);
-        var sql = await SqlMatches(cond!, k => Raval.Modules.Bpm.Api.ProcessQueries.InstanceColumn("i", k, []),
+        var sql = await SqlMatches(cond!, k => Raval.Modules.Bpm.Api.ProcessQueries.InstanceColumn("i", k),
             "from unnest(@rows::jsonb[]) with ordinality as i(variables, n)", rows.Select(r => r.Variables.ToJsonString()).ToArray());
         Assert.True(memory.SequenceEqual(days) && sql.SequenceEqual(days),
             $"{json}: one case (memory) [{string.Join(",", memory)}], the list (SQL) [{string.Join(",", sql)}], expected [{string.Join(",", days)}]");
@@ -309,7 +323,7 @@ public class ConditionDateTests(TestDb db) : IClassFixture<TestDb>
             var cond = JsonNode.Parse(json)!;
             var rows = Instants.Select(t => new Raval.Modules.Bpm.Engine.InstanceRow { StartedAt = t }).ToList();
             var memory = Memory(rows, cond, Raval.Modules.Bpm.Engine.ProcessEngine.InstanceField);
-            var sql = await SqlMatches(cond, k => Raval.Modules.Bpm.Api.ProcessQueries.InstanceColumn("i", k, []),
+            var sql = await SqlMatches(cond, k => Raval.Modules.Bpm.Api.ProcessQueries.InstanceColumn("i", k),
                 "from unnest(@rows::timestamptz[]) with ordinality as i(started_at, n)", Instants);
             Assert.True(memory.SequenceEqual(expected) && sql.SequenceEqual(expected),
                 $"{json}: memory [{string.Join(",", memory)}], SQL [{string.Join(",", sql)}], expected [{string.Join(",", expected)}]");

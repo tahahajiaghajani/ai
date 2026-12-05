@@ -1,7 +1,7 @@
 // The browser's evaluator gives the answers of the server's ConditionEvaluator (and of its SQL form):
 // the same cases as server tests/Raval.Tests/Core/ConditionTests.cs SqlParityForOrderingAndUnitTrees, the cases of
-// server/tests/Raval.Tests/Core/condition-cases.json (arrays and a grid's rows, and how they cross dates and numbers), which
-// ConditionTests runs in memory and in SQL,
+// server/tests/Raval.Tests/Core/condition-cases.json (arrays and a grid's rows, and how they cross dates and numbers; a
+// variable's JSON types; text holding a timestamp), which ConditionTests and ConditionConsumerTests run in memory and in SQL,
 // and those of ConditionDateTests (Jalali days) and ConditionTests.ATextFieldAgainstANumber.
 import { describe, expect, it } from "vitest";
 // @ts-ignore -- a Node built-in; the web project carries no Node typings
@@ -54,6 +54,15 @@ interface Shared {
   variables: { records: { items?: unknown }[]; cases: { condition: Condition; matches: number[] }[] };
   /** a date column (ISO instants) against date literals, arrays and blanks */
   dates: { records: { at?: string }[]; cases: { condition: Condition; matches: number[] }[] };
+  /** one value of each JSON type in a process variable, for a person (their unit and attributes) at a time */
+  values: {
+    context: { orgUnitId: string; attributes: Record<string, unknown> };
+    now: string;
+    records: Record<string, unknown>[];
+    cases: { condition: Condition; matches: number[] }[];
+  };
+  /** text holding a timestamp (a text field, a variable), at a time */
+  timestamps: { now: string; records: Record<string, unknown>[]; cases: { condition: Condition; matches: number[] }[] };
 }
 
 // the test file's own location when it is a file: URL, else the project folder vitest runs in (raval/web)
@@ -99,6 +108,31 @@ describe("a date column against date literals, arrays and blanks, as the server 
   for (const { condition, matches } of cases)
     it(JSON.stringify(condition), () => {
       expect(records.map((r, i) => (evaluate(condition, (k) => (r as Record<string, unknown>)[k]) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
+    });
+});
+
+// The server's ConditionConsumerTests runs these in memory and in SQL (a case and the case lists, a form's text field and
+// the record lists): a value by its JSON type — a number exactly and «٫» before its decimals, a list holding values, an
+// object a row, yes/no its text —, and text holding a timestamp a stored date by one grammar.
+describe("one value of each JSON type in a variable, as the server reads it", () => {
+  const { context, now, records, cases } = shared.values;
+  const person: ConditionContext = {
+    orgUnitId: context.orgUnitId,
+    attributes: context.attributes,
+    now: new Date(now),
+    unitPath: (id) => (id === context.orgUnitId ? [id] : undefined),
+  };
+  for (const { condition, matches } of cases)
+    it(JSON.stringify(condition), () => {
+      expect(records.map((r, i) => (evaluate(condition, (k) => r[k], person) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
+    });
+});
+
+describe("text holding a timestamp, as the server reads it", () => {
+  const { now, records, cases } = shared.timestamps;
+  for (const { condition, matches } of cases)
+    it(JSON.stringify(condition), () => {
+      expect(records.map((r, i) => (evaluate(condition, (k) => r[k], { now: new Date(now) }) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
     });
 });
 

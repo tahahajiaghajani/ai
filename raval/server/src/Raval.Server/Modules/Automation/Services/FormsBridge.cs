@@ -173,10 +173,11 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
 
     private static JsonNode? JalaliToIso(JsonNode? x)
     {
+        // a Jalali day (ConditionEvaluator.JalaliDate) is the date fields store for it; a Jalali time stays the instant it is,
+        // as row filters, reports and gateways read the same condition unnormalised
         if (x is not JsonValue || Js.Text(x) is not { } s) return x?.DeepClone();
-        var t = PersianText.ToLatinDigits(s).Trim();
-        if (t.Length >= 8 && int.TryParse(t[..4], out var y) && y is >= 1200 and <= 1600 && Jalali.TryParse(t, out var j))
-            return JsonValue.Create(Jalali.ToTehran(j).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        if (Raval.Core.Conditions.ConditionEvaluator.JalaliDate(s) is { End: not null } day)
+            return JsonValue.Create(Jalali.ToTehran(day.Start).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
         return x.DeepClone();
     }
 }
