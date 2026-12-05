@@ -241,7 +241,10 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                 "date" => "۱۴۰۵/۰۹/۱۰",
                 "datetime" => "۱۴۰۵/۰۹/۱۰ ۱۴:۳۰",
                 "checkbox" or "switch" => "بله / خیر",
-                "user" or "users" => "نام کاربری یا نام کامل (چند مورد با ، جدا شود)",
+                "user" => "نام کاربری، شمارهٔ پرسنلی یا نام کامل (نامی که چند نفر دارند پذیرفته نمی‌شود)",
+                "users" => "نام کاربری، شمارهٔ پرسنلی یا نام کامل (چند مورد با ، جدا شود؛ نامی که چند نفر دارند پذیرفته نمی‌شود)",
+                "orgUnit" => "کد واحد، مسیر واحد (مانند «منطقه/واحد») یا نام واحدی که تکرار نشده است",
+                "group" => "نام گروه",
                 "multiselect" or "checkboxes" => string.Join("، ", f.Options?.Select(o => o.Label) ?? []) + " (چند مورد با ، جدا شود)",
                 _ => string.Join("، ", f.Options?.Select(o => o.Label) ?? []),
             });
@@ -305,25 +308,40 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         for (var i = 0; i < rows.Count; i++)
         {
             var data = new JsonObject();
+            // a person, group or unit the cell names ambiguously (or not at all) fails the row with its own message
+            var refErrors = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (index, f) in columns)
-                if (index < rows[i].Count && rows[i][index] is { } cell) data[f.Key] = ImportValue(f, cell, refs);
+                if (index < rows[i].Count && rows[i][index] is { } cell)
+                {
+                    var (value, error) = ImportValue(f, cell, refs);
+                    data[f.Key] = value;
+                    if (error is not null) refErrors[f.Key] = error;
+                }
             await tx.SaveAsync("row", ct);
+            JsonObject? rowErrors = null;
             try
             {
                 // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on);
                 // what the save reads (permissions, settings) runs on this transaction's connection, not a second pooled one
                 await db.Within(tx, () => records.SaveCore(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"),
                     input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct), afterCommit);
-                await tx.ReleaseAsync("row", ct);
-                valid++;
             }
             catch (Exception e) when (e is ApiException or PostgresException)
             {
-                await tx.RollbackAsync("row", ct);
-                var rowErrors = new JsonObject();
+                rowErrors = [];
                 if (e is ApiException { Errors: { } errs })
                     foreach (var (k, msgs) in errs) rowErrors[k] = string.Join(" ", msgs);
                 else rowErrors["_"] = e is ApiException a ? a.Message : "خطای پایگاه داده.";
+            }
+            foreach (var (k, message) in refErrors) (rowErrors ??= [])[k] = message;
+            if (rowErrors is null)
+            {
+                await tx.ReleaseAsync("row", ct);
+                valid++;
+            }
+            else
+            {
+                await tx.RollbackAsync("row", ct);
                 if (errors.Count < 500) errors.Add(new JsonObject { ["row"] = i + 2, ["errors"] = rowErrors });
             }
         }
@@ -516,34 +534,115 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return map;
     }
 
-    private sealed record RefMaps(Dictionary<string, Guid> Users, Dictionary<string, Guid> Groups, Dictionary<string, Guid> Units);
+    /// <summary>
+    /// What a cell may name a person, group or org unit by, Persian-normalised. Usernames, employee numbers and unit codes
+    /// are unique in the database and pick one; names (and unit paths) may fit several — banks have many people and units of
+    /// the same name — and then the cell is ambiguous rather than given to whichever came first.
+    /// </summary>
+    private sealed class RefMaps
+    {
+        /// <summary>Usernames and employee numbers (unique in the database; two only when normalising makes them meet).</summary>
+        public Dictionary<string, List<Guid>> UserKeys { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<Guid>> UserNames { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<Guid>> GroupNames { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<Guid>> UnitCodes { get; } = new(StringComparer.Ordinal);
+        /// <summary>Each unit with the normalised names of its path from the root (itself last).</summary>
+        public List<(Guid Id, string[] Path)> Units { get; } = [];
+        public Dictionary<string, List<Guid>> UnitNames { get; } = new(StringComparer.Ordinal);
+
+        public static void Add(Dictionary<string, List<Guid>> map, string key, Guid id)
+        {
+            if (key.Length == 0) return;
+            if (!map.TryGetValue(key, out var list)) map[key] = list = [];
+            if (!list.Contains(id)) list.Add(id);
+        }
+    }
+
+    /// <summary>Persian-normalised, runs of spaces made one (how names and codes are compared).</summary>
+    private static string RefKey(string? s) => string.Join(' ', PersianText.Normalize(s).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private async Task<RefMaps> ReferenceMaps(List<FieldDef> fields, CancellationToken ct)
     {
-        var users = new Dictionary<string, Guid>();
-        var groups = new Dictionary<string, Guid>();
-        var units = new Dictionary<string, Guid>();
+        var refs = new RefMaps();
         if (fields.Any(f => f.Type is "user" or "users"))
-            foreach (var (id, username, name) in await db.Query<(Guid, string, string)>("select id, username::text, display_name from iam.users where deleted_at is null", ct: ct))
+            foreach (var (id, username, name, employeeNo) in await db.Query<(Guid, string, string, string?)>(
+                         "select id, username::text, display_name, employee_no from iam.users where deleted_at is null", ct: ct))
             {
-                users.TryAdd(PersianText.Normalize(username), id);
-                users.TryAdd(PersianText.Normalize(name), id);
+                RefMaps.Add(refs.UserKeys, RefKey(username), id);
+                if (!string.IsNullOrWhiteSpace(employeeNo)) RefMaps.Add(refs.UserKeys, RefKey(employeeNo), id);
+                RefMaps.Add(refs.UserNames, RefKey(name), id);
             }
         if (fields.Any(f => f.Type == "group"))
-            foreach (var (id, name) in await db.Query<(Guid, string)>("select id, name from iam.groups where deleted_at is null", ct: ct)) groups.TryAdd(PersianText.Normalize(name), id);
+            foreach (var (id, name) in await db.Query<(Guid, string)>("select id, name from iam.groups where deleted_at is null", ct: ct))
+                RefMaps.Add(refs.GroupNames, RefKey(name), id);
         if (fields.Any(f => f.Type == "orgUnit"))
-            foreach (var (id, name, code) in await db.Query<(Guid, string, string?)>("select id, name, code from iam.org_units where deleted_at is null", ct: ct))
+        {
+            // names of every unit (a deleted ancestor still names the path); only live units are matched
+            var all = (await db.Query<(Guid Id, string Name, string? Code, Guid[] Path, bool Deleted)>(
+                "select id, name, code, path, deleted_at is not null from iam.org_units", ct: ct)).ToList();
+            var names = all.ToDictionary(u => u.Id, u => RefKey(u.Name));
+            foreach (var u in all.Where(u => !u.Deleted))
             {
-                units.TryAdd(PersianText.Normalize(name), id);
-                if (code is not null) units.TryAdd(PersianText.Normalize(code), id);
+                if (!string.IsNullOrWhiteSpace(u.Code)) RefMaps.Add(refs.UnitCodes, RefKey(u.Code), u.Id);
+                var path = u.Path.Length > 0 && u.Path[^1] == u.Id ? u.Path : [.. u.Path, u.Id];
+                refs.Units.Add((u.Id, path.Select(p => names.GetValueOrDefault(p, "")).ToArray()));
+                RefMaps.Add(refs.UnitNames, names[u.Id], u.Id);
             }
-        return new RefMaps(users, groups, units);
+        }
+        return refs;
     }
 
     private static readonly char[] ListSeparators = ['،', ',', ';', '؛', '\n'];
+    private static readonly char[] PathSeparators = ['/', '\\', '›', '»', '>'];
 
-    /// <summary>A cell as the field's value: option labels → values, «بله/خیر», people by user name or name.</summary>
-    private static JsonNode? ImportValue(FieldDef f, JsonNode cell, RefMaps refs)
+    /// <summary>
+    /// A person, group or unit named in a cell: an id; a username or an employee number; a unit code, a unit's path (its
+    /// last segments, «منطقه/واحد», or the whole path from the root, separated by / › » or \) or a unique name. An ambiguous
+    /// or unknown name leaves the text as it was, with the message that fails its row.
+    /// </summary>
+    private static (JsonNode? Value, string? Error) Reference(FieldDef f, string text, string type, RefMaps refs)
+    {
+        var raw = text.Trim();
+        static JsonNode Ref(string type, Guid id) => new JsonObject { ["type"] = type, ["id"] = id.ToString() };
+        if (Guid.TryParse(raw, out var g)) return (Ref(type, g), null);
+        var key = RefKey(raw);
+        List<Guid> hits;
+        switch (type)
+        {
+            case "user":
+                // a username or an employee number names its person; a display name only when no one else has it
+                hits = refs.UserKeys.GetValueOrDefault(key) ?? refs.UserNames.GetValueOrDefault(key) ?? [];
+                break;
+            case "group":
+                hits = refs.GroupNames.GetValueOrDefault(key) ?? [];
+                break;
+            default:
+                // a code names its unit; a name or a path only when no other unit fits it
+                if (refs.UnitCodes.GetValueOrDefault(key) is { } coded)
+                {
+                    hits = coded;
+                    break;
+                }
+                hits = [.. refs.UnitNames.GetValueOrDefault(key) ?? []];
+                var segments = raw.Split(PathSeparators, StringSplitOptions.RemoveEmptyEntries).Select(RefKey).Where(s => s.Length > 0).ToArray();
+                if (segments.Length > 1)
+                    foreach (var (id, path) in refs.Units)
+                        if (path.Length >= segments.Length && path.AsSpan(path.Length - segments.Length).SequenceEqual(segments) && !hits.Contains(id)) hits.Add(id);
+                break;
+        }
+        if (hits.Count == 1) return (Ref(type, hits[0]), null);
+        var n = FormValidator.FaNum(hits.Count);
+        return (JsonValue.Create(raw), hits.Count == 0 ? $"«{raw}» در «{f.Label}» پیدا نشد." : type switch
+        {
+            "user" => $"«{raw}» در «{f.Label}» به {n} کاربر می‌خورد؛ نام کاربری یا شمارهٔ پرسنلی را بنویسید.",
+            "group" => $"«{raw}» در «{f.Label}» به {n} گروه می‌خورد؛ شناسهٔ گروه را بنویسید.",
+            _ => $"«{raw}» در «{f.Label}» به {n} واحد می‌خورد؛ کد واحد یا مسیر آن (مانند «منطقه/واحد») را بنویسید.",
+        });
+    }
+
+    /// <summary>A cell as the field's value: option labels → values, «بله/خیر», people, groups and units as
+    /// <see cref="Reference"/> names them (with the message of a name that picks none or several).</summary>
+    private static (JsonNode? Value, string? Error) ImportValue(FieldDef f, JsonNode cell, RefMaps refs)
     {
         var text = J.Text(cell) ?? "";
         string Option(string s)
@@ -551,18 +650,19 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             var n = PersianText.Normalize(s.Trim());
             return f.Options?.FirstOrDefault(o => o.Value == s.Trim() || PersianText.Normalize(o.Label) == n)?.Value ?? s.Trim();
         }
-        JsonNode? Principal(string s, string type, Dictionary<string, Guid> map) =>
-            map.TryGetValue(PersianText.Normalize(s.Trim()), out var id) ? new JsonObject { ["type"] = type, ["id"] = id.ToString() }
-            : Guid.TryParse(s.Trim(), out var g) ? new JsonObject { ["type"] = type, ["id"] = g.ToString() } : JsonValue.Create(s);
-        return f.Type switch
+        string[] Items() => text.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        switch (f.Type)
         {
-            "select" or "radio" => JsonValue.Create(Option(text)),
-            "multiselect" or "checkboxes" => new JsonArray(text.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(s => (JsonNode?)JsonValue.Create(Option(s))).ToArray()),
-            "user" => Principal(text, "user", refs.Users),
-            "users" => new JsonArray(text.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(s => Principal(s, "user", refs.Users)).ToArray()),
-            "group" => Principal(text, "group", refs.Groups),
-            "orgUnit" => Principal(text, "org_unit", refs.Units),
-            _ => cell.DeepClone(),
-        };
+            case "select" or "radio": return (JsonValue.Create(Option(text)), null);
+            case "multiselect" or "checkboxes": return (new JsonArray(Items().Select(s => (JsonNode?)JsonValue.Create(Option(s))).ToArray()), null);
+            case "user": return Reference(f, text, "user", refs);
+            case "group": return Reference(f, text, "group", refs);
+            case "orgUnit": return Reference(f, text, "org_unit", refs);
+            case "users":
+                var people = Items().Select(s => Reference(f, s, "user", refs)).ToList();
+                var errors = people.Select(p => p.Error).OfType<string>().Distinct().ToList();
+                return (new JsonArray(people.Select(p => p.Value).ToArray()), errors.Count > 0 ? string.Join(" ", errors) : null);
+            default: return (cell.DeepClone(), null);
+        }
     }
 }

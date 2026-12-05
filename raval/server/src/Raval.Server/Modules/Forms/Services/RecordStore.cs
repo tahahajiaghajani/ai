@@ -460,8 +460,10 @@ public sealed class RecordStore(
                 if (Guid.TryParse(J.Str(p, "id"), out var g) && names.TryGetValue(g, out var name)) p["name"] = name;
                 else Error(s.ErrorKey, $"{s.Prefix}مورد انتخاب‌شده در «{s.Field.Label}» پیدا نشد.");
             }
-            // one person, group or unit is an object; only "users" holds a list
-            if (s.Field.Type == "users" ? v is not JsonArray : v is not JsonObject) Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست.");
+            // one person, group or unit is an object; only "users" holds a list, and a list of objects only (a text among
+            // them names no one: a name an import could not resolve, or one sent by hand)
+            if (s.Field.Type == "users" ? v is not JsonArray list || list.Any(x => x is not JsonObject) : v is not JsonObject)
+                Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست.");
         }
 
         // ---- files
@@ -480,8 +482,9 @@ public sealed class RecordStore(
             {
                 var v = s.Holder[s.Field.Key];
                 if (FormValidator.Empty(v)) continue;
-                // one file is an object; only "files" holds a list
-                if (s.Field.Type == "files" ? v is not JsonArray : v is not JsonObject) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
+                // one file is an object; only "files" holds a list, of objects only
+                if (s.Field.Type == "files" ? v is not JsonArray list || list.Any(x => x is not JsonObject) : v is not JsonObject)
+                { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
                 foreach (var o in FileRefs(v))
                 {
                     if (!Guid.TryParse(J.Str(o, "id"), out var bid) || !blobs.TryGetValue(bid, out var b)) { Error(s.ErrorKey, $"{s.Prefix}فایل «{s.Field.Label}» پیدا نشد."); continue; }

@@ -41,7 +41,10 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   unique checks, read-only/hidden fields dropped from input, calc recomputed on the server.
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and
-  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view.
+  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view. The import
+  names people by id, username, employee number or a name no one else has; units by id, code, path («منطقه/واحد»
+  or the whole path) or a unique name; groups by id or name: a name that fits several (or none) fails its row with
+  a message on that field, never picks one of them.
 - **Indexes:** fields marked `indexed` get an expression index (`create index concurrently if not exists … on
   forms.records ((data->>'key')) where form_id = '…'`) created by a job on publish.
 - **API** (`/api/forms`): forms CRUD + publish + versions, `GET /api/forms/{id}/schema?version=`,
