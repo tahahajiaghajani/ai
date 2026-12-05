@@ -473,10 +473,13 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var batch = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
-            await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = now(), deleted_by = @by, delete_batch = @batch where @id = any(path) and deleted_at is null",
-                new { id, by = who.User?.Id, batch }, ct));
+            // a deleted item starts in the library's bin (the first stage)
             await c.ExecuteAsync(tx.Cmd("""
-                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch
+                update docs.folders set deleted_at = now(), deleted_by = @by, delete_batch = @batch, purged_at = null, purged_by = null
+                where @id = any(path) and deleted_at is null
+                """, new { id, by = who.User?.Id, batch }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch, purged_at = null, purged_by = null
                 where deleted_at is null and folder_id in (select f.id from docs.folders f where @id = any(f.path))
                 """, new { id, by = who.User?.Id, batch }, ct));
             await audit.Write(who, "documents.folder_deleted", "folder", id.ToString(), new { folder.Name, batch }, lib.WorkspaceId, tx, ct);
@@ -571,11 +574,15 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, lib.SecurableId, Perm.AddItems, ct, "پوشهٔ این مورد حذف شده است و در ریشهٔ کتابخانه دسترسی «افزودن» ندارید؛ ابتدا پوشه را بازگردانید.");
     }
 
-    /// <summary>A deleted document of one stage of the library's recycle bin that the person may read (404 otherwise).</summary>
+    /// <summary>A deleted document that is an entry of one stage of the library's recycle bin and that the person may read
+    /// (404 otherwise): not one deleted with its folder, which is restored and emptied with that folder's entry, never by
+    /// its own id (as the bin lists it).</summary>
     private async Task<DocumentRow> BinDocument(UserContext who, LibraryRow lib, Guid id, bool second, CancellationToken ct)
     {
         var d = await db.One<DocumentRow>("""
-            select * from docs.documents where id = @id and library_id = @lib and deleted_at is not null and (purged_at is not null) = @second
+            select d.* from docs.documents d
+            where d.id = @id and d.library_id = @lib and d.deleted_at is not null and (d.purged_at is not null) = @second
+              and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
             """, new { id, lib = lib.Id, second }, ct);
         if (d is null || await docAccess.VisibleVersion(who, d.Id, lib, includeDeleted: true, ct) is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
         return d;
@@ -592,8 +599,8 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             var folder = folderAlive ? d.FolderId : null;
             var name = await FreeName(tx, lib.Id, folder, d.Name, d.Id, ct);
             await c.ExecuteAsync(tx.Cmd("""
-                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, folder_id = @folder, name = @name,
-                  scope_securable_id = case when securable_id is not null then securable_id else docs.folder_scope(@folder) end
+                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, purged_at = null, purged_by = null,
+                  folder_id = @folder, name = @name, scope_securable_id = case when securable_id is not null then securable_id else docs.folder_scope(@folder) end
                 where id = @id
                 """, new { id, folder, name }, ct));
             if (d.SecurableId is { } s && folder != d.FolderId)
@@ -632,8 +639,13 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                      select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null)
                      """, new { lib = lib.Id, parent = parent?.Id, name }, ct)); i++)
                 name = $"{f.Name} ({DocText.Fa(i)})";
-            await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = null, deleted_by = null, delete_batch = null where delete_batch = @b", new { b = f.DeleteBatch }, ct));
-            await c.ExecuteAsync(tx.Cmd("update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null where delete_batch = @b", new { b = f.DeleteBatch }, ct));
+            // what comes back is in no stage of the bin
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.folders set deleted_at = null, deleted_by = null, delete_batch = null, purged_at = null, purged_by = null where delete_batch = @b
+                """, new { b = f.DeleteBatch }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, purged_at = null, purged_by = null where delete_batch = @b
+                """, new { b = f.DeleteBatch }, ct));
             await c.ExecuteAsync(tx.Cmd("update docs.folders set name = @name, parent_id = @parent where id = @id", new { id, name, parent = parent?.Id }, ct));
             if (parent?.Id != f.ParentId) await Rebase(tx, lib, id, parent?.Path ?? [], ct);
             await audit.Write(who, "documents.folder_restored", "folder", id.ToString(), new { f.Name, parent = parent?.Id }, lib.WorkspaceId, tx, ct);

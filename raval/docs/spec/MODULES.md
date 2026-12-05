@@ -159,7 +159,8 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   document checked and saved on its own, the refused ones reported with status and reason),
   tags, recycle bin in two stages (SharePoint style): a deleted document or folder waits in its library's bin, where
   its people restore it; emptying it there moves it to the **workspace's bin**, which only the holders of «مدیریت
-  فضای کاری» (`ManageWorkspace`) see, restore (back to the library's bin) or delete for good. A library is deleted
+  فضای کاری» (`ManageWorkspace`) see, restore (back to the library's bin) or delete for good. A folder's entry takes
+  what was deleted with it (restored, emptied and deleted for good with it, never by its own id). A library is deleted
   only by them, who type its name (`DELETE /api/libraries/{id}?confirm=<name>`, compared like search text), and
   waits in the workspace's bin (`GET /api/libraries/recycle-bin?workspaceId=`, `POST …/recycle-bin/restore|purge`);
   a library restored after its key was reused comes back under a free one. Deleting for good removes the rows,

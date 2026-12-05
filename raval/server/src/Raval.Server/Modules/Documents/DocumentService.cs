@@ -646,8 +646,11 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         {
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
+            // a deleted document starts in the library's bin (the first stage)
             await c.ExecuteAsync(tx.Cmd("""
-                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch, checked_out_by = null, checked_out_at = null where id = @documentId
+                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch, purged_at = null, purged_by = null,
+                  checked_out_by = null, checked_out_at = null
+                where id = @documentId
                 """, new { documentId, by = who.User?.Id, batch = Guid.CreateVersion7() }, ct));
             await audit.Write(who, "documents.deleted", "document", documentId.ToString(), new { d.Name, d.FolderId }, lib.WorkspaceId, tx, ct);
         }, ct);
