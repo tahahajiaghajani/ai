@@ -118,14 +118,14 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         {
             if (await CouldAlreadyDo(x.Recorder, ct)) continue;
             var link = await c.QueryFirstAsync<(Guid From, Guid To)>(tx.Cmd("select from_user, to_user from iam.delegations where id = @linkId", new { linkId }, ct));
-            // the refusal is recorded outside the transaction it rolls back
-            await audit.Log(who, "delegation.refused", "delegation", null, new
-            {
-                from = link.From, to = link.To, reason = "chain_reaches_recorder", recorder = x.Recorder, delegator = x.Delegator,
-            }, ct: ct);
+            // the refusal rolls back the transaction it is found in: it is audited after the rollback
             throw ApiException.Forbidden(
                 $"با این جانشینی کارها و تأییدهای «{x.DelegatorName}» به «{x.RecorderName}» می‌رسد که جانشینی «{x.DelegatorName}» را از طرف او ثبت کرده است؛ " +
-                $"سپردن کار کسی به ثبت‌کنندهٔ جانشینی‌اش تصمیم خود اوست. جانشین دیگری انتخاب کنید یا از «{x.DelegatorName}» بخواهید جانشینی‌اش را خودش ثبت کند.");
+                $"سپردن کار کسی به ثبت‌کنندهٔ جانشینی‌اش تصمیم خود اوست. جانشین دیگری انتخاب کنید یا از «{x.DelegatorName}» بخواهید جانشینی‌اش را خودش ثبت کند.")
+                .Audited(who, "delegation.refused", "delegation", null, new
+                {
+                    from = link.From, to = link.To, reason = "chain_reaches_recorder", recorder = x.Recorder, delegator = x.Delegator,
+                });
         }
     }
 

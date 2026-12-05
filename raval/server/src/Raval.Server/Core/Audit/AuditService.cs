@@ -10,6 +10,15 @@ using Raval.Core.Http;
 namespace Raval.Core.Audit;
 
 /// <summary>
+/// The audit row of a refusal found inside a transaction that the refusal rolls back: written there, it would roll back
+/// with the change it refuses, and written on a connection of its own it would hold one pooled connection while waiting
+/// for another (see Db). The request's error handler writes it once the request's transactions have ended
+/// (<see cref="Raval.Core.Http.ApiException.Audited"/>), so only request code throws one; a job writes its refusals
+/// after its transaction.
+/// </summary>
+public sealed record AuditedRefusal(UserContext Who, string Action, string? ObjectType, string? ObjectId, object? Details, Guid? WorkspaceId);
+
+/// <summary>
 /// Writes audit events. Pass the business transaction so the event commits (or rolls back) with the change;
 /// <see cref="AuditSealer"/> chains committed rows into the tamper-evident hash chain afterwards.
 /// </summary>
