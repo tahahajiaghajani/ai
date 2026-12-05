@@ -402,12 +402,3 @@ export function saveBlob(blob: Blob, name: string) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
-
-export function saveDataUrl(dataUrl: string, name: string) {
-  const a = document.createElement("a");
-  a.href = dataUrl;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}

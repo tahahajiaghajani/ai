@@ -49,11 +49,18 @@
 .rpt-risk-breached { color: #dc3c3d; }
 
 /* a report or widget whose data may not leave the screen («خروجی و چاپ») prints as this notice only */
-.rpt-print-refused { display: none; }
+.rpt-print-refused { display: none; margin: 12px 0; padding: 16px; border: 1px dashed #9ca3af; border-radius: 8px; color: #374151; text-align: center; }
+/* a dashboard's title and period on paper and in its image (on screen its page header shows them) */
+.rpt-print-title { display: none; margin-bottom: 12px; }
+.rpt-print-title h2 { margin: 0 0 4px; font-size: 20px; }
+
+/* the image of a card or a dashboard (charts/snapshot.ts) shows what its print shows */
+.rpt-snapshot .no-print, .rpt-snapshot .rpt-no-export, .rpt-snapshot .ant-tabs-nav, .rpt-snapshot .ant-pagination { display: none !important; }
+.rpt-snapshot .rpt-print-refused, .rpt-snapshot .rpt-print-title { display: block; }
 
 @media print {
   .rpt-no-export { display: none !important; }
-  .rpt-print-refused { display: block; margin: 12px 0; padding: 16px; border: 1px dashed #9ca3af; border-radius: 8px; color: #374151; text-align: center; }
+  .rpt-print-refused, .rpt-print-title { display: block; }
   .rpt-infographic { border: 0; }
   .rpt-widget { break-inside: avoid; page-break-inside: avoid; }
   .ant-card { break-inside: avoid; }

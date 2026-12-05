@@ -17,10 +17,10 @@ export async function printAfter(log: () => Promise<unknown>): Promise<void> {
   }
 }
 
-/** Saves an image once the server has allowed and logged it. */
-export async function imageAfter(log: () => Promise<unknown>, save: () => void): Promise<void> {
+/** Makes and saves an image once the server has allowed and logged it. */
+export async function imageAfter(log: () => Promise<unknown>, save: () => void | Promise<void>): Promise<void> {
   await log();
-  save();
+  await save();
 }
 
 /**

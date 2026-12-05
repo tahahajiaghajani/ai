@@ -1,4 +1,4 @@
-import { forwardRef, useMemo } from "react";
+import { useMemo } from "react";
 import ReactECharts from "echarts-for-react";
 import { Empty, Table, Typography } from "antd";
 import type { Goal, QueryResult, ResultColumn, Row } from "../api";
@@ -8,15 +8,15 @@ import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, STATUS, SURFACE, TEX
 import { pivotModel, type PivotLine } from "./pivot";
 
 /**
- * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart. The ref is the ECharts component
- * (PNG export through getEchartsInstance().getDataURL()).
+ * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart (canvas: an image of the card it is in takes
+ * the chart from its instance, charts/snapshot.ts).
  */
-export const ReportChart = forwardRef<ReactECharts, {
+export function ReportChart({ result, type, settings, height = 340 }: {
   result: QueryResult;
   type: string;
   settings?: ChartSettings;
   height?: number;
-}>(function ReportChart({ result, type, settings, height = 340 }, ref) {
+}) {
   const option = useMemo(() => (type === "kpi" || type === "table" || type === "pivot" ? null : buildOption(result, type, settings)), [result, type, settings]);
   if (type === "kpi") return <KpiTiles result={result} goals={settings?.goals} />;
   if (type === "table") return <ResultTable result={result} goals={settings?.goals} />;
@@ -25,7 +25,6 @@ export const ReportChart = forwardRef<ReactECharts, {
   if (!option) return <Empty description="این نمودار برای این داده مناسب نیست؛ نوع دیگری را انتخاب کنید." />;
   return (
     <ReactECharts
-      ref={ref}
       option={option}
       notMerge
       lazyUpdate
@@ -33,7 +32,7 @@ export const ReportChart = forwardRef<ReactECharts, {
       opts={{ renderer: "canvas" }}
     />
   );
-});
+}
 
 // ---------------------------------------------------------------------------------------------- KPI tiles
 /** Stat tiles: label, compact value, change against the named previous period, and a sparkline when time is a dimension;

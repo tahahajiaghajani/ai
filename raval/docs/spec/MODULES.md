@@ -246,6 +246,13 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   is allowed and audited by the server before the browser makes it (`POST /api/reports/printed` with the spec,
   `/api/reports/{id}/printed`, `/api/dashboards/{id}/printed` with an optional `widgetId`; `format` print|png;
   audit `report.printed` / `dashboard.printed`); a print the browser starts itself (Ctrl+P) is logged as it starts.
+  An image is a PNG of a whole report card (chart, KPI tiles, table or pivot with its title, tags and narrative),
+  a dashboard widget's card, or the whole dashboard or infographic (its title, period and every widget), made in
+  the browser without a library or the server (`web/.../charts/snapshot.ts`): the part is copied with its on-screen
+  styles into an SVG `<foreignObject>`, each chart as its own image and the bundled Vazirmatn embedded, and drawn
+  on a canvas at twice its size. It shows what the print shows (`.rpt-snapshot` in `reports.css`): no controls, no
+  pager, and a widget whose data may not leave the screen as its notice. A dashboard's print and image carry its
+  title, period, unit and date (`.rpt-print-title`).
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**

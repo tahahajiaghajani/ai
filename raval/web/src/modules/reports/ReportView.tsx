@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type ReactECharts from "echarts-for-react";
 import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Tag, Tooltip, Typography, message } from "antd";
 import { AimOutlined, BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
-import { downloadPost, reportsApi, saveDataUrl, type NarrativeResult, type PrintFormat, type ReportOutput, type Visual } from "./api";
+import { downloadPost, reportsApi, saveBlob, type NarrativeResult, type PrintFormat, type ReportOutput, type Visual } from "./api";
 import { CHART_NAMES, measures as measuresOf } from "./format";
 import { combines, fittingTypes, type ChartSettings } from "./charts/options";
-import { chartPng } from "./charts/png";
+import { snapshotPng } from "./charts/snapshot";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
 import { GoalEditor } from "./GoalEditor";
@@ -25,7 +24,7 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
         <Typography.Text strong>خلاصه</Typography.Text>
         {narrative.polished && <Tag color="blue">بازنویسی با هوش مصنوعی · اعداد با داده بررسی شد</Tag>}
         {onPolish && !narrative.polished && (
-          <Button size="small" type="link" icon={<BulbOutlined />} loading={polishing} onClick={onPolish}>متن روان‌تر</Button>
+          <Button className="no-print" size="small" type="link" icon={<BulbOutlined />} loading={polishing} onClick={onPolish}>متن روان‌تر</Button>
         )}
       </Space>
       {narrative.polished ? (
@@ -39,13 +38,13 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
 }
 
 /**
- * A report result: chart (any fitting type), narrative, data table, and exports — PNG of the chart, PDF through the
- * browser's print, Excel from the server (the saved report's own export, or the ad-hoc spec). Exports are offered only
- * when the output may leave the screen (`canExport`); a print or image is allowed and audited by the server first, and
- * without the right the card prints as a notice only. The measures' goals (`visual.goals`) colour the tiles, the gauge
- * and the table's cells; whoever may change the visual sets them («هدف»). A bar, line or area chart of one grouping draws
- * every measure — two units on two value axes — each as bars or a line («سری‌ها», `visual.series`), unless one measure
- * is chosen.
+ * A report result: chart (any fitting type), narrative, data table, and exports — a PNG of the whole card as its print
+ * shows it (charts/snapshot.ts), PDF through the browser's print, Excel from the server (the saved report's own export,
+ * or the ad-hoc spec). Exports are offered only when the output may leave the screen (`canExport`); a print or image is
+ * allowed and audited by the server first, and without the right the card prints as a notice only. The measures' goals
+ * (`visual.goals`) colour the tiles, the gauge and the table's cells; whoever may change the visual sets them («هدف»). A
+ * bar, line or area chart of one grouping draws every measure — two units on two value axes — each as bars or a line
+ * («سری‌ها», `visual.series`), unless one measure is chosen.
  */
 export function ReportView({ output, title, visual, onVisualChange, reportId, height }: {
   output: ReportOutput;
@@ -55,7 +54,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   reportId?: string;
   height?: number;
 }) {
-  const chartRef = useRef<ReactECharts>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   const preferred = visual?.type ?? output.spec.chart ?? output.chart.type;
   const fitting = fittingTypes(output.result);
   const [type, setType] = useState(fitting.includes(preferred) ? preferred : output.chart.type);
@@ -64,6 +63,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   const [narrative, setNarrative] = useState<NarrativeResult>(output.narrative);
   const [polishing, setPolishing] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(false);
+  const [tableOpen, setTableOpen] = useState(!!visual?.showTable);
 
   useEffect(() => {
     const p = visual?.type ?? output.spec.chart ?? output.chart.type;
@@ -92,11 +92,12 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   // the saved report's own right, or (ad hoc) its data's
   const log = (format: PrintFormat) => (reportId ? reportsApi.reportPrinted(reportId, format) : reportsApi.printed(output.spec, title, format));
   usePrintLog(output.canExport ? () => log("print") : null);
+  // the whole card (chart, tiles, table or pivot, with its title, tags and narrative), as its print shows it
   const exportPng = async () => {
-    const inst = chartRef.current?.getEchartsInstance();
-    if (!inst) return message.info("برای این نمایش تصویر نمودار ساخته نمی‌شود؛ نوع نمودار را عوض کنید.");
+    const card = cardRef.current;
+    if (!card) return;
     try {
-      await imageAfter(() => log("png"), () => saveDataUrl(chartPng(inst), `${title ?? "report"}.png`));
+      await imageAfter(() => log("png"), async () => saveBlob(await snapshotPng(card), `${title ?? "گزارش"}.png`));
     } catch (e) {
       message.error(errorMessage(e));
     }
@@ -123,6 +124,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     <>
       {!output.canExport && <div className="rpt-print-refused">{NOT_PRINTED}</div>}
       <Card
+        ref={cardRef}
         className={output.canExport ? "rpt-chart-card" : "rpt-chart-card rpt-no-export"}
         title={title}
         extra={
@@ -158,7 +160,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
               <Dropdown
                 menu={{
                   items: [
-                    { key: "png", icon: <FileImageOutlined />, label: "تصویر نمودار (PNG)", onClick: exportPng },
+                    { key: "png", icon: <FileImageOutlined />, label: "تصویر (PNG)", onClick: exportPng },
                     { key: "pdf", icon: <PrinterOutlined />, label: "چاپ / PDF", onClick: print },
                     { key: "xlsx", icon: <FileExcelOutlined />, label: "اکسل", onClick: exportExcel },
                   ],
@@ -171,7 +173,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         }
       >
         {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-        <ReportChart ref={chartRef} result={r} type={type} settings={settings} height={height} />
+        <ReportChart result={r} type={type} settings={settings} height={height} />
         <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
           {r.period && <Tag>{r.period.label}</Tag>}
           {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}
@@ -184,8 +186,11 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         {type !== "table" && (
           <Collapse
             ghost
+            // closed, it is a control only: a print or image leaves it out
+            className={tableOpen ? undefined : "no-print"}
             style={{ marginTop: 8 }}
-            defaultActiveKey={visual?.showTable ? ["t"] : []}
+            activeKey={tableOpen ? ["t"] : []}
+            onChange={(keys) => setTableOpen(keys.includes("t"))}
             items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} goals={visual?.goals} /> }]}
           />
         )}

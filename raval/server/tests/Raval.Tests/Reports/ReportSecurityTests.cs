@@ -998,11 +998,14 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "print" })).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await Printed(reader, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "w1" })).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await Printed(nde, $"/api/dashboards/{dashboard}/printed", new { format = "print" })).StatusCode);
+        // the whole dashboard's image, as its print: the dashboard's own right (a widget whose data may not leave is its notice)
+        Assert.Equal(HttpStatusCode.OK, (await Printed(nde, $"/api/dashboards/{dashboard}/printed", new { format = "png" })).StatusCode);
         foreach (var (c, path, body) in new (HttpClient, string, object)[]
                  {
                      (vo, $"/api/reports/{report}/printed", new { format = "print" }), (nde, $"/api/reports/{report}/printed", new { format = "png" }),
                      (vo, "/api/reports/printed", new { spec, format = "print" }), (nde, "/api/reports/printed", new { spec, format = "png" }),
                      (vo, $"/api/dashboards/{dashboard}/printed", new { format = "print" }), (nde, $"/api/dashboards/{dashboard}/printed", new { format = "png", widgetId = "w1" }),
+                     (vo, $"/api/dashboards/{dashboard}/printed", new { format = "png" }),
                  })
         {
             var refused = await Printed(c, path, body);
@@ -1016,7 +1019,7 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
             select action, object_type, object_id, actor_id, details::text from core.audit_log
             where action in ('report.printed', 'dashboard.printed') and actor_id = any(@people) order by id
             """, new { people = new[] { S.TehranReader, viewOnly, noDataExport } })).ToList();
-        Assert.Equal(5, rows.Count); // the allowed ones only
+        Assert.Equal(6, rows.Count); // the allowed ones only
         Assert.Equal(("report.printed", "report", report, S.TehranReader), (rows[0].Action, rows[0].ObjectType, rows[0].ObjectId, rows[0].ActorId));
         Assert.Contains("\"print\"", rows[0].Details);
         Assert.Equal(("report.printed", "dataset", ReportSeed.Dataset), (rows[1].Action, rows[1].ObjectType, rows[1].ObjectId));
@@ -1025,6 +1028,9 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(("dashboard.printed", "dashboard", dashboard), (rows[2].Action, rows[2].ObjectType, rows[2].ObjectId));
         Assert.Contains("w1", rows[3].Details);
         Assert.Equal(noDataExport, rows[4].ActorId);
+        Assert.Equal(("dashboard.printed", noDataExport), (rows[5].Action, rows[5].ActorId));
+        Assert.Contains("\"png\"", rows[5].Details);
+        Assert.DoesNotContain("w1", rows[5].Details);
     }
 
     private async Task GenerateInsights()
