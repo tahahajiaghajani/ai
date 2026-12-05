@@ -57,7 +57,7 @@ public static class ServerHost
         s.AddSingleton(options);
         s.AddSingleton(hardware);
         s.AddSingleton(profile);
-        s.AddSingleton(sp => new Db(options, profile, sp.GetRequiredService<ILogger<Db>>()));
+        s.AddSingleton(sp => new Db(options, profile, sp.GetRequiredService<ILogger<Db>>(), limited: true));
         s.AddSingleton<SettingsService>();
         if (!string.IsNullOrWhiteSpace(options.Security.MasterKey)) s.AddSingleton<SecretProtector>();
         s.AddSingleton<AccessService>();
@@ -158,6 +158,7 @@ public static class ServerHost
         app.UseRouting();
         app.UseAuthentication();
         app.UseMiddleware<ActiveRequestMiddleware>();
+        app.UseMiddleware<DbPathMiddleware>();
         app.UseMiddleware<RequestGuardMiddleware>();
         app.UseRateLimiter();
         app.UseAuthorization();

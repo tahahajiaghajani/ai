@@ -85,6 +85,9 @@ public sealed class HostingModule : IModule
     {
         services.AddSingleton<DatabaseProbe>();
         services.AddSingleton<ReadinessProbe>();
+        // the server-side limits of database statements follow the settings section «database» (Core/Data/DbLimits.cs)
+        services.AddSingleton<DbLimitsRefresher>();
+        services.AddHostedService(sp => sp.GetRequiredService<DbLimitsRefresher>());
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)

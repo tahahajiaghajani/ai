@@ -122,8 +122,8 @@ public static class ErrorHandling
                 if (ex is ApiException { Status: 429 or 503, Extra: { } wait }
                     && JsonSerializer.SerializeToElement(wait, Json.Options) is { ValueKind: JsonValueKind.Object } w && w.TryGetProperty("retryAfter", out var retryAfter))
                     ctx.Response.Headers.RetryAfter = retryAfter.ToString();
-                // the database was busy (pool timeout, statement timeout): a client may try again shortly
-                if (code is "db_unavailable" or "db_timeout") ctx.Response.Headers.RetryAfter = "5";
+                // the database was busy (pool timeout, statement or lock timeout): a client may try again shortly
+                if (code is "db_unavailable" or "db_timeout" or "db_locked") ctx.Response.Headers.RetryAfter = "5";
                 await ctx.Response.WriteAsync(JsonSerializer.Serialize(new { status, code, title, errors, extra, traceId = ctx.TraceIdentifier }, Json.Options));
             }
         });
@@ -138,7 +138,10 @@ public static class ErrorHandling
         PostgresException { SqlState: "23505" } => (409, "duplicate", "این مقدار تکراری است.", null, null),
         PostgresException { SqlState: "23503" } => (409, "in_use", "این مورد به داده‌های دیگری وابسته است.", null, null),
         PostgresException { SqlState: "40001" or "40P01" } => (409, "retry", "تداخل هم‌زمانی؛ دوباره تلاش کنید.", null, null),
-        PostgresException { SqlState: "57014" } => (503, "db_timeout", "پایگاه داده دیر پاسخ داد؛ کمی بعد دوباره تلاش کنید.", null, null),
+        // a statement past its time limit (Core/Data/DbLimits.cs)
+        PostgresException { SqlState: "57014" } => (503, "db_timeout", "اجرای این درخواست از مهلت پایگاه داده گذشت؛ اگر فهرست یا جستجوی بزرگی است آن را محدودتر کنید، وگرنه کمی بعد دوباره تلاش کنید.", null, null),
+        // a wait for a row or table that another transaction holds past its limit (a long import, a busy case)
+        PostgresException { SqlState: "55P03" } => (503, "db_locked", "داده‌ای که این درخواست لازم دارد در دست کار دیگری است؛ کمی بعد دوباره تلاش کنید.", null, null),
         // only a busy or unreachable database is "unavailable" (with Retry-After): a request the database refuses for its
         // content is refused again on every try
         NpgsqlException n when DbErrors.Transient(n) => (503, "db_unavailable", "پایگاه داده در دسترس نیست؛ کمی بعد دوباره تلاش کنید.", null, null),

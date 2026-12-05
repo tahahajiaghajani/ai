@@ -48,6 +48,8 @@ public sealed class VectorIndexes(Db db, ILogger<VectorIndexes> log)
         try
         {
             if (_ready.ContainsKey(name)) return;
+            // building the index takes as long as the chunks need, and waits for the transactions open on them
+            using var unlimited = DbLimits.For(DbPath.Maintenance);
             await using var c = await db.OpenAsync(ct);
             var valid = await c.ExecuteScalarAsync<bool?>(new CommandDefinition("""
                 select i.indisvalid from pg_class x join pg_index i on i.indexrelid = x.oid join pg_namespace n on n.oid = x.relnamespace
@@ -92,6 +94,7 @@ public sealed class VectorIndexes(Db db, ILogger<VectorIndexes> log)
         {
             if (model == activeModel) continue;
             if (await db.Scalar<bool>("select exists(select 1 from docs.chunks where embed_model = @model)", new { model }, ct)) continue;
+            using var unlimited = DbLimits.For(DbPath.Maintenance);
             await using var c = await db.OpenAsync(ct);
             await c.ExecuteAsync(new CommandDefinition($"drop index concurrently if exists docs.{name}", commandTimeout: 0, cancellationToken: ct));
             await c.ExecuteAsync(new CommandDefinition("delete from docs.vector_indexes where name = @name", new { name }, cancellationToken: ct));

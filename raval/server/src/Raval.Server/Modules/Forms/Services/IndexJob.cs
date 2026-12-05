@@ -47,6 +47,8 @@ public sealed class IndexJob(Db db, FormStore forms, ILogger<IndexJob> log) : IJ
         var existing = (await db.Query<(string FieldKey, string IndexName, string Expression, string Status)>(
             "select field_key, index_name, expression, status from forms.field_indexes where form_id = @formId", new { formId }, ct)).ToList();
 
+        // a concurrent index build takes as long as the form's records need, and waits for the transactions open on them
+        using var unlimited = DbLimits.For(DbPath.Maintenance);
         await using var c = await db.OpenAsync(ct);
         foreach (var e in existing.Where(e => !wanted.TryGetValue(e.FieldKey, out var expr) || expr != e.Expression))
         {

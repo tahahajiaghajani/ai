@@ -314,7 +314,9 @@ public sealed class JobWorker(
                     new { id = job.Id, p = new Jsonb(JsonSerializer.SerializeToNode(p, Json.Options)) }),
             };
             var token = run.Cts.Token;
-            work = Task.Run(() => handler.Handle(ctx, token), CancellationToken.None);
+            // the handler's statements run under the job path's database limits (Core/Data/DbLimits.cs)
+            using (DbLimits.For(DbPath.Job))
+                work = Task.Run(() => handler.Handle(ctx, token), CancellationToken.None);
         }
         catch
         {

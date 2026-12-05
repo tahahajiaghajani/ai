@@ -18,12 +18,13 @@ export default function OperationsPage() {
     ...(can("manage_system") ? [{ key: "monitoring", label: "پایش و هشدار", children: <Monitoring /> }] : []),
     ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
-    // the settings sections «storage», «general», «documents» and «reports» (server: Perm.ManageSystem)
+    // the settings sections «storage», «general», «documents», «reports» and «database» (server: Perm.ManageSystem)
     ...(can("manage_system") ? [
       { key: "storage", label: "فایل‌ها", children: <Storage /> },
       { key: "general", label: "تنظیمات عمومی", children: <General /> },
       { key: "documents", label: "اسناد", children: <DocumentsSettings /> },
       { key: "reports", label: "گزارش‌ها", children: <ReportsSettings /> },
+      { key: "database", label: "پایگاه داده", children: <DatabaseLimits /> },
     ] : []),
   ];
   return (
@@ -295,6 +296,30 @@ function DocumentsSettings() {
           <NumberItem name="ragContextChars" label="بیشترین متن فرستاده به مدل (نویسه)" min={2000} max={200_000} />
           <NumberItem name="minRelevance" label="کمترین ارتباط برای پاسخ (۰ تا ۱)" min={0} max={1} step={0.05} precision={2} />
           <NumberItem name="minVectorSimilarity" label="کمترین شباهت معنایی (وابسته به مدل)" min={0.05} max={0.95} step={0.05} precision={2} />
+        </Space>
+      </Card>
+    </SettingsForm>
+  );
+}
+
+/** Settings section «database» (server: DatabaseSettings): the server-side time limits of database statements, by path. */
+function DatabaseLimits() {
+  return (
+    <SettingsForm section="database" title="مهلت دستورهای پایگاه داده">
+      <Typography.Paragraph type="secondary">
+        دستوری که از مهلت خود بگذرد، یا بیش از مهلت منتظر داده‌ای بماند که در دست کار دیگری است، متوقف می‌شود: درخواست پیام «کمی بعد دوباره تلاش کنید» می‌گیرد و کار پس‌زمینه دوباره اجرا می‌شود. مهلت گزارش‌ها در زبانهٔ «گزارش‌ها» است. تغییرها تا ۱۵ ثانیه بعد روی همهٔ سرورها اعمال می‌شوند.
+      </Typography.Paragraph>
+      <Card size="small" type="inner" title="درخواست‌ها" style={{ marginBottom: 16 }}>
+        <Space wrap size="large">
+          <NumberItem name="requestSeconds" label="هر دستور (ثانیه)" min={5} max={600} />
+          <NumberItem name="requestLockSeconds" label="انتظار برای داده‌ای در دست کار دیگر (ثانیه)" min={1} max={60} />
+        </Space>
+      </Card>
+      <Card size="small" type="inner" title="خروجی، ورود داده و کارهای پس‌زمینه" style={{ marginBottom: 16 }}>
+        <Space wrap size="large">
+          <NumberItem name="exportSeconds" label="هر دستور خروجی یا ورود داده (ثانیه)" min={30} max={3600} />
+          <NumberItem name="jobSeconds" label="هر دستور کار پس‌زمینه (ثانیه)" min={30} max={7200} />
+          <NumberItem name="backgroundLockSeconds" label="انتظار برای داده‌ای در دست کار دیگر (ثانیه)" min={1} max={600} />
         </Space>
       </Card>
     </SettingsForm>

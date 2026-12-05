@@ -93,6 +93,38 @@ describe("operations settings tabs", () => {
     await waitFor(() => tabs(page.div).length > 0, "the tabs");
     expect(tabs(page.div)).not.toContain("اسناد");
     expect(tabs(page.div)).not.toContain("گزارش‌ها");
+    expect(tabs(page.div)).not.toContain("پایگاه داده");
+    await page.unmount();
+  });
+});
+
+describe("database limits", () => {
+  afterEach(() => {
+    message.destroy();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+    auth.codes.clear();
+  });
+
+  it("saves the time limits of requests, exports and jobs", async () => {
+    auth.codes.add("manage_system");
+    let state: Record<string, any> = { requestSeconds: 30, requestLockSeconds: 5, exportSeconds: 300, jobSeconds: 600, backgroundLockSeconds: 30 };
+    const calls = fakeApi({
+      "GET /admin/settings/database": () => state,
+      "PUT /admin/settings/database": (body) => (state = { ...body }),
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=database");
+    await waitFor(() => !!page.div.querySelector("input#requestSeconds"), "the database settings");
+    expect(tabs(page.div)).toContain("پایگاه داده");
+    expect(input(page.div, "requestLockSeconds").value).toBe("5");
+    expect(input(page.div, "jobSeconds").value).toBe("600");
+    typeInto(input(page.div, "requestSeconds"), "45");
+    typeInto(input(page.div, "exportSeconds"), "900");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    const put = calls.find((c) => c.method === "PUT")!;
+    expect(put.path).toBe("/admin/settings/database");
+    expect(put.body).toEqual({ requestSeconds: 45, requestLockSeconds: 5, exportSeconds: 900, jobSeconds: 600, backgroundLockSeconds: 30 });
     await page.unmount();
   });
 });

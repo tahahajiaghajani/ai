@@ -36,12 +36,43 @@ namespace Raval.Core.Data;
 /// turn: that code must not run them while work it forked may run its own. The transaction waits for the turn in
 /// progress before it commits or rolls back; forked work that asks later runs outside it, on a connection of its own.
 /// </para>
+/// <para>
+/// The server's database (<c>limited</c>) runs every statement under server-side limits of its path (<see cref="DbLimits"/>,
+/// <see cref="DatabaseSettings"/>): its connections start with a request's, and a flow on another path (an export, a
+/// job, an index build) sets its own on each connection it opens.
+/// </para>
 /// </summary>
 public sealed class Db : IAsyncDisposable
 {
     public NpgsqlDataSource Source { get; }
     public string ConnectionString { get; }
     private readonly ILogger? _log;
+
+    /// <summary>The client's own timeout of a statement (seconds): a backstop behind the server-side limits.</summary>
+    public const int DefaultCommandTimeout = 60;
+
+    /// <summary>The limits the server's connections start with (their startup options): a request's, as the settings
+    /// have them by default. A path with other limits sets its own on each connection it opens (<see cref="OpenAsync"/>).</summary>
+    public static readonly DbBudget Startup = new DatabaseSettings().For(DbPath.Request);
+
+    private readonly bool _limited;
+    private volatile DatabaseSettings _limits = new();
+
+    /// <summary>
+    /// The server's statement limits by path (<see cref="DbLimitsRefresher"/> keeps them as the settings say). Only the
+    /// server's database has them (<c>limited</c>); the command line's tools and tests' own connections run without.
+    /// </summary>
+    public DatabaseSettings Limits
+    {
+        get => _limits;
+        set => _limits = value;
+    }
+
+    /// <summary>Whether statements run under <see cref="Limits"/>.</summary>
+    public bool Limited => _limited;
+
+    /// <summary>The limits of this flow's statements (<see cref="DbLimits.Path"/>); none without <see cref="Limited"/>.</summary>
+    public DbBudget Budget => _limited ? _limits.For(DbLimits.Path) : DbBudget.None;
 
     /// <summary>A connection asked from the pool while a transaction of the same flow holds one throws instead of
     /// being logged (Debug builds and tests).</summary>
@@ -80,14 +111,17 @@ public sealed class Db : IAsyncDisposable
     private static readonly AsyncLocal<Lease?> Lent = new();
     private static readonly ConcurrentDictionary<string, byte> Reported = new();
 
-    public Db(RavalOptions options, HardwareProfile profile, ILogger<Db>? log = null)
+    /// <param name="limited">The server's database: every statement runs under the server-side limits of its path
+    /// (<see cref="Limits"/>); the command line's tools leave it off.</param>
+    public Db(RavalOptions options, HardwareProfile profile, ILogger<Db>? log = null, bool limited = false)
     {
         DapperConfig.EnsureConfigured();
-        ConnectionString = BuildConnectionString(options, profile.DbPoolSize);
+        ConnectionString = BuildConnectionString(options, profile.DbPoolSize, limited ? Startup : null);
         var b = new NpgsqlDataSourceBuilder(ConnectionString);
         b.EnableDynamicJson();
         Source = b.Build();
         _log = log;
+        _limited = limited;
     }
 
     /// <summary>For tests and tools that have a connection string already.</summary>
@@ -100,7 +134,9 @@ public sealed class Db : IAsyncDisposable
         Source = b.Build();
     }
 
-    public static string BuildConnectionString(RavalOptions o, int poolSize)
+    /// <param name="startup">Limits every connection starts with (PostgreSQL startup options); a connection back in the
+    /// pool returns to them (its session is reset: <c>NoResetOnClose = false</c>).</param>
+    public static string BuildConnectionString(RavalOptions o, int poolSize, DbBudget? startup = null)
     {
         var cs = new NpgsqlConnectionStringBuilder
         {
@@ -112,14 +148,41 @@ public sealed class Db : IAsyncDisposable
             MaxPoolSize = o.Db.MaxPoolSize > 0 ? o.Db.MaxPoolSize : Math.Max(poolSize, 10),
             MinPoolSize = 2,
             Timeout = 15,
-            CommandTimeout = 60,
+            CommandTimeout = DefaultCommandTimeout,
             ApplicationName = "raval",
             Multiplexing = false,
             KeepAlive = 30,
             ConnectionIdleLifetime = 120,
             NoResetOnClose = false,
         };
+        if (startup is { } b)
+            cs.Options = $"-c statement_timeout={DbLimits.Milliseconds(b.Statement)} -c lock_timeout={DbLimits.Milliseconds(b.Lock)}";
         return cs.ConnectionString;
+    }
+
+    /// <summary>
+    /// The client's own timeout of a statement of this flow (seconds), when the connection's
+    /// (<see cref="DefaultCommandTimeout"/>) would stop it before the server-side limit of its path: that limit and 15
+    /// seconds, or none (0) on a path without a limit; null otherwise. Statements outside the helpers, <see cref="Tx{T}"/>
+    /// and <see cref="DbExtensions.Cmd"/> keep the connection's timeout (the server-side limit still applies to them).
+    /// </summary>
+    public int? CommandTimeout()
+    {
+        if (!_limited) return null;
+        var statement = Budget.Statement;
+        if (statement <= TimeSpan.Zero) return 0;
+        var seconds = (int)Math.Ceiling(statement.TotalSeconds) + 15;
+        return seconds <= DefaultCommandTimeout ? null : seconds;
+    }
+
+    /// <summary>The client timeout of a statement on <paramref name="tx"/>: its database's, when it is the transaction of
+    /// <see cref="Tx{T}"/> or <see cref="Within{T}"/> on this flow; the connection's otherwise.</summary>
+    internal static int? CommandTimeoutOf(NpgsqlTransaction? tx)
+    {
+        if (tx is null) return null;
+        for (var a = Current.Value; a is not null; a = a.Outer)
+            if (ReferenceEquals(a.Tx, tx)) return a.Owner.CommandTimeout();
+        return null;
     }
 
     /// <summary>The transaction of this database open on the current async flow.</summary>
@@ -186,7 +249,23 @@ public sealed class Db : IAsyncDisposable
     public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct = default)
     {
         if (Joined() is not null) Nested();
-        return await Source.OpenConnectionAsync(ct);
+        var c = await Source.OpenConnectionAsync(ct);
+        // a path whose limits are not the ones the connection started with sets its own, for as long as it holds the
+        // connection (the pool resets the session when it is returned)
+        if (Budget is var b && _limited && b != Startup)
+        {
+            try
+            {
+                await c.ExecuteAsync(new CommandDefinition("select set_config('statement_timeout', @s, false), set_config('lock_timeout', @l, false)",
+                    new { s = DbLimits.Milliseconds(b.Statement), l = DbLimits.Milliseconds(b.Lock) }, cancellationToken: ct));
+            }
+            catch
+            {
+                await c.DisposeAsync();
+                throw;
+            }
+        }
+        return c;
     }
 
     private void Nested()
@@ -298,24 +377,24 @@ public sealed class Db : IAsyncDisposable
     }
 
     public Task<IEnumerable<T>> Query<T>(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.QueryAsync<T>(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
+        Run((c, tx) => c.QueryAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     public Task<T?> One<T>(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.QueryFirstOrDefaultAsync<T>(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
+        Run((c, tx) => c.QueryFirstOrDefaultAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     public Task<T?> Scalar<T>(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.ExecuteScalarAsync<T>(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
+        Run((c, tx) => c.ExecuteScalarAsync<T>(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     public Task<int> Exec(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => c.ExecuteAsync(new CommandDefinition(sql, args, tx, cancellationToken: ct)), ct);
+        Run((c, tx) => c.ExecuteAsync(new CommandDefinition(sql, args, tx, CommandTimeout(), cancellationToken: ct)), ct);
 
     /// <summary>Rows as JSON objects with camelCase keys; jsonb columns are parsed (for API responses of ad-hoc queries).</summary>
     public Task<List<JsonObject>> Rows(string sql, object? args = null, CancellationToken ct = default) =>
-        Run((c, tx) => ReadRows(c, tx, sql, args, ct), ct);
+        Run((c, tx) => ReadRows(c, tx, sql, args, CommandTimeout(), ct), ct);
 
-    private static async Task<List<JsonObject>> ReadRows(NpgsqlConnection c, NpgsqlTransaction? tx, string sql, object? args, CancellationToken ct)
+    private static async Task<List<JsonObject>> ReadRows(NpgsqlConnection c, NpgsqlTransaction? tx, string sql, object? args, int? timeout, CancellationToken ct)
     {
-        await using var r = (System.Data.Common.DbDataReader)await c.ExecuteReaderAsync(new CommandDefinition(sql, args, tx, cancellationToken: ct));
+        await using var r = (System.Data.Common.DbDataReader)await c.ExecuteReaderAsync(new CommandDefinition(sql, args, tx, timeout, cancellationToken: ct));
         var list = new List<JsonObject>();
         var names = Enumerable.Range(0, r.FieldCount).Select(i => Http.SnakeToCamel.Instance.ConvertName(r.GetName(i))).ToArray();
         var types = Enumerable.Range(0, r.FieldCount).Select(i => r.GetDataTypeName(i)).ToArray();
@@ -406,7 +485,8 @@ public sealed class AfterCommitWork
 
 public static class DbExtensions
 {
-    /// <summary>Dapper CommandDefinition bound to a transaction.</summary>
+    /// <summary>Dapper CommandDefinition bound to a transaction (with the client timeout the flow's path needs,
+    /// <see cref="Db.CommandTimeout"/>).</summary>
     public static CommandDefinition Cmd(this NpgsqlTransaction tx, string sql, object? args = null, CancellationToken ct = default) =>
-        new(sql, args, tx, cancellationToken: ct);
+        new(sql, args, tx, Db.CommandTimeoutOf(tx), cancellationToken: ct);
 }
