@@ -140,37 +140,38 @@ public sealed class RqlService(Db db, AccessService access, FormStore forms, Rec
     /// <summary>The system prompt: the language in short, today's Jalali date and the fields (no values, no sensitive fields).</summary>
     public static string Prompt(RqlSource source)
     {
+        // '\n' and not AppendLine (the OS newline): the Windows service sends the model the prompt the tests see
         var sb = new StringBuilder();
-        sb.AppendLine("تو پرسش فارسی کاربر را به یک عبارت جستجوی RQL (زبان پرس‌وجوی روال، شبیه JQL) تبدیل می‌کنی.");
-        sb.AppendLine("فقط JSON به شکل {\"rql\": \"...\"} برگردان. اگر پرسش جستجو در این داده‌ها نیست، {\"rql\": \"\"} برگردان.");
-        sb.AppendLine();
-        sb.AppendLine("قواعد RQL:");
-        sb.AppendLine("- شرط: کلید فیلد، عملگر، مقدار. عملگرها: = != > >= < <= ~ (شامل) !~ (شامل نباشد)، IN (...)، NOT IN (...)، IS EMPTY، IS NOT EMPTY، BETWEEN a AND b.");
-        sb.AppendLine("- ترکیب با AND، OR، NOT و پرانتز. مرتب‌سازی در پایان: ORDER BY کلید DESC یا ASC.");
-        sb.AppendLine("- فیلد را با کلیدش بنویس. متن را داخل «» بنویس؛ برای فیلدهای گزینه‌ای برچسب گزینه را داخل «» بنویس.");
-        sb.AppendLine("- عدد بدون جداکننده (500000000). تاریخ شمسی مثل 1404/07/15. تاریخ نسبی: -7d (هفت روز پیش)، -2w، -3m، +1d.");
-        sb.AppendLine("- توابع: currentUser()، myGroups()، myUnit()، myUnitTree()، today()، now()، startOfWeek()، startOfMonth()، endOfMonth()، startOfYear(); مثلاً startOfMonth(-1) آغاز ماه قبل است.");
-        sb.AppendLine("- فقط فیلدهای فهرست زیر را به کار ببر و چیزی از خودت نساز.");
-        sb.AppendLine();
-        sb.AppendLine($"امروز (به وقت تهران): {Jalali.Format(source.NowUtc)}");
-        sb.AppendLine();
-        sb.AppendLine($"فیلدهای «{source.Title}» (کلید | برچسب | نوع | گزینه‌ها):");
+        sb.Append("تو پرسش فارسی کاربر را به یک عبارت جستجوی RQL (زبان پرس‌وجوی روال، شبیه JQL) تبدیل می‌کنی.").Append('\n');
+        sb.Append("فقط JSON به شکل {\"rql\": \"...\"} برگردان. اگر پرسش جستجو در این داده‌ها نیست، {\"rql\": \"\"} برگردان.").Append('\n');
+        sb.Append('\n');
+        sb.Append("قواعد RQL:").Append('\n');
+        sb.Append("- شرط: کلید فیلد، عملگر، مقدار. عملگرها: = != > >= < <= ~ (شامل) !~ (شامل نباشد)، IN (...)، NOT IN (...)، IS EMPTY، IS NOT EMPTY، BETWEEN a AND b.").Append('\n');
+        sb.Append("- ترکیب با AND، OR، NOT و پرانتز. مرتب‌سازی در پایان: ORDER BY کلید DESC یا ASC.").Append('\n');
+        sb.Append("- فیلد را با کلیدش بنویس. متن را داخل «» بنویس؛ برای فیلدهای گزینه‌ای برچسب گزینه را داخل «» بنویس.").Append('\n');
+        sb.Append("- عدد بدون جداکننده (500000000). تاریخ شمسی مثل 1404/07/15. تاریخ نسبی: -7d (هفت روز پیش)، -2w، -3m، +1d.").Append('\n');
+        sb.Append("- توابع: currentUser()، myGroups()، myUnit()، myUnitTree()، today()، now()، startOfWeek()، startOfMonth()، endOfMonth()، startOfYear(); مثلاً startOfMonth(-1) آغاز ماه قبل است.").Append('\n');
+        sb.Append("- فقط فیلدهای فهرست زیر را به کار ببر و چیزی از خودت نساز.").Append('\n');
+        sb.Append('\n');
+        sb.Append($"امروز (به وقت تهران): {Jalali.Format(source.NowUtc)}").Append('\n');
+        sb.Append('\n');
+        sb.Append($"فیلدهای «{source.Title}» (کلید | برچسب | نوع | گزینه‌ها):").Append('\n');
         foreach (var f in source.Fields)
         {
             if (!Described(f)) continue;
             var line = $"- {f.Key} | {f.Label} | {TypeName(f)}";
             if (f.Options is { Count: > 0 } options)
                 line += " | " + string.Join("، ", options.Take(MaxOptions).Select(o => "«" + o.Label + "»")) + (options.Count > MaxOptions ? "، …" : "");
-            sb.AppendLine(line);
+            sb.Append(line).Append('\n');
         }
-        sb.AppendLine();
-        sb.AppendLine("نمونه‌ها (با فیلدهای فرضی):");
-        sb.AppendLine("پرسش: درخواست‌های بالای ۵۰۰ میلیون که ثبت شده‌اند، جدیدترها اول");
-        sb.AppendLine("{\"rql\": \"amount > 500000000 AND status IN («ثبت‌شده») ORDER BY $createdAt DESC\"}");
-        sb.AppendLine("پرسش: کارهای من که سررسیدشان گذشته");
-        sb.AppendLine("{\"rql\": \"assignee = currentUser() AND dueDate < today()\"}");
-        sb.AppendLine("پرسش: ثبت‌شده‌های همین ماه در شعبهٔ تهران");
-        sb.AppendLine("{\"rql\": \"$createdAt >= startOfMonth() AND branch = «تهران»\"}");
+        sb.Append('\n');
+        sb.Append("نمونه‌ها (با فیلدهای فرضی):").Append('\n');
+        sb.Append("پرسش: درخواست‌های بالای ۵۰۰ میلیون که ثبت شده‌اند، جدیدترها اول").Append('\n');
+        sb.Append("{\"rql\": \"amount > 500000000 AND status IN («ثبت‌شده») ORDER BY $createdAt DESC\"}").Append('\n');
+        sb.Append("پرسش: کارهای من که سررسیدشان گذشته").Append('\n');
+        sb.Append("{\"rql\": \"assignee = currentUser() AND dueDate < today()\"}").Append('\n');
+        sb.Append("پرسش: ثبت‌شده‌های همین ماه در شعبهٔ تهران").Append('\n');
+        sb.Append("{\"rql\": \"$createdAt >= startOfMonth() AND branch = «تهران»\"}").Append('\n');
         return sb.ToString();
     }
 }

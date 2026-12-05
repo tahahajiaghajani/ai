@@ -414,12 +414,12 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
             گزینه‌های داده‌شده را عیناً بنویس.
             فیلدها:
             """);
-        sb.AppendLine();
+        sb.Append('\n'); // not AppendLine (the OS newline): the same prompt from the Windows service as from the tests
         foreach (var f in fields)
         {
             sb.Append("- ").Append(f.Key).Append(": ").Append(f.Label).Append(" (").Append(FieldTypes.Labels.GetValueOrDefault(f.Type, f.Type)).Append(')');
             if (f.Options is { Count: > 0 } o) sb.Append(" گزینه‌ها: ").Append(string.Join("، ", o.Select(x => x.Label)));
-            sb.AppendLine();
+            sb.Append('\n');
         }
         return sb.ToString();
     }

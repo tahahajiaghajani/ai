@@ -96,6 +96,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             Assert.Contains("form:loan", schema);
             Assert.DoesNotContain("nationalCode", schema);
             Assert.DoesNotContain("nationalCode", string.Join("\n", seen.Messages.Select(m => m.Content)));
+            Assert.DoesNotContain('\r', string.Join("\n", seen.Messages.Select(m => m.Content))); // the same lines from the Windows service
             Assert.DoesNotContain("audit", seen.JsonSchema!["properties"]!["dataset"]!["enum"]!.AsArray().Select(x => x!.ToString()));
 
             // unusable model output → the rule parser answers
