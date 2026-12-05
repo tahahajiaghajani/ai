@@ -16,7 +16,7 @@ import { tryEval } from "@/lib/expr";
 import { enDigits, faNum, numberToWords } from "@/lib/persian";
 import { cardBank, validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "@/lib/validators";
 import {
-  COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
+  ARRAY_TYPES, COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
   type Component, type FieldComponent, type FieldStates, type FormSchema,
 } from "./schema";
 
@@ -103,11 +103,19 @@ export function validateForm(schema: FormSchema, data: Record<string, any>, stat
       errors[f.key] = requiredMessage(f);
       continue;
     }
-    if (empty(v)) continue;
-    const err = checkValue(f, v, scope);
+    // an empty list still has to reach the designer's minimum (read as no items)
+    if (empty(v) && !hasMinItems(f)) continue;
+    const err = checkValue(f, empty(v) ? [] : v, scope);
     if (err) errors[f.key] = err;
   }
   return errors;
+}
+
+/** A list-valued field (grid, multiselect, checkboxes, users, files) with a minimum number of rows or items: the minimum
+ *  holds when the value is empty too, whether or not the field is required (server: FormValidator.HasMinItems). */
+export function hasMinItems(f: FieldComponent): boolean {
+  const positive = (x: unknown) => x !== undefined && x !== null && x !== "" && Number(x) > 0;
+  return ARRAY_TYPES.includes(f.type) && ((f.type === "grid" && positive(f.minRows)) || positive(f.validation?.min));
 }
 
 /** String(v) of JavaScript. */
@@ -253,8 +261,9 @@ function checkGrid(f: FieldComponent, rows: unknown[], scope: Record<string, any
       const cv = row?.[c.key];
       const prefix = `ردیف ${faNum(i + 1)}: `;
       if (c.required && (c.type === "checkbox" ? cv !== true : empty(cv))) return prefix + requiredMessage(c);
-      if (empty(cv)) continue;
-      const err = checkType(c, cv) ?? checkRules(c, cv, sc);
+      if (empty(cv) && !hasMinItems(c)) continue;
+      const value = empty(cv) ? [] : cv;
+      const err = checkType(c, value) ?? checkRules(c, value, sc);
       if (err) return prefix + err;
     }
   }

@@ -104,8 +104,38 @@ describe("parity with the server's FormValidator", () => {
     expect(d.managerName ?? null).toBeNull(); // the browser leaves "no value" out of the object; JSON sends it as missing, the server stores null
     expect(d.items.map((r: any) => r.line)).toEqual([1000, 400]);
     expect(validateForm(s, { items: [{ qty: 1 }] }).items).toBe("ردیف ۱: «شرح» لازم است.");
-    expect(validateForm(s, { items: [] }).items).toBeUndefined();
+    expect(validateForm(s, { items: [] }).items).toBe("دست‌کم ۱ ردیف لازم است."); // a minimum holds on an empty grid, required or not
     expect(validateForm(s, { items: [{ title: "a" }, { title: "b" }, { title: "c" }, { title: "d" }] }).items).toBe("حداکثر ۳ ردیف مجاز است.");
     expect(validateForm(s, { items: [{ title: "a", qty: "x" }] }).items).toBe("ردیف ۱: عدد درست نیست.");
+  });
+
+  // a designer's minimum number of rows or items holds when the value is empty too, not only when «required» is ticked
+  it("minimum items hold on empty values", () => {
+    const s = S(`{"components":[
+      {"type":"checkbox","key":"guaranteed","label":"ضمانت دارد"},
+      {"type":"grid","key":"guarantors","label":"ضامن‌ها","minRows":2,"visibleIf":"guaranteed","components":[
+        {"type":"text","key":"name","label":"نام"},
+        {"type":"checkboxes","key":"docs","label":"مدارک","options":[{"value":"id","label":"شناسنامه"},{"value":"pay","label":"فیش"}],"validation":{"min":1}}]},
+      {"type":"multiselect","key":"tags","label":"برچسب","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"}],"validation":{"min":2}},
+      {"type":"users","key":"reviewers","label":"بازبین‌ها","validation":{"min":1}},
+      {"type":"files","key":"scans","label":"اسکن‌ها","validation":{"min":1}},
+      {"type":"grid","key":"notes","label":"یادداشت‌ها","validation":{"min":1},"components":[{"type":"text","key":"t","label":"متن"}]},
+      {"type":"grid","key":"free","label":"آزاد","components":[{"type":"text","key":"t","label":"متن"}]},
+      {"type":"multiselect","key":"zero","label":"صفر","options":[{"value":"a","label":"الف"}],"validation":{"min":0,"max":1}},
+      {"type":"users","key":"locked","label":"قفل","validation":{"min":1},"readOnlyIf":"true"}]}`);
+    for (const data of [{ guaranteed: true }, { guaranteed: true, guarantors: [], tags: [], reviewers: null, scans: [], notes: [], free: [], zero: [] }]) {
+      // no minimum, a zero minimum, a read-only field: no error
+      expect(validateForm(s, data)).toEqual({
+        guarantors: "دست‌کم ۲ ردیف لازم است.", tags: "دست‌کم ۲ مورد انتخاب کنید.", reviewers: "دست‌کم ۱ مورد انتخاب کنید.",
+        scans: "دست‌کم ۱ مورد انتخاب کنید.", notes: "دست‌کم ۱ مورد انتخاب کنید.",
+      });
+    }
+    // a hidden grid is not checked; a row's cell keeps its own minimum
+    expect(validateForm(s, { guaranteed: false }).guarantors).toBeUndefined();
+    expect(validateForm(s, { guaranteed: true, guarantors: [{ name: "الف", docs: ["id"] }, { name: "ب" }] }).guarantors).toBe("ردیف ۲: دست‌کم ۱ مورد انتخاب کنید.");
+    expect(validateForm(s, {
+      guaranteed: true, guarantors: [{ name: "الف", docs: ["id"] }, { name: "ب", docs: ["pay"] }], tags: ["a", "b"],
+      reviewers: [{ id: "0197a5a4-2d3a-7000-8000-000000000001", name: "x" }], scans: [{ id: "0197a5a4-2d3a-7000-8000-000000000002", name: "a.pdf" }], notes: [{ t: "x" }],
+    })).toEqual({});
   });
 });

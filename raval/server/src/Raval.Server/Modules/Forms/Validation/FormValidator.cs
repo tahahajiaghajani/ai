@@ -147,12 +147,18 @@ public sealed class FormValidator(ExprRunner expr)
                 errors[f.Key] = [Required(f)];
                 continue;
             }
-            if (Empty(v)) continue;
-            var err = CheckValue(f, v!, scope);
+            // an empty list still has to reach the designer's minimum (read as no items)
+            if (Empty(v) && !HasMinItems(f)) continue;
+            var err = CheckValue(f, Empty(v) ? new JsonArray() : v!, scope);
             if (err is not null) errors[f.Key] = [err];
         }
         return errors;
     }
+
+    /// <summary>A list-valued field (grid, multiselect, checkboxes, users, files) with a minimum number of rows or items:
+    /// the minimum holds when the value is empty too, whether or not the field is required (web: minItems).</summary>
+    public static bool HasMinItems(FieldDef f) =>
+        FieldTypes.Arrays.Contains(f.Type) && ((f.Type == "grid" && f.MinRows > 0) || f.Validation?.Min > 0);
 
     public string? CheckValue(FieldDef f, JsonNode v, JsonObject scope) =>
         CheckType(f, v) ?? (f.Type == "grid" ? CheckGrid(f, (JsonArray)v, scope) : CheckRules(f, v, scope));
@@ -321,7 +327,8 @@ public sealed class FormValidator(ExprRunner expr)
                 var cv = row?[c.Key];
                 var prefix = $"ردیف {FaNum(i + 1)}: ";
                 if (c.Required && (c.Type == "checkbox" ? !IsTrue(cv) : Empty(cv))) return prefix + Required(c);
-                if (Empty(cv)) continue;
+                if (Empty(cv) && !HasMinItems(c)) continue;
+                if (Empty(cv)) cv = new JsonArray();
                 var err = CheckType(c, cv!) ?? CheckRules(c, cv!, sc);
                 if (err is not null) return prefix + err;
             }
