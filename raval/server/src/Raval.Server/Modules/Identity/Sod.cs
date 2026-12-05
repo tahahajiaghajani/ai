@@ -47,12 +47,14 @@ public sealed class SodConflict : ApiException
         RuleId = rule.Id;
         RuleName = rule.Name;
         UserId = userId;
+        Person = person;
         Extra = new { rule = rule.Id, user = userId };
     }
 
     public Guid RuleId { get; }
     public string RuleName { get; }
     public Guid UserId { get; }
+    public string Person { get; }
 }
 
 /// <summary>
@@ -119,6 +121,21 @@ public sealed class SodCheck
         if (about.Count > 0) await Before(null, ct, keep: r => about.Contains(r.Id));
     }
 
+    /// <summary>
+    /// <see cref="Before"/> for a change of the ACLs <paramref name="securableIds"/> read (a grant, a deny taken back,
+    /// inheritance restored): everyone, under the rules on levels held where those ACLs are read; without such a rule
+    /// there is nothing to read.
+    /// </summary>
+    public async Task BeforeAcls(IReadOnlyCollection<Guid> securableIds, CancellationToken ct)
+    {
+        if (securableIds.Count == 0) return;
+        var about = (await _db.Query<Guid>("""
+            select r.id from iam.sod_rules r join iam.securables s on s.id = r.securable_id
+            where s.acl_id in (select acl_id from iam.securables where id = any(@ids))
+            """, new { ids = securableIds.ToArray() }, ct)).ToHashSet();
+        if (about.Count > 0) await Before(null, ct, keep: r => about.Contains(r.Id));
+    }
+
     /// <summary>People the change creates: they held nothing before it.</summary>
     public void Include(IEnumerable<Guid> users) => _people.UnionWith(users);
 
@@ -145,7 +162,9 @@ public sealed class SodCheck
 /// payments list; <see cref="SodHoldings"/> says what holding a side is). Every change that can give someone a side runs
 /// through <see cref="Guard"/> — memberships and their renewal, group nesting, business roles, profile changes and rule
 /// changes that move people into dynamic groups, moves in the org chart, imports, ACL changes
-/// (<see cref="IAclChangeGuard"/>): a blocking rule refuses it, a warning rule lets it through audited, a documented
+/// (<see cref="IAclChangeGuard"/>), and what takes something away, since a deny it carried may have withheld a level and
+/// a dynamic group may read it (a membership or a holding removed or ended, a nested group taken out, a group or a role
+/// deleted, an access review's removals): a blocking rule refuses it, a warning rule lets it through audited, a documented
 /// exception in force (with an expiry) lets it through. What the directory brings runs through <see cref="Reporting"/>
 /// (warn and report), and the watch (<see cref="SodWatchJob"/>) reports to the security officers what was made where
 /// nobody checks.
@@ -228,11 +247,7 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
     Task IAclChangeGuard.Run(UserContext who, Guid securableId, string change, Func<NpgsqlConnection, NpgsqlTransaction, Task> write, CancellationToken ct) =>
         Guard(who, change, async (c, tx, check) =>
         {
-            var rules = (await db.Query<Guid>("""
-                select r.id from iam.sod_rules r join iam.securables s on s.id = r.securable_id
-                where s.acl_id = (select acl_id from iam.securables where id = @securableId)
-                """, new { securableId }, ct)).ToHashSet();
-            if (rules.Count > 0) await check.Before(null, ct, keep: r => rules.Contains(r.Id));
+            await check.BeforeAcls([securableId], ct);
             await write(c, tx);
         }, ct);
 

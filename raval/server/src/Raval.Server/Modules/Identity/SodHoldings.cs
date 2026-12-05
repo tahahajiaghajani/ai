@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Access;
+using Raval.Core.Conditions;
 using Raval.Core.Data;
 
 namespace Raval.Modules.Identity;
@@ -49,8 +50,11 @@ public sealed record SodWithout(string Type, Guid Id, Guid? UnitId)
 /// <item>a permission level on a securable: every right of the level (its object rights, its global ones on the system
 /// root only) given on the securable's ACL to the person — through a grant to them, a group, a unit, a business role in
 /// the grant's scope or everyone (<see cref="AccessService.PrincipalMatches"/>) — whether or not its condition or start
-/// date holds now, less what a deny takes away for good (no condition, started, no end). A system administrator's
-/// bypass of the ACLs is not counted: only what the ACL gives.</item>
+/// date holds now, less what a deny takes away for good: no condition, started, no end, and reaching the person for good
+/// (them, everyone, their unit, or a group or business role they hold without an end — not through a membership or a
+/// holding that ends, nor a dynamic rule that may let them go at some moment: when that lapses the level is theirs, and
+/// nothing checks a date passing). A system administrator's bypass of the ACLs is not counted: only what the ACL
+/// gives.</item>
 /// </list>
 /// Deleted people hold nothing; disabled ones keep what they hold (enabling an account is not checked).
 /// </summary>
@@ -141,56 +145,69 @@ public static class SodHoldings
             """, new { all, ids }, ct)).ToList();
         if (people.Count == 0) return result;
         var unitPaths = (await db.Query<(Guid Id, Guid[] Path)>("select id, path from iam.org_units", ct: ct)).ToDictionary(x => x.Id, x => x.Path);
-        var memberships = new Dictionary<Guid, List<Guid>>();
-        foreach (var (user, group) in await db.Query<(Guid, Guid)>("""
-            select gm.user_id, gm.group_id from iam.group_members gm join iam.groups g on g.id = gm.group_id and g.deleted_at is null
+        // each membership and holding with whether it is for good (no end)
+        var memberships = new Dictionary<Guid, List<(Guid Group, bool ForGood)>>();
+        foreach (var (user, group, forGood) in await db.Query<(Guid, Guid, bool)>("""
+            select gm.user_id, gm.group_id, gm.expires_at is null from iam.group_members gm join iam.groups g on g.id = gm.group_id and g.deleted_at is null
             where (gm.expires_at is null or gm.expires_at > now()) and (@all or gm.user_id = any(@ids))
             """, new { all, ids }, ct))
         {
             if (without is { Type: "group" } w && w.Id == group) continue;
             if (!memberships.TryGetValue(user, out var list)) memberships[user] = list = [];
-            list.Add(group);
+            list.Add((group, forGood));
         }
-        var holdings = new Dictionary<Guid, List<PrincipalSet.RoleHolding>>();
-        foreach (var (user, role, unit) in await db.Query<(Guid, Guid, Guid?)>("""
-            select user_id, role_id, org_unit_id from iam.user_roles where (valid_to is null or valid_to > now()) and (@all or user_id = any(@ids))
+        var holdings = new Dictionary<Guid, List<(PrincipalSet.RoleHolding Holding, bool ForGood)>>();
+        foreach (var (user, role, unit, forGood) in await db.Query<(Guid, Guid, Guid?, bool)>("""
+            select user_id, role_id, org_unit_id, valid_to is null from iam.user_roles where (valid_to is null or valid_to > now()) and (@all or user_id = any(@ids))
             """, new { all, ids }, ct))
         {
             if (without is { Type: "role" } w && w.Id == role && w.UnitId == unit) continue;
             if (!holdings.TryGetValue(user, out var list)) holdings[user] = list = [];
-            list.Add(new PrincipalSet.RoleHolding(role, unit, unit is { } u && unitPaths.TryGetValue(u, out var path) ? path : []));
+            list.Add((new PrincipalSet.RoleHolding(role, unit, unit is { } u && unitPaths.TryGetValue(u, out var path) ? path : []), forGood));
         }
+
+        PrincipalSet Set(PersonRow person, HashSet<Guid> groups, List<PrincipalSet.RoleHolding> roles) => new()
+        {
+            UserId = person.Id,
+            Username = person.Username,
+            Title = person.Title,
+            EmployeeNo = person.EmployeeNo,
+            ManagerId = person.ManagerId,
+            Active = person.Status == "active",
+            IsSystemAdmin = person.IsSystemAdmin,
+            OrgUnitId = person.OrgUnitId,
+            OrgUnitPath = person.OrgUnitId is { } ou && unitPaths.TryGetValue(ou, out var op) ? op : [],
+            Groups = [.. groups],
+            StaticGroups = groups,
+            Roles = roles,
+            Attributes = person.Attributes ?? new JsonObject(),
+            UnitPaths = unitPaths,
+        };
 
         var now = DateTime.UtcNow;
         foreach (var person in people)
         {
-            var groups = Up(memberships.GetValueOrDefault(person.Id) ?? []);
-            var p = new PrincipalSet
-            {
-                UserId = person.Id,
-                Username = person.Username,
-                Title = person.Title,
-                EmployeeNo = person.EmployeeNo,
-                ManagerId = person.ManagerId,
-                Active = person.Status == "active",
-                IsSystemAdmin = person.IsSystemAdmin,
-                OrgUnitId = person.OrgUnitId,
-                OrgUnitPath = person.OrgUnitId is { } ou && unitPaths.TryGetValue(ou, out var op) ? op : [],
-                Groups = [.. groups],
-                StaticGroups = groups,
-                Roles = holdings.GetValueOrDefault(person.Id) ?? [],
-                Attributes = person.Attributes ?? new JsonObject(),
-                UnitPaths = unitPaths,
-            };
+            var links = memberships.GetValueOrDefault(person.Id) ?? [];
+            var roles = holdings.GetValueOrDefault(person.Id) ?? [];
+            var p = Set(person, Up(links.Select(l => l.Group)), [.. roles.Select(r => r.Holding)]);
+            // what reaches them for good, for the denies: the memberships and holdings without an end
+            var lasting = Set(person, Up(links.Where(l => l.ForGood).Select(l => l.Group)), [.. roles.Where(r => r.ForGood).Select(r => r.Holding)]);
             if (dynamicGroups.Count > 0)
             {
-                var ctx = p.RuleContext(now);
+                ConditionContext ctx = p.RuleContext(now), after = lasting.RuleContext(now);
                 foreach (var (_, rule, up) in dynamicGroups)
                 {
-                    bool takes;
-                    try { takes = RuleChange.MayHold(rule, ctx); }
-                    catch (Exception) { takes = false; } // a rule the engine cannot evaluate takes nobody in (AccessService logs it)
+                    bool takes, keeps;
+                    // a rule the engine cannot evaluate takes nobody in (AccessService logs it)
+                    try
+                    {
+                        takes = RuleChange.MayHold(rule, ctx);
+                        // for good: at every moment, now and once what ends has ended
+                        keeps = takes && RuleChange.MustHold(rule, ctx) && RuleChange.MustHold(rule, after);
+                    }
+                    catch (Exception) { takes = keeps = false; }
                     if (takes) p.Groups.UnionWith(up);
+                    if (keeps) lasting.Groups.UnionWith(up);
                 }
             }
 
@@ -205,7 +222,7 @@ public static class SodHoldings
                 var securable = side.SecurableId!.Value;
                 if (!aclOf.TryGetValue(securable, out var acl) || !levelPerms.TryGetValue(side.Id, out var rights)) continue;
                 given ??= [];
-                if (!given.TryGetValue(acl, out var mine)) given[acl] = mine = Given(grants.GetValueOrDefault(acl) ?? [], p, now);
+                if (!given.TryGetValue(acl, out var mine)) given[acl] = mine = Given(grants.GetValueOrDefault(acl) ?? [], p, lasting, now);
                 var need = rights & (securable == WellKnown.SystemSecurable ? ~0L : Perms.ObjectMask);
                 if (need != 0 && (mine & need) == need) held.Add(side);
             }
@@ -214,17 +231,19 @@ public static class SodHoldings
         return result;
     }
 
-    /// <summary>The rights an ACL gives the person at some moment: unexpired allows (conditions and start dates count
-    /// as met) less the denies that always apply (no condition, started, no end).</summary>
-    private static long Given(List<AssignmentRow> acl, PrincipalSet p, DateTime now)
+    /// <summary>The rights an ACL gives the person (<paramref name="p"/>) at some moment: unexpired allows (conditions
+    /// and start dates count as met) less the denies that always apply (no condition, started, no end) to what reaches
+    /// them for good (<paramref name="lasting"/>).</summary>
+    private static long Given(List<AssignmentRow> acl, PrincipalSet p, PrincipalSet lasting, DateTime now)
     {
         long allow = 0, deny = 0;
         foreach (var a in acl)
-        {
-            if (!AccessService.PrincipalMatches(a, p)) continue;
-            if (a.Effect != "deny") allow |= a.Permissions;
-            else if (a.Condition is null && a.ValidTo is null && (a.ValidFrom is not { } from || from <= now)) deny |= a.Permissions;
-        }
+            if (a.Effect != "deny")
+            {
+                if (AccessService.PrincipalMatches(a, p)) allow |= a.Permissions;
+            }
+            else if (a.Condition is null && a.ValidTo is null && (a.ValidFrom is not { } from || from <= now) && AccessService.PrincipalMatches(a, lasting))
+                deny |= a.Permissions;
         return allow & ~deny;
     }
 

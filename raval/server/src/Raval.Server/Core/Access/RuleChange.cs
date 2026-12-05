@@ -134,6 +134,10 @@ public sealed class RuleChange
     /// <see cref="PrincipalSet.RuleContext"/>) in at some moment.</summary>
     public static bool MayHold(JsonNode? rule, ConditionContext c) => rule is not null && MayDiffer(rule, c, Never, c, Use.DynamicGroup);
 
+    /// <summary>Whether a dynamic group's <paramref name="rule"/> takes the person of <paramref name="c"/> in at every
+    /// moment (as <see cref="MayHold"/> measures, on the small side).</summary>
+    public static bool MustHold(JsonNode? rule, ConditionContext c) => rule is not null && !MayDiffer(rule, c, Always, c, Use.DynamicGroup);
+
     /// <summary>The variables of the rules <see cref="MayDiffer"/> compares.</summary>
     private sealed class Opening(Use use)
     {

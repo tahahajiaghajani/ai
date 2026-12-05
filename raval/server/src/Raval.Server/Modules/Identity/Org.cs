@@ -366,8 +366,11 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
     public async Task DeleteRole(UserContext who, Guid id, CancellationToken ct)
     {
         await access.DemandGrantable(who, "role", id, ct, self: await access.ActorIn(who, "role", id, ct));
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "org.role_deleted", async (c, tx, check) =>
         {
+            // separation of duties: its holders lose the role and what it is given; a deny among that withheld a level,
+            // and a dynamic group may read their roles
+            await check.Before([.. await c.QueryAsync<Guid>(tx.Cmd("select distinct user_id from iam.user_roles where role_id = @id", new { id }, ct))], ct);
             var role = await c.QueryFirstOrDefaultAsync<(string Code, string Name)>(tx.Cmd("select code, name from iam.roles where id = @id for update", new { id }, ct));
             if (role.Code is null) throw ApiException.NotFound("سمت پیدا نشد.");
             var grants = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where principal_type = 'role' and principal_id = @id", new { id }, ct));
@@ -438,8 +441,9 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         Guid userId = default;
         await sod.Guard(who, "org.role_holding_changed", async (c, tx, check) =>
         {
-            // renewing or extending a holding is holding the role again: the same separation-of-duties check as assigning
-            if (validTo is null || validTo > DateTime.UtcNow) await check.Before([holderId], ct, SodWithout.Holding(roleId, unitId));
+            // renewing or extending a holding is holding the role again: the same separation-of-duties check as assigning;
+            // ending it is held as removing it is
+            await check.Before([holderId], ct, validTo is { } end && end <= DateTime.UtcNow ? null : SodWithout.Holding(roleId, unitId));
             _ = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select user_id from iam.user_roles where id = @id for update", new { id }, ct)) ?? throw ApiException.NotFound();
             userId = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("update iam.user_roles set valid_to = @validTo, note = @note where id = @id returning user_id",
                 new { id, validTo, note = IdentityText.Trim(input.Note) }, ct)) ?? throw ApiException.NotFound();
@@ -453,8 +457,11 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         var (roleId, holderId, _) = await Holding(id, ct);
         await access.DemandGrantable(who, "role", roleId, ct, self: holderId == who.User?.Id);
         Guid userId = default;
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "org.role_unassigned", async (c, tx, check) =>
         {
+            // separation of duties: giving up a role gives what a deny on it withheld, and a dynamic group may read the
+            // person's roles
+            await check.Before([holderId], ct);
             var row = await c.QueryFirstOrDefaultAsync<(Guid UserId, Guid RoleId, Guid? OrgUnitId)>(tx.Cmd(
                 "delete from iam.user_roles where id = @id returning user_id, role_id, org_unit_id", new { id }, ct));
             if (row.UserId == Guid.Empty) throw ApiException.NotFound();

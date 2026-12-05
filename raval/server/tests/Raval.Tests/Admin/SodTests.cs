@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Jobs;
 using Raval.Core.Seed;
@@ -147,6 +148,148 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         var spareRule = (await admin.PostJson("/api/admin/sod/rules", new { name = "یدکی و مشارکت", leftType = "level", leftId = spare, rightType = "level", rightId = contribute, securableId = ws })).Str("id");
         await admin.DeleteJson($"/api/permission-levels/{spare}");
         Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_rules where id = @spareRule::uuid)", new { spareRule }));
+    }
+
+    [DbFact]
+    public async Task TakingADenyBackAnyWayIsHeldToTheRules()
+    {
+        var adminId = await app.User("sd_admin", admin: true);
+        var admin = await app.Login("sd_admin");
+        var ownerId = await app.User("sd_owner", displayName: "رئیس شعبه");
+        var owner = await app.Login("sd_owner");
+        var approveOnly = Guid.Parse((await admin.PostJson("/api/permission-levels", new { code = "sd_approve_only", name = "فقط تأیید (منع)", scope = "object", permissions = new[] { "browse", "view", "approve" } })).Str("id"));
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        var access = app.Get<AccessService>();
+        var past = DateTime.UtcNow.AddDays(-2).ToString("yyyy-MM-dd");
+
+        // a clerk who contributes to a list under a rule against also approving on it, kept from approving by a deny
+        // (<paramref name="deny"/>) while in a group that approves on it
+        async Task<(Guid Ws, Guid Clerk, string Rule, string Approvers)> Clerk(string tag, Func<Guid, Guid, Task> deny)
+        {
+            var clerk = await app.User($"sd_{tag}", displayName: $"کارمند {tag}");
+            var ws = await Workspace(adminId, $"فهرست {tag}");
+            var rule = $"ثبت و تأیید {tag}";
+            await admin.PostJson("/api/admin/sod/rules", new { name = rule, leftType = "level", leftId = contribute, rightType = "level", rightId = approveOnly, securableId = ws, enforcement = "block" });
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("user", clerk, contribute)));
+            await deny(ws, clerk);
+            var approvers = (await admin.PostJson("/api/admin/groups", new { name = $"تأییدکنندگان {tag}" })).Str("id");
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("group", approvers, approveOnly)));
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{approvers}/members", new { userIds = new[] { clerk } }));
+            return (ws, clerk, rule, approvers);
+        }
+        // nothing taken: the clerk still cannot approve and holds both levels nowhere
+        async Task Unchanged((Guid Ws, Guid Clerk, string Rule, string Approvers) c)
+        {
+            access.InvalidatePrincipals();
+            access.InvalidateSecurables();
+            Assert.False((await access.EffectiveFor(c.Clerk, c.Ws, null)).Has(Perm.ApproveItems));
+            Assert.Null(Violation(await admin.GetJson("/api/admin/sod/violations"), c.Rule, c.Clerk));
+        }
+        async Task Refused((int Status, JsonNode? Body) r, (Guid Ws, Guid Clerk, string Rule, string Approvers) c)
+        {
+            Assert.True(r.Status == 409, $"{r.Status} {r.Body?.ToJsonString()}");
+            Assert.Equal("sod_conflict", r.Body.Str("code"));
+            await Unchanged(c);
+        }
+        async Task<string> Line(string review, Func<JsonNode, bool> which) =>
+            (await admin.GetJson($"/api/access-reviews/{review}"))["lines"]!.AsArray().First(l => which(l!))!.Str("id");
+
+        // the deny is on a group: leaving it, by its owner (no administration rights) or an administrator, ending the
+        // membership, deleting the group, or an access review of its members that removes the clerk
+        var trainees = "";
+        var a = await Clerk("a", async (ws, clerk) =>
+        {
+            trainees = (await admin.PostJson("/api/admin/groups", new { name = "کارآموزان a", owners = new[] { ownerId } })).Str("id");
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{trainees}/members", new { userIds = new[] { clerk } }));
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("group", trainees, approveOnly, "deny")));
+        });
+        await Refused(await owner.Send(HttpMethod.Delete, $"/api/admin/groups/{trainees}/members/{a.Clerk}"), a);
+        await Refused(await admin.Send(HttpMethod.Delete, $"/api/admin/groups/{trainees}/members/{a.Clerk}"), a);
+        await Refused(await admin.Send(HttpMethod.Put, $"/api/admin/groups/{trainees}/members/{a.Clerk}", new { expiresAt = past }), a);
+        await Refused(await admin.Send(HttpMethod.Delete, $"/api/admin/groups/{trainees}"), a);
+        Assert.True(await Audited("sod.blocked", a.Clerk));
+        var members = (await admin.PostJson("/api/admin/access-reviews", new { kind = "group", groupId = trainees, reviewerId = adminId, defaultDecision = "keep" })).Str("id");
+        await admin.PutJson($"/api/access-reviews/{members}/items/{await Line(members, l => l.Str("principalId") == a.Clerk.ToString())}", new { decision = "remove" });
+        await Refused(await admin.Send(HttpMethod.Post, $"/api/access-reviews/{members}/complete", new { }), a);
+        Assert.Equal("open", await app.Db.Scalar<string>("select status from iam.access_reviews where id = @members::uuid", new { members }));
+
+        // the deny is on a group above the clerk's: taking the clerk's group out of it
+        string cohort = "", parent = "";
+        var e = await Clerk("e", async (ws, clerk) =>
+        {
+            parent = (await admin.PostJson("/api/admin/groups", new { name = "کارآموزان e" })).Str("id");
+            cohort = (await admin.PostJson("/api/admin/groups", new { name = "دورهٔ e" })).Str("id");
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{cohort}/members", new { userIds = new[] { clerk } }));
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{parent}/children", new { groupId = cohort }));
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("group", parent, approveOnly, "deny")));
+        });
+        await Refused(await admin.Send(HttpMethod.Delete, $"/api/admin/groups/{parent}/children/{cohort}"), e);
+
+        // the deny is on a business role: giving it up, ending the holding, deleting the role
+        string role = "", holding = "";
+        var c = await Clerk("c", async (ws, clerk) =>
+        {
+            role = (await admin.PostJson("/api/admin/org/roles", new { code = "sd_trainee", name = "کارآموز c" })).Str("id");
+            holding = (await admin.PostJson("/api/admin/org/holders", new { userId = clerk, roleId = role })).Str("id");
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("role", role, approveOnly, "deny")));
+        });
+        await Refused(await admin.Send(HttpMethod.Delete, $"/api/admin/org/holders/{holding}"), c);
+        await Refused(await admin.Send(HttpMethod.Put, $"/api/admin/org/holders/{holding}", new { validTo = past }), c);
+        await Refused(await admin.Send(HttpMethod.Delete, $"/api/admin/org/roles/{role}"), c);
+
+        // the deny is the clerk's own, the one the permissions page refuses to take back: an access review that removes it
+        // is refused as well; one that applies itself leaves that line, noted, and applies the rest
+        var deny = "";
+        var f = await Clerk("f", async (ws, clerk) => deny = (await admin.PostJson($"/api/securables/{ws}/permissions", Grant("user", clerk, approveOnly, "deny"))).Str("id"));
+        Assert.Equal(409, await admin.Status(HttpMethod.Delete, $"/api/securables/{f.Ws}/permissions/{deny}"));
+        var review = (await admin.PostJson("/api/admin/access-reviews", new { kind = "securable", securableId = f.Ws, reviewerId = adminId, defaultDecision = "keep" })).Str("id");
+        await admin.PutJson($"/api/access-reviews/{review}/items/{await Line(review, l => l.Str("assignmentId") == deny)}", new { decision = "remove" });
+        await Refused(await admin.Send(HttpMethod.Post, $"/api/access-reviews/{review}/complete", new { }), f);
+        var otherId = await app.User("sd_other");
+        var other = (await admin.PostJson($"/api/securables/{f.Ws}/permissions", Grant("user", otherId, BuiltinLevels.ReadLevel.Id))).Str("id");
+        var auto = (await admin.PostJson("/api/admin/access-reviews", new { kind = "securable", securableId = f.Ws, reviewerId = adminId, defaultDecision = "keep", autoApply = true })).Str("id");
+        var denyLine = await Line(auto, l => l.Str("assignmentId") == deny);
+        await admin.PutJson($"/api/access-reviews/{auto}/items/{denyLine}", new { decision = "remove" });
+        await admin.PutJson($"/api/access-reviews/{auto}/items/{await Line(auto, l => l.Str("assignmentId") == other)}", new { decision = "remove" });
+        await app.Db.Exec("update iam.access_reviews set due_at = now() - interval '1 hour' where id = @auto::uuid", new { auto });
+        using (var scope = app.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<AccessReviewService>().Housekeeping(default);
+        Assert.Equal("completed", await app.Db.Scalar<string>("select status from iam.access_reviews where id = @auto::uuid", new { auto }));
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.role_assignments where id = @deny::uuid)", new { deny }));
+        Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.role_assignments where id = @other::uuid)", new { other }));
+        Assert.Contains("تفکیک وظایف", await app.Db.Scalar<string>("select note from iam.access_review_items where id = @denyLine::uuid", new { denyLine }));
+        await Unchanged(f);
+
+        // once nothing it gives breaks a rule (the clerk left the approvers), the same removal goes through
+        Assert.Equal(200, await admin.Status(HttpMethod.Delete, $"/api/admin/groups/{a.Approvers}/members/{a.Clerk}"));
+        Assert.Equal(200, await owner.Status(HttpMethod.Delete, $"/api/admin/groups/{trainees}/members/{a.Clerk}"));
+
+        // a deny that reaches the clerk only for a while (a membership or a holding with an end) lapses with nobody
+        // checking: it withholds nothing, so joining the approvers is refused; for good, it withholds the level
+        var gClerk = await app.User("sd_g", displayName: "کارمند g");
+        var gWs = await Workspace(adminId, "فهرست g");
+        await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید g", leftType = "level", leftId = contribute, rightType = "level", rightId = approveOnly, securableId = gWs, enforcement = "block" });
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{gWs}/permissions", Grant("user", gClerk, contribute)));
+        var interim = (await admin.PostJson("/api/admin/groups", new { name = "کارآموزان موقت g" })).Str("id");
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{interim}/members", new { userIds = new[] { gClerk }, expiresAt = DateTime.UtcNow.AddDays(7).ToString("yyyy-MM-dd") }));
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{gWs}/permissions", Grant("group", interim, approveOnly, "deny")));
+        var gApprovers = (await admin.PostJson("/api/admin/groups", new { name = "تأییدکنندگان g" })).Str("id");
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{gWs}/permissions", Grant("group", gApprovers, approveOnly)));
+        Assert.Equal(409, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{gApprovers}/members", new { userIds = new[] { gClerk } }));
+        Assert.Equal(200, await admin.Status(HttpMethod.Put, $"/api/admin/groups/{interim}/members/{gClerk}", new { expiresAt = (DateTime?)null }));
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{gApprovers}/members", new { userIds = new[] { gClerk } }));
+        // the same through a dynamic group: one whose rule lets the clerk go at some hours withholds nothing, one that
+        // keeps them at every moment does
+        var hClerk = await app.User("sd_h", displayName: "کارمند h");
+        var steadyClerk = await app.User("sd_h2", displayName: "کارمند h2");
+        foreach (var clerk in new[] { hClerk, steadyClerk })
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{gWs}/permissions", Grant("user", clerk, contribute)));
+        var dayShift = (await admin.PostJson("/api/admin/groups", new { name = "نوبت روز h", kind = "dynamic", rule = Rule("""{"all":[{"field":"user.username","op":"eq","value":"sd_h"},{"field":"env.hour","op":"lt","value":18}]}""") })).Str("id");
+        var steady = (await admin.PostJson("/api/admin/groups", new { name = "کارآموزان ثابت h2", kind = "dynamic", rule = Rule("""{"field":"user.username","op":"eq","value":"sd_h2"}""") })).Str("id");
+        foreach (var group in new[] { dayShift, steady })
+            Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{gWs}/permissions", Grant("group", group, approveOnly, "deny")));
+        Assert.Equal(409, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{gApprovers}/members", new { userIds = new[] { hClerk } }));
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{gApprovers}/members", new { userIds = new[] { steadyClerk } }));
     }
 
     [DbFact]
