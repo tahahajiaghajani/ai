@@ -69,7 +69,7 @@ public sealed partial class EngineRun
             }, node.Obj("assignment"), Ct);
         var (formId, formVersion, formKey, mode) = await ResolveTaskForm(inst, node, node.Obj("form"));
         DateTime? due = null, warn = null;
-        if (node.Obj("due") is { } dueCfg) (due, warn) = await DueAndWarn(dueCfg, Now);
+        if (node.Obj("due") is { } dueCfg) (due, warn) = await DueAndWarn(dueCfg, Now, vars, $"مهلت «{node.DisplayName}»");
         var config = new JsonObject
         {
             ["outcomes"] = node.Arr("outcomes")?.DeepClone() ?? DefaultOutcomes(approval),
@@ -164,8 +164,28 @@ public sealed partial class EngineRun
     private static bool BusinessTime(TaskRow task) => task.Config?["businessTime"] is null || task.Config["businessTime"].B();
 
     /// <summary>Whether a reminder/escalation counts working time (its own setting, else the task's).</summary>
-    private static bool BusinessTime(TaskRow task, string list, int index) =>
+    internal static bool BusinessTime(TaskRow task, string list, int index) =>
         task.Config?[list] is JsonArray a && index < a.Count && a[index]?["businessTime"] is { } b ? b.B() : BusinessTime(task);
+
+    /// <summary>Escalation <paramref name="index"/> of a task (null when the task has no such row).</summary>
+    internal static JsonObject? Escalation(TaskRow task, int index) =>
+        task.Config?["escalations"] is JsonArray a && index >= 0 && index < a.Count ? a[index] as JsonObject : null;
+
+    /// <summary>When an escalation level first fires: a time after the task's start, its goal, its deadline, or a time
+    /// past the deadline (nothing for a level tied to a deadline the task does not have).</summary>
+    private static DateTime? EscalationAt(TaskRow task, JsonObject e, int index, CalendarSnapshot cal)
+    {
+        var business = BusinessTime(task, "escalations", index);
+        IsoDuration? after = IsoDuration.TryParse(e["after"].S(), out var a) && !a.IsZero ? a : null;
+        return Linter.EscalationOn(e) switch
+        {
+            "start" => after is { } s ? cal.Add(task.CreatedAt, s, business) : null,
+            "goal" => task.WarnAt,
+            "pastDeadline" when task.DueAt is { } d => after is { } p ? cal.Add(d, p, business) : d,
+            "deadline" => task.DueAt,
+            _ => null,
+        };
+    }
 
     /// <summary>Plans the warning, due, reminder and escalation jobs of a new task. <paramref name="skipFired"/> (a task paused
     /// before pauses parked its jobs) leaves out what already happened.</summary>
@@ -189,11 +209,8 @@ public sealed partial class EngineRun
                         cal.Add(task.CreatedAt, after, BusinessTime(task, "reminders", i)), $"bpm:sla:{task.Id}:remind{i}:{Math.Max(0, (r["times"].I() ?? 1) - 1)}");
         if (task.Config?["escalations"] is JsonArray escalations)
             for (var i = 0; i < escalations.Count; i++)
-            {
-                if (escalations[i] is not JsonObject e) continue;
-                DateTime? at = IsoDuration.TryParse(e["after"].S(), out var after) ? cal.Add(task.CreatedAt, after, BusinessTime(task, "escalations", i)) : task.DueAt;
-                if (at is { } when) await Plan(new { taskId = task.Id, kind = "escalate", index = i }, when, $"bpm:sla:{task.Id}:esc{i}");
-            }
+                if (escalations[i] is JsonObject e && EscalationAt(task, e, i, cal) is { } when)
+                    await Plan(new { taskId = task.Id, kind = "escalate", index = i, round = 1 }, when, $"bpm:sla:{task.Id}:esc{i}");
     }
 
     /// <summary>
@@ -217,9 +234,10 @@ public sealed partial class EngineRun
     }
 
     /// <summary>
-    /// Brings back the jobs a pause parked: warning and due at the task's (possibly moved) times; reminders and escalations
-    /// moved by the paused time (<paramref name="pausedAt"/>: awaiting information stops the clock) or at their own time
-    /// (a suspended case: what came due fires now). A task paused before jobs were parked is planned again without what fired.
+    /// Brings back the jobs a pause parked: warning and due at the task's (possibly moved) times, and so the escalation
+    /// levels tied to its goal or deadline; reminders, escalations after a time from the start and later rounds moved by
+    /// the paused time (<paramref name="pausedAt"/>: awaiting information stops the clock) or at their own time (a
+    /// suspended case: what came due fires now). A task paused before jobs were parked is planned again without what fired.
     /// </summary>
     internal async Task ResumeSla(TaskRow task, DateTime? pausedAt)
     {
@@ -231,7 +249,8 @@ public sealed partial class EngineRun
         await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set config = config - 'slaParked', updated_at = now() where id = @id", new { id = task.Id }, Ct));
         task.Config.Remove("slaParked");
         var cal = await _e.Calendar.Snapshot(Ct);
-        foreach (var j in parked.OfType<JsonObject>())
+        // the goal and the deadline before what escalates at the same moment (the jobs run in the order they are queued)
+        foreach (var j in parked.OfType<JsonObject>().OrderBy(j => j["payload"]?["kind"].S() is "warn" or "due" ? 0 : 1))
         {
             if (j["payload"] is not JsonObject payload || j["key"].S() is not { } key
                 || !DateTime.TryParse(j["runAt"].S(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var runAt)) continue;
@@ -240,7 +259,7 @@ public sealed partial class EngineRun
             {
                 "warn" => task.WarnAt,
                 "due" => task.DueAt,
-                "escalate" when task.Config?["escalations"] is JsonArray es && index < es.Count && !IsoDuration.TryParse(es[index]?["after"].S(), out _) => task.DueAt,
+                "escalate" when (payload["round"].I() ?? 1) == 1 && Escalation(task, index) is { } e && Linter.EscalationOn(e) != "start" => EscalationAt(task, e, index, cal),
                 var kind => pausedAt is { } p ? Shifted(cal, runAt.ToUniversalTime(), p, BusinessTime(task, kind == "remind" ? "reminders" : "escalations", index)) : runAt,
             };
             if (at is { } when) await _e.Enqueue(Tx, "bpm.sla", payload.DeepClone(), when < Now ? Now : when, key, Ct);

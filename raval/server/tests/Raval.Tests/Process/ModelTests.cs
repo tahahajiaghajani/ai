@@ -168,6 +168,47 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintChecksDueSourcesAndEscalationLevels()
+    {
+        object Step(object due, params object[] escalations) => new { assignment = B.ToUser(U), due, escalations };
+        var boss = new { rule = "unitManager", unitFrom = "initiator", unitKind = "branch" };
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("badExpr", Step(new { expression = "amount >" }))}}
+            {{B.User("noTable", Step(new { decisionKey = "missing" }))}}
+            {{B.User("empty", Step(new { businessTime = true }))}}
+            {{B.User("lateGoal", Step(new { duration = "P1D", goal = "P2D" }))}}
+            {{B.User("noAfter", Step(new { duration = "P1D" }, new { on = "pastDeadline", action = "notify" }))}}
+            {{B.User("badOn", Step(new { duration = "P1D" }, new { on = "tomorrow" }))}}
+            {{B.User("badTimes", Step(new { duration = "P1D" }, new { on = "deadline", times = 500 }))}}
+            {{B.User("ok", Step(new { expression = "promisedAt", duration = "P2D", goal = "P1D" },
+                new { on = "goal", label = "سطح ۱", action = "notify" },
+                new { on = "deadline", action = "notify", to = boss },
+                new { on = "pastDeadline", after = "P1D", repeat = "P1D", times = 3, action = "reassign", to = boss }))}}
+            {{B.User("table", Step(new { decisionKey = "authority", decisionOutput = "deadline" }))}}
+            {{B.End()}}
+            {{B.Flows("start", "badExpr", "noTable", "empty", "lateGoal", "noAfter", "badOn", "badTimes", "ok", "table", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        string[] Codes(string id) => [.. r.Issues.Where(i => i.ElementId == id).Select(i => i.Code).Order()];
+        Assert.Contains("due_expression", Codes("badExpr"));
+        Assert.Contains("unknown_decision", Codes("noTable"));
+        Assert.Contains("due_empty", Codes("empty"));
+        Assert.Contains("due_goal", Codes("lateGoal"));
+        Assert.Contains(r.Issues, i => i.ElementId == "noAfter" && i.Code == "escalation" && i.Message.Contains("پس از"));
+        Assert.Contains("escalation", Codes("badOn"));
+        Assert.Contains(r.Issues, i => i.ElementId == "badTimes" && i.Message.Contains("۱ تا ۱۰۰"));
+        Assert.Empty(Codes("ok"));
+        Assert.Empty(Codes("table"));
+        // the case's own deadline is checked too
+        var caseLevel = await Linter.Run(B.Doc($$"""{{B.Start()}}{{B.User("s", Step(new { duration = "P1D" }))}}{{B.End()}}{{B.Flows("start", "s", "end")}}""",
+            new { due = new { decisionKey = "missing", expression = "amount >" } }), Expr, new Refs());
+        Assert.Contains(caseLevel.Issues, i => i.ElementId is null && i.Code == "due_expression");
+        Assert.Contains(caseLevel.Issues, i => i.ElementId is null && i.Code == "unknown_decision" && i.Message.Contains("missing"));
+        Assert.Contains(caseLevel.Issues, i => i.ElementId is null && i.Code == "due_sources");
+    }
+
+    [Fact]
     public async Task ValidModelPublishesAndFieldStatesAreChecked()
     {
         var xml = B.Doc($$"""

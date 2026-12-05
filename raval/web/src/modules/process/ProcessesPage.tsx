@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Alert, App, Button, Card, Col, Dropdown, Empty, Form, Input, InputNumber, Modal, Radio, Result, Row, Select, Space, Spin, Switch, Table, Tabs, Tag, message,
+  Alert, App, Button, Card, Col, Dropdown, Empty, Form, Input, InputNumber, Modal, Radio, Result, Row, Select, Space, Spin, Table, Tabs, Tag, message,
 } from "antd";
 import { ApartmentOutlined, EditOutlined, LockOutlined, MoreOutlined, PlayCircleOutlined, PlusOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
@@ -14,9 +14,9 @@ import { PermissionsPanel } from "@/components/PermissionsPanel";
 import type { FieldDef } from "@/components/ConditionBuilder";
 import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "./bpmn/bpmn";
-import { processApi, type ProcessSummary } from "./api";
+import { processApi, useReference, type ProcessSummary } from "./api";
 import { CasesPage } from "./CasesPage";
-import { DurationInput } from "./designer/editors";
+import { DueEditor } from "./designer/sla";
 import { DateText } from "./shared";
 
 export const PROCESS_STATUS: Record<string, { label: string; color: string }> = {
@@ -221,6 +221,7 @@ function ProcessSettings({ processId, p }: { processId: string; p: ProcessSummar
   const qc = useQueryClient();
   const [form] = Form.useForm();
   const [busy, setBusy] = useState(false);
+  const decisions = useReference().data?.decisions ?? [];
   const s = p.settings ?? {};
   const save = async (v: any) => {
     setBusy(true);
@@ -229,7 +230,7 @@ function ProcessSettings({ processId, p }: { processId: string; p: ProcessSummar
         ...s,
         numbering: v.prefix || v.digits ? { prefix: v.prefix || undefined, digits: v.digits || undefined } : undefined,
         titleTemplate: v.titleTemplate || undefined,
-        due: v.due ? { duration: v.due, businessTime: v.businessTime !== false, warnBefore: v.warnBefore || undefined } : undefined,
+        due: v.due ?? undefined,
         priority: v.priority || undefined,
         sensitiveVariables: v.sensitiveVariables?.length ? v.sensitiveVariables : undefined,
       };
@@ -247,7 +248,7 @@ function ProcessSettings({ processId, p }: { processId: string; p: ProcessSummar
     <Card size="small" style={{ maxWidth: 720 }}>
       <Form form={form} layout="vertical" onFinish={save} initialValues={{
         name: p.name, description: p.description, category: p.category, prefix: s.numbering?.prefix, digits: s.numbering?.digits,
-        titleTemplate: s.titleTemplate, due: s.due?.duration, businessTime: s.due?.businessTime !== false, warnBefore: s.due?.warnBefore,
+        titleTemplate: s.titleTemplate, due: s.due,
         priority: s.priority, sensitiveVariables: s.sensitiveVariables ?? [],
       }}>
         <Form.Item name="name" label="نام" rules={[{ required: true }]}><Input /></Form.Item>
@@ -261,11 +262,9 @@ function ProcessSettings({ processId, p }: { processId: string; p: ProcessSummar
           <Col span={12}><Form.Item name="digits" label="تعداد رقم ردیف"><InputNumber min={1} max={12} style={{ width: "100%" }} placeholder="5" /></Form.Item></Col>
         </Row>
         <Form.Item name="titleTemplate" label="قالب عنوان پرونده" help="مثلاً: درخواست {{customerName}} — {{amount}}"><Input /></Form.Item>
-        <Row gutter={12}>
-          <Col span={10}><Form.Item name="due" label="مهلت کل پرونده"><DurationInput /></Form.Item></Col>
-          <Col span={8}><Form.Item name="warnBefore" label="هشدار پیش از مهلت"><DurationInput /></Form.Item></Col>
-          <Col span={6}><Form.Item name="businessTime" label="ساعت کاری" valuePropName="checked"><Switch /></Form.Item></Col>
-        </Row>
+        <Form.Item name="due" label="مهلت کل پرونده" help="از شروع پرونده؛ یا تاریخی که در فرم شروع آمده (مثلاً تاریخ وعده به مشتری) یا جدول تصمیم">
+          <DueEditor onChange={() => {}} decisions={decisions} />
+        </Form.Item>
         <Form.Item name="sensitiveVariables" label="داده‌های حساس (به هوش مصنوعی فرستاده نمی‌شوند)">
           <Select mode="tags" className="ltr" placeholder="نام متغیر" />
         </Form.Item>

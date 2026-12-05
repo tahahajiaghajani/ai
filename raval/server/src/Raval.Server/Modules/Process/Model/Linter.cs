@@ -50,6 +50,7 @@ public static class Linter
                 issues.Add(LintIssue.Error("subprocess_start", $"زیرفرایند «{sp.DisplayName}» باید دقیقاً یک رویداد شروع ساده داشته باشد.", sp.Id));
         }
 
+        CheckDue(m.Config["due"] as JsonObject, "مهلت پرونده", null, expr, issues);
         foreach (var n in m.Nodes.Values) CheckNode(m, n, expr, issues);
         foreach (var f in m.Flows.Values) CheckFlow(m, f, expr, issues);
         CheckReachability(m, issues);
@@ -125,16 +126,17 @@ public static class Linter
             case NodeTypes.UserTask:
                 CheckAssignment(m, n, n.Obj("assignment"), expr, issues, required: true);
                 if (n.Obj("due") is null && !HasTimerBoundary(m, n)) Warn("no_due", $"برای «{name}» مهلت انجام یا زمان‌سنج تعیین نشده است.");
-                CheckDuration(n, n.Obj("due"), "duration", issues);
-                CheckDuration(n, n.Obj("due"), "warnBefore", issues);
+                CheckDue(n.Obj("due"), $"مهلت «{name}»", n.Id, expr, issues);
                 foreach (var r in n.Arr("reminders") ?? [])
                 {
                     CheckDuration(n, r as JsonObject, "after", issues);
                     CheckDuration(n, r as JsonObject, "repeat", issues);
                 }
+                var level = 0;
                 foreach (var e in Escalations(n))
                 {
-                    CheckDuration(n, e, "after", issues);
+                    level++;
+                    CheckEscalation(n, e, level, n.Obj("due") is not null, issues);
                     if (e["to"] is JsonObject to) CheckAssignment(m, n, to, expr, issues, required: false);
                 }
                 if (n.Arr("outcomes") is { } outcomes)
@@ -230,12 +232,65 @@ public static class Linter
         foreach (var e in n.Arr("escalations") ?? []) if (e is JsonObject o) yield return o;
     }
 
+    /// <summary>When an escalation level fires: a time after the task's start, at its goal, at its deadline, or a time past
+    /// the deadline (then optionally again every «repeat», «times» rounds in all).</summary>
+    public static readonly string[] EscalationLevels = ["start", "goal", "deadline", "pastDeadline"];
+
+    /// <summary>The level an escalation fires at; older rows without «on»: after their time from the start, else at the deadline.</summary>
+    public static string EscalationOn(JsonObject e) =>
+        e["on"] is JsonValue v && v.TryGetValue<string>(out var on) && EscalationLevels.Contains(on) ? on
+        : e["after"] is JsonValue a && a.TryGetValue<string>(out var after) && !string.IsNullOrWhiteSpace(after) ? "start" : "deadline";
+
     private static bool HasTimerBoundary(ProcessModel m, FlowNode n) => m.BoundariesOf(n.Id).Any(b => b.Event?.Kind == EventKinds.Timer);
 
-    private static void CheckDuration(FlowNode n, JsonObject? cfg, string key, List<LintIssue> issues)
+    private static void CheckDuration(FlowNode n, JsonObject? cfg, string key, List<LintIssue> issues) => CheckDuration(n.DisplayName, n.Id, cfg, key, issues);
+
+    private static void CheckDuration(string name, string? id, JsonObject? cfg, string key, List<LintIssue> issues)
     {
         if (cfg?[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || string.IsNullOrWhiteSpace(s)) return;
-        if (!IsoDuration.TryParse(s, out _)) issues.Add(LintIssue.Error("duration", $"مدت «{s}» در «{n.DisplayName}» درست نیست (نمونه: P2D یا PT4H).", n.Id));
+        if (!IsoDuration.TryParse(s, out _)) issues.Add(LintIssue.Error("duration", $"مدت «{s}» در «{name}» درست نیست (نمونه: P2D یا PT4H).", id));
+    }
+
+    private static string? Text(JsonObject? o, string key) => o?[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
+
+    /// <summary>
+    /// A due definition (a task's, or the case's with <paramref name="id"/> null): its durations, the syntax of its
+    /// expression, and that it gives a deadline at all — a fixed duration, an expression or a decision table.
+    /// </summary>
+    public static void CheckDue(JsonObject? due, string what, string? id, ExpressionEngine expr, List<LintIssue> issues)
+    {
+        if (due is null) return;
+        foreach (var key in new[] { "duration", "goal", "warnBefore" }) CheckDuration(what, id, due, key, issues);
+        var expression = Text(due, "expression");
+        var decision = Text(due, "decisionKey");
+        if (expression is not null && !expression.Split('.').All(JsonVars.IsIdentifier) && expr.SyntaxError(expression) is { } se)
+            issues.Add(LintIssue.Error("due_expression", $"{what}: عبارت مهلت: {se}", id));
+        if (Text(due, "duration") is null && expression is null && decision is null)
+            issues.Add(LintIssue.Warning("due_empty", $"{what} مدت، عبارت یا جدول تصمیم ندارد؛ مهلتی گذاشته نمی‌شود.", id));
+        if (expression is not null && decision is not null)
+            issues.Add(LintIssue.Warning("due_sources", $"{what} هم عبارت دارد هم جدول تصمیم؛ جدول تصمیم به کار می‌رود.", id));
+        if (decision is null && expression is null && IsoDuration.TryParse(Text(due, "duration"), out var d) && IsoDuration.TryParse(Text(due, "goal"), out var g)
+            && g.Approximate >= d.Approximate)
+            issues.Add(LintIssue.Warning("due_goal", $"{what}: زمان هدف دیرتر از مهلت نیست؛ هدف همان مهلت می‌شود.", id));
+    }
+
+    /// <summary>An escalation level: when it fires, its times and its action (its target is an assignment rule, checked as one).</summary>
+    private static void CheckEscalation(FlowNode n, JsonObject e, int level, bool hasDue, List<LintIssue> issues)
+    {
+        var name = n.DisplayName;
+        var label = Text(e, "label") ?? $"سطح {Raval.Core.Persian.PersianText.ToPersianDigits(level.ToString())}";
+        void Err(string msg) => issues.Add(LintIssue.Error("escalation", $"تشدید «{label}» در «{name}»: {msg}", n.Id));
+        CheckDuration(n, e, "after", issues);
+        CheckDuration(n, e, "repeat", issues);
+        if (e["on"] is not null && (Text(e, "on") is not { } on || !EscalationLevels.Contains(on))) Err("زمان آن (شروع، هدف، مهلت یا پس از مهلت) شناخته نیست.");
+        var at = EscalationOn(e);
+        if (at is "start" or "pastDeadline" && Text(e, "after") is null) Err("مدتِ «پس از» تعیین نشده است.");
+        if (at is not "start" && !hasDue)
+            issues.Add(LintIssue.Warning("escalation_no_due", $"تشدید «{label}» در «{name}» به هدف یا مهلت کار بسته است اما این کار مهلت ندارد؛ اجرا نمی‌شود.", n.Id));
+        if (Text(e, "action") is { } action && action is not ("notify" or "reassign")) Err($"کنش «{action}» شناخته نیست (اعلان یا واگذاری).");
+        if (e["times"] is { } tn && (tn is not JsonValue tv || !tv.TryGetValue<int>(out var times) || times is < 1 or > 100)) Err("تعداد دفعه‌ها باید از ۱ تا ۱۰۰ باشد.");
+        else if (e["times"] is JsonValue t2 && t2.TryGetValue<int>(out var n2) && n2 > 1 && Text(e, "repeat") is null)
+            issues.Add(LintIssue.Warning("escalation_repeat", $"تشدید «{label}» در «{name}» چند بار است اما فاصلهٔ تکرار ندارد؛ یک بار اجرا می‌شود.", n.Id));
     }
 
     private static void CheckAssignment(ProcessModel m, FlowNode n, JsonObject? a, ExpressionEngine expr, List<LintIssue> issues, bool required)
@@ -403,6 +458,8 @@ public static class Linter
     public static async Task<List<LintIssue>> CheckReferences(ProcessModel m, IReferenceChecker refs, CancellationToken ct = default)
     {
         var issues = new List<LintIssue>();
+        if (Text(m.Config["due"] as JsonObject, "decisionKey") is { } caseTable && !await refs.DecisionExists(caseTable, ct))
+            issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم مهلت پرونده «{caseTable}» پیدا نشد."));
         foreach (var n in m.Nodes.Values)
         {
             var forms = new List<JsonObject>();
@@ -428,6 +485,8 @@ public static class Linter
                 : n.Obj("connector") is { } dc && dc["type"]?.GetValue<string>() == "dmn" ? dc["decisionKey"]?.GetValue<string>() : null;
             if (!string.IsNullOrWhiteSpace(decision) && !await refs.DecisionExists(decision, ct))
                 issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم «{decision}» در «{n.DisplayName}» پیدا نشد.", n.Id));
+            if (Text(n.Obj("due"), "decisionKey") is { } dueTable && !await refs.DecisionExists(dueTable, ct))
+                issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم مهلت «{dueTable}» در «{n.DisplayName}» پیدا نشد.", n.Id));
             if (n.Type == NodeTypes.CallActivity && !string.IsNullOrWhiteSpace(n.CalledElement))
             {
                 var versions = await refs.ProcessVersions(n.CalledElement, ct);

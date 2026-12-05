@@ -898,12 +898,14 @@ public sealed partial class EngineRun
             Priority = parent?.Row.Priority ?? p.Settings["priority"].I() ?? 0, StartedAt = Now, StartedBy = startedBy,
         };
         row.Title = _e.RenderTitle(p, model, vars) ?? p.Name;
+        var state = new InstanceState { Row = row, Model = model, Process = p };
         var due = p.Settings["due"] as JsonObject ?? model.Config["due"] as JsonObject;
         if (due is not null)
         {
-            var (d, w) = await DueAndWarn(due, Now);
-            row.DueAt = d;
-            row.WarnAt = w;
+            // the case's deadline may come from the start form (a date promised to the customer) or a decision table; a
+            // value that is none of the accepted kinds stops a person's start with the reason (a called case: an incident)
+            try { (row.DueAt, row.WarnAt) = await DueAndWarn(due, Now, VarsFor(state, null), "مهلت پرونده"); }
+            catch (EngineFault f) when (parentToken is null) { throw new ApiException(422, "sla", f.Message); }
         }
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.instances (id, process_id, version_id, number, title, status, business_key, variables, initiator_id, org_unit_id, record_id,
@@ -918,7 +920,6 @@ public sealed partial class EngineRun
         if (initiator is { } ini) await Participant(id, ini, "initiator");
         if (row.WarnAt is { } wa) await _e.Enqueue(Tx, "bpm.sla", new { instanceId = id, kind = "iwarn" }, wa, $"bpm:isla:{id}:warn", Ct);
         if (row.DueAt is { } da) await _e.Enqueue(Tx, "bpm.sla", new { instanceId = id, kind = "idue" }, da, $"bpm:isla:{id}:due", Ct);
-        var state = new InstanceState { Row = row, Model = model, Process = p };
         _instances[id] = state;
         return state;
     }
@@ -927,27 +928,86 @@ public sealed partial class EngineRun
         await C.ExecuteAsync(Tx.Cmd("insert into bpm.participants (instance_id, user_id, role) values (@instanceId, @userId, @role) on conflict do nothing",
             new { instanceId, userId, role }, Ct));
 
-    /// <summary>Due date and warning time of a {duration, businessTime, warnBefore} definition.</summary>
-    public async Task<(DateTime? Due, DateTime? Warn)> DueAndWarn(JsonObject due, DateTime from)
+    /// <summary>
+    /// The deadline and the goal (the at-risk warning) of a due definition {duration | expression | decisionKey
+    /// [decisionOutput], businessTime, goal | warnBefore}. The deadline is a fixed duration, or what an expression over
+    /// the case's variables or a decision table (by product, amount …) gives: a duration (P3D, PT4H), a date or date-time
+    /// (a date promised to the customer: Tehran's wall clock unless it names a zone, or a Jalali date), a number of days,
+    /// or {deadline, goal} — the fixed duration when it gives nothing, no SLA when there is none. Durations and days count
+    /// working time unless businessTime is false. The goal is the table's or expression's «goal», else the goal duration
+    /// from the start, else warnBefore before the deadline, else 80% of the way; never after the deadline.
+    /// </summary>
+    public async Task<(DateTime? Due, DateTime? Warn)> DueAndWarn(JsonObject due, DateTime from, IReadOnlyDictionary<string, JsonNode?> vars, string label)
     {
-        if (!IsoDuration.TryParse(due["duration"].S(), out var d) || d.IsZero) return (null, null);
         var business = due["businessTime"] is null || due["businessTime"].B();
         var cal = await _e.Calendar.Snapshot(Ct);
-        var dueAt = cal.Add(from, d, business);
-        DateTime warn;
-        if (IsoDuration.TryParse(due["warnBefore"].S(), out var wb) && !wb.IsZero)
+        JsonNode? computed = null;
+        if (due["decisionKey"].S() is { Length: > 0 } key)
         {
-            var total = business ? cal.Between(from, dueAt) : dueAt - from;
+            computed = await DecisionValue(key, vars, label);
+            if (computed is JsonObject o && due["decisionOutput"].S() is { Length: > 0 } output)
+                computed = new JsonObject { ["deadline"] = o[output]?.DeepClone(), ["goal"] = o["goal"]?.DeepClone() };
+        }
+        else if (due["expression"].S() is { } expression && !string.IsNullOrWhiteSpace(expression))
+            // a variable or a field (promisedDate, loan.deadline) that is not set gives nothing (the fixed duration), not an error
+            computed = expression.Trim().Split('.').All(JsonVars.IsIdentifier) ? JsonExt.Path(vars, expression.Trim())?.DeepClone() : Eval(expression, vars, label);
+        JsonNode? deadline = computed, goal = null;
+        if (computed is JsonObject parts)
+        {
+            deadline = parts["deadline"] ?? parts["due"];
+            goal = parts["goal"];
+        }
+        if (computed is JsonArray) throw new EngineFault($"{label}: به جای یک مهلت فهرستی از مقدارها به دست آمد.", "sla");
+        var dueAt = DueValue(deadline, from, business, cal, label);
+        if (dueAt is null && IsoDuration.TryParse(due["duration"].S(), out var d) && !d.IsZero) dueAt = cal.Add(from, d, business);
+        if (dueAt is not { } at) return (null, null);
+        DateTime? warn = DueValue(goal, from, business, cal, label + " (هدف)");
+        if (warn is null && IsoDuration.TryParse(due["goal"].S(), out var g) && !g.IsZero) warn = cal.Add(from, g, business);
+        var total = business ? cal.Between(from, at) : at - from;
+        if (warn is null && IsoDuration.TryParse(due["warnBefore"].S(), out var wb) && !wb.IsZero)
+        {
             var before = business ? cal.Between(from, cal.Add(from, wb, true)) : wb.Approximate;
             var lead = total - before;
             warn = lead <= TimeSpan.Zero ? from : business ? cal.AddWorking(from, lead) : from + lead;
         }
-        else
+        warn ??= business ? cal.AddWorking(from, total * 0.8) : from + total * 0.8;
+        if (warn > at) warn = at;
+        if (warn < from) warn = from;
+        return (at, warn);
+    }
+
+    /// <summary>
+    /// A deadline or goal an expression or a decision table gave: a duration from <paramref name="from"/>, a date or
+    /// date-time, or a number of days (a fraction counts as a whole day; none or fewer = due now); nothing → null.
+    /// </summary>
+    internal static DateTime? DueValue(JsonNode? value, DateTime from, bool business, CalendarSnapshot cal, string label)
+    {
+        if (value is null) return null;
+        if (value is JsonValue v && v.GetValueKind() == System.Text.Json.JsonValueKind.Number && ConditionEvaluator.Num(v) is { } number) return Days((double)number);
+        var text = value is JsonValue s && s.GetValueKind() == System.Text.Json.JsonValueKind.String ? s.GetValue<string>().Trim() : null;
+        if (text is null) throw new EngineFault($"{label}: «{value.ToJsonString()}» مدت، تاریخ یا تعداد روز نیست.", "sla");
+        if (text.Length == 0) return null;
+        if (IsoDuration.TryParse(text, out var d)) return cal.Add(from, d, business);
+        if (TimerSpec.TryParseDate(text, out var date)) return date;
+        if (double.TryParse(Raval.Core.Persian.PersianText.ToLatinDigits(text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n))
+            return Days(n);
+        throw new EngineFault($"{label}: «{text}» مدت (مثل P3D یا PT4H)، تاریخ یا تعداد روز نیست.", "sla");
+
+        DateTime Days(double days)
         {
-            var total = business ? cal.Between(from, dueAt) : dueAt - from;
-            warn = business ? cal.AddWorking(from, total * 0.8) : from + total * 0.8;
+            if (double.IsNaN(days) || double.IsInfinity(days) || days > 3650) throw new EngineFault($"{label}: «{days}» روز مهلت درستی نیست.", "sla");
+            var whole = (int)Math.Ceiling(days);
+            return whole <= 0 ? from : cal.Add(from, new IsoDuration(0, 0, 0, whole, 0, 0, 0), business);
         }
-        return (dueAt, warn);
+    }
+
+    /// <summary>A decision table's result for the given variables (an unknown table or an evaluation error is a fault of the step).</summary>
+    private async Task<JsonNode?> DecisionValue(string key, IReadOnlyDictionary<string, JsonNode?> vars, string label)
+    {
+        var json = await C.ExecuteScalarAsync<string?>(Tx.Cmd("select definition::text from bpm.decisions where key = @key", new { key }, Ct))
+            ?? throw new EngineFault($"{label}: جدول تصمیم «{key}» پیدا نشد.", "decision");
+        try { return DecisionEngine.Evaluate(DecisionDefinition.From(JsonNode.Parse(json)), vars, _e.Expressions).Value; }
+        catch (Exception e) when (e is DecisionException or ExpressionException) { throw new EngineFault($"{label}: {e.Message}", "decision"); }
     }
 
     // ====================================================================================== timers & subscriptions

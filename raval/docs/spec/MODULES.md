@@ -52,7 +52,7 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Modeling:** bpmn-js modeler (keep the bpmn.io watermark — its licence requires it) with a moddle
   extension `raval` (namespace `http://raval.ir/bpmn`) and an own RTL properties panel (AntD) for: user task
   (form key + version binding, per-step **field-state matrix** hidden/readonly/editable/required, assignment
-  rule, candidate users/groups/units/roles, due duration in business time, reminders, escalation, allowed
+  rule, candidate users/groups/units/roles, deadline and goal, reminders, escalation levels, allowed
   actions), service tasks (connectors below), script task (Jint), business-rule task (decision table key),
   gateways conditions (expression or ConditionBuilder), timers (ISO 8601 durations/dates, Jalali cron),
   messages/signals, call activity (process key + version binding latest/fixed), multi-instance
@@ -104,7 +104,28 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   nobody raises an assignment incident naming what is missing.
 - **Business calendar & SLA:** working days/hours (`CalendarSettings`) and holidays (`core.holidays`) for due
   dates in working time; SLA status on tasks/instances (on_track / at_risk / breached), reminders and
-  escalations through jobs, notifications.
+  escalations through jobs (`bpm.sla`), notifications. A step's `due` and the case's `settings.due`
+  (`EngineRun.DueAndWarn`, editor `designer/sla.tsx`) take the **deadline** from a decision table
+  (`decisionKey`; its `decisionOutput` column, else `deadline`/`due`, else a one-output table's value), else an
+  `expression` over the variables (a plain path such as `promisedAt` reads the variable, missing = no value),
+  else the fixed `duration` (also the fallback when the table or the expression gives nothing). A value is an
+  ISO duration, a date or date-time (ISO = Tehran's wall clock, or Jalali `۱۴۰۵/۰۸/۲۰ ۱۲:۰۰`), a number of days
+  (rounded up, ≤ 0 = now) or {deadline, goal}; durations count working time unless `businessTime: false`. The
+  **goal** (at risk) is that value's `goal`, else `goal` after the start, else `warnBefore` before the deadline,
+  else 80% of the time, and never after the deadline. A value that is no deadline raises an incident on the step
+  (kind `sla`, `expression` or `decision`) and refuses the case's start (422 `sla`); the linter and saving the
+  process settings check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
+  still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
+  in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
+  deadline), action notify | reassign, to = an assignment rule (empty = the holder's manager, honouring their
+  delegation)}; a role, group or unit target notifies every holder and reassign hands the task to that queue
+  (only the first round reassigns). Passing the goal and the deadline is recorded once each as task action
+  `sla_goal`/`sla_deadline` (task id null for the case's own) with audits `process.task_goal_passed`,
+  `process.task_deadline_passed`, `process.instance_goal_passed`, `process.instance_deadline_passed`; each level
+  as action `escalate` {level, label, on, round, action, targetName, reached} with audit `process.task_escalated`,
+  shown with its label in the case's history; `escalation_level` keeps the highest level reached. «در انتظار
+  اطلاعات» parks the task's jobs and the answer moves the goal, the deadline, the reminders and the levels by the
+  paused time; a suspended case's jobs are parked too and what came due fires when it is resumed.
 - **Numbering:** case numbers with Jalali year (`core.counters`).
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the

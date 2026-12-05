@@ -5,6 +5,7 @@ import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Uplo
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
+import { faNum } from "@/lib/persian";
 import type { Attachment, TimelineEntry } from "./api";
 import "./process.css";
 
@@ -37,7 +38,7 @@ export const SLA: Record<string, { label: string; color: string }> = {
 export const ACTION_LABEL: Record<string, string> = {
   claim: "برداشت کار", unclaim: "رها کردن کار", forward: "ارجاع", delegate: "تفویض", cc: "رونوشت", return: "برگشت",
   request_info: "درخواست اطلاعات", answer_info: "پاسخ درخواست اطلاعات", resume: "ادامهٔ کار", reassign: "واگذاری دوباره",
-  escalate: "تشدید", remind: "یادآوری",
+  escalate: "تشدید", remind: "یادآوری", sla_goal: "گذشت زمان هدف", sla_deadline: "گذشت مهلت",
 };
 
 export const NODE_LABEL: Record<string, string> = {
@@ -135,10 +136,12 @@ export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
             </>
           );
         } else if (e.type === "action") {
-          color = e.action === "return" ? "orange" : e.action === "escalate" ? "red" : "purple";
+          color = e.action === "return" || e.action === "sla_goal" ? "orange" : e.action === "escalate" || e.action === "sla_deadline" ? "red" : "purple";
           title = (
             <span>
               <b>{ACTION_LABEL[e.action ?? ""] ?? e.action}</b>
+              {e.action === "escalate" && e.data?.label && <> — {e.data.label}{e.data.round > 1 && ` (بار ${faNum(e.data.round)})`}</>}
+              {(e.action === "sla_goal" || e.action === "sla_deadline") && !e.taskId && " پرونده"}
               {e.targetName && <> به {e.targetName}</>}
               {e.data?.targetName && !e.targetName && <> به {e.data.targetName}</>}
               {e.taskName && <span className="muted"> — {e.taskName}</span>}
