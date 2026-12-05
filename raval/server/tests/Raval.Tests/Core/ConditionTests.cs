@@ -1,6 +1,14 @@
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Npgsql;
 using Raval.Core.Conditions;
+using Raval.Modules.Automation.Services;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -107,6 +115,162 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         Assert.True(ConditionEvaluator.Evaluate(JsonNode.Parse("""{"field":"unit","op":"inMyUnitTree"}"""), k => rows[0][k]?.DeepClone(), ctx));
         Assert.False(ConditionEvaluator.Evaluate(JsonNode.Parse("""{"field":"level","op":"lte","ref":"user.attributes.clearance"}"""), k => rows[3][k]?.DeepClone(), ctx));
         Assert.False(ConditionEvaluator.Evaluate(JsonNode.Parse("""{"field":"level","op":"lte","ref":"user.attributes.clearance"}"""), k => rows[0][k]?.DeepClone(), ctx));
+    }
+
+    // ------------------------------------------------------------------ arrays and a grid's rows (condition-cases.json)
+
+    private static readonly Lazy<JsonObject> RowCases = new(() => JsonNode.Parse(File.ReadAllText(LocateCases()))!.AsObject());
+
+    private static string LocateCases([CallerFilePath] string source = "")
+    {
+        var beside = Path.Combine(Path.GetDirectoryName(source) ?? "", "condition-cases.json");
+        if (File.Exists(beside)) return beside;
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "Core", "condition-cases.json");
+            if (File.Exists(Path.Combine(dir.FullName, "Raval.Tests.csproj")) && File.Exists(candidate)) return candidate;
+        }
+        throw new FileNotFoundException("condition-cases.json not found");
+    }
+
+    private static readonly FieldDef Grid = new()
+    {
+        Type = "grid", Key = "items", Label = "اقلام",
+        Components = [new FieldDef { Type = "text", Key = "title", Label = "شرح" }, new FieldDef { Type = "number", Key = "price", Label = "مبلغ" }],
+    };
+
+    private static readonly FieldDef Tags = new() { Type = "multiselect", Key = "tags", Label = "برچسب‌ها" };
+
+    /// <summary>Conditions in failure messages as they were written (Persian letters unescaped).</summary>
+    private static readonly JsonSerializerOptions Readable = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>The records of the cases as a form stores them: a row the file gives as its JSON text is the object it is.</summary>
+    private static JsonObject[] CaseRecords() => RowCases.Value["records"]!.AsArray().Select(r =>
+    {
+        var record = r!.DeepClone().AsObject();
+        if (record["items"] is JsonArray items)
+            record["items"] = new JsonArray(items.Select(x => x is JsonValue v && v.GetValueKind() == JsonValueKind.String ? JsonNode.Parse(v.GetValue<string>()) : x?.DeepClone()).ToArray());
+        return record;
+    }).ToArray();
+
+    /// <summary>Which records a condition selects in SQL, each record under <paramref name="column"/>; an SQL error is an answer too.</summary>
+    private async Task<string> SelectInSql(JsonNode condition, JsonObject[] records, Func<string, (string Sql, FieldKind Kind)?> resolve, string column)
+    {
+        var args = new DynamicParameters();
+        var where = new ConditionSql(resolve, Ctx, args).Compile(condition);
+        args.Add("rows", records.Select(r => r.ToJsonString()).ToArray());
+        try
+        {
+            await using var conn = await db.Db.OpenAsync();
+            var rows = await conn.QueryAsync<int>($"select (t.i - 1)::int from unnest(@rows::jsonb[]) with ordinality as t({column}, i) where {where} order by 1", args);
+            return "[" + string.Join(",", rows) + "]";
+        }
+        catch (PostgresException e) { return $"error {e.SqlState}: {e.MessageText}"; }
+    }
+
+    /// <summary>
+    /// Arrays and a grid's rows under every operator, the cases of condition-cases.json (the browser's evaluator runs them in
+    /// web/src/lib/conditions.test.ts). Automation's runs read a grid in memory as FormsBridge projects it (each row's compact
+    /// JSON, Persian letters escaped), its schedules and the record lists in SQL as RecordSecurity reads it (each row's jsonb
+    /// text): rows compare as JSON values whatever the order of their cells, their spacing or the form of their numbers,
+    /// numbers exactly as jsonb compares them, and a row jsonb cannot hold is held by none; an array equals, orders against
+    /// and dates no single value. A process variable holding the same rows is read in memory as JSON
+    /// (ProcessEngine.InstanceField) and in SQL as its text (ProcessQueries.InstanceColumn): the cases that look for a row
+    /// select the same records there. Nothing fails in SQL.
+    /// </summary>
+    [DbFact]
+    public async Task ArraysAndGridRowsAgreeInMemoryAndInSql()
+    {
+        var records = CaseRecords();
+        var problems = new List<string>();
+        foreach (var c in RowCases.Value["cases"]!.AsArray())
+        {
+            var condition = c!["condition"]!;
+            var expected = "[" + string.Join(",", c["matches"]!.AsArray().Select(x => x!.GetValue<int>())) + "]";
+            var memory = "[" + string.Join(",", records.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(condition, k => k switch
+            {
+                "items" => FormsBridge.ConditionValue(Grid, x.r["items"]),
+                "tags" => FormsBridge.ConditionValue(Tags, x.r["tags"]),
+                _ => null,
+            }, Ctx)).Select(x => x.i)) + "]";
+            var sql = await SelectInSql(condition, records, f => f switch
+            {
+                "items" => RecordSecurity.FieldSql(Grid, "t.data"),
+                "tags" => RecordSecurity.FieldSql(Tags, "t.data"),
+                _ => null,
+            }, "data");
+            if (memory != expected || sql != expected)
+                problems.Add($"{condition.ToJsonString(Readable)}: run (memory) {memory}, schedule (SQL) {sql}, expected {expected}");
+
+            if (condition["field"]!.GetValue<string>() != "items" || condition["op"]!.GetValue<string>() is not ("contains" or "ncontains")
+                || ConditionEvaluator.Row(condition["value"]) is null) continue;
+            var oneCase = "[" + string.Join(",", records.Select((r, i) => (r, i))
+                .Where(x => ConditionEvaluator.Evaluate(condition, n => ProcessEngine.InstanceField(new InstanceRow { Variables = x.r }, n), Ctx)).Select(x => x.i)) + "]";
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n, []), "variables");
+            if (oneCase != expected || caseLists != expected)
+                problems.Add($"{condition.ToJsonString(Readable)} over a process variable: one case (memory) {oneCase}, case lists (SQL) {caseLists}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>
+    /// A process's variable or a text field holding an array, or the JSON text of one (condition-cases.json "variables", which
+    /// the browser runs too): memory reads the variable as JSON (ProcessEngine.InstanceField), the case lists and record
+    /// lists as its text (ProcessQueries.InstanceColumn, a text column). Either way it holds rows as an array does and, when
+    /// not empty, is no single value — eq, in and ordering leave it out; other text compares as text.
+    /// </summary>
+    [DbFact]
+    public async Task VariablesHoldingArraysAgreeInMemoryAndInSql()
+    {
+        var set = RowCases.Value["variables"]!;
+        var records = set["records"]!.AsArray().Select(r => r!.DeepClone().AsObject()).ToArray();
+        string InMemory(JsonNode condition, Func<JsonObject, string, JsonNode?> field) =>
+            "[" + string.Join(",", records.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(condition, n => field(x.r, n), Ctx)).Select(x => x.i)) + "]";
+        var problems = new List<string>();
+        foreach (var c in set["cases"]!.AsArray())
+        {
+            var condition = c!["condition"]!;
+            var expected = "[" + string.Join(",", c["matches"]!.AsArray().Select(x => x!.GetValue<int>())) + "]";
+            var oneCase = InMemory(condition, (r, n) => ProcessEngine.InstanceField(new InstanceRow { Variables = r }, n));
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n, []), "variables");
+            var field = InMemory(condition, (r, n) => r[n]?.DeepClone());
+            var list = await SelectInSql(condition, records, f => (ConditionSql.JsonField("t.data", f, FieldKind.Text), FieldKind.Text), "data");
+            if (oneCase != expected || caseLists != expected || field != expected || list != expected)
+                problems.Add($"{condition.ToJsonString(Readable)}: one case {oneCase}, case lists {caseLists}, a text field in memory {field}, in SQL {list}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>A text that is the JSON of an array holds rows as the array does — spacing, order of cells, escaped letters
+    /// and rows given as text alike — in memory and in SQL; other text, and JSON jsonb cannot hold, holds the row's text
+    /// as any text does. A process's variable holding such a text is read the same way.</summary>
+    [DbFact]
+    public async Task TextHoldingTheJsonOfAnArrayHoldsRowsAsTheArrayDoes()
+    {
+        string[] notes =
+        [
+            """[{"price": 1, "title": "قلم"}]""",
+            """[{"title":"قلم","price":1.0}]""",
+            """{"title":"قلم","price":1}""",
+            "قلم",
+            """[{"title":"قلم","price":1}]""",
+            """[{"title":"\u0000"}]""",
+            """["{\"title\":\"قلم\",\"price\":1}"]""",
+        ];
+        var records = notes.Select(n => new JsonObject { ["note"] = n }).ToArray();
+        var problems = new List<string>();
+        foreach (var (op, expected) in new[] { ("contains", "[0,1,4,6]"), ("ncontains", "[2,3,5]") })
+        {
+            JsonNode condition = new JsonObject { ["field"] = "note", ["op"] = op, ["value"] = new JsonObject { ["title"] = "قلم", ["price"] = 1 } };
+            var memory = "[" + string.Join(",", records.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(condition, k => x.r[k]?.DeepClone(), Ctx)).Select(x => x.i)) + "]";
+            var sql = await SelectInSql(condition, records, f => f == "note" ? (ConditionSql.JsonField("t.data", f, FieldKind.Text), FieldKind.Text) : null, "data");
+            var oneCase = "[" + string.Join(",", records.Select((r, i) => (r, i))
+                .Where(x => ConditionEvaluator.Evaluate(condition, n => ProcessEngine.InstanceField(new InstanceRow { Variables = x.r }, n), Ctx)).Select(x => x.i)) + "]";
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n, []), "variables");
+            if (memory != expected || sql != expected || oneCase != expected || caseLists != expected)
+                problems.Add($"{op}: memory {memory}, SQL {sql}, one case {oneCase}, case lists {caseLists}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
     }
 }
 

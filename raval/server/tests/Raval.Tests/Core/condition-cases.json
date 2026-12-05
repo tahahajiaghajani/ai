@@ -1,0 +1,100 @@
+{
+  "about": [
+    "Arrays and a grid's rows in the condition language (Core/Conditions/Condition.cs ↔ web/src/lib/conditions.ts).",
+    "server/tests/Raval.Tests/Core/ConditionTests.cs runs every case in memory (automation's runs: FormsBridge) and in SQL (schedules and lists: RecordSecurity),",
+    "and the cases that compare a row with contains/ncontains also over a process variable holding the same rows (ProcessEngine.InstanceField ↔ ProcessQueries.InstanceColumn);",
+    "web/src/lib/conditions.test.ts runs them in the browser. Each must select exactly the records of 'matches'.",
+    "A row given as a text is its JSON text: numbers beyond a double reach the browser exactly that way."
+  ],
+  "records": [
+    { "items": [{ "title": "قلم", "price": 1 }, { "title": "دفتر", "price": 2.5 }], "tags": ["الف", "ب"] },
+    { "items": [{ "price": 1.0, "title": "قلم" }], "tags": ["الف"] },
+    { "items": [{ "title": "قلم", "price": 1, "note": null }], "tags": ["ب"] },
+    { "items": [{ "title": "قلم", "price": "1" }] },
+    { "items": [{ "title": "کیف", "price": 3 }] },
+    { "items": [], "tags": [] },
+    {},
+    { "items": [{}] },
+    { "items": ["{\"title\":\"حساب\",\"price\":12345678901234567890123456789012}"] },
+    { "items": ["{\"title\":\"حساب\",\"price\":1e400}"] },
+    { "items": [{ "title": "ي‌ك", "price": -0 }] }
+  ],
+  "cases": [
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 1] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"price\": 1, \"title\": \"قلم\"}" }, "matches": [0, 1] },
+    { "condition": { "field": "items", "op": "ncontains", "value": { "price": 1, "title": "قلم" } }, "matches": [2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "دفتر", "price": 2.50 } }, "matches": [0] },
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "كيف", "price": 3 } }, "matches": [4] },
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": "1" } }, "matches": [3] },
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": 1, "note": null } }, "matches": [2] },
+    { "condition": { "field": "items", "op": "contains", "value": "قلم" }, "matches": [] },
+    { "condition": { "field": "items", "op": "contains", "value": {} }, "matches": [7] },
+    { "condition": { "field": "items", "op": "contains", "value": "{}" }, "matches": [7] },
+    { "condition": { "field": "items", "op": "contains", "value": { "title": "ی ک", "price": 0 } }, "matches": [10] },
+
+    { "condition": { "field": "items", "op": "eq", "value": { "title": "قلم", "price": 1 } }, "matches": [] },
+    { "condition": { "field": "items", "op": "ne", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "in", "value": [{ "title": "قلم", "price": 1 }] }, "matches": [] },
+    { "condition": { "field": "items", "op": "nin", "value": [{ "title": "قلم", "price": 1 }] }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "eq", "value": "{\"title\":\"قلم\",\"price\":1}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "eq", "value": "" }, "matches": [5, 6] },
+    { "condition": { "field": "items", "op": "ne", "value": "" }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "in", "value": ["", "قلم"] }, "matches": [5, 6] },
+    { "condition": { "field": "items", "op": "nin", "value": ["", "قلم"] }, "matches": [0, 1, 2, 3, 4, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "gt", "value": "a" }, "matches": [] },
+    { "condition": { "field": "items", "op": "lte", "value": "ی" }, "matches": [] },
+    { "condition": { "field": "items", "op": "between", "value": ["a", "ی"] }, "matches": [] },
+    { "condition": { "field": "items", "op": "olderThanDays", "value": 1 }, "matches": [] },
+    { "condition": { "field": "items", "op": "withinLastDays", "value": 100000 }, "matches": [] },
+    { "condition": { "field": "items", "op": "empty" }, "matches": [5, 6] },
+
+    { "condition": { "field": "tags", "op": "contains", "value": "الف" }, "matches": [0, 1] },
+    { "condition": { "field": "tags", "op": "eq", "value": "الف" }, "matches": [] },
+    { "condition": { "field": "tags", "op": "ne", "value": "الف" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "tags", "op": "in", "value": ["الف", "ج"] }, "matches": [] },
+    { "condition": { "field": "tags", "op": "in", "value": ["", "الف"] }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "tags", "op": "eq", "value": "" }, "matches": [3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "tags", "op": "lt", "value": "ی" }, "matches": [] },
+    { "condition": { "field": "tags", "op": "contains", "value": { "الف": 1 } }, "matches": [] },
+
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"\\u0000\"}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "ncontains", "value": { "title": "\u0000" } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":12345678901234567890123456789013}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":12345678901234567890123456789012.000}" }, "matches": [8] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":2e400}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":1E+400}" }, "matches": [9] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":1.2345678901234567890123456789012e31}" }, "matches": [8] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1e131072}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":0e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e131071}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1.5e-16382}" }, "matches": [] }
+  ],
+  "variables": {
+    "about": "A process variable or a text field holding an array, or the JSON text of one: memory reads it as JSON, SQL as its text (ConditionTests.VariablesHoldingArraysAgreeInMemoryAndInSql).",
+    "records": [
+      { "items": [{ "price": 1, "title": "قلم" }] },
+      { "items": [1, 2] },
+      { "items": ["الف"] },
+      { "items": "[abc" },
+      { "items": "متن" },
+      { "items": "[]" },
+      { "items": "[{\"price\": 1, \"title\": \"قلم\"}]" }
+    ],
+    "cases": [
+      { "condition": { "field": "items", "op": "lt", "value": "z" }, "matches": [3, 5] },
+      { "condition": { "field": "items", "op": "gte", "value": "[" }, "matches": [3, 4, 5] },
+      { "condition": { "field": "items", "op": "between", "value": ["[", "z"] }, "matches": [3, 5] },
+      { "condition": { "field": "items", "op": "eq", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [] },
+      { "condition": { "field": "items", "op": "ne", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [0, 1, 2, 3, 4, 5, 6] },
+      { "condition": { "field": "items", "op": "in", "value": ["[1, 2]", "متن"] }, "matches": [4] },
+      { "condition": { "field": "items", "op": "nin", "value": ["[1, 2]", "متن"] }, "matches": [0, 1, 2, 3, 5, 6] },
+      { "condition": { "field": "items", "op": "eq", "value": "[abc" }, "matches": [3] },
+      { "condition": { "field": "items", "op": "eq", "value": "[]" }, "matches": [5] },
+      { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 6] },
+      { "condition": { "field": "items", "op": "ncontains", "value": { "title": "قلم", "price": 1 } }, "matches": [1, 2, 3, 4, 5] },
+      { "condition": { "field": "items", "op": "contains", "value": "الف" }, "matches": [2] }
+    ]
+  }
+}

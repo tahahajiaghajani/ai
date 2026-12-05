@@ -32,6 +32,10 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   visible when `securables.acl_id ∈ set`. Combine: `(item.securable_id is null and (<all> or <row filters>)) or
   exists(select 1 from iam.securables s where s.id = item.securable_id and s.acl_id = any(@acls))`. Participants
   of a process case (initiator, assignees, candidates, CC) see it through the process module's own rule.
+- Documents under versioning or content approval: the row filters of the rights used on the version a person reads
+  (view, export, version history) read that version — its status, size, file type and last change — in lists, search
+  and single documents alike; those of the rights that change the document (edit, delete, approve, delete versions)
+  read the document itself, a newer draft or pending version included (`DocAccess.OnVersionRead`).
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
