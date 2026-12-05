@@ -1,7 +1,7 @@
 // Types and calls of a record's collaboration (server: Modules/Forms/CollabEndpoints.cs + Services/Collaboration.cs) and of
 // its comments and history as the activity stream reads them (Modules/Forms/FormEndpoints.cs).
 import { api } from "@/app/api";
-import type { MentionPerson } from "./mentions";
+import type { MentionGroup, MentionPerson } from "./mentions";
 
 /** former: was in a «مسئول» field and has since been taken out of it (told only to people who may read the history) */
 export type WatchReason = "manual" | "commenter" | "responsible" | "former" | "creator" | "owner";
@@ -89,11 +89,52 @@ export interface CommentItem {
   id: string;
   authorId: string;
   authorName?: string | null;
+  /** markdown (markdown.ts) */
   body: string;
   createdAt: string;
   mine: boolean;
+  /** internal: read only by people who read the record through its permissions, never by someone who only submitted it */
+  visibility?: "public" | "internal";
+  /** when its author last changed the text */
+  editedAt?: string | null;
+  /** earlier texts kept (commentEdits) */
+  edits?: number;
+  /** to its author only: until when the text may still be changed (the settings' edit window) */
+  editableUntil?: string | null;
   mentions?: MentionPerson[];
+  groupMentions?: MentionGroup[];
 }
+
+/** A text an edit replaced: it read so from writtenAt until replacedAt. */
+export interface CommentEdit {
+  id: number;
+  body: string;
+  writtenAt: string;
+  replacedAt: string;
+  replacedByName?: string | null;
+}
+
+/** A group or org unit to name with @«name» (detail: the unit a unit belongs to). */
+export interface GroupSuggestion {
+  type: "group" | "org_unit";
+  id: string;
+  name: string;
+  detail?: string | null;
+}
+
+/** What the comment box sends: the text, whether it is internal (a new comment only), and the groups and units picked
+ * from the suggestions for its @«name»s. */
+export interface CommentDraft {
+  body: string;
+  internal?: boolean;
+  mentions?: { type: GroupSuggestion["type"]; id: string }[];
+}
+
+const commentBody = (d: CommentDraft) => ({
+  body: d.body,
+  ...(d.internal ? { visibility: "internal" } : {}),
+  ...(d.mentions?.length ? { mentions: d.mentions } : {}),
+});
 
 export interface HistoryChange {
   label: string;
@@ -119,14 +160,21 @@ export const collabApi = {
   watchers: (formId: string, recordId: string) => api.get<Watchers>(`${base(formId, recordId)}/watchers`),
   watch: (formId: string, recordId: string) => api.post(`${base(formId, recordId)}/watch`),
   unwatch: (formId: string, recordId: string) => api.del(`${base(formId, recordId)}/watch`),
-  mentions: (formId: string, recordId: string, q: string) => api.get<MentionSuggestion[]>(`${base(formId, recordId)}/mentions`, { q }),
+  /** people who can read the record — with `internal`, its internal comments */
+  mentions: (formId: string, recordId: string, q: string, internal = false) =>
+    api.get<MentionSuggestion[]>(`${base(formId, recordId)}/mentions`, { q, internal: internal || undefined }),
+  mentionGroups: (formId: string, recordId: string, q: string) => api.get<GroupSuggestion[]>(`${base(formId, recordId)}/mention-groups`, { q }),
   /** every link, the removed ones too (the activity stream shows both events; the links panel only the current ones) */
   links: (formId: string, recordId: string) => api.get<Links>(`${base(formId, recordId)}/links`, { removed: true }),
   addLink: (formId: string, recordId: string, kind: LinkKind, targetId: string) =>
     api.post<{ id: string }>(`${base(formId, recordId)}/links`, { kind, targetId }),
   removeLink: (formId: string, recordId: string, linkId: string) => api.del(`${base(formId, recordId)}/links/${linkId}`),
   comments: (formId: string, recordId: string) => api.get<CommentItem[]>(`${base(formId, recordId)}/comments`),
-  addComment: (formId: string, recordId: string, body: string) => api.post<{ id: string }>(`${base(formId, recordId)}/comments`, { body }),
+  addComment: (formId: string, recordId: string, draft: CommentDraft) => api.post<{ id: string }>(`${base(formId, recordId)}/comments`, commentBody(draft)),
+  /** its author, within the edit window; the visibility of a comment never changes */
+  editComment: (formId: string, recordId: string, commentId: string, draft: Omit<CommentDraft, "internal">) =>
+    api.put(`${base(formId, recordId)}/comments/${commentId}`, commentBody(draft)),
+  commentEdits: (formId: string, recordId: string, commentId: string) => api.get<CommentEdit[]>(`${base(formId, recordId)}/comments/${commentId}/edits`),
   removeComment: (formId: string, recordId: string, commentId: string) => api.del(`${base(formId, recordId)}/comments/${commentId}`),
   history: (formId: string, recordId: string) => api.get<HistoryEntry[]>(`${base(formId, recordId)}/history`),
 };

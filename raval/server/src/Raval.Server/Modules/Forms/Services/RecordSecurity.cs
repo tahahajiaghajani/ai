@@ -34,7 +34,20 @@ public sealed class RecordSecurity(Db db, AccessService access)
     private static int _seq;
 
     /// <summary>SQL boolean over r (forms.records) and rs (its securable) for <paramref name="perm"/> (ViewItems, EditItems, DeleteItems).</summary>
-    public async Task<string> Predicate(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, CancellationToken ct = default)
+    public Task<string> Predicate(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, CancellationToken ct = default) =>
+        Build(who, form, schema, perm, args, throughPermissions: false, ct);
+
+    /// <summary>
+    /// SQL boolean over r and rs: the person reads the record through its permissions — ViewItems from the form's ACL
+    /// (its row filters applied; for people who do not design the list, nothing when the list reads «own records only»)
+    /// or from the record's own ACL — and not merely as the person who submitted it (AddItems holders read their own
+    /// records). Internal comments are for these people only (docs/spec/WORK.md §D): every read path of comments filters
+    /// with it (<see cref="CanReadInternal"/> for one record).
+    /// </summary>
+    public Task<string> InternalPredicate(UserContext who, FormRow form, ParsedSchema schema, DynamicParameters args, CancellationToken ct = default) =>
+        Build(who, form, schema, Perm.ViewItems, args, throughPermissions: true, ct);
+
+    private async Task<string> Build(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, bool throughPermissions, CancellationToken ct)
     {
         if (who.IsSystem) return "true";
         if (who.User is null) return "false";
@@ -54,12 +67,13 @@ public sealed class RecordSecurity(Db db, AccessService access)
         var own = $"(r.owner_id = @{p}me)";
         if (!manage && container != "false")
         {
-            if (perm == Perm.ViewItems && settings.ItemRead == "own") container = $"({container} and {own})";
+            // reading only one's own records is reading them as their submitter
+            if (perm == Perm.ViewItems && settings.ItemRead == "own") container = throughPermissions ? "false" : $"({container} and {own})";
             if (perm is Perm.EditItems or Perm.DeleteItems)
                 container = settings.ItemEdit switch { "own" => $"({container} and {own})", "none" => "false", _ => container };
         }
         string? ownerPart = null;
-        if (formPerms.Has(Perm.AddItems))
+        if (!throughPermissions && formPerms.Has(Perm.AddItems))
         {
             if (perm == Perm.ViewItems) ownerPart = own;
             else if (manage || settings.ItemEdit != "none") ownerPart = $"({own} and r.status = 'draft')";
@@ -108,7 +122,20 @@ public sealed class RecordSecurity(Db db, AccessService access)
     {
         if (who.IsSystem) return true;
         var args = new DynamicParameters();
-        var pred = await Predicate(who, form, schema, perm, args, ct);
+        return await Holds(await Predicate(who, form, schema, perm, args, ct), args, form, recordId, tx, ct);
+    }
+
+    /// <summary>Whether the person reads one record through its permissions (<see cref="InternalPredicate"/>): reads and
+    /// writes its internal comments.</summary>
+    public async Task<bool> CanReadInternal(UserContext who, FormRow form, ParsedSchema schema, Guid recordId, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return true;
+        var args = new DynamicParameters();
+        return await Holds(await InternalPredicate(who, form, schema, args, ct), args, form, recordId, tx, ct);
+    }
+
+    private async Task<bool> Holds(string pred, DynamicParameters args, FormRow form, Guid recordId, NpgsqlTransaction? tx, CancellationToken ct)
+    {
         args.Add("rid", recordId);
         args.Add("fid", form.Id);
         var sql = $"select exists(select 1 from forms.records r {Join} where r.id = @rid and r.form_id = @fid and {pred})";

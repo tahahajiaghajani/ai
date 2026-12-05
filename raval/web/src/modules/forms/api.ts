@@ -103,6 +103,8 @@ export interface RecordView {
   permissions: {
     edit: boolean; delete: boolean; restore: boolean; comment: boolean; history: boolean; share: boolean;
     managePermissions: boolean; export: boolean; viewSensitive: boolean; design: boolean;
+    /** reads the record through its permissions (not only as its submitter): reads, and with comment writes, internal comments */
+    internalComments?: boolean;
   };
 }
 

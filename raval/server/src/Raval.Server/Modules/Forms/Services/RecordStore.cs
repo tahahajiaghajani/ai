@@ -10,6 +10,7 @@ using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Realtime;
+using Raval.Core.Settings;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
 
@@ -42,7 +43,19 @@ public sealed class RecordRow
 }
 
 public sealed record RecordInput(JsonObject? Data, string? Status, int? Version);
-public sealed record CommentInput(string Body);
+
+/// <summary>A group or org unit the person picked from the suggestions for an @«name» of a comment (type group | org_unit).</summary>
+public sealed record MentionPick(string? Type, Guid Id);
+
+/// <summary>A new comment: its text (a small markdown subset, rendered by the web), public (default) or internal, and the
+/// groups and units picked for its @«name»s.</summary>
+public sealed record CommentInput(string? Body, string? Visibility = null, List<MentionPick>? Mentions = null);
+
+/// <summary>The new text of a comment its author changes (and the groups picked for its @«name»s).</summary>
+public sealed record CommentEditInput(string? Body, List<MentionPick>? Mentions = null);
+
+/// <summary>A comment being written (or its text changed: <see cref="Edit"/>) as <see cref="RecordStore.CommentHook"/> sees it.</summary>
+public sealed record CommentWrite(RecordRow Row, Guid CommentId, string Body, bool Internal, IReadOnlyList<MentionPick> Picks, bool Edit);
 
 /// <summary>
 /// Records of forms: the <see cref="IFormRecords"/> contract other modules use (the process engine saves task forms
@@ -55,7 +68,8 @@ public sealed class RecordStore(
     FormValidator validator,
     AccessService access,
     AuditService audit,
-    Securables securables) : IFormRecords
+    Securables securables,
+    SettingsService settings) : IFormRecords
 {
     public const string Cols = """
         r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
@@ -768,6 +782,7 @@ public sealed class RecordStore(
         var canEdit = !deleted && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && (row.ProcessInstanceId is null || manage);
         var canDelete = !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
         var mine = who.User is { } u && row.OwnerId == u.Id;
+        var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
         return new JsonObject
         {
             ["record"] = RecordJson(row, data),
@@ -781,6 +796,8 @@ public sealed class RecordStore(
                 ["delete"] = canDelete,
                 ["restore"] = deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
                 ["comment"] = !deleted && (perms.Has(Perm.Comment) || mine),
+                // reads (and, with comment, writes) internal comments: reads the record through its permissions
+                ["internalComments"] = staff,
                 ["history"] = perms.Has(Perm.ViewVersions) || mine,
                 ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),
                 ["managePermissions"] = perms.Has(Perm.ManagePermissions),
@@ -868,51 +885,169 @@ public sealed class RecordStore(
 
     // ------------------------------------------------------------------ comments
 
+    public const int MaxCommentLength = 4000;
+
+    /// <summary>
+    /// The comments of a record the person may read: every public one, and the internal ones only to people who read the
+    /// record through its permissions (<see cref="RecordSecurity.InternalPredicate"/>) — someone who only submitted it
+    /// never sees them. Each with the people it named (mentions), the groups and units it named, whether its text was
+    /// changed (edits: the earlier texts its history holds) and, for its author while the edit window is open, until when
+    /// it may still be changed (editableUntil).
+    /// </summary>
     public async Task<List<JsonObject>> Comments(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
     {
         await Readable(who, form, recordId, includeDeleted: true, ct);
-        // mentions: the people a comment named (Collaboration checked each one could read the record)
+        var current = (await forms.Current(form, ct)).Parsed;
+        var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
+        var minutes = (await settings.Get<FormsSettings>(ct)).CommentEditMinutes;
+        // mentions: the people a comment named (Collaboration checked each one could read it); the members of a group it
+        // named were notified as well, but only the group is shown
         return await db.Rows("""
-            select c.id, c.author_id, u.display_name as author_name, c.body, c.created_at, (c.author_id = @me) as mine,
+            select c.id, c.author_id, u.display_name as author_name, c.body, c.created_at, (c.author_id = @me) as mine, c.visibility, c.edited_at,
+                   (select count(*) from forms.comment_edits e where e.comment_id = c.id)::int as edits,
+                   case when c.author_id = @me and @minutes > 0 and now() < c.created_at + make_interval(mins => @minutes)
+                        then c.created_at + make_interval(mins => @minutes) end as editable_until,
                    coalesce((select jsonb_agg(jsonb_build_object('userId', m.user_id, 'username', mu.username::text, 'name', mu.display_name) order by mu.display_name)
-                             from forms.comment_mentions m join iam.users mu on mu.id = m.user_id where m.comment_id = c.id), '[]'::jsonb) as mentions
+                             from forms.comment_mentions m join iam.users mu on mu.id = m.user_id where m.comment_id = c.id and m.direct), '[]'::jsonb) as mentions,
+                   coalesce((select jsonb_agg(jsonb_build_object('type', g.principal_type, 'id', g.principal_id, 'name', g.name) order by g.name)
+                             from forms.comment_group_mentions g where g.comment_id = c.id), '[]'::jsonb) as group_mentions
             from forms.record_comments c left join iam.users u on u.id = c.author_id
-            where c.record_id = @recordId and c.deleted_at is null order by c.created_at
-            """, new { recordId, me = who.Id }, ct);
+            where c.record_id = @recordId and c.deleted_at is null and (@staff or c.visibility = 'public')
+            order by c.created_at
+            """, new { recordId, me = who.Id, staff, minutes }, ct);
     }
 
-    /// <summary>Runs inside the transaction that writes a comment, after its row (Collaboration: mentions, watchers); it may
-    /// refuse the comment by throwing.</summary>
-    public delegate Task CommentHook(NpgsqlTransaction tx, RecordRow row, Guid commentId, string body);
+    /// <summary>Runs inside the transaction that writes a comment or changes its text, after its row (Collaboration:
+    /// mentions, watchers); it may refuse the comment by throwing.</summary>
+    public delegate Task CommentHook(NpgsqlTransaction tx, CommentWrite write);
 
-    public async Task<Guid> AddComment(UserContext who, FormRow form, Guid recordId, string body, Notifier notifier, CancellationToken ct = default, CommentHook? hook = null)
+    private static ApiException Invalid(string key, string message) => ApiException.Validation(new Dictionary<string, string[]> { [key] = [message] });
+
+    private static string CommentBody(string? body)
     {
-        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        body = (body ?? "").Trim();
+        if (body.Length == 0) throw Invalid("body", "متن نظر خالی است.");
+        if (body.Length > MaxCommentLength) throw Invalid("body", "نظر حداکثر ۴۰۰۰ نویسه است.");
+        return body;
+    }
+
+    /// <summary>Commenting on the record: Comment, or owning it.</summary>
+    private async Task DemandComment(UserContext who, FormRow form, RecordRow row, CancellationToken ct)
+    {
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (!perms.Has(Perm.Comment) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
-        body = (body ?? "").Trim();
-        if (body.Length == 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["body"] = ["متن نظر خالی است."] });
-        if (body.Length > 4000) throw ApiException.Validation(new Dictionary<string, string[]> { ["body"] = ["نظر حداکثر ۴۰۰۰ نویسه است."] });
+    }
+
+    private const string InternalOnly = "نظر داخلی را کسانی می‌نویسند که این رکورد را با دسترسی خود می‌بینند، نه فقط به‌عنوان ثبت‌کنندهٔ آن.";
+
+    /// <summary>
+    /// Writes a comment on a record the person may comment on (Comment, or owning it); an internal one also needs reading
+    /// the record through its permissions (<see cref="RecordSecurity.CanReadInternal"/>). A comment's visibility never
+    /// changes afterwards.
+    /// </summary>
+    public async Task<Guid> AddComment(UserContext who, FormRow form, Guid recordId, CommentInput input, CancellationToken ct = default, CommentHook? hook = null)
+    {
+        who.Require();
+        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        await DemandComment(who, form, row, ct);
+        var @internal = input.Visibility switch
+        {
+            null or "" or "public" => false,
+            "internal" => true,
+            _ => throw Invalid("visibility", "نظر باید «عمومی» یا «داخلی» باشد."),
+        };
+        var current = (await forms.Current(form, ct)).Parsed;
+        if (@internal && !await security.CanReadInternal(who, form, current, recordId, ct: ct)) throw ApiException.Forbidden(InternalOnly);
+        var body = CommentBody(input.Body);
         var id = Guid.CreateVersion7();
+        var visibility = @internal ? "internal" : "public";
         await db.Tx(async (c, tx) =>
         {
-            await c.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body) values (@id, @recordId, @by, @body)",
-                new { id, recordId, by = who.Id, body }, ct));
-            await audit.Write(who, "record.commented", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = id }, form.WorkspaceId, tx, ct);
-            // with collaboration the owner watches the record and hears of comments with its other watchers
-            if (hook is not null) await hook(tx, row, id, body);
-            else if (row.OwnerId is { } owner && owner != who.Id)
-                await notifier.Add(tx, new NotificationInput(owner, "forms.comment", $"نظر تازه روی «{row.Title ?? row.Number ?? form.Title}»",
-                    body.Length > 200 ? body[..200] + "…" : body, $"/forms/{form.Id}/records/{recordId}"), ct);
+            await c.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body, visibility) values (@id, @recordId, @by, @body, @visibility)",
+                new { id, recordId, by = who.Id, body, visibility }, ct));
+            await audit.Write(who, "record.commented", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = id, visibility }, form.WorkspaceId, tx, ct);
+            // mentions and watchers (Collaboration): the owner watches the record and hears of comments with its other watchers
+            if (hook is not null) await hook(tx, new CommentWrite(row, id, body, @internal, input.Mentions ?? [], Edit: false));
         }, ct);
         return id;
+    }
+
+    private sealed class CommentState
+    {
+        public Guid AuthorId { get; set; }
+        public string Body { get; set; } = "";
+        public string Visibility { get; set; } = "public";
+        public DateTime CreatedAt { get; set; }
+        public DateTime? EditedAt { get; set; }
+        public bool Open { get; set; }
+    }
+
+    /// <summary>
+    /// Changes the text of a comment: only its author, while they may still comment on the record (and, for an internal
+    /// one, read it through its permissions), and only within <see cref="FormsSettings.CommentEditMinutes"/> of writing it
+    /// — the database's clock decides, which stamped it. The text it replaces is kept for the comment's readers
+    /// (<see cref="CommentEdits"/>); an unchanged text changes nothing. An internal comment is «not found» for people who
+    /// may not read it.
+    /// </summary>
+    public async Task EditComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CommentEditInput input, CancellationToken ct = default,
+        CommentHook? hook = null)
+    {
+        var me = who.Require().Id;
+        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
+        var current = (await forms.Current(form, ct)).Parsed;
+        var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
+        var minutes = (await settings.Get<FormsSettings>(ct)).CommentEditMinutes;
+        var found = await db.One<(Guid AuthorId, string Visibility)>(
+            "select author_id, visibility from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null", new { commentId, recordId }, ct);
+        if (found.AuthorId == Guid.Empty || (found.Visibility == "internal" && !staff && found.AuthorId != me)) throw ApiException.NotFound("نظر پیدا نشد.");
+        if (found.AuthorId != me) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را ویرایش کند.");
+        await DemandComment(who, form, row, ct);
+        if (found.Visibility == "internal" && !staff) throw ApiException.Forbidden(InternalOnly);
+        if (minutes <= 0) throw ApiException.Forbidden("ویرایش نظرها در این سامانه بسته است.");
+        var body = CommentBody(input.Body);
+        await db.Tx(async (c, tx) =>
+        {
+            var cm = await c.QueryFirstOrDefaultAsync<CommentState>(tx.Cmd("""
+                select author_id, body, visibility, created_at, edited_at, (now() < created_at + make_interval(mins => @minutes)) as open
+                from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null
+                for update
+                """, new { commentId, recordId, minutes }, ct)) ?? throw ApiException.NotFound("نظر پیدا نشد.");
+            if (!cm.Open) throw ApiException.Forbidden($"مهلت ویرایش این نظر ({FormValidator.FaNum(minutes)} دقیقه پس از نوشتن آن) گذشته است.");
+            if (cm.Body == body) return;
+            await c.ExecuteAsync(tx.Cmd("insert into forms.comment_edits (comment_id, body, written_at, replaced_by) values (@commentId, @old, @written, @me)",
+                new { commentId, old = cm.Body, written = cm.EditedAt ?? cm.CreatedAt, me }, ct));
+            await c.ExecuteAsync(tx.Cmd("update forms.record_comments set body = @body, edited_at = now() where id = @commentId", new { commentId, body }, ct));
+            await audit.Write(who, "record.comment_edited", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = commentId }, form.WorkspaceId, tx, ct);
+            if (hook is not null) await hook(tx, new CommentWrite(row, commentId, body, cm.Visibility == "internal", input.Mentions ?? [], Edit: true));
+        }, ct);
+    }
+
+    /// <summary>The texts a comment's edits replaced, newest first (each as it read from writtenAt until replacedAt), for
+    /// whoever may read the comment.</summary>
+    public async Task<List<JsonObject>> CommentEdits(UserContext who, FormRow form, Guid recordId, Guid commentId, CancellationToken ct = default)
+    {
+        await Readable(who, form, recordId, includeDeleted: true, ct);
+        var current = (await forms.Current(form, ct)).Parsed;
+        var visibility = await db.Scalar<string?>("select visibility from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null",
+            new { commentId, recordId }, ct);
+        if (visibility is null || (visibility == "internal" && !await security.CanReadInternal(who, form, current, recordId, ct: ct)))
+            throw ApiException.NotFound("نظر پیدا نشد.");
+        return await db.Rows("""
+            select e.id, e.body, e.written_at, e.replaced_at, u.display_name as replaced_by_name
+            from forms.comment_edits e left join iam.users u on u.id = e.replaced_by
+            where e.comment_id = @commentId order by e.id desc
+            """, new { commentId }, ct);
     }
 
     public async Task DeleteComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CancellationToken ct = default)
     {
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
-        var author = await db.Scalar<Guid?>("select author_id from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null",
-            new { commentId, recordId }, ct) ?? throw ApiException.NotFound("نظر پیدا نشد.");
+        var (author, visibility) = await db.One<(Guid AuthorId, string Visibility)>(
+            "select author_id, visibility from forms.record_comments where id = @commentId and record_id = @recordId and deleted_at is null", new { commentId, recordId }, ct);
+        var current = (await forms.Current(form, ct)).Parsed;
+        if (author == Guid.Empty
+            || (visibility == "internal" && author != who.User?.Id && !await security.CanReadInternal(who, form, current, recordId, ct: ct)))
+            throw ApiException.NotFound("نظر پیدا نشد.");
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (author != who.User?.Id && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را حذف کند.");
         await db.Tx(async (c, tx) =>

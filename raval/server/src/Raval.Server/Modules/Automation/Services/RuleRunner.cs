@@ -283,7 +283,10 @@ public sealed class RuleRunner(
         }
         else if (def.Type == TriggerTypes.Commented)
         {
-            var cid = await db.Scalar<Guid?>("select id from forms.record_comments where record_id = @recordId and deleted_at is null order by created_at desc limit 1", new { recordId }, ct);
+            // internal comments trigger no rule (Dispatcher): the latest public one stands in for the event
+            var cid = await db.Scalar<Guid?>("""
+                select id from forms.record_comments where record_id = @recordId and deleted_at is null and visibility = 'public' order by created_at desc limit 1
+                """, new { recordId }, ct);
             eventKey = cid is { } c0 ? "c:" + c0 : "m:dry";
             triggerMatched = cid is not null;
             description = cid is not null ? "آخرین نظر رکورد به‌جای رویداد به کار رفت." : "رکورد نظری ندارد؛ متن نظر خالی فرض شد.";
@@ -394,7 +397,8 @@ public sealed class RuleRunner(
         }
         if (eventKey.StartsWith("c:", StringComparison.Ordinal) && Guid.TryParse(eventKey[2..], out var cid))
         {
-            var cm = await db.One<(string Body, Guid AuthorId)>("select body, author_id from forms.record_comments where id = @cid", new { cid }, ct);
+            // never the text of an internal comment (no rule is queued for one; a run queued before cannot read it either)
+            var cm = await db.One<(string Body, Guid AuthorId)>("select body, author_id from forms.record_comments where id = @cid and visibility = 'public'", new { cid }, ct);
             return new EventData(null, cm.Body is null ? actor : cm.AuthorId, cm.Body, null, false);
         }
         return new EventData(null, actor, null, null, false);

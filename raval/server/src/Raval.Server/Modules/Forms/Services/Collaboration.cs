@@ -12,6 +12,7 @@ using Raval.Core.Persian;
 using Raval.Core.Realtime;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
+using Raval.Modules.Identity;
 
 namespace Raval.Modules.Forms.Services;
 
@@ -19,6 +20,10 @@ public sealed record LinkInput(string? Kind, Guid TargetId);
 
 /// <summary>An @username in a text: <see cref="Start"/> is the index of «@», <see cref="End"/> is exclusive.</summary>
 public sealed record MentionToken(string Username, int Start, int End);
+
+/// <summary>An @«name» in a text (a group or an org unit): <see cref="Start"/> is the index of «@», <see cref="End"/> is
+/// exclusive, <see cref="Name"/> is what stands between « and », trimmed.</summary>
+public sealed record GroupMentionToken(string Name, int Start, int End);
 
 public sealed record DigestResult(int Records, int Notifications, bool More);
 
@@ -34,15 +39,18 @@ public sealed record DigestResult(int Records, int Notifications, bool More);
 /// <see cref="Debounce"/> (at the latest <see cref="MaxWait"/> after its first unsent event), only to watchers who can
 /// still read the record, with values masked and hidden fields left out as on their record page; who changed what, and
 /// values overwritten since, only to those who may read the record's history.</item>
-/// <item><b>Mentions</b>: every @username of a comment must be a person who can read the record, or the comment is
-/// refused with a message naming only what was typed; the suggestions list only such people, and only to people who
-/// may comment on this record.</item>
+/// <item><b>Mentions</b>: every @username of a comment must be a person who can read the comment (the record; for an
+/// internal comment, through its permissions), or the comment is refused with a message naming only what was typed;
+/// an @«name» names a group or an org unit, whose members who can read the comment are notified. The suggestions list
+/// only such people, and only to people who may comment on this record.</item>
+/// <item><b>Internal comments</b> (<see cref="RecordSecurity.InternalPredicate"/>): told — in the digest, by a mention,
+/// as the reason someone watches — only to people who read the record through its permissions.</item>
 /// <item><b>Links</b>: relates / blocks / duplicates / parent-child, created with edit permission on the record and
 /// read permission on the other one; the other end is described only to people who can read it.</item>
 /// </list>
 /// </summary>
 public sealed class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
-    ILogger<Collaboration> log)
+    PrincipalDirectory directory, ILogger<Collaboration> log)
 {
     /// <summary>A record's watchers hear of it once it has been quiet this long (three quick edits, one notification).</summary>
     public static readonly TimeSpan Debounce = TimeSpan.FromMinutes(2);
@@ -51,6 +59,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     public static readonly TimeSpan MaxWait = TimeSpan.FromMinutes(10);
 
     public const int MaxMentions = 20;
+    /// <summary>Groups and units one comment may name; one of more active people than <see cref="MaxGroupMembers"/> is
+    /// refused (a smaller one can be named instead).</summary>
+    public const int MaxGroupMentions = 5, MaxGroupMembers = 500;
     /// <summary>People suggested after «@»; matching people are read this many at a time, and at most
     /// <see cref="SuggestionChecks"/> of them are checked for read access.</summary>
     private const int MaxSuggestions = 8, SuggestionScan = 40, SuggestionChecks = 400;
@@ -67,11 +78,13 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
 
     /// <summary>Whether the person can open the record's page: the form's structure and the record (ViewItems; DeleteItems
     /// once it is in the recycle bin) — the same predicate as every list (inside <paramref name="tx"/>, on the record as
-    /// that transaction left it).</summary>
+    /// that transaction left it); with <paramref name="internalComments"/> also its internal comments (reading it through
+    /// its permissions).</summary>
     private async Task<bool> CanRead(UserContext who, FormRow form, ParsedSchema current, Guid recordId, bool deleted, CancellationToken ct,
-        NpgsqlTransaction? tx = null) =>
+        NpgsqlTransaction? tx = null, bool internalComments = false) =>
         (await forms.Perms(who, form, ct)).Has(Perm.BrowseStructure)
-        && await security.Can(who, form, current, recordId, deleted ? Perm.DeleteItems : Perm.ViewItems, tx, ct);
+        && await security.Can(who, form, current, recordId, deleted ? Perm.DeleteItems : Perm.ViewItems, tx, ct)
+        && (!internalComments || await security.CanReadInternal(who, form, current, recordId, tx, ct));
 
     /// <summary>
     /// Who might read a record, in SQL over iam.users <c>u</c>: the principals an allow assignment of its ACL names with
@@ -247,9 +260,11 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// <summary>
     /// What a person may know of why others watch a record: who is in a «مسئول» field whose value they see, who was in
     /// one before (the record's history: ViewVersions, or owning the record), and who chose to watch (colleagues at all:
-    /// ViewDirectory). <see cref="Shown"/> gives a watcher's reasons as far as the person may know them.
+    /// ViewDirectory). Having commented is said of people whose comment the person can read: to people who may not read
+    /// the internal comments (<see cref="PublicCommenters"/>), only of those who wrote a public one. <see cref="Shown"/>
+    /// gives a watcher's reasons as far as the person may know them.
     /// </summary>
-    private sealed record Knowledge(Guid? Me, Func<string, bool> Visible, bool History, bool Directory)
+    private sealed record Knowledge(Guid? Me, Func<string, bool> Visible, bool History, bool Directory, IReadOnlySet<Guid>? PublicCommenters)
     {
         public List<string> Shown(Watcher w) => w.Reasons.Select(r => r.Reason switch
         {
@@ -259,6 +274,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             Former => History && r.Field is not null && Visible(r.Field) ? Former : Directory || w.Id == Me ? Manual : null,
             // one's own choice to watch is no secret to oneself
             Manual => Directory || w.Id == Me ? Manual : null,
+            // an internal comment is no reason the person may be told: they do not know of it
+            Commenter => PublicCommenters is null || PublicCommenters.Contains(w.Id) || w.Id == Me ? Commenter : Directory ? Manual : null,
             _ => r.Reason,
         }).OfType<string>().Distinct().ToList();
     }
@@ -268,8 +285,11 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var me = who.User?.Id;
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         var visible = FieldVisible(schema, current, who.IsSystem || perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct));
+        IReadOnlySet<Guid>? commenters = await security.CanReadInternal(who, form, current, row.Id, ct: ct) ? null
+            : (await db.Query<Guid>("select distinct author_id from forms.record_comments where record_id = @id and deleted_at is null and visibility = 'public'",
+                new { id = row.Id }, ct)).ToHashSet();
         return new Knowledge(me, visible, who.IsSystem || perms.Has(Perm.ViewVersions) || (me is not null && row.OwnerId == me),
-            (await access.Global(who, ct)).Has(Perm.ViewDirectory));
+            (await access.Global(who, ct)).Has(Perm.ViewDirectory), commenters);
     }
 
     /// <summary>
@@ -374,7 +394,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// The @usernames of a text (same rules as web/src/modules/forms/collab/mentions.ts, cases in
     /// tests/Raval.Tests/Forms/mention-cases.json): «@» at the start or after a character that cannot be part of a
     /// username (so «ali@bank.ir» is no mention), then a username (Latin letters, digits, «. _ @ -», starting with a
-    /// letter or digit); a trailing «.», «-» or «@» is punctuation, not part of it; 2 to 64 characters.
+    /// letter or digit); a trailing «.», «-» or «@» is punctuation, not part of it; 2 to 64 characters. The text of an
+    /// @«name» (<see cref="ParseGroupMentions"/>) names no person.
     /// </summary>
     public static List<MentionToken> ParseMentions(string? text)
     {
@@ -382,6 +403,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (string.IsNullOrEmpty(text)) return list;
         for (var i = 0; i < text.Length; i++)
         {
+            if (GroupAt(text, i) is { } group) { i = group.End - 1; continue; }
             if (text[i] != '@' || (i > 0 && UsernameChar(text[i - 1]))) continue;
             var j = i + 1;
             if (j >= text.Length || !AsciiLetterOrDigit(text[j])) continue;
@@ -393,6 +415,49 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             i = j - 1;
         }
         return list;
+    }
+
+    public const int MaxGroupNameLength = 100;
+
+    /// <summary>The @«name» starting at <paramref name="i"/>, if one does: «@» at the start or after a character that cannot
+    /// be part of a username, then «, a name of 1 to 100 characters (trimmed) without « » or a line break, then ».</summary>
+    private static GroupMentionToken? GroupAt(string text, int i)
+    {
+        if (text[i] != '@' || (i > 0 && UsernameChar(text[i - 1])) || i + 1 >= text.Length || text[i + 1] != '«') return null;
+        var j = i + 2;
+        while (j < text.Length && text[j] is not ('»' or '«' or '\n' or '\r')) j++;
+        if (j >= text.Length || text[j] != '»') return null;
+        var name = text[(i + 2)..j].Trim();
+        return name.Length is >= 1 and <= MaxGroupNameLength ? new GroupMentionToken(name, i, j + 1) : null;
+    }
+
+    /// <summary>The @«name»s of a text — groups and org units, as the comment box inserts them (same rules as
+    /// web/src/modules/forms/collab/mentions.ts, cases in tests/Raval.Tests/Forms/mention-cases.json → groupCases).</summary>
+    public static List<GroupMentionToken> ParseGroupMentions(string? text)
+    {
+        var list = new List<GroupMentionToken>();
+        if (string.IsNullOrEmpty(text)) return list;
+        for (var i = 0; i < text.Length; i++)
+            if (GroupAt(text, i) is { } t)
+            {
+                list.Add(t);
+                i = t.End - 1;
+            }
+        return list;
+    }
+
+    /// <summary>A comment's text for notifications and e-mails, which are plain text: the marks of the markdown the record
+    /// page renders (web collab/markdown.ts, same rules: a mark of bold or italics neither follows nor precedes a letter or
+    /// digit, so «snake_case» and «۲*۳*۴» stay as written) — bold, italics, code, fences — taken away, a link as
+    /// «text (address)»; lists stay as typed.</summary>
+    public static string Plain(string text)
+    {
+        text = Regex.Replace(text, @"^[ \t]*```[^\n]*\n?", "", RegexOptions.Multiline);
+        text = Regex.Replace(text, @"\[([^\]\n]+)\]\(((?i:https?)://[^\s)]+)\)", "$1 ($2)");
+        text = Regex.Replace(text, @"`([^`\n]+)`", "$1");
+        text = Regex.Replace(text, @"(?<![\p{L}\p{N}*_])(\*\*|__)(?=\S)(.+?)(?<=\S)\1(?![\p{L}\p{N}*_])", "$2");
+        text = Regex.Replace(text, @"(?<![\p{L}\p{N}*_])([*_])(?=[^\s*_])([^*_\n]*?[^\s*_])\1(?![\p{L}\p{N}*_])", "$2");
+        return text;
     }
 
     private sealed class Candidate
@@ -410,9 +475,11 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     /// who may search colleagues at all (ViewDirectory, as every people picker). Matching people are read page after
     /// page — those the record's ACL cannot give read access at all left out in SQL (<see cref="ReaderScope"/>) — and
     /// checked one by one until <see cref="MaxSuggestions"/> readers are found or <see cref="SuggestionChecks"/> people
-    /// were checked, so readers are found however many people with matching names come before them.
+    /// were checked, so readers are found however many people with matching names come before them. For an internal
+    /// comment (<paramref name="internalComment"/>, written by people who may) only people who may read it are suggested,
+    /// and a comment counts for the order only when the person asking may read it.
     /// </summary>
-    public async Task<List<JsonObject>> MentionSuggestions(UserContext who, FormRow form, Guid recordId, string? q, CancellationToken ct)
+    public async Task<List<JsonObject>> MentionSuggestions(UserContext who, FormRow form, Guid recordId, string? q, bool internalComment, CancellationToken ct)
     {
         var me = who.Require().Id;
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
@@ -420,6 +487,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         if (!perms.Has(Perm.Comment) && row.OwnerId != me) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
         if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی همکاران برای شما باز نیست؛ نام کاربری را کامل بنویسید.");
         var current = (await forms.Current(form, ct)).Parsed;
+        var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
+        if (internalComment && !staff) throw ApiException.Forbidden("نظر داخلی را کسانی می‌نویسند که این رکورد را با دسترسی خود می‌بینند.");
         var text = (q ?? "").Trim().TrimStart('@');
         var term = text.Length == 0 ? null : "%" + PersianText.Normalize(text) + "%";
         var scope = await ScopeOf(null, form, row, Perm.ViewItems, ct);
@@ -430,7 +499,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             // the next page after the last person read (rank: the conversation first; then name, username, id)
             var args = new DynamicParameters(new
             {
-                me, term, n = SuggestionScan, creator = row.CreatedBy, owner = row.OwnerId, recordId,
+                me, term, n = SuggestionScan, creator = row.CreatedBy, owner = row.OwnerId, recordId, staff,
                 first = last is null, rank = last?.Rank ?? 0, name = last?.Name ?? "", username = last?.Username ?? "", id = last?.Id ?? Guid.Empty,
             });
             scope?.AddTo(args);
@@ -438,7 +507,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                 select x.id, x.username, x.name, x.rank from (
                   select u.id, u.username::text as username, u.display_name as name,
                          case when u.id = @creator or u.id = @owner
-                                or exists (select 1 from forms.record_comments c where c.record_id = @recordId and c.author_id = u.id and c.deleted_at is null)
+                                or exists (select 1 from forms.record_comments c where c.record_id = @recordId and c.author_id = u.id and c.deleted_at is null
+                                             and (@staff or c.visibility = 'public'))
                               then 0 else 1 end as rank
                   from iam.users u
                   where u.status = 'active' and u.deleted_at is null and u.id <> @me
@@ -452,7 +522,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             foreach (var c in page)
             {
                 if (result.Count >= MaxSuggestions || checks++ >= SuggestionChecks) break;
-                if (await CanRead(Reader(c.Id, c.Name), form, current, recordId, false, ct))
+                if (await CanRead(Reader(c.Id, c.Name), form, current, recordId, false, ct, internalComments: internalComment))
                     result.Add(new JsonObject { ["id"] = c.Id, ["username"] = c.Username, ["name"] = c.Name });
             }
             if (page.Count < SuggestionScan) break;
@@ -462,17 +532,92 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     }
 
     /// <summary>
-    /// Collaboration's part of writing a comment, inside its transaction (<see cref="RecordStore.AddComment"/>): every
-    /// @username must be an active person who can read the record, else the comment is refused with a message that
-    /// names only what was typed (the same for a missing account and one without access); the people named get a
-    /// notification that opens the comment, and the writer watches the record from now on unless they unwatched it.
+    /// Groups and org units to suggest after «@» in the comment box (inserted as @«name»): those whose name — a unit's
+    /// code too — holds the text, for people who may comment on the record and browse colleagues (ViewDirectory), as for
+    /// people. Which of their members may read the comment is decided when it is sent: only they are notified.
     /// </summary>
-    public async Task Commented(NpgsqlTransaction tx, UserContext who, FormRow form, RecordRow row, Guid commentId, string body, Notifier notifier, CancellationToken ct)
+    public async Task<List<JsonObject>> GroupSuggestions(UserContext who, FormRow form, Guid recordId, string? q, CancellationToken ct)
+    {
+        var me = who.Require().Id;
+        var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
+        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
+        if (!perms.Has(Perm.Comment) && row.OwnerId != me) throw ApiException.Forbidden("اجازهٔ نوشتن نظر را ندارید.");
+        if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی گروه‌ها و واحدها برای شما باز نیست.");
+        var text = (q ?? "").Trim().TrimStart('@').Trim('«', '»', ' ');
+        var term = text.Length == 0 ? null : "%" + PersianText.Normalize(text) + "%";
+        // detail: the unit a unit belongs to (two units may share a name)
+        return await db.Rows("""
+            select x.type, x.id, x.name, x.detail from (
+              select 'group' as type, g.id, g.name, null::text as detail from iam.groups g
+              where g.deleted_at is null and (@term::text is null or core.fa_normalize(g.name) like @term)
+              union all
+              select 'org_unit', ou.id, ou.name, p.name from iam.org_units ou left join iam.org_units p on p.id = ou.parent_id
+              where ou.deleted_at is null and (@term::text is null or core.fa_normalize(ou.name || ' ' || coalesce(ou.code, '')) like @term)
+            ) x
+            order by x.name, x.type, x.id
+            limit @n
+            """, new { term, n = MaxSuggestions }, ct);
+    }
+
+    private sealed record NamedGroup(string Type, Guid Id, string Label);
+
+    /// <summary>The group or org unit an @«name» stands for: the one of that name the person picked from the suggestions,
+    /// else the only group or unit of that name (a unit also by its code); refused when there is none, or several and none
+    /// was picked.</summary>
+    private static async Task<NamedGroup> ResolveGroup(NpgsqlTransaction tx, string label, IReadOnlyList<MentionPick> picks, CancellationToken ct)
+    {
+        var found = (await tx.Connection!.QueryAsync<(string Type, Guid Id)>(tx.Cmd("""
+            select 'group', g.id from iam.groups g where g.deleted_at is null and core.fa_normalize(g.name) = core.fa_normalize(@label)
+            union all
+            select 'org_unit', ou.id from iam.org_units ou
+            where ou.deleted_at is null and (core.fa_normalize(ou.name) = core.fa_normalize(@label) or lower(ou.code) = lower(@label))
+            """, new { label }, ct))).ToList();
+        var picked = found.Where(f => picks.Any(p => p.Type == f.Type && p.Id == f.Id)).ToList();
+        var (type, id) = picked.Count == 1 ? picked[0] : found.Count == 1 ? found[0] : default;
+        if (type is null)
+            throw Invalid("body", found.Count == 0
+                ? $"گروه یا واحدی با نام «{label}» پیدا نشد."
+                : $"چند گروه یا واحد «{label}» نام دارند؛ آن را از فهرست پیشنهادها برگزینید.");
+        return new NamedGroup(type, id, label);
+    }
+
+    /// <summary>
+    /// Collaboration's part of writing a comment or changing its text, inside its transaction (<see cref="RecordStore.AddComment"/>,
+    /// <see cref="RecordStore.EditComment"/>):
+    /// <list type="bullet">
+    /// <item>every @username must be an active person who can read the comment — the record, and an internal comment
+    /// through its permissions — else the comment is refused with a message that names only what was typed (the same for
+    /// a missing account and one without access);</item>
+    /// <item>every @«name» must be a group or an org unit (<see cref="ResolveGroup"/>; a unit with its sub-units) of at most
+    /// <see cref="MaxGroupMembers"/> active people, named by someone who may browse colleagues (ViewDirectory); its members
+    /// who can read the comment are notified, and a group none of whose members can is refused;</item>
+    /// <item>the people named and those members get a notification that opens the comment, and the writer watches the
+    /// record from now on unless they unwatched it.</item>
+    /// </list>
+    /// After an edit only what the text names for the first time is checked and notified: nobody hears of one comment twice.
+    /// </summary>
+    public async Task Commented(NpgsqlTransaction tx, UserContext who, FormRow form, CommentWrite w, Notifier notifier, CancellationToken ct)
     {
         var me = who.Require().Id;
         var c = tx.Connection!;
-        var names = ParseMentions(body).Select(t => t.Username).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var row = w.Row;
+        var commentId = w.CommentId;
+        var names = ParseMentions(w.Body).Select(t => t.Username).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (names.Count > MaxMentions) throw Invalid("body", $"در هر نظر حداکثر {Fa(MaxMentions)} نفر را می‌توان نام برد.");
+        var labels = ParseGroupMentions(w.Body).Select(t => t.Name).Distinct(StringComparer.Ordinal).ToList();
+        if (labels.Count > MaxGroupMentions) throw Invalid("body", $"در هر نظر حداکثر {Fa(MaxGroupMentions)} گروه یا واحد را می‌توان نام برد.");
+        // an edit: who heard of the comment already, and the groups and units it named
+        var before = w.Edit
+            ? (await c.QueryAsync<Guid>(tx.Cmd("select user_id from forms.comment_mentions where comment_id = @commentId", new { commentId }, ct))).ToHashSet()
+            : [];
+        var groupsBefore = w.Edit
+            ? (await c.QueryAsync<(string Type, Guid Id)>(tx.Cmd("select principal_type, principal_id from forms.comment_group_mentions where comment_id = @commentId",
+                new { commentId }, ct))).ToHashSet()
+            : [];
+        var current = (await forms.Current(form, ct)).Parsed;
+        Task<bool> MayRead(Guid id, string name) => CanRead(Reader(id, name), form, current, row.Id, false, ct, internalComments: w.Internal);
+
+        // ---- people
         var named = new List<(Guid Id, string Username, string Name)>();
         if (names.Count > 0)
         {
@@ -480,34 +625,98 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                 select id, username::text, display_name from iam.users
                 where lower(username::text) = any(@names) and status = 'active' and deleted_at is null
                 """, new { names = names.Select(n => n.ToLowerInvariant()).ToArray() }, ct))).ToList();
-            var current = (await forms.Current(form, ct)).Parsed;
             var refused = new List<string>();
             foreach (var n in names)
             {
                 var p = found.FirstOrDefault(f => string.Equals(f.Username, n, StringComparison.OrdinalIgnoreCase));
                 // isolated left-to-right (LRI … PDI): in Persian text «@ali» would otherwise read «ali@»
-                if (p.Id == Guid.Empty || (p.Id != me && !await CanRead(Reader(p.Id, p.Name), form, current, row.Id, false, ct))) refused.Add("\u2066@" + n + "\u2069");
+                if (p.Id == Guid.Empty || (p.Id != me && !before.Contains(p.Id) && !await MayRead(p.Id, p.Name))) refused.Add("\u2066@" + n + "\u2069");
                 else named.Add(p);
             }
-            if (refused.Count == 1)
-                throw Invalid("body", $"«{refused[0]}» را نمی‌توان در این نظر نام برد: همکاری با این نام کاربری که به این رکورد دسترسی داشته باشد پیدا نشد.");
-            if (refused.Count > 1)
-                throw Invalid("body", $"«{string.Join("»، «", refused)}» را نمی‌توان در این نظر نام برد: همکارانی با این نام‌های کاربری که به این رکورد دسترسی داشته باشند پیدا نشدند.");
+            var who1 = w.Internal ? "همکاری با این نام کاربری که نظرهای داخلی این رکورد را ببیند" : "همکاری با این نام کاربری که به این رکورد دسترسی داشته باشد";
+            var whoMany = w.Internal ? "همکارانی با این نام‌های کاربری که نظرهای داخلی این رکورد را ببینند" : "همکارانی با این نام‌های کاربری که به این رکورد دسترسی داشته باشند";
+            var where = w.Internal ? "این نظر داخلی" : "این نظر";
+            if (refused.Count == 1) throw Invalid("body", $"«{refused[0]}» را نمی‌توان در {where} نام برد: {who1} پیدا نشد.");
+            if (refused.Count > 1) throw Invalid("body", $"«{string.Join("»، «", refused)}» را نمی‌توان در {where} نام برد: {whoMany} پیدا نشدند.");
         }
-        var others = named.Where(p => p.Id != me).ToList();
-        if (others.Count > 0)
+
+        // ---- groups and units
+        var groups = new List<(NamedGroup Group, List<Guid> Readers)>();
+        if (labels.Count > 0)
+        {
+            if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory))
+                throw Invalid("body", "نام بردن گروه‌ها و واحدها برای شما باز نیست؛ همکاران را با نام کاربری‌شان نام ببرید.");
+            foreach (var label in labels)
+            {
+                var g = await ResolveGroup(tx, label, w.Picks, ct);
+                if (groups.Any(x => x.Group.Type == g.Type && x.Group.Id == g.Id)) continue;
+                // named before this edit: its members were checked and told then
+                if (groupsBefore.Contains((g.Type, g.Id))) { groups.Add((g, [])); continue; }
+                var members = g.Type == "group" ? await directory.GroupMembers(g.Id, ct) : await directory.UsersOf("org_unit", g.Id, null, includeDescendants: true, ct);
+                if (members.Count > MaxGroupMembers)
+                    throw Invalid("body", $"«{label}» بیش از {Fa(MaxGroupMembers)} عضو دارد؛ گروه یا واحد کوچک‌تری را نام ببرید.");
+                members.Remove(me);
+                var people = members.Count == 0 ? [] : (await c.QueryAsync<(Guid Id, string Name)>(tx.Cmd(
+                    "select id, display_name from iam.users where id = any(@ids) and status = 'active' and deleted_at is null order by display_name, id",
+                    new { ids = members.ToArray() }, ct))).ToList();
+                var possible = await PossibleReaders(tx, form, row, people.Select(p => p.Id).ToList(), ct);
+                var readers = new List<Guid>();
+                foreach (var p in people)
+                    if (before.Contains(p.Id) || ((possible is null || possible.Contains(p.Id)) && await MayRead(p.Id, p.Name))) readers.Add(p.Id);
+                if (readers.Count == 0)
+                    throw Invalid("body", w.Internal
+                        ? $"هیچ‌یک از اعضای «{label}» نظرهای داخلی این رکورد را نمی‌بیند؛ آن را نام نبرید."
+                        : $"هیچ‌یک از اعضای «{label}» به این رکورد دسترسی ندارد؛ آن را نام نبرید.");
+                groups.Add((g, readers));
+            }
+        }
+
+        // ---- what the comment names now: the people named keep (or get) their place in it; someone no longer named keeps
+        // a row that is not direct (they heard of the comment), so naming them again later does not notify them twice
+        var direct = named.Where(p => p.Id != me).Select(p => p.Id).Distinct().ToArray();
+        if (w.Edit)
+        {
+            await c.ExecuteAsync(tx.Cmd("update forms.comment_mentions set direct = false where comment_id = @commentId and direct and not (user_id = any(@direct))",
+                new { commentId, direct }, ct));
+            await c.ExecuteAsync(tx.Cmd("delete from forms.comment_group_mentions where comment_id = @commentId", new { commentId }, ct));
+        }
+        if (direct.Length > 0)
             await c.ExecuteAsync(tx.Cmd("""
-                insert into forms.comment_mentions (comment_id, user_id) select @commentId, unnest(@ids::uuid[]) on conflict do nothing
-                """, new { commentId, ids = others.Select(p => p.Id).ToArray() }, ct));
+                insert into forms.comment_mentions (comment_id, user_id, direct) select @commentId, unnest(@direct::uuid[]), true
+                on conflict (comment_id, user_id) do update set direct = true
+                """, new { commentId, direct }, ct));
+        var groupReaders = groups.SelectMany(g => g.Readers).Distinct().ToArray();
+        if (groupReaders.Length > 0)
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.comment_mentions (comment_id, user_id, direct) select @commentId, unnest(@groupReaders::uuid[]), false
+                on conflict (comment_id, user_id) do nothing
+                """, new { commentId, groupReaders }, ct));
+        if (groups.Count > 0)
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.comment_group_mentions (comment_id, principal_type, principal_id, name)
+                select @commentId, t.type, t.id, t.name from unnest(@types::text[], @ids::uuid[], @names::text[]) as t(type, id, name)
+                on conflict do nothing
+                """, new
+                {
+                    commentId, types = groups.Select(g => g.Group.Type).ToArray(), ids = groups.Select(g => g.Group.Id).ToArray(),
+                    names = groups.Select(g => g.Group.Label).ToArray(),
+                }, ct));
         // the writer watches the record from now on (an earlier «unwatch» stands)
-        await c.ExecuteAsync(tx.Cmd("""
-            insert into forms.record_watchers (record_id, user_id, watching, reason) values (@recordId, @me, true, 'commenter')
-            on conflict (record_id, user_id) do nothing
-            """, new { recordId = row.Id, me }, ct));
+        if (!w.Edit)
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into forms.record_watchers (record_id, user_id, watching, reason) values (@recordId, @me, true, 'commenter')
+                on conflict (record_id, user_id) do nothing
+                """, new { recordId = row.Id, me }, ct));
         var link = $"/forms/{form.Id}/records/{row.Id}?comment={commentId}";
-        foreach (var p in others)
-            await notifier.Add(tx, new NotificationInput(p.Id, "forms.mention", $"{who.DisplayName} شما را در «{Name(row, form)}» نام برد", Clip(body, 300), link,
+        var text = Clip(Plain(w.Body), 300);
+        var told = new HashSet<Guid>(before) { me };
+        foreach (var id in direct.Where(told.Add))
+            await notifier.Add(tx, new NotificationInput(id, "forms.mention", $"{who.DisplayName} شما را در «{Name(row, form)}» نام برد", text, link,
                 new { recordId = row.Id, formId = form.Id, commentId }), ct);
+        foreach (var (g, readers) in groups)
+            foreach (var id in readers.Where(told.Add))
+                await notifier.Add(tx, new NotificationInput(id, "forms.mention", $"{who.DisplayName} «{g.Label}» را در «{Name(row, form)}» نام برد", text, link,
+                    new { recordId = row.Id, formId = form.Id, commentId }), ct);
     }
 
     // ================================================================== links
@@ -744,6 +953,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         public Guid AuthorId { get; set; }
         public string? AuthorName { get; set; }
         public string Body { get; set; } = "";
+        public string Visibility { get; set; } = "public";
         public DateTime CreatedAt { get; set; }
     }
 
@@ -801,7 +1011,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             where h.id = any(@ids) and h.record_id = @recordId order by h.id
             """, new { ids = historyIds, recordId }, ct))).ToList();
         var comments = (await c.QueryAsync<CommentRow>(tx.Cmd("""
-            select x.id, x.author_id, u.display_name as author_name, x.body, x.created_at
+            select x.id, x.author_id, u.display_name as author_name, x.body, x.visibility, x.created_at
             from forms.record_comments x left join iam.users u on u.id = x.author_id
             where x.id = any(@ids) and x.record_id = @recordId and x.deleted_at is null order by x.created_at, x.id
             """, new { ids = events.Where(e => e.CommentId is not null).Select(e => e.CommentId!.Value).ToArray(), recordId }, ct))).ToList();
@@ -824,6 +1034,12 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
             if (possible is not null && !possible.Contains(w.Id)) continue;
             var reader = Reader(w.Id, w.Name);
             if (!await CanRead(reader, form, current, row.Id, row.DeletedAt is not null, ct)) continue;
+            // internal comments only to watchers who read the record through its permissions
+            if (cs.Any(x => x.Visibility == "internal") && !await security.CanReadInternal(reader, form, current, row.Id, ct: ct))
+            {
+                cs = cs.Where(x => x.Visibility != "internal").ToList();
+                if (hs.Count == 0 && cs.Count == 0) continue;
+            }
             var perms = await security.RecordPerms(reader, form, row.SecurableId, ct);
             // the record's history is theirs to read as on its page (RecordStore.History): ViewVersions, or owning the record
             var reading = new Reading(perms.Has(Perm.ViewSensitive), await security.FieldAccess(reader, schema, current, ct),
@@ -923,7 +1139,7 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         foreach (var x in comments)
         {
             said++;
-            if (lines.Count < MaxLines) { lines.Add($"نظر {x.AuthorName ?? "—"}: «{Clip(x.Body, 160)}»"); told++; }
+            if (lines.Count < MaxLines) { lines.Add($"{(x.Visibility == "internal" ? "نظر داخلی" : "نظر")} {x.AuthorName ?? "—"}: «{Clip(Plain(x.Body), 160)}»"); told++; }
         }
         var count = changes + said;
         if (count == 0) return null;

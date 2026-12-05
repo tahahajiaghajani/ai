@@ -19,12 +19,15 @@ function sections() {
       queryTimeoutSeconds: 20, maxRows: 5000, cacheSeconds: 60, aiQuestions: true, aiNarrative: true, insightsEnabled: true, insightsAt: "05:30",
       aiRecommendations: true,
     } as Record<string, any>,
+    forms: { commentEditMinutes: 60 } as Record<string, any>,
   };
   const calls = fakeApi({
     "GET /admin/settings/documents": () => state.documents,
     "PUT /admin/settings/documents": (body) => (state.documents = { ...body }),
     "GET /admin/settings/reports": () => state.reports,
     "PUT /admin/settings/reports": (body) => (state.reports = { ...body }),
+    "GET /admin/settings/forms": () => state.forms,
+    "PUT /admin/settings/forms": (body) => (state.forms = { ...body }),
   });
   return { state, calls };
 }
@@ -82,6 +85,21 @@ describe("operations settings tabs", () => {
     await page.unmount();
   });
 
+  it("saves how long the author of a comment may still change it", async () => {
+    auth.codes.add("manage_system");
+    const { calls } = sections();
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=forms");
+    await waitFor(() => !!page.div.querySelector("input#commentEditMinutes"), "the forms settings");
+    expect(input(page.div, "commentEditMinutes").value).toBe("60");
+    typeInto(input(page.div, "commentEditMinutes"), "0");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    const put = calls.find((c) => c.method === "PUT")!;
+    expect(put.path).toBe("/admin/settings/forms");
+    expect(put.body).toMatchObject({ commentEditMinutes: 0 });
+    await page.unmount();
+  });
+
   it("are shown only with the sections' permission", async () => {
     auth.codes.add("health");
     fakeApi({ "GET /admin/health": () => ({ status: "ok", version: "1.0.0", machine: "SRV", uptimeSeconds: 3600, checks: [] }) });
@@ -89,6 +107,7 @@ describe("operations settings tabs", () => {
     await waitFor(() => tabs(page.div).length > 0, "the tabs");
     expect(tabs(page.div)).not.toContain("اسناد");
     expect(tabs(page.div)).not.toContain("گزارش‌ها");
+    expect(tabs(page.div)).not.toContain("فرم‌ها");
     await page.unmount();
   });
 });

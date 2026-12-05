@@ -118,6 +118,28 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   updates, status changes and comments — only while they can still read the record; masked values stay masked.
 - **Mentions:** `@username` in comments (autocomplete of people who can read the record) → a notification with the
   comment's link; mentioning someone who cannot read the record is refused with a Persian message (no leak).
+  `@«name»` names a group or an org unit (with its sub-units; a unit also by its code): autocomplete for people who
+  may browse colleagues (ViewDirectory), the one picked kept with the comment (`mentions: [{type, id}]`) when two share
+  a name; only its members who can read the comment are notified, and a group none of whose members can — or of more
+  than 500 people — is refused. At most 20 people and 5 groups per comment; one person hears of one comment once
+  (named and through a group, or again after an edit). Shared parsing cases: `tests/Raval.Tests/Forms/mention-cases.json`.
+- **Comments** (migration `0140_comment_discussion.sql`):
+  - *Internal or public* (`visibility`, chosen when writing, never changed): an internal comment is read and written
+    only by people who read the record **through its permissions** (`RecordSecurity.InternalPredicate`/`CanReadInternal`:
+    the form's or the record's ACL with ViewItems, or ManageLists; not someone who reads it only as its owner/submitter
+    — a Submit-level owner, or anyone on a form whose «read» is «own» without ManageLists). Every read path applies it:
+    the comments list, a comment's edit history, edit and delete («not found»), the people suggested and allowed in an
+    internal comment's mentions, the watchers' digest (the internal lines only to watchers who may read them), the
+    watchers list («commenter» said only of public comments to the others), and automation (no rule reacts to an
+    internal comment, nor does a dry run read one). A future read path (search, «my work», an export or an AI summary
+    of comments) filters with `c.visibility = 'public' or <InternalPredicate>`.
+  - *Edits:* the author changes a comment within `FormsSettings.CommentEditMinutes` (settings section `forms`,
+    default 60, 0 = closed, at most a week; Administration → عملیات و پشتیبان → «فرم‌ها»); each replaced text is kept
+    in `forms.comment_edits` and readable by the comment's readers («ویرایش‌شده»); audited (`record.comment_edited`);
+    only people newly named are notified.
+  - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
+    italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
+    and e-mails carry the text without the marks (`Collaboration.Plain`).
 - **Links** (`forms.record_links`): relates to / blocks / is blocked by / duplicates / parent–child between records
   of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number).
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the

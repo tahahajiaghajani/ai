@@ -199,6 +199,13 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
         await AutomationWorld.Comment(w.Manager, form, rec, "یادداشت عادی");
         await app.Automate();
         Assert.Equal(SkipCodes.Condition, (await app.Runs(rule)).Last().SkipCode);
+
+        // an internal comment starts no rule: its actions (a notification to the owner, a public comment) would carry its
+        // text to people who may not read it
+        await w.Manager.PostJson($"/api/forms/{form}/records/{rec}/comments", new { body = "داخلی: فوری", visibility = "internal" });
+        await app.Automate();
+        Assert.Equal(2, (await app.Runs(rule)).Count);
+        Assert.Single(await app.Notifications(w.ClerkId, form));
     }
 
     [DbFact]

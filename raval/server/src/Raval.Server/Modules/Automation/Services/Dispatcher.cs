@@ -227,6 +227,8 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
             join forms.forms f on f.id = r.form_id
             left join auto.produced p on p.event_key = 'c:' || c.id::text
             where c.id >= @floor and c.deleted_at is null
+              -- an internal comment is for the record's staff only: no rule reacts to it (its text would reach {{$comment}})
+              and c.visibility = 'public'
               and not exists (select 1 from auto.seen_comments sc where sc.comment_id = c.id)
             order by c.id
             limit @batch
