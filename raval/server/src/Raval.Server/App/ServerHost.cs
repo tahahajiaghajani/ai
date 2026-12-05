@@ -244,10 +244,14 @@ public static class ServerHost
     }
 
     /// <summary>X-Forwarded-For/-Proto are taken only from the configured reverse proxies (never from any client, which
-    /// could then pick its own address for the sign-in limit and the IP allow list); null when none is configured.</summary>
+    /// could then pick its own address for the sign-in limit and the IP allow list); null when none is configured.
+    /// The header is read from the right, one hop at a time, while the hop it came from is a configured proxy: the client
+    /// is the first address that is not one. With a load balancer and a reverse proxy both listed ("client, LB" from the
+    /// reverse proxy) that is the client, not the load balancer; entries a client wrote into the header itself are left of
+    /// its own and never reached. No limit on the hops: the configured proxies are what stops the walk.</summary>
     internal static ForwardedHeadersOptions? TrustedProxies(IEnumerable<string> proxies)
     {
-        var o = new ForwardedHeadersOptions { ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto, ForwardLimit = 1 };
+        var o = new ForwardedHeadersOptions { ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto, ForwardLimit = null };
         o.KnownProxies.Clear();
         o.KnownIPNetworks.Clear();
         foreach (var p in proxies.Select(p => p.Trim()).Where(p => p.Length > 0))

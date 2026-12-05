@@ -16,7 +16,8 @@ using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
 
-/// <summary>The whole server with a reverse proxy configured (10.99.0.1) and 30 sign-ins per address and minute.</summary>
+/// <summary>The whole server behind a reverse proxy (10.99.0.1) with a load balancer in front of it (10.98.0.5), both
+/// configured as trusted proxies, and 30 sign-ins per address and minute.</summary>
 public sealed class ProxiedApp : IAsyncLifetime
 {
     public const string Password = "Test-Pass-12345";
@@ -38,7 +39,7 @@ public sealed class ProxiedApp : IAsyncLifetime
             ConfigFile = Path.Combine(dataDir, "raval.json"),
             Db = { Host = cs.Host!, Port = cs.Port, Database = cs.Database!, Username = cs.Username!, Password = cs.Password },
             Security = { MasterKey = SecretProtector.NewKey(), WindowsAuth = false },
-            Server = { HttpPort = 0, HttpsPort = 0, TrustedProxies = ["10.99.0.1"], LoginsPerAddressPerMinute = 30 },
+            Server = { HttpPort = 0, HttpsPort = 0, TrustedProxies = ["10.99.0.1", "10.98.0.5"], LoginsPerAddressPerMinute = 30 },
             Ai = { Runtime = "off" },
         };
         App = ServerHost.Build([], Options, s =>
@@ -172,6 +173,28 @@ public class SignInLimitTests(ProxiedApp app) : IClassFixture<ProxiedApp>
         }));
         Assert.Equal(30, statuses.Count(s => s == HttpStatusCode.Unauthorized));
         Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.TooManyRequests));
+    }
+
+    [DbFact]
+    public async Task BehindALoadBalancerAndAReverseProxyEveryPersonKeepsTheirOwnAddress()
+    {
+        // client -> load balancer 10.98.0.5 (appends the client) -> reverse proxy 10.99.0.1 (appends the LB) -> Raval:
+        // more people than one address may sign in a minute, each with their own budget and their own address on record
+        var people = app.Users.Take(31).ToList();
+        var answers = await Task.WhenAll(people.Select((u, i) => SignIn(app.From("10.99.0.1", $"10.62.{i}.7, 10.98.0.5"), u)));
+        Assert.All(answers, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+        var ips = (await app.Database.Db.Query<string>("""
+            select s.ip from iam.sessions s join iam.users u on u.id = s.user_id where u.username = any(@people) and s.ip like '10.6%'
+            """, new { people = people.ToArray() })).ToHashSet();
+        Assert.Equal(Enumerable.Range(0, 31).Select(i => $"10.62.{i}.7").ToHashSet(), ips);
+        // a client's own X-Forwarded-For entries in front of them change nothing: the budget stays the address's
+        var spoofed = await Task.WhenAll(Enumerable.Range(0, 31).Select(async i =>
+        {
+            using var c = app.From("10.99.0.1", $"10.63.{i}.1, 10.62.200.9, 10.98.0.5");
+            return (await SignIn(c, "nobody" + i, "x")).StatusCode;
+        }));
+        Assert.Equal(30, spoofed.Count(s => s == HttpStatusCode.Unauthorized));
+        Assert.Equal(1, spoofed.Count(s => s == HttpStatusCode.TooManyRequests));
     }
 
     [DbFact]
