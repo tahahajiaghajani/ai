@@ -22,13 +22,18 @@ public sealed record DelegationInput(Guid? FromUserId, Guid ToUserId, DateTime? 
 /// someone else's work to themselves: a delegation whose delegate is the acting administrator, or passes the work on
 /// to them, is made by the delegator — unless the administrator could already do all of that work. That holds
 /// whichever link of the chain comes last (<see cref="DemandNoChainToRecorder"/>). Overlapping delegations of the
-/// same scope are refused so the delegate is unambiguous.
+/// same scope are refused so the delegate is unambiguous. The kartable's «جانشین من» records through here too.
 /// </summary>
 public sealed class DelegationService(Db db, AuditService audit, Notifier notifier, AccessService access, SettingsService settings)
 {
     public const int MaxDays = 366;
     /// <summary>Delegations the engine follows from the delegator (<c>Assignment.Delegate</c>): the delegate and two more.</summary>
     private const int Hops = 3;
+    /// <summary>The one lock every write of a delegation takes in its transaction before it reads others.</summary>
+    private const string LockSql = "select pg_advisory_xact_lock(hashtext('raval.delegations.chain'))";
+
+    /// <summary>Test hook: awaited by <see cref="Create"/> at the end of its transaction, before the commit.</summary>
+    internal static readonly AsyncLocal<Func<Task>?> BeforeCommit = new();
 
     public Task<List<JsonObject>> List(Guid? userId, bool activeOnly, CancellationToken ct) => db.Rows("""
         select d.id, d.from_user, f.display_name as from_name, f.username::text as from_username, d.to_user, t.display_name as to_name,
@@ -46,8 +51,16 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         limit 500
         """, new { userId, activeOnly }, ct);
 
-    private static HashSet<Guid>? ScopeProcesses(JsonNode? scope) =>
-        scope?["processes"] is JsonArray a ? a.Select(x => Guid.TryParse(x?.ToString(), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToHashSet() : null;
+    /// <summary>The processes a scope names, by id or by key: the engine follows both (the kartable recorded keys before,
+    /// the account page ids).</summary>
+    private static List<string>? ScopeEntries(JsonNode? scope) =>
+        scope?["processes"] is JsonArray a
+            ? a.Select(x => x is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : "").Where(s => s.Length > 0).Distinct().ToList()
+            : null;
+
+    /// <summary>Whether a scope entry names the process, as the engine matches them (<c>Assignment.Delegate</c>).</summary>
+    private static bool Names(string entry, (Guid Id, string Key) process) =>
+        entry == process.Key || Guid.TryParse(entry, out var g) && g == process.Id;
 
     /// <summary>
     /// Whether work delegated to <paramref name="to"/> from <paramref name="validFrom"/> to <paramref name="validTo"/>
@@ -111,7 +124,7 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
     public async Task DemandNoChainToRecorder(UserContext who, Npgsql.NpgsqlTransaction tx, Guid linkId, CancellationToken ct)
     {
         var c = tx.Connection!;
-        await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtext('raval.delegations.chain'))", null, ct));
+        await c.ExecuteAsync(tx.Cmd(LockSql, null, ct));
         var chains = await c.QueryAsync<(Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)>(
             tx.Cmd(ChainsToRecorderSql, new { linkId, hops = Hops }, ct));
         foreach (var x in chains)
@@ -142,12 +155,12 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         else if (validTo <= DateTime.UtcNow) errors["validTo"] = ["تاریخ پایان گذشته است."];
         else if ((validTo.Value - validFrom).TotalDays > MaxDays) errors["validTo"] = ["جانشینی بیش از یک سال مجاز نیست."];
         var scope = input.Scope ?? new JsonObject { ["all"] = true };
-        var processes = ScopeProcesses(scope);
         var all = scope["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True;
-        if (!all && (processes is null || processes.Count == 0)) errors["scope"] = ["دامنهٔ جانشینی را مشخص کنید: همهٔ کارها یا چند فرایند."];
+        var named = all ? [] : ScopeEntries(scope) ?? [];
+        if (!all && named.Count == 0) errors["scope"] = ["دامنهٔ جانشینی را مشخص کنید: همهٔ کارها یا چند فرایند."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (all) scope = new JsonObject { ["all"] = true };
-        else scope = new JsonObject { ["processes"] = new JsonArray([.. processes!.Select(p => (JsonNode)p.ToString())]) };
+        else scope = new JsonObject { ["processes"] = new JsonArray([.. named.Select(p => (JsonNode)p)]) };
 
         // someone else's work is not routed to the administrator who records the delegation (directly or through the
         // delegate's own delegations): that is the delegator's decision, unless the administrator could already do it all
@@ -167,26 +180,33 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            // before the delegations below are read: of two written at once, the second sees the first
+            await c.ExecuteAsync(tx.Cmd(LockSql, null, ct));
             var people = (await c.QueryAsync<(Guid Id, string Name, string Status)>(tx.Cmd(
                 "select id, display_name, status from iam.users where id = any(@ids) and deleted_at is null", new { ids = new[] { from, input.ToUserId } }, ct))).ToDictionary(x => x.Id);
             if (!people.ContainsKey(from)) throw ApiException.BadRequest("کاربر اصلی پیدا نشد.");
             if (!people.TryGetValue(input.ToUserId, out var to)) throw ApiException.BadRequest("جانشین پیدا نشد.");
             if (to.Status != "active") throw ApiException.BadRequest("حساب جانشین غیرفعال است.");
+            List<(Guid Id, string Key)> processes = [];
             if (!all)
             {
-                var known = (await c.QueryAsync<Guid>(tx.Cmd("select id from bpm.processes where id = any(@ids) and deleted_at is null", new { ids = processes!.ToArray() }, ct))).Count();
-                if (known != processes!.Count) throw ApiException.BadRequest("بعضی از فرایندهای انتخاب‌شده پیدا نشدند.");
+                processes = (await c.QueryAsync<(Guid Id, string Key)>(tx.Cmd(
+                    "select id, key from bpm.processes where deleted_at is null and (id = any(@ids) or key = any(@named))",
+                    new { ids = named.Select(n => Guid.TryParse(n, out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray(), named = named.ToArray() }, ct))).ToList();
+                if (named.Any(n => !processes.Any(p => Names(n, p)))) throw ApiException.BadRequest("بعضی از فرایندهای انتخاب‌شده پیدا نشدند.");
+                // kept by id: a key names whichever process holds it, also one created after this one is deleted
+                scope = new JsonObject { ["processes"] = new JsonArray([.. processes.Select(p => p.Id).Distinct().Select(id => (JsonNode)id.ToString())]) };
             }
-            // one delegate per scope and time: overlapping windows clash when either covers everything or they share a process
+            // one delegate per scope and time: overlapping windows clash when either covers everything or they share a
+            // process, named by id or by key (a scope without a process list counts as everything, as the kartable shows it)
             var overlapping = await c.QueryAsync<JsonNode>(tx.Cmd("""
                 select scope from iam.delegations
                 where from_user = @from and revoked_at is null and valid_from < @validTo and valid_to > @validFrom
                 """, new { from, validFrom, validTo }, ct));
             foreach (var other in overlapping)
             {
-                var otherAll = other["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True;
-                var otherProcesses = ScopeProcesses(other) ?? [];
-                if (all || otherAll || otherProcesses.Overlaps(processes!))
+                var otherAll = other["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True || other["processes"] is not JsonArray;
+                if (all || otherAll || (ScopeEntries(other) ?? []).Any(n => processes.Any(p => Names(n, p))))
                     throw ApiException.Conflict("در این بازه جانشینی دیگری با همین دامنه ثبت شده است؛ ابتدا آن را لغو کنید.", "overlap");
             }
             await c.ExecuteAsync(tx.Cmd("""
@@ -206,6 +226,7 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
                 await notifier.Add(tx, Notice.Of(from, "delegation.created", "برای شما جانشین تعیین شد",
                     $"{who.DisplayName} از {Jalali.Format(validFrom, true, true)} تا {Jalali.Format(validTo!.Value, true, true)} «{to.Name}» را جانشین شما کرد.",
                     "/my-access?tab=delegations"), ct);
+            if (BeforeCommit.Value is { } hold) await hold();
         }, ct);
         return id;
     }
