@@ -150,17 +150,32 @@ public sealed partial class EngineRun
         if (task.AssigneeId is null) await AffectHolders(task);
     }
 
-    /// <summary>Everyone whose kartable holds the task: its assignee, its candidate users and the members of its candidate
-    /// groups (nested and rule-based ones too), units and roles — at most ProcessSettings.LivePushLimit of each.</summary>
+    /// <summary>Everyone whose kartable holds the task: its assignee and the members of its queue (<see cref="QueueMembers"/>).</summary>
     public async Task AffectHolders(TaskRow task)
     {
         if (task.AssigneeId is { } a) Affect(a, task.InstanceId, task.Id);
-        foreach (var u in task.CandidateUsers) Affect(u, task.InstanceId, task.Id);
-        var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
-        if (task.CandidateGroups.Length == 0 && task.CandidateUnits.Length == 0 && roles.Count == 0) return;
-        var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
-        foreach (var u in await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct)) Affect(u, task.InstanceId, task.Id);
+        foreach (var u in await QueueMembers(task)) Affect(u, task.InstanceId, task.Id);
     }
+
+    /// <summary>The members of the task's queue: its candidate users and the members of its candidate groups (nested and
+    /// rule-based ones too), units and roles — at most ProcessSettings.LivePushLimit of each.</summary>
+    private async Task<List<Guid>> QueueMembers(TaskRow task)
+    {
+        var people = new List<Guid>(task.CandidateUsers);
+        var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
+        if (task.CandidateGroups.Length > 0 || task.CandidateUnits.Length > 0 || roles.Count > 0)
+        {
+            var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
+            people.AddRange(await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct));
+        }
+        return [.. people.Distinct()];
+    }
+
+    /// <summary>Whom a notice about the task's progress (at risk, overdue, a reminder) is for: its assignee, else everyone
+    /// in its queue (a group's, a unit's or a role's task is all of its members', not only its candidate users') but the
+    /// people maker-checker keeps from it.</summary>
+    public async Task<List<Guid>> NoticeHolders(TaskRow task) =>
+        task.AssigneeId is { } a ? [a] : [.. (await QueueMembers(task)).Except(task.ExcludedUsers)];
 
     // ------------------------------------------------------------------------------------------ SLA
     private static bool BusinessTime(TaskRow task) => task.Config?["businessTime"] is null || task.Config["businessTime"].B();

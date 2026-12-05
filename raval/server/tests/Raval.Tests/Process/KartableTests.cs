@@ -535,6 +535,44 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AQueuedTasksDeadlineNoticesReachItsQueue()
+    {
+        // an approval waiting in a group's queue: its at-risk, overdue and reminder notices are for the members who may pick
+        // it up — not for nobody, and not for the initiator, a member maker-checker keeps from it
+        var m1 = await app.CreateUser(Uniq("slq_m1"));
+        var m2 = await app.CreateUser(Uniq("slq_m2"));
+        var maker = await app.CreateUser(Uniq("slq_maker"));
+        var g = await app.CreateGroup(Uniq("slq_g"), m1, m2, maker);
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", new { assignment = B.ToGroup(g), approval = true, due = new { duration = "PT4H", businessTime = false },
+                    reminders = new[] { new { after = "PT1H", businessTime = false } } })}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            async Task<List<string>> Told(Guid u, Guid taskId) => [.. await app.Database.Db.Query<string>("""
+                select kind from core.notifications where user_id = @u and link = @l and kind in ('task.at_risk', 'task.overdue', 'task.reminder') order by kind
+                """, new { u, l = $"/tasks/{taskId}" })];
+            var r = await app.Start(p, maker);
+            var t = await app.OneTask(r.InstanceId);
+            Assert.Null(t.AssigneeId);
+            await app.RunJobs(TimeSpan.FromHours(5));
+            Assert.Equal("breached", (await app.OneTask(r.InstanceId)).SlaStatus);
+            foreach (var m in new[] { m1, m2 }) Assert.Equal(["task.at_risk", "task.overdue", "task.reminder"], await Told(m, t.Id));
+            Assert.Empty(await Told(maker, t.Id));
+
+            // once a member picked it up, it is theirs: only they hear of it
+            var r2 = await app.Start(p, maker);
+            var t2 = await app.OneTask(r2.InstanceId);
+            await app.Engine(e => e.Claim(Ctx(m1), t2.Id, default));
+            await app.RunJobs(TimeSpan.FromHours(5));
+            Assert.Equal(["task.at_risk", "task.overdue", "task.reminder"], await Told(m1, t2.Id));
+            Assert.Empty(await Told(m2, t2.Id));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
     public async Task AnEscalationToARoleReachesEveryHolderAndHandsTheTaskToTheirQueue()
     {
         // two people hold «رئیس شعبه» in the branch: an escalation to the role is for both of them, not for nobody

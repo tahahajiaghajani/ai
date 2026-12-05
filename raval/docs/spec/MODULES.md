@@ -124,7 +124,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   nobody raises an assignment incident naming what is missing.
 - **Business calendar & SLA:** working days/hours (`CalendarSettings`) and holidays (`core.holidays`) for due
   dates in working time; SLA status on tasks/instances (on_track / at_risk / breached), reminders and
-  escalations through jobs (`bpm.sla`), notifications. A step's `due` and the case's `settings.due`
+  escalations through jobs (`bpm.sla`), notifications: a task's at-risk, overdue and reminder notices go to its
+  assignee, else to its whole queue (its candidate users and the members of its groups, units and roles, at most
+  `LivePushLimit`, without the people maker-checker keeps from it). A step's `due` and the case's `settings.due`
   (`EngineRun.DueAndWarn`, editor `designer/sla.tsx`) take the **deadline** from a decision table
   (`decisionKey`; its `decisionOutput` column, else `deadline`/`due`, else a one-output table's value), else an
   `expression` over the variables (a plain path such as `promisedAt` reads the variable, missing = no value),

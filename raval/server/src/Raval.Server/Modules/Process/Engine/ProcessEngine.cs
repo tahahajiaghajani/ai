@@ -712,24 +712,29 @@ public sealed partial class ProcessEngine(
             var inst = await run.Load(task.InstanceId);
             if (task.Status != "open" || inst.Row.Status != "active") return false;
             var link = $"/tasks/{task.Id}";
-            var people = task.AssigneeId is { } a ? [a] : task.CandidateUsers.ToList();
+            // the assignee, else the task's whole queue (its groups', units' and roles' members too): a queued task's
+            // notices reach the people who may pick it up, not only its candidate users
+            async Task Tell(string type, string title)
+            {
+                foreach (var u in await run.NoticeHolders(task)) await run.Notify(u, type, title, ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+            }
             switch (kind)
             {
                 case "warn":
                     if (task.SlaStatus != Sla.OnTrack) break;
                     await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+                    await Tell("task.at_risk", $"مهلت «{task.Name}» رو به پایان است");
                     await SlaLevel(run, inst, task, "goal", ct);
                     break;
                 case "due":
                     if (task.SlaStatus == Sla.Breached) break;
                     await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+                    await Tell("task.overdue", $"مهلت «{task.Name}» گذشت");
                     await SlaLevel(run, inst, task, "deadline", ct);
                     break;
                 case "remind":
                 {
-                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+                    await Tell("task.reminder", $"یادآوری: {task.Name}");
                     var index = payload["index"].I() ?? 0;
                     var left = payload["left"].I() ?? 0;
                     if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
