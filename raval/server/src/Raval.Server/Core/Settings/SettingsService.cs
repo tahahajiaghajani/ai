@@ -201,10 +201,24 @@ public sealed class GeneralSettings
 [SettingsSection("security", Perm.ManageSecurity)]
 public sealed class SecuritySettings : IValidatedSettings
 {
-    /// <summary>An unreadable allow-list entry would be skipped at sign-in and could shut out every remote administrator.</summary>
+    /// <summary>
+    /// What sign-in and sessions can use: a session that may idle no minute (or live no hour) ends as it starts, a
+    /// password of no characters, a lockout that never comes, a two-step requirement written in no known way (read as
+    /// «none») and an unreadable allow-list entry (skipped at sign-in, which could shut out every remote administrator)
+    /// are refused, within the limits of the page (web/src/modules/admin/pages/Security.tsx). What would shut out the
+    /// administrator who saves it is <see cref="Security.SecuritySettingsGuard"/>'s to refuse.
+    /// </summary>
     public Dictionary<string, string[]> Validate()
     {
         var errors = new Dictionary<string, string[]>();
+        SettingsRules.Range(errors, "passwordMinLength", PasswordMinLength, 8, 64, "کمترین طول گذرواژه", "نویسه");
+        SettingsRules.Range(errors, "passwordMaxAgeDays", PasswordMaxAgeDays, 0, 3650, "عمر گذرواژه", "روز");
+        SettingsRules.Range(errors, "lockoutThreshold", LockoutThreshold, 3, 20, "قفل پس از چند تلاش ناموفق");
+        SettingsRules.Range(errors, "lockoutMinutes", LockoutMinutes, 1, 1440, "مدت قفل", "دقیقه");
+        SettingsRules.Range(errors, "sessionIdleMinutes", SessionIdleMinutes, 5, 1440, "پایان نشست پس از بی‌کاری", "دقیقه");
+        SettingsRules.Range(errors, "sessionMaxHours", SessionMaxHours, 1, 168, "بیشترین عمر نشست", "ساعت");
+        SettingsRules.Range(errors, "maxSessionsPerUser", MaxSessionsPerUser, 1, 50, "نشست هم‌زمان هر نفر");
+        SettingsRules.OneOf(errors, "mfaRequired", MfaRequired, "ورود دومرحله‌ای", "none", "admins", "all");
         var bad = IpAllowList.Where(e => !Auth.PasswordPolicy.TryParseNetwork(e, out _))
             .Select(e => $"«{e}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.1.2.3 یا 10.1.0.0/16).").ToArray();
         if (bad.Length > 0) errors["ipAllowList"] = bad;
@@ -225,8 +239,9 @@ public sealed class SecuritySettings : IValidatedSettings
     public string MfaRequired { get; set; } = "none";
     /// <summary>System administrators manage structure and security but read business data only where granted.</summary>
     public bool SeparationOfDuties { get; set; } = false;
-    /// <summary>CIDR or single addresses allowed to sign in (empty = any).</summary>
-    public List<string> IpAllowList { get; set; } = [];
+    /// <summary>CIDR or single addresses allowed to sign in (empty = any). A JSON null (an API client) is the list left
+    /// out: empty.</summary>
+    public List<string> IpAllowList { get; set => field = value ?? []; } = [];
     public bool AllowLocalLogin { get; set; } = true;
     /// <summary>Process tasks: the person who started a case may not approve it (maker-checker).</summary>
     public bool MakerChecker { get; set; } = true;
@@ -272,8 +287,21 @@ public sealed class StorageSettings
 }
 
 [SettingsSection("backup", Perm.ManageBackups)]
-public sealed class BackupSettings
+public sealed class BackupSettings : IValidatedSettings
 {
+    /// <summary>A time the scheduler cannot read skips every nightly backup without a word (JobWorker), a folder that is
+    /// not a full path lands wherever the service happens to start (on Windows: System32), and keeping no day of dumps
+    /// is not a choice the page offers (web: Operations.tsx).</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (!SettingsRules.IsClockTime(At)) SettingsRules.Add(errors, "at", "ساعت پشتیبان‌گیری را به شکل ۰۲:۰۰ (ساعت:دقیقه) بنویسید.");
+        SettingsRules.Range(errors, "keepDays", KeepDays, 1, 3650, "نگهداری پشتیبان‌ها", "روز");
+        if (!string.IsNullOrWhiteSpace(Path) && !System.IO.Path.IsPathFullyQualified(Path.Trim()))
+            SettingsRules.Add(errors, "path", @"پوشهٔ پشتیبان باید مسیر کامل باشد (مثل D:\RavalBackups یا \\nas\backups).");
+        return errors;
+    }
+
     public bool Enabled { get; set; } = true;
     public string At { get; set; } = "02:00";
     public int KeepDays { get; set; } = 14;
@@ -281,8 +309,20 @@ public sealed class BackupSettings
 }
 
 [SettingsSection("retention", Perm.ManageDataRetention)]
-public sealed class RetentionSettings
+public sealed class RetentionSettings : IValidatedSettings
 {
+    /// <summary>A negative number of days or years fails the nightly clean-up's SQL; 0 keeps everything of its kind.</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        SettingsRules.Range(errors, "jobsDoneDays", JobsDoneDays, 0, 3650, "کارهای انجام‌شدهٔ صف", "روز");
+        SettingsRules.Range(errors, "jobsFailedDays", JobsFailedDays, 0, 3650, "کارهای ناموفق صف", "روز");
+        SettingsRules.Range(errors, "notificationsDays", NotificationsDays, 0, 3650, "اعلان‌ها", "روز");
+        SettingsRules.Range(errors, "aiUsageDays", AiUsageDays, 0, 3650, "سابقهٔ مصرف هوش مصنوعی", "روز");
+        SettingsRules.Range(errors, "auditYears", AuditYears, 0, 50, "رویدادنگار", "سال");
+        return errors;
+    }
+
     public int JobsDoneDays { get; set; } = 7;
     public int JobsFailedDays { get; set; } = 60;
     public int NotificationsDays { get; set; } = 180;

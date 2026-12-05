@@ -128,6 +128,7 @@ internal static class HelpCommand
             "uninstall" => UninstallCommand.Usage,
             "models" => ModelsCommand.Usage,
             "service" => ServiceCommand.Usage,
+            "reset-security" => Cli.ResetSecurityUsage,
             _ => $"""
                 {AppInfo.NameEn} {AppInfo.Version} - raval.exe commands
                   raval [serve] [--data-dir DIR]   run the server (also as the Windows service {AppInfo.ServiceName})
@@ -138,6 +139,7 @@ internal static class HelpCommand
                   raval models list|import         local AI models (GGUF)
                   raval service start|stop|restart the services in the right order
                   raval uninstall [--purge]        remove the services (data kept unless --purge)
+                  raval reset-security             the security policy back to its defaults (locked out by it)
                   raval migrate | hw | version | reset-admin <user> | dev-init
                 Details: raval help <command>. Guide: docs/INSTALL_FA.md
                 """,

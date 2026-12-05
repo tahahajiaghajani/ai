@@ -140,10 +140,10 @@ function Retention() {
       <Col xs={24} xl={12}>
         {can("retention") && (
           <SettingsForm section="retention" title="مدت نگهداری (روز؛ ۰ = همیشه)">
-            <Form.Item name="jobsDoneDays" label="کارهای انجام‌شدهٔ صف"><InputNumber min={0} /></Form.Item>
-            <Form.Item name="jobsFailedDays" label="کارهای ناموفق صف"><InputNumber min={0} /></Form.Item>
-            <Form.Item name="notificationsDays" label="اعلان‌ها"><InputNumber min={0} /></Form.Item>
-            <Form.Item name="aiUsageDays" label="سابقهٔ مصرف هوش مصنوعی"><InputNumber min={0} /></Form.Item>
+            <Form.Item name="jobsDoneDays" label="کارهای انجام‌شدهٔ صف"><InputNumber min={0} max={3650} /></Form.Item>
+            <Form.Item name="jobsFailedDays" label="کارهای ناموفق صف"><InputNumber min={0} max={3650} /></Form.Item>
+            <Form.Item name="notificationsDays" label="اعلان‌ها"><InputNumber min={0} max={3650} /></Form.Item>
+            <Form.Item name="aiUsageDays" label="سابقهٔ مصرف هوش مصنوعی"><InputNumber min={0} max={3650} /></Form.Item>
             <Form.Item name="auditYears" label="رویدادنگار (سال؛ ۰ = همیشه، پیشنهاد برای بانک‌ها)"
               extra="رویدادهای قدیمی‌تر پیش از حذف در پوشهٔ پشتیبان بایگانی و نقطهٔ بازرسی زنجیره ثبت می‌شود.">
               <InputNumber min={0} max={50} />

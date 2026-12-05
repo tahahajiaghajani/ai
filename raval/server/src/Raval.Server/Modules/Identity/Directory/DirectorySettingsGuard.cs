@@ -101,9 +101,15 @@ public sealed class DirectorySettingsGuard(SettingsService settings, AccessServi
     private static HashSet<Guid> Changed(Dictionary<(string, Guid), Guid> before, Dictionary<(string, Guid), Guid> after) =>
         [.. before.Keys.Except(after.Keys).Concat(after.Keys.Except(before.Keys)).Select(k => k.Item2)];
 
+    /// <summary>The section's own rules (<see cref="DirectorySettings.Validate"/>), mapping targets that exist, and a
+    /// directory kept connected while local sign-in is closed (SecuritySettingsGuard refuses closing it the other way
+    /// round): with neither, nobody but the system administrators could sign in.</summary>
     private async Task ValidateTargets(DirectorySettings s, CancellationToken ct)
     {
-        var errors = new Dictionary<string, string[]>();
+        var errors = s.Validate();
+        if (!(s.Enabled && !string.IsNullOrWhiteSpace(s.Host)) && !(await settings.Get<SecuritySettings>(ct)).AllowLocalLogin)
+            SettingsRules.Add(errors, "enabled", "ورود با حساب محلی بسته است؛ بدون اتصال به Active Directory کسی جز مدیران سامانه وارد نمی‌شود. " +
+                                                 "نخست ورود محلی را در سیاست امنیتی باز کنید.");
         var groups = Groups(s).Values.Distinct().ToArray();
         var local = (await db.Query<Guid>("select id from iam.groups where id = any(@groups) and kind = 'local' and deleted_at is null", new { groups }, ct)).ToHashSet();
         var badGroups = s.GroupMappings.Where(m => !string.IsNullOrWhiteSpace(m.DirectoryGroup) && !local.Contains(m.GroupId))

@@ -7,8 +7,28 @@ namespace Raval.Modules.Identity.Directory;
 
 /// <summary>Active Directory / LDAP connection and mapping (Settings → «سرویس دایرکتوری»).</summary>
 [SettingsSection("directory", Perm.ManageSecurity)]
-public sealed class DirectorySettings
+public sealed class DirectorySettings : IValidatedSettings
 {
+    /// <summary>
+    /// A connection security written in no known way would be used as no encryption at all, a directory switched on
+    /// without a server stays off without a word (<see cref="DirectoryService.Enabled"/>), and a port, timeout or sync
+    /// interval outside what the page offers (web/src/modules/admin/pages/Security.tsx) cannot be used: all are refused.
+    /// The mappings' targets are <see cref="DirectorySettingsGuard"/>'s to check.
+    /// </summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        SettingsRules.OneOf(errors, "security", Security, "امنیت اتصال", "ldaps", "starttls", "none");
+        SettingsRules.Range(errors, "port", Port, 1, 65535, "درگاه");
+        SettingsRules.Range(errors, "timeoutSeconds", TimeoutSeconds, 3, 120, "مهلت پاسخ", "ثانیه");
+        SettingsRules.Range(errors, "syncIntervalMinutes", SyncIntervalMinutes, 15, 10080, "فاصلهٔ همگام‌سازی", "دقیقه");
+        if (Enabled && string.IsNullOrWhiteSpace(Host)) SettingsRules.Add(errors, "host", "برای روشن کردن اتصال، نشانی سرور دامنه را بنویسید.");
+        if (string.IsNullOrWhiteSpace(Attributes.Username)) SettingsRules.Add(errors, "attributes", "ویژگی نام کاربری (مثل sAMAccountName) خالی است.");
+        if (string.IsNullOrWhiteSpace(UserFilter)) SettingsRules.Add(errors, "userFilter", "فیلتر کاربران خالی است.");
+        if (string.IsNullOrWhiteSpace(GroupFilter)) SettingsRules.Add(errors, "groupFilter", "فیلتر گروه‌ها خالی است.");
+        return errors;
+    }
+
     public bool Enabled { get; set; }
     public string? Host { get; set; }
     public int Port { get; set; } = 389;
@@ -24,7 +44,7 @@ public sealed class DirectorySettings
     public string? GroupBaseDn { get; set; }
     public string UserFilter { get; set; } = "(&(objectCategory=person)(objectClass=user))";
     public string GroupFilter { get; set; } = "(objectClass=group)";
-    public DirectoryAttributeMap Attributes { get; set; } = new();
+    public DirectoryAttributeMap Attributes { get; set => field = value ?? new(); } = new();
     /// <summary>NetBIOS domain accepted in "DOMAIN\user" names (login and Windows single sign-on).</summary>
     public string? Domain { get; set; }
     /// <summary>UPN suffix ("bank.local") used to bind as the person when there is no service account.</summary>
@@ -32,10 +52,10 @@ public sealed class DirectorySettings
     /// <summary>Directory groups matching the group filter become read-only groups in Raval.</summary>
     public bool ImportGroups { get; set; }
     /// <summary>Members of a directory group also become members of a Raval group.</summary>
-    public List<DirectoryGroupMapping> GroupMappings { get; set; } = [];
+    public List<DirectoryGroupMapping> GroupMappings { get; set => field = value ?? []; } = [];
     /// <summary>The department attribute picks the person's org unit (explicit mapping, else a unit with that name or code).</summary>
     public bool MapDepartments { get; set; } = true;
-    public List<DirectoryUnitMapping> UnitMappings { get; set; } = [];
+    public List<DirectoryUnitMapping> UnitMappings { get; set => field = value ?? []; } = [];
     /// <summary>Unit of people whose department maps to nothing.</summary>
     public Guid? DefaultUnitId { get; set; }
     /// <summary>A person found in the directory gets an account at the first sign-in.</summary>

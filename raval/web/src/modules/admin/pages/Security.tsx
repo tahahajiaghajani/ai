@@ -51,12 +51,12 @@ function Policy() {
               </Space>
             </Form.Item>
           </Col>
-          <Col xs={24} md={8}><Form.Item name="passwordMaxAgeDays" label="عمر گذرواژه (روز، ۰ = بی‌پایان)"><InputNumber min={0} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item name="lockoutThreshold" label="قفل پس از چند تلاش ناموفق"><InputNumber min={0} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item name="lockoutMinutes" label="مدت قفل (دقیقه)"><InputNumber min={1} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item name="sessionIdleMinutes" label="پایان نشست پس از بی‌کاری (دقیقه)"><InputNumber min={5} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item name="sessionMaxHours" label="بیشترین عمر نشست (ساعت)"><InputNumber min={1} /></Form.Item></Col>
-          <Col xs={24} md={8}><Form.Item name="maxSessionsPerUser" label="نشست هم‌زمان هر نفر"><InputNumber min={1} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="passwordMaxAgeDays" label="عمر گذرواژه (روز، ۰ = بی‌پایان)"><InputNumber min={0} max={3650} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="lockoutThreshold" label="قفل پس از چند تلاش ناموفق"><InputNumber min={3} max={20} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="lockoutMinutes" label="مدت قفل (دقیقه)"><InputNumber min={1} max={1440} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="sessionIdleMinutes" label="پایان نشست پس از بی‌کاری (دقیقه)"><InputNumber min={5} max={1440} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="sessionMaxHours" label="بیشترین عمر نشست (ساعت)"><InputNumber min={1} max={168} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="maxSessionsPerUser" label="نشست هم‌زمان هر نفر"><InputNumber min={1} max={50} /></Form.Item></Col>
         </Row>
         <Form.Item name="mfaRequired" label="ورود دومرحله‌ای (TOTP)">
           <Radio.Group options={[{ value: "none", label: "اختیاری" }, { value: "admins", label: "الزامی برای مدیران سامانه" }, { value: "all", label: "الزامی برای همه" }]} />
@@ -77,8 +77,8 @@ function Policy() {
       <SettingsForm section="identity" title="درخواست دسترسی و توکن‌ها">
         <Form.Item name="accessRequestsEnabled" valuePropName="checked"><Checkbox>کاربران می‌توانند برای موارد درخواست دسترسی دهند</Checkbox></Form.Item>
         <Space wrap>
-          <Form.Item name="apiTokenDefaultDays" label="عمر پیش‌فرض توکن API (روز)"><InputNumber min={1} /></Form.Item>
-          <Form.Item name="apiTokenMaxDays" label="بیشترین عمر توکن (روز، ۰ = بی‌پایان مجاز)"><InputNumber min={0} /></Form.Item>
+          <Form.Item name="apiTokenDefaultDays" label="عمر پیش‌فرض توکن API (روز)"><InputNumber min={1} max={3650} /></Form.Item>
+          <Form.Item name="apiTokenMaxDays" label="بیشترین عمر توکن (روز، ۰ = بی‌پایان مجاز)"><InputNumber min={0} max={3650} /></Form.Item>
         </Space>
       </SettingsForm>
     </>
@@ -257,7 +257,7 @@ function DirectoryFields({ groups }: { groups: any[] }) {
       <Form.Item name="createUsersOnLogin" valuePropName="checked"><Checkbox>ساخت حساب در نخستین ورود</Checkbox></Form.Item>
       <Space wrap align="baseline">
         <Form.Item name="syncEnabled" valuePropName="checked"><Checkbox>همگام‌سازی زمان‌بندی‌شده هر</Checkbox></Form.Item>
-        <Form.Item name="syncIntervalMinutes"><InputNumber min={15} addonAfter="دقیقه" /></Form.Item>
+        <Form.Item name="syncIntervalMinutes"><InputNumber min={15} max={10080} addonAfter="دقیقه" /></Form.Item>
       </Space>
       <Form.Item name="disableMissingUsers" valuePropName="checked"><Checkbox>غیرفعال‌سازی حساب‌هایی که در دامنه نیستند یا غیرفعال شده‌اند</Checkbox></Form.Item>
       <Form.Item name="ssoEnabled" valuePropName="checked" extra="مرورگرهای عضو دامنه با Kerberos/NTLM بدون گذرواژه وارد می‌شوند.">

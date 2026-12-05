@@ -101,18 +101,20 @@ public sealed class AdminApp : IAsyncLifetime
     public UserContext Ctx(Guid id, string username = "t", bool admin = false) =>
         UserContext.For(new SessionUser(id, username, username, null, admin, true, false, "test-" + id));
 
-    /// <summary>A client signed in with a session cookie.</summary>
-    public async Task<HttpClient> Login(string username, string password = "Test-Pass-12345")
+    /// <summary>A client signed in with a session cookie (from <paramref name="from"/>: the address the server sees).</summary>
+    public async Task<HttpClient> Login(string username, string password = "Test-Pass-12345", IPAddress? from = null)
     {
-        var c = CookieClient();
+        var c = CookieClient(from);
         var r = await c.PostAsJsonAsync("/api/auth/login", new { username, password });
         if (!r.IsSuccessStatusCode) throw new HttpRequestException($"login failed {(int)r.StatusCode}: {await r.Content.ReadAsStringAsync()}");
         return c;
     }
 
-    public HttpClient CookieClient()
+    /// <summary>A client that keeps cookies; its requests come from <paramref name="from"/> (none: the test server's
+    /// default, no address at all).</summary>
+    public HttpClient CookieClient(IPAddress? from = null)
     {
-        var handler = App.GetTestServer().CreateHandler();
+        var handler = from is null ? App.GetTestServer().CreateHandler() : App.GetTestServer().CreateHandler(ctx => ctx.Connection.RemoteIpAddress = from);
         var cookies = new CookieHandler { InnerHandler = handler };
         var c = new HttpClient(cookies) { BaseAddress = new Uri("http://localhost") };
         c.DefaultRequestHeaders.Add("X-Raval-Request", "1");

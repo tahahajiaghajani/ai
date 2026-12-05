@@ -12,8 +12,20 @@ using Raval.Core.Settings;
 namespace Raval.Modules.Identity;
 
 [SettingsSection("identity", Perm.ManageSecurity)]
-public sealed class IdentitySettings
+public sealed class IdentitySettings : IValidatedSettings
 {
+    /// <summary>A token lifetime of no day (or less) and a default longer than the longest a token may live are refused:
+    /// every new token would be refused or created already expired.</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        SettingsRules.Range(errors, "apiTokenDefaultDays", ApiTokenDefaultDays, 1, 3650, "عمر پیش‌فرض توکن API", "روز");
+        SettingsRules.Range(errors, "apiTokenMaxDays", ApiTokenMaxDays, 0, 3650, "بیشترین عمر توکن", "روز (۰ = بی‌پایان مجاز)");
+        if (ApiTokenMaxDays > 0 && ApiTokenDefaultDays > ApiTokenMaxDays && !errors.ContainsKey("apiTokenDefaultDays"))
+            SettingsRules.Add(errors, "apiTokenDefaultDays", "عمر پیش‌فرض توکن نمی‌تواند از بیشترین عمر توکن بیشتر باشد.");
+        return errors;
+    }
+
     /// <summary>Lifetime of a new API token when none is given.</summary>
     public int ApiTokenDefaultDays { get; set; } = 90;
     /// <summary>Longest lifetime an API token may have (0 = tokens without expiry are allowed).</summary>

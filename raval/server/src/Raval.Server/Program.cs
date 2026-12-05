@@ -13,6 +13,7 @@ namespace Raval;
 ///   raval hw                      hardware report and the profile chosen from it
 ///   raval dev-init                write a development raval.json (Linux/macOS, local PostgreSQL)
 ///   raval reset-admin <username>  new random password for a local account (break-glass)
+///   raval reset-security          the security policy back to its defaults (App/Cli.cs)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
 /// Installation commands (setup, uninstall, backup, restore, status, models) live in App/Cli.

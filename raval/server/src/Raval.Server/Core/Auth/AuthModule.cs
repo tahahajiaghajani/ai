@@ -28,6 +28,7 @@ public sealed class AuthModule : IModule
     {
         services.AddSingleton<SessionListener>();
         services.AddHostedService(sp => sp.GetRequiredService<SessionListener>());
+        services.AddScoped<ISettingsSaveGuard, SecuritySettingsGuard>();
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)
