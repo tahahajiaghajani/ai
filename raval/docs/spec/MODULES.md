@@ -317,8 +317,21 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   insights' AI recommendations pass the same check as advice (a change word no insight gives a direction to is a goal
   there) and are dropped otherwise.
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter, bubble,
-  heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
-  RTL legends. A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
+  heatmap (calendar too), funnel, gauge, treemap, sankey, radar, the map of Iran; Persian digits and labels,
+  RTL legends. The **map of Iran** («نقشهٔ ایران», chart `map`) colours one measure by a single grouping whose groups
+  name provinces — by their Persian or English names or ISO 3166-2:IR codes, however written (Arabic yeh and kaf, alef,
+  «استان», spaces and half-spaces: `Provinces.Match` ↔ web `lib/provinces`, both reading
+  `tests/Reports/province-cases.json`) —, at least three of them and 80% of the groups («سایر» and empty ones aside);
+  the advisor picks it for one numeric measure by provinces and names the groups that match none in its reason, and the
+  web says under the map which groups it does not draw (those, and a second group of a province for a measure that does
+  not add up; a count or a sum adds them). The map is bundled (`web/public/maps/iran-provinces.json`: Natural Earth
+  admin-1, public domain, simplified by `web/scripts/iran-map.py`; in the third-party notices), fetched from the server
+  and registered (`echarts.registerMap('iran')`) the first time a map is drawn, on a sequential scale whose legend
+  reads in Persian digits. Iran's 31 provinces are an option set (`Provinces.Options`: the code as the value, the
+  Persian name as the label): «استان‌های ایران» fills a choice field's options with it in the form designer, and an org
+  unit's «استان» (`attributes.province`, set on the organisation chart) groups a form's records by «استان واحد ثبت»
+  (`orgUnitProvince`). The question words «نقشه», «روی نقشه», «نقشه ایران» ask for it («نقشه حرارتی/درختی» keep
+  theirs). A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
   the axes, the third as the bubble's area (its diameter by the square root, 6–48 px) —, colours each group (the
   seven largest of more than eight, the rest grey as «سایر») and names the size measure under the chart; the advisor
   picks it for exactly three measures over more than twelve groups (radar for fewer). Points (scatter, bubble) and

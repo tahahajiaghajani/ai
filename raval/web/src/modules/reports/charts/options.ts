@@ -10,6 +10,7 @@ import type { QueryResult, ResultColumn, Row } from "../api";
 import type { Goal, SeriesSetting } from "../api";
 import { cellLabel, dims as dimsOf, fmt, fmtCompact, measures as measuresOf, num } from "../format";
 import { gaugeBands, gaugeScale, goalStatus, type GoalStatus } from "./goals";
+import { provinceGrouping } from "@/lib/provinces";
 
 export const FONT = "Vazirmatn, Tahoma, sans-serif";
 /** Categorical slots (validated: adjacent CVD ΔE ≥ 11.8, normal-vision ≥ 20.5 on white). */
@@ -749,6 +750,81 @@ function keyOf(utc: number): string {
 /** Height a calendar needs (seven rows of cells plus the scale). */
 export const CALENDAR_HEIGHT = 7 * 24 + 90;
 
+// ---------------------------------------------------------------------------------------------- map of Iran
+/** The name the map of Iran is registered under (charts/map.ts loads it). */
+export const IRAN_MAP = "iran";
+
+/** A measure by provinces as the map draws it (lib/provinces: names and codes however written): each province's value —
+ * several groups naming one add up for a count or a sum, else the first stands —, and the groups the map does not draw
+ * (named no province, or one drawn already) to say so under it. Null when the result is not by provinces. */
+export function provinceValues(result: QueryResult, s: ChartSettings = {}): { measure: ResultColumn; values: Map<string, number>; notDrawn: string[] } | null {
+  const m = chartMeasures(result, s.measure)[0];
+  const g = provinceGrouping(result);
+  if (!m || !g) return null;
+  const d0 = dimsOf(result.columns)[0];
+  const additive = m.agg === "count" || m.agg === "sum";
+  const values = new Map<string, number>();
+  const notDrawn = [...g.unmatched];
+  for (const { row, province } of g.rows) {
+    const v = num(row[m.key]);
+    if (v === null) continue;
+    const had = values.get(province.name);
+    if (had === undefined) values.set(province.name, v);
+    else if (additive) values.set(province.name, had + v);
+    else notDrawn.push(`${cellLabel(row, d0.key)} (تکرار ${province.name})`);
+  }
+  return { measure: m, values, notDrawn };
+}
+
+/** A measure by provinces on the map of Iran (registered by charts/map.ts): each province in the colour of its value on the
+ * sequential scale, whose legend reads in Persian digits; a province without a value grey; names and values on hover. */
+function provinceMap(result: QueryResult, s: ChartSettings): EChartsOption | null {
+  const pv = provinceValues(result, s);
+  if (!pv || pv.values.size === 0) return null;
+  const { measure: m, values } = pv;
+  const vs = [...values.values()];
+  const lo = Math.min(0, ...vs);
+  const hi = Math.max(...vs);
+  return {
+    ...base(),
+    tooltip: {
+      ...(base().tooltip as object),
+      trigger: "item",
+      formatter: (p: any) => `${esc(p.name)}: ${values.has(p.name) ? fmt(values.get(p.name), m.format, m.unit) : "بدون داده"}`,
+    },
+    visualMap: {
+      type: "continuous",
+      min: lo,
+      max: hi > lo ? hi : lo + 1,
+      calculable: true,
+      orient: "vertical",
+      left: 8,
+      bottom: 8,
+      itemHeight: 110,
+      text: ["بیشتر", "کمتر"],
+      textStyle: { color: TEXT2, fontFamily: FONT },
+      inRange: { color: SEQ },
+      formatter: (v: any) => fmtCompact(v, m.format),
+    },
+    series: [{
+      type: "map",
+      map: IRAN_MAP,
+      roam: false,
+      // a degree of longitude drawn as long as it is at Iran's latitude (about 32°)
+      aspectScale: 0.85,
+      top: 8,
+      bottom: 8,
+      left: 16,
+      right: 16,
+      label: { show: false },
+      itemStyle: { areaColor: GRID, borderColor: SURFACE, borderWidth: 1 },
+      emphasis: { label: { show: true, color: TEXT, fontFamily: FONT }, itemStyle: { areaColor: SERIES[3], borderColor: TEXT, borderWidth: 1 } },
+      select: { disabled: true },
+      data: [...values].map(([name, value]) => ({ name, value })),
+    }],
+  } as EChartsOption;
+}
+
 // ---------------------------------------------------------------------------------------------- entry point
 export function buildOption(result: QueryResult, type: string, s: ChartSettings = {}): EChartsOption | null {
   if (!result.rows.length) return null;
@@ -781,6 +857,8 @@ export function buildOption(result: QueryResult, type: string, s: ChartSettings 
       return gauge(result, s);
     case "calendar":
       return calendar(result, s);
+    case "map":
+      return provinceMap(result, s);
     default:
       return null;
   }
@@ -813,6 +891,8 @@ export function fittingTypes(result: QueryResult): string[] {
     calendar: nd === 1 && nm >= 1 && first?.bucket === "day",
     sankey: nd === 2 && nm >= 1,
     radar: numeric >= 1 && ((nd === 1 && numeric >= 3) || nd === 2),
+    // one grouping by provinces (by their names or codes, however written)
+    map: nd === 1 && numeric >= 1 && provinceGrouping(result) !== null,
   };
   return Object.keys(ok).filter((k) => ok[k]);
 }

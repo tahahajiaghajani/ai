@@ -93,7 +93,7 @@ export function faPagination(pageSize: number) {
 export const CHART_NAMES: Record<string, string> = {
   kpi: "کارت عدد", gauge: "عقربه‌ای", table: "جدول", pivot: "جدول محوری", bar: "ستونی", hbar: "میله‌ای افقی", stacked: "ستونی انباشته",
   line: "خطی", area: "سطحی", pie: "دایره‌ای", donut: "حلقه‌ای", scatter: "پراکندگی", bubble: "حبابی", heatmap: "نقشهٔ حرارتی", calendar: "تقویم حرارتی",
-  funnel: "قیفی", treemap: "درختی", sankey: "جریان (سنکی)", radar: "راداری",
+  funnel: "قیفی", treemap: "درختی", sankey: "جریان (سنکی)", radar: "راداری", map: "نقشهٔ ایران",
 };
 
 export const PRESETS: { value: string; label: string }[] = [

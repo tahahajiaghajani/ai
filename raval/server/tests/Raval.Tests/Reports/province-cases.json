@@ -1,0 +1,484 @@
+{
+ "$comment": "Iran's 31 provinces (ISO 3166-2:IR, the Statistical Centre of Iran's numbers) and how names match them: the server (Modules/Reports/Provinces.cs, tests/Reports/ProvinceTests.cs), the web (lib/provinces.ts and its test) and the bundled map (web/public/maps/iran-provinces.json, web/scripts/iran-map.py) all read this file.",
+ "provinces": [
+  {
+   "code": "IR-00",
+   "name": "مرکزی",
+   "en": "Markazi",
+   "aliases": []
+  },
+  {
+   "code": "IR-01",
+   "name": "گیلان",
+   "en": "Gilan",
+   "aliases": [
+    "Guilan"
+   ]
+  },
+  {
+   "code": "IR-02",
+   "name": "مازندران",
+   "en": "Mazandaran",
+   "aliases": [
+    "Mazanderan"
+   ]
+  },
+  {
+   "code": "IR-03",
+   "name": "آذربایجان شرقی",
+   "en": "East Azerbaijan",
+   "aliases": [
+    "East Azarbaijan",
+    "Azarbayjan-e Sharqi",
+    "Azerbaijan Sharghi",
+    "آذربایجان شرق"
+   ]
+  },
+  {
+   "code": "IR-04",
+   "name": "آذربایجان غربی",
+   "en": "West Azerbaijan",
+   "aliases": [
+    "West Azarbaijan",
+    "Azarbayjan-e Gharbi",
+    "Azerbaijan Gharbi",
+    "آذربایجان غرب"
+   ]
+  },
+  {
+   "code": "IR-05",
+   "name": "کرمانشاه",
+   "en": "Kermanshah",
+   "aliases": [
+    "Kermanshahan"
+   ]
+  },
+  {
+   "code": "IR-06",
+   "name": "خوزستان",
+   "en": "Khuzestan",
+   "aliases": [
+    "Khouzestan",
+    "Khuzistan"
+   ]
+  },
+  {
+   "code": "IR-07",
+   "name": "فارس",
+   "en": "Fars",
+   "aliases": []
+  },
+  {
+   "code": "IR-08",
+   "name": "کرمان",
+   "en": "Kerman",
+   "aliases": []
+  },
+  {
+   "code": "IR-09",
+   "name": "خراسان رضوی",
+   "en": "Razavi Khorasan",
+   "aliases": [
+    "Khorasan Razavi",
+    "Khorasan-e Razavi"
+   ]
+  },
+  {
+   "code": "IR-10",
+   "name": "اصفهان",
+   "en": "Isfahan",
+   "aliases": [
+    "Esfahan",
+    "Ispahan"
+   ]
+  },
+  {
+   "code": "IR-11",
+   "name": "سیستان و بلوچستان",
+   "en": "Sistan and Baluchestan",
+   "aliases": [
+    "Sistan and Baluchistan",
+    "Sistan va Baluchestan",
+    "Sistan-Baluchestan",
+    "سیستان بلوچستان"
+   ]
+  },
+  {
+   "code": "IR-12",
+   "name": "کردستان",
+   "en": "Kurdistan",
+   "aliases": [
+    "Kordestan",
+    "Kurdestan"
+   ]
+  },
+  {
+   "code": "IR-13",
+   "name": "همدان",
+   "en": "Hamadan",
+   "aliases": [
+    "Hamedan"
+   ]
+  },
+  {
+   "code": "IR-14",
+   "name": "چهارمحال و بختیاری",
+   "en": "Chaharmahal and Bakhtiari",
+   "aliases": [
+    "Chahar Mahall and Bakhtiari",
+    "Chaharmahal va Bakhtiari",
+    "Chaharmahal-Bakhtiari",
+    "چهارمحال بختیاری"
+   ]
+  },
+  {
+   "code": "IR-15",
+   "name": "لرستان",
+   "en": "Lorestan",
+   "aliases": [
+    "Luristan"
+   ]
+  },
+  {
+   "code": "IR-16",
+   "name": "ایلام",
+   "en": "Ilam",
+   "aliases": []
+  },
+  {
+   "code": "IR-17",
+   "name": "کهگیلویه و بویراحمد",
+   "en": "Kohgiluyeh and Boyer-Ahmad",
+   "aliases": [
+    "Kohgiluyeh and Buyer Ahmad",
+    "Kohgiluyeh va Boyer-Ahmad",
+    "Kohkiluyeh and Boyer-Ahmad",
+    "کهگیلویه بویراحمد"
+   ]
+  },
+  {
+   "code": "IR-18",
+   "name": "بوشهر",
+   "en": "Bushehr",
+   "aliases": [
+    "Bushire"
+   ]
+  },
+  {
+   "code": "IR-19",
+   "name": "زنجان",
+   "en": "Zanjan",
+   "aliases": []
+  },
+  {
+   "code": "IR-20",
+   "name": "سمنان",
+   "en": "Semnan",
+   "aliases": []
+  },
+  {
+   "code": "IR-21",
+   "name": "یزد",
+   "en": "Yazd",
+   "aliases": [
+    "Yezd"
+   ]
+  },
+  {
+   "code": "IR-22",
+   "name": "هرمزگان",
+   "en": "Hormozgan",
+   "aliases": [
+    "Hormozgaan"
+   ]
+  },
+  {
+   "code": "IR-23",
+   "name": "تهران",
+   "en": "Tehran",
+   "aliases": [
+    "Teheran"
+   ]
+  },
+  {
+   "code": "IR-24",
+   "name": "اردبیل",
+   "en": "Ardabil",
+   "aliases": [
+    "Ardebil"
+   ]
+  },
+  {
+   "code": "IR-25",
+   "name": "قم",
+   "en": "Qom",
+   "aliases": [
+    "Ghom",
+    "Qum"
+   ]
+  },
+  {
+   "code": "IR-26",
+   "name": "قزوین",
+   "en": "Qazvin",
+   "aliases": [
+    "Ghazvin"
+   ]
+  },
+  {
+   "code": "IR-27",
+   "name": "گلستان",
+   "en": "Golestan",
+   "aliases": []
+  },
+  {
+   "code": "IR-28",
+   "name": "خراسان شمالی",
+   "en": "North Khorasan",
+   "aliases": [
+    "Khorasan Shomali",
+    "Khorasan-e Shomali"
+   ]
+  },
+  {
+   "code": "IR-29",
+   "name": "خراسان جنوبی",
+   "en": "South Khorasan",
+   "aliases": [
+    "Khorasan Jonubi",
+    "Khorasan-e Jonubi"
+   ]
+  },
+  {
+   "code": "IR-30",
+   "name": "البرز",
+   "en": "Alborz",
+   "aliases": [
+    "Elburz"
+   ]
+  }
+ ],
+ "matches": [
+  {
+   "text": "تهران",
+   "code": "IR-23"
+  },
+  {
+   "text": "استان تهران",
+   "code": "IR-23"
+  },
+  {
+   "text": " استانِ  تهران ",
+   "code": "IR-23"
+  },
+  {
+   "text": "IR-23",
+   "code": "IR-23"
+  },
+  {
+   "text": "ir-23",
+   "code": "IR-23"
+  },
+  {
+   "text": "Tehran",
+   "code": "IR-23"
+  },
+  {
+   "text": "TEHRAN PROVINCE",
+   "code": "IR-23"
+  },
+  {
+   "text": "كرمانشاه",
+   "code": "IR-05",
+   "note": "Arabic kaf"
+  },
+  {
+   "text": "آذربايجان غربي",
+   "code": "IR-04",
+   "note": "Arabic yeh"
+  },
+  {
+   "text": "اذربایجان شرقی",
+   "code": "IR-03",
+   "note": "alef for alef madda"
+  },
+  {
+   "text": "آذربایجان‌شرقی",
+   "code": "IR-03",
+   "note": "zero-width non-joiner"
+  },
+  {
+   "text": "East Azarbaijan",
+   "code": "IR-03"
+  },
+  {
+   "text": "سیستان وبلوچستان",
+   "code": "IR-11"
+  },
+  {
+   "text": "سيستان و بلوچستان",
+   "code": "IR-11",
+   "note": "Arabic yeh"
+  },
+  {
+   "text": "Sistan and Baluchestan",
+   "code": "IR-11"
+  },
+  {
+   "text": "چهار محال و بختیاری",
+   "code": "IR-14"
+  },
+  {
+   "text": "Chahar Mahall and Bakhtiari",
+   "code": "IR-14"
+  },
+  {
+   "text": "کهگیلویه و بویر احمد",
+   "code": "IR-17"
+  },
+  {
+   "text": "Kohgiluyeh and Buyer Ahmad",
+   "code": "IR-17"
+  },
+  {
+   "text": "خراسان رضوی",
+   "code": "IR-09"
+  },
+  {
+   "text": "Razavi Khorasan",
+   "code": "IR-09"
+  },
+  {
+   "text": "کردستان",
+   "code": "IR-12"
+  },
+  {
+   "text": "Kordestan",
+   "code": "IR-12"
+  },
+  {
+   "text": "Esfahan",
+   "code": "IR-10"
+  },
+  {
+   "text": "ardebil",
+   "code": "IR-24"
+  },
+  {
+   "text": "البرز",
+   "code": "IR-30"
+  },
+  {
+   "text": "مرکزی",
+   "code": "IR-00"
+  },
+  {
+   "text": "IR-00",
+   "code": "IR-00"
+  },
+  {
+   "text": "خراسان",
+   "code": null,
+   "note": "split in 1383: which one is not known"
+  },
+  {
+   "text": "مشهد",
+   "code": null,
+   "note": "a city"
+  },
+  {
+   "text": "شعبه ونک",
+   "code": null
+  },
+  {
+   "text": "23",
+   "code": null,
+   "note": "a bare number is no province"
+  },
+  {
+   "text": "IR-31",
+   "code": null
+  },
+  {
+   "text": "",
+   "code": null
+  },
+  {
+   "text": "سایر",
+   "code": null
+  }
+ ],
+ "groupings": [
+  {
+   "labels": [
+    "تهران",
+    "اصفهان",
+    "فارس"
+   ],
+   "province": true,
+   "unmatched": []
+  },
+  {
+   "labels": [
+    "تهران",
+    "اصفهان",
+    "فارس",
+    "خراسان رضوی",
+    "نامشخص"
+   ],
+   "province": true,
+   "unmatched": [
+    "نامشخص"
+   ]
+  },
+  {
+   "labels": [
+    "تهران",
+    "اصفهان",
+    "فارس",
+    "خراسان",
+    "مشهد"
+   ],
+   "province": false,
+   "unmatched": [
+    "خراسان",
+    "مشهد"
+   ]
+  },
+  {
+   "labels": [
+    "تهران",
+    "اصفهان",
+    "مشهد"
+   ],
+   "province": false,
+   "unmatched": [
+    "مشهد"
+   ],
+   "note": "the seeded branches: two provinces and a city"
+  },
+  {
+   "labels": [
+    "تهران",
+    "استان تهران",
+    "اصفهان"
+   ],
+   "province": false,
+   "unmatched": [],
+   "note": "only two different provinces"
+  },
+  {
+   "labels": [
+    "مسکن",
+    "خودرو",
+    "شخصی"
+   ],
+   "province": false,
+   "unmatched": [
+    "مسکن",
+    "خودرو",
+    "شخصی"
+   ]
+  }
+ ]
+}

@@ -7,7 +7,8 @@
 //     also the licence and third-party notices of the .NET runtime packs inside the self-contained raval.exe (dotnet\).
 //   node third-party-notices.mjs web --lock <web\package-lock.json> --out <licenses>
 //     The npm packages of the web app (production dependencies of the lockfile) with the licence and NOTICE files they
-//     ship in node_modules (npm ci first): web-packages.txt.
+//     ship in node_modules (npm ci first), and the data files of others the web app bundles (notices.json 'data': the
+//     map of Iran in public\maps): web-packages.txt.
 //   --check resolves everything and writes nothing; --product NAME names the product in the headings.
 //
 // A licence's text comes from the package's own licence file or from the bundled <SPDX id>.txt of packaging\licenses,
@@ -311,6 +312,7 @@ function web(opts, problems) {
     }
     if (packages.length === 0) problems.push(`${opts.lock} lists no production package`);
     packages.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+    const data = bundledData(root, problems);
     const lines = [
         `${opts.product} - the packages of the web application (wwwroot) and their licences`,
         `Generated at build time from ${path.basename(opts.lock)} (production dependencies) and the licence files of the installed packages.`,
@@ -318,10 +320,38 @@ function web(opts, problems) {
         pad('Package', 50) + pad('Version', 14) + 'Licence',
         ...packages.map((p) => pad(p.name, 50) + pad(p.version, 14) + (p.licence || '?')),
         '',
+        'Data files built into wwwroot:',
+        ...data.map((d) => `  ${d.served}: ${d.name}, ${d.licence}`),
+        '',
     ];
     for (const p of packages) renderPackage(lines, p);
+    for (const d of data)
+        lines.push(RULE, `${d.served} - ${d.name}`, `Version: ${d.version}`, `Licence: ${d.licence}`, `Source: ${d.source}`, '', d.text, '');
     renderShared(lines, packages);
     return { files: [{ file: 'web-packages.txt', lines }], count: packages.length };
+}
+
+/**
+ * The data files of others the web app bundles (notices.json 'data', keyed by their path in the web folder): each one with
+ * its source, licence and licence text. A listed file that is missing, one without its text, and a map in public/maps that
+ * is not listed are problems.
+ */
+function bundledData(webRoot, problems) {
+    const listed = curated.data || {};
+    const data = [];
+    for (const [file, d] of Object.entries(listed)) {
+        if (!fs.existsSync(path.join(webRoot, ...file.split('/')))) problems.push(`${file}: listed in notices.json but not in ${webRoot}`);
+        for (const key of ['name', 'version', 'licence', 'source', 'text'])
+            if (!d[key]) problems.push(`${file}: notices.json gives it no '${key}'`);
+        const text = d.text && fs.existsSync(path.join(dataDir, d.text)) ? read(path.join(dataDir, d.text)).trim() : null;
+        if (d.text && text === null) problems.push(`${file}: its licence text packaging/licenses/${d.text} is missing`);
+        data.push({ ...d, served: file.replace(/^public\//, ''), text: text ?? '' });
+    }
+    const maps = path.join(webRoot, 'public', 'maps');
+    if (fs.existsSync(maps))
+        for (const f of filesIn(maps))
+            if (!listed[`public/maps/${f}`]) problems.push(`public/maps/${f}: a map without its source and licence in notices.json 'data'`);
+    return data;
 }
 
 // ----- main -------------------------------------------------------------------------------------------------------------

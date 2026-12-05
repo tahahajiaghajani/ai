@@ -187,6 +187,9 @@ public static class FormDatasets
             Ref(FieldType.User, createdBy, "ثبت‌کننده", "r.created_by", ["ایجاد کننده", "ثبت کننده", "درخواست دهنده"]),
             Ref(FieldType.User, Column("owner"), "مالک", "r.owner_id", ["صاحب"]),
             Ref(FieldType.Unit, orgUnit, "واحد ثبت", "r.org_unit_id", ["واحد", "واحد سازمانی"]),
+            // the unit's «استان» (an org unit attribute, Provinces' codes): records by province, on the map too
+            Select(Sys("orgUnitProvince"), "استان واحد ثبت", "(select ou.attributes->>'province' from iam.org_units ou where ou.id = r.org_unit_id)",
+                Provinces.Options, ["استان واحد", "استان شعبه"]),
             Select(Column("status"), "وضعیت رکورد", "r.status", RecordStatus),
             Text(Column("number"), "شماره", "r.number", ["شماره رکورد", "شماره درخواست"], hc: true),
             // the title masks sensitive values and leaves out fields hidden from anyone (ValueText.Title)
