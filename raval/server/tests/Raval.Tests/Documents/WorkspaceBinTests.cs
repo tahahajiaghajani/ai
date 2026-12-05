@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Data;
 using Raval.Core.Jobs;
 using Raval.Modules.Documents;
 using Raval.Tests.Infrastructure;
@@ -199,6 +200,48 @@ public class WorkspaceBinTests(TestApp app) : IClassFixture<TestApp>
         Assert.False(File.Exists(oldFile));
         Assert.Equal(1, await Scalar<long>("select count(*) from docs.documents where id = @recent", new { recent }));
         Assert.Equal(0, await Scalar<long>("select count(*) from docs.libraries where id = @lib", new { lib }));
+    }
+
+    /// <summary>
+    /// A library deleted before the upgrade (only deleted_at was set, nothing ever purged it) waits a whole retention period
+    /// in the workspace's bin from the upgrade on: the first daily run after it keeps it, and its administrators restore it.
+    /// One deleted since by a person is purged as before.
+    /// </summary>
+    [DbFact]
+    public async Task ALibraryDeletedBeforeTheUpgradeWaitsAWholeRetentionPeriod()
+    {
+        var (admin, ws) = await Setup("wbin6");
+        var legacy = await Library(admin, ws, "legacy");
+        var doc = await UploadId(admin, legacy, "قرارداد ۱۳۹۸.txt", "قرارداد وام مسکن شعبهٔ مرکزی ۹۸۹۸");
+        var recent = await Library(admin, ws, "recent");
+        await UploadId(admin, recent, "یادداشت.txt", "یادداشت کتابخانهٔ تازه حذف‌شده ۸۹۸۹");
+        await WaitJobs(app);
+        (await DeleteLibrary(admin, recent, "کتابخانهٔ recent")).EnsureSuccessStatusCode();
+        var migration = Migrator.Embedded().Single(m => m.Name.StartsWith("0311_", StringComparison.Ordinal)).Sql;
+        await using (var c = await app.Database.Db.OpenAsync())
+        {
+            // what the earlier DeleteLibrary left, 200 days ago: deleted_at only (no deleted_by, no purge requested)
+            await c.ExecuteAsync("update docs.libraries set deleted_at = now() - interval '200 days' where id = @legacy", new { legacy });
+            await c.ExecuteAsync("update docs.libraries set deleted_at = now() - interval '200 days' where id = @recent", new { recent });
+            // the upgrade: the migration that gives such libraries their time in the bin
+            await c.ExecuteAsync(migration);
+        }
+
+        // the first daily run after the upgrade (at 03:20, or within seconds of a start after it)
+        await app.Services.GetRequiredService<JobQueue>().Enqueue(Lanes.System, RecyclePurgeJob.KindName, new { });
+        await WaitJobs(app);
+        Assert.Equal(1, await Scalar<long>("select count(*) from docs.documents where id = @doc", new { doc }));
+        Assert.Equal(1, await Scalar<long>("select count(*) from docs.libraries where id = @legacy", new { legacy }));
+        Assert.Equal(0, await Scalar<long>("select count(*) from docs.libraries where id = @recent", new { recent }));
+        // its time in the bin runs from the upgrade; a second run of the migration changes nothing
+        Assert.True(await Scalar<bool>("select deleted_at > now() - interval '5 minutes' from docs.libraries where id = @legacy", new { legacy }));
+        var since = await Scalar<DateTime>("select deleted_at from docs.libraries where id = @legacy", new { legacy });
+        await using (var c = await app.Database.Db.OpenAsync()) await c.ExecuteAsync(migration);
+        Assert.Equal(since, await Scalar<DateTime>("select deleted_at from docs.libraries where id = @legacy", new { legacy }));
+        var entry = (await admin.GetJson(Bin(ws))).AsArray().Single(x => x!["id"].G() == legacy)!;
+        Assert.False(entry["purging"]!.GetValue<bool>());
+        (await admin.PostAsJsonAsync("/api/libraries/recycle-bin/restore", Items("library", legacy))).EnsureSuccessStatusCode();
+        Assert.Equal("قرارداد ۱۳۹۸.txt", (await admin.GetJson($"/api/documents/{doc}"))["name"].S());
     }
 
     [DbFact]
