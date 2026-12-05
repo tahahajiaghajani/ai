@@ -196,9 +196,12 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
     /// at least the account's global rights.</summary>
     private async Task DemandOwner(UserContext who, Guid target, CancellationToken ct)
     {
-        var owner = await db.One<(Guid Id, bool IsService, string Status)>("select id, is_service, status from iam.users where id = @target and deleted_at is null", new { target }, ct);
+        var owner = await db.One<(Guid Id, bool IsService, string Status, bool Emergency)>(
+            "select id, is_service, status, emergency from iam.users where id = @target and deleted_at is null", new { target }, ct);
         if (owner.Id == Guid.Empty) throw ApiException.BadRequest("کاربر پیدا نشد.");
         if (owner.Status != "active") throw ApiException.BadRequest("حساب غیرفعال است.");
+        // break-glass access is its short, alerted sessions only (EmergencyAccess): a token would outlive them
+        if (owner.Emergency) throw ApiException.BadRequest("حساب اضطراری توکن API ندارد؛ دسترسی اضطراری فقط با نشست کوتاه خود آن است.", "emergency_account");
         if (target == who.Require().Id) return;
         if (!owner.IsService) throw ApiException.Forbidden("توکن برای دیگران فقط روی حساب‌های سرویس ساخته می‌شود.");
         await access.DemandGlobal(who, Perm.ManageUsers, ct);

@@ -89,15 +89,18 @@ public sealed class SessionStore(Db db, SettingsService settings)
             // the account's row first, and only while it is in service: a disable or delete that commits before this is
             // seen (the update waits for the row and checks it again), one after it waits for this sign-in and then ends
             // its session too (iam.users_end_sessions, which takes the account's row before its sessions, as here)
-            if (await c.ExecuteAsync(tx.Cmd("""
+            var emergency = await c.QueryFirstOrDefaultAsync<bool?>(tx.Cmd("""
                     update iam.users set last_login_at = now(), failed_logins = 0, locked_until = null
                     where id = @userId and status = 'active' and deleted_at is null
-                    """, new { userId }, ct)) == 0)
-                throw ApiException.Unauthorized("حساب کاربری فعال نیست.");
+                    returning emergency
+                    """, new { userId }, ct))
+                ?? throw ApiException.Unauthorized("حساب کاربری فعال نیست.");
+            // an emergency account's session is short (EmergencyAccess): emergency access ends by itself
+            var minutes = emergency ? EmergencyAccess.SessionMinutes(s) : s.SessionMaxHours * 60;
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.sessions (id, user_id, expires_at, ip, user_agent, mfa_passed, mfa_verified)
-                values (@id, @userId, now() + make_interval(hours => @hours), @ip, @ua, @mfaPassed, @mfaVerified)
-                """, new { id, userId, hours = s.SessionMaxHours, ip, ua = userAgent is { Length: > 300 } u ? u[..300] : userAgent, mfaPassed,
+                values (@id, @userId, now() + make_interval(mins => @minutes), @ip, @ua, @mfaPassed, @mfaVerified)
+                """, new { id, userId, minutes, ip, ua = userAgent is { Length: > 300 } u ? u[..300] : userAgent, mfaPassed,
                     mfaVerified = mfaPassed && mfaVerified }, ct));
             // keep at most N sessions per person: the oldest go first, cached or not
             var ended = await c.QueryAsync<string>(tx.Cmd("""
@@ -126,7 +129,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
         var s = await settings.Get<SecuritySettings>(ct);
         var row = await db.One<SessionRow>("""
             select s.id, s.user_id, s.expires_at, s.last_seen_at, s.mfa_passed, s.mfa_verified, s.revoked_at,
-                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, u.must_change_password
+                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, u.must_change_password, u.emergency
             from iam.sessions s join iam.users u on u.id = s.user_id
             where s.id = @id
             """, new { id }, ct);
@@ -137,7 +140,8 @@ public sealed class SessionStore(Db db, SettingsService settings)
             _cache.TryRemove(id, out _);
             return null;
         }
-        var user = new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, row.MfaPassed, row.MustChangePassword, id, row.MfaVerified);
+        var user = new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, row.MfaPassed, row.MustChangePassword, id, row.MfaVerified,
+            row.Emergency);
         var lastWrite = hit?.LastSeenWrite ?? default;
         if (now - lastWrite > TimeSpan.FromMinutes(1))
         {
@@ -207,11 +211,13 @@ public sealed class SessionStore(Db db, SettingsService settings)
         var s = await settings.Get<SecuritySettings>(ct);
         var row = await db.One<TokenRow>("""
             select t.id, t.user_id, t.expires_at, t.revoked_at, t.allowed_networks, t.mfa_verified,
-                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at
+                   u.username::text as username, u.display_name, u.org_unit_id, u.is_system_admin, u.status, u.deleted_at, u.emergency
             from iam.api_tokens t join iam.users u on u.id = t.user_id
             where t.token_hash = @hash
             """, new { hash }, ct);
         if (row is null || row.RevokedAt is not null || row.ExpiresAt <= DateTime.UtcNow || row.Status != "active" || row.DeletedAt is not null) return null;
+        // an emergency account works only in its short, alerted sessions (its tokens end when it becomes one, and it makes none)
+        if (row.Emergency) return null;
         _ = db.Exec("update iam.api_tokens set last_used_at = now() where token_hash = @hash and (last_used_at is null or last_used_at < now() - interval '5 minutes')", new { hash });
         var passed = !MfaPolicy.Demands(s, row.IsSystemAdmin) || (row.MfaVerified && s.ApiTokensCarryMfa);
         return new ApiTokenUser(new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, passed, false, "api:" + row.Id),
@@ -232,6 +238,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
         public bool IsSystemAdmin { get; set; }
         public string Status { get; set; } = "";
         public DateTime? DeletedAt { get; set; }
+        public bool Emergency { get; set; }
     }
 
     private sealed class SessionRow
@@ -250,6 +257,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
         public string Status { get; set; } = "";
         public DateTime? DeletedAt { get; set; }
         public bool MustChangePassword { get; set; }
+        public bool Emergency { get; set; }
     }
 }
 
@@ -287,8 +295,9 @@ public sealed class SessionAuthHandler(
         if (user is null) return AuthenticateResult.NoResult();
         // every request of a session or a token comes from where the policy lets its person work — the allow list and the
         // network rules that name them, as at sign-in — and a token's from its own networks too: anywhere else the
-        // credential signs nobody in, and the answer says why (403, not a sign-in prompt)
-        var refused = await network.Refusal(user.Id, client, Context.RequestAborted);
+        // credential signs nobody in, and the answer says why (403, not a sign-in prompt). An emergency account's session
+        // is exempt, as its sign-in was: break-glass access works when the policy shuts everyone out (EmergencyAccess)
+        var refused = user.Emergency && !user.IsApiToken ? null : await network.Refusal(user.Id, client, Context.RequestAborted);
         if (refused is not null || user.IsApiToken && !NetworkPolicy.TokenAllows(tokenNetworks, client))
         {
             var why = refused?.ToString() ?? "outside the token's own networks";

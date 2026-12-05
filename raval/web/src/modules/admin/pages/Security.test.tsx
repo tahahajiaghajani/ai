@@ -1,5 +1,6 @@
 // «امنیت و ورود»: the password policy (banned words, history, minimum age, expiry warning, lower case) and the address
-// allow list are sent as the server reads them; API tokens need a scope, take their networks and are rotated.
+// allow list are sent as the server reads them; API tokens need a scope, take their networks and are rotated; emergency
+// accounts show whether their password is still sealed, and only a system administrator designates, seals and releases them.
 // Run: npx vitest run src/modules/admin/pages/Security.test.tsx
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -208,6 +209,96 @@ describe("API tokens", () => {
     await click(document.querySelector<HTMLElement>(".ant-popconfirm-buttons .ant-btn-primary")!);
     await waitFor(() => secretShown("rv_rotated"), "the new key shown once");
     expect(calls.some((c) => c.method === "POST" && c.path === "/admin/api-tokens/t1/rotate")).toBe(true);
+    await page.unmount();
+  });
+});
+
+/** Confirms the Popconfirm opened last (closed ones stay in the document, hidden). */
+async function confirmLast() {
+  const open = () => [...document.querySelectorAll<HTMLElement>(".ant-popconfirm")].filter((p) => !p.className.includes("hidden")).pop();
+  await waitFor(() => !!open()?.querySelector(".ant-popconfirm-buttons .ant-btn-primary"), "the confirmation");
+  await click(open()!.querySelector<HTMLElement>(".ant-popconfirm-buttons .ant-btn-primary")!);
+}
+
+/** Opens an AntD select and clicks the option whose text holds the given text (an option labelled by an element has no title). */
+async function pickText(select: Element, text: string) {
+  await act(async () => { select.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+  const option = () => [...document.querySelectorAll<HTMLElement>(".ant-select-item-option")].find((o) => o.textContent?.includes(text));
+  await waitFor(() => !!option(), `the option «${text}»`);
+  await click(option()!);
+}
+
+function emergency(canManage: boolean) {
+  return {
+    canManage, sessionMinutes: 60,
+    items: [
+      { id: "e1", username: "glass1", displayName: "اضطراری یک", status: "active", locked: false, mfaEnabled: true, sealedAt: "2026-12-01T08:00:00Z",
+        sealedByName: "مدیر سامانه", usedAt: null, usedSinceSealed: false, openSessions: 0 },
+      { id: "e2", username: "glass2", displayName: "اضطراری دو", status: "active", locked: true, mfaEnabled: false, sealedAt: "2026-11-01T08:00:00Z",
+        sealedByName: "مدیر سامانه", usedAt: "2026-12-04T08:00:00Z", usedSinceSealed: true, openSessions: 1 },
+      { id: "e3", username: "glass3", displayName: "اضطراری سه", status: "active", locked: false, mfaEnabled: false, sealedAt: null,
+        sealedByName: null, usedAt: null, usedSinceSealed: false, openSessions: 0 },
+    ],
+  };
+}
+
+describe("emergency access", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  it("says whether each password is still sealed; a system administrator designates, seals anew (shown once) and releases", async () => {
+    const designated: any[] = [];
+    const calls = fakeApi({
+      "GET /meta": () => meta,
+      "GET /auth/me": () => ({ ...me, user: { ...me.user, isSystemAdmin: true } }),
+      "GET /admin/emergency": () => emergency(true),
+      "GET /directory/search": () => [{ type: "user", id: "u9", name: "نگهبان شب", detail: "night.guard" }],
+      "POST /admin/emergency": (body) => { designated.push(body); return { ok: true, tokensRevoked: 0 }; },
+      "POST /admin/emergency/e2/seal": () => ({ password: "ABCDE-FGHJK-LMNPQ-RSTUV-WXYZ2", sealedAt: "2026-12-05T08:00:00Z" }),
+      "DELETE /admin/emergency/e3": () => ({ ok: true }),
+    });
+    const page = await renderRoutes([{ path: "/admin/security", element: <AuthProvider><SecurityPage /></AuthProvider> }], "/admin/security?tab=emergency");
+    await waitFor(() => page.div.querySelectorAll(".ant-table-tbody tr.ant-table-row").length === 3, "the three accounts");
+    const rows = [...page.div.querySelectorAll<HTMLElement>(".ant-table-tbody tr.ant-table-row")];
+    expect(rows[0].textContent).toContain("مهر و موم");
+    expect(rows[0].textContent).toContain("مدیر سامانه");
+    expect(rows[1].textContent).toContain("پس از مهر و موم به کار رفته");
+    expect(rows[1].textContent).toContain("قفل");
+    expect(rows[2].textContent).toContain("مهر و موم نشده");
+    expect(page.div.textContent).toContain("۶۰ دقیقه");
+
+    await click(button(rows[1], "مهر و موم تازه"));
+    await confirmLast();
+    await waitFor(() => secretShown("ABCDE-FGHJK-LMNPQ-RSTUV-WXYZ2"), "the sealed password shown once");
+
+    await click(button(rows[2], "آزاد کردن"));
+    await confirmLast();
+    await waitFor(() => calls.some((c) => c.method === "DELETE" && c.path === "/admin/emergency/e3"), "the release");
+
+    expect(button(page.div, "تعیین حساب اضطراری").disabled).toBe(true);
+    await pickText(page.div.querySelector(".ant-select")!, "نگهبان شب");
+    await waitFor(() => !button(page.div, "تعیین حساب اضطراری").disabled, "a person picked");
+    await click(button(page.div, "تعیین حساب اضطراری"));
+    await confirmLast();
+    await waitFor(() => designated.length === 1, "the designation");
+    expect(designated[0]).toEqual({ userId: "u9" });
+    await page.unmount();
+  });
+
+  it("is read-only for a security officer who is not a system administrator", async () => {
+    fakeApi({
+      "GET /meta": () => meta,
+      "GET /auth/me": () => me,
+      "GET /admin/emergency": () => emergency(false),
+    });
+    const page = await renderRoutes([{ path: "/admin/security", element: <AuthProvider><SecurityPage /></AuthProvider> }], "/admin/security?tab=emergency");
+    await waitFor(() => page.div.querySelectorAll(".ant-table-tbody tr.ant-table-row").length === 3, "the three accounts");
+    const labels = [...page.div.querySelectorAll("button")].map((b) => b.textContent?.trim());
+    expect(labels).not.toContain("مهر و موم تازه");
+    expect(labels).not.toContain("آزاد کردن");
+    expect(labels).not.toContain("تعیین حساب اضطراری");
     await page.unmount();
   });
 });

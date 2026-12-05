@@ -227,6 +227,7 @@ public sealed class SecuritySettings : IValidatedSettings
         SettingsRules.Range(errors, "sessionIdleMinutes", SessionIdleMinutes, 5, 1440, "پایان نشست پس از بی‌کاری", "دقیقه");
         SettingsRules.Range(errors, "sessionMaxHours", SessionMaxHours, 1, 168, "بیشترین عمر نشست", "ساعت");
         SettingsRules.Range(errors, "maxSessionsPerUser", MaxSessionsPerUser, 1, 50, "نشست هم‌زمان هر نفر");
+        SettingsRules.Range(errors, "emergencySessionMinutes", EmergencySessionMinutes, 5, 240, "عمر نشست حساب اضطراری", "دقیقه");
         SettingsRules.OneOf(errors, "mfaRequired", MfaRequired, "ورود دومرحله‌ای", "none", "admins", "all");
         var bad = IpAllowList.Where(e => !Security.Networks.TryParse(e, out _)).Select(Unreadable).ToArray();
         if (bad.Length > 0) errors["ipAllowList"] = bad;
@@ -272,6 +273,9 @@ public sealed class SecuritySettings : IValidatedSettings
     public int SessionIdleMinutes { get; set; } = 60;
     public int SessionMaxHours { get; set; } = 12;
     public int MaxSessionsPerUser { get; set; } = 5;
+    /// <summary>How long a session of an emergency account lasts (<see cref="Auth.EmergencyAccess"/>), at most
+    /// <see cref="SessionMaxHours"/>: emergency access ends by itself.</summary>
+    public int EmergencySessionMinutes { get; set; } = 60;
     /// <summary>none | admins | all</summary>
     public string MfaRequired { get; set; } = "none";
     /// <summary>An API token made in a session that checked a second factor counts as having passed two-step sign-in for

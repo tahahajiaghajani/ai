@@ -21,6 +21,7 @@ export default function SecurityPage() {
     ...(can("manage_security") ? [
       { key: "policy", label: "سیاست امنیتی", children: <Policy /> },
       { key: "directory", label: "Active Directory", children: <Directory /> },
+      { key: "emergency", label: "دسترسی اضطراری", children: <Emergency /> },
     ] : []),
     ...(canAny(["manage_security", "manage_users"]) ? [{ key: "sessions", label: "نشست‌ها", children: <Sessions /> }] : []),
     ...(canAny(["integrations", "manage_security"]) ? [{ key: "tokens", label: "توکن‌های API", children: <Tokens /> }] : []),
@@ -72,6 +73,7 @@ function Policy() {
           <Col xs={24} md={8}><Form.Item name="sessionIdleMinutes" label="پایان نشست پس از بی‌کاری (دقیقه)"><InputNumber min={5} max={1440} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="sessionMaxHours" label="بیشترین عمر نشست (ساعت)"><InputNumber min={1} max={168} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="maxSessionsPerUser" label="نشست هم‌زمان هر نفر"><InputNumber min={1} max={50} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="emergencySessionMinutes" label="عمر نشست حساب اضطراری (دقیقه)"><InputNumber min={5} max={240} /></Form.Item></Col>
         </Row>
         <Form.Item name="passwordBannedWords" label="واژه‌های ممنوع در گذرواژه (هر سطر یک واژه، مثل نام بانک)"
           extra="گذرواژه‌های رایج، الگوهای صفحه‌کلید و واژه‌های فارسیِ تایپ‌شده با صفحه‌کلید لاتین همیشه پذیرفته نمی‌شوند.">
@@ -84,7 +86,7 @@ function Policy() {
           extra="برای کسانی که ورود دومرحله‌ای برایشان الزامی است؛ توکنی که بدون آن ساخته شده هرگز پذیرفته نمی‌شود.">
           <Checkbox>توکن API ساخته‌شده پس از ورود دومرحله‌ای پذیرفته شود</Checkbox>
         </Form.Item>
-        <Form.Item name="allowLocalLogin" valuePropName="checked" extra="با خاموش کردن، فقط حساب‌های دامنه و مدیران سامانه (برای اضطرار) وارد می‌شوند.">
+        <Form.Item name="allowLocalLogin" valuePropName="checked" extra="با خاموش کردن، فقط حساب‌های دامنه، مدیران سامانه و حساب‌های اضطراری وارد می‌شوند.">
           <Checkbox>ورود با حساب محلی مجاز است</Checkbox>
         </Form.Item>
         <Form.Item name="separationOfDuties" valuePropName="checked" extra="مدیر سامانه ساختار و امنیت را مدیریت می‌کند ولی داده‌های کسب‌وکار را فقط با دسترسی صریح می‌بیند.">
@@ -409,6 +411,82 @@ function DirectoryFields({ groups }: { groups: any[] }) {
       <Form.Item name="ssoEnabled" valuePropName="checked" extra="مرورگرهای عضو دامنه با Kerberos/NTLM بدون گذرواژه وارد می‌شوند.">
         <Checkbox>ورود یکپارچهٔ ویندوز (SSO)</Checkbox>
       </Form.Item>
+    </>
+  );
+}
+
+// ------------------------------------------------------------------------------------------ emergency access
+type EmergencyAccount = {
+  id: string; username: string; displayName: string; status: string; locked: boolean; mfaEnabled: boolean;
+  sealedAt?: string | null; sealedByName?: string | null; usedAt?: string | null; usedSinceSealed: boolean; openSessions: number;
+};
+
+/** Break-glass accounts (EmergencyAccess on the server): system administrators designate, seal and release them; a
+ * sealed password is shown once, to print and seal. */
+function Emergency() {
+  const list = useQuery({
+    queryKey: ["emergency-accounts"],
+    queryFn: () => api.get<{ items: EmergencyAccount[]; canManage: boolean; sessionMinutes: number }>("/admin/emergency"),
+  });
+  const refresh = useRefresh();
+  const [pick, setPick] = useState<Principal | null>(null);
+  const manage = list.data?.canManage === true;
+  const seal = async (a: EmergencyAccount) => {
+    const r = await run(() => api.post<{ password: string }>(`/admin/emergency/${a.id}/seal`));
+    if (r) {
+      showSecret(`گذرواژهٔ حساب اضطراری «${a.username}»`, r.password,
+        "آن را چاپ کنید، در پاکت مهر و موم کنید و در گاوصندوق بگذارید؛ هر گذرواژهٔ دیگری که برای این حساب گذاشته شود مهر و موم را می‌شکند.");
+      await refresh("emergency-accounts");
+    }
+  };
+  return (
+    <>
+      <ErrorAlert error={list.error} />
+      {list.data && (
+        <Typography.Paragraph type="secondary">
+          حساب اضطراری از هر نشانی و حتی با ورود محلی بسته وارد می‌شود؛ هر ورودش به مسئولان امنیت و ممیزان اعلام می‌شود و نشستش {faNum(list.data.sessionMinutes)} دقیقه است.
+        </Typography.Paragraph>
+      )}
+      {manage && (
+        <Space wrap style={{ marginBottom: 12 }}>
+          <PrincipalPicker types={["user"]} value={pick} onChange={(p: Principal | null) => setPick(p)} placeholder="حساب محلی" style={{ width: 280 }} />
+          <Popconfirm title="این حساب از هر نشانی و حتی با ورود محلی بسته وارد شود؟ نشست‌ها و توکن‌های API آن بسته می‌شود." disabled={!pick}
+            onConfirm={() => run(() => api.post("/admin/emergency", { userId: pick?.id }), "حساب اضطراری شد؛ اکنون گذرواژه‌اش را مهر و موم کنید.", () => {
+              setPick(null);
+              return refresh("emergency-accounts");
+            })}>
+            <Button type="primary" disabled={!pick}>تعیین حساب اضطراری</Button>
+          </Popconfirm>
+        </Space>
+      )}
+      <Table size="small" rowKey="id" loading={list.isLoading} dataSource={list.data?.items ?? []} pagination={false}
+        locale={{ emptyText: "حساب اضطراری تعیین نشده است" }}
+        columns={[
+          { title: "حساب", render: (_, a: EmergencyAccount) => <>{a.displayName}<div className="muted ltr" style={{ fontSize: 12 }}>{a.username}</div></> },
+          { title: "گذرواژه", render: (_, a: EmergencyAccount) => !a.sealedAt ? <Tag color="red">مهر و موم نشده</Tag>
+            : a.usedSinceSealed ? <Tag color="orange">پس از مهر و موم به کار رفته</Tag>
+            : <Space size={4}><Tag color="green">مهر و موم</Tag><span className="muted" style={{ fontSize: 12 }}>{a.sealedByName} · <When value={a.sealedAt} time={false} /></span></Space> },
+          { title: "وضعیت", render: (_, a: EmergencyAccount) => (
+            <Space size={4} wrap>
+              {a.status !== "active" && <Tag color="red">غیرفعال</Tag>}
+              {a.locked && <Tag color="volcano">قفل</Tag>}
+              {a.mfaEnabled && <Tag color="blue">ورود دومرحله‌ای</Tag>}
+              {a.openSessions > 0 && <Tag color="gold">{faNum(a.openSessions)} نشست باز</Tag>}
+            </Space>
+          ) },
+          { title: "آخرین ورود اضطراری", render: (_, a: EmergencyAccount) => <When value={a.usedAt} /> },
+          ...(manage ? [{ title: "", width: 210, render: (_: unknown, a: EmergencyAccount) => (
+            <Space size={4}>
+              <Popconfirm title="گذرواژهٔ تازه ساخته شود؟ گذرواژهٔ فعلی و نشست‌های این حساب بی‌درنگ از کار می‌افتند." onConfirm={() => seal(a)}>
+                <Button size="small" type={a.sealedAt && !a.usedSinceSealed ? "default" : "primary"}>مهر و موم تازه</Button>
+              </Popconfirm>
+              <Popconfirm title="این حساب دیگر اضطراری نباشد؟ نشست‌هایش بسته می‌شود و سیاست شبکه دربارهٔ آن هم اعمال می‌شود."
+                onConfirm={() => run(() => api.del(`/admin/emergency/${a.id}`), "حساب از حساب‌های اضطراری برداشته شد.", () => refresh("emergency-accounts"))}>
+                <Button size="small" danger>آزاد کردن</Button>
+              </Popconfirm>
+            </Space>
+          ) }] : []),
+        ]} />
     </>
   );
 }

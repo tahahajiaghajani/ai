@@ -29,6 +29,7 @@ public sealed class AuthModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<NetworkPolicy>();
+        services.AddSingleton<BreakGlassAnnouncer>();
         services.AddSingleton<SessionListener>();
         services.AddHostedService(sp => sp.GetRequiredService<SessionListener>());
         services.AddScoped<ISettingsSaveGuard, SecuritySettingsGuard>();
@@ -71,6 +72,7 @@ public sealed class AuthModule : IModule
         if (api.ServiceProvider.GetRequiredService<RavalOptions>().Security.WindowsAuth)
             g.MapGet("/sso", Sso).RequireAuthorization(p => p.AddAuthenticationSchemes(NegotiateDefaults.AuthenticationScheme).RequireAuthenticatedUser());
 
+        EmergencyAccess.Map(api);
         api.MapGet("/meta", Meta).AllowAnonymous();
         api.MapGet("/health", () => Results.Ok(new { ok = true, version = AppInfo.Version })).AllowAnonymous();
         api.MapPost("/setup/first-admin", FirstAdmin).AllowAnonymous().RequireRateLimiting("login");
@@ -100,22 +102,29 @@ public sealed class AuthModule : IModule
             await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
             return new ApiException(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
         }
-        if (!NetworkPolicy.ListAllows(s, client)) throw await NetworkRefused(null, new NetworkRefusal(null));
+        var u = username.Length == 0 ? null : await db.One<LoginRow>($"{LoginRow.Select} where username = @username and deleted_at is null", new { username }, ct);
+        // an emergency account signs in wherever the policy shuts everyone else out (EmergencyAccess): every sign-in of it
+        // is alerted, and its session is short
+        var emergency = u is { Emergency: true, Source: "local" };
+        if (!emergency && !NetworkPolicy.ListAllows(s, client)) throw await NetworkRefused(null, new NetworkRefusal(null));
         if (username.Length == 0 || string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("نام کاربری و گذرواژه را وارد کنید.");
 
-        var u = await db.One<LoginRow>("""
-            select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin, failed_logins
-            from iam.users where username = @username and deleted_at is null
-            """, new { username }, ct);
         var network = sp.GetRequiredService<NetworkPolicy>();
-        if (u is not null && await network.Refusal(s, u.Id, client, ct) is { } refused) throw await NetworkRefused(u.Id, refused);
+        if (u is not null && !emergency && await network.Refusal(s, u.Id, client, ct) is { } refused) throw await NetworkRefused(u.Id, refused);
 
         // the generic answer hides which part was wrong; once the password was accepted (the first step said so by asking
         // for the code) a wrong code is called one, so people do not retype a right password
         async Task<IResult> Fail(string reason, Guid? uid, string message = "نام کاربری یا گذرواژه درست نیست.")
         {
             if (uid is { } id && await CountFailure(db, s, id, ct))
+            {
                 await audit.Write(who, "auth.locked", "user", id.ToString(), new { username, ip }, ct: ct);
+                // the break-glass account locked: someone is guessing it, and it is shut until the lock ends
+                if (emergency)
+                    await EmergencyAccess.Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» قفل شد",
+                        $"پس از {PersianText.ToPersianDigits(s.LockoutThreshold.ToString())} تلاش ناموفق (آخرین از نشانی {ip ?? "کنسول سرور"}) حساب اضطراری «{username}» " +
+                        $"برای {PersianText.ToPersianDigits(s.LockoutMinutes.ToString())} دقیقه قفل شد. اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند."), ct);
+            }
             await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason, ip }, ct: ct);
             await Task.Delay(Random.Shared.Next(200, 600), ct);
             throw ApiException.Unauthorized(message);
@@ -127,7 +136,7 @@ public sealed class AuthModule : IModule
         Guid? userId = null;
         if (u is { Source: "local" })
         {
-            if (!s.AllowLocalLogin && !u.IsSystemAdmin) return await Fail("local_disabled", u.Id);
+            if (!s.AllowLocalLogin && !u.IsSystemAdmin && !emergency) return await Fail("local_disabled", u.Id);
             if (!await PasswordHasher.VerifyAsync(req.Password, u.PasswordHash, ct)) return await Fail("bad_password", u.Id);
             userId = u.Id;
         }
@@ -135,7 +144,7 @@ public sealed class AuthModule : IModule
         {
             userId = await dir.Authenticate(username, req.Password, ct);
             if (userId is null) return await Fail("directory_rejected", u?.Id);
-            u = await db.One<LoginRow>("select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin, failed_logins from iam.users where id = @userId", new { userId }, ct);
+            u = await db.One<LoginRow>($"{LoginRow.Select} where id = @userId", new { userId }, ct);
             if (u is null || u.Status != "active") return await Fail("disabled", userId);
             // an account the directory just made, or whose groups and department it just brought: the rules that name it now
             if (await network.Refusal(s, u.Id, client, ct) is { } now) throw await NetworkRefused(u.Id, now);
@@ -154,8 +163,9 @@ public sealed class AuthModule : IModule
             mfaPassed = true;
         }
         // the policy's password age (local accounts; Active Directory keeps its own): an older password must be changed
-        // before anything else, as after an administrator's reset (coalesce: accounts that never recorded the change)
-        if (s.PasswordMaxAgeDays > 0 && u.Source == "local" && await db.Exec("""
+        // before anything else, as after an administrator's reset (coalesce: accounts that never recorded the change). A
+        // sealed emergency password is never typed until the day it is needed: it does not age
+        if (s.PasswordMaxAgeDays > 0 && u.Source == "local" && !emergency && await db.Exec("""
                 update iam.users set must_change_password = true
                 where id = @id and not must_change_password and coalesce(password_changed_at, created_at) < now() - make_interval(days => @days)
                 """, new { id = u.Id, days = s.PasswordMaxAgeDays }, ct) == 1)
@@ -163,8 +173,10 @@ public sealed class AuthModule : IModule
                 "auth.password_expired", "user", u.Id.ToString(), new { maxAgeDays = s.PasswordMaxAgeDays }, ct: ct);
         var token = await sessions.Create(userId!.Value, mfaPassed, ip, http.Request.Headers.UserAgent.ToString(), ct, mfaVerified: u.MfaEnabled);
         http.Response.Cookies.Append(AppInfo.SessionCookie, token, CookieFor(http));
-        await audit.Write(new UserContext { Ip = ip, User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "") },
-            "auth.login", "user", u.Id.ToString(), new { method = u.Source }, ct: ct);
+        var signedIn = new UserContext { Ip = ip, Client = client, UserAgent = http.Request.Headers.UserAgent.ToString(),
+            User = new SessionUser(u.Id, u.Username, u.Username, null, u.IsSystemAdmin, true, false, "", Emergency: emergency) };
+        await audit.Write(signedIn, "auth.login", "user", u.Id.ToString(), new { method = u.Source }, ct: ct);
+        if (emergency) await EmergencyAccess.SignedIn(sp, signedIn, ct);
         return Results.Ok(new { status = mfaPassed ? "ok" : "mfa_setup_required" });
     }
 
@@ -207,7 +219,7 @@ public sealed class AuthModule : IModule
         if (security.PasswordMaxAgeDays > 0 && security.PasswordExpiryWarningDays > 0
             && await db.Scalar<DateTime?>("""
                 select coalesce(password_changed_at, created_at) from iam.users
-                where id = @id and source = 'local' and not is_service and password_hash is not null
+                where id = @id and source = 'local' and not is_service and not emergency and password_hash is not null
                 """, new { id = u.Id }, ct) is { } setAt
             && PasswordPolicy.ExpiresAt(security, setAt) is { } expires && expires <= DateTime.UtcNow.AddDays(security.PasswordExpiryWarningDays))
             passwordExpiresAt = expires;
@@ -477,6 +489,12 @@ public sealed class AuthModule : IModule
 
     private sealed class LoginRow
     {
+        public const string Select = """
+            select id, username::text as username, password_hash, source, status, locked_until, mfa_enabled, mfa_secret, is_system_admin,
+                   failed_logins, emergency
+            from iam.users
+            """;
+
         public Guid Id { get; set; }
         public string Username { get; set; } = "";
         public string? PasswordHash { get; set; }
@@ -487,5 +505,6 @@ public sealed class AuthModule : IModule
         public string? MfaSecret { get; set; }
         public bool IsSystemAdmin { get; set; }
         public int FailedLogins { get; set; }
+        public bool Emergency { get; set; }
     }
 }

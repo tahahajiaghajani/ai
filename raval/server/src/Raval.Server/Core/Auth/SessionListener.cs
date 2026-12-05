@@ -11,9 +11,11 @@ namespace Raval.Core.Auth;
 /// the database announces them on <see cref="Channel"/> at their commit (migrations 0504 and 0030) and the caches forget
 /// what they hold of them. While nothing listens (start, a lost connection) announcements are lost, so each time it
 /// listens (again) both caches forget everything. Changes this process makes itself are forgotten at once by the code
-/// that makes them; hearing them again costs a spare reload.
+/// that makes them; hearing them again costs a spare reload. What the command line's emergency verbs did is announced to
+/// people (<see cref="BreakGlassAnnouncer"/>) each time it listens and when a command says so.
 /// </summary>
-public sealed class SessionListener(Db db, SessionStore sessions, SettingsService settings, ILogger<SessionListener> log) : BackgroundService
+public sealed class SessionListener(Db db, SessionStore sessions, SettingsService settings, BreakGlassAnnouncer breakGlass, ILogger<SessionListener> log)
+    : BackgroundService
 {
     public const string Channel = "raval_sessions";
     /// <summary>The listener's connection, as pg_stat_activity names it.</summary>
@@ -47,6 +49,8 @@ public sealed class SessionListener(Db db, SessionStore sessions, SettingsServic
                 // what changed while nothing listened is unknown
                 sessions.ForgetAll();
                 settings.Invalidate();
+                // and what the command line did meanwhile (the server stopped, or this connection lost) is told now
+                _ = breakGlass.Announce(stop);
                 _listening.TrySetResult();
                 Listened?.Invoke();
                 while (!stop.IsCancellationRequested) await c.WaitAsync(TimeSpan.FromSeconds(30), stop);
@@ -65,6 +69,7 @@ public sealed class SessionListener(Db db, SessionStore sessions, SettingsServic
         if (payload.StartsWith("s:", StringComparison.Ordinal)) sessions.ForgetSession(payload[2..]);
         else if (payload.StartsWith("u:", StringComparison.Ordinal) && Guid.TryParse(payload.AsSpan(2), out var userId)) sessions.Forget(userId);
         else if (payload.StartsWith("c:", StringComparison.Ordinal)) settings.Invalidate();
+        else if (payload == BreakGlassAnnouncer.Payload) _ = breakGlass.Announce();
         Heard?.Invoke(payload);
     }
 

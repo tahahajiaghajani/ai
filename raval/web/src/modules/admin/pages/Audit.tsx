@@ -24,6 +24,8 @@ const ACTIONS: Record<string, string> = {
   "api_token.created": "ساخت توکن API", "api_token.revoked": "ابطال توکن API", "settings.changed": "تغییر تنظیمات", "backup.completed": "پشتیبان‌گیری",
   "backup.failed": "خطای پشتیبان‌گیری", "audit.verified": "بررسی زنجیره", "audit.exported": "خروجی رویدادنگار", "audit.pruned": "بایگانی رویدادنگار",
   "sod.warning": "هشدار تفکیک وظایف", "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
+  "auth.emergency_login": "ورود با حساب اضطراری", "user.emergency_designated": "تعیین حساب اضطراری", "user.emergency_sealed": "مهر و موم حساب اضطراری",
+  "user.emergency_released": "آزاد کردن حساب اضطراری", "auth.password_reset_cli": "بازنشانی گذرواژه از خط فرمان", "settings.reset_cli": "بازگرداندن سیاست امنیتی از خط فرمان",
 };
 
 export default function AuditPage() {

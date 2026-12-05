@@ -229,6 +229,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   base DN, user/group filters, attribute map, default unit), test connection, `IDirectoryAuthenticator`
   implementation (bind as the user, create/refresh the user row, map groups), scheduled sync (users, groups,
   memberships, manager, department → org unit mapping), Windows SSO resolution (`DOMAIN\user`).
+- **Emergency access (break-glass, `Core/Auth/EmergencyAccess.cs`):** local accounts a system administrator designates,
+  seals (a server-made password shown once) and releases (`/api/admin/emergency`, tab «دسترسی اضطراری»); they sign in
+  past the network policy and closed local sign-in, for short sessions without API tokens, and every sign-in is
+  audited and alerted (`ISecurityAlerts`, implemented here by `SecurityAlerts`). `raval reset-admin` and
+  `raval reset-security` are announced the same way (`BreakGlassAnnouncer`).
 - Notifications delivery: the `notify.deliver` job (email via MailKit from `NotificationSettings`, SMS via the
   HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +

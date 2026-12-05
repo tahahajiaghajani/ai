@@ -42,6 +42,7 @@ public sealed class NotificationsModule : IModule
         ["security.mfa_reset"] = "بازنشانی ورود دومرحله‌ای من",
         ["security.password_expiry"] = "پایان نزدیک عمر گذرواژهٔ من",
         ["security.api_token_expiry"] = "پایان نزدیک عمر توکن API",
+        ["security.emergency_access"] = "دسترسی اضطراری و فرمان‌های اضطراری سرور",
         ["audit.chain_broken"] = "هشدار زنجیرهٔ رویدادنگار",
         ["backup.failed"] = "خطای پشتیبان‌گیری",
         ["system.test"] = "اعلان آزمایشی",

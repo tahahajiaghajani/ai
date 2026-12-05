@@ -23,6 +23,7 @@ public sealed class IdentityModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<PrincipalDirectory>();
+        services.AddSingleton<ISecurityAlerts, SecurityAlerts>();
         services.AddSingleton<SodService>();
         services.AddScoped<UserService>();
         services.AddScoped<UserImportService>();

@@ -28,13 +28,14 @@ public sealed class PasswordExpiryJob(Db db, SettingsService settings, Notifier 
         var told = 0;
         await db.Tx(async (c, tx) =>
         {
-            // local accounts that sign in with a password (not service accounts, not ones already owing a new password),
+            // local accounts that sign in with a password (not service accounts, not emergency accounts — a sealed password
+            // does not age —, not ones already owing a new password),
             // not yet told about this password (a notice older than the password was about an earlier one)
             var due = (await c.QueryAsync<(Guid Id, DateTime ExpiresAt)>(tx.Cmd("""
                 with due as (
                   select id, coalesce(password_changed_at, created_at) + make_interval(days => @maxAge) as expires_at
                   from iam.users
-                  where source = 'local' and status = 'active' and deleted_at is null and not is_service and password_hash is not null
+                  where source = 'local' and status = 'active' and deleted_at is null and not is_service and not emergency and password_hash is not null
                     and not must_change_password
                     and (password_expiry_noticed_at is null or password_expiry_noticed_at < coalesce(password_changed_at, created_at)))
                 update iam.users u set password_expiry_noticed_at = now()

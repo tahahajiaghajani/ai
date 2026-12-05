@@ -6,6 +6,8 @@ namespace Raval.Core.Auth;
 /// demands none of its owner, or the token carries one (<see cref="SessionStore.ValidateApiToken"/>).</param>
 /// <param name="MfaVerified">A second factor was checked in this very session (a code at sign-in, verification or
 /// enrolment): what an API token made in it may carry. Never true for an API token.</param>
+/// <param name="Emergency">A session of an emergency account (<see cref="EmergencyAccess"/>): short, alerted, and exempt
+/// from the network policy. Never true for an API token.</param>
 public sealed record SessionUser(
     Guid Id,
     string Username,
@@ -15,7 +17,8 @@ public sealed record SessionUser(
     bool MfaPassed,
     bool MustChangePassword,
     string SessionId,
-    bool MfaVerified = false)
+    bool MfaVerified = false,
+    bool Emergency = false)
 {
     /// <summary>The request was authenticated by an API token ("Authorization: Bearer rv_…"), not a session.</summary>
     public bool IsApiToken => SessionId.StartsWith("api:", StringComparison.Ordinal);

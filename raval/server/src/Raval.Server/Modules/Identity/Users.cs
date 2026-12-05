@@ -290,6 +290,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         public string Status { get; set; } = "active";
         public bool IsService { get; set; }
         public bool IsSystemAdmin { get; set; }
+        public bool Emergency { get; set; }
         public JsonObject? Attributes { get; set; }
     }
 
@@ -307,7 +308,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
 
     private Task<CurrentRow?> Current(Guid id, CancellationToken ct) => db.One<CurrentRow>("""
         select id, username::text as username, display_name, email::text as email, mobile, national_code, employee_no, title, org_unit_id, manager_id,
-               source, status, is_service, is_system_admin, attributes
+               source, status, is_service, is_system_admin, emergency, attributes
         from iam.users where id = @id and deleted_at is null
         """, new { id }, ct);
 
@@ -422,6 +423,10 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         await access.DemandContains(who, id, ct);
         if (cur.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های Active Directory در دامنه بازنشانی می‌شود.");
         if (cur.IsService) throw ApiException.BadRequest("حساب سرویس گذرواژه ندارد؛ برای آن توکن API بسازید.");
+        // whoever set it would hold access the network policy does not reach (EmergencyAccess): only a system
+        // administrator's seal sets it
+        if (cur.Emergency)
+            throw ApiException.BadRequest("گذرواژهٔ حساب اضطراری فقط با «مهر و موم تازه» در صفحهٔ امنیت، بخش دسترسی اضطراری، عوض می‌شود.", "emergency_account");
         var s = await settings.Get<SecuritySettings>(ct);
         string? temporary = null;
         var password = input.Password;
