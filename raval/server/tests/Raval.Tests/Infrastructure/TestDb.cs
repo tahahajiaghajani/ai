@@ -56,6 +56,17 @@ public sealed class TestDb : IAsyncLifetime
     /// <summary>Why a test that needs PostgreSQL is skipped, or null when it runs (the server answers, or it is required).</summary>
     public static string? SkipReason => !Required && Unreachable is { } why ? "PostgreSQL not reachable (set RAVAL_TEST_PG): " + why : null;
 
+    /// <summary>
+    /// The folder of the PostgreSQL programs (pg_dump, pg_restore) of the test server's version: RAVAL_TEST_PG_BIN (the
+    /// Windows CI job sets it to the bundled PostgreSQL's bin), else Debian's folder of a local PostgreSQL 16, else null
+    /// (the programs on the PATH).
+    /// </summary>
+    public static string? PgBin =>
+        PgBinGiven ?? (Directory.Exists("/usr/lib/postgresql/16/bin") ? "/usr/lib/postgresql/16/bin" : null);
+
+    /// <summary>RAVAL_TEST_PG_BIN when it is set: these programs fit the test server, so tests that need them never skip.</summary>
+    public static string? PgBinGiven => Environment.GetEnvironmentVariable("RAVAL_TEST_PG_BIN") is { Length: > 0 } bin ? bin : null;
+
     /// <summary>Host, port and user of <see cref="ServerConnection"/> (no password), for messages.</summary>
     public static string Target
     {

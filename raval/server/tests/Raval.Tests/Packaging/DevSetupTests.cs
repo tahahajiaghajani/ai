@@ -69,11 +69,15 @@ public class DevSetupTests
             // status: the database answers, the server is not running here
             Assert.Equal(1, await Cli.Run("status", ["--data-dir", dataDir, "--json"]));
 
-            if (await PgDumpFitsServer())
+            // the programs of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job), else those on the PATH
+            string[] pgBin = TestDb.PgBin is { } bin ? ["--pg-bin", bin] : [];
+            var fits = await PgDumpFitsServer();
+            Assert.True(fits || TestDb.PgBinGiven is null, $"pg_dump of RAVAL_TEST_PG_BIN ({TestDb.PgBinGiven}) does not answer or is older than the test server");
+            if (fits)
             {
                 Directory.CreateDirectory(Path.Combine(dataDir, "blobs", "ab"));
                 File.WriteAllText(Path.Combine(dataDir, "blobs", "ab", "abc"), "attachment");
-                Assert.Equal(0, await Cli.Run("backup", ["--data-dir", dataDir]));
+                Assert.Equal(0, await Cli.Run("backup", ["--data-dir", dataDir, .. pgBin]));
                 var backup = Directory.GetDirectories(Path.Combine(dataDir, "backups"), "raval-backup-*").Single();
                 Assert.True(File.Exists(Path.Combine(backup, "raval.dump")));
                 Assert.True(File.Exists(Path.Combine(backup, "blobs", "ab", "abc")));
@@ -82,7 +86,7 @@ public class DevSetupTests
                 await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('after_backup', '{}'::jsonb)");
                 File.Delete(Path.Combine(dataDir, "blobs", "ab", "abc"));
-                Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--data-dir", dataDir]));
+                Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--data-dir", dataDir, .. pgBin]));
                 NpgsqlConnection.ClearAllPools();
                 await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
                 {
@@ -108,7 +112,8 @@ public class DevSetupTests
     {
         try
         {
-            var psi = new ProcessStartInfo("pg_dump", "--version") { RedirectStandardOutput = true, UseShellExecute = false };
+            var pgDump = TestDb.PgBin is { } bin ? PgServer.Exe(bin, "pg_dump") : "pg_dump";
+            var psi = new ProcessStartInfo(pgDump, "--version") { RedirectStandardOutput = true, UseShellExecute = false };
             using var p = Process.Start(psi)!;
             var output = await p.StandardOutput.ReadToEndAsync();
             await p.WaitForExitAsync();
