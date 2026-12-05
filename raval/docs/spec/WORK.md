@@ -157,7 +157,8 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     (blocked extensions in any case/with or without the dot, of the name as Windows saves it — trailing dots and spaces
     dropped, so «setup.exe.» is an .exe; `SafeName` stores names so —, the size limit, an infected scan) — all or none; at most
     20 files per request or comment and 500 live files per record (its comments' included); a file already attached
-    stays once.
+    stays once — attaching it to the record again changes nothing, and a new comment carrying it (a resent one, say)
+    is refused (422 `attachments`, naming it), never stored without it.
   - *Reading:* `GET …/attachments` lists the record's files and those of the comments the person reads (none of a
     deleted comment, an internal comment's only through the record's permissions); `FormBlobAccess` serves a file on
     the same terms, and a removed file is no longer served (its row stays: `removed_at`, `removed_by`).

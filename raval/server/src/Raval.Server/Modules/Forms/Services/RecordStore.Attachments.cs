@@ -119,8 +119,10 @@ public sealed partial class RecordStore
     /// <summary>
     /// The rows of files attached to the record or to one of its comments, after locking the record (attaching to one
     /// record runs one at a time, so <see cref="MaxRecordAttachments"/> holds; a record deleted meanwhile is not found). A
-    /// file already attached to the record is left out. Returns the record's version (its history row's; attaching does
-    /// not change the record) and the files attached.
+    /// file already attached to the record (to it or to one of its comments) is left out of the record's files; a comment
+    /// carrying one is refused (422 naming it, the comment rolled back with the transaction), since it would stand without
+    /// a file its writer sent — a comment of files alone with neither text nor file, or a resent comment stored twice.
+    /// Returns the record's version (its history row's; attaching does not change the record) and the files attached.
     /// </summary>
     private static async Task<(int Version, List<BlobInfo> Added)> AddAttachments(NpgsqlTransaction tx, Guid recordId, Guid? commentId,
         IReadOnlyList<BlobInfo> files, Guid me, CancellationToken ct)
@@ -140,6 +142,13 @@ public sealed partial class RecordStore
             on conflict do nothing
             returning blob_id
             """, new { recordId, commentId, me, ids = files.Select(_ => Guid.CreateVersion7()).ToArray(), blobs = files.Select(f => f.Id).ToArray() }, ct))).ToHashSet();
+        if (commentId is not null && inserted.Count < files.Count)
+        {
+            var already = files.Where(f => !inserted.Contains(f.Id)).Select(f => $"«{f.FileName}»").ToList();
+            throw Invalid("attachments", already.Count == 1
+                ? $"{already[0]} پیش‌تر به این رکورد پیوست شده است؛ آن را از نظر بردارید."
+                : $"{string.Join("، ", already)} پیش‌تر به این رکورد پیوست شده‌اند؛ آن‌ها را از نظر بردارید.");
+        }
         return (version, files.Where(f => inserted.Contains(f.Id)).ToList());
     }
 

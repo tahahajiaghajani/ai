@@ -393,6 +393,44 @@ public class AttachmentTests(TestApp app) : IClassFixture<TestApp>
         Assert.True(dry["wouldRun"]!.GetValue<bool>());
     }
 
+    [DbFact]
+    public async Task AFileAlreadyAttachedIsNotCarriedByAComment()
+    {
+        var s = await Init();
+        var rid = await Request(s, "وام پیوست تکراری");
+        var letter = await Upload(s.Clerk, "letter.pdf");
+        Assert.Equal(200, await Attach(s.Clerk, s, rid, letter).Status());
+        async Task<string> Refused(object comment)
+        {
+            var r = await s.Clerk.PostAsJsonAsync(Url(s, rid, "/comments"), comment);
+            Assert.Equal(422, (int)r.StatusCode);
+            return (await FormsKit.ErrorBody(r))["errors"]!["attachments"]![0]!.GetValue<string>();
+        }
+
+        // a file is attached to a record once: a comment of it alone would be stored with no text and no file, one with a
+        // text without it — both refused, with nothing written
+        Assert.Equal("«letter.pdf» پیش‌تر به این رکورد پیوست شده است؛ آن را از نظر بردارید.", await Refused(new { body = "", attachments = new[] { letter } }));
+        var memo = await Upload(s.Clerk, "memo.pdf");
+        Assert.Equal("«letter.pdf» پیش‌تر به این رکورد پیوست شده است؛ آن را از نظر بردارید.",
+            await Refused(new { body = "نامه و یادداشت", attachments = new[] { memo, letter } }));
+        Assert.Empty((await s.Clerk.GetJson(Url(s, rid, "/comments"))).AsArray());
+        Assert.Equal(["letter.pdf"], Names(await Attachments(s.Clerk, s, rid)));
+
+        // a comment sent again (its answer lost on the way): the second is refused, not stored without its files
+        var shot = await Upload(s.Clerk, "image.png", "png", "image/png");
+        Assert.Equal(200, await s.Clerk.PostAsJsonAsync(Url(s, rid, "/comments"), new { body = "", attachments = new[] { shot, memo } }).Status());
+        Assert.Equal("«image.png»، «memo.pdf» پیش‌تر به این رکورد پیوست شده‌اند؛ آن‌ها را از نظر بردارید.",
+            await Refused(new { body = "", attachments = new[] { shot, memo } }));
+        var comment = Assert.Single((await s.Clerk.GetJson(Url(s, rid, "/comments"))).AsArray())!;
+        Assert.Equal(2, comment["attachments"]!.AsArray().Count);
+
+        // once removed from the record, the file may go with a comment
+        var aid = Named(await Attachments(s.Clerk, s, rid), "letter.pdf")["id"]!.GetValue<string>();
+        Assert.Equal(200, await s.Clerk.DeleteAsync(Url(s, rid, $"/attachments/{aid}")).Status());
+        Assert.Equal(200, await s.Clerk.PostAsJsonAsync(Url(s, rid, "/comments"), new { body = "نامه دوباره", attachments = new[] { letter } }).Status());
+        Assert.Equal(["image.png", "letter.pdf", "memo.pdf"], Names(await Attachments(s.Clerk, s, rid)).Order(StringComparer.Ordinal).ToArray());
+    }
+
     // ------------------------------------------------------------------ hidden records
 
     [DbFact]
