@@ -139,7 +139,7 @@ if ($p.ExitCode -ne 0) { Show-PgLog; Fail "pg_ctl start exited with code $($p.Ex
 $env:PGPASSWORD = $password
 try {
     $psql = @('-h', '127.0.0.1', '-p', "$Port", '-U', $user, '-d', 'postgres', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c')
-    $about = Invoke-Native -File (Join-Path $bin 'psql.exe') -Arguments ($psql + @("select version() || ' | lc_ctype ' || current_setting('lc_ctype') || ' | provider ' || datlocprovider from pg_database where datname = 'template1'")) -Quiet
+    $about = Invoke-Native -File (Join-Path $bin 'psql.exe') -Arguments ($psql + @("select version() || ' | collate ' || datcollate::text || ' | ctype ' || datctype::text || ' | provider ' || datlocprovider::text from pg_database where datname = 'template1'")) -Quiet
     Write-Log "server: $($about -join ' ')"
     # the extensions the migrations create, in a transaction that is rolled back (the cluster stays as initdb left it)
     Invoke-Native -File (Join-Path $bin 'psql.exe') -Arguments ($psql + @("begin; create extension vector; create extension pg_trgm; create extension citext; create extension pgcrypto; select '[1,2,3]'::vector <-> '[1,2,5]'::vector; rollback;")) -Quiet | Out-Null
