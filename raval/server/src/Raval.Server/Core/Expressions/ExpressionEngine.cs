@@ -132,14 +132,20 @@ public sealed class ExpressionEngine
 
     private static Engine NewEngine(Limits l)
     {
-        var engine = new Engine(o => o
-            .Strict()
-            .TimeoutInterval(l.Timeout)
-            .MaxStatements(l.MaxStatements)
-            .LimitMemory(l.MemoryBytes)
-            .LimitRecursion(64)
-            .Culture(CultureInfo.InvariantCulture)
-            .LocalTimeZone(Jalali.Tehran));
+        var engine = new Engine(o =>
+        {
+            o.Strict()
+                .TimeoutInterval(l.Timeout)
+                .MaxStatements(l.MaxStatements)
+                .LimitMemory(l.MemoryBytes)
+                .LimitRecursion(64)
+                .Culture(CultureInfo.InvariantCulture)
+                .LocalTimeZone(Jalali.Tehran); // Date objects: Tehran's clock, the embedded table
+            o.Temporal.TimeZoneProvider = TehranTimeZones.Instance; // Temporal: the same clock, its default zone too
+            // Jint's Intl takes no zone provider: Intl.DateTimeFormat (and toLocaleString with a timeZone) reads the host's
+            // zones, and its "persian" calendar, like Temporal's, is .NET's PersianCalendar — the helpers (today, jalali …) are
+            // the clock and the calendar of the server, SQL and the browser.
+        });
         Helpers(engine);
         return engine;
     }

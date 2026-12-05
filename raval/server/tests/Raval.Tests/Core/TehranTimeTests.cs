@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json.Nodes;
 using Dapper;
 using Jint;
+using Raval.Core.Expressions;
 using Raval.Core.Persian;
 using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
@@ -135,7 +137,7 @@ public class TehranTimeTests
     [Fact]
     public void TheEmbeddedTableIsTheCases()
     {
-        Assert.Equal(TehranCases.InitialOffset, TehranClock.InitialOffset);
+        Assert.Equal(TehranClock.InitialOffset, TehranCases.InitialOffset);
         Assert.Equal(TehranCases.Transitions, TehranClock.Transitions);
         Assert.All(TehranClock.Transitions, t => Assert.Equal(DateTimeKind.Utc, t.At.Kind));
         Assert.Equal(TehranClock.CurrentOffset, TehranClock.Transitions[^1].Offset);
@@ -189,6 +191,58 @@ public class TehranTimeTests
         // and the expression engine is wired to it
         var hours = new Raval.Core.Expressions.ExpressionEngine().Evaluate("new Date(Date.UTC(2023, 6, 1)).getHours()", new Dictionary<string, JsonNode?>());
         Assert.Equal("3", hours!.ToJsonString());
+    }
+
+    /// <summary>Jint's Temporal (expressions and scripts) reads the same clock through <see cref="TehranTimeZones"/>: Asia/Tehran
+    /// (and Iran), and the default zone, give the table's offsets and transitions, the cases' instants their Tehran time, and
+    /// the cases' wall-clock times their instants — Temporal's "later" disambiguation is the clock's rule (a skipped time with
+    /// the offset before the change, a repeated one as the later instant).</summary>
+    [Fact]
+    public void TemporalReadsTheTable()
+    {
+        var zones = TehranTimeZones.Instance;
+        static BigInteger Ns(DateTime utc) => new BigInteger(utc.Ticks - DateTime.UnixEpoch.Ticks) * 100;
+        const long minute = 60_000_000_000;
+        var wrong = TehranCases.Grid(3).Where(u => zones.GetOffsetNanosecondsFor("Asia/Tehran", Ns(u)) != TehranCases.OffsetAt(u) * minute)
+            .Select(u => $"{u:O}: {zones.GetOffsetNanosecondsFor("Asia/Tehran", Ns(u)) / minute}, the table {TehranCases.OffsetAt(u)}").ToList();
+        var transitions = TehranCases.Transitions;
+        for (var i = 0; i < transitions.Count; i++)
+        {
+            var at = Ns(transitions[i].At);
+            BigInteger? next = i + 1 < transitions.Count ? Ns(transitions[i + 1].At) : null, previous = i > 0 ? Ns(transitions[i - 1].At) : null;
+            if (zones.GetNextTransition("Asia/Tehran", at - 1) != at || zones.GetNextTransition("Asia/Tehran", at) != next
+                || zones.GetPreviousTransition("Asia/Tehran", at + 1) != at || zones.GetPreviousTransition("Asia/Tehran", at) != previous)
+                wrong.Add($"the transition at {transitions[i].At:O}");
+        }
+        foreach (var (tehran, at, kind) in TehranCases.Walls)
+        {
+            var possible = zones.GetPossibleInstantsFor("Iran", tehran.Year, tehran.Month, tehran.Day, tehran.Hour, tehran.Minute, tehran.Second, 0, 0, 0);
+            if (possible.Length != kind switch { "skipped" => 0, "repeated" => 2, _ => 1 } || kind != "skipped" && possible[^1] != Ns(at))
+                wrong.Add($"{tehran:yyyy-MM-ddTHH:mm:ss} ({kind}): [{string.Join(", ", possible)}], the cases {Ns(at)}");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count}:\n" + string.Join("\n", wrong.Take(20)));
+        Assert.Equal("Asia/Tehran", zones.GetDefaultTimeZone());
+        Assert.Equal("Asia/Tehran", zones.GetPrimaryTimeZoneIdentifier("iran"));
+        Assert.Equal("Iran", zones.CanonicalizeTimeZone("IRAN"));
+
+        var engine = new ExpressionEngine();
+        var vars = new Dictionary<string, JsonNode?>
+        {
+            ["walls"] = new JsonArray(TehranCases.Walls.Select(w => (JsonNode?)w.Tehran.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture)).ToArray()),
+            ["instants"] = new JsonArray(TehranCases.Instants.Select(x => (JsonNode?)new DateTimeOffset(x.At).ToUnixTimeMilliseconds()).ToArray()),
+        };
+        var instants = engine.Evaluate("walls.map(w => Temporal.PlainDateTime.from(w).toZonedDateTime('Asia/Tehran', { disambiguation: 'later' }).epochMilliseconds)",
+            vars, ExpressionEngine.Limits.Script)!.AsArray();
+        var times = engine.Evaluate("instants.map(ms => Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(Temporal.Now.timeZoneId()).toPlainDateTime().toString())",
+            vars, ExpressionEngine.Limits.Script)!.AsArray();
+        wrong = TehranCases.Walls.Select((w, i) => (w, ms: (long)instants[i]!.GetValue<double>()))
+            .Where(x => x.ms != new DateTimeOffset(x.w.At).ToUnixTimeMilliseconds())
+            .Select(x => $"{x.w.Tehran:yyyy-MM-ddTHH:mm:ss} ({x.w.Kind}): {DateTimeOffset.FromUnixTimeMilliseconds(x.ms):O}, the cases {x.w.At:O}")
+            .Concat(TehranCases.Instants.Select((x, i) => (x, time: times[i]!.GetValue<string>()))
+                .Where(x => x.time != x.x.Tehran.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture))
+                .Select(x => $"{x.x.At:O}: {x.time}, the cases {x.x.Tehran:yyyy-MM-ddTHH:mm:ss}")).ToList();
+        Assert.True(wrong.Count == 0, $"{wrong.Count}:\n" + string.Join("\n", wrong.Take(20)));
+        Assert.Equal("Asia/Tehran", engine.Evaluate("Temporal.Now.timeZoneId()", vars)!.GetValue<string>());
     }
 
     /// <summary>A date or time written without a zone is Tehran's wall clock, one with a zone the instant it names — never
@@ -536,6 +590,14 @@ public class TehranSystemZoneTests
                 .Concat(TehranCases.Walls.Where(x => (DateTime)fromTehran.Invoke(null, [x.Tehran])! != x.At)
                     .Select(x => $"{x.Tehran:yyyy-MM-ddTHH:mm:ss}: {(DateTime)fromTehran.Invoke(null, [x.Tehran])!:O}, the cases {x.At:O}")).ToList();
             Assert.True(wrong.Count == 0, $"{wrong.Count} cases:\n" + string.Join("\n", wrong.Take(20)));
+
+            // nor Jint's Temporal, whose own zones are the operating system's: Asia/Tehran and the default zone are the table
+            var engine = new ExpressionEngine();
+            var vars = new Dictionary<string, JsonNode?>();
+            Assert.Equal("Asia/Tehran", engine.Evaluate("Temporal.Now.timeZoneId()", vars)!.GetValue<string>());
+            Assert.Equal("+03:30", engine.Evaluate("Temporal.Instant.from('2023-07-01T00:00:00Z').toZonedDateTimeISO('Asia/Tehran').offset", vars)!.GetValue<string>());
+            foreach (var (at, tehran) in new[] { ("1978-01-01T12:00:00Z", "1978-01-01T16:00:00+04:00"), ("1979-09-20T12:00:00Z", "1979-09-20T15:30:00+03:30") })
+                Assert.Equal(tehran, engine.Evaluate($"Temporal.Instant.from('{at}').toZonedDateTimeISO(Temporal.Now.timeZoneId()).toString({{ timeZoneName: 'never' }})", vars)!.GetValue<string>());
         }
         finally
         {
