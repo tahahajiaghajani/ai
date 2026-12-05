@@ -180,7 +180,7 @@ public sealed class ExpressionEngine
         e.SetValue("contains", new Func<JsValue, JsValue, bool>((h, n) => h.IsArray()
             ? h.AsArray().Any(x => x.ToString() == n.ToString())
             : PersianText.Normalize(h.ToString()).Contains(PersianText.Normalize(n.ToString()))));
-        e.SetValue("startsWith", new Func<JsValue, JsValue, bool>((h, n) => PersianText.Normalize(h.ToString()).StartsWith(PersianText.Normalize(n.ToString()))));
+        e.SetValue("startsWith", new Func<JsValue, JsValue, bool>((h, n) => PersianText.Normalize(h.ToString()).StartsWith(PersianText.Normalize(n.ToString()), StringComparison.Ordinal)));
         e.SetValue("isEmpty", new Func<JsValue, bool>(v => v.IsNull() || v.IsUndefined() || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
         e.SetValue("coalesce", new Func<JsValue[], JsValue>(a => a.FirstOrDefault(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == "")) ?? JsValue.Null));
         e.SetValue("iif", new Func<JsValue, JsValue, JsValue, JsValue>((c, a, b) => !Missing(c) && TypeConverter.ToBoolean(c) ? a ?? JsValue.Undefined : b ?? JsValue.Undefined));

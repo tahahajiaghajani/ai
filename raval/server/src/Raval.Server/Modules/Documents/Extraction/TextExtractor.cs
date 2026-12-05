@@ -169,7 +169,7 @@ public static partial class TextExtractor
         for (var i = 0; i < lines.Length; i++)
         {
             var line = lines[i].TrimEnd();
-            if (line.TrimStart().StartsWith("```"))
+            if (line.TrimStart().StartsWith("```", StringComparison.Ordinal))
             {
                 Flush();
                 inCode = !inCode;

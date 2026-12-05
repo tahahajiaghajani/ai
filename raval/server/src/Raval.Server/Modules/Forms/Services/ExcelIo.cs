@@ -126,7 +126,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                         for (var c = 0; c < cols.Count; c++)
                         {
                             var v = gr[cols[c].Key];
-                            SetCell(gs.Cell(line, c + 2), FieldTypes.Numeric.Contains(cols[c].Type) && J.Num(v) is { } n ? n : v is JsonValue jv && J.Text(jv)?.StartsWith("••") == true ? J.Text(v) : ValueText.Display(cols[c], v));
+                            SetCell(gs.Cell(line, c + 2), FieldTypes.Numeric.Contains(cols[c].Type) && J.Num(v) is { } n ? n : v is JsonValue jv && J.Text(jv)?.StartsWith("••", StringComparison.Ordinal) == true ? J.Text(v) : ValueText.Display(cols[c], v));
                         }
                         line++;
                     }

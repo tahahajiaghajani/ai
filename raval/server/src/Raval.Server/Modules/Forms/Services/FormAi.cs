@@ -222,7 +222,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
     private static string OptionValue(string label, int index)
     {
         var k = KeyFrom(label);
-        return k.StartsWith("field") ? "o" + (index + 1) : k;
+        return k.StartsWith("field", StringComparison.Ordinal) ? "o" + (index + 1) : k;
     }
 
     /// <summary>Validators and types suggested by a field's Persian name («کد ملی» → nationalCode, sensitive).</summary>
@@ -337,7 +337,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
             text = DocumentText.Extract(await blobs.ReadAll(blobId, ct), blob.FileName, blob.ContentType);
             if (text is null)
             {
-                warnings.Add(blob.ContentType.StartsWith("image/")
+                warnings.Add(blob.ContentType.StartsWith("image/", StringComparison.Ordinal)
                     ? "خواندن متن از تصویر (OCR) هنوز پشتیبانی نمی‌شود؛ نسخهٔ PDF یا Word سند را بارگذاری کنید."
                     : "متن این نوع فایل خوانده نمی‌شود؛ PDF، Word یا متن ساده بارگذاری کنید.");
                 return Result([], "none", warnings, []);

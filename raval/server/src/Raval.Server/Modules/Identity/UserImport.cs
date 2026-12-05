@@ -106,7 +106,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             if (h.Length == 0) continue;
             var lower = h.ToLowerInvariant();
             foreach (var prefix in new[] { "attr:", "attribute:", "ویژگی:" })
-                if (lower.StartsWith(prefix)) { attrs[i] = h[prefix.Length..].Trim(); break; }
+                if (lower.StartsWith(prefix, StringComparison.Ordinal)) { attrs[i] = h[prefix.Length..].Trim(); break; }
             if (attrs.ContainsKey(i)) continue;
             var key = HeaderKey(h);
             var col = Columns.FirstOrDefault(c => c.Aliases.Any(a => HeaderKey(a) == key));

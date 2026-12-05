@@ -25,6 +25,18 @@ public class ExpressionTests
     }
 
     [Fact]
+    public void StartsWith_compares_as_the_browser_does()
+    {
+        // String.prototype.startsWith (web/src/lib/expr.ts) compares code units: a right-to-left mark copied along with
+        // the text is no letter it skips. A culture-aware comparison skips it, and differs between ICU and older
+        // Windows' NLS: the server re-validating what the browser computed must not.
+        var vars = new Dictionary<string, JsonNode?> { ["t"] = "‏سلام دنیا", ["p"] = "سلام", ["marked"] = "‏سلام" };
+        Assert.False(_e.EvaluateBool("startsWith(t, p)", vars));
+        Assert.True(_e.EvaluateBool("startsWith(t, marked)", vars));
+        Assert.True(_e.EvaluateBool("startsWith('سلام دنیا', p)", vars));
+    }
+
+    [Fact]
     public void GridColumnAggregates()
     {
         var vars = new Dictionary<string, JsonNode?> { ["items"] = JsonNode.Parse("""[{"amount":"۱۲۰"},{"amount":30},{"note":"x"},null]""") };

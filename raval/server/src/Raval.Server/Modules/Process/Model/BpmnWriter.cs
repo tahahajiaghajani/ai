@@ -120,7 +120,7 @@ public static class BpmnWriter
         var prefix = type switch
         {
             "start" => "StartEvent", "end" or "errorEnd" or "terminateEnd" => "EndEvent", "timer" or "message" or "signal" => "Event",
-            _ when type.EndsWith("Gateway") => "Gateway", _ => "Activity",
+            _ when type.EndsWith("Gateway", StringComparison.Ordinal) => "Gateway", _ => "Activity",
         };
         var sb = new StringBuilder();
         foreach (var ch in wanted ?? "")
@@ -135,7 +135,7 @@ public static class BpmnWriter
     private static (int W, int H) Size(string type) => type switch
     {
         "start" or "end" or "errorEnd" or "terminateEnd" or "timer" or "message" or "signal" => (36, 36),
-        _ when type.EndsWith("Gateway") => (50, 50),
+        _ when type.EndsWith("Gateway", StringComparison.Ordinal) => (50, 50),
         _ => (100, 80),
     };
 
@@ -261,7 +261,7 @@ public static class BpmnWriter
             var shape = new XElement(BDi + "BPMNShape", new XAttribute("id", n.Id + "_di"), new XAttribute("bpmnElement", n.Id));
             if (n.Type == "exclusiveGateway") shape.Add(new XAttribute("isMarkerVisible", "true"));
             shape.Add(Bounds(c.X - c.W / 2.0, c.Y - c.H / 2.0, c.W, c.H));
-            if (n.Type is "start" or "end" or "errorEnd" or "terminateEnd" or "timer" or "message" or "signal" || n.Type.EndsWith("Gateway"))
+            if (n.Type is "start" or "end" or "errorEnd" or "terminateEnd" or "timer" or "message" or "signal" || n.Type.EndsWith("Gateway", StringComparison.Ordinal))
                 shape.Add(new XElement(BDi + "BPMNLabel", Bounds(c.X - 50, c.Y + c.H / 2.0 + 6, 100, 27)));
             plane.Add(shape);
         }

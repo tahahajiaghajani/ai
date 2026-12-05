@@ -46,8 +46,8 @@ public sealed record HardwareInfo(
                 string phys = "0";
                 foreach (var l in lines)
                 {
-                    if (l.StartsWith("physical id")) phys = l.Split(':')[1].Trim();
-                    else if (l.StartsWith("core id")) pairs.Add(phys + ":" + l.Split(':')[1].Trim());
+                    if (l.StartsWith("physical id", StringComparison.Ordinal)) phys = l.Split(':')[1].Trim();
+                    else if (l.StartsWith("core id", StringComparison.Ordinal)) pairs.Add(phys + ":" + l.Split(':')[1].Trim());
                 }
                 if (pairs.Count > 0) return pairs.Count;
             }
@@ -99,8 +99,8 @@ public static class Memory
                 long total = 0, avail = 0;
                 foreach (var l in File.ReadLines("/proc/meminfo"))
                 {
-                    if (l.StartsWith("MemTotal:")) total = long.Parse(l.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
-                    else if (l.StartsWith("MemAvailable:")) avail = long.Parse(l.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
+                    if (l.StartsWith("MemTotal:", StringComparison.Ordinal)) total = long.Parse(l.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
+                    else if (l.StartsWith("MemAvailable:", StringComparison.Ordinal)) avail = long.Parse(l.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
                 }
                 // containers: respect the cgroup limit
                 var limit = CgroupLimitMb();

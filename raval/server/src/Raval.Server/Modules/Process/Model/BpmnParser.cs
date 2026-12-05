@@ -366,7 +366,7 @@ public static class BpmnParser
     {
         if (string.IsNullOrWhiteSpace(s)) return null;
         s = s.Trim();
-        if ((s.StartsWith("${") || s.StartsWith("#{")) && s.EndsWith('}')) s = s[2..^1].Trim();
+        if ((s.StartsWith("${", StringComparison.Ordinal) || s.StartsWith("#{", StringComparison.Ordinal)) && s.EndsWith('}')) s = s[2..^1].Trim();
         if (s.StartsWith('=')) s = s[1..].Trim(); // Zeebe FEEL marker
         return s.Length == 0 ? null : s;
     }

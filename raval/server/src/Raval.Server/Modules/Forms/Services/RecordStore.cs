@@ -494,7 +494,7 @@ public sealed class RecordStore(
         {
             var a = raw.ToLowerInvariant();
             if (a.StartsWith('.') && a == ext) return true;
-            if (a.EndsWith("/*") && b.ContentType.StartsWith(a[..^1], StringComparison.OrdinalIgnoreCase)) return true;
+            if (a.EndsWith("/*", StringComparison.Ordinal) && b.ContentType.StartsWith(a[..^1], StringComparison.OrdinalIgnoreCase)) return true;
             if (a.Contains('/') && string.Equals(a, b.ContentType.Split(';')[0].Trim(), StringComparison.OrdinalIgnoreCase)) return true;
         }
         return false;

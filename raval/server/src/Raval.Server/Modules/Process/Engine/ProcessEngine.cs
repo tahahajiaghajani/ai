@@ -852,7 +852,7 @@ public sealed partial class ProcessEngine(
                 var cal = await calendar.Snapshot(ct);
                 var model = await models.Get(versionId, run.Tx, ct);
                 var def = model.Node(nodeId).Event!.Timer!;
-                var (due, remaining) = cycle.StartsWith("cron:")
+                var (due, remaining) = cycle.StartsWith("cron:", StringComparison.Ordinal)
                     ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, run.Now, cal)
                     : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, run.Now, cal);
                 if (due is not null)

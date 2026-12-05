@@ -376,9 +376,9 @@ public static class ValueNormalizer
                 var d = PersianText.ToLatinDigits(mo).Replace(" ", "").Replace("-", "").Trim();
                 if (IranValidators.Mobile(d))
                 {
-                    if (d.StartsWith("+98")) d = "0" + d[3..];
-                    else if (d.StartsWith("0098")) d = "0" + d[4..];
-                    else if (d.StartsWith("98") && d.Length == 12) d = "0" + d[2..];
+                    if (d.StartsWith("+98", StringComparison.Ordinal)) d = "0" + d[3..];
+                    else if (d.StartsWith("0098", StringComparison.Ordinal)) d = "0" + d[4..];
+                    else if (d.StartsWith("98", StringComparison.Ordinal) && d.Length == 12) d = "0" + d[2..];
                     else if (d.StartsWith('9') && d.Length == 10) d = "0" + d;
                 }
                 return JsonValue.Create(d);

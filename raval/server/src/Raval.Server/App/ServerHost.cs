@@ -239,7 +239,7 @@ public static class ServerHost
         var path = options.Server.CertificatePath ?? Path.Combine(options.DataDir, "tls", "raval.pfx");
         if (!File.Exists(path)) throw new InvalidOperationException($"HTTPS certificate not found: {path} (run `raval setup` or set server.certificatePath).");
         var password = options.Server.CertificatePassword;
-        if (password is not null && password.StartsWith("v1:") && !string.IsNullOrEmpty(options.Security.MasterKey))
+        if (password is not null && password.StartsWith("v1:", StringComparison.Ordinal) && !string.IsNullOrEmpty(options.Security.MasterKey))
             password = new SecretProtector(options).Unprotect(password);
         return X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.MachineKeySet);
     }
