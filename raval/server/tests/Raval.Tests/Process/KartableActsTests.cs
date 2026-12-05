@@ -1,0 +1,308 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Auth;
+using Raval.Core.Http;
+using Raval.Core.Security;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Engine;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Bpm;
+
+/// <summary>The kartable as banks work it: initials and signatures over the case data read, bulk actions with a result per
+/// task, the recall of a forward, the return to any earlier step, the printable case file.</summary>
+public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
+{
+    private static string Uniq(string p) => p + "_" + Guid.NewGuid().ToString("N")[..6];
+    private static UserContext Ctx(Guid id) => ProcessTestApp.Ctx(id);
+    private Task<T> Q<T>(Func<ProcessQueries, Task<T>> f) => app.WithScope(sp => f(sp.GetRequiredService<ProcessQueries>()));
+    private static JsonNode J(object o) => KartableTests.J(o);
+    private Task<JsonNode> Detail(Guid user, Guid taskId) => Q(async q => J(await q.TaskDetail(Ctx(user), taskId, default)));
+
+    private async Task<Guid> Blob(Guid owner, string name)
+    {
+        var id = Guid.CreateVersion7();
+        await app.Database.Db.Exec("""
+            insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, created_by) values (@id, @sha, 10, 'text/plain', @name, 'x', @owner)
+            """, new { id, sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(id.ToByteArray())), name, owner });
+        return id;
+    }
+
+    private static async Task<(int Status, JsonNode? Body)> Post(HttpClient c, string url, object body)
+    {
+        var r = await c.PostAsJsonAsync(url, body);
+        var text = await r.Content.ReadAsStringAsync();
+        return ((int)r.StatusCode, string.IsNullOrEmpty(text) ? null : JsonNode.Parse(text));
+    }
+
+    [DbFact]
+    public async Task InitialsAndSignaturesBindThePersonTheStepAndTheSealOfWhatTheyRead()
+    {
+        var clerkName = Uniq("ps_clerk");
+        var clerk = await app.CreateUser(clerkName);
+        var other = await app.CreateUser(Uniq("ps_other"));
+        var init = await app.CreateUser(Uniq("ps_init"));
+        var formKey = Uniq("psform");
+        app.Forms.AddForm(formKey, ("amount", "مبلغ", "number", false, false), ("nationalCode", "کد ملی", "text", false, true));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start("start", new { form = new { key = formKey } })}}
+            {{B.User("check", B.UserTask(clerk, new { form = new { key = formKey } }), "بررسی مدارک")}}
+            {{B.End()}}{{B.Flows("start", "check", "end")}}
+            """));
+        var r = await app.Start(p, init, new { amount = 5_000_000, nationalCode = "0012345679" });
+        var t = await app.OneTask(r.InstanceId, "check");
+
+        var page = await Detail(clerk, t.Id);
+        var seal = page["seal"]!.GetValue<string>();
+        Assert.Matches("^[0-9a-f]{64}$", seal);
+        Assert.True(page["actions"]!["paraf"]!.GetValue<bool>());
+        Assert.True(page["actions"]!["sign"]!.GetValue<bool>());
+        Assert.Equal("password", page["signWith"]!.GetValue<string>());
+        // the seal is of the data as this person reads it: masked here, so it cannot be used to guess the hidden value
+        Assert.Equal("••••5679", page["form"]!["data"]!["nationalCode"]!.GetValue<string>());
+        // an own unsent draft is not part of what is sealed
+        await app.Engine(e => e.SaveDraft(Ctx(clerk), t.Id, new JsonObject { ["amount"] = 1 }, default));
+        Assert.Equal(seal, (await Detail(clerk, t.Id))["seal"]!.GetValue<string>());
+        // someone who does not hold the step gets no seal and may not initial it
+        Assert.Null((await Detail(init, t.Id))["seal"]);
+        var refused = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Paraf(Ctx(other), t.Id, new SealInput(null, null), false, default)));
+        Assert.Equal(403, refused.Status);
+
+        var paraf = await app.Engine(e => e.Paraf(Ctx(clerk), t.Id, new SealInput(seal, "مدارک کامل است"), false, default));
+        Assert.Equal(seal, paraf.Seal);
+        var row = await app.Database.Db.One<(Guid Actor, string? Note, string Data)>(
+            "select actor_id, note, data::text from bpm.task_actions where task_id = @id and action = 'paraf'", new { id = t.Id });
+        Assert.Equal(clerk, row.Actor);
+        Assert.Equal("مدارک کامل است", row.Note);
+        var data = JsonNode.Parse(row.Data)!;
+        Assert.Equal(seal, data["seal"]!.GetValue<string>());
+        Assert.Equal("check", data["nodeId"]!.GetValue<string>());
+        Assert.Equal("بررسی مدارک", data["step"]!.GetValue<string>());
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'process.task_parafed' and object_id = @id)", new { id = t.Id.ToString() }));
+        // the same act over the same data once only
+        var twice = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Paraf(Ctx(clerk), t.Id, new SealInput(seal, null), false, default)));
+        Assert.Equal("already_sealed", twice.Code);
+
+        // a file added after the page was read changes the case: the old seal is refused, the page's new one is accepted
+        var blob = await Blob(init, "fish.pdf");
+        var blob2 = await Blob(init, "nameh.pdf");
+        await app.Engine(e => e.Attach(Ctx(init), r.InstanceId, null, [blob], default));
+        var changed = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Paraf(Ctx(clerk), t.Id, new SealInput(seal, null), false, default)));
+        Assert.Equal(409, changed.Status);
+        Assert.Equal("seal_changed", changed.Code);
+        var newSeal = (await Detail(clerk, t.Id))["seal"]!.GetValue<string>();
+        Assert.NotEqual(seal, newSeal);
+
+        // signing asks the password again; a wrong one counts toward the lockout and signs nothing
+        var wrong = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Sign(Ctx(clerk), t.Id, new SignInput(newSeal, null, "not-the-password", null), default)));
+        Assert.Equal("bad_password", wrong.Code);
+        Assert.Equal(1, await app.Database.Db.Scalar<int>("select failed_logins from iam.users where id = @clerk", new { clerk }));
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'auth.check_failed' and object_id = @id)", new { id = clerk.ToString() }));
+        Assert.False(await app.Database.Db.Scalar<bool>("select exists(select 1 from bpm.task_actions where task_id = @id and action = 'sign')", new { id = t.Id }));
+        // nobody's password is checked for a step they do not hold
+        var notHolder = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Sign(Ctx(other), t.Id, new SignInput(null, null, "not-the-password", null), default)));
+        Assert.Equal(403, notHolder.Status);
+        Assert.Equal(0, await app.Database.Db.Scalar<int>("select failed_logins from iam.users where id = @other", new { other }));
+
+        // through the API, as the page sends it
+        var client = await app.Login(clerkName);
+        var (status, body) = await Post(client, $"/api/tasks/{t.Id}/sign", new { seal = newSeal, note = "تأیید نهایی", password = "Test-Pass-12345" });
+        Assert.Equal(200, status);
+        Assert.Equal(newSeal, body!["seal"]!.GetValue<string>());
+        var signed = JsonNode.Parse(await app.Database.Db.Scalar<string>("select data::text from bpm.task_actions where task_id = @id and action = 'sign'", new { id = t.Id }) ?? "null")!;
+        Assert.Equal("password", signed["method"]!.GetValue<string>());
+        Assert.Equal(0, await app.Database.Db.Scalar<int>("select failed_logins from iam.users where id = @clerk", new { clerk }));
+
+        // the same signature over the same data once only
+        var again = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Sign(Ctx(clerk), t.Id, new SignInput(newSeal, null, "Test-Pass-12345", null), default)));
+        Assert.Equal("already_sealed", again.Code);
+
+        // with two-step sign-in the authenticator's code is asked instead (and taken once); a new file, a new seal
+        await app.Engine(e => e.Attach(Ctx(init), r.InstanceId, null, [blob2], default));
+        var secret = Totp.NewSecret();
+        await app.Database.Db.Exec("update iam.users set mfa_enabled = true, mfa_secret = @s, mfa_last_step = null where id = @clerk",
+            new { clerk, s = app.Services.GetRequiredService<SecretProtector>().Protect(secret) });
+        Assert.Equal("code", (await Detail(clerk, t.Id))["signWith"]!.GetValue<string>());
+        var noCode = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Sign(Ctx(clerk), t.Id, new SignInput(null, null, "Test-Pass-12345", null), default)));
+        Assert.Equal("code_required", noCode.Code);
+        var code = Totp.Code(secret, DateTime.UtcNow);
+        await app.Engine(e => e.Sign(Ctx(clerk), t.Id, new SignInput(null, "با کد", null, code), default));
+        Assert.Equal("code", await app.Database.Db.Scalar<string>("select data->>'method' from bpm.task_actions where task_id = @id and action = 'sign' and note = 'با کد'", new { id = t.Id }));
+
+        // the history and the printable case file show who initialled and signed which step, when, over which seal
+        var timeline = await Q(q => q.Timeline(r.InstanceId, default));
+        Assert.Contains(timeline, x => x["action"]?.GetValue<string>() == "paraf" && x["data"]!["seal"]!.GetValue<string>() == seal);
+        var printed = await client.GetAsync($"/api/instances/{r.InstanceId}/print?taskId={t.Id}");
+        Assert.Equal(HttpStatusCode.OK, printed.StatusCode);
+        var file = JsonNode.Parse(await printed.Content.ReadAsStringAsync());
+        var signatures = file!["signatures"]!.AsArray();
+        Assert.Equal(["paraf", "sign", "sign"], signatures.Select(s => s!["action"]!.GetValue<string>()));
+        Assert.All(signatures, s => Assert.Equal("بررسی مدارک", s!["step"]!.GetValue<string>()));
+        Assert.Equal(seal, signatures[0]!["seal"]!.GetValue<string>());
+        Assert.Equal("••••5679", file["form"]!["data"]!["nationalCode"]!.GetValue<string>());
+        Assert.Equal(["fish.pdf", "nameh.pdf"], file["attachments"]!.AsArray().Select(x => x!["name"]!.GetValue<string>()));
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'process.case_printed' and object_id = @id)", new { id = r.InstanceId.ToString() }));
+        // a person who may not see the case gets no file
+        var outsiderName = Uniq("ps_out");
+        await app.CreateUser(outsiderName);
+        var outsider = await app.Login(outsiderName);
+        Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync($"/api/instances/{r.InstanceId}/print")).StatusCode);
+    }
+
+    [DbFact]
+    public async Task BulkActionsRunTheSingleActionOnEachTaskWithAResultPerTask()
+    {
+        var officerName = Uniq("bk_off");
+        var officer = await app.CreateUser(officerName);
+        var colleague = await app.CreateUser(Uniq("bk_col"));
+        var receiver = await app.CreateUser(Uniq("bk_rec"));
+        var init = await app.CreateUser(Uniq("bk_init"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("approve", B.UserTask(officer, new { approval = true }))}}{{B.End()}}{{B.Flows("start", "approve", "end")}}"""));
+        var mine = new List<Guid>();
+        for (var i = 0; i < 4; i++) mine.Add((await app.OneTask((await app.Start(p, init)).InstanceId)).Id);
+        var q = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("approve", B.UserTask(colleague, new { approval = true }))}}{{B.End()}}{{B.Flows("start", "approve", "end")}}"""));
+        var notMine = (await app.OneTask((await app.Start(q, init)).InstanceId)).Id;
+        var client = await app.Login(officerName);
+
+        // the kartable rows carry each step's outcomes: bulk completion offers the ones the selected tasks share
+        var rows = (Paged<JsonObject>)await Q(qq => qq.Kartable(Ctx(officer), new KartableQuery("current", null, null, null, null, null, 1, 100), default));
+        var row = Assert.Single(rows.Items, x => x["id"]!.GetValue<Guid>() == mine[0]);
+        Assert.Equal(["approve", "reject"], row["outcomes"]!.AsArray().Select(o => o!["key"]!.GetValue<string>()));
+
+        // complete two of mine and one that is not: each gets its own answer, the refusal stops nothing
+        var (status, body) = await Post(client, "/api/tasks/bulk", new { action = "complete", taskIds = new[] { mine[0], notMine, mine[1] }, outcome = "approve", comment = "تأیید گروهی" });
+        Assert.Equal(200, status);
+        var results = body!["results"]!.AsArray();
+        Assert.Equal([mine[0], notMine, mine[1]], results.Select(x => x!["taskId"]!.GetValue<Guid>()));
+        Assert.Equal([true, false, true], results.Select(x => x!["ok"]!.GetValue<bool>()));
+        Assert.Equal("forbidden", results[1]!["code"]!.GetValue<string>());
+        Assert.False(string.IsNullOrEmpty(results[1]!["error"]!.GetValue<string>()));
+        Assert.Equal(2, body["done"]!.GetValue<int>());
+        foreach (var id in new[] { mine[0], mine[1] })
+            Assert.Equal("approve", await app.Database.Db.Scalar<string>("select outcome from bpm.tasks where id = @id", new { id }));
+        Assert.Equal("open", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @notMine", new { notMine }));
+        // the single action's audit for each task, and one for the bulk action
+        Assert.Equal(2, await app.Database.Db.Scalar<int>("select count(*) from core.audit_log where action = 'process.task_completed' and object_id = any(@ids)",
+            new { ids = new[] { mine[0].ToString(), mine[1].ToString() } }));
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'process.tasks_bulk' and actor_id = @officer and details->>'failed' = '1')", new { officer }));
+
+        // an outcome a step does not have is refused per task, with the step's own message
+        (status, body) = await Post(client, "/api/tasks/bulk", new { action = "complete", taskIds = new[] { mine[2] }, outcome = "done" });
+        Assert.False(body!["results"]![0]!["ok"]!.GetValue<bool>());
+
+        // initial in bulk: recorded per task, marked as bulk
+        (status, body) = await Post(client, "/api/tasks/bulk", new { action = "paraf", taskIds = new[] { mine[2], mine[3] } });
+        Assert.Equal(2, body!["done"]!.GetValue<int>());
+        Assert.Equal(2, await app.Database.Db.Scalar<int>("select count(*) from bpm.task_actions where action = 'paraf' and task_id = any(@ids) and (data->>'bulk')::boolean",
+            new { ids = new[] { mine[2], mine[3] } }));
+
+        // forward in bulk with one margin note
+        (status, body) = await Post(client, "/api/tasks/bulk", new { action = "forward", taskIds = new[] { mine[2], mine[3] }, targetId = receiver, targetType = "user", note = "لطفاً پیگیری شود" });
+        Assert.Equal(2, body!["done"]!.GetValue<int>());
+        Assert.Equal(2, await app.Database.Db.Scalar<int>("select count(*) from bpm.tasks where id = any(@ids) and assignee_id = @receiver", new { ids = new[] { mine[2], mine[3] }, receiver }));
+
+        // limits: an unknown action, nothing selected, more than a hundred tasks
+        Assert.Equal(400, (await Post(client, "/api/tasks/bulk", new { action = "delete", taskIds = new[] { mine[2] } })).Status);
+        Assert.Equal(400, (await Post(client, "/api/tasks/bulk", new { action = "paraf", taskIds = Array.Empty<Guid>() })).Status);
+        Assert.Equal(400, (await Post(client, "/api/tasks/bulk", new { action = "paraf", taskIds = Enumerable.Range(0, 101).Select(_ => Guid.NewGuid()).ToArray() })).Status);
+        Assert.Equal(422, (await Post(client, "/api/tasks/bulk", new { action = "forward", taskIds = new[] { mine[2] } })).Status);
+    }
+
+    [DbFact]
+    public async Task AForwardIsRecalledUntilSomeoneItWentToOpensOrClaimsIt()
+    {
+        var holder = await app.CreateUser(Uniq("rc_holder"));
+        var receiver = await app.CreateUser(Uniq("rc_rec"));
+        var member = await app.CreateUser(Uniq("rc_member"));
+        var stranger = await app.CreateUser(Uniq("rc_str"));
+        var team = await app.CreateGroup(Uniq("rc_team"), member);
+        var init = await app.CreateUser(Uniq("rc_init"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s1", B.UserTask(holder))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}"""));
+        var r = await app.Start(p, init);
+        var t = await app.OneTask(r.InstanceId);
+
+        await app.Engine(e => e.Forward(Ctx(holder), t.Id, new ForwardInput(receiver, "user", "بررسی شود"), default));
+        // the holder the forward replaced is kept for its recall, not shown in the case history
+        Assert.True(await app.Database.Db.Scalar<bool>("select jsonb_exists(data, 'before') from bpm.task_actions where task_id = @id and action = 'forward'", new { id = t.Id }));
+        var forwarded = Assert.Single(await Q(q => q.Timeline(r.InstanceId, default)), x => x["action"]?.GetValue<string>() == "forward");
+        Assert.Null(forwarded["data"]!["before"]);
+        Assert.NotNull(forwarded["data"]!["targetName"]);
+        // the forwarder sees it can still be taken back: on the task page and in the follow-up folder
+        Assert.True((await Detail(holder, t.Id))["actions"]!["recall"]!.GetValue<bool>());
+        var follow = (Paged<JsonObject>)await Q(q => q.Kartable(Ctx(holder), new KartableQuery("followup", null, null, null, null, null), default));
+        Assert.Equal(t.Id, Assert.Single(follow.Items, i => i["instanceId"]!.GetValue<Guid>() == r.InstanceId)["recallTaskId"]!.GetValue<Guid>());
+        // only the forwarder
+        Assert.Equal(403, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Recall(Ctx(stranger), t.Id, default)))).Status);
+
+        await app.Engine(e => e.Recall(Ctx(holder), t.Id, default));
+        var back = await app.OneTask(r.InstanceId);
+        Assert.Equal(holder, back.AssigneeId);
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.notifications where user_id = @receiver and kind = 'task.recalled')", new { receiver }));
+        Assert.Contains(await Q(q => q.Timeline(r.InstanceId, default)), x => x["action"]?.GetValue<string>() == "recall");
+        Assert.True(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'process.task_recalled' and object_id = @id)", new { id = t.Id.ToString() }));
+        Assert.False((await Detail(holder, t.Id))["actions"]!["recall"]!.GetValue<bool>());
+
+        // once the receiver has opened the task it stays with them
+        await app.Engine(e => e.Forward(Ctx(holder), t.Id, new ForwardInput(receiver, "user", null), default));
+        await Detail(receiver, t.Id);
+        Assert.False((await Detail(holder, t.Id))["actions"]!["recall"]!.GetValue<bool>());
+        var opened = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Recall(Ctx(holder), t.Id, default)));
+        Assert.Equal("opened", opened.Code);
+        Assert.Equal(receiver, (await app.OneTask(r.InstanceId)).AssigneeId);
+
+        // a forward to a group: recalled while nobody claimed or opened it (the queue gives it back to its holder) …
+        await app.Engine(e => e.Forward(Ctx(receiver), t.Id, new ForwardInput(team, "group", null), default));
+        Assert.Null((await app.OneTask(r.InstanceId)).AssigneeId);
+        await app.Engine(e => e.Recall(Ctx(receiver), t.Id, default));
+        var restored = await app.OneTask(r.InstanceId);
+        Assert.Equal(receiver, restored.AssigneeId);
+        Assert.Empty(restored.CandidateGroups);
+        // … and not once a member claimed it
+        await app.Engine(e => e.Forward(Ctx(receiver), t.Id, new ForwardInput(team, "group", null), default));
+        await app.Engine(e => e.Claim(Ctx(member), t.Id, default));
+        Assert.Equal(403, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Recall(Ctx(receiver), t.Id, default)))).Status);
+        Assert.Equal(member, (await app.OneTask(r.InstanceId)).AssigneeId);
+    }
+
+    [DbFact]
+    public async Task ATaskReturnsToAnyEarlierStepOfTheCasesPath()
+    {
+        var a = await app.CreateUser(Uniq("rs_a"));
+        var b = await app.CreateUser(Uniq("rs_b"));
+        var c = await app.CreateUser(Uniq("rs_c"));
+        var init = await app.CreateUser(Uniq("rs_i"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s1", B.UserTask(a), "ثبت درخواست")}}{{B.User("s2", B.UserTask(b), "بررسی کارشناس")}}{{B.User("s3", B.UserTask(c), "تأیید رئیس شعبه")}}{{B.End()}}
+            {{B.Flows("start", "s1", "s2", "s3", "end")}}
+            """));
+        var r = await app.Start(p, init);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        await app.Complete(b, (await app.OneTask(r.InstanceId, "s2")).Id);
+        var s3 = await app.OneTask(r.InstanceId, "s3");
+
+        var page = await Detail(c, s3.Id);
+        Assert.True(page["actions"]!["returnStep"]!.GetValue<bool>());
+        var steps = page["returnSteps"]!.AsArray();
+        Assert.Equal(["s2", "s1"], steps.Select(x => x!["nodeId"]!.GetValue<string>()));
+        Assert.Equal("ثبت درخواست", steps[1]!["name"]!.GetValue<string>());
+        Assert.NotNull(steps[1]!["byName"]);
+        // a step not done before this one (or this one) is refused
+        foreach (var bad in new[] { "s3", "end", "nowhere" })
+            await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(c), s3.Id, new ReturnInput("step", "x", bad), default)));
+        await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(c), s3.Id, new ReturnInput("step", "x"), default)));
+
+        await app.Engine(e => e.Return(Ctx(c), s3.Id, new ReturnInput("step", "نام متقاضی با مدرک یکی نیست", "s1"), default));
+        Assert.Equal("returned", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = s3.Id }));
+        var again = await app.OneTask(r.InstanceId, "s1");
+        Assert.Equal(a, again.AssigneeId);
+        Assert.Equal("نام متقاضی با مدرک یکی نیست", again.ReturnInfo!["reason"]!.GetValue<string>());
+        var ret = Assert.Single(await Q(q => q.Timeline(r.InstanceId, default)), x => x["action"]?.GetValue<string>() == "return");
+        Assert.Equal("s1", ret["data"]!["nodeId"]!.GetValue<string>());
+        Assert.Equal("step", ret["data"]!["to"]!.GetValue<string>());
+        // the case goes on from there along its path
+        await app.Complete(a, again.Id);
+        Assert.Equal(b, (await app.OneTask(r.InstanceId, "s2")).AssigneeId);
+    }
+}

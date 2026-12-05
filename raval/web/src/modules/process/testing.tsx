@@ -23,6 +23,14 @@ export const appQueryClient = () => new QueryClient({ defaultOptions: { queries:
 export interface ApiCall { method: string; path: string; query: URLSearchParams; body?: any }
 type Handler = (body: any, query: URLSearchParams) => unknown;
 
+/** A handler's answer with a status of its own (a refusal: 403, 409 …) instead of 200. */
+export class FakeReply {
+  constructor(public status: number, public data: unknown) {}
+}
+
+/** The problem+json the server writes for a refused request. */
+export const problem = (status: number, code: string, title: string) => new FakeReply(status, { status, code, title });
+
 /** Replaces fetch with handlers keyed "METHOD /path" (without /api); unknown paths answer 404. Returns the calls made. */
 export function fakeApi(routes: Record<string, Handler>): ApiCall[] {
   const calls: ApiCall[] = [];
@@ -35,7 +43,8 @@ export function fakeApi(routes: Record<string, Handler>): ApiCall[] {
     const handler = routes[`${method} ${path}`];
     const reply = (status: number, data: unknown) => ({ ok: status < 400, status, text: async () => JSON.stringify(data ?? null) });
     if (!handler) return reply(404, { status: 404, code: "not_found", title: "پیدا نشد." });
-    return reply(200, await handler(body, url.searchParams));
+    const out = await handler(body, url.searchParams);
+    return out instanceof FakeReply ? reply(out.status, out.data) : reply(200, out);
   }));
   return calls;
 }

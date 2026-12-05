@@ -1,11 +1,13 @@
-// The task page: the step's form (FormRenderer with this step's field states), outcomes, kartable actions,
-// the case history with margin notes, comments, files and an AI summary of the case.
+// The task page: the step's form (FormRenderer with this step's field states), outcomes, kartable actions (initial and
+// signature over the seal of the case data, forward and its recall, return to any earlier step), the case history with
+// margin notes, comments, files, the printable case file and an AI summary of the case.
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Card, Col, Descriptions, Dropdown, Empty, Input, List, Modal, Radio, Result, Row, Space, Spin, Tabs, Tag, Typography, message } from "antd";
+import { Alert, App, Button, Card, Col, Descriptions, Dropdown, Empty, Input, List, Modal, Radio, Result, Row, Select, Space, Spin, Tabs, Tag, Typography, message } from "antd";
 import {
-  BulbOutlined, CheckOutlined, CloseOutlined, CopyOutlined, MoreOutlined, QuestionCircleOutlined, RollbackOutlined, SaveOutlined, SendOutlined, UserSwitchOutlined,
+  BulbOutlined, CheckOutlined, CloseOutlined, CopyOutlined, EditOutlined, MoreOutlined, PrinterOutlined, QuestionCircleOutlined, RollbackOutlined, SafetyCertificateOutlined,
+  SaveOutlined, SendOutlined, UndoOutlined, UserSwitchOutlined,
 } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -15,14 +17,16 @@ import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { useKartableLive, type Outcome, type TaskDetail } from "./api";
-import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
+import { AttachmentList, CaseNumber, CaseTimeline, DateText, OutcomeTag, SealText, SlaTag, StatusTag, TASK_KIND, TaskStatusTag, TextPrompt } from "./shared";
 
-type Dialog = null | "forward" | "cc" | "delegate" | "return" | "info" | "reassign" | "comment" | { outcome: Outcome };
+type Dialog = null | "forward" | "cc" | "delegate" | "return" | "info" | "reassign" | "comment" | "paraf" | "sign" | { outcome: Outcome };
+type ReturnStep = NonNullable<TaskDetail["returnSteps"]>[number];
 
 export function TaskPage() {
   const { id } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
+  const { modal } = App.useApp();
   useKartableLive();
   const detail = useQuery({ queryKey: ["task", id], queryFn: () => api.get<TaskDetail>(`/tasks/${id}`) });
   const d = detail.data;
@@ -78,6 +82,25 @@ export function TaskPage() {
     nav(r.nextTaskId ? `/tasks/${r.nextTaskId}` : "/kartable", { replace: true });
   };
 
+  // an initial or a signature is given over the seal of what the page shows: when the case changed meanwhile the server
+  // refuses it, and the page reloads so the person reads the new data before they sign again
+  const attest = async (act: "paraf" | "sign", body: Record<string, unknown>, ok: string) => {
+    try {
+      await run(() => api.post(`/tasks/${id}/${act}`, { seal: d?.seal, ...body }), ok);
+      setDialog(null);
+    } catch (e: any) {
+      if (e?.code === "seal_changed" || e?.code === "already_sealed") { setDialog(null); refresh(); }
+      throw e;
+    }
+  };
+
+  const recall = () => modal.confirm({
+    title: "بازپس‌گیری ارجاع",
+    content: "کار به کارتابل شما برمی‌گردد و گیرنده آن را دیگر نمی‌بیند.",
+    okText: "بازپس‌گیری", cancelText: "انصراف",
+    onOk: () => run(() => api.post(`/tasks/${id}/recall`), "ارجاع بازپس گرفته شد.").catch(() => undefined),
+  });
+
   const summary = useQuery({
     queryKey: ["case-summary", d?.instance.id],
     queryFn: () => api.post<{ summary: string; ai: boolean; message?: string }>(`/instances/${d!.instance.id}/ai/summary`),
@@ -88,13 +111,18 @@ export function TaskPage() {
     if (!d) return [];
     const a = d.actions;
     const items: any[] = [];
+    if (a.paraf) items.push({ key: "paraf", icon: <EditOutlined />, label: "پاراف", onClick: () => setDialog("paraf") });
+    if (a.sign) items.push({ key: "sign", icon: <SafetyCertificateOutlined />, label: "امضا", onClick: () => setDialog("sign") });
     if (a.forward) items.push({ key: "forward", icon: <SendOutlined />, label: "ارجاع با هامش", onClick: () => setDialog("forward") });
+    if (a.recall) items.push({ key: "recall", icon: <UndoOutlined />, label: "بازپس‌گیری ارجاع", onClick: recall });
     if (a.cc) items.push({ key: "cc", icon: <CopyOutlined />, label: "رونوشت", onClick: () => setDialog("cc") });
-    if (a.returnPrevious || a.returnInitiator) items.push({ key: "return", icon: <RollbackOutlined />, label: "برگشت", onClick: () => setDialog("return") });
+    if (a.returnPrevious || a.returnInitiator || a.returnStep) items.push({ key: "return", icon: <RollbackOutlined />, label: "برگشت", onClick: () => setDialog("return") });
     if (a.requestInfo) items.push({ key: "info", icon: <QuestionCircleOutlined />, label: "درخواست اطلاعات (توقف مهلت)", onClick: () => setDialog("info") });
     if (a.delegate) items.push({ key: "delegate", icon: <UserSwitchOutlined />, label: "تفویض این کار", onClick: () => setDialog("delegate") });
     if (a.unclaim) items.push({ key: "unclaim", label: "رها کردن و برگرداندن به صف", onClick: () => run(() => api.post(`/tasks/${id}/unclaim`), "کار به صف برگشت.") });
     if (a.reassign) items.push({ key: "reassign", label: "واگذاری دوباره (مدیر)", onClick: () => setDialog("reassign") });
+    if (items.length > 0) items.push({ type: "divider" });
+    items.push({ key: "print", icon: <PrinterOutlined />, label: "نسخهٔ چاپی پرونده", onClick: () => nav(`/instances/${d.instance.id}/print?taskId=${id}`) });
     return items;
   }, [d, id]);
 
@@ -121,7 +149,7 @@ export function TaskPage() {
                 {o.label}
               </Button>
             ))}
-            {moreItems.length > 0 && <Dropdown menu={{ items: moreItems }}><Button icon={<MoreOutlined />}>کنش‌ها</Button></Dropdown>}
+            <Dropdown menu={{ items: moreItems }} trigger={["click"]}><Button icon={<MoreOutlined />}>کنش‌ها</Button></Dropdown>
           </>
         }
       />
@@ -238,8 +266,18 @@ export function TaskPage() {
           await run(() => api.post(`/tasks/${id}/reassign`, x.type === "user" ? { userId: x.id, note } : x.type === "group" ? { groups: [x.id], note } : { units: [x.id], note }), "واگذار شد.");
           setDialog(null);
         }} />
-      <ReturnDialog open={dialog === "return"} previous={d.actions.returnPrevious} initiator={d.actions.returnInitiator} onCancel={() => setDialog(null)}
-        onOk={async (to, reason) => { await run(() => api.post(`/tasks/${id}/return`, { to, reason }), "پرونده برگشت داده شد."); setDialog(null); nav("/kartable"); }} />
+      <ReturnDialog open={dialog === "return"} previous={d.actions.returnPrevious} initiator={d.actions.returnInitiator}
+        steps={d.actions.returnStep ? d.returnSteps ?? [] : []} onCancel={() => setDialog(null)}
+        onOk={async (to, reason, nodeId) => {
+          await run(() => api.post(`/tasks/${id}/return`, { to, reason, nodeId: to === "step" ? nodeId : undefined }), "پرونده برگشت داده شد.");
+          setDialog(null);
+          nav("/kartable");
+        }} />
+      <TextPrompt open={dialog === "paraf"} title="پاراف" label="یادداشت (اختیاری)" okText="پاراف" onCancel={() => setDialog(null)}
+        extra={<SealLine seal={d.seal} />}
+        onOk={(note) => attest("paraf", { note: note || undefined }, "پاراف شد.")} />
+      <SignDialog open={dialog === "sign"} seal={d.seal} signWith={d.signWith ?? "password"} onCancel={() => setDialog(null)}
+        onOk={(secret, note) => attest("sign", { ...secret, note: note || undefined }, "امضا شد.")} />
       <InfoDialog open={dialog === "info"} initiatorName={t.names?.initiator} onCancel={() => setDialog(null)}
         onOk={async (from, question) => { await run(() => api.post(`/tasks/${id}/request-info`, { from, question }), "درخواست فرستاده شد؛ مهلت متوقف شد."); setDialog(null); }} />
     </div>
@@ -276,17 +314,82 @@ function PrincipalDialog({ open, title, types, multiple, noteLabel, onCancel, on
   );
 }
 
-function ReturnDialog({ open, previous, initiator, onCancel, onOk }: { open: boolean; previous: boolean; initiator: boolean; onCancel: () => void; onOk: (to: string, reason: string) => Promise<void> }) {
-  const [to, setTo] = useState(previous ? "previous" : "initiator");
+/** The seal an initial or a signature is given over (its start; the whole of it in the tooltip and on the printout). */
+function SealLine({ seal }: { seal?: string | null }) {
   return (
-    <TextPrompt open={open} title="برگشت پرونده" label="علت برگشت (به گیرنده نشان داده می‌شود)" required okText="برگشت" onCancel={onCancel} onOk={(reason) => onOk(to, reason)}
+    <div className="muted" style={{ fontSize: 12, marginBottom: 12 }}>
+      با نام شما، زمان و اثر دادهٔ همین پرونده ثبت می‌شود{seal ? <>: <SealText seal={seal} /></> : "."}
+    </div>
+  );
+}
+
+/** A signature: the person confirms it is them (their two-step sign-in code, else their password) and may add a note. */
+function SignDialog({ open, seal, signWith, onCancel, onOk }: {
+  open: boolean; seal?: string | null; signWith: "password" | "code";
+  onCancel: () => void; onOk: (secret: { password?: string; code?: string }, note: string) => Promise<void>;
+}) {
+  const [secret, setSecret] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const clear = () => { setSecret(""); setNote(""); };
+  useEffect(() => { if (!open) clear(); }, [open]);
+  return (
+    <Modal title="امضا" open={open} okText="امضا" cancelText="انصراف" confirmLoading={busy} okButtonProps={{ disabled: !secret.trim() }} destroyOnHidden
+      onCancel={() => { clear(); onCancel(); }}
+      onOk={async () => {
+        setBusy(true);
+        try {
+          await onOk(signWith === "code" ? { code: secret.trim() } : { password: secret }, note.trim());
+          clear();
+        } catch {
+          setSecret(""); // a wrong password or code is typed again
+        } finally {
+          setBusy(false);
+        }
+      }}>
+      <SealLine seal={seal} />
+      {signWith === "code" ? (
+        <>
+          <div style={{ marginBottom: 6 }}>کد یک‌بارمصرف ورود دومرحله‌ای</div>
+          <Input className="ltr" inputMode="numeric" autoComplete="one-time-code" maxLength={8} value={secret} onChange={(e) => setSecret(e.target.value)} autoFocus />
+        </>
+      ) : (
+        <>
+          <div style={{ marginBottom: 6 }}>گذرواژهٔ شما</div>
+          <Input.Password autoComplete="current-password" value={secret} onChange={(e) => setSecret(e.target.value)} autoFocus />
+        </>
+      )}
+      <div style={{ marginTop: 12, marginBottom: 6 }}>یادداشت (اختیاری)</div>
+      <Input.TextArea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
+    </Modal>
+  );
+}
+
+function ReturnDialog({ open, previous, initiator, steps, onCancel, onOk }: {
+  open: boolean; previous: boolean; initiator: boolean; steps: ReturnStep[];
+  onCancel: () => void; onOk: (to: string, reason: string, nodeId?: string) => Promise<void>;
+}) {
+  const first = previous ? "previous" : initiator ? "initiator" : "step";
+  const [to, setTo] = useState(first);
+  const [node, setNode] = useState<string | undefined>();
+  useEffect(() => { if (open) { setTo(first); setNode(undefined); } }, [open, first]);
+  return (
+    <TextPrompt open={open} title="برگشت پرونده" label="علت برگشت (به گیرنده نشان داده می‌شود)" required okText="برگشت" onCancel={onCancel}
+      okDisabled={to === "step" && !node} onOk={(reason) => onOk(to, reason, node)}
       extra={
-        <Radio.Group value={to} onChange={(e) => setTo(e.target.value)} style={{ marginBottom: 12 }}>
-          <Space orientation="vertical">
-            <Radio value="previous" disabled={!previous}>به مرحلهٔ قبل (همان انجام‌دهنده)</Radio>
-            <Radio value="initiator" disabled={!initiator}>به آغازگر برای اصلاح؛ پس از ارسال دوباره به همین مرحله برمی‌گردد</Radio>
-          </Space>
-        </Radio.Group>
+        <div style={{ marginBottom: 12 }}>
+          <Radio.Group value={to} onChange={(e) => setTo(e.target.value)}>
+            <Space orientation="vertical">
+              <Radio value="previous" disabled={!previous}>به مرحلهٔ قبل (همان انجام‌دهنده)</Radio>
+              <Radio value="initiator" disabled={!initiator}>به آغازگر برای اصلاح؛ پس از ارسال دوباره به همین مرحله برمی‌گردد</Radio>
+              <Radio value="step" disabled={steps.length === 0}>به یکی از مرحله‌های انجام‌شدهٔ پیشین (همان انجام‌دهنده)</Radio>
+            </Space>
+          </Radio.Group>
+          {to === "step" && (
+            <Select style={{ width: "100%", marginTop: 8 }} placeholder="مرحلهٔ مقصد" value={node} onChange={setNode}
+              options={steps.map((x) => ({ value: x.nodeId, label: `${x.name} — ${x.byName ?? "—"} · ${formatJalali(x.completedAt, true)}` }))} />
+          )}
+        </div>
       } />
   );
 }

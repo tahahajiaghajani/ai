@@ -4,9 +4,11 @@ import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Alert, Button, Card, Col, Descriptions, Dropdown, Empty, Input, Modal, Popconfirm, Result, Row, Select, Space, Spin, Table, Tabs, Tag, Typography, message,
+  Alert, Button, Card, Col, Descriptions, Dropdown, Empty, Input, Modal, Popconfirm, Result, Row, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message,
 } from "antd";
-import { BulbOutlined, DeleteOutlined, EditOutlined, LockOutlined, MoreOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, RedoOutlined, StopOutlined, SwapOutlined } from "@ant-design/icons";
+import {
+  BulbOutlined, DeleteOutlined, EditOutlined, LockOutlined, MoreOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PrinterOutlined, RedoOutlined, StopOutlined, SwapOutlined,
+} from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
@@ -99,6 +101,7 @@ export function InstancePage() {
         actions={
           <>
             {d.rights.view && <Button onClick={() => setDialog("comment")}>نوشتن نظر</Button>}
+            <Tooltip title="نسخهٔ چاپی پرونده"><Button icon={<PrinterOutlined />} aria-label="نسخهٔ چاپی پرونده" onClick={() => nav(`/instances/${i.id}/print`)} /></Tooltip>
             {adminItems.length > 0 && <Dropdown menu={{ items: adminItems }}><Button icon={<MoreOutlined />} loading={busy}>مدیریت</Button></Dropdown>}
           </>
         }

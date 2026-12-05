@@ -439,7 +439,8 @@ public sealed partial class EngineRun
         Enter(inst, token);
     }
 
-    private async Task CloseReturned(InstanceState inst, TaskRow task, Guid actor, string reason, string to)
+    /// <param name="target">more of where it went, for the case history (the step of a return to an earlier step)</param>
+    private async Task CloseReturned(InstanceState inst, TaskRow task, Guid actor, string reason, string to, JsonObject? target = null)
     {
         await C.ExecuteAsync(Tx.Cmd("""
             update bpm.tasks set status = 'returned', completed_at = @now, completed_by = @actor, comment = @reason, updated_at = now(),
@@ -449,7 +450,9 @@ public sealed partial class EngineRun
         await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
         await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where parent_task_id = @id and status in ('open', 'waiting')", new { id = task.Id, now = Now }, Ct));
         await AddComment(inst.Row.Id, task.Id, actor, "برگشت: " + reason);
-        await TaskAction(inst.Row.Id, task.Id, "return", actor, null, null, reason, new JsonObject { ["to"] = to });
+        var data = target ?? [];
+        data["to"] = to;
+        await TaskAction(inst.Row.Id, task.Id, "return", actor, null, null, reason, data);
         Affect(actor, inst.Row.Id, task.Id);
     }
 

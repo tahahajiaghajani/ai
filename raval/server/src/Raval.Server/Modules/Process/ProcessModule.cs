@@ -52,6 +52,7 @@ public sealed class ProcessModule : IModule
         InstanceEndpoints.Map(api);
         TaskEndpoints.Map(api);
         KartableEndpoints.Map(api);
+        KartableActions.Map(api);
         DecisionEndpoints.Map(api);
     }
 }

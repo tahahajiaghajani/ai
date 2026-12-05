@@ -80,10 +80,24 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Kartable (Persian inbox):** folders current (assigned or claimable by me/my groups/units/roles), follow-up
   (cases I started or forwarded), done, drafts, group queues; actions on a task: complete with outcome
   (approve/reject/custom), claim/unclaim, **forward/refer** with a margin note kept in history, CC
-  (informational copy), **return** to previous step or initiator with reason, «در انتظار اطلاعات» that pauses
-  the SLA, add comment/attachments, delegate. Delegation (`iam.delegations`) honoured in candidate resolution;
-  audit "done by X on behalf of Y". **Maker-checker:** the initiator (and anyone who did an earlier step marked
-  exclusive) cannot complete an approval step when `SecuritySettings.MakerChecker` is on.
+  (informational copy), **return** with reason to the previous step, the initiator, or any earlier completed step
+  of the case's path (same scope, not a multi-instance step, not into a parallel branch that has joined since; to
+  the person who did it there), «در انتظار اطلاعات» that pauses the SLA, add comment/attachments, delegate.
+  Delegation (`iam.delegations`) honoured in candidate resolution; audit "done by X on behalf of Y".
+  **Maker-checker:** the initiator (and anyone who did an earlier step marked exclusive) cannot complete an
+  approval step when `SecuritySettings.MakerChecker` is on.
+- **Banking acts:** **initial («پاراف») and signature («امضا»)** of the task's holder, recorded in the task's
+  actions with the person, the time, the step and the SHA-256 seal of the case data they read (the saved form
+  data as they may read it, without their unsent draft, and the case's files); refused when the case changed
+  after the page was read (`seal_changed`) or the same act over the same seal exists (`already_sealed`). A
+  signature re-checks the person: the one-time code of their two-step sign-in, else their password (failures
+  count toward the account's lockout). **Bulk** complete (one outcome the selected steps share), forward (one
+  receiver and margin note) and initial over up to 100 selected tasks, each through the same engine call and
+  checks as the single action, with a result per task (`process.tasks_bulk` audits the whole). **Recall** of a
+  forward while its receiver (or a member of the queue it went to) has not opened or claimed it
+  (`bpm.tasks.opened_at`), back to the holder it replaced. **Printable case file**: letterhead, Jalali dates, the
+  step's form, the steps, initials and signatures with their seals, the history and the files; every opening
+  is audited (`process.case_printed`).
 - **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
   آغازگر»), direct manager of initiator / of previous assignee, manager chain up N levels, expression, lane
   default, round-robin, least-loaded, same as step X.
@@ -99,12 +113,15 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
   history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
-  field states + data), task actions, decisions CRUD + test. The case page gives monitors the variables as the
+  field states + data, the seal, how a signature is confirmed, the steps it may return to), task actions
+  (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
+  decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
   sets or removes only variables they read.
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
-  (nav «کارتابل», group work, with counts), task page, instance page (BPMN viewer with active/completed node
-  highlight, timeline), monitoring list, decision table editor, a home widget «کارهای من».
+  (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder), task
+  page, instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
+  (`/instances/:id/print`), monitoring list, decision table editor, a home widget «کارهای من».
 - Permissions: `StartProcess` to start, `DesignProcess` to model/publish, `MonitorInstances` to see all
   instances, `ManageInstances` for admin actions; participants (initiator, assignees, candidates, CC) see their
   cases; process securable per definition (child of the workspace); instances may have unique permissions.

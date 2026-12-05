@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Dapper;
 using Raval.Core.Access;
+using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
@@ -92,6 +93,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                {{OutcomeLabelSql("t", "t.outcome")}} as outcome_label,
                t.assignee_id, t.delegated_from, t.on_behalf_of, t.instance_id, t.process_id, t.node_id, t.escalation_level,
                jsonb_exists(coalesce(t.return_info, '{}'::jsonb), 'reason') as returned, t.draft_by is not null as has_draft, (t.assignee_id is null) as claimable,
+               case when jsonb_typeof(t.config->'outcomes') = 'array' then t.config->'outcomes' end as outcomes,
                i.number, i.title, i.status as instance_status, i.initiator_id, p.name as process_name, p.key as process_key,
                au.display_name as assignee_name, df.display_name as delegated_from_name, iu.display_name as initiator_name,
                case when t.assignee_id is not null and t.assignee_id <> @me then au.display_name end as acting_for
@@ -183,7 +185,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                    (select string_agg(distinct t.name, '، ') from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_steps,
                    (select string_agg(distinct u.display_name, '، ') from bpm.tasks t join iam.users u on u.id = t.assignee_id
                      where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_assignees,
-                   array(select distinct pp.role from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me) as my_roles
+                   array(select distinct pp.role from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me) as my_roles,
+                   case when i.status = 'active' then (select t.id from bpm.tasks t where t.instance_id = i.id and {ProcessEngine.RecallableSql("t", "me")} limit 1) end as recall_task_id
             from bpm.instances i join bpm.processes p on p.id = i.process_id
             where {where} order by i.started_at desc limit @size offset @offset
             """, args, ct);
@@ -406,7 +409,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             order by a.id
             """, new { instanceId }, ct);
         var actions = await db.Rows("""
-            select 'action' as type, a.id::text as key, a.action, a.note, a.data, a.created_at as at, a.task_id, t.name as task_name,
+            select 'action' as type, a.id::text as key, a.action, a.note, a.data - 'before' as data, a.created_at as at, a.task_id, t.name as task_name,
                    u.display_name as actor_name, tu.display_name as target_name, ob.display_name as on_behalf_of_name
             from bpm.task_actions a
             left join bpm.tasks t on t.id = a.task_id
@@ -449,51 +452,32 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var model = await models.Get(inst.VersionId, ct: ct);
         var contribute = rights.View;
 
-        // form: schema + field states + data
+        // a holder opening the page has seen the task: a forward to them can no longer be recalled
+        if (acting is not null && task.Status == "open") await engine.MarkOpened(me, task.Id, ct);
+
+        // form: schema + field states + data. Every viewer of the case reaches this page (CC, candidates, monitors): the data
+        // is read the way the record page reads it (sensitive values masked without ViewSensitive, fields hidden for the
+        // person removed), and fields this step hides are not sent at all — hiding them is not left to the browser
         object? form = null;
-        if (task.FormKey is not null)
-        {
-            var mode = task.Config?["formMode"].S() ?? "case";
-            var recordId = mode == "case" ? inst.RecordId : task.RecordId;
-            JsonObject? schema = null;
-            Dictionary<string, string>? states = null;
-            JsonObject data;
-            IReadOnlyList<FormField>? fields = null;
-            if (Forms is { } forms && task.FormId is { } fid && await forms.GetForm(fid, task.FormVersion, ct) is { } def)
-            {
-                schema = def.Schema;
-                fields = forms.Fields(def.Schema);
-                states = ProcessEngine.EffectiveStates(task.FieldStates, task.Config?["defaultFieldState"].S(), fields);
-            }
-            else states = ProcessEngine.EffectiveStates(task.FieldStates, null, null);
-            var ownDraft = task.DraftBy == me && task.Data is not null;
-            if (ownDraft) data = task.Data!;
-            else if (recordId is { } rid && Forms is { } f2 && await f2.GetRecordData(rid, ct) is { } rec) data = rec;
-            else if (task.Status is "completed" && task.Data is { } done) data = done;
-            else
-            {
-                data = [];
-                foreach (var (k, v) in inst.Variables)
-                    if (k is not ("tasks" or "outcome") && (fields is null || fields.Any(x => x.Key == k))) data[k] = v?.DeepClone();
-            }
-            // every viewer of the case reaches this page (CC, candidates, monitors): the data is read the way the record page
-            // reads it (sensitive values masked without ViewSensitive, fields hidden for the person removed), and fields
-            // this step hides are not sent at all — hiding them is not left to the browser
-            if (!ownDraft && Forms is { } f3 && task.FormId is { } formId) data = await f3.ForReader(who, formId, task.FormVersion, recordId, data, ct);
-            if (states is not null)
-                foreach (var (k, st) in states)
-                    if (st == "hidden") data.Remove(k);
+        var reading = await engine.ReadTask(who, task, inst, withDraft: true, ct);
+        if (reading is { } r)
             form = new
             {
-                formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, mode, schema, fieldStates = ProcessEngine.StatesJson(states), data, recordId,
-                readOnly = !holder || task.Status != "open", available = schema is not null || Forms is null,
+                formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, r.Mode, r.Schema, fieldStates = ProcessEngine.StatesJson(r.States), r.Data, r.RecordId,
+                readOnly = !holder || task.Status != "open", available = r.Schema is not null || Forms is null,
             };
-        }
+        // the seal of what the holder reads here (their unsent draft aside): initials and signatures are given over it
+        var attest = holder && task.Status == "open" && inst.Status == "active";
+        var seal = attest ? await engine.SealOf(who, task, inst, ct, reading is { OwnDraft: false } ? reading : null) : null;
+        var signWith = attest ? await AuthModule.ReauthenticateWith(me, services, ct) : null;
         // the same previous step the engine would return to, offered only when returning there cannot strand the case
         var previous = holder ? await db.One<(string? NodeId, Guid? By)>(EngineRun.PreviousStepSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct) : default;
         var hasPrevious = previous.NodeId is { } prevId && previous.By is not null && model.Nodes.TryGetValue(prevId, out var prevNode)
             && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.CanReturn(prevId, task.NodeId);
         var regular = task.Kind is not ("info" or "rework");
+        var returnSteps = holder && task.Status == "open" && regular && task.ActionAllowed("return")
+            ? EngineRun.ReturnTargets(model, task, await db.Query<ReturnTargetRow>(EngineRun.ReturnTargetsSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct))
+            : [];
         var actions = new
         {
             complete = holder && task.Status == "open" && inst.Status == "active",
@@ -504,12 +488,16 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             @delegate = task.Status == "open" && regular && holder && task.ActionAllowed("delegate"),
             returnPrevious = task.Status == "open" && regular && holder && task.ActionAllowed("return") && hasPrevious,
             returnInitiator = task.Status == "open" && regular && holder && task.ActionAllowed("return") && inst.InitiatorId is not null,
+            returnStep = returnSteps.Count > 0,
             requestInfo = task.Status == "open" && regular && holder && task.ActionAllowed("requestInfo"),
             cancelInfo = task.Status == "waiting" && holder,
             saveDraft = task.Status == "open" && holder && task.FormKey is not null,
             comment = contribute,
             attach = contribute,
             reassign = task.Open && rights.Manage,
+            paraf = attest,
+            sign = attest && signWith is not null,
+            recall = task.Status == "open" && inst.Status == "active" && await engine.CanRecall(me, task.Id, ct),
         };
         var node = model.Nodes.GetValueOrDefault(task.NodeId);
         var names = await db.Rows("""
@@ -551,9 +539,63 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             actions,
             makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
             canAct = holder,
+            seal,
+            signWith,
+            returnSteps = returnSteps.Select(x => new { x.NodeId, x.Name, x.ByName, x.CompletedAt }),
             infoRequests = info,
             history = await Timeline(inst.Id, ct),
             attachments = await Attachments(inst.Id, ct),
+        };
+    }
+
+    // ====================================================================================== printable case file
+    /// <summary>
+    /// The case file to print («نسخهٔ چاپی پرونده»), for anyone who may see the case: its header, the form data as the person
+    /// reads it on the given step's page (else on the latest step with a form; monitors without one get the case data as the
+    /// case page shows it to them), the steps, the history, every initial and signature (person, time, step, seal) and the
+    /// files. Printing is audited.
+    /// </summary>
+    public async Task<object> CaseFile(UserContext who, Guid id, Guid? taskId, AuditService audit, CancellationToken ct)
+    {
+        var (inst, p, rights) = await Instance(who, id, ct);
+        var formTask = taskId is { } tid
+            ? await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @tid and instance_id = @id", new { tid, id }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.")
+            : await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id = @id and form_key is not null and kind <> 'info' order by created_at desc, id desc limit 1", new { id }, ct);
+        var reading = formTask is null ? null : await engine.ReadTask(who, formTask, inst, withDraft: false, ct);
+        var caseData = reading is null && rights.Monitor ? await engine.ReadCase(who, inst, inst.Variables, ct) : null;
+        var tasks = await db.Rows($"""
+            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome, {OutcomeLabelSql("t", "t.outcome")} as outcome_label,
+                   t.comment, au.display_name as assignee_name, cu.display_name as completed_by_name, ob.display_name as on_behalf_of_name
+            from bpm.tasks t left join iam.users au on au.id = t.assignee_id left join iam.users cu on cu.id = t.completed_by left join iam.users ob on ob.id = t.on_behalf_of
+            where t.instance_id = @id and t.kind <> 'info' order by t.created_at, t.id
+            """, new { id }, ct);
+        var signatures = await db.Rows("""
+            select a.id, a.action, a.created_at as at, a.note, a.data->>'seal' as seal, a.data->>'method' as method, coalesce((a.data->>'bulk')::boolean, false) as bulk,
+                   coalesce(a.data->>'step', t.name) as step, u.display_name as actor_name, ob.display_name as on_behalf_of_name
+            from bpm.task_actions a left join bpm.tasks t on t.id = a.task_id left join iam.users u on u.id = a.actor_id left join iam.users ob on ob.id = a.on_behalf_of
+            where a.instance_id = @id and a.action in ('paraf', 'sign') order by a.created_at, a.id
+            """, new { id }, ct);
+        var initiator = inst.InitiatorId is { } ini ? await db.Scalar<string?>("select display_name from iam.users where id = @ini", new { ini }, ct) : null;
+        await audit.Write(who, "process.case_printed", "instance", id.ToString(), new { inst.Number, task = formTask?.Id }, p.WorkspaceId, ct: ct);
+        return new
+        {
+            instance = new
+            {
+                inst.Id, inst.Number, inst.Title, inst.Status, inst.BusinessKey, inst.StartedAt, inst.EndedAt, inst.EndReason, inst.DueAt, inst.SlaStatus,
+                initiatorName = initiator, process = new { p.Id, p.Key, p.Name },
+            },
+            form = reading is null ? null : new
+            {
+                taskId = formTask!.Id, taskName = formTask.Name, formId = formTask.FormId, version = formTask.FormVersion, reading.Schema,
+                fieldStates = ProcessEngine.StatesJson(reading.States), reading.Data,
+            },
+            variables = caseData?.Data,
+            tasks,
+            history = await Timeline(id, ct),
+            signatures,
+            attachments = await Attachments(id, ct),
+            printedBy = who.DisplayName,
+            printedAt = DateTime.UtcNow,
         };
     }
 

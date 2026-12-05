@@ -243,6 +243,65 @@ public sealed class AuthModule : IModule
         throw Locked();
     }
 
+    /// <summary>
+    /// Proves again, inside a session, that the account's owner is at the keyboard — for an act bound to the person, as a
+    /// signature on a kartable step: the current code of the authenticator app when they enrolled two-step sign-in (taken
+    /// once, as at sign-in), else the password (a local account's here, a directory account's through the directory).
+    /// Wrong answers count toward the lockout as every check inside a session does (<see cref="FailedCheck"/>); call it
+    /// outside a business transaction, or the count would roll back with it. Returns how it was proved: "code" or "password".
+    /// </summary>
+    internal static async Task<string> Reauthenticate(UserContext who, string? password, string? code, IServiceProvider sp, CancellationToken ct)
+    {
+        var u = who.Require();
+        var db = sp.GetRequiredService<Db>();
+        var settings = sp.GetRequiredService<SettingsService>();
+        var sessions = sp.GetRequiredService<SessionStore>();
+        var audit = sp.GetRequiredService<AuditService>();
+        var row = await db.One<(string? Hash, string Source, string? Secret, bool Enabled, DateTime? LockedUntil, string Username, string Status)>("""
+            select password_hash, source, mfa_secret, mfa_enabled, locked_until, username::text, status from iam.users where id = @id and deleted_at is null
+            """, new { id = u.Id }, ct);
+        if (row.Username is null || row.Status != "active") throw ApiException.Forbidden("حساب کاربری شما فعال نیست.");
+        if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        string method;
+        if (row.Enabled && row.Secret is not null)
+        {
+            if (string.IsNullOrWhiteSpace(code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.", "code_required");
+            if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, row.Secret, code, ct))
+            {
+                await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
+                throw ApiException.BadRequest("کد درست نیست.", "bad_code");
+            }
+            method = "code";
+        }
+        else
+        {
+            if (string.IsNullOrEmpty(password)) throw ApiException.BadRequest("گذرواژهٔ حساب را وارد کنید.", "password_required");
+            bool ok;
+            if (row.Source == "local") ok = await PasswordHasher.VerifyAsync(password, row.Hash, ct);
+            else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct)) ok = await dir.Authenticate(row.Username, password, ct) == u.Id;
+            else throw ApiException.BadRequest("گذرواژهٔ این حساب در اینجا بررسی‌شدنی نیست؛ برای امضا، ورود دومرحله‌ای را فعال کنید.", "no_password");
+            if (!ok)
+            {
+                await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
+                throw ApiException.BadRequest("گذرواژه درست نیست.", "bad_password");
+            }
+            method = "password";
+        }
+        await db.Exec("update iam.users set failed_logins = 0 where id = @id", new { id = u.Id }, ct);
+        return method;
+    }
+
+    /// <summary>What <see cref="Reauthenticate"/> will ask a person for: "code", "password", or null when neither can be checked.</summary>
+    internal static async Task<string?> ReauthenticateWith(Guid userId, IServiceProvider sp, CancellationToken ct)
+    {
+        var row = await sp.GetRequiredService<Db>().One<(bool Enabled, string? Secret, string Source)>(
+            "select mfa_enabled, mfa_secret, source from iam.users where id = @userId", new { userId }, ct);
+        if (row.Source is null) return null;
+        if (row.Enabled && row.Secret is not null) return "code";
+        if (row.Source == "local") return "password";
+        return sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct) ? "password" : null;
+    }
+
     private static async Task<IResult> MfaSetup(UserContext who, Db db, SecretProtector protector, SettingsService settings, CancellationToken ct)
     {
         var u = who.Require();
