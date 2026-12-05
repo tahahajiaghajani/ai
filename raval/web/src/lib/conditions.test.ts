@@ -97,3 +97,20 @@ describe("dates: a Jalali day is the Tehran day, as on the server", () => {
     expect(jalaliDate("1404/07/01")).toEqual({ start: Date.parse("2025-09-22T20:30:00Z"), end: Date.parse("2025-09-23T20:30:00Z") });
   });
 });
+
+// The server's ConditionTests.ATextFieldAgainstANumber: a number (an attribute imported from a spreadsheet) equals text
+// holding that number; text against text stays text.
+describe("a text field against a number", () => {
+  const branches: unknown[] = ["0123", "123", "۰۱۲۳", "123.0", "abc", "", undefined, "124"];
+  const c: ConditionContext = { attributes: { branch: 123, code: "123" } };
+  const select = (cond: Condition) => branches.map((b, i) => (evaluate(cond, () => b, c) ? i : -1)).filter((i) => i >= 0);
+
+  it("matches as the server's memory and SQL forms do", () => {
+    expect(select({ field: "branch", op: "eq", ref: "user.attributes.branch" })).toEqual([0, 1, 2, 3]);
+    expect(select({ field: "branch", op: "ne", ref: "user.attributes.branch" })).toEqual([4, 5, 6, 7]);
+    expect(select({ field: "branch", op: "in", value: [123, "abc"] })).toEqual([0, 1, 2, 3, 4]);
+    expect(select({ field: "branch", op: "nin", value: [123, 124] })).toEqual([4, 5, 6]);
+    expect(select({ field: "branch", op: "eq", ref: "user.attributes.code" })).toEqual([1]);
+    expect(select({ field: "branch", op: "in", value: ["123", "124"] })).toEqual([1, 7]);
+  });
+});

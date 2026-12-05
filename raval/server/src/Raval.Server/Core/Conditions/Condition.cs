@@ -499,9 +499,14 @@ public sealed class ConditionSql
                 return $"({present} and case when {isStored} then {Dated(stored, cmp, d)} else {text} end)";
             return $"({present} and {text})";
         }
-        // equality of eq/ne/in/nin as the evaluator's Same: a blank value is IS EMPTY, a date literal as above
+        // a number (a JSON number: a literal, or a person's attribute imported from a spreadsheet cell) against text: text
+        // holding a number equals it as that number, other text compares as text — the evaluator's EqualsLoose (a branch
+        // code "0123" equals the attribute 123; the text "0123" still is not "123")
+        decimal? NumberOf(JsonNode? v) => v is JsonValue jv && jv.GetValueKind() == JsonValueKind.Number ? ConditionEvaluator.Num(v) : null;
+        // equality of eq/ne/in/nin as the evaluator's Same: a blank value is IS EMPTY, a date literal and a number as above
         bool Special(JsonNode? v) =>
-            !ConditionEvaluator.IsBlank(v) && (kind == FieldKind.Date || kind == FieldKind.Text) && ConditionEvaluator.DateLiteral(v) is not null;
+            !ConditionEvaluator.IsBlank(v) && ((kind is FieldKind.Date or FieldKind.Text && ConditionEvaluator.DateLiteral(v) is not null)
+                                               || (kind == FieldKind.Text && NumberOf(v) is not null));
         string Equal(JsonNode? v)
         {
             if (ConditionEvaluator.IsBlank(v)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
@@ -509,6 +514,8 @@ public sealed class ConditionSql
             if (kind == FieldKind.Date && d is { } date) return Dated(col, "=", date);
             if (kind == FieldKind.Text && d is { } dt)
                 return $"(case when {isStored} then {Dated(stored, "=", dt)} else {lhs} = {Typed(v)} end)";
+            if (kind == FieldKind.Text && NumberOf(v) is { } n)
+                return $"(case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) = {P(n)}::numeric else {lhs} = {Typed(v)} end)";
             return $"({lhs} = {Typed(v)})";
         }
 
@@ -545,7 +552,7 @@ public sealed class ConditionSql
             case "nin":
             {
                 var items = right as JsonArray ?? [];
-                // a date column, or a date literal among the values: each value as eq compares it (a Jalali day is its Tehran day)
+                // a date column, or a date literal or a number against text among the values: each value as eq compares it
                 if (kind == FieldKind.Date || items.Any(Special))
                 {
                     var anyOf = items.Count == 0 ? "false" : "(" + string.Join(" or ", items.Select(Equal)) + ")";

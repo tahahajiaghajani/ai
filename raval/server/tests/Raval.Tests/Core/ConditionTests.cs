@@ -166,6 +166,47 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         Assert.True(ConditionEvaluator.Evaluate(JsonNode.Parse(cases[1].Json), k => k == "items" ? variable : null, Ctx));
         Assert.False(ConditionEvaluator.Evaluate(JsonNode.Parse(cases[5].Json), k => k == "items" ? variable : null, Ctx));
     }
+
+    /// <summary>
+    /// ACCESS.md's row filter (branch = user.attributes.branch) with branch codes kept as text in the items and the person's
+    /// attribute imported as a number (UserImport keeps a spreadsheet cell's type): a number equals text holding that number,
+    /// in memory (single items: edit, delete, a case's view) and in SQL (lists, scheduled rules) alike; a text literal still
+    /// compares as text («0123» is not «123»).
+    /// </summary>
+    [DbFact]
+    public async Task ATextFieldAgainstANumber()
+    {
+        var ctx = new ConditionContext { UserId = Guid.NewGuid(), Attributes = new JsonObject { ["branch"] = 123, ["code"] = "123" } };
+        JsonObject[] rows =
+        [
+            new() { ["branch"] = "0123" }, new() { ["branch"] = "123" }, new() { ["branch"] = "۰۱۲۳" }, new() { ["branch"] = "123.0" },
+            new() { ["branch"] = "abc" }, new() { ["branch"] = "" }, new(), new() { ["branch"] = "124" },
+        ];
+        (string Json, int[] Matches)[] cases =
+        [
+            ("""{"field":"branch","op":"eq","ref":"user.attributes.branch"}""", [0, 1, 2, 3]),
+            ("""{"field":"branch","op":"ne","ref":"user.attributes.branch"}""", [4, 5, 6, 7]),
+            ("""{"field":"branch","op":"eq","value":123}""", [0, 1, 2, 3]),
+            ("""{"field":"branch","op":"in","value":[123,"abc"]}""", [0, 1, 2, 3, 4]),
+            ("""{"field":"branch","op":"nin","value":[123,124]}""", [4, 5, 6]),
+            ("""{"not":{"field":"branch","op":"eq","value":123}}""", [4, 5, 6, 7]),
+            // text against text stays text (round 3: 09121234567 is not 9121234567)
+            ("""{"field":"branch","op":"eq","ref":"user.attributes.code"}""", [1]),
+            ("""{"field":"branch","op":"in","value":["123","124"]}""", [1, 7]),
+        ];
+        await using var conn = await db.Db.OpenAsync();
+        foreach (var (json, matches) in cases)
+        {
+            var c = JsonNode.Parse(json);
+            var memory = rows.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(c, k => x.r[k]?.DeepClone(), ctx)).Select(x => x.i).ToList();
+            var args = new DynamicParameters();
+            var where = new ConditionSql(k => k == "branch" ? (ConditionSql.JsonField("t.data", k, FieldKind.Text), FieldKind.Text) : null, ctx, args).Compile(c);
+            args.Add("rows", rows.Select(r => r.ToJsonString()).ToArray());
+            var sql = (await conn.QueryAsync<int>($"select (t.i - 1)::int from unnest(@rows::jsonb[]) with ordinality as t(data, i) where {where} order by 1", args)).ToList();
+            Assert.True(matches.SequenceEqual(memory) && matches.SequenceEqual(sql),
+                $"{json}: memory [{string.Join(",", memory)}], SQL [{string.Join(",", sql)}], expected [{string.Join(",", matches)}]");
+        }
+    }
 }
 
 public sealed class DbTheoryAttribute : TheoryAttribute
