@@ -641,7 +641,7 @@ internal sealed class AiScheduler : IDisposable
                 case ExecStatus.Retry:
                     // what still runs is all the provider takes now: no call goes into the slot it just refused (and with
                     // nothing running, none at all until its pause is over)
-                    t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter);
+                    t.Limiter.OnOverload(now, _policy.Aimd, t.Running, r.RetryAfter, batch[0].StartedAt);
                     foreach (var item in batch) Requeue(item, t, now, finished, r.Error, r.RetryAfter);
                     break;
                 case ExecStatus.Fallback:

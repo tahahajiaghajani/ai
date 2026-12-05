@@ -16,8 +16,9 @@ internal sealed record AimdPolicy(int TargetFirstTokenMs = 8000, double MinToken
 /// many. It cuts the limit to the calls still running (at least one) every time — the cooldown never swallows it — and
 /// holds the limit there for the provider's Retry-After (at least the cooldown, up to a minute): no growth and no idle
 /// reset meanwhile. When nothing else ran on the provider, even one call is too many: the target takes no call until
-/// the Retry-After is over, and then one call probes it (the limit grows back from one as calls are answered). 429s
-/// that keep coming double the pauses (the provider's capacity really is lower: probe less often), and only a minute
+/// the Retry-After is over, and then one call probes it (the limit grows back from one as calls are answered). The
+/// refusals of calls that were already on their way when an overload began are that one overload; a call sent after it
+/// and refused again doubles the pauses (the provider's capacity really is lower: probe less often), and only a minute
 /// without a 429 lets an idle target go back to its configured slots.
 /// </para>
 /// </summary>
@@ -29,6 +30,8 @@ internal sealed class AimdLimiter
     private DateTimeOffset _lastDecrease = DateTimeOffset.MinValue;
     private DateTimeOffset _holdUntil = DateTimeOffset.MinValue;
     private DateTimeOffset _closedUntil = DateTimeOffset.MinValue;
+    /// <summary>When the overload now going on began (its first 429): calls sent before it were refused together with it.</summary>
+    private DateTimeOffset _overloadSince = DateTimeOffset.MinValue;
     /// <summary>Until when a new 429 counts as the provider still refusing (the streak goes on) and an idle target keeps its cut.</summary>
     private DateTimeOffset _overloadMemory = DateTimeOffset.MinValue;
     private int _overloadStreak;
@@ -112,16 +115,22 @@ internal sealed class AimdLimiter
         }
     }
 
-    /// <summary>The provider itself said it is overloaded (HTTP 429) while <paramref name="running"/> other calls ran on
-    /// it: the limit drops to those (at least one) and stays there for the Retry-After; with none running the target takes
-    /// no call at all until then.</summary>
-    public void OnOverload(DateTimeOffset now, AimdPolicy p, int running = int.MaxValue, TimeSpan? retryAfter = null)
+    /// <summary>The provider itself said it is overloaded (HTTP 429) to a call sent at <paramref name="startedAt"/> (null:
+    /// unknown, counted as sent after any earlier 429), while <paramref name="running"/> other calls ran on it: the limit
+    /// drops to those (at least one) and stays there for the Retry-After; with none running the target takes no call at
+    /// all until then.</summary>
+    public void OnOverload(DateTimeOffset now, AimdPolicy p, int running = int.MaxValue, TimeSpan? retryAfter = null, DateTimeOffset? startedAt = null)
     {
         lock (_gate)
         {
             var pause = Math.Max(p.CooldownSeconds, retryAfter?.TotalSeconds ?? 0);
-            // 429s that keep coming mean the provider's capacity really is lower
-            _overloadStreak = now < _overloadMemory ? _overloadStreak + 1 : 1;
+            // a call already on its way when this overload began is refused with it (a burst of 429s for the calls that ran
+            // at the spike is one overload); one sent after it and refused again means the provider still takes less
+            if (startedAt is not { } sent || sent > _overloadSince)
+            {
+                _overloadStreak = now < _overloadMemory ? _overloadStreak + 1 : 1;
+                _overloadSince = now;
+            }
             var memory = now + TimeSpan.FromSeconds(Math.Max(60, 4 * pause));
             if (memory > _overloadMemory) _overloadMemory = memory;
             if (now - _lastDecrease >= TimeSpan.FromSeconds(p.CooldownSeconds)) _limit = Math.Max(1, Math.Floor(_limit * p.Decrease));

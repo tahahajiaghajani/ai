@@ -660,6 +660,44 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ARefusedSpikeOfTheCallsInFlightIsOneOverload()
+    {
+        // four calls run on a 4-slot provider when it spikes once: all four are refused together with Retry-After 4 s, and
+        // it answers every call in 2 s from then on
+        _s.Policy = _s.Policy with { ReservedInteractiveSlots = 0, PerUserConcurrency = 10 };
+        Targets(Target(capacity: 4));
+        var calls = Enumerable.Range(0, 30).Select(i => Chat(i % 10)).ToList();
+        foreach (var w in calls) _s.Enqueue(w);
+        await Wait.Until(() => _exec.RunningCount == 4, what: "four calls sent");
+        _time.Advance(TimeSpan.FromSeconds(1));
+        foreach (var w in calls.Where(_exec.IsRunning).ToList()) _exec.Finish(w, TooMany(4));
+        await Task.Delay(200);
+        var t = _s.Target("t1")!;
+        var spike = _time.GetUtcNow();
+        // one overload: held for its Retry-After (at least the 5-second cooldown), not doubled once per call in flight
+        Assert.Equal(TimeSpan.FromSeconds(5), t.Limiter.HeldUntil - spike);
+        var startedAt = new Dictionary<long, DateTimeOffset>();
+        var most = 0;
+        for (var second = 1; second <= 30 && calls.Any(w => !w.IsFinished); second++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            foreach (var w in calls.Where(_exec.IsRunning).ToList())
+            {
+                if (!startedAt.TryGetValue(w.Id, out var at)) startedAt[w.Id] = at = _time.GetUtcNow();
+                if (_time.GetUtcNow() - at >= TimeSpan.FromSeconds(2)) _exec.Finish(w);
+            }
+            await Task.Delay(20);
+            _s.Tick();
+            await Task.Delay(20);
+            most = Math.Max(most, _exec.RunningCount);
+        }
+        // the limit grows back to the four slots within seconds of the pause
+        Assert.Equal(4, most);
+        Assert.Equal(TimeSpan.FromSeconds(5), t.Limiter.HeldUntil - spike);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task MemoryPressureHoldsBackgroundAndBulk()
     {
         Targets(Target(capacity: 4));
