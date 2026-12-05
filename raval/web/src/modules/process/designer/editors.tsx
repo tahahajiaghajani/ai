@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip } from "antd";
 import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
+import { SKILL_LEVELS } from "@/lib/skills";
 
 /**
  * Commits what is still being typed: a LazyInput writes to the diagram only on blur, so anything that reads the diagram
@@ -124,7 +125,7 @@ export const RULES: { value: string; label: string }[] = [
   { value: "user", label: "کاربر مشخص" },
   { value: "candidates", label: "صف (کاربران، گروه‌ها، واحدها، سمت‌ها)" },
   { value: "initiator", label: "آغازگر پرونده" },
-  { value: "initiatorRole", label: "سمت در واحد یا شعبهٔ آغازگر" },
+  { value: "roleInUnit", label: "سمت در یک واحد (شعبهٔ آغازگر یا شعبهٔ پرونده)" },
   { value: "initiatorManager", label: "مدیر مستقیم آغازگر" },
   { value: "previousAssigneeManager", label: "مدیر انجام‌دهندهٔ مرحلهٔ قبل" },
   { value: "managerChain", label: "زنجیرهٔ مدیران (چند سطح بالاتر)" },
@@ -132,24 +133,85 @@ export const RULES: { value: string; label: string }[] = [
   { value: "sameAs", label: "همان انجام‌دهندهٔ مرحلهٔ دیگر" },
   { value: "roundRobin", label: "چرخشی بین افراد" },
   { value: "leastLoaded", label: "کم‌بارترین فرد" },
+  { value: "skill", label: "بر اساس مهارت" },
   { value: "expression", label: "عبارت (پیشرفته)" },
   { value: "variable", label: "از یک متغیر یا فیلد فرم" },
   { value: "lane", label: "قاعدهٔ خط (lane)" },
 ];
 
+/** Where a role-in-unit or unit-manager rule finds its unit. */
+export const UNIT_SOURCES: { value: string; label: string }[] = [
+  { value: "initiator", label: "واحد آغازگر پرونده" },
+  { value: "variable", label: "واحدی که در فرم یا یک متغیر آمده" },
+  { value: "fixed", label: "یک واحد مشخص" },
+  { value: "expression", label: "عبارت (پیشرفته)" },
+];
+
+const UNIT_KIND_LABEL: Record<string, string> = { organization: "سازمان", region: "منطقه/استان", branch: "شعبه", department: "اداره", team: "گروه کاری" };
+
+/**
+ * The rule as the editor shows it: «سمت در واحد آغازگر» of older models (initiatorRole) is a role in a unit whose unit
+ * comes from the initiator, and a unit manager with a fixed {unitId} and no source is a fixed unit.
+ */
+export function normalizeAssignment(v?: Record<string, any> | null): Record<string, any> {
+  const a = { ...(v ?? {}) };
+  if (a.rule === "initiatorRole") return { ...a, rule: "roleInUnit", unitFrom: "initiator" };
+  if (a.rule === "unitManager" && !a.unitFrom) return { ...a, unitFrom: a.unitId ? "fixed" : "initiator" };
+  if (a.rule === "roleInUnit" && !a.unitFrom) return { ...a, unitFrom: "initiator" };
+  return a;
+}
+
+/** The unit of a role-in-unit or unit-manager rule: its source and the nearest unit of a kind above it. */
+function UnitSourceEditor({ v, set, unitKinds }: { v: Record<string, any>; set: (patch: Record<string, any>) => void; unitKinds: string[] }) {
+  const from = v.unitFrom ?? "initiator";
+  return (
+    <>
+      <Select style={{ width: "100%", marginBottom: 6 }} value={from} options={UNIT_SOURCES} aria-label="منبع واحد"
+        onChange={(unitFrom) => set({ unitFrom, unitId: undefined, unitName: undefined, unitVariable: undefined, unitExpression: undefined })} />
+      {from === "variable" && (
+        <div style={{ marginBottom: 6 }}>
+          <LazyInput ltr value={v.unitVariable} placeholder="branch یا branch.code" onCommit={(unitVariable) => set({ unitVariable: unitVariable || undefined })} />
+          <div className="muted" style={{ fontSize: 12 }}>شناسه، کد یا نام واحد را در این متغیر بگذارید.</div>
+        </div>
+      )}
+      {from === "fixed" && (
+        <div style={{ marginBottom: 6 }}>
+          <PrincipalPicker types={["org_unit"]} style={{ width: "100%" }} placeholder="واحد"
+            value={v.unitId ? { type: "org_unit", id: v.unitId, name: v.unitName ?? "" } : null}
+            onChange={(p: Principal | null) => set({ unitId: p?.id ?? undefined, unitName: p?.name })} />
+        </div>
+      )}
+      {from === "expression" && (
+        <div style={{ marginBottom: 6 }}>
+          <LazyInput ltr value={v.unitExpression} placeholder="amount > 5e9 ? 'HQ-CREDIT' : branchCode" onCommit={(unitExpression) => set({ unitExpression: unitExpression || undefined })} />
+        </div>
+      )}
+      <Select style={{ width: "100%", marginBottom: 6 }} allowClear placeholder="نزدیک‌ترین واحد بالاتر از نوع … (اختیاری، مثلاً شعبه)" value={v.unitKind}
+        options={unitKinds.map((k) => ({ value: k, label: UNIT_KIND_LABEL[k] ?? k }))} onChange={(unitKind) => set({ unitKind })} />
+    </>
+  );
+}
+
 /** Who does a task: the assignment rule and its parameters. */
-export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks, allowNone }: {
+export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks, allowNone, skills = [] }: {
   value?: Record<string, any> | null;
   onChange: (v: Record<string, any> | undefined) => void;
   roles: { id: string; name: string }[];
   unitKinds: string[];
   userTasks: { id: string; name: string }[];
   allowNone?: boolean;
+  skills?: { id: string; name: string; category?: string | null }[];
 }) {
-  const v = value ?? {};
+  const v = normalizeAssignment(value);
   const rule: string | undefined = v.rule;
   const set = (patch: Record<string, any>) => onChange({ ...v, ...patch });
   const principals: Principal[] = (v.principals ?? []).map((p: any) => ({ type: p.type, id: p.id, name: p.name ?? p.id }));
+  const setPrincipals = (ps: Principal[]) => set({ principals: ps.length ? ps.map((p) => ({ type: p.type, id: p.id, name: p.name })) : undefined });
+  const subUnits = (label: string) => (
+    <Checkbox checked={!!v.includeSubUnits} onChange={(e) => set({ includeSubUnits: e.target.checked || undefined })} style={{ marginTop: 6 }}>
+      {label}
+    </Checkbox>
+  );
   return (
     <div>
       <Select
@@ -158,39 +220,92 @@ export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks,
         allowClear={allowNone}
         placeholder="قاعدهٔ تخصیص"
         options={RULES}
-        onChange={(r) => (r ? onChange({ rule: r }) : onChange(undefined))}
+        aria-label="قاعدهٔ تخصیص"
+        onChange={(r) => (r ? onChange({ rule: r, ...(r === "roleInUnit" || r === "unitManager" ? { unitFrom: "initiator" } : {}) }) : onChange(undefined))}
       />
       {(rule === "user" || rule === "candidates" || rule === "roundRobin" || rule === "leastLoaded") && (
-        <PrincipalPicker
-          multiple
-          types={rule === "user" ? ["user"] : ["user", "group", "org_unit", "role"]}
-          value={principals}
-          style={{ width: "100%" }}
-          onChange={(ps: Principal[]) => set({ principals: ps.map((p) => ({ type: p.type, id: p.id, name: p.name })) })}
-        />
-      )}
-      {rule === "initiatorRole" && (
         <>
-          <Select style={{ width: "100%", marginBottom: 6 }} placeholder="سمت" value={v.roleId} showSearch optionFilterProp="label"
+          <PrincipalPicker
+            multiple
+            types={rule === "user" ? ["user"] : ["user", "group", "org_unit", "role"]}
+            value={principals}
+            style={{ width: "100%" }}
+            onChange={setPrincipals}
+          />
+          {rule !== "user" && subUnits("واحدها و سمت‌های واحدها با زیرواحدهایشان")}
+          {(rule === "roundRobin" || rule === "leastLoaded") && (
+            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+              کسانی که در مرخصی‌اند (جانشین دارند)، بیرون از ساعت کاری خود هستند یا ظرفیتشان پر است کنار گذاشته می‌شوند؛ کم‌باری با اولویت و مهلت کارهای باز سنجیده می‌شود.
+            </div>
+          )}
+        </>
+      )}
+      {rule === "roleInUnit" && (
+        <>
+          <Select style={{ width: "100%", marginBottom: 6 }} placeholder="سمت" value={v.roleId} showSearch optionFilterProp="label" aria-label="سمت"
             options={roles.map((r) => ({ value: r.id, label: r.name }))}
-            onChange={(roleId) => set({ roleId, roleName: roles.find((r) => r.id === roleId)?.name })} />
-          <Select style={{ width: "100%" }} allowClear placeholder="نزدیک‌ترین واحد از نوع … (اختیاری، مثلاً branch)" value={v.unitKind}
-            options={unitKinds.map((k) => ({ value: k, label: k }))} onChange={(unitKind) => set({ unitKind })} />
+            onChange={(roleId) => set({ rule: "roleInUnit", roleId, roleName: roles.find((r) => r.id === roleId)?.name })} />
+          <UnitSourceEditor v={v} set={(p) => set({ rule: "roleInUnit", ...p })} unitKinds={unitKinds} />
+          <Select style={{ width: "100%" }} value={v.pick ?? "queue"} aria-label="چند دارنده"
+            options={[{ value: "queue", label: "چند دارنده: صف مشترک آن‌ها" }, { value: "leastLoaded", label: "چند دارنده: کم‌بارترینِ در دسترس" }]}
+            onChange={(pick) => set({ rule: "roleInUnit", pick: pick === "queue" ? undefined : pick })} />
+          {subUnits("دارندگان سمت در زیرواحدها هم")}
         </>
       )}
       {rule === "managerChain" && (
         <InputNumber min={1} max={10} value={v.levels ?? 1} onChange={(levels) => set({ levels })} prefix="سطح" style={{ width: "100%" }} />
       )}
-      {rule === "unitManager" && (
-        <PrincipalPicker types={["org_unit"]} style={{ width: "100%" }}
-          value={v.unitId ? { type: "org_unit", id: v.unitId, name: v.unitName ?? "" } : null}
-          onChange={(p: Principal | null) => set({ unitId: p?.id, unitName: p?.name })} />
+      {rule === "unitManager" && <UnitSourceEditor v={v} set={set} unitKinds={unitKinds} />}
+      {rule === "skill" && (
+        <>
+          <ListEditor
+            value={v.skills ?? []}
+            empty={{ skillId: undefined, minLevel: 1 }}
+            addLabel="افزودن مهارت"
+            onChange={(rows) => set({ skills: rows.length ? rows : undefined })}
+            columns={[
+              {
+                key: "skillId", placeholder: "مهارت",
+                render: (x, setX) => (
+                  <Select style={{ width: "100%" }} value={x} placeholder="مهارت" showSearch optionFilterProp="label" aria-label="مهارت"
+                    options={skills.map((s) => ({ value: s.id, label: s.category ? `${s.name} (${s.category})` : s.name }))} onChange={setX} />
+                ),
+              },
+              {
+                key: "minLevel", placeholder: "کمینهٔ سطح", width: 150,
+                render: (x, setX) => (
+                  <Select style={{ width: "100%" }} value={x ?? 1} aria-label="کمینهٔ سطح" onChange={setX}
+                    options={SKILL_LEVELS.map((l) => ({ value: l.value, label: `${l.label} یا بالاتر` }))} />
+                ),
+              },
+            ]}
+          />
+          {skills.length === 0 && <div className="muted" style={{ fontSize: 12 }}>هنوز مهارتی تعریف نشده است (مدیریت ← مهارت‌ها و ظرفیت).</div>}
+          <div style={{ marginTop: 6 }}>
+            <PrincipalPicker multiple types={["user", "group", "org_unit", "role"]} value={principals} style={{ width: "100%" }}
+              placeholder="فقط از میان … (اختیاری)" onChange={setPrincipals} />
+          </div>
+          <Select style={{ width: "100%", marginTop: 6 }} value={v.pick ?? "leastLoaded"} aria-label="انتخاب از میان واجدان"
+            options={[{ value: "leastLoaded", label: "کم‌بارترینِ در دسترس واجد شرایط" }, { value: "queue", label: "صف مشترک همهٔ واجدان شرایط" }]}
+            onChange={(pick) => set({ pick: pick === "leastLoaded" ? undefined : pick })} />
+        </>
       )}
       {rule === "sameAs" && (
         <Select style={{ width: "100%" }} placeholder="مرحله" value={v.nodeId} options={userTasks.map((t) => ({ value: t.id, label: t.name }))} onChange={(nodeId) => set({ nodeId })} />
       )}
-      {rule === "expression" && <LazyInput textarea rows={2} ltr value={v.expression} placeholder='approverId یا ["ali", "sara"]' onCommit={(expression) => set({ expression })} />}
-      {rule === "variable" && <LazyInput ltr value={v.variable} placeholder="approver" onCommit={(variable) => set({ variable })} />}
+      {rule === "expression" && (
+        <>
+          <LazyInput textarea rows={2} ltr value={v.expression} placeholder={'approverId یا ["ali", "group:کارشناسان", "role:branch_head@B12"]'} onCommit={(expression) => set({ expression })} />
+          {subUnits("واحدهایی که برمی‌گرداند با زیرواحدهایشان")}
+        </>
+      )}
+      {rule === "variable" && (
+        <>
+          <LazyInput ltr value={v.variable} placeholder="approver" onCommit={(variable) => set({ variable })} />
+          <div className="muted" style={{ fontSize: 12 }}>کاربر، «group:نام گروه»، «unit:کد واحد» یا «role:کد سمت@کد واحد» — یا فهرستی از آن‌ها.</div>
+          {subUnits("واحدهایی که در آن آمده با زیرواحدهایشان")}
+        </>
+      )}
     </div>
   );
 }

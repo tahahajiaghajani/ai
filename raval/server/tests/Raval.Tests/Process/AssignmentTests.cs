@@ -256,4 +256,244 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(0, Total(await Kartable(maker))); // not listed for her as his substitute
         Assert.Equal(1, Total(await Kartable(manager)));
     }
+
+    private async Task SetCode(Guid unit, string code) => await app.Database.Db.Exec("update iam.org_units set code = @code where id = @unit", new { unit, code });
+
+    private async Task<Guid> Skill(string name)
+    {
+        var id = Guid.CreateVersion7();
+        await app.Database.Db.Exec("insert into iam.skills (id, code, name) values (@id, @code, @name)", new { id, code = Uniq("sk"), name });
+        return id;
+    }
+
+    private async Task HasSkill(Guid user, Guid skill, int level) =>
+        await app.Database.Db.Exec("insert into iam.user_skills (user_id, skill_id, level) values (@user, @skill, @level)", new { user, skill, level = (short)level });
+
+    private async Task Profile(Guid user, int? capacity = null, short[]? days = null, string? start = null, string? end = null) =>
+        await app.Database.Db.Exec("""
+            insert into iam.work_profiles (user_id, capacity, work_days, work_start, work_end) values (@user, @capacity, @days, @start, @end)
+            on conflict (user_id) do update set capacity = excluded.capacity, work_days = excluded.work_days, work_start = excluded.work_start, work_end = excluded.work_end
+            """, new { user, capacity, days, start, end });
+
+    [DbFact]
+    public async Task RoleInAUnitFromAVariableAFixedUnitOrWithItsSubUnits()
+    {
+        var region = await app.CreateUnit("منطقهٔ شمال", kind: "region");
+        var branch = await app.CreateUnit("شعبهٔ تجریش", region, "branch");
+        var code = Uniq("B");
+        await SetCode(branch, code);
+        var dept = await app.CreateUnit("اعتبارات تجریش", branch, "department");
+        var head = await app.CreateUser(Uniq("tj_head"), orgUnitId: branch);
+        var expert = await app.CreateUser(Uniq("tj_exp"), orgUnitId: dept);
+        var starter = await app.CreateUser(Uniq("tj_start")); // a head-office clerk in no unit
+        var chief = await app.CreateRole(Uniq("chief"), "رئیس شعبه");
+        var analyst = await app.CreateRole(Uniq("analyst"), "تحلیلگر اعتبار");
+        await app.GiveRole(head, chief, branch);
+        await app.GiveRole(expert, analyst, dept);
+
+        // the branch chosen on the form (its code) routes to its head, wherever the initiator works
+        var byCode = await app.Deploy(OneStep(new { assignment = new { rule = "roleInUnit", roleId = chief, unitFrom = "variable", unitVariable = "branch.code" } }));
+        Assert.Equal(head, (await app.OneTask((await app.Start(byCode, starter, new { branch = new { code } })).InstanceId)).AssigneeId);
+        // a department chosen on the form (its id): the nearest branch at or above it
+        var nearest = await app.Deploy(OneStep(new { assignment = new { rule = "roleInUnit", roleId = chief, unitFrom = "variable", unitVariable = "unit", unitKind = "branch" } }));
+        Assert.Equal(head, (await app.OneTask((await app.Start(nearest, starter, new { unit = dept.ToString() })).InstanceId)).AssigneeId);
+        // an expression naming the unit by its name
+        var byName = await app.Deploy(OneStep(new { assignment = new { rule = "roleInUnit", roleId = chief, unitFrom = "expression", unitExpression = "'شعبهٔ ' + city" } }));
+        Assert.Equal(head, (await app.OneTask((await app.Start(byName, starter, new { city = "تجریش" })).InstanceId)).AssigneeId);
+
+        // the analyst sits in a department of the branch: found with sub-units, not without (an incident naming the role)
+        var withSub = await app.Deploy(OneStep(new { assignment = new { rule = "roleInUnit", roleId = analyst, unitFrom = "fixed", unitId = branch, includeSubUnits = true } }));
+        Assert.Equal(expert, (await app.OneTask((await app.Start(withSub, starter)).InstanceId)).AssigneeId);
+        var without = await app.Deploy(OneStep(new { assignment = new { rule = "roleInUnit", roleId = analyst, unitFrom = "fixed", unitId = branch } }));
+        var none = await app.Start(without, starter);
+        Assert.Contains("تحلیلگر اعتبار", Assert.Single(await app.Incidents(none.InstanceId)).Error);
+
+        // two analysts in two departments: a queue of the role in both, seen by each holder and nobody else
+        var dept2 = await app.CreateUnit("ارزی تجریش", branch, "department");
+        var expert2 = await app.CreateUser(Uniq("tj_exp2"), orgUnitId: dept2);
+        await app.GiveRole(expert2, analyst, dept2);
+        var queue = await app.OneTask((await app.Start(withSub, starter)).InstanceId);
+        Assert.Null(queue.AssigneeId);
+        Assert.Equal(new[] { $"{analyst}:{dept}", $"{analyst}:{dept2}" }.Order(), queue.CandidateRoleKeys.Order());
+        Assert.Equal(1, Total(await Kartable(expert2)));
+        var teller = await app.CreateUser(Uniq("tj_teller"), orgUnitId: dept2);
+        Assert.Equal(0, Total(await Kartable(teller)));
+        // pick = leastLoaded: the one with less work gets it (expert already has the earlier one)
+        var least = await app.Deploy(OneStep(new { assignment = new { rule = "roleInUnit", roleId = analyst, unitFrom = "fixed", unitId = branch, includeSubUnits = true, pick = "leastLoaded" } }));
+        Assert.Equal(expert2, (await app.OneTask((await app.Start(least, starter)).InstanceId)).AssigneeId);
+
+        // a unit the form names that does not exist: an incident that says which
+        var missing = await app.Start(byCode, starter, new { branch = new { code = "NOPE-1" } });
+        Assert.Contains("NOPE-1", Assert.Single(await app.Incidents(missing.InstanceId)).Error);
+    }
+
+    [DbFact]
+    public async Task UnitManagerOfTheInitiatorsBranchOrAUnitChosenOnTheForm()
+    {
+        var branchHead = await app.CreateUser(Uniq("um_head"));
+        var branch = await app.CreateUnit("شعبهٔ ونک ۲", kind: "branch", manager: branchHead);
+        var dept = await app.CreateUnit("خدمات ونک", branch, "department");
+        var clerk = await app.CreateUser(Uniq("um_clerk"), orgUnitId: dept);
+        var starter = await app.CreateUser(Uniq("um_starter"));
+
+        var branchOfInitiator = await app.Deploy(OneStep(new { assignment = new { rule = "unitManager", unitFrom = "initiator", unitKind = "branch" } }));
+        Assert.Equal(branchHead, (await app.OneTask((await app.Start(branchOfInitiator, clerk)).InstanceId)).AssigneeId);
+        // the initiator's own unit has no manager: an incident naming the unit (no silent climb to someone else)
+        var own = await app.Deploy(OneStep(new { assignment = new { rule = "unitManager", unitFrom = "initiator" } }));
+        Assert.Contains("خدمات ونک", Assert.Single(await app.Incidents((await app.Start(own, clerk)).InstanceId)).Error);
+        // a unit chosen on the form (a picker's object), and the older fixed {unitId}
+        var chosen = await app.Deploy(OneStep(new { assignment = new { rule = "unitManager", unitFrom = "variable", unitVariable = "target" } }));
+        Assert.Equal(branchHead, (await app.OneTask((await app.Start(chosen, starter, new { target = new { type = "org_unit", id = branch } })).InstanceId)).AssigneeId);
+        var older = await app.Deploy(OneStep(new { assignment = new { rule = "unitManager", unitId = branch } }));
+        Assert.Equal(branchHead, (await app.OneTask((await app.Start(older, starter)).InstanceId)).AssigneeId);
+    }
+
+    [DbFact]
+    public async Task VariablesAndExpressionsNameGroupsUnitsAndRoles()
+    {
+        var a = await app.CreateUser(Uniq("fv_a"));
+        var b = await app.CreateUser(Uniq("fv_b"));
+        var groupName = Uniq("کمیتهٔ اعتبار");
+        var g = await app.CreateGroup(groupName, a, b);
+        var legal = await app.CreateUnit("حقوقی");
+        var unitCode = Uniq("L");
+        await SetCode(legal, unitCode);
+        var contracts = await app.CreateUnit("حقوقی - قراردادها", legal);
+        var lawyer = await app.CreateUser(Uniq("fv_law"), orgUnitId: contracts);
+        var roleCode = Uniq("approver");
+        var role = await app.CreateRole(roleCode, "تصویب‌کننده");
+        var holder = await app.CreateUser(Uniq("fv_holder"), orgUnitId: legal);
+        await app.GiveRole(holder, role, legal);
+        var starter = await app.CreateUser(Uniq("fv_s"));
+        var byVar = await app.Deploy(OneStep(new { assignment = new { rule = "variable", variable = "to" } }));
+
+        var toGroup = await app.OneTask((await app.Start(byVar, starter, new { to = "group:" + groupName })).InstanceId);
+        Assert.Null(toGroup.AssigneeId);
+        Assert.Equal([g], toGroup.CandidateGroups);
+        Assert.Equal(1, Total(await Kartable(b, "group")));
+
+        var withSub = await app.Deploy(OneStep(new { assignment = new { rule = "expression", expression = "'unit:' + code", includeSubUnits = true } }));
+        var toUnit = await app.OneTask((await app.Start(withSub, starter, new { code = unitCode })).InstanceId);
+        Assert.Equal(new[] { legal, contracts }.Order(), toUnit.CandidateUnits.Order());
+        Assert.Equal(1, Total(await Kartable(lawyer)));
+
+        var toRole = await app.OneTask((await app.Start(byVar, starter, new { to = $"role:{roleCode}@{unitCode}" })).InstanceId);
+        Assert.Equal([$"{role}:{legal}"], toRole.CandidateRoleKeys);
+        Assert.Equal(2, Total(await Kartable(holder))); // this one, and the unit's queue above (the holder works in the unit)
+
+        // a list of a picker's object and a bare id (a group's)
+        var mixed = await app.OneTask((await app.Start(byVar, starter, new { to = new object[] { new { type = "user", id = a }, g.ToString() } })).InstanceId);
+        Assert.Equal([a], mixed.CandidateUsers);
+        Assert.Equal([g], mixed.CandidateGroups);
+
+        var nothing = await app.Start(byVar, starter, new { to = "group:" + Uniq("هیچ") });
+        Assert.Single(await app.Incidents(nothing.InstanceId));
+    }
+
+    [DbFact]
+    public async Task UnitsWithTheirSubUnitsOnRequest()
+    {
+        var office = await app.CreateUnit("ادارهٔ اعتبارات");
+        var team = await app.CreateUnit("کارشناسی اعتبارات", office);
+        var member = await app.CreateUser(Uniq("su_m"), orgUnitId: team);
+        var starter = await app.CreateUser(Uniq("su_s"));
+        object Rule(string rule, bool sub) => new { rule, principals = new[] { new { type = "org_unit", id = office } }, includeSubUnits = sub };
+
+        var queue = await app.OneTask((await app.Start(await app.Deploy(OneStep(new { assignment = Rule("candidates", true) })), starter)).InstanceId);
+        Assert.Equal(new[] { office, team }.Order(), queue.CandidateUnits.Order());
+        Assert.Equal(1, Total(await Kartable(member)));
+        var only = await app.OneTask((await app.Start(await app.Deploy(OneStep(new { assignment = Rule("candidates", false) })), starter)).InstanceId);
+        Assert.Equal([office], only.CandidateUnits);
+
+        Assert.Equal(member, (await app.OneTask((await app.Start(await app.Deploy(OneStep(new { assignment = Rule("leastLoaded", true) })), starter)).InstanceId)).AssigneeId);
+        var empty = await app.Start(await app.Deploy(OneStep(new { assignment = Rule("leastLoaded", false) })), starter);
+        Assert.Contains("کاربر فعالی نیست", Assert.Single(await app.Incidents(empty.InstanceId)).Error);
+    }
+
+    [DbFact]
+    public async Task SkillRuleRoutesToTheLeastLoadedQualifiedPerson()
+    {
+        var credit = await Skill("تحلیل اعتبار");
+        var english = await Skill("زبان انگلیسی");
+        var junior = await app.CreateUser(Uniq("sk_jr"));
+        var senior = await app.CreateUser(Uniq("sk_sr"));
+        var linguist = await app.CreateUser(Uniq("sk_ln"));
+        var starter = await app.CreateUser(Uniq("sk_s"));
+        await HasSkill(junior, credit, 2);
+        await HasSkill(senior, credit, 4);
+        await HasSkill(senior, english, 3);
+        await HasSkill(linguist, english, 5);
+        object Rule(object[] skills, string? pick = null) => new { assignment = new { rule = "skill", skills, pick } };
+
+        // level 3 or more: only the senior
+        var expert = await app.Deploy(OneStep(Rule([new { skillId = credit, minLevel = 3 }])));
+        Assert.Equal(senior, (await app.OneTask((await app.Start(expert, starter)).InstanceId)).AssigneeId);
+        // any level: both qualify, the senior has a task now, so the junior
+        var any = await app.Deploy(OneStep(Rule([new { skillId = credit, minLevel = 1 }])));
+        Assert.Equal(junior, (await app.OneTask((await app.Start(any, starter)).InstanceId)).AssigneeId);
+        // equal load: the stronger skill breaks the tie
+        Assert.Equal(senior, (await app.OneTask((await app.Start(any, starter)).InstanceId)).AssigneeId);
+        // both skills: only the senior
+        var both = await app.Deploy(OneStep(Rule([new { skillId = credit, minLevel = 1 }, new { skillId = english, minLevel = 3 }])));
+        Assert.Equal(senior, (await app.OneTask((await app.Start(both, starter)).InstanceId)).AssigneeId);
+        // as a queue of the qualified people
+        var queue = await app.OneTask((await app.Start(await app.Deploy(OneStep(Rule([new { skillId = credit, minLevel = 1 }], "queue"))), starter)).InstanceId);
+        Assert.Null(queue.AssigneeId);
+        Assert.Equal(new[] { junior, senior }.Order(), queue.CandidateUsers.Order());
+        // within a pool: the linguist is the only one in the group with English
+        var g = await app.CreateGroup(Uniq("مترجمان"), linguist, junior);
+        var pooled = await app.Deploy(OneStep(new { assignment = new { rule = "skill", skills = new[] { new { skillId = english, minLevel = 1 } }, principals = new[] { new { type = "group", id = g } } } }));
+        Assert.Equal(linguist, (await app.OneTask((await app.Start(pooled, starter)).InstanceId)).AssigneeId);
+        // nobody that strong: an incident naming the skill
+        var master = await app.Start(await app.Deploy(OneStep(Rule([new { skillId = credit, minLevel = 5 }]))), starter);
+        Assert.Contains("تحلیل اعتبار", Assert.Single(await app.Incidents(master.InstanceId)).Error);
+        // a skill removed from the catalogue: an incident, not whoever is left
+        await app.Database.Db.Exec("update iam.skills set deleted_at = now() where id = @english", new { english });
+        var gone = await app.Start(both, starter);
+        Assert.Single(await app.Incidents(gone.InstanceId));
+    }
+
+    [DbFact]
+    public async Task LeastLoadedWeighsPriorityAndDueAndSkipsPeopleAwayOffDutyOrAtCapacity()
+    {
+        // Tuesday 10:00 in Tehran: working time in the organisation's calendar
+        app.FreezeAt(new DateTime(2026, 1, 6, 10, 0, 0));
+        try
+        {
+            var a = await app.CreateUser(Uniq("ll_a"));
+            var b = await app.CreateUser(Uniq("ll_b"));
+            var c = await app.CreateUser(Uniq("ll_c"));
+            var deputy = await app.CreateUser(Uniq("ll_dep"));
+            var starter = await app.CreateUser(Uniq("ll_s"));
+            var g = await app.CreateGroup(Uniq("ll"), a, b, c);
+            // a: one urgent task (weight 2); b: two low-priority tasks (½ each); c: one task due within the day (1½)
+            await app.Start(await app.Deploy(OneStep(new { assignment = B.ToUser(a), priority = 4 })), starter);
+            var low = await app.Deploy(OneStep(new { assignment = B.ToUser(b), priority = -2 }));
+            await app.Start(low, starter);
+            await app.Start(low, starter);
+            await app.Start(await app.Deploy(OneStep(new { assignment = B.ToUser(c), due = new { duration = "PT2H", businessTime = false } })), starter);
+            var ll = await app.Deploy(OneStep(new { assignment = new { rule = "leastLoaded", principals = new[] { new { type = "group", id = g } } } }));
+            async Task<Guid> Next() => (await app.OneTask((await app.Start(ll, starter)).InstanceId)).AssigneeId!.Value;
+
+            Assert.Equal(b, await Next()); // lightest by weight (1), though the most tasks; b: 2
+            Assert.Equal(c, await Next()); // 1½ against 2 and 2; c: 2½
+            // a is away (an out-of-office delegation): b, though a has fewer tasks at the same weight
+            await app.Delegate(a, deputy);
+            Assert.Equal(b, await Next()); // b: 3
+            // c works on Fridays only: off duty now, so b again
+            await Profile(c, days: [6]);
+            Assert.Equal(b, await Next()); // b: 4
+            // c on duty again but at capacity (two open tasks): b
+            await Profile(c, capacity: 2);
+            Assert.Equal(b, await Next()); // b: 5
+            // b's shift is in the evening: off duty; c is at capacity, but a filter that leaves nobody is not applied
+            await Profile(b, start: "16:00", end: "23:30");
+            Assert.Equal(c, await Next());
+            // a night shift past midnight counts on the day it started: on duty at 02:00 on Wednesday, not on Thursday
+            var calendar = await app.Services.GetRequiredService<Raval.Modules.Bpm.Calendar.BusinessCalendar>().Snapshot();
+            Assert.True(AssignmentResolver.OnDuty(Raval.Core.Persian.Jalali.FromTehran(new DateTime(2026, 1, 7, 2, 0, 0)), [3], "22:00", "06:00", calendar));
+            Assert.False(AssignmentResolver.OnDuty(Raval.Core.Persian.Jalali.FromTehran(new DateTime(2026, 1, 8, 2, 0, 0)), [3], "22:00", "06:00", calendar));
+        }
+        finally { app.Clock.Reset(); }
+    }
 }

@@ -755,6 +755,7 @@ public sealed partial class ProcessEngine(
                 var r = await assignment.Resolve(new AssignmentContext
                 {
                     Tx = run.Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = inst.Model.Node(task.NodeId), Vars = run.VarsFor(inst, null),
+                    Now = run.Now,
                 }, to, ct);
                 if (r.Assignee is { } a) targets.Add(a);
                 else targets.AddRange(r.Users);

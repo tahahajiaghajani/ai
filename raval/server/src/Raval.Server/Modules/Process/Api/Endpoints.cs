@@ -224,7 +224,9 @@ public static class ProcessEndpoints
                 if (perms.Has(Perm.BrowseStructure) || perms.Has(Perm.StartProcess)) processes.Add(new { p.Id, p.Key, p.Name, p.CurrentVersion });
             }
             var unitKinds = await db.Rows("select distinct kind from iam.org_units where deleted_at is null order by kind", ct: ct);
-            return Results.Ok(new { roles, decisions, processes, unitKinds });
+            // the skills catalogue for skill-based assignment (names only: who holds them is the administrators' to see)
+            var skills = await db.Rows("select id, code, name, category from iam.skills where deleted_at is null order by category nulls last, name", ct: ct);
+            return Results.Ok(new { roles, decisions, processes, unitKinds, skills });
         });
     }
 }

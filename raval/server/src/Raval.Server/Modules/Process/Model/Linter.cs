@@ -26,9 +26,12 @@ public static class Linter
 {
     public static readonly string[] AssignmentRules =
     [
-        "user", "candidates", "initiator", "initiatorRole", "initiatorManager", "previousAssigneeManager", "managerChain",
-        "unitManager", "expression", "variable", "lane", "roundRobin", "leastLoaded", "sameAs",
+        "user", "candidates", "initiator", "initiatorRole", "roleInUnit", "initiatorManager", "previousAssigneeManager", "managerChain",
+        "unitManager", "expression", "variable", "lane", "roundRobin", "leastLoaded", "skill", "sameAs",
     ];
+
+    /// <summary>Where a role-in-unit or unit-manager rule finds its unit.</summary>
+    public static readonly string[] UnitSources = ["initiator", "fixed", "variable", "expression"];
 
     public static readonly string[] ConnectorTypes = ["http", "soap", "email", "notification", "formRecord", "ai", "setVariables", "dmn"];
 
@@ -252,12 +255,24 @@ public static class Linter
         }
         var principals = a["principals"] as JsonArray;
         bool Missing(string key) => a[key] is null || a[key] is JsonValue v && v.TryGetValue<string>(out var s) && string.IsNullOrWhiteSpace(s);
+        string? Text(string key) => a[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        // a role in a unit and a unit's manager: {unitId} alone (older models) is a fixed unit, nothing is the initiator's
+        var unitFrom = Text("unitFrom") ?? (rule == "unitManager" && !Missing("unitId") ? "fixed" : "initiator");
+        var skills = (a["skills"] as JsonArray ?? []).OfType<JsonObject>().ToList();
         string? problem = rule switch
         {
             "user" or "candidates" or "roundRobin" or "leastLoaded" when principals is not { Count: > 0 } => "هیچ کاربر یا گروهی انتخاب نشده است",
             "user" when principals!.Any(p => p?["type"]?.GetValue<string>() != "user") => "در قاعدهٔ «کاربر» فقط کاربر انتخاب کنید",
-            "initiatorRole" when Missing("roleId") => "سمت انتخاب نشده است",
-            "unitManager" when Missing("unitId") => "واحد انتخاب نشده است",
+            "initiatorRole" or "roleInUnit" when Missing("roleId") => "سمت انتخاب نشده است",
+            "roleInUnit" or "unitManager" when !UnitSources.Contains(unitFrom) => $"منبع واحد «{unitFrom}» شناخته نیست",
+            "roleInUnit" or "unitManager" when unitFrom == "fixed" && Missing("unitId") => "واحد انتخاب نشده است",
+            "roleInUnit" or "unitManager" when unitFrom == "variable" && Missing("unitVariable") => "متغیری که واحد را نام می‌برد مشخص نیست",
+            "roleInUnit" or "unitManager" when unitFrom == "expression" && Missing("unitExpression") => "عبارت واحد خالی است",
+            "roleInUnit" or "unitManager" when unitFrom == "expression" && expr.SyntaxError(Text("unitExpression") ?? "") is { } ue => "عبارت واحد: " + ue,
+            "roleInUnit" or "initiatorRole" when Text("pick") is { } pick && pick is not ("queue" or "leastLoaded") => $"شیوهٔ انتخاب «{pick}» شناخته نیست",
+            "skill" when skills.Count == 0 || skills.Any(x => x["skillId"] is null) => "مهارتی انتخاب نشده است",
+            "skill" when skills.Any(x => x["minLevel"] is JsonValue lv && (!lv.TryGetValue<int>(out var l) || l is < 1 or > 5)) => "سطح مهارت باید از ۱ تا ۵ باشد",
+            "skill" when Text("pick") is { } pick && pick is not ("queue" or "leastLoaded") => $"شیوهٔ انتخاب «{pick}» شناخته نیست",
             "expression" when Missing("expression") => "عبارت خالی است",
             "expression" when expr.SyntaxError(a["expression"]!.GetValue<string>()) is { } se => "عبارت: " + se,
             "variable" when Missing("variable") => "نام متغیر خالی است",

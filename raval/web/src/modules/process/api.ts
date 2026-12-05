@@ -234,7 +234,10 @@ export const processApi = {
   list: (workspaceId?: string) => api.get<ProcessSummary[]>("/processes", { workspaceId }),
   startable: () => api.get<{ id: string; key: string; name: string; description?: string; category?: string; workspaceId: string }[]>("/processes/startable"),
   get: (id: string) => api.get<ProcessDetail>(`/processes/${id}`),
-  reference: () => api.get<{ roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[] }>("/processes/reference"),
+  reference: () => api.get<{
+    roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[];
+    skills?: { id: string; code: string; name: string; category?: string | null }[];
+  }>("/processes/reference"),
   formFields: (key: string, version?: number) =>
     api.get<{ available: boolean; formId?: string; title?: string; version?: number; fields: { key: string; label: string; type: string; sensitive: boolean; options: { value: string; label: string }[] }[] }>(
       `/processes/forms/${encodeURIComponent(key)}/fields`, { version }),

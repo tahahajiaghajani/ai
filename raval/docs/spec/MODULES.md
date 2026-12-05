@@ -84,9 +84,24 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   the SLA, add comment/attachments, delegate. Delegation (`iam.delegations`) honoured in candidate resolution;
   audit "done by X on behalf of Y". **Maker-checker:** the initiator (and anyone who did an earlier step marked
   exclusive) cannot complete an approval step when `SecuritySettings.MakerChecker` is on.
-- **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
-  آغازگر»), direct manager of initiator / of previous assignee, manager chain up N levels, expression, lane
-  default, round-robin, least-loaded, same as step X.
+- **Assignment rules** (`Engine/Assignment.cs`, editor `designer/editors.tsx`): user, candidates (users, groups,
+  units, roles in units — units and roles in units **with their sub-units** on request, written out on the task),
+  initiator, **role in a unit** (`roleInUnit` {roleId, unitFrom initiator | variable | fixed | expression,
+  unitVariable/unitId/unitExpression, unitKind = the nearest unit of that kind at or above, includeSubUnits,
+  pick queue | leastLoaded}; `initiatorRole` is the older spelling with the unit from the initiator) — «رئیس
+  شعبهٔ آغازگر» and «رئیس شعبه‌ای که در فرم انتخاب شده», the **head of a unit** (`unitManager` with the same
+  unit sources; {unitId} alone is a fixed unit, no climbing when the unit has no manager), direct manager of the
+  initiator / of the previous performer, manager chain up N levels, expression or variable naming **people,
+  groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
+  {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
+  minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,
+  kept on «مهارت‌ها و ظرفیت» `/admin/skills`), same as step X. Round-robin, least-loaded and the skill rule pick
+  among the people **available now**: not away (an active out-of-office delegation covering the process), on
+  duty (their own working days/hours from `iam.work_profiles`, else the business calendar; a start after the end
+  is a shift past midnight) and under their capacity (open tasks) — each filter only when it leaves someone.
+  Least-loaded weighs each open task by priority (−2…4 → ×½…×2), ½ while it waits for information, +1 when
+  overdue and +½ when due within a day; fewer tasks, then the stronger skill break ties. A rule that finds
+  nobody raises an assignment incident naming what is missing.
 - **Business calendar & SLA:** working days/hours (`CalendarSettings`) and holidays (`core.holidays`) for due
   dates in working time; SLA status on tasks/instances (on_track / at_risk / breached), reminders and
   escalations through jobs, notifications.
@@ -221,7 +236,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Users (CRUD, enable/disable, unlock, reset password, force change, attributes for ABAC, manager, org unit,
   import from Excel/CSV, export), groups (local, dynamic rule with ConditionBuilder over user fields, nested,
   owners, members with expiry), org chart (tree editor, unit kinds, managers, codes, move), business roles and
-  holders per unit, delegations (out-of-office), access requests (request → approve by managers of the
+  holders per unit, **skills and work profiles** (`/api/admin/skills`: a catalogue of skills, each person's skills
+  at levels 1–5, own working days/hours and capacity — kept by `ManageOrgChart`, people's entries also by
+  `ManageUsers`, never one's own unless a system administrator; audited `org.skill_*`, `org.user_work_changed`),
+  delegations (out-of-office), access requests (request → approve by managers of the
   securable), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
   and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts).
@@ -234,7 +252,7 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`), retention cleanup job (`RetentionSettings`), audit verify
   weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry).
-- **Web (admin, group «مدیریت»):** users, groups, org chart, roles, permission levels editor (catalogue),
+- **Web (admin, group «مدیریت»):** users, groups, org chart, roles, skills and capacity («مهارت‌ها و ظرفیت»), permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,
   storage, backup, retention, queue console (lanes, pause/resume, jobs, retry/cancel), resource monitor (live

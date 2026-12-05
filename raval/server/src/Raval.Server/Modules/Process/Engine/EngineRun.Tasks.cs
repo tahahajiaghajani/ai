@@ -65,7 +65,7 @@ public sealed partial class EngineRun
             assignment = await _e.Assignment.Resolve(new AssignmentContext
             {
                 Tx = Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = node, Vars = vars,
-                Approval = approval, MakerChecker = makerChecker, Excluded = excluded,
+                Approval = approval, MakerChecker = makerChecker, Excluded = excluded, Now = Now,
             }, node.Obj("assignment"), Ct);
         var (formId, formVersion, formKey, mode) = await ResolveTaskForm(inst, node, node.Obj("form"));
         DateTime? due = null, warn = null;

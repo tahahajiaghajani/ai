@@ -73,6 +73,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
   const userTasks = registry.filter((e: any) => e.type === "bpmn:UserTask" || e.type === "bpmn:ManualTask").map((e: any) => ({ id: e.id, name: e.businessObject.name || e.id }));
   const roles = ref.data?.roles ?? [];
   const unitKinds = (ref.data?.unitKinds ?? []).map((u: any) => u.kind);
+  const skills = ref.data?.skills ?? [];
   const decisions = ref.data?.decisions ?? [];
   const isActivity = /Task$|^subProcess$|^callActivity$|^task$/.test(type);
   const eventDef = bo.eventDefinitions?.[0];
@@ -99,7 +100,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
       )}
 
       {(type === "userTask" || type === "manualTask") && (
-        <TaskSection cfg={cfg} setCfg={setCfg} type={type} roles={roles} unitKinds={unitKinds} userTasks={userTasks.filter((t: any) => t.id !== target.id)}
+        <TaskSection cfg={cfg} setCfg={setCfg} type={type} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks.filter((t: any) => t.id !== target.id)}
           formOptions={formOptions} onOpenMatrix={onOpenMatrix} />
       )}
 
@@ -161,7 +162,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
 
       {type === "lane" && (
         <Field label="قاعدهٔ تخصیص پیش‌فرض این خط">
-          <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} userTasks={userTasks} allowNone />
+          <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone />
         </Field>
       )}
 
@@ -255,15 +256,15 @@ function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: a
   );
 }
 
-function TaskSection({ cfg, setCfg, type, roles, unitKinds, userTasks, formOptions, onOpenMatrix }: {
-  cfg: any; setCfg: (p: any) => void; type: string; roles: any[]; unitKinds: string[]; userTasks: { id: string; name: string }[];
+function TaskSection({ cfg, setCfg, type, roles, unitKinds, skills, userTasks, formOptions, onOpenMatrix }: {
+  cfg: any; setCfg: (p: any) => void; type: string; roles: any[]; unitKinds: string[]; skills: any[]; userTasks: { id: string; name: string }[];
   formOptions: { value: string; label: string }[]; onOpenMatrix: (k?: string) => void;
 }) {
   const outcomes = cfg.outcomes as any[] | undefined;
   return (
     <>
       <Divider plain>انجام‌دهنده</Divider>
-      <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} userTasks={userTasks} allowNone={type === "manualTask"} />
+      <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone={type === "manualTask"} />
       <Row gutter={8} style={{ marginTop: 8 }}>
         <Col span={12}><Field label="مرحلهٔ تأیید" help="اصل چهار چشم: آغازگر و انجام‌دهندهٔ مراحل انحصاری نمی‌توانند تأیید کنند"><Switch checked={!!cfg.approval} onChange={(approval) => setCfg({ approval })} /></Field></Col>
         <Col span={12}><Field label="مرحلهٔ انحصاری" help="انجام‌دهندهٔ این مرحله نمی‌تواند مراحل تأیید بعدی را انجام دهد"><Switch checked={!!cfg.exclusive} onChange={(exclusive) => setCfg({ exclusive })} /></Field></Col>

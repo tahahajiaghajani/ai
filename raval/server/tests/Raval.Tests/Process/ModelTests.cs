@@ -143,6 +143,31 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintChecksTheRoutingRules()
+    {
+        object Step(string id, object assignment) => new { assignment, due = new { duration = "P1D" } };
+        var role = Guid.NewGuid();
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("noUnitVar", Step("noUnitVar", new { rule = "roleInUnit", roleId = role, unitFrom = "variable" }))}}
+            {{B.User("badSource", Step("badSource", new { rule = "unitManager", unitFrom = "elsewhere" }))}}
+            {{B.User("badUnitExpr", Step("badUnitExpr", new { rule = "roleInUnit", roleId = role, unitFrom = "expression", unitExpression = "branch +" }))}}
+            {{B.User("noSkill", Step("noSkill", new { rule = "skill", skills = Array.Empty<object>() }))}}
+            {{B.User("badLevel", Step("badLevel", new { rule = "skill", skills = new[] { new { skillId = Guid.NewGuid(), minLevel = 9 } } }))}}
+            {{B.User("ok1", Step("ok1", new { rule = "roleInUnit", roleId = role, unitFrom = "variable", unitVariable = "branch", unitKind = "branch", includeSubUnits = true, pick = "leastLoaded" }))}}
+            {{B.User("ok2", Step("ok2", new { rule = "unitManager", unitFrom = "initiator", unitKind = "branch" }))}}
+            {{B.User("ok3", Step("ok3", new { rule = "skill", skills = new[] { new { skillId = Guid.NewGuid(), minLevel = 3 } }, pick = "queue" }))}}
+            {{B.User("ok4", Step("ok4", new { rule = "unitManager", unitId = Guid.NewGuid() }))}}
+            {{B.End()}}
+            {{B.Flows("start", "noUnitVar", "badSource", "badUnitExpr", "noSkill", "badLevel", "ok1", "ok2", "ok3", "ok4", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        var flagged = r.Issues.Where(i => i.Code == "assignment").Select(i => i.ElementId).ToHashSet();
+        Assert.Equal(new HashSet<string?> { "noUnitVar", "badSource", "badUnitExpr", "noSkill", "badLevel" }, flagged);
+        Assert.Contains(r.Issues, i => i.ElementId == "badLevel" && i.Message.Contains("۱ تا ۵"));
+    }
+
+    [Fact]
     public async Task ValidModelPublishesAndFieldStatesAreChecked()
     {
         var xml = B.Doc($$"""
