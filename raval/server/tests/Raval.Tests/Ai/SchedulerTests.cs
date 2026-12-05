@@ -410,6 +410,39 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task SystemWorkUnderAPersonsNameAndOtherModelsDoNotCostThemTheirPlaceAtAFullQueue()
+    {
+        _s.Policy = _s.Policy with { MaxQueue = 100, PerUserConcurrency = 1 };
+        Targets(Target("t1", capacity: 1), Target("e1", capacity: 4, kind: WorkKind.Embed));
+        // person 1 uploaded a long document: its 32 embedding parts ran on the embedding model under their name, and the
+        // summary of another of their documents ran on the chat model (system work, never charged to them)
+        _exec.Immediate = (_, _) => ExecResult.Ok();
+        var work = Enumerable.Range(0, 32).Select(_ => (WorkItem)Embed(1, 1)).Append(Chat(1, AiPriority.Background)).ToList();
+        foreach (var w in work) _s.Enqueue(w);
+        await Wait.Until(() => work.All(w => w.IsFinished), what: "upload embedded and summarised");
+        Assert.All(work, w => Assert.Equal(WorkOutcome.Ok, w.Outcome));
+        _exec.Immediate = null;
+        _s.Policy = _s.Policy with { MaxQueue = 3 };
+        // the chat model is busy; person 2 runs three questions at once and fills its queue
+        _s.Enqueue(Chat(0));
+        await Wait.Until(() => _s.Running == 1, what: "the chat model is busy");
+        var greedy = Enumerable.Range(0, 3).Select(_ => Chat(2)).ToList();
+        foreach (var w in greedy) _s.Enqueue(w);
+        // person 3 (nothing waiting, never answered) gets a place: person 2's newest call makes room
+        var three = Chat(3);
+        _s.Enqueue(three);
+        Assert.False(three.IsFinished);
+        Assert.True(greedy[2].IsFinished);
+        // person 1 asked the chat model nothing either: they get a place the same way, while person 2 still holds two
+        var one = Chat(1);
+        _s.Enqueue(one);
+        Assert.False(one.IsFinished);
+        Assert.True(greedy[1].IsFinished);
+        Assert.Equal(3, _s.Waiting);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task AFullChatQueueDoesNotRefuseCallsForAnIdleEmbeddingModel()
     {
         _s.Policy = _s.Policy with { MaxQueue = 3 };

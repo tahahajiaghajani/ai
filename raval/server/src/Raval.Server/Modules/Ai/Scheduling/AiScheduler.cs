@@ -259,30 +259,39 @@ internal sealed class AiScheduler : IDisposable
         return new AiBusyException(retry, message) { Extra = new { retryAfter = retry, eta = wait } };
     }
 
-    /// <summary>Calls each flow started lately, halving every <see cref="ServedHalfLife"/>: who was served recently.</summary>
-    private readonly Dictionary<string, (double Value, DateTimeOffset At)> _served = new(StringComparer.Ordinal);
+    /// <summary>Calls each flow started lately on each target, halving every <see cref="ServedHalfLife"/>: who was served
+    /// recently. The calls a person asked for and the system work under their name count apart (<see cref="Asked"/>).</summary>
+    private readonly Dictionary<(string Target, string Flow, bool Asked), (double Value, DateTimeOffset At)> _served = new();
     private DateTimeOffset _servedPruned = DateTimeOffset.MinValue;
     internal static readonly TimeSpan ServedHalfLife = TimeSpan.FromMinutes(2);
     /// <summary>How much more a flow must hold than a newcomer's to give up its newest waiting call for it.</summary>
     internal const double FairShareMargin = 1.5;
 
-    private double Served(string flow, DateTimeOffset now) =>
-        _served.TryGetValue(flow, out var s) ? s.Value * Math.Pow(0.5, Math.Max(0, (now - s.At).TotalSeconds) / ServedHalfLife.TotalSeconds) : 0;
+    /// <summary>Classes of the calls a person asks for (Interactive, Standard); Background and Bulk are system work, also
+    /// when it runs under a person's name (their uploads' embeddings and summaries, their cases' AI tasks).</summary>
+    private static bool Asked(int cls) => cls <= (int)AiPriority.Standard;
 
-    /// <summary>What a flow holds of a target: its calls waiting there plus the calls it was served lately.</summary>
-    private double Holding(SchedTarget t, string flow, DateTimeOffset now)
+    private double Served((string Target, string Flow, bool Asked) key, DateTimeOffset now) =>
+        _served.TryGetValue(key, out var s) ? s.Value * Math.Pow(0.5, Math.Max(0, (now - s.At).TotalSeconds) / ServedHalfLife.TotalSeconds) : 0;
+
+    /// <summary>What a flow holds of a target, among calls of the kind of class <paramref name="cls"/> (asked for, or system
+    /// work): its calls of that kind waiting there plus those it was served there lately. A person's uploads being embedded,
+    /// their documents summarised, their cases' AI tasks and their calls of other models never cost them their place.</summary>
+    private double Holding(SchedTarget t, string flow, int cls, DateTimeOffset now)
     {
+        var asked = Asked(cls);
         var waiting = 0;
-        foreach (var q in t.Queues) waiting += q.CountOf(flow);
-        return waiting + Served(flow, now);
+        for (var c = 0; c < t.Queues.Length; c++)
+            if (Asked(c) == asked) waiting += t.Queues[c].CountOf(flow);
+        return waiting + Served((t.Id, flow, asked), now);
     }
 
     /// <summary>
     /// The call that makes room in a full queue for <paramref name="item"/>: the newest call of a lower class when there
     /// is one (system and asynchronous work give way to people waiting on screen), else the newest call of the flow of the
-    /// same class that holds clearly more than the newcomer's — at least two more places waiting or calls served lately
-    /// (longest-queue drop, so a client that resubmits at once or runs several calls cannot keep the queue to itself, and
-    /// people refused earlier get in ahead of those served again and again). Null: the newcomer is refused.
+    /// same class that holds clearly more of this model than the newcomer's — at least two more places waiting or calls
+    /// served lately (longest-queue drop, so a client that resubmits at once or runs several calls cannot keep the queue to
+    /// itself, and people refused earlier get in ahead of those served again and again). Null: the newcomer is refused.
     /// </summary>
     private WorkItem? Victim(SchedTarget t, WorkItem item, DateTimeOffset now)
     {
@@ -293,17 +302,17 @@ internal sealed class AiScheduler : IDisposable
             var most = double.MinValue;
             foreach (var f in t.Queues[c].Flows)
             {
-                var h = Holding(t, f.Key, now);
+                var h = Holding(t, f.Key, c, now);
                 if (h > most) { most = h; lower = f; }
             }
             return lower?.Items.Last?.Value;
         }
         ClassQueue.FlowQueue? victim = null;
-        var threshold = Holding(t, item.Flow, now) + FairShareMargin;
+        var threshold = Holding(t, item.Flow, item.Class, now) + FairShareMargin;
         foreach (var f in t.Queues[item.Class].Flows)
         {
             if (f.Key == item.Flow) continue;
-            var h = Holding(t, f.Key, now);
+            var h = Holding(t, f.Key, item.Class, now);
             if (h < threshold) continue;
             threshold = h;
             victim = f;
@@ -553,7 +562,11 @@ internal sealed class AiScheduler : IDisposable
             item.StartedAt = now;
             item.StartSeq = ++_seq;
             item.Attempts++;
-            if (item.Attempts == 1) _served[item.Flow] = (Served(item.Flow, now) + 1, now);
+            if (item.Attempts == 1)
+            {
+                var key = (t.Id, item.Flow, Asked(item.Class));
+                _served[key] = (Served(key, now) + 1, now);
+            }
             _metrics.Waited(item.Class, now - item.WaitingSince);
             if (item.Priority == AiPriority.Bulk && (bulk || (now < _bulkLatchUntil && _resources.ActiveRequests <= 2)))
                 _bulkLatchUntil = now + SchedulerPolicy.BulkLatch;
@@ -815,7 +828,7 @@ internal sealed class AiScheduler : IDisposable
             if (now - _servedPruned > TimeSpan.FromSeconds(30))
             {
                 _servedPruned = now;
-                foreach (var flow in _served.Keys.Where(f => Served(f, now) < 0.01).ToList()) _served.Remove(flow);
+                foreach (var key in _served.Keys.Where(k => Served(k, now) < 0.01).ToList()) _served.Remove(key);
             }
             foreach (var t in _targets)
             {
