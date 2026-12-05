@@ -1,7 +1,14 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using Raval.Core.Data;
+using Raval.Core.Hosting;
+using Raval.Core.Settings;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Admin;
@@ -73,5 +80,38 @@ public class HealthProbeTests(TestApp app) : IClassFixture<TestApp>
         var checks = (await ready.Json())["checks"]!.AsArray();
         Assert.Equal("ok", checks.Single(x => x!["key"]!.GetValue<string>() == "database")!["status"]!.GetValue<string>());
         Assert.Contains(checks, x => x!["key"]!.GetValue<string>() == "queue");
+    }
+
+    /// <summary>
+    /// A server whose pooled connections are all held by requests (a burst, a slow report) is busy, not out of service:
+    /// readiness still answers at once — a load balancer gives up on a probe after a few seconds and would take the server
+    /// out for being busy — and reads the queue and its settings (not cached: just saved) without waiting for the pool,
+    /// however many probes ask at once. The server here has a pool of two of its own, so that the test holds two
+    /// connections and not the test app's whole pool.
+    /// </summary>
+    [DbFact]
+    public async Task ReadinessAnswersAtOnceWhileRequestsHoldEveryPooledConnection()
+    {
+        await using var db = new Db(new NpgsqlConnectionStringBuilder(app.Database.ConnectionString) { MaxPoolSize = 2, Timeout = 15 }.ConnectionString);
+        var settings = new SettingsService(db, new ServiceCollection().BuildServiceProvider());
+        await settings.Update<MonitoringSettings>(s => s.QueueStuckMinutes = 30, null);
+        var readiness = new ReadinessProbe(new DatabaseProbe(db, NullLogger<DatabaseProbe>.Instance), db, app.Options, settings,
+            app.Services.GetRequiredService<IHostApplicationLifetime>());
+
+        await using (var first = await db.OpenAsync())
+        await using (var second = await db.OpenAsync())
+        {
+            var sw = Stopwatch.StartNew();
+            var answers = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => readiness.Check(CancellationToken.None)));
+            sw.Stop();
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"readiness answered after {sw.Elapsed.TotalSeconds:0.0} s while the pool was busy");
+            foreach (var checks in answers)
+            {
+                Assert.True(ReadinessProbe.Ready(checks));
+                Assert.Equal(HealthRules.Ok, checks.Single(c => c.Key == "database").Status);
+                // the queue was read, not given up on ("وضعیت صف خوانده نشد")
+                Assert.Equal(HealthRules.Ok, checks.Single(c => c.Key == "queue").Status);
+            }
+        }
     }
 }

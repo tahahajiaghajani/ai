@@ -120,6 +120,10 @@ public sealed class DatabaseProbe
 
     public DbProbeResult? Last => _last;
 
+    /// <summary>A connection of the probes' own, outside the pool (3 seconds to connect and for each statement): what a
+    /// probe reads never waits behind requests for a pooled connection. The caller opens and disposes it.</summary>
+    public NpgsqlConnection Connection() => new(_connectionString);
+
     public async Task<DbProbeResult> Check(CancellationToken ct = default)
     {
         Task<DbProbeResult> running;
