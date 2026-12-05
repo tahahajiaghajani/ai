@@ -125,6 +125,40 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to
   a record the viewer cannot read never shows its title.
 
+## E. Finding work: the header search and «کارهای من» — owner: finding
+Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `SearchModule`) with
+`RecordSecurity.AcrossForms` and `AccessService.Warm`, migration `0130_finding_work.sql`; web
+`web/src/app/GlobalSearch.tsx` in the header of `AppShell.tsx`; tests `tests/Raval.Tests/Finding/**`,
+`web/src/app/GlobalSearch.test.tsx`.
+
+- **Header search** (`GET /api/search?q=&limit=`; 2–200 characters, bidi marks of a copied number removed; `limit`
+  per group, default 6, at most 20): one box — Ctrl/⌘+K or «/» puts the cursor in it, Enter opens the first result —
+  answering five groups at once: records, cases, documents, forms and lists, workspaces; a group holding an exact
+  number comes first, each is capped and says `more` when there are others.
+  - **Records** of every published form the person may browse: by exact number across all of them, typed as people
+    type it (Persian or Arabic digits, any case: `core.fa_normalize`, index `records_number_norm_idx`), or by the
+    record's words (`r.search`, which never holds a sensitive value or a field hidden from anyone; titles are masked
+    when saved). Each form's row-level security — row filters, «own records only», own drafts, unique permissions and
+    their row filters, deny — is in the one WHERE clause (`RecordSecurity.AcrossForms`: the form list's rules), never
+    applied after fetching. Ranked: exact number, then the words' rank, then the latest. The words are PostgreSQL's:
+    «SX-1405-0001» in a text is «sx», «-1405», «-0001», so a number is found by itself, not inside other text.
+  - **Cases** among those the person may see (`ProcessQueries.VisibleInstances`: participant, current step, monitoring
+    rights): by exact number, or from three letters by number, title or business key as the cases list finds them.
+  - **Documents** through the documents' read scope (`DocAccess.Scope`) and the library list's text rule
+    (`DocumentService.TextMatchSql`) on the version the person reads: words of the name, title, tags, metadata and
+    content (whole words and the last one's beginning; a part of a file name inside a word is left to the library
+    page). Lexical only: no model takes part.
+  - **Forms and lists, workspaces** the person may browse, by name, key or description.
+- **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
+  records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
+  `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most
+  2 s (`SearchLimits`); a group that does not finish in time has its statement cancelled and answers empty with
+  `timedOut`, the others still come.
+- **Acceptance:** a record the person cannot read (row filter, unique permissions, a form they may not browse, own
+  records only, deny) is never found, by words nor by number; one number finds its record in every form the person
+  reads; a sensitive value or a field hidden from someone finds nothing; over 400 forms the search sends as many
+  statements as over 40 and answers within its bound.
+
 ---
 
 **Integration order:** B's parser is used by A (search box, saved views) and C (conditions). Each part works without

@@ -277,6 +277,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             order by f.title
             """, new { workspaceId, kind, published = publishedOnly, q = string.IsNullOrWhiteSpace(q) ? null : q.Trim() }, ct);
         var result = new List<(FormRow, Perm)>();
+        // their securables and ACLs read at once, not one by one after a permission change
+        await access.Warm(rows.Select(f => f.SecurableId), ct);
         foreach (var f in rows)
         {
             var p = await access.Effective(who, f.SecurableId, ct);

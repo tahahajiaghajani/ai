@@ -719,6 +719,24 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
 
     // ------------------------------------------------------------------------------------------ lists
 
+    /// <summary>
+    /// The words of a document a person may find it by, in a query over a read scope (<see cref="ReadScope.Joins"/>: vis.vid
+    /// is the version they read): the summary in d.search is of one version (summary_version_id), so its words count only
+    /// for people who read that version, as the document page shows it only to them — a draft's summary never finds the
+    /// version published after it (until the summary is made again); everyone else matches the document's own words
+    /// (d.search_base: name, title, tags, metadata), those the summary repeats included.
+    /// </summary>
+    public const string WordsSql = "(case when d.summary_version_id = vis.vid then d.search else d.search_base end)";
+
+    /// <summary>The documents list's text search (@q: <see cref="DocText.IndexNormalize"/> of the text): the words
+    /// (<see cref="WordsSql"/>), a part of the file name, or the content of the version the person reads. The header
+    /// search (Modules/Search) finds documents by the same rule.</summary>
+    public const string TextMatchSql = $"""
+        ({WordsSql} @@ core.fa_tsquery(@q)
+         or docs.index_text(d.name) like '%' || @q || '%'
+         or exists (select 1 from docs.chunks c where c.version_id = vis.vid and c.tsv @@ core.fa_tsquery(@q)))
+        """;
+
     public async Task<Paged<JsonObject>> List(UserContext who, Guid libraryId, ListQuery q, CancellationToken ct = default)
     {
         var lib = await libraries.Library(libraryId, ct);
@@ -731,15 +749,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
             args.Add("q", DocText.IndexNormalize(q.Q));
-            // the summary in d.search is of one version (summary_version_id): its words count only for people who read that
-            // version, as the document page shows it only to them — a draft's summary never finds the version published
-            // after it (until the summary is made again); everyone else matches the document's own words (d.search_base:
-            // name, title, tags, metadata), those the summary repeats included
-            where.Add("""
-                ((case when d.summary_version_id = vis.vid then d.search else d.search_base end) @@ core.fa_tsquery(@q)
-                 or docs.index_text(d.name) like '%' || @q || '%'
-                 or exists (select 1 from docs.chunks c where c.version_id = vis.vid and c.tsv @@ core.fa_tsquery(@q)))
-                """);
+            where.Add(TextMatchSql);
         }
         if (!string.IsNullOrWhiteSpace(q.Tags))
         {

@@ -285,6 +285,47 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         return rows;
     }
 
+    /// <summary>
+    /// Caches, in at most two statements, those of the securables and of their ACLs that are not cached yet — for a page
+    /// that decides many securables at once (the header search over every form), whose first request after a permission
+    /// change would otherwise read them one by one. Stored as <see cref="Securable"/> and <see cref="Acl"/> store them.
+    /// </summary>
+    public async Task Warm(IEnumerable<Guid> securableIds, CancellationToken ct = default)
+    {
+        var sEpoch = Interlocked.Read(ref _securableEpoch);
+        var known = new List<SecurableRow>();
+        var missing = new List<Guid>();
+        foreach (var id in securableIds.Distinct())
+            if (_securables.TryGetValue(id, out var hit) && hit.Epoch == sEpoch) known.Add(hit.Row);
+            else missing.Add(id);
+        if (missing.Count > 0)
+        {
+            var rows = (await db.Query<SecurableRow>(
+                "select id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title, sensitivity from iam.securables where id = any(@missing)",
+                new { missing = missing.ToArray() }, ct)).ToList();
+            db.AfterCommit(() =>
+            {
+                if (Interlocked.Read(ref _securableEpoch) != sEpoch) return;
+                foreach (var r in rows) _securables[r.Id] = (r, sEpoch);
+            });
+            known.AddRange(rows);
+        }
+        var aEpoch = Interlocked.Read(ref _aclEpoch);
+        var acls = known.Select(s => s.AclId).Distinct().Where(a => !(_acls.TryGetValue(a, out var hit) && hit.Epoch == aEpoch)).ToArray();
+        if (acls.Length == 0) return;
+        var assignments = (await db.Query<AssignmentRow>("""
+            select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
+                   ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
+            from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+            where ra.securable_id = any(@acls)
+            """, new { acls }, ct)).ToLookup(a => a.SecurableId);
+        db.AfterCommit(() =>
+        {
+            if (Interlocked.Read(ref _aclEpoch) != aEpoch) return;
+            foreach (var a in acls) _acls[a] = (assignments[a].ToArray(), aEpoch);
+        });
+    }
+
     public static bool PrincipalMatches(AssignmentRow a, PrincipalSet p) => a.PrincipalType switch
     {
         "everyone" => true,
