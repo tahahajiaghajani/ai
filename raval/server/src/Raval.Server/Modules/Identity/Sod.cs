@@ -187,8 +187,15 @@ public sealed class SodCheck
 /// </summary>
 public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
 {
-    /// <summary>How long an exception may be accepted for.</summary>
+    /// <summary>How long an exception may be accepted for: Tehran calendar days after today (a year, leap day included;
+    /// the exception form offers the same last day).</summary>
     public const int MaxExceptionDays = 366;
+
+    /// <summary>The latest end an exception accepted at <paramref name="nowUtc"/> may have: the end of the Tehran
+    /// calendar day <see cref="MaxExceptionDays"/> days after today. A date is chosen by the day and runs to the end of
+    /// it, so the limit is a day too, not that many 24 hours from this instant (which refused the last day offered).</summary>
+    public static DateTime LatestExceptionEnd(DateTime nowUtc) =>
+        Dates.Utc(DateTime.SpecifyKind(Jalali.ToTehran(nowUtc).Date.AddDays(MaxExceptionDays), DateTimeKind.Unspecified), endOfDay: true)!.Value;
 
     internal async Task<List<SodRule>> Rules(CancellationToken ct, Func<SodRule, bool>? keep = null)
     {
@@ -454,7 +461,7 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
         var expires = Dates.Utc(input.ExpiresAt, endOfDay: true);
         if (expires is not { } until) errors["expiresAt"] = ["تاریخ پایان استثنا لازم است."];
         else if (until <= DateTime.UtcNow) errors["expiresAt"] = ["تاریخ پایان استثنا گذشته است."];
-        else if (until > DateTime.UtcNow.AddDays(MaxExceptionDays)) errors["expiresAt"] = ["استثنا را حداکثر برای یک سال می‌توان پذیرفت."];
+        else if (until > LatestExceptionEnd(DateTime.UtcNow)) errors["expiresAt"] = ["استثنا را حداکثر برای یک سال می‌توان پذیرفت."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (who.User?.Id == input.UserId) throw ApiException.Forbidden("استثنای تفکیک وظایف خودتان را باید کس دیگری بپذیرد.");
         var id = Guid.CreateVersion7();

@@ -3,6 +3,7 @@ using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Jobs;
+using Raval.Core.Persian;
 using Raval.Core.Seed;
 using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
@@ -148,6 +149,38 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         var spareRule = (await admin.PostJson("/api/admin/sod/rules", new { name = "یدکی و مشارکت", leftType = "level", leftId = spare, rightType = "level", rightId = contribute, securableId = ws })).Str("id");
         await admin.DeleteJson($"/api/permission-levels/{spare}");
         Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_rules where id = @spareRule::uuid)", new { spareRule }));
+    }
+
+    /// <summary>
+    /// An exception runs to the end of the day chosen, and the form offers days up to a year (leap day included) ahead in
+    /// Tehran: the last of them is accepted whatever the hour, the day after it is not.
+    /// </summary>
+    [DbFact]
+    public async Task AnExceptionRunsToTheLastDayTheFormOffers()
+    {
+        await app.User("sy_admin", admin: true);
+        var admin = await app.Login("sy_admin");
+        var clerkId = await app.User("sy_clerk", displayName: "کارمند سال");
+        var left = (await admin.PostJson("/api/admin/groups", new { name = "ثبت سال" })).Str("id");
+        var right = (await admin.PostJson("/api/admin/groups", new { name = "تأیید سال" })).Str("id");
+        var rule = (await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید سال", leftType = "group", leftId = left, rightType = "group", rightId = right })).Str("id");
+        var today = Jalali.ToTehran(DateTime.UtcNow).Date;
+        object Accept(int days) => new { ruleId = rule, userId = clerkId, reason = "شعبهٔ تک‌نفره", expiresAt = today.AddDays(days).ToString("yyyy-MM-dd") };
+        Assert.Equal(422, await admin.Status(HttpMethod.Post, "/api/admin/sod/exceptions", Accept(SodService.MaxExceptionDays + 1)));
+        var (status, body) = await admin.Send(HttpMethod.Post, "/api/admin/sod/exceptions", Accept(SodService.MaxExceptionDays));
+        Assert.True(status == 200, $"{status} {body?.ToJsonString()}");
+        var ends = await app.Db.Scalar<DateTime>("select expires_at from iam.sod_exceptions where id = @id", new { id = Guid.Parse(body.Str("id")) });
+        Assert.Equal(today.AddDays(SodService.MaxExceptionDays + 1), Jalali.ToTehran(ends.AddSeconds(1)).Date);
+
+        // the limit is the end of a Tehran day, whatever the hour the exception is accepted at
+        foreach (var hour in new[] { 0, 10, 20, 21, 23 })
+        {
+            var at = new DateTime(2027, 3, 1, hour, 30, 0, DateTimeKind.Utc);
+            var day = Jalali.ToTehran(at).Date.AddDays(SodService.MaxExceptionDays);
+            var latest = SodService.LatestExceptionEnd(at);
+            Assert.Equal(day, Jalali.ToTehran(latest).Date);
+            Assert.Equal(day.AddDays(1), Jalali.ToTehran(latest.AddSeconds(1)).Date);
+        }
     }
 
     [DbFact]

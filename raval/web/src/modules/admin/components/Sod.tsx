@@ -6,6 +6,7 @@ import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { tehranDay } from "@/components/PermissionsPanel";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -228,10 +229,16 @@ function RuleForm({ rule, onClose, onSaved }: { rule: Partial<SodRule> | null; o
   );
 }
 
+/** How many Tehran calendar days after today an exception may run to (SodService.MaxExceptionDays: a year, leap day
+ * included); the server takes the chosen day to its end. */
+export const EXCEPTION_DAYS = 366;
+
+/** The first and the last day the exception form offers, as the server reads them: Tehran days, not the browser's. */
+export const exceptionDays = (now = Date.now()) => ({ first: tehranDay(0, now), last: tehranDay(EXCEPTION_DAYS, now) });
+
 function ExceptionForm({ target, onClose, onSaved }: { target: Row | null; onClose: () => void; onSaved: () => void }) {
   const [form] = Form.useForm();
-  const today = new Date();
-  const last = new Date(today.getFullYear() + 1, today.getMonth(), today.getDate());
+  const { first, last } = exceptionDays();
   const save = async (v: { reason: string; expiresAt: string }) => {
     if (!target) return;
     const ok = await run(
@@ -247,7 +254,7 @@ function ExceptionForm({ target, onClose, onSaved }: { target: Row | null; onClo
           <Input.TextArea rows={2} />
         </Form.Item>
         <Form.Item name="expiresAt" label="تا تاریخ" rules={[{ required: true, message: "تاریخ پایان استثنا لازم است." }]} extra="حداکثر یک سال">
-          <DateInput minDate={today} maxDate={last} />
+          <DateInput minDate={first} maxDate={last} />
         </Form.Item>
       </Form>
     </Modal>

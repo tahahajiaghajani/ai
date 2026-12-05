@@ -113,7 +113,8 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   `sod.violation_found` / `sod.violation_resolved`) and tells the security administrators once per new violation
   (notification `sod.violation`, again when an exception for it ends). Rules are edited in place (`PUT /rules/{id}`,
   `sod.rule_changed` with `[{field, before, after}]`); other sides make another rule, so its exceptions in force are
-  revoked. A violation is accepted as an exception for a documented reason until a date at most a year away
+  revoked. A violation is accepted as an exception for a documented reason until a date at most a year away — the end
+  of a Tehran day at most `MaxExceptionDays` (366) days after today, the last day the form offers —
   (`POST /exceptions`, never one's own; `sod.exception_created`, revoked by `DELETE /exceptions/{id}`,
   `sod.exception_revoked`): while in force the violation shows as accepted and changes that make it pass
   (`sod.excepted`). Violations are computed in one pass over everyone and every rule (`GET /violations`, with since

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as DateObjectModule from "react-date-object";
 import * as PersianModule from "react-date-object/calendars/persian";
 import * as PersianFaModule from "react-date-object/locales/persian_fa";
-import { Sod, type SodRule } from "../components/Sod";
+import { Sod, exceptionDays, type SodRule } from "../components/Sod";
 import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
 
 const auth = vi.hoisted(() => ({ codes: new Set<string>() }));
@@ -202,6 +202,36 @@ describe("separation of duties", () => {
     await click(document.querySelector<HTMLElement>(".ant-popconfirm-buttons .ant-btn-primary")!);
     await waitFor(() => calls.some((c) => c.method === "DELETE"), "the revocation");
     expect(calls.find((c) => c.method === "DELETE")!.path).toBe("/admin/sod/exceptions/e1");
+    await page.unmount();
+  });
+
+  it("offers exceptions up to the last day the server accepts: a year of Tehran days, leap day included", async () => {
+    // Tehran is already on the next day at 21:00 UTC; a year from 1 March 2027 holds 29 February 2028
+    expect(exceptionDays(Date.UTC(2026, 11, 5, 21, 0))).toEqual({ first: "2026-12-06", last: "2027-12-07" });
+    expect(exceptionDays(Date.UTC(2027, 2, 1, 10, 0))).toEqual({ first: "2027-03-01", last: "2028-03-01" });
+
+    const violations = [{ rule, users: [{ id: "u1", username: "ali", displayName: "علی پرداخت", status: "active", foundAt: null, exception: null }] }];
+    const calls = fakeApi({
+      "GET /admin/sod/rules": () => [rule],
+      "GET /admin/sod/violations": () => violations,
+      "POST /admin/sod/exceptions": () => ({ id: "e3" }),
+    });
+    auth.codes.add("manage_security");
+    const page = await renderRoutes([{ path: "/", element: <Sod /> }], "/");
+    await waitFor(() => !!document.querySelector('tr[data-row-key="r1:u1"]'), "the violations");
+    await click(button(document.querySelector('tr[data-row-key="r1:u1"]')!, "پذیرش به‌عنوان استثنا"));
+    await waitFor(() => !!modal()?.querySelector("textarea"), "the exception form");
+    typeInto(modal()!.querySelector("textarea")!, "تا پایان سال");
+    const { last } = exceptionDays();
+    const jalali = new DateObject({ date: new Date(last + "T00:00:00"), calendar: persian, locale: persian_fa }).format("YYYY/MM/DD") as string;
+    const input = field(modal()!, "تا تاریخ")!.querySelector("input")!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => { input.focus(); });
+    for (let i = 1; i <= jalali.length; i++)
+      await act(async () => { set.call(input, jalali.slice(0, i)); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    await click(button(modal()!, "پذیرش استثنا"));
+    await waitFor(() => calls.some((c) => c.method === "POST"), "the exception");
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({ ruleId: "r1", userId: "u1", reason: "تا پایان سال", expiresAt: last });
     await page.unmount();
   });
 
