@@ -326,7 +326,9 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
                 ],
                 MaxTokens = 500,
                 Temperature = 0.2,
-            }, new AiCaller(job.OwnerId, "docs.summary", AiPriority.Background), ct);
+                // a summary a person asked for («خلاصه بساز», force) is their own call: charged to their daily quota and
+                // limited by it; the summaries of uploads and of a library that switched them on are system work
+            }, new AiCaller(job.OwnerId, "docs.summary", force ? AiPriority.Standard : AiPriority.Background), ct);
         }
         catch (AiUnavailableException) { return JobOutcome.Done(new JsonObject { ["skipped"] = "chat unavailable" }); }
         catch (AiBusyException e) { return JobOutcome.Continue(TimeSpan.FromSeconds(Math.Clamp(e.RetryAfterSeconds, 5, 900))); }

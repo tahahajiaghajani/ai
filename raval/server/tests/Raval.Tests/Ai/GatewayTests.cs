@@ -358,6 +358,53 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
     }
 
     [DbFact]
+    public async Task ASummaryAPersonAsksForIsChargedToTheirQuota()
+    {
+        await Reset();
+        var (_, server) = await app.Provider("llm-sumquota");
+        await app.Settings(s => s.DailyTokenQuota = 15);
+        var name = "sq_" + Guid.NewGuid().ToString("N")[..6];
+        var person = await app.CreateUser(name, admin: true);
+        var c = await app.Login(name);
+        var ws = await Raval.Tests.Documents.DocsApi.Workspace(c, "sq" + Guid.NewGuid().ToString("N")[..6]);
+        var lib = await Raval.Tests.Documents.DocsApi.Library(c, ws, "l" + Guid.NewGuid().ToString("N")[..6]);
+        var doc = await Raval.Tests.Documents.DocsApi.UploadId(c, lib, "متن.txt", "مادهٔ ۱ - سقف وام مسکن کارکنان دو میلیارد ریال است و بازپرداخت آن شصت ماه است.");
+        // the documents jobs that may run now have run (one waiting for later does not count)
+        async Task Settled()
+        {
+            for (var i = 0; i < 300; i++)
+            {
+                if (await app.Database.Db.Scalar<long>("select count(*) from core.jobs where kind like 'docs.%' and (status = 'running' or status = 'queued' and run_at <= now())") == 0) return;
+                await Task.Delay(100);
+            }
+            throw new TimeoutException("documents jobs");
+        }
+        await Settled();
+        var quota = app.Services.GetRequiredService<AiQuota>();
+        // «خلاصه بساز» is the person's own call: the model makes the summary and it is charged to them
+        var before = server.ChatCount;
+        (await c.PostAsync($"/api/documents/{doc}/summarize", JsonContent(new { }))).EnsureSuccessStatusCode();
+        await Settled();
+        Assert.Equal(before + 1, server.ChatCount);
+        await Wait.Until(() => quota.Used(person).Result > 0, what: "the summary is charged");
+        // their quota used up (by the summary itself or a question), asking for summaries again does not reach the model
+        // (the summary waits for the next day)
+        try { await app.Ai.Chat(Ask("یک دو سه چهار پنج شش هفت"), new AiCaller(person, "assistant")); }
+        catch (AiBusyException) { }
+        await Wait.Until(() => quota.Used(person).Result >= 15, what: "the quota is used up");
+        var asked = server.ChatCount;
+        for (var i = 0; i < 3; i++)
+        {
+            (await c.PostAsync($"/api/documents/{doc}/summarize", JsonContent(new { }))).EnsureSuccessStatusCode();
+            await Settled();
+        }
+        Assert.Equal(asked, server.ChatCount);
+    }
+
+    private static StringContent JsonContent(object body) =>
+        new(System.Text.Json.JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+    [DbFact]
     public async Task AProvidersConcurrentRequestsCoverAllItsModels()
     {
         await Reset();
