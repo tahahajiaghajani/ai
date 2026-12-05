@@ -145,12 +145,19 @@ public sealed partial class EngineRun
         }
         foreach (var u in task.CandidateUsers)
             await Notify(u, "task.available", $"کار جدید در صف: {task.Name}", body, link, inst.Row.Id, task.Id);
-        if (task.AssigneeId is null && (task.CandidateGroups.Length > 0 || task.CandidateUnits.Length > 0 || task.CandidateRoleKeys.Length > 0))
-        {
-            var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
-            var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
-            foreach (var u in await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct)) Affect(u, inst.Row.Id, task.Id);
-        }
+        if (task.AssigneeId is null) await AffectHolders(task);
+    }
+
+    /// <summary>Everyone whose kartable holds the task: its assignee, its candidate users and the members of its candidate
+    /// groups (nested and rule-based ones too), units and roles — at most ProcessSettings.LivePushLimit of each.</summary>
+    public async Task AffectHolders(TaskRow task)
+    {
+        if (task.AssigneeId is { } a) Affect(a, task.InstanceId, task.Id);
+        foreach (var u in task.CandidateUsers) Affect(u, task.InstanceId, task.Id);
+        var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
+        if (task.CandidateGroups.Length == 0 && task.CandidateUnits.Length == 0 && roles.Count == 0) return;
+        var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
+        foreach (var u in await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct)) Affect(u, task.InstanceId, task.Id);
     }
 
     // ------------------------------------------------------------------------------------------ SLA
@@ -250,14 +257,15 @@ public sealed partial class EngineRun
 
     private async Task CancelTasksOf(TokenRow t, string reason)
     {
-        var rows = (await C.QueryAsync<(Guid Id, Guid? AssigneeId)>(Tx.Cmd("""
+        var rows = (await C.QueryAsync<TaskRow>(Tx.Cmd($$"""
             update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now(),
               return_info = coalesce(return_info, '{}'::jsonb) || jsonb_build_object('cancelReason', @reason::text)
-            where token_id = @id and status in ('open', 'waiting') returning id, assignee_id
+            where token_id = @id and status in ('open', 'waiting') returning {{TaskRow.Columns}}
             """, new { id = t.Id, now = Now, reason }, Ct))).ToList();
         foreach (var r in rows)
         {
-            if (r.AssigneeId is { } a) Affect(a, t.InstanceId, r.Id);
+            // a group task leaves the queue of everyone in the group too, not only its holder's kartable
+            await AffectHolders(r);
             await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{r.Id}:%", Ct);
         }
         if (rows.Count > 0)
