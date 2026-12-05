@@ -145,7 +145,10 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
 - **Attachments** (migration `0141_record_attachments.sql`, `forms.record_attachments`; `RecordStore.Attachments.cs`;
   web `collab/AttachmentsPanel.tsx`): any file is attached to a record without a file field — dropped or chosen in its
   «پیوست‌ها» tab, or a screenshot pasted while the tab is open — or to a new comment (paperclip, paste into the box,
-  drop on it; a comment may be files alone). Files are uploaded first (`POST /api/files`, one request each, so one
+  drop on it; a comment may be files alone). A paste into the box that carries text pastes the text: Excel (cells),
+  Word or Outlook copy a picture of the text along with it, which browsers present as a screenshot («image.png»), and
+  it is not attached (`collab/files.ts` `filesPastedInText`; files copied in the file manager, named, still are). Files
+  are uploaded first (`POST /api/files`, one request each, so one
   refused file does not stop the others) and attached by id: `POST …/records/{rid}/attachments {blobIds}`, or
   `attachments` in a new comment. Rules:
   - *Who:* attaching needs what a comment needs or editing the record as its page allows (`permissions.attach`;

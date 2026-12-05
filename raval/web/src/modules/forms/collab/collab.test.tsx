@@ -273,10 +273,12 @@ const choose = async (input: HTMLInputElement, files: File[]) => {
   await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
 };
 
-/** A paste of files (a screenshot, files copied in the file manager) on an element. */
-const paste = async (target: Element, files: File[]) => {
+/** A paste of files (a screenshot, files copied in the file manager) on an element, with the `data` copied with them by
+ * type (text/plain, text/html). */
+const paste = async (target: Element, files: File[], data: Record<string, string> = {}) => {
   const e = new Event("paste", { bubbles: true, cancelable: true });
-  Object.defineProperty(e, "clipboardData", { value: { files, items: [], types: files.length ? ["Files"] : [] } });
+  const types = [...Object.keys(data), ...(files.length ? ["Files"] : [])];
+  Object.defineProperty(e, "clipboardData", { value: { files, items: [], types, getData: (type: string) => data[type] ?? "" } });
   await act(async () => { target.dispatchEvent(e); });
   return e;
 };
@@ -440,6 +442,40 @@ describe("attaching files", () => {
     await waitFor(() => calls.some((c) => c.method === "POST" && c.path === `${R}/comments`), "the comment");
     expect(calls.find((c) => c.method === "POST" && c.path === `${R}/comments`)?.body).toEqual({ body: "", attachments: ["b1", "b2"] });
     await waitFor(() => page.div.querySelectorAll(".ant-tag-close-icon").length === 0, "the box to empty");
+    await page.unmount();
+  }, 30_000);
+
+  it("pastes into a comment the text copied from Excel or Word, not the picture of it that comes along", async () => {
+    routes({});
+    const names = uploads();
+    const page = await renderRoutes([{ path: "/r", element: <ActivityStream formId="f1" recordId="r1" view={view()} /> }], "/r");
+    await waitFor(() => !!page.div.querySelector("textarea"), "the comment box");
+    const box = page.div.querySelector("textarea")!;
+    // the comment's files (the chips that can be taken away again)
+    const chips = () => [...page.div.querySelectorAll(".ant-tag")].filter((t) => t.querySelector(".ant-tag-close-icon")).map((t) => t.textContent!);
+
+    // cells copied in Excel, a paragraph copied in Word: the text, its HTML and a picture of it the browser calls
+    // «image.png» — the text is the box's (the browser pastes it), nothing is uploaded
+    const cells = await paste(box, [screenshot()], { "text/plain": "مبلغ\tسررسید\n120000000\t1405/10/01", "text/html": "<table><tr><td>مبلغ</td></tr></table>" });
+    expect(cells.defaultPrevented).toBe(false);
+    const paragraph = await paste(box, [screenshot()], { "text/plain": "پیش‌نویس نامه به شعبه", "text/html": "<p>پیش‌نویس نامه به شعبه</p>" });
+    expect(paragraph.defaultPrevented).toBe(false);
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(names).toEqual([]);
+    expect(chips()).toEqual([]);
+
+    // a picture copied from a page carries HTML and no text, a selection of only blank text none worth pasting: attached
+    const picture = await paste(box, [screenshot()], { "text/html": "<img src=\"https://intranet/chart.png\">" });
+    expect(picture.defaultPrevented).toBe(true);
+    await waitFor(() => names.length === 1, "the copied picture");
+    expect(names[0]).toMatch(/^تصویر .+\.png$/);
+    expect((await paste(box, [screenshot()], { "text/plain": " \r\n" })).defaultPrevented).toBe(true);
+    await waitFor(() => names.length === 2, "the picture with blank text");
+    // files copied in the file manager, their names as text beside them (as some systems copy them): attached
+    const copied = await paste(box, [new File(["%PDF"], "قرارداد.pdf", { type: "application/pdf" })], { "text/plain": "قرارداد.pdf" });
+    expect(copied.defaultPrevented).toBe(true);
+    await waitFor(() => chips().some((t) => t.includes("قرارداد.pdf")), "the copied file");
+    expect(names.slice(2)).toEqual(["قرارداد.pdf"]);
     await page.unmount();
   }, 30_000);
 

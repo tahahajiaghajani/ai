@@ -5,7 +5,7 @@ import { ApiError, errorMessage, type UploadedFile } from "@/app/api";
 import { faNum } from "@/lib/persian";
 import { collabApi, uploadFiles, type GroupSuggestion, type MentionSuggestion } from "./api";
 import { sayRefused } from "./AttachmentsPanel";
-import { fileSize, pastedFiles, tooMany } from "./files";
+import { filesPastedInText, fileSize, tooMany } from "./files";
 import { parseGroupMentions, type MentionGroup } from "./mentions";
 
 type Option = { key: string; value: string; label: ReactNode; group?: GroupSuggestion };
@@ -23,8 +23,9 @@ const refusal = (e: unknown) => {
  * through its permissions (`internalAllowed`) choose whether a new comment is public or internal — an internal one is
  * never shown to someone who only submitted the record. The text may use a little markdown (bold, italics, code,
  * lists, links), shown by Markdown.tsx. A new comment carries files — chosen with the paperclip, pasted into the box (a
- * screenshot) or dropped on it —, uploaded at once and sent with it (a comment of files alone needs no text); its files
- * go with it, and the server checks each again.
+ * screenshot; not the picture Excel or Word copy along with text, whose text is pasted: filesPastedInText) or dropped
+ * on it —, uploaded at once and sent with it (a comment of files alone needs no text); its files go with it, and the
+ * server checks each again.
  */
 export function CommentComposer({ formId, recordId, onSent, internalAllowed = false, edit, onCancel }: {
   formId: string;
@@ -173,8 +174,9 @@ export function CommentComposer({ formId, recordId, onSent, internalAllowed = fa
           if (e.key === "Escape" && edit) onCancel?.();
         }}
         onPaste={edit ? undefined : (e) => {
-          // a screenshot or copied files: attached, not pasted as text
-          const list = pastedFiles(e.clipboardData?.files);
+          // a screenshot or copied files: attached, not pasted as text; text copied with a picture of it (cells from
+          // Excel, a paragraph from Word) is pasted as text, without the picture
+          const list = filesPastedInText(e.clipboardData);
           if (!list.length) return;
           e.preventDefault();
           void addFiles(list);

@@ -1,7 +1,7 @@
 // The files attached to a record or a comment: pasted screenshots named for people, sizes in Persian, pictures, the
 // limit of one request. Run: npx vitest run src/modules/forms/collab/files.test.ts
 import { describe, expect, it } from "vitest";
-import { fileSize, isPicture, MAX_FILES, pastedFiles, tooMany } from "./files";
+import { filesPastedInText, fileSize, isPicture, MAX_FILES, pastedFiles, tooMany } from "./files";
 
 // 1405/09/14 10:23 in Tehran (+03:30)
 const now = new Date("2026-12-05T06:53:00Z");
@@ -36,6 +36,40 @@ describe("pasted files", () => {
     expect(pastedFiles([], now)).toEqual([]);
     expect(pastedFiles(undefined, now)).toEqual([]);
     expect(pastedFiles(null, now)).toEqual([]);
+  });
+});
+
+describe("a paste into a text box", () => {
+  const bitmap = () => new File([new Uint8Array([1, 2])], "image.png", { type: "image/png" });
+  const clip = (files: File[], data: Record<string, string>) => ({ files, getData: (type: string) => data[type] ?? "" });
+
+  it("leaves out the picture Excel or Word copy along with text: the text is pasted", () => {
+    expect(filesPastedInText(clip([bitmap()], { "text/plain": "مبلغ\tسررسید\n۱۲۰\t۱۴۰۵/۱۰/۰۱", "text/html": "<table></table>" }), now)).toEqual([]);
+    expect(filesPastedInText(clip([new File(["b"], "", { type: "image/bmp" })], { "text/plain": "پیش‌نویس نامه" }), now)).toEqual([]);
+  });
+
+  it("attaches a screenshot or a picture copied from a page, which carry no text worth pasting", () => {
+    expect(filesPastedInText(clip([bitmap()], {}), now).map((f) => f.name)).toEqual(["تصویر ۱۴۰۵-۰۹-۱۴ ۱۰-۲۳.png"]);
+    expect(filesPastedInText(clip([bitmap()], { "text/html": "<img src=\"https://intranet/chart.png\">" }), now).map((f) => f.name))
+      .toEqual(["تصویر ۱۴۰۵-۰۹-۱۴ ۱۰-۲۳.png"]);
+    expect(filesPastedInText(clip([bitmap()], { "text/plain": " \r\n" }), now)).toHaveLength(1);
+  });
+
+  it("attaches files copied in the file manager, even with their names as text, and only them", () => {
+    const doc = new File(["x"], "قرارداد.pdf", { type: "application/pdf" });
+    const photo = new File(["y"], "scan-01.jpg", { type: "image/jpeg" });
+    const list = filesPastedInText(clip([doc, bitmap(), photo], { "text/plain": "قرارداد.pdf\nscan-01.jpg" }), now);
+    expect(list).toHaveLength(2);
+    expect(list[0]).toBe(doc);
+    expect(list[1]).toBe(photo);
+  });
+
+  it("reads a clipboard that does not say its text as one without text", () => {
+    expect(filesPastedInText({ files: [bitmap()] }, now)).toHaveLength(1);
+    const throws = { files: [bitmap()], getData: () => { throw new Error("not allowed"); } };
+    expect(filesPastedInText(throws, now)).toHaveLength(1);
+    expect(filesPastedInText(clip([], { "text/plain": "فقط متن" }), now)).toEqual([]);
+    expect(filesPastedInText(null, now)).toEqual([]);
   });
 });
 
