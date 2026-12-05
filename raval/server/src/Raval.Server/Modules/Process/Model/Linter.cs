@@ -305,8 +305,9 @@ public static class Linter
             issues.Add(LintIssue.Error("connector", $"روش HTTP «{method}» در «{name}» پشتیبانی نمی‌شود.", n.Id));
         // credentials live in connections, never in the model (drafts, published versions, exported files)
         foreach (var f in InlineSecrets.Find(c))
-            issues.Add(LintIssue.Error("inline_secret",
-                $"{f.Place} در «{name}» اعتبارنامه‌ای (گذرواژه، توکن یا کلید) را مستقیم در مدل نگه می‌دارد؛ آن را در یک «اتصال» بگذارید و از احراز هویت و سرآیندهای اتصال یا {{{{secret.نام}}}} استفاده کنید.", n.Id));
+            issues.Add(LintIssue.Error("inline_secret", f.Expression
+                ? $"{f.Place} در «{name}» مقدارش را از عبارتی درون {{{{…}}}} می‌گیرد؛ در جای اعتبارنامه، {{{{…}}}} فقط نام یک متغیر (مانند {{{{loginToken}}}}) یا {{{{secret.نام}}}} از یک «اتصال» را می‌پذیرد، چون هر متنی که در عبارت نوشته شود در مدل می‌ماند."
+                : $"{f.Place} در «{name}» اعتبارنامه‌ای (گذرواژه، توکن یا کلید) را مستقیم در مدل نگه می‌دارد؛ آن را در یک «اتصال» بگذارید و از احراز هویت و سرآیندهای اتصال یا {{{{secret.نام}}}} استفاده کنید.", n.Id));
         var connection = c["connection"] is JsonValue cv && cv.TryGetValue<string>(out var cs) && !string.IsNullOrWhiteSpace(cs);
         if (connection && !InlineSecrets.CallTypes.Contains(type))
             issues.Add(LintIssue.Error("connector", $"اتصال نام‌دار فقط در فراخوانی REST و SOAP به کار می‌رود («{name}»).", n.Id));

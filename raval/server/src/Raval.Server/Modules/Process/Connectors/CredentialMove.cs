@@ -10,6 +10,7 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Expressions;
 using Raval.Core.Security;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
@@ -22,20 +23,25 @@ namespace Raval.Modules.Bpm.Connectors;
 /// without the master key it waits for one): for each HTTP or SOAP task with a credential (<see cref="InlineSecrets"/>), a
 /// connection for the task's scheme, host and port holds it (one per distinct set of credentials, found again by its
 /// fingerprint), the literal becomes a <c>{{secret.name}}</c> placeholder (a URL's user name and password become the
-/// connection's basic authentication) and the task names the connection; the XML and the parsed model are rewritten
-/// together, so running cases call through the connection from then on. Models of deleted processes only lose the
-/// literals. A task whose host comes from the case's variables cannot be bound to a connection: it is left as it is,
-/// logged and audited (<c>process.connection_move_skipped</c>), and the linter refuses it at the next save.
+/// connection's basic authentication; a JSON number is read back as one, <c>{{toNumber(secret.name)}}</c>) and the task
+/// names the connection; the XML and the parsed model are rewritten together, so running cases call through the
+/// connection from then on, sending what they sent before. A literal written inside a placeholder (<c>{{'eyJ…'}}</c>) moves
+/// the same way. Models of deleted processes only lose the literals. A task whose host comes from the case's variables
+/// cannot be bound to a connection, and a credential a placeholder computes from the case's values (<c>{{'Bearer ' + t}}</c>)
+/// is not known before the case runs: such a task is left as it is, logged and audited
+/// (<c>process.connection_move_skipped</c>), and the linter refuses it at the next save.
 /// The new connections are usable only by system administrators until an integration administrator grants their use.
 /// </summary>
-public sealed partial class CredentialMove(Db db, Securables securables, AuditService audit, ModelCache models, IServiceProvider services, ILogger<CredentialMove> log)
+public sealed partial class CredentialMove(Db db, Securables securables, AuditService audit, ModelCache models, ExpressionEngine expressions, IServiceProvider services, ILogger<CredentialMove> log)
 {
     private AuditService Audit => audit;
     private Securables Secure => securables;
+    private ExpressionEngine Expressions => expressions;
     private ILogger Log => log;
 
-    /// <summary>A cheap filter of rows that may hold a credential (the parser decides).</summary>
-    private const string Candidates = @"(auth|token|secret|passw|pwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie|session|signature|pin|://[^/""@\s]*@)";
+    /// <summary>A cheap filter of rows that may hold a credential (the parser decides): every name <see cref="InlineSecrets"/>
+    /// reads as a credential's, a user name in a URL, and placeholders (a name may be written by one).</summary>
+    private const string Candidates = @"(auth|token|secret|pass|pwd|key|credential|cookie|session|signature|pin|://[^/""@\s]*@|\{\{)";
 
     public sealed class Result
     {
@@ -120,9 +126,9 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
                 JsonObject? cfg;
                 try { cfg = JsonNode.Parse(el.Value) as JsonObject; }
                 catch (System.Text.Json.JsonException) { continue; }
-                if (cfg?["connector"] is not JsonObject con || InlineSecrets.Find(con).Count == 0) continue;
+                if (cfg?["connector"] is not JsonObject con || InlineSecrets.Find(con, owner.Expressions) is not { Count: > 0 } found) continue;
                 var nodeId = (string?)el.Parent?.Parent?.Attribute("id") ?? "?";
-                if (!await Move(con, nodeId, where)) continue;
+                if (!await Move(con, found, nodeId, where)) continue;
                 el.Value = cfg.ToJsonString(ProcessModel.JsonOptions);
                 changed = true;
             }
@@ -130,7 +136,7 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
             return (doc.Declaration is { } d ? d + "\n" : "") + doc.Root!.ToString();
         }
 
-        private async Task<bool> Move(JsonObject con, string nodeId, string where)
+        private async Task<bool> Move(JsonObject con, List<InlineSecrets.Finding> found, string nodeId, string where)
         {
             var url = con["url"].S() ?? "";
             var prefix = InlineSecrets.StaticPrefix(url);
@@ -138,9 +144,11 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
             // the host is fixed when the authority ends before the first placeholder (or there is none)
             var hostFixed = origin.Success && origin.Groups["authority"].Length > 0 && (prefix.Length > origin.Length || prefix.Length == url.Length)
                 && Uri.TryCreate($"{origin.Groups["scheme"].Value}://{origin.Groups["authority"].Value}", UriKind.Absolute, out _);
-            if (!deleted && (!hostFixed || con["connection"] is not null))
+            // a credential computed from the case's values is not known now: the task cannot call through a connection as it did
+            var computed = found.Any(f => f.Literal is null);
+            if (!deleted && (!hostFixed || computed || con["connection"] is not null))
             {
-                var reason = hostFixed ? "has_connection" : "host_from_variables";
+                var reason = !hostFixed ? "host_from_variables" : computed ? "computed_credential" : "has_connection";
                 result.Skipped.Add($"{processKey}/{where}/{nodeId}");
                 owner.Log.LogWarning("credentials of task {Node} in {Process} ({Where}) were not moved: {Reason}", nodeId, processKey, where, reason);
                 // reported once, however often the move runs (again on a database restored from before it, say)
@@ -157,17 +165,18 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
             string? user = null, password = null;
             InlineSecrets.Move(con, f =>
             {
+                var literal = f.Literal!; // a computed one is left (only in a deleted process's model, which keeps it)
                 if (f.Where == "userinfo")
                 {
-                    var i = f.Literal.IndexOf(':');
-                    (user, password) = i < 0 ? (f.Literal, "") : (f.Literal[..i], f.Literal[(i + 1)..]);
+                    var i = literal.IndexOf(':');
+                    (user, password) = i < 0 ? (literal, "") : (literal[..i], literal[(i + 1)..]);
                     return "";
                 }
                 var name = InlineSecrets.SecretName(f.Name);
-                for (var n = 2; values.TryGetValue(name, out var existing) && existing != f.Literal; n++) name = $"{InlineSecrets.SecretName(f.Name)}_{n}";
-                values[name] = f.Literal;
-                return InlineSecrets.Placeholder(name);
-            });
+                for (var n = 2; values.TryGetValue(name, out var existing) && existing != literal; n++) name = $"{InlineSecrets.SecretName(f.Name)}_{n}";
+                values[name] = literal;
+                return InlineSecrets.Placeholder(name, f.Number);
+            }, owner.Expressions);
             if (deleted) return true; // a deleted process's models only lose the literals
             var baseUrl = new Uri($"{origin.Groups["scheme"].Value.ToLowerInvariant()}://{origin.Groups["authority"].Value}").GetLeftPart(UriPartial.Authority);
             con["connection"] = await Connection(baseUrl, user, password, values);

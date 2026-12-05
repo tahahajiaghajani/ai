@@ -204,6 +204,17 @@ public class ConnectionTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             (new { type = "http", url = "https://sms.bank.local/send?to={{mobile}}&apikey=QW5kU2VjcmV0" }, "QW5kU2VjcmV0", "پارامتر «apikey» نشانی"),
             (new { type = "http", method = "POST", url = "https://esb.bank.local/api/login", body = """{"user":"esbuser","password":"Pa55word"}""" }, "Pa55word", "مقدار «password» در بدنهٔ درخواست"),
             (new { type = "soap", url = "https://esb.bank.local/ws", envelope = "<s:Envelope><s:Header><wsse:Password>S0ap-Pw</wsse:Password></s:Header></s:Envelope>" }, "S0ap-Pw", "مقدار «Password» در پاکت SOAP"),
+            // a literal written inside a placeholder is sent as it is: typed into the model all the same
+            (new { type = "http", url = "https://esb.bank.local/api/x", headers = new Dictionary<string, string> { ["Authorization"] = "Bearer {{'eyJhbGciOi.s3cr3t'}}" } }, "eyJhbGciOi.s3cr3t", "سرآیند «Authorization»"),
+            (new { type = "http", url = "https://esb.bank.local/api/x", headers = new Dictionary<string, string> { ["X-Api-Key"] = "{{\"k-9f8e7d6c\"}}" } }, "k-9f8e7d6c", "سرآیند «X-Api-Key»"),
+            (new { type = "http", url = "https://sms.bank.local/send?to={{mobile}}&apikey={{'QW5kU2VjcmV0'}}" }, "QW5kU2VjcmV0", "پارامتر «apikey» نشانی"),
+            (new { type = "http", method = "POST", url = "https://esb.bank.local/api/login", body = """{"user":"esbuser","password":{{'Pa55word'}}}""" }, "Pa55word", "مقدار «password» در بدنهٔ درخواست"),
+            (new { type = "soap", url = "https://esb.bank.local/ws", envelope = "<s:Envelope><s:Header><wsse:Password>{{'S0ap-Pw'}}</wsse:Password></s:Header></s:Envelope>" }, "S0ap-Pw", "مقدار «Password» در پاکت SOAP"),
+            (new { type = "http", url = "https://esb.bank.local/api/x", headers = new Dictionary<string, string> { ["Authorization"] = "{{'Bearer ' + coalesce(token, 'eyJhbGciOi.f4llb4ck')}}" } }, "eyJhbGciOi.f4llb4ck", "سرآیند «Authorization»"),
+            // a gateway's key, a PIN written as a number, a password in CDATA
+            (new { type = "http", url = "https://apim.bank.local/api/x", headers = new Dictionary<string, string> { ["Ocp-Apim-Subscription-Key"] = "4f1c2b9e8d7a6b5c" } }, "4f1c2b9e8d7a6b5c", "سرآیند «Ocp-Apim-Subscription-Key»"),
+            (new { type = "http", method = "POST", url = "https://esb.bank.local/api/cards", body = """{"cardNumber":{{card}},"pin":98765432}""" }, "98765432", "مقدار «pin» در بدنهٔ درخواست"),
+            (new { type = "soap", url = "https://esb.bank.local/ws", envelope = "<s:Envelope><wsse:Password><![CDATA[Cd4ta-Pw]]></wsse:Password></s:Envelope>" }, "Cd4ta-Pw", "مقدار «Password» در پاکت SOAP"),
         };
         foreach (var (connector, secret, place) in typed)
         {
@@ -391,6 +402,56 @@ public class ConnectionTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(0, again.Drafts + again.Versions);
         Assert.Empty(again.Connections);
         Assert.Equal(2, await app.Database.Db.Scalar<long>("select count(*) from core.audit_log where action = 'process.connection_move_skipped' and object_id = @oid", new { oid = p.Id.ToString() }));
+    }
+
+    [DbFact]
+    public async Task LiteralsWrittenInsidePlaceholdersOfStoredModelsMoveToo()
+    {
+        var u = await app.CreateUser(Uniq("cn_movep"));
+        var host = "esbp-" + Guid.NewGuid().ToString("N")[..6] + ".bank.local";
+        // stored before the refusal knew placeholders: a token written as a literal inside one, a PIN written as a JSON number,
+        // a SOAP password in CDATA
+        const string body = """{"card":{{card}},"pin":98765431}""";
+        var legacy = B.Doc($$"""
+            {{B.Start()}}
+            {{B.Service("login", new { connector = new { type = "http", method = "POST", url = $"https://{host}/api/cards/verify",
+                headers = new Dictionary<string, string> { ["Authorization"] = "Bearer {{'eyJ-legacy-t0ken'}}" }, body } })}}
+            {{B.Service("verify", new { connector = new { type = "soap", url = $"https://{host}/ws", soapAction = "Verify",
+                envelope = "<s:Envelope><s:Header><wsse:Password><![CDATA[Cd&ta-Pw]]></wsse:Password></s:Header><s:Body>{{card}}</s:Body></s:Envelope>" } })}}
+            {{B.Service("computed", new { connector = new { type = "http", url = $"https://{host}/api/x", headers = new Dictionary<string, string> { ["Authorization"] = "{{'Bearer ' + coalesce(token, 'eyJ-c0mputed')}}" } } })}}
+            {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "login", "verify", "next", "end")}}
+            """);
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "next", "end")}}"""));
+        await app.Database.Db.Exec("update bpm.processes set draft_xml = @legacy where id = @id", new { legacy, id = p.Id });
+        await app.Database.Db.Exec("update bpm.process_versions set bpmn_xml = @legacy, model = @model::jsonb where process_id = @id",
+            new { legacy, id = p.Id, model = BpmnParser.Parse(legacy).Model!.ToJson() });
+
+        var move = app.Services.GetRequiredService<CredentialMove>();
+        await move.Run(default);
+        await app.Database.Db.Exec("delete from core.settings where key = @k", new { k = CredentialMove.DoneKey });
+        var result = await move.Run(default);
+        Assert.Equal(1, result.Versions);
+        var stored = await StoredText(p.Id);
+        foreach (var secret in new[] { "eyJ-legacy-t0ken", "98765431", "Cd&ta-Pw", "Cd&amp;ta-Pw" }) Assert.DoesNotContain(secret, stored);
+        // a credential computed from the case's values is not known before the case runs: left, reported, refused at the next save
+        Assert.Contains("eyJ-c0mputed", stored);
+        Assert.Contains($"{p.Key}/v1/computed", result.Skipped);
+        Assert.True(await app.Database.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'process.connection_move_skipped' and object_id = @oid and details->>'reason' = 'computed_credential')
+            """, new { oid = p.Id.ToString() }));
+
+        // the case sends what it sent before: the same token, the PIN still a JSON number, the same password
+        app.Http.Responder = (req, _) => req.RequestUri!.AbsolutePath.StartsWith("/ws")
+            ? FakeHttp.Xml(200, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body/></s:Envelope>")
+            : FakeHttp.Json(200, "{}");
+        var r = await app.Start(p, u, new { card = "6037991234567890" });
+        await app.RunJobs();
+        await app.RunJobs(); // the SOAP task's job is queued while the REST task's runs
+        Assert.Empty(await app.Incidents(r.InstanceId));
+        var sent = Assert.Single(Sent($"https://{host}/api/cards/verify"));
+        Assert.Equal("Bearer eyJ-legacy-t0ken", sent.Headers["Authorization"]);
+        Assert.Equal("""{"card":"6037991234567890","pin":98765431}""", sent.Body);
+        Assert.Contains("<wsse:Password>Cd&amp;ta-Pw</wsse:Password>", Assert.Single(Sent($"https://{host}/ws")).Body);
     }
 
     [DbFact]

@@ -27,13 +27,20 @@ public static partial class Templates
     [GeneratedRegex(@"\{\{\s*(.+?)\s*\}\}", RegexOptions.Singleline)]
     private static partial Regex Placeholder();
 
+    /// <summary>The placeholders of a template as <see cref="Render"/> reads them (group 1: the expression).</summary>
+    public static Regex Placeholders => Placeholder();
+
+    /// <summary>Whether a placeholder's expression is a variable path (<c>a</c>, <c>a.b.c</c>): <see cref="Render"/> reads its
+    /// value itself; anything else is a JavaScript expression it evaluates.</summary>
+    public static bool IsPath(string expression) => expression.Trim().Split('.').All(JsonVars.IsIdentifier);
+
     public static string Render(string? template, IReadOnlyDictionary<string, JsonNode?> vars, ExpressionEngine e, TemplateMode mode = TemplateMode.Text)
     {
         if (string.IsNullOrEmpty(template)) return "";
         return Placeholder().Replace(template, m =>
         {
             var expr = m.Groups[1].Value.Trim();
-            var v = expr.Split('.').All(JsonVars.IsIdentifier) ? JsonExt.Path(vars, expr) : e.Evaluate(expr, vars);
+            var v = IsPath(expr) ? JsonExt.Path(vars, expr) : e.Evaluate(expr, vars);
             return Format(v, mode);
         });
     }

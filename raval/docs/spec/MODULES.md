@@ -128,13 +128,20 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   «طراحی فرایند» on the connection (its own ACL; the creator gets Full Control) — checked when a draft
   changes or adds a call through it and for every call at publish, refusals audited
   (`process.connection_refused`). Saving or publishing a model with a credential typed into it (a credential
-  header with literal text, user:password in the URL, a password/token/apiKey query parameter, envelope
-  element or JSON body property with a literal value) is refused (422 `inline_secret`); values made only of
-  placeholders (`Bearer {{loginToken}}`) are fine. At start-up the server moves credentials found in stored
+  header — Authorization, Cookie, X-Api-Key and any client «…-Key» such as Ocp-Apim-Subscription-Key or
+  x-functions-key, not Idempotency-Key — with literal text, user:password in the URL, a password/token/apiKey/
+  pin query parameter, envelope element (CDATA and comments included) or JSON body property with a literal
+  value, a bare number too) is refused (422 `inline_secret`). At such a place only a placeholder that reads a
+  value is fine — a variable path (`Bearer {{loginToken}}`), `{{secret.name}}` or `{{toNumber(secret.name)}}`;
+  any other placeholder expression (`{{'eyJ…'}}`, `{{'Bearer ' + t}}`) is text written into the model, the
+  request's structure is read around placeholders, never inside one, and a name a placeholder writes
+  (`?{{'apikey'}}=…`) is read as a credential's name. At start-up the server moves credentials found in stored
   models into connections (one per destination and set of credentials, found again by fingerprint; the
-  literal becomes `{{secret.name}}`, a URL's user:password becomes basic authentication) and rewrites the
-  draft, every version's XML and its parsed model; a task whose host comes from case variables is left as it
-  is and reported once (`process.connection_move_skipped`); moved connections are usable by system
+  literal — also a constant written inside a placeholder — becomes `{{secret.name}}`, a JSON number
+  `{{toNumber(secret.name)}}`, a URL's user:password becomes basic authentication) and rewrites the
+  draft, every version's XML and its parsed model; a task whose host comes from case variables
+  (`host_from_variables`) or whose credential a placeholder computes from case values (`computed_credential`)
+  is left as it is and reported once (`process.connection_move_skipped`); moved connections are usable by system
   administrators until their use is granted.
 - **Decision tables (DMN):** editor + evaluator, hit policies UNIQUE, FIRST, PRIORITY, ANY, COLLECT (+ sum/min/
   max/count), RULE ORDER; input expressions and FEEL-like unary tests mapped to the condition language
