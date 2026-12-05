@@ -260,36 +260,13 @@ public static partial class SystemDatasets
 
     /// <summary>
     /// The compiler of one monitor row filter (on a process securable), reading cases exactly as the process module does
-    /// (ProcessQueries.InstanceColumn): case columns by name, anything else a case variable (a dotted path), compared as a
-    /// number where the rule compares it with numbers.
+    /// (ProcessQueries.InstanceColumn): case columns by name, anything else a case variable (a dotted path) by its JSON type,
+    /// whatever <paramref name="filter"/> compares it with.
     /// </summary>
     public static ConditionSql InstanceRowFilter(JsonNode filter, ConditionContext ctx, DynamicParameters args, string prefix)
     {
-        var numeric = NumericFields(filter);
-        return new ConditionSql(name => ProcessQueries.InstanceColumn("i", name, numeric), ctx, args, prefix);
-    }
-
-    /// <summary>Fields a rule compares with numbers (same as ProcessQueries.NumericFields, so variables compare as numbers).</summary>
-    private static HashSet<string> NumericFields(JsonNode? c)
-    {
-        var set = new HashSet<string>();
-        void Walk(JsonNode? n)
-        {
-            switch (n)
-            {
-                case JsonObject o when o["all"] is JsonArray a: foreach (var x in a) Walk(x); break;
-                case JsonObject o when o["any"] is JsonArray a: foreach (var x in a) Walk(x); break;
-                case JsonObject o when o["not"] is not null: Walk(o["not"]); break;
-                case JsonObject o:
-                    var v = o["value"];
-                    if (o.Str("field") is { } f && (v is JsonValue jv && jv.GetValueKind() == System.Text.Json.JsonValueKind.Number
-                        || v is JsonArray arr && arr.Count > 0 && arr.All(x => x is JsonValue xv && xv.GetValueKind() == System.Text.Json.JsonValueKind.Number)))
-                        set.Add(f);
-                    break;
-            }
-        }
-        Walk(c);
-        return set;
+        _ = filter; // the columns no longer depend on the rule (they did when variables compared as numbers where it named one)
+        return new ConditionSql(name => ProcessQueries.InstanceColumn("i", name), ctx, args, prefix);
     }
 
     /// <summary>Cases that follow their process's permissions: no securable of their own, or one that still inherits.</summary>

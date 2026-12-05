@@ -252,15 +252,18 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         var at = text.IndexOf("IR53", StringComparison.Ordinal);
         Assert.True(at > 0);
 
-        JsonObject Cond(string op, string value) => new() { ["field"] = "payees", ["op"] = op, ["value"] = value };
-        var probes = new[] { Cond("startsWith", text[..(at + 6)]), Cond("endsWith", text[(at + 20)..]), Cond("contains", row) };
-        foreach (var probe in probes)
+        JsonObject Cond(string op, JsonNode value) => new() { ["field"] = "payees", ["op"] = op, ["value"] = value };
+        // a grid is no text: startsWith and endsWith never hold for an array (as in memory), so its rows' text probes
+        // nothing, whoever asks
+        foreach (var probe in new[] { Cond("startsWith", text[..(at + 6)]), Cond("endsWith", text[(at + 20)..]) })
         {
-            Assert.Equal(1, Total(await FormsKit.List(admin, formId, new { filter = probe })));   // ViewSensitive: the whole row
-            Assert.Equal(0, Total(await FormsKit.List(reader, formId, new { filter = probe })));  // without it: no probing
+            Assert.Equal(0, Total(await FormsKit.List(admin, formId, new { filter = probe })));
+            Assert.Equal(0, Total(await FormsKit.List(reader, formId, new { filter = probe })));
         }
-        // the visible cells still filter
-        Assert.Equal(1, Total(await FormsKit.List(reader, formId, new { filter = Cond("startsWith", text[..text.IndexOf("علی", StringComparison.Ordinal)]) })));
+        Assert.Equal(1, Total(await FormsKit.List(admin, formId, new { filter = Cond("contains", row) })));   // ViewSensitive: the whole row
+        Assert.Equal(0, Total(await FormsKit.List(reader, formId, new { filter = Cond("contains", row) })));  // without it: no probing
+        // the visible cells still filter: the row as the reader sees it
+        Assert.Equal(1, Total(await FormsKit.List(reader, formId, new { filter = Cond("contains", new JsonObject { ["name"] = "علی" }) })));
     }
 
     private static byte[] Xlsx(Action<ClosedXML.Excel.IXLWorksheet> fill)

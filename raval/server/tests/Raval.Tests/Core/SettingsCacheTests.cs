@@ -119,4 +119,94 @@ public class SettingsCacheTests(TestDb database) : IClassFixture<TestDb>
             await Task.WhenAll(readers);
         }
     }
+
+    /// <summary>
+    /// Set is written to work inside a transaction, so Update — which calls it — can run inside one too (a lane paused with
+    /// its audit row, a second write …). A change that let go of the section when Update returned, before that transaction
+    /// committed, let another read the older section and overwrite the first change once it committed.
+    /// </summary>
+    [DbFact]
+    public async Task TwoUpdatesOfASectionKeepBothChangesWhenOneRunsInATransaction()
+    {
+        var settings = NewService();
+        await settings.Update<QueueSettings>(q => q.PausedLanes.Clear(), null);
+        var updated = new TaskCompletionSource();
+        var commit = new TaskCompletionSource();
+        var a = database.Db.Tx(async (_, _) =>
+        {
+            await settings.Update<QueueSettings>(q => q.PausedLanes.Add("ai"), null);
+            updated.SetResult();
+            await commit.Task;
+        });
+        await updated.Task;
+        var b = Task.Run(() => settings.Update<QueueSettings>(q => q.PausedLanes.Add("ingest"), null));
+        await Task.Delay(500);
+        Assert.False(b.IsCompleted, "the second change waits for the transaction holding the section");
+        commit.SetResult();
+        await a;
+        await b;
+
+        settings.Invalidate();
+        Assert.Equal(["ai", "ingest"], (await settings.Get<QueueSettings>()).PausedLanes.Order());
+    }
+
+    /// <summary>A change inside a transaction that rolls back is not kept, and frees the section for the one waiting.</summary>
+    [DbFact]
+    public async Task AnUpdateInATransactionThatRollsBackKeepsNothingAndHoldsNobody()
+    {
+        var settings = NewService();
+        await settings.Update<QueueSettings>(q => q.PausedLanes.Clear(), null);
+        var updated = new TaskCompletionSource();
+        var rollback = new TaskCompletionSource();
+        var a = database.Db.Tx(async (_, _) =>
+        {
+            await settings.Update<QueueSettings>(q => q.PausedLanes.Add("ai"), null);
+            updated.SetResult();
+            await rollback.Task;
+            throw new InvalidOperationException("rolled back");
+        });
+        await updated.Task;
+        var b = Task.Run(() => settings.Update<QueueSettings>(q => q.PausedLanes.Add("ingest"), null));
+        await Task.Delay(300);
+        rollback.SetResult();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => a);
+        await b.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(["ingest"], (await settings.Get<QueueSettings>()).PausedLanes);
+        settings.Invalidate();
+        Assert.Equal(["ingest"], (await settings.Get<QueueSettings>()).PausedLanes);
+    }
+
+    /// <summary>The first changes of a section never saved (no row yet to lock) keep both as well.</summary>
+    [DbFact]
+    public async Task FirstChangesOfASectionKeepBoth()
+    {
+        var settings = NewService();
+        var updated = new TaskCompletionSource();
+        var commit = new TaskCompletionSource();
+        var a = database.Db.Tx(async (_, _) =>
+        {
+            await settings.Update<FirstSaveSettings>(s => s.Items.Add("a"), null);
+            updated.SetResult();
+            await commit.Task;
+        });
+        await updated.Task;
+        var b = Task.Run(() => settings.Update<FirstSaveSettings>(s => s.Items.Add("b"), null));
+        await Task.Delay(300);
+        commit.SetResult();
+        await a;
+        await b;
+
+        settings.Invalidate();
+        var saved = await settings.Get<FirstSaveSettings>();
+        Assert.Equal(["a", "b"], saved.Items.Order());
+        Assert.Equal(7, saved.Untouched); // the defaults of what neither change touched
+    }
+}
+
+[SettingsSection("test_first_save", Perm.ManageSystem)]
+public sealed class FirstSaveSettings
+{
+    public List<string> Items { get; set; } = [];
+    public int Untouched { get; set; } = 7;
 }

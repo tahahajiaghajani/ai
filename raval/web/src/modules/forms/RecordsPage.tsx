@@ -25,7 +25,11 @@ import { LayoutBar, LayoutBody, layoutDefinition, useLayout } from "./views/Layo
 
 const STATUS_COLOR: Record<string, string> = { draft: "default", submitted: "blue", archived: "purple" };
 
-/** Drops rules still being written (an operator that needs a value without one), and groups left empty. */
+/**
+ * Drops rules still being written (an operator that needs a value without one, «بین» without both its ends — [null, null]
+ * as it is chosen, [500, null] with one end typed: every evaluator reads that as false, so the list would show nothing),
+ * and groups left empty.
+ */
 export function finishedRules(c: Condition | null | undefined): Condition | null {
   if (!c) return null;
   if ("all" in c || "any" in c) {
@@ -36,7 +40,8 @@ export function finishedRules(c: Condition | null | undefined): Condition | null
   if ("not" in c) { const inner = finishedRules(c.not); return inner ? { not: inner } : null; }
   const needsValue = OPERATORS.find((o) => o.op === c.op)?.needsValue ?? true;
   const v = c.value;
-  const blankValue = v === undefined || v === null || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
+  const blank = (x: unknown) => x === undefined || x === null || (typeof x === "string" && x.trim() === "");
+  const blankValue = blank(v) || (Array.isArray(v) && (v.length === 0 || (c.op === "between" && (v.length !== 2 || v.some(blank)))));
   return needsValue && !c.ref && blankValue ? null : c;
 }
 

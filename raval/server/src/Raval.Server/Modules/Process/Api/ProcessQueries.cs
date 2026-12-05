@@ -292,8 +292,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             var filters = new List<string>();
             foreach (var f in rows.Filters)
             {
-                var numeric = NumericFields(f);
-                var compiler = new ConditionSql(name => InstanceColumn(i, name, numeric), ctx, args, $"rf{n++}_");
+                var compiler = new ConditionSql(name => InstanceColumn(i, name), ctx, args, $"rf{n++}_");
                 filters.Add(compiler.Compile(f));
             }
             args.Add($"vp{n}", p.Id);
@@ -314,29 +313,10 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         return "(" + string.Join(" or ", parts) + ")";
     }
 
-    private static HashSet<string> NumericFields(JsonNode? c)
-    {
-        var set = new HashSet<string>();
-        void Walk(JsonNode? n)
-        {
-            switch (n)
-            {
-                case JsonObject o when o["all"] is JsonArray a: foreach (var x in a) Walk(x); break;
-                case JsonObject o when o["any"] is JsonArray a: foreach (var x in a) Walk(x); break;
-                case JsonObject o when o["not"] is not null: Walk(o["not"]); break;
-                case JsonObject o:
-                    var v = o["value"];
-                    if (o["field"].S() is { } f && (v is JsonValue jv && jv.GetValueKind() == System.Text.Json.JsonValueKind.Number || v is JsonArray arr && arr.All(x => x is JsonValue xv && xv.GetValueKind() == System.Text.Json.JsonValueKind.Number) && arr.Count > 0))
-                        set.Add(f);
-                    break;
-            }
-        }
-        Walk(c);
-        return set;
-    }
-
-    /// <summary>Instance fields for row filters: columns by name, anything else a variable.</summary>
-    public static (string Sql, FieldKind Kind)? InstanceColumn(string i, string name, HashSet<string> numeric) => name switch
+    /// <summary>Instance fields for row filters: columns by name, anything else a variable — its jsonb (Json kind), so the
+    /// case lists compare it by its JSON type as one case does in memory (ProcessEngine.InstanceField: the variable's JSON):
+    /// a number as a number, a list as a list, a text as text.</summary>
+    public static (string Sql, FieldKind Kind)? InstanceColumn(string i, string name) => name switch
     {
         "number" => ($"{i}.number", FieldKind.Text),
         "title" => ($"{i}.title", FieldKind.Text),
@@ -349,7 +329,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         "slaStatus" => ($"{i}.sla_status", FieldKind.Text),
         "priority" => ($"{i}.priority", FieldKind.Number),
         _ when name.Split('.').All(Raval.Core.Expressions.JsonVars.IsIdentifier) =>
-            numeric.Contains(name) ? ($"core.try_numeric({i}.variables #>> '{{{name.Replace(".", ",")}}}')", FieldKind.Number) : ($"({i}.variables #>> '{{{name.Replace(".", ",")}}}')", FieldKind.Text),
+            ($"({i}.variables #> '{{{name.Replace(".", ",")}}}')", FieldKind.Json),
         _ => null,
     };
 

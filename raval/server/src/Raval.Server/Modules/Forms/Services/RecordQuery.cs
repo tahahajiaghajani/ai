@@ -329,12 +329,13 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             if (schema.Field(J.Str(leaf, "field") ?? "") is not { Indexed: true } f || (f.Sensitive && !canSensitive) || guard.Closed(f.Key)) continue;
             var kind = FieldTypes.Kind(f.Type);
             var name = prefix + i++;
-            if (kind == FieldKind.Number && ConditionEvaluator.Num(v) is { } n)
+            if (kind == FieldKind.Number && ConditionEvaluator.Number(v) is { } n)
             {
-                args.Add(name, n);
+                args.Add(name, n.ToSql());
                 yield return $"{IndexJob.IndexExpr(f, "r.data")} = @{name}::numeric";
             }
-            else if (kind == FieldKind.Text && f.Type is not ("file" or "image" or "signature"))
+            // a date literal matches a stored date by its day (ConditionSql), not as the same text
+            else if (kind == FieldKind.Text && f.Type is not ("file" or "image" or "signature") && ConditionEvaluator.DateLiteral(v) is null)
             {
                 args.Add(name, text);
                 yield return $"{IndexJob.IndexExpr(f, "r.data")} = core.fa_normalize(@{name})";

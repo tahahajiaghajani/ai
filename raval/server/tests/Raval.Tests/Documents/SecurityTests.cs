@@ -298,4 +298,34 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("attachment", download.Content.Headers.ContentDisposition!.DispositionType);
         Assert.Equal("text/plain", download.Content.Headers.ContentType!.MediaType);
     }
+
+    /// <summary>
+    /// A person reads the whole library and may change (contribute) only documents created on or after ۱۴۰۴/۰۷/۰۱ — a row
+    /// filter typed in the permission panel, whose «تاریخ ایجاد» is a plain text box. Deleting one document is decided in
+    /// memory (DocAccess.Allows), lists in SQL: both read the Jalali day as the Tehran day.
+    /// </summary>
+    [DbFact]
+    public async Task ARowFilterOnTheCreationDateWrittenInJalali()
+    {
+        var (admin, ws) = await Setup("rfd");
+        var lib = await Library(admin, ws, "letters");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var old = await UploadId(admin, lib, "نامهٔ مرداد.txt", "نامهٔ مرداد ۱۴۰۴");
+        var first = await UploadId(admin, lib, "نامهٔ اول مهر.txt", "نامهٔ اول مهر ۱۴۰۴");
+        await using (var c = await app.Database.Db.OpenAsync())
+        {
+            await c.ExecuteAsync("update docs.documents set created_at = '2025-08-01T06:30:00Z' where id = @old", new { old });       // ۱۴۰۴/۰۵/۱۰
+            await c.ExecuteAsync("update docs.documents set created_at = '2025-09-22T21:00:00Z' where id = @first", new { first });   // ۱۴۰۴/۰۷/۰۱ 00:30
+        }
+        var (clerkId, clerk) = await Person("rfd_clerk");
+        await Grant(admin, libSec, clerkId, Read);
+        await Grant(admin, libSec, clerkId, Contribute, rowFilter: JsonNode.Parse("""{"field":"createdAt","op":"gte","value":"۱۴۰۴/۰۷/۰۱"}"""));
+
+        Assert.Equal(200, (int)(await clerk.GetAsync($"/api/documents/{old}")).StatusCode); // reads everything
+        var deleteOld = (int)(await clerk.DeleteAsync($"/api/documents/{old}")).StatusCode;
+        var deleted = await app.Database.Db.Scalar<bool>("select deleted_at is not null from docs.documents where id = @old", new { old });
+        Assert.True(deleteOld == 403 && !deleted, $"deleting the 1404/05/10 document answered {deleteOld}; deleted: {deleted}");
+        // created half an hour into ۱۴۰۴/۰۷/۰۱ in Tehran (still ۱۴۰۴/۰۶/۳۱ in UTC): within the grant
+        Assert.Equal(200, (int)(await clerk.DeleteAsync($"/api/documents/{first}")).StatusCode);
+    }
 }
