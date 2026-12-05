@@ -712,7 +712,10 @@ public sealed class RecordStore(
         }
     }
 
-    public async Task Delete(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
+    /// <summary>Moves a record to the recycle bin; returns its new version. With <paramref name="expectedVersion"/> (a bulk
+    /// delete: the version the person saw) a record changed since is refused with 409, as an edit is; a record deleted
+    /// meanwhile is not found (never deleted twice).</summary>
+    public async Task<int> Delete(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default, int? expectedVersion = null)
     {
         var row = await Find(form.Id, recordId, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         var current = (await forms.Current(form, ct)).Parsed;
@@ -720,13 +723,23 @@ public sealed class RecordStore(
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.Forbidden("اجازهٔ حذف این رکورد را ندارید.");
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و حذف نمی‌شود.");
-        await db.Tx(async (c, tx) =>
+        return await db.Tx(async (c, tx) =>
         {
-            var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = now(), updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
-                new { recordId, by = who.Id }, ct));
+            var v = await c.ExecuteScalarAsync<int?>(tx.Cmd("""
+                update forms.records set deleted_at = now(), updated_by = @by, updated_at = now(), version = version + 1
+                where id = @recordId and deleted_at is null and (@expected::int is null or version = @expected) returning version
+                """, new { recordId, by = who.Id, expected = expectedVersion }, ct));
+            if (v is null)
+            {
+                var now = await c.ExecuteScalarAsync<int?>(tx.Cmd("select version from forms.records where id = @recordId and deleted_at is null", new { recordId }, ct))
+                          ?? throw ApiException.NotFound("رکورد پیدا نشد.");
+                throw new ApiException(409, "version_conflict", "این رکورد را شخص دیگری در این فاصله تغییر داده است؛ صفحه را دوباره بارگذاری کنید.")
+                    { Extra = new { version = now } };
+            }
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_history (record_id, version, action, changes, changed_by) values (@recordId, @v, 'delete', '{}'::jsonb, @by)",
                 new { recordId, v, by = who.Id }, ct));
             await audit.Write(who, "record.deleted", "record", recordId.ToString(), new { form = form.Key, row.Number }, form.WorkspaceId, tx, ct);
+            return v.Value;
         }, ct);
     }
 

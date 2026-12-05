@@ -38,11 +38,13 @@ public sealed class FormsModule : IModule
         services.AddJobHandler<IndexJob>();
         services.AddJobHandler<RetitleJob>();
         CollabEndpoints.Register(services);
+        BulkEndpoints.Register(services);
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)
     {
         FormEndpoints.Map(api);
         CollabEndpoints.Map(api);
+        BulkEndpoints.Map(api);
     }
 }

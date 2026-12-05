@@ -41,7 +41,7 @@ public sealed record DigestResult(int Records, int Notifications, bool More);
 /// read permission on the other one; the other end is described only to people who can read it.</item>
 /// </list>
 /// </summary>
-public sealed class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
+public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
     ILogger<Collaboration> log)
 {
     /// <summary>A record's watchers hear of it once it has been quiet this long (three quick edits, one notification).</summary>

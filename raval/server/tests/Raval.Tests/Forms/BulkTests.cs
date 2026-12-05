@@ -1,0 +1,458 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Jobs;
+using Raval.Core.Realtime;
+using Raval.Modules.Forms.Services;
+using Raval.Tests.Automation;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Forms;
+
+/// <summary>
+/// Bulk changes to records (docs/spec/WORK.md §E, <see cref="BulkOps"/>), end to end: every record goes through the path of
+/// a single change (permissions per record, validation, locks, versions, history, audit, automation once per record), the
+/// report gives a Persian reason per record and never names a record the person cannot read, a run changes at most a
+/// batch, a cancellation stops before the next record, and watchers hear of the operation once. The engine lane is paused
+/// (<see cref="AutomationTestApp"/>): the tests run the job themselves, a run at a time.
+/// </summary>
+public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
+{
+    private Task<AutomationWorld> World() => AutomationWorld.Of(app);
+
+    private static async Task<(Guid Id, string? Number)> Rec(HttpClient c, Guid form, object data, string? status = null)
+    {
+        var r = await FormsKit.Create(c, form, data, status);
+        return (Guid.Parse(r["id"]!.GetValue<string>()), r["number"]?.GetValue<string>());
+    }
+
+    private static Task<HttpResponseMessage> TryStart(HttpClient c, Guid form, object body) => c.PostAsJsonAsync($"/api/forms/{form}/records/bulk", body);
+
+    private static async Task<JsonNode> Start(HttpClient c, Guid form, object body) => await (await TryStart(c, form, body)).Json();
+
+    private static async Task<JsonNode> Summary(HttpClient c, Guid form, Guid bulk) => await c.GetJson($"/api/forms/{form}/records/bulk/{bulk}");
+
+    private static async Task<List<JsonNode>> Items(HttpClient c, Guid form, Guid bulk, string? status = null) =>
+        (await c.GetJson($"/api/forms/{form}/records/bulk/{bulk}/items?pageSize=200" + (status is null ? "" : "&status=" + status)))["items"]!.AsArray()
+        .Select(x => x!).ToList();
+
+    private static Guid Id(JsonNode n) => Guid.Parse(n["id"]!.GetValue<string>());
+    private static string? Str(JsonNode? n) => n?.GetValue<string>();
+    private static int Int(JsonNode? n) => n!.GetValue<int>();
+
+    private static Dictionary<string, object?> Set(params (string Key, object? Value)[] values) => values.ToDictionary(v => v.Key, v => v.Value);
+
+    private async Task<JsonObject> Data(Guid record) => await app.Record(record);
+
+    private sealed class Claimed
+    {
+        public Guid Id { get; set; }
+        public string Kind { get; set; } = "";
+        public JsonObject? Payload { get; set; }
+        public int Attempts { get; set; }
+        public int MaxAttempts { get; set; }
+        public Guid? OwnerId { get; set; }
+    }
+
+    /// <summary>Runs queued forms.bulk jobs as the worker would — one run (a batch of records) at a time, at most
+    /// <paramref name="runs"/> — and returns how many ran.</summary>
+    private async Task<int> RunBulk(int runs = 200)
+    {
+        var registry = app.Services.GetRequiredService<JobRegistry>();
+        var n = 0;
+        for (; n < runs; n++)
+        {
+            var job = await app.Database.Db.One<Claimed>("""
+                update core.jobs set status = 'running', attempts = attempts + 1, started_at = coalesce(started_at, now()), locked_by = 'test', locked_until = now() + interval '5 minutes'
+                where id = (select id from core.jobs where kind = 'forms.bulk' and status = 'queued' and run_at <= now() order by run_at, id limit 1 for update skip locked)
+                returning id, kind, payload, attempts, max_attempts, owner_id
+                """);
+            if (job is null) break;
+            Assert.True(registry.TryGet(job.Kind, out var h));
+            await using var scope = app.Services.CreateAsyncScope();
+            var handler = (IJobHandler)scope.ServiceProvider.GetRequiredService(h.Type);
+            var outcome = await handler.Handle(new JobContext
+            {
+                Id = job.Id, Kind = job.Kind, Lane = Lanes.Engine, Payload = job.Payload ?? [], Attempt = job.Attempts, MaxAttempts = job.MaxAttempts,
+                OwnerId = job.OwnerId, Services = scope.ServiceProvider,
+            }, default);
+            var status = outcome.Kind switch { JobOutcomeKind.Done => "done", JobOutcomeKind.Fail => "failed", _ => "queued" };
+            await app.Database.Db.Exec("update core.jobs set status = @status, last_error = @error, locked_by = null, finished_at = case when @status <> 'queued' then now() end where id = @id",
+                new { id = job.Id, status, error = outcome.Error });
+            if (outcome.Kind is JobOutcomeKind.Fail or JobOutcomeKind.Retry) throw new InvalidOperationException($"forms.bulk {outcome.Kind}: {outcome.Error}");
+        }
+        return n;
+    }
+
+    private async Task<int> Version(Guid record) => await app.Database.Db.Scalar<int>("select version from forms.records where id = @record", new { record });
+
+    /// <summary>A person with <paramref name="level"/> on the form only (row filter optional).</summary>
+    private async Task<(Guid Id, HttpClient Client)> Person(string username, Guid form, AutomationWorld w, Guid level, string? rowFilter = null)
+    {
+        var id = await app.CreateUser(username, displayName: "کاربر " + username);
+        await app.Grant(await FormsKit.SecurableOf(w.Admin, form), id, level, rowFilter);
+        return (id, await app.Login(username));
+    }
+
+    // ------------------------------------------------------------------------------------------ set
+
+    [DbFact]
+    public async Task SetGoesThroughTheEditOfEachRecordAndReportsEveryOne()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkset");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یکم", amount = 100, branch = "A" });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دوم", amount = 200, branch = "A" });
+        var r3 = await Rec(w.Clerk, form, new { customer = "سوم", amount = 300, branch = "B" });
+        // someone changes r2 after the clerk chose it (the clerk saw version 1)
+        await AutomationWorld.Update(w.Admin, form, r2.Id, new { customer = "دوم", amount = 250, branch = "A" });
+
+        var started = await Start(w.Clerk, form, new
+        {
+            action = "set",
+            records = new[] { new { id = r1.Id, version = 1 }, new { id = r2.Id, version = 1 }, new { id = r3.Id, version = 1 } },
+            set = Set(("branch", "B")),
+        });
+        Assert.Equal("queued", Str(started["status"]));
+        Assert.Equal(3, Int(started["total"]));
+        Assert.Equal("شعبه", Str(started["changes"]![0]!["label"]));
+        Assert.Equal("ب", Str(started["changes"]![0]!["value"]));
+        var bulk = Id(started);
+        Assert.Equal(1, await RunBulk());
+
+        var done = await Summary(w.Clerk, form, bulk);
+        Assert.Equal("done", Str(done["status"]));
+        Assert.Equal((3, 1, 1, 1, 0), (Int(done["processed"]), Int(done["succeeded"]), Int(done["unchanged"]), Int(done["failed"]), Int(done["skipped"])));
+        Assert.Equal("B", Str((await Data(r1.Id))["branch"]));
+        Assert.Equal("A", Str((await Data(r2.Id))["branch"]));          // changed since it was chosen: left alone
+        Assert.Equal(1, await Version(r3.Id));                          // already B: no new version
+        // r1 went through the save of an edit: a new version, its history and audit as the clerk
+        Assert.Equal(2, await Version(r1.Id));
+        var history = await app.Database.Db.Query<(string Action, Guid? By, JsonObject Changes)>(
+            "select action, changed_by, changes from forms.record_history where record_id = @id order by id", new { id = r1.Id });
+        Assert.Equal("update", history.Last().Action);
+        Assert.Equal(w.ClerkId, history.Last().By);
+        Assert.True(history.Last().Changes.ContainsKey("branch"));
+        Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'record.updated' and object_id = @id", new { id = r1.Id.ToString() }));
+
+        var items = await Items(w.Clerk, form, bulk);
+        Assert.Equal(new[] { "done", "failed", "unchanged" }, items.Select(i => Str(i["status"])).ToArray());
+        Assert.Equal(BulkOps.Changed, Str(items[1]["message"]));
+        Assert.All(items, i => Assert.True(i["readable"]!.GetValue<bool>()));
+        Assert.Equal(r1.Number, Str(items[0]["number"]));
+        var failed = Assert.Single(await Items(w.Clerk, form, bulk, "failed"));
+        Assert.Equal(r2.Id.ToString(), Str(failed["recordId"]));
+
+        Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'records.bulk_started' and object_id = @form", new { form = form.ToString() }));
+        Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'records.bulk_finished' and object_id = @form", new { form = form.ToString() }));
+        // the operation is the clerk's: nobody else sees or stops it
+        Assert.Equal(HttpStatusCode.NotFound, (await w.Designer.GetAsync($"/api/forms/{form}/records/bulk/{bulk}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await w.Designer.PostAsync($"/api/forms/{form}/records/bulk/{bulk}/cancel", null)).StatusCode);
+        Assert.Contains((await w.Clerk.GetJson($"/api/forms/{form}/records/bulk")).AsArray(), b => Str(b!["id"]) == bulk.ToString());
+    }
+
+    [DbFact]
+    public async Task RecordsThePersonMayNotReadOrChangeAreNeitherChangedNorNamed()
+    {
+        var w = await World();
+        var form = await w.Loan("bulksec");
+        var a1 = await Rec(w.Admin, form, new { customer = "الف۱", amount = 100, branch = "A" });
+        var a2 = await Rec(w.Admin, form, new { customer = "الف۲", amount = 60, branch = "A" });
+        var b1 = await Rec(w.Admin, form, new { customer = "ب۱", amount = 100, branch = "B" });
+        var inCase = await Rec(w.Admin, form, new { customer = "پرونده", amount = 100, branch = "A" });
+        // a record of a process case changes from the kartable (not from the records page) unless one designs the list
+        await app.Database.Db.Exec("update forms.records set process_instance_id = gen_random_uuid() where id = @id", new { id = inCase.Id });
+        var (_, teller) = await Person("b_teller", form, w, BuiltinLevels.ContributeLevel.Id, """{"field":"branch","op":"eq","value":"A"}""");
+
+        var bulk = Id(await Start(teller, form, new
+        {
+            action = "set",
+            records = new object[] { new { id = a1.Id }, new { id = b1.Id }, new { id = inCase.Id }, new { id = Guid.NewGuid() } },
+            set = Set(("amount", 999)),
+        }));
+        await RunBulk();
+        var items = await Items(teller, form, bulk);
+        Assert.Equal(new[] { "done", "failed", "failed", "failed" }, items.Select(i => Str(i["status"])).ToArray());
+        // one reason for a record they cannot read and one that does not exist: nothing tells them apart
+        Assert.Equal(BulkOps.NotReadable, Str(items[1]["message"]));
+        Assert.Equal(BulkOps.NotReadable, Str(items[3]["message"]));
+        Assert.Contains("پرونده", Str(items[2]["message"]));
+        Assert.False(items[1]["readable"]!.GetValue<bool>());
+        Assert.Null(items[1]["number"]);
+        Assert.Null(items[1]["title"]);
+        Assert.Equal(a1.Number, Str(items[0]["number"]));
+        Assert.Equal(999, (await Data(a1.Id))["amount"]!.GetValue<double>());
+        Assert.Equal(100, (await Data(b1.Id))["amount"]!.GetValue<double>());
+        Assert.Equal(100, (await Data(inCase.Id))["amount"]!.GetValue<double>());
+        Assert.Equal(1, await Version(b1.Id));
+
+        // all matching a query: only what the list shows them (their rows), RQL included
+        var all = await Start(teller, form, new { action = "watch", query = new { } });
+        Assert.Equal(3, Int(all["total"]));
+        var big = await Start(teller, form, new { action = "watch", query = new { rql = "amount > 80" } });
+        Assert.Equal(2, Int(big["total"]));                              // a1 (999) and the case record (100); a2 (60) and b1 are not theirs
+        await RunBulk();
+        var watched = (await app.Database.Db.Query<Guid>("""
+            select record_id from forms.record_watchers w join iam.users u on u.id = w.user_id where u.username = 'b_teller' and w.watching
+            """)).ToHashSet();
+        Assert.Equal(new HashSet<Guid> { a1.Id, a2.Id, inCase.Id }, watched);
+        // the export of chosen records holds only those they can read
+        var csv = await (await teller.PostAsJsonAsync($"/api/forms/{form}/records/export", new { format = "csv", ids = new[] { a1.Id, b1.Id } })).Content.ReadAsStringAsync();
+        Assert.Contains(a1.Number!, csv);
+        Assert.DoesNotContain(b1.Number!, csv);
+        Assert.DoesNotContain(a2.Number!, csv);
+        Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'forms.exported' and object_id = @form and (details->>'selected')::int = 2",
+            new { form = form.ToString() }));
+    }
+
+    [DbFact]
+    public async Task FailuresAreReportedPerRecordInPersian()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkstatus");
+        var empty = await Rec(w.Clerk, form, new { amount = 10 }, "draft");                 // «مشتری» is required to submit
+        var ready = await Rec(w.Clerk, form, new { customer = "آماده", amount = 20 }, "draft");
+        var submitted = await Rec(w.Clerk, form, new { customer = "ثبت‌شده", amount = 30 });
+
+        var bulk = Id(await Start(w.Clerk, form, new
+        {
+            action = "set",
+            records = new[] { new { id = empty.Id, version = 1 }, new { id = ready.Id, version = 1 }, new { id = submitted.Id, version = 1 } },
+            set = Set(("$status", "submitted")),
+        }));
+        await RunBulk();
+        var items = await Items(w.Clerk, form, bulk);
+        Assert.Equal(new[] { "failed", "done", "unchanged" }, items.Select(i => Str(i["status"])).ToArray());
+        Assert.Equal("«مشتری» لازم است.", Str(items[0]["message"]));
+        Assert.Equal("draft", (await app.RecordMeta(empty.Id)).Status);
+        Assert.Equal("submitted", (await app.RecordMeta(ready.Id)).Status);
+        Assert.NotNull(await app.Database.Db.Scalar<string?>("select number from forms.records where id = @id", new { id = ready.Id }));
+        var summary = await Summary(w.Clerk, form, bulk);
+        Assert.Equal("وضعیت", Str(summary["changes"]![0]!["label"]));
+        Assert.Equal("ثبت‌شده", Str(summary["changes"]![0]!["value"]));
+
+        // the person who started it hears once, with the way to the report
+        var notes = await app.Database.Db.Query<(string Title, string? Body, string? Link)>(
+            "select title, body, link from core.notifications where user_id = @me and kind = 'forms.bulk' and link like @link",
+            new { me = w.ClerkId, link = $"%bulk={bulk}" });
+        var note = Assert.Single(notes);
+        Assert.Contains("۱ رکورد انجام شد", note.Body);
+        Assert.Contains("۱ بدون تغییر", note.Body);
+        Assert.Contains("۱ ناموفق", note.Body);
+    }
+
+    [DbFact]
+    public async Task WhatHoldsForEveryRecordIsCheckedBeforeAnyIsTouched()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkcheck");
+        var r = await Rec(w.Clerk, form, new { customer = "یک", amount = 1 });
+        var one = new[] { new { id = r.Id, version = 1 } };
+        async Task<(HttpStatusCode Status, string Title)> Refused(object body)
+        {
+            var response = await TryStart(w.Clerk, form, body);
+            return (response.StatusCode, Str((await FormsKit.ErrorBody(response))["title"]) ?? "");
+        }
+        Assert.Equal(HttpStatusCode.BadRequest, (await Refused(new { action = "rename", records = one })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Refused(new { action = "watch" })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Refused(new { action = "watch", records = one, query = new { } })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Refused(new { action = "set", records = one, set = Set(("nope", 1)) })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Refused(new { action = "set", records = one, set = Set(("$createdBy", "x")) })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Refused(new { action = "set", records = one, set = Set(("$owner", w.ManagerId.ToString()), ("note", "x")) })).Status);
+        var notANumber = await Refused(new { action = "set", records = one, set = Set(("amount", "زیاد")) });
+        Assert.Equal((HttpStatusCode.UnprocessableEntity, "«مبلغ»: عدد درست نیست."), notANumber);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await Refused(new { action = "set", records = one, set = Set(("$owner", Guid.NewGuid().ToString())) })).Status);
+        var mention = await Refused(new { action = "comment", records = one, comment = "@a_admin لطفاً ببینید" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, mention.Status);
+        Assert.Contains("@", mention.Title);
+        // the selection is capped, never cut short
+        var tooMany = await Refused(new { action = "watch", records = Enumerable.Range(0, BulkOps.MaxRecords + 1).Select(_ => new { id = Guid.NewGuid() }).ToArray() });
+        Assert.Equal(HttpStatusCode.BadRequest, tooMany.Status);
+        Assert.Contains("۵٬۰۰۰", tooMany.Title);
+        Assert.Equal(0, await app.Count("select count(*) from forms.bulk_ops where form_id = @form", new { form }));
+        Assert.Equal(1, await Version(r.Id));
+
+        // a few operations at a time per person
+        var (_, busy) = await Person("b_busy", form, w, BuiltinLevels.ContributeLevel.Id);
+        var open = new List<Guid>();
+        for (var i = 0; i < BulkOps.MaxOpen; i++) open.Add(Id(await Start(busy, form, new { action = "watch", records = one })));
+        var fourth = await TryStart(busy, form, new { action = "watch", records = one });
+        Assert.Equal(HttpStatusCode.TooManyRequests, fourth.StatusCode);
+        // cancelled while still waiting in the queue: finished at once, nothing done
+        foreach (var b in open)
+        {
+            var cancelled = await (await busy.PostAsync($"/api/forms/{form}/records/bulk/{b}/cancel", null)).Json();
+            Assert.Equal("cancelled", Str(cancelled["status"]));
+            Assert.Equal(1, Int(cancelled["skipped"]));
+        }
+        Assert.Equal(0, await RunBulk());
+        Assert.Equal(HttpStatusCode.OK, (await TryStart(busy, form, new { action = "watch", records = one })).StatusCode);
+        await RunBulk();
+    }
+
+    // ------------------------------------------------------------------------------------------ batches and cancel
+
+    [DbFact]
+    public async Task ARunChangesAtMostABatchAndCancelStopsBeforeTheNextRecord()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkbatch");
+        var ids = new List<Guid>();
+        for (var i = 0; i < BulkOps.Batch + 10; i++) ids.Add((await Rec(w.Clerk, form, new { customer = "م" + i, amount = i })).Id);
+        var started = await Start(w.Clerk, form, new { action = "set", query = new { sort = "amount:asc" }, set = Set(("note", "گروهی")) });
+        Assert.Equal(BulkOps.Batch + 10, Int(started["total"]));
+        var bulk = Id(started);
+
+        Assert.Equal(1, await RunBulk(runs: 1));
+        var progress = await Summary(w.Clerk, form, bulk);
+        Assert.Equal("running", Str(progress["status"]));
+        var processed = Int(progress["processed"]);
+        Assert.InRange(processed, 1, BulkOps.Batch);
+        Assert.Equal(processed, Int(progress["succeeded"]));
+
+        var cancelled = await (await w.Clerk.PostAsync($"/api/forms/{form}/records/bulk/{bulk}/cancel", null)).Json();
+        Assert.Equal("cancelled", Str(cancelled["status"]));
+        Assert.Equal(BulkOps.Batch + 10 - processed, Int(cancelled["skipped"]));
+        Assert.Equal(BulkOps.Batch + 10, Int(cancelled["processed"]));
+        Assert.Equal(0, await RunBulk());
+        var noted = await app.Database.Db.Query<Guid>("select id from forms.records where form_id = @form and data->>'note' = 'گروهی'", new { form });
+        Assert.Equal(processed, noted.Count());
+        var skipped = await Items(w.Clerk, form, bulk, "skipped");
+        Assert.Equal(BulkOps.Batch + 10 - processed, skipped.Count);
+        Assert.All(skipped, s => Assert.Equal(BulkOps.CancelledItem, Str(s["message"])));
+        Assert.Equal(1, await app.Count("select count(*) from core.audit_log where action = 'records.bulk_cancelled' and object_id = @form", new { form = form.ToString() }));
+
+        // cancelling a running operation: the job sees it before its next record
+        var second = Id(await Start(w.Clerk, form, new { action = "unwatch", query = new { } }));
+        await app.Database.Db.Exec("update core.jobs set status = 'running' where kind = 'forms.bulk' and status = 'queued'");
+        var asked = await (await w.Clerk.PostAsync($"/api/forms/{form}/records/bulk/{second}/cancel", null)).Json();
+        Assert.True(asked["cancelRequested"]!.GetValue<bool>());
+        Assert.Equal("queued", Str(asked["status"]));
+        await app.Database.Db.Exec("update core.jobs set status = 'queued' where kind = 'forms.bulk' and status = 'running'");
+        await RunBulk();
+        var after = await Summary(w.Clerk, form, second);
+        Assert.Equal("cancelled", Str(after["status"]));
+        Assert.Equal(0, Int(after["succeeded"]));
+    }
+
+    // ------------------------------------------------------------------------------------------ automation and watchers
+
+    [DbFact]
+    public async Task AutomationRunsOncePerRecordAndWatchersHearOnce()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkwatch");
+        var rule = await Rules.Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "یادداشت تازه",
+            trigger = new { type = "record.updated", fields = new[] { "note" } },
+            actions = new object[] { new { type = "setField", field = "counter", mode = "value", value = 1 } },
+        });
+        var r1 = await Rec(w.Clerk, form, new { customer = "یک", amount = 1, branch = "A" });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دو", amount = 2, branch = "A" });
+        var r3 = await Rec(w.Clerk, form, new { customer = "سه", amount = 3, branch = "B" });
+        var all = new[] { r1.Id, r2.Id, r3.Id };
+        await app.Automate();
+        // the manager watches all three; a reader of branch A was set to watch all three too (b3 is not theirs to read)
+        foreach (var r in all) await w.Manager.PostAsync($"/api/forms/{form}/records/{r}/watch", null);
+        var (readerId, _) = await Person("b_reader", form, w, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"A"}""");
+        await app.Database.Db.Exec("""
+            insert into forms.record_watchers (record_id, user_id, watching, reason) select unnest(@all::uuid[]), @readerId, true, 'manual'
+            """, new { all, readerId });
+        // what happened before (the records' creation) is not what this test is about
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = any(@all)", new { all });
+
+        var bulk = Id(await Start(w.Clerk, form, new { action = "set", records = all.Select(id => new { id, version = 1 }).ToArray(), set = Set(("note", "گروهی")) }));
+        await RunBulk();
+        Assert.Equal(3, Int((await Summary(w.Clerk, form, bulk))["succeeded"]));
+
+        // one notification per watcher for the operation, about the records they can read
+        async Task<List<(string Title, string? Body)>> Watch(Guid user) => (await app.Database.Db.Query<(string, string?)>(
+            "select title, body from core.notifications where user_id = @user and kind = 'forms.watch' and data->>'formId' = @form",
+            new { user, form = form.ToString() })).ToList();
+        var manager = Assert.Single(await Watch(w.ManagerId));
+        Assert.StartsWith("۳ رکورد", manager.Title);
+        Assert.Contains("«یادداشت»", manager.Body);
+        Assert.Contains("کارمند شعبه", manager.Body);                      // the manager reads the history (Read level): who changed it
+        Assert.Contains(r3.Number!, manager.Body);
+        var reader = Assert.Single(await Watch(readerId));
+        Assert.StartsWith("۲ رکورد", reader.Title);
+        Assert.DoesNotContain(r3.Number!, reader.Body);
+        Assert.Empty(await Watch(w.ClerkId));                                // their own change is not news to them
+        // the debounced per-record notifications do not tell it again
+        Assert.Equal(0, await app.Count("""
+            select count(*) from forms.watch_events e join forms.record_history h on h.id = e.history_id where h.record_id = any(@all) and h.changed_by = @clerk
+            """, new { all, clerk = w.ClerkId }));
+        await app.WithScope(sp => sp.GetRequiredService<Collaboration>().SendDue(sp.GetRequiredService<Notifier>(), DateTime.UtcNow.AddHours(1)));
+        Assert.Single(await Watch(w.ManagerId));
+        Assert.Single(await Watch(readerId));
+        Assert.Empty(await Watch(w.ClerkId));
+
+        // automation: once per record
+        await app.Automate();
+        var runs = await app.Runs(rule);
+        Assert.Equal(3, runs.Count);
+        Assert.Equal(all.ToHashSet(), runs.Select(r => r.RecordId).ToHashSet());
+        Assert.All(runs, r => Assert.Equal("ok", r.Status));
+        Assert.All(all, id => Assert.Equal(1, Data(id).Result["counter"]!.GetValue<double>()));
+    }
+
+    // ------------------------------------------------------------------------------------------ the other actions
+
+    [DbFact]
+    public async Task CommentOwnerWatchAndDeleteGoThroughTheirOwnPaths()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkmore");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یک", amount = 1 });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دو", amount = 2 });
+        var both = new[] { new { id = r1.Id, version = 1 }, new { id = r2.Id, version = 1 } };
+
+        // comment: as on the record page (Read gives Comment); the writer watches from now on
+        Assert.Equal("comment", Str((await Start(w.Manager, form, new { action = "comment", records = both, comment = "بررسی شد" }))["action"]));
+        await RunBulk();
+        Assert.Equal(2, await app.Count("select count(*) from forms.record_comments where record_id = any(@ids) and author_id = @me and body = 'بررسی شد'",
+            new { ids = new[] { r1.Id, r2.Id }, me = w.ManagerId }));
+        Assert.Equal(2, await app.Count("select count(*) from forms.record_watchers where record_id = any(@ids) and user_id = @me and reason = 'commenter'",
+            new { ids = new[] { r1.Id, r2.Id }, me = w.ManagerId }));
+
+        // unwatch, then watch again
+        await Start(w.Manager, form, new { action = "unwatch", records = both });
+        await RunBulk();
+        Assert.Equal(2, await app.Count("select count(*) from forms.record_watchers where record_id = any(@ids) and user_id = @me and not watching",
+            new { ids = new[] { r1.Id, r2.Id }, me = w.ManagerId }));
+        await Start(w.Manager, form, new { action = "watch", records = both });
+        await RunBulk();
+        Assert.Equal(2, await app.Count("select count(*) from forms.record_watchers where record_id = any(@ids) and user_id = @me and watching",
+            new { ids = new[] { r1.Id, r2.Id }, me = w.ManagerId }));
+
+        // owner: list design rights on each record
+        var clerkOwner = Id(await Start(w.Clerk, form, new { action = "set", records = both, set = Set(("$owner", w.ManagerId.ToString())) }));
+        await RunBulk();
+        var refused = await Items(w.Clerk, form, clerkOwner);
+        Assert.All(refused, i => Assert.Equal("تغییر مالک رکورد دسترسی طراحی فهرست می‌خواهد.", Str(i["message"])));
+        var designerOwner = await Start(w.Designer, form, new { action = "set", records = both, set = Set(("$owner", w.ManagerId.ToString())) });
+        Assert.Equal("مالک", Str(designerOwner["changes"]![0]!["label"]));
+        Assert.Equal("مدیر شعبه", Str(designerOwner["changes"]![0]!["value"]));
+        await RunBulk();
+        Assert.Equal(w.ManagerId, (await app.RecordMeta(r1.Id)).Owner);
+        Assert.Equal(w.ManagerId, (await app.RecordMeta(r2.Id)).Owner);
+
+        // delete: Read may not; the clerk may, on the version they saw (r2 changed since: left alone)
+        var managerDelete = Id(await Start(w.Manager, form, new { action = "delete", records = new[] { new { id = r1.Id, version = 2 } } }));
+        await RunBulk();
+        Assert.Equal("اجازهٔ حذف این رکورد را ندارید.", Str((await Items(w.Manager, form, managerDelete)).Single()["message"]));
+        var delete = Id(await Start(w.Clerk, form, new { action = "delete", records = new[] { new { id = r1.Id, version = 2 }, new { id = r2.Id, version = 1 } } }));
+        await RunBulk();
+        var deleted = await Items(w.Clerk, form, delete);
+        Assert.Equal(new[] { "done", "failed" }, deleted.Select(i => Str(i["status"])).ToArray());
+        Assert.True(deleted[0]["deleted"]!.GetValue<bool>());
+        Assert.Equal(BulkOps.Changed, Str(deleted[1]["message"]));
+        Assert.NotNull(await app.Database.Db.Scalar<DateTime?>("select deleted_at from forms.records where id = @id", new { id = r1.Id }));
+        Assert.Null(await app.Database.Db.Scalar<DateTime?>("select deleted_at from forms.records where id = @id", new { id = r2.Id }));
+        Assert.Equal("delete", await app.Database.Db.Scalar<string>("select action from forms.record_history where record_id = @id order by id desc limit 1", new { id = r1.Id }));
+    }
+}
