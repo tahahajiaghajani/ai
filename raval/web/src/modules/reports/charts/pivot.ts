@@ -28,6 +28,8 @@ export interface PivotModel {
   grandTotal?: Row;
   /** the server sent its subtotals (without them only the grand total is known) */
   exact: boolean;
+  /** the server had more subtotals than it computes */
+  tooMany: boolean;
 }
 
 /** A value as a key: null apart from the text "null", an object by its JSON. */
@@ -84,6 +86,7 @@ export function pivotModel(result: QueryResult): PivotModel | null {
     columns: columns.map(({ key, label }) => ({ key, label })),
     columnTotals: Object.fromEntries(columns.map((c) => [c.key, total([across.key], [c.key])])),
     grandTotal: result.totals ?? undefined,
-    exact: !!result.pivot,
+    exact: !!result.pivot?.complete,
+    tooMany: result.pivot?.complete === false,
   };
 }

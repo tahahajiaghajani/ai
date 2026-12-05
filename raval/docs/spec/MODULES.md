@@ -236,7 +236,11 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   database's, from one `grouping sets` query over the same rows (`QueryResult.pivot`: `rows`, `column`, `totals`
   each with `by`), so an average, a median or a result cut by its limit totals exactly as the whole data does;
   a list (multi-select) grouping counts a record once per total (a query per grouping set), and a masked
-  column's values are grouped as they are shown. Excel draws the same layout (header rows, bold group lines
+  column's values are grouped as they are shown. Only a result drawn as a pivot gets them (`ReportEngine.Run`'s
+  `chart` — the saved visual's type, a widget's chart, an Excel sheet's, the screen's: `POST /{id}/run` with
+  `chart`, the ad hoc spec's — else the spec's or the advisor's, `ChartAdvisor.Drawn`); any other result runs its
+  grand total alone, and one switched to a pivot on screen is run again for them. A cut result's are those of the
+  groups it lists; more than a query returns are none (`complete: false`). Excel draws the same layout (header rows, bold group lines
   with their inner lines outlined under them) when the report is drawn as a pivot: the saved visual's type, or
   the chart on screen (`GET /api/reports/{id}/export?chart=`; the ad hoc export's `spec.chart`).
   **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and

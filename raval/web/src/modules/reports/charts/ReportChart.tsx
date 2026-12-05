@@ -173,7 +173,7 @@ export function ResultTable({ result, pageSize = 20, size = "small", goals }: {
 export function PivotTable({ result, goals }: { result: QueryResult; goals?: Record<string, Goal> }) {
   const model = useMemo(() => pivotModel(result), [result]);
   if (!model) return <ResultTable result={result} goals={goals} />;
-  const { down, across, measures, columns, lines, columnTotals, grandTotal, exact } = model;
+  const { down, across, measures, columns, lines, columnTotals, grandTotal, exact, tooMany } = model;
   const single = measures.length === 1;
   // a value across (or «جمع») over its measures; a single measure's columns are the values themselves
   const under = (key: string, title: string, pick: (line: PivotLine) => Row | undefined, total: boolean) => {
@@ -207,7 +207,7 @@ export function PivotTable({ result, goals }: { result: QueryResult; goals?: Rec
     <div>
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {single ? `${measures[0].label} · ` : ""}ستون‌ها: {across.label}
-        {!exact && " · جمع‌های جزء برای این تعداد گروه حساب نشد."}
+        {!exact && (tooMany ? " · جمع‌های جزء برای این تعداد گروه حساب نشد." : " · جمع‌های جزء در دسترس نیست.")}
       </Typography.Text>
       <Table
         size="small"

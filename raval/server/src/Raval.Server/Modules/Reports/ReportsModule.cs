@@ -132,7 +132,8 @@ public sealed class ReportsModule : IModule
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-            var result = await engine.Run(sc, spec, ct);
+            // facts only: drawn as nothing (no pivot's subtotals)
+            var result = await engine.Run(sc, spec, ct, chart: "table");
             var facts = Narrative.Facts(result, spec);
             var s = await settings.Get<ReportSettings>(ct);
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
@@ -149,7 +150,8 @@ public sealed class ReportsModule : IModule
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
             if (!scope.CanExport) throw ApiException.Forbidden(ReportStore.NoExport);
-            var result = await engine.Run(sc, spec, ct);
+            // the file is drawn as the spec's chart: a pivot's layout, else a table
+            var result = await engine.Run(sc, spec, ct, chart: spec.Chart ?? "table");
             var title = string.IsNullOrWhiteSpace(req.Title) ? NlService.Describe(ds, spec) : PersianText.Clean(req.Title);
             var bytes = ExcelExport.Workbook([new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), spec.Chart)], who.DisplayName);
             await audit.Write(who, "report.exported", "dataset", ds.Key, new { title, rows = result.Rows.Count, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
@@ -215,7 +217,8 @@ public sealed class ReportsModule : IModule
             var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
             var warnings = new List<string>();
             var spec = ReportStore.Apply(r.Query, ds, input?.TimeRange, input?.Filters, warnings);
-            var result = await engine.Run(sc, spec, ct);
+            // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one)
+            var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart);
             result.Warnings.AddRange(warnings);
             return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
         });
@@ -224,8 +227,8 @@ public sealed class ReportsModule : IModule
         g.MapGet("/{id:guid}/export", async (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, CancellationToken ct) =>
         {
             var (r, sc, ds) = await store.ReportForExport(who, id, ct);
-            var result = await engine.Run(sc, r.Query, ct);
             var drawn = chart is not null && ChartAdvisor.Types.Contains(chart) ? chart : r.Chart;
+            var result = await engine.Run(sc, r.Query, ct, chart: drawn ?? "table");
             var bytes = ExcelExport.Workbook([new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), drawn)], who.DisplayName);
             await audit.Write(who, "report.exported", "report", id.ToString(), new { r.Title, rows = result.Rows.Count }, r.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(r.Title));
@@ -314,7 +317,8 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
-                    var result = await engine.Run(sc, spec, ct);
+                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles)
+                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart);
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));
@@ -342,8 +346,9 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     if (!scope.CanExport) continue;
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
-                    var result = await engine.Run(sc, spec, ct);
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), w.Str("chart") ?? r.Chart));
+                    var drawn = w.Str("chart") ?? r.Chart;
+                    var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
+                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
                 }
                 catch (ApiException) { /* widget not available to this person */ }
             }

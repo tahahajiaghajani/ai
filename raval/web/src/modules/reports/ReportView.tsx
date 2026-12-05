@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Spin, Tag, Tooltip, Typography, message } from "antd";
 import { AimOutlined, BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
-import { downloadPost, reportsApi, saveBlob, type NarrativeResult, type PrintFormat, type ReportOutput, type Visual } from "./api";
+import { downloadPost, reportsApi, saveBlob, type NarrativeResult, type PrintFormat, type QueryResult, type ReportOutput, type Visual } from "./api";
 import { CHART_NAMES, measures as measuresOf } from "./format";
 import { combines, fittingTypes, type ChartSettings } from "./charts/options";
+import { pivotModel } from "./charts/pivot";
 import { snapshotPng } from "./charts/snapshot";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
@@ -78,6 +79,18 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     setSeries(visual?.series);
   }, [measured]);
 
+  // a pivot's subtotals come with a result drawn as one: drawn so here alone (switched to on screen), it is run again for them
+  const [fetched, setFetched] = useState<{ of: ReportOutput; result: QueryResult | null } | null>(null);
+  const asked = fetched?.of === output;
+  const needsTotals = type === "pivot" && !output.result.pivot && pivotModel(output.result) !== null;
+  useEffect(() => {
+    if (!needsTotals || asked) return;
+    let live = true;
+    const again = reportId ? reportsApi.run(reportId, { chart: "pivot" }) : reportsApi.query({ ...output.spec, chart: "pivot" });
+    again.then((o) => o.result, () => null).then((result) => { if (live) setFetched({ of: output, result }); });
+    return () => { live = false; };
+  }, [needsTotals, asked, output, reportId]);
+
   const ms = measuresOf(output.result.columns).filter((m) => m.type !== "date");
   const mixed = ms.some((m) => (m.format ?? "") !== (ms[0]?.format ?? ""));
   const change = (next: Visual) => onVisualChange?.({ ...visual, ...next });
@@ -126,7 +139,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
     }
   };
 
-  const r = output.result;
+  const r = (fetched?.of === output ? fetched.result : null) ?? output.result;
   return (
     <>
       {!output.canExport && <div className="rpt-print-refused">{NOT_PRINTED}</div>}
@@ -180,7 +193,9 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         }
       >
         {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-        <ReportChart result={r} type={type} settings={settings} height={height} />
+        <Spin spinning={needsTotals && !asked}>
+          <ReportChart result={r} type={type} settings={settings} height={height} />
+        </Spin>
         <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
           {r.period && <Tag>{r.period.label}</Tag>}
           {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}

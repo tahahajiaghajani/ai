@@ -43,8 +43,8 @@ public sealed class QueryResult
     /// <summary>A single grouping's values in the order of their stages, when its field has stages (a select's options, process
     /// steps by when they come in their cases): a funnel draws them so, whatever order the rows are listed in.</summary>
     public List<string>? Stages { get; set; }
-    /// <summary>The subtotals of a result with two or three groupings and measures (<see cref="PivotTotals"/>); null without, or
-    /// when there are more of them than a query returns.</summary>
+    /// <summary>The subtotals of a result with two or three groupings and measures drawn as a pivot (<see cref="PivotTotals"/>);
+    /// null for any other.</summary>
     public PivotTotals? Pivot { get; set; }
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
@@ -56,7 +56,8 @@ public sealed class QueryResult
 /// by (<c>by</c>: their keys, with their values and labels) and every measure, computed by the database over all the rows
 /// the result reads — never added up from the rows listed — so it is exact for every aggregate (an average's, a median's)
 /// and for a cut result. They are by the leading row groupings (none, the first, … all), each with and without the column
-/// grouping; by every grouping are the rows themselves, by none the grand total (<see cref="QueryResult.Totals"/>).
+/// grouping; by every grouping are the rows themselves, by none the grand total (<see cref="QueryResult.Totals"/>). A cut
+/// result has those of the groups it lists only.
 /// </summary>
 public sealed class PivotTotals
 {
@@ -65,6 +66,8 @@ public sealed class PivotTotals
     /// <summary>The grouping across the top.</summary>
     public string Column { get; init; } = "";
     public List<JsonObject> Totals { get; init; } = [];
+    /// <summary>False when there are more subtotals than a query returns: none are given (<see cref="Totals"/> is empty).</summary>
+    public bool Complete { get; init; } = true;
 }
 
 /// <summary>Short-lived result cache keyed by compiled SQL + parameters (i.e. by spec and the person's access).</summary>
@@ -122,7 +125,11 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         return applied;
     }
 
-    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default)
+    /// <param name="chart">The chart the result is drawn as, when its caller has one (a saved report's, a dashboard widget's, the
+    /// one on screen, an Excel sheet's): it if it fits the result, else the spec's or the advisor's (<see cref="ChartAdvisor.Drawn"/>).
+    /// Only a result of two or three groupings drawn as a pivot gets its subtotals (<see cref="QueryResult.Pivot"/>); any other
+    /// has its grand total alone.</param>
+    public async Task<QueryResult> Run(ScopeContext sc, QuerySpec spec, CancellationToken ct = default, string? chart = null)
     {
         var s = await settings.Get<ReportSettings>(ct);
         var (ds, scope) = await catalog.Resolve(sc, spec.Dataset, ct);
@@ -137,24 +144,27 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         var stages = Stages(q, raw.Rows.Take(q.Limit).ToList(), rows);
 
         JsonObject? totals = null;
-        PivotTotals? pivot = null;
-        if (spec.Measures.Count > 0 && spec.Dimensions.Count > 1) (totals, pivot) = await Pivot(ds, spec, scope, ctx, period, s, q.Columns, ct);
-        else if (spec.Measures.Count > 0 && spec.Dimensions.Count > 0)
-        {
-            var tq = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, grandTotal: true);
-            totals = ToRows(tq, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
-        }
+        // two or three groupings: their totals wait for the rows, which tell how the result is drawn
+        var groupings = spec.Measures.Count > 0 && spec.Dimensions.Count > 1;
+        if (spec.Measures.Count > 0 && spec.Dimensions.Count == 1) totals = await GrandTotal(ds, spec, scope, ctx, period, s, ct);
         else if (spec.Measures.Count > 0 && spec.Dimensions.Count == 0) totals = rows.FirstOrDefault()?.DeepClone() as JsonObject;
 
         var result = new QueryResult
         {
             Dataset = ds.Key, DatasetLabel = ds.Label, Noun = ds.Noun, Columns = q.Columns, Rows = rows, Totals = totals,
             Period = PeriodInfo.Of(period), Truncated = truncated, Cached = raw.Cached, ElapsedMs = raw.ElapsedMs, AsOf = sc.NowUtc,
-            Stages = stages, Pivot = pivot,
+            Stages = stages,
         };
         await Label(result.Columns, result.Rows, ct);
         if (!truncated) GapFill(result, spec, period, sc.NowUtc);
         if (spec.Others && truncated) AddOthers(result, spec);
+        if (groupings)
+        {
+            // a pivot's subtotals (of the groups a cut result lists) only for a result drawn as one; else the grand total alone
+            if (ChartAdvisor.Drawn(chart, spec, result) == "pivot")
+                (result.Totals, result.Pivot) = await Pivot(ds, spec, scope, ctx, period, s, q.Columns, truncated ? result.Rows : null, ct);
+            else result.Totals = await GrandTotal(ds, spec, scope, ctx, period, s, ct);
+        }
 
         if (spec.Compare is { } mode && period is not null && spec.Measures.Count > 0)
         {
@@ -198,11 +208,20 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         return sets;
     }
 
+    /// <summary>The totals of the rows the spec reads, over every grouping.</summary>
+    private async Task<JsonObject?> GrandTotal(DatasetDef ds, QuerySpec spec, Scope scope, Raval.Core.Conditions.ConditionContext ctx, Period? period,
+        ReportSettings s, CancellationToken ct)
+    {
+        var tq = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, grandTotal: true);
+        return ToRows(tq, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
+    }
+
     /// <summary>The grand total and a pivot's subtotals over the rows the spec reads: one query by grouping sets, or — when a
-    /// grouping is a list, whose values multiply the rows the totals over it must not count — one query per set. No subtotals
-    /// (null) when they are more than a query returns.</summary>
-    private async Task<(JsonObject? Totals, PivotTotals? Pivot)> Pivot(DatasetDef ds, QuerySpec spec, Scope scope, Raval.Core.Conditions.ConditionContext ctx, Period? period,
-        ReportSettings s, List<ResultColumn> columns, CancellationToken ct)
+    /// grouping is a list, whose values multiply the rows the totals over it must not count — one query per set. Of a cut result
+    /// (<paramref name="listed"/>: its rows), the subtotals of the groups it lists only; none (not complete) when they are more
+    /// than a query returns.</summary>
+    private async Task<(JsonObject? Totals, PivotTotals Pivot)> Pivot(DatasetDef ds, QuerySpec spec, Scope scope, Raval.Core.Conditions.ConditionContext ctx, Period? period,
+        ReportSettings s, List<ResultColumn> columns, List<JsonObject>? listed, CancellationToken ct)
     {
         var n = spec.Dimensions.Count;
         var sets = PivotSets(n);
@@ -230,25 +249,36 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 found.Add(([.. Enumerable.Range(0, n).Where(i => (g & (1 << (n - 1 - i))) == 0)], rows[k]));
             }
         }
+        var total = found.FirstOrDefault(x => x.Set.Length == 0).Row;
+        List<string> down = [.. Enumerable.Range(0, n - 1).Select(i => $"d{i}")];
+        var subtotals = found.Where(x => x.Set.Length > 0).ToList();
+        if (!complete) subtotals = [];
+        else if (listed is not null)
+        {
+            // a cut result's: the groups it lists, by their values as its rows hold them
+            static string Key(JsonObject row, int[] set) => string.Join("\u001f", set.Select(i => row[$"d{i}"]?.ToJsonString() ?? "\u0000"));
+            var shown = new Dictionary<string, HashSet<string>>();
+            bool Listed(int[] set, JsonObject row)
+            {
+                var by = string.Join(",", set);
+                if (!shown.TryGetValue(by, out var keys)) shown[by] = keys = [.. listed.Select(r => Key(r, set))];
+                return keys.Contains(Key(row, set));
+            }
+            subtotals = [.. subtotals.Where(x => Listed(x.Set, x.Row))];
+        }
         // a total has the groupings it is by and no others (theirs are not empty values: they are not there)
-        foreach (var (set, row) in found)
+        foreach (var (set, row) in subtotals)
             for (var i = 0; i < n; i++)
                 if (!set.Contains(i)) row.Remove($"d{i}");
-        foreach (var group in found.Where(x => x.Set.Length > 0).GroupBy(x => string.Join(",", x.Set)))
+        for (var i = 0; i < n; i++) total?.Remove($"d{i}");
+        if (!complete) return (total, new PivotTotals { Rows = down, Column = $"d{n - 1}", Complete = false });
+        foreach (var group in subtotals.GroupBy(x => string.Join(",", x.Set)))
         {
             var keys = group.First().Set.Select(i => $"d{i}").ToHashSet();
             await Label([.. columns.Where(c => c.Role == "dimension" && keys.Contains(c.Key))], [.. group.Select(x => x.Row)], ct);
         }
-        var total = found.FirstOrDefault(x => x.Set.Length == 0).Row;
-        if (!complete) return (total, null);
-        var subtotals = found.Where(x => x.Set.Length > 0).ToList();
         foreach (var (set, row) in subtotals) row["by"] = new JsonArray([.. set.Select(i => (JsonNode)$"d{i}")]);
-        return (total, new PivotTotals
-        {
-            Rows = [.. Enumerable.Range(0, n - 1).Select(i => $"d{i}")],
-            Column = $"d{n - 1}",
-            Totals = [.. subtotals.Select(x => x.Row)],
-        });
+        return (total, new PivotTotals { Rows = down, Column = $"d{n - 1}", Totals = [.. subtotals.Select(x => x.Row)] });
     }
 
     // ------------------------------------------------------------------------------------------ execution

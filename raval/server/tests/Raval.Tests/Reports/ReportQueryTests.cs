@@ -23,7 +23,8 @@ public sealed class ReportsFixture : IAsyncLifetime
 
     public ReportEngine Engine => App.Services.GetRequiredService<ReportEngine>();
 
-    public Task<QueryResult> Run(Guid user, QuerySpec spec) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec);
+    /// <param name="chart">the chart it is drawn as (a pivot's subtotals come with a result drawn as one)</param>
+    public Task<QueryResult> Run(Guid user, QuerySpec spec, string? chart = null) => Engine.Run(Engine.Context(ReportSeed.Who(user)), spec, chart: chart);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<HttpClient>> _clients = new();
 
@@ -49,7 +50,8 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     internal static string By(JsonObject total) => string.Join(",", total["by"]!.AsArray().Select(x => x!.ToString()));
 
     /// <summary>A pivot's subtotals are the queries grouped by their groupings alone — every measure and label, and nothing of
-    /// the groupings they total over —, one per set and value, and its grand total is the ungrouped query's.</summary>
+    /// the groupings they total over —, one per set and value (of a cut result, per value it lists), and its grand total is the
+    /// ungrouped query's.</summary>
     internal static async Task SubtotalsAreTheQueriesByTheirGroupings(ReportsFixture fx, Guid who, QuerySpec spec, QueryResult r)
     {
         var n = spec.Dimensions.Count;
@@ -71,11 +73,13 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             }
             var by = string.Join(",", set.Select(i => $"d{i}"));
             var totals = r.Pivot.Totals.Where(t => By(t) == by).ToList();
-            Assert.Equal(alone.Rows.Count, totals.Count);
-            foreach (var row in alone.Rows)
+            // the query by the set alone names its groupings d0, d1 …; the pivot's totals keep the pivot's keys
+            bool Of(JsonObject x, JsonObject row) => set.Select((i, k) => JsonNode.DeepEquals(x[$"d{i}"], row[$"d{k}"])).All(same => same);
+            var groups = alone.Rows.Where(row => !r.Truncated || r.Rows.Any(x => Of(x, row))).ToList();
+            Assert.Equal(groups.Count, totals.Count);
+            foreach (var row in groups)
             {
-                // the query by the set alone names its groupings d0, d1 …; the pivot's totals keep the pivot's keys
-                var t = Assert.Single(totals, x => set.Select((i, k) => JsonNode.DeepEquals(x[$"d{i}"], row[$"d{k}"])).All(same => same));
+                var t = Assert.Single(totals, x => Of(x, row));
                 foreach (var m in r.Measures) Assert.Equal(N(row[m.Key]), N(t[m.Key]));
                 for (var k = 0; k < set.Length; k++) Assert.Equal(row[$"d{k}Label"]!.ToString(), t[$"d{set[k]}Label"]!.ToString());
                 foreach (var i in Enumerable.Range(0, n).Except(set)) Assert.False(t.ContainsKey($"d{i}") || t.ContainsKey($"d{i}Label"), $"d{i} in a total over it");
@@ -92,12 +96,16 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         List<MeasureSpec> measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }, new() { Agg = "avg", Field = "amount" }, new() { Agg = "median", Field = "amount" }];
         foreach (var fields in new[] { new[] { "branch", "loanType" }, new[] { "branch", "loanType", "decision" } })
         {
-            var spec = new QuerySpec { Dataset = ReportSeed.Dataset, Dimensions = [.. fields.Select(f => new DimensionSpec { Field = f })], Measures = measures, Limit = 3 };
+            var spec = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Chart = "pivot", Dimensions = [.. fields.Select(f => new DimensionSpec { Field = f })], Measures = measures, Limit = 3,
+            };
             var r = await fx.Run(S.Admin, spec);
             Assert.True(r.Truncated);
             Assert.Equal(3, r.Rows.Count);
             await SubtotalsAreTheQueriesByTheirGroupings(fx, S.Admin, spec, r);
-            foreach (var g in S.Records.GroupBy(x => x.Branch))
+            // the branches listed: every record of each, not only its rows listed
+            foreach (var g in S.Records.GroupBy(x => x.Branch).Where(g => r.Rows.Any(x => x["d0"]!.ToString() == g.Key)))
             {
                 var t = r.Pivot!.Totals.Single(x => By(x) == "d0" && x["d0"]!.ToString() == g.Key);
                 Assert.Equal(g.Count(), N(t["m0"]));
@@ -109,8 +117,49 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             Assert.Equal(S.Records.Sum(x => x.Amount), N(r.Totals["m1"]));
         }
         // a single grouping and a listing have none
-        Assert.Null((await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "branch"))).Pivot);
-        Assert.Null((await fx.Run(S.Admin, new QuerySpec { Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branch" }], Limit = 5 })).Pivot);
+        Assert.Null((await fx.Run(S.Admin, ReportsFixture.Spec(ReportSeed.Dataset, "branch"), "pivot")).Pivot);
+        Assert.Null((await fx.Run(S.Admin, new QuerySpec { Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branch" }], Limit = 5 }, "pivot")).Pivot);
+    }
+
+    [DbFact]
+    public async Task PivotSubtotalsAreOnlyOfAResultDrawnAsOneAndOfTheGroupsItLists()
+    {
+        // the five largest of a grouping with a value per record (its number) by branch, drawn as bars: no subtotals — it shows
+        // none —, its grand total over every record from the one query that gives it
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Chart = "bar", Limit = 5,
+            Dimensions = [new() { Field = "number" }, new() { Field = "branch" }], Measures = [new() { Agg = "count" }, new() { Agg = "avg", Field = "amount" }],
+        };
+        var bar = await fx.Run(S.Admin, spec);
+        Assert.True(bar.Truncated);
+        Assert.Equal(5, bar.Rows.Count);
+        Assert.Null(bar.Pivot);
+        Assert.Equal(S.Records.Count, N(bar.Totals!["m0"]));
+        Assert.Equal(Math.Round(S.Records.Average(x => x.Amount), 4), Math.Round(N(bar.Totals["m1"]), 4));
+        Assert.False(bar.Totals.ContainsKey("d0") || bar.Totals.ContainsKey("d1"));
+
+        // drawn as a pivot (switched to one on screen): the subtotals of the five numbers and the branches it lists, none of the
+        // other 175 records' numbers, each over every record of its group
+        var pivot = await fx.Run(S.Admin, spec, "pivot");
+        Assert.True(pivot.Pivot!.Complete);
+        Assert.Equal(5, pivot.Pivot.Totals.Count(x => By(x) == "d0"));
+        var branches = pivot.Rows.Select(x => x["d1"]!.ToString()).Distinct().ToList();
+        Assert.Equal(branches.Order(), pivot.Pivot.Totals.Where(x => By(x) == "d1").Select(x => x["d1"]!.ToString()).Order());
+        foreach (var b in branches)
+            Assert.Equal(S.Records.Count(x => x.Branch == b), N(pivot.Pivot.Totals.Single(x => By(x) == "d1" && x["d1"]!.ToString() == b)["m0"]));
+        Assert.Equal(S.Records.Count, N(pivot.Totals!["m0"]));
+        await SubtotalsAreTheQueriesByTheirGroupings(fx, S.Admin, spec, pivot);
+
+        // with no chart asked for, the advisor's: three groupings are a pivot, unless a chart that draws them is asked for; a chart
+        // that cannot draw them is no chart
+        var three = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "branch" }, new() { Field = "loanType" }, new() { Field = "decision" }], Measures = [new() { Agg = "count" }],
+        };
+        Assert.NotNull((await fx.Run(S.Admin, three)).Pivot);
+        Assert.Null((await fx.Run(S.Admin, three, "table")).Pivot);
+        Assert.NotNull((await fx.Run(S.Admin, three, "pie")).Pivot);
     }
 
     [DbFact]

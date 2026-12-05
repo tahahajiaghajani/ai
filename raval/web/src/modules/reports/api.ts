@@ -107,12 +107,14 @@ export interface QueryResult {
   /** a single grouping's values in the order of their stages (a select's options, process steps by when they come in their
    * cases): a funnel draws them so, whatever order the rows are listed in */
   stages?: string[] | null;
-  /** the subtotals of two or three groupings with measures (none when there are too many of them) */
+  /** the subtotals of two or three groupings with measures drawn as a pivot (none for a result drawn otherwise: drawn as one on
+   * screen only, it is run again with `chart: "pivot"`) */
   pivot?: PivotTotals | null;
 }
 
 /** A pivot's subtotals, computed by the server over every row the result reads (exact for any aggregate, and for a cut
- * result): by the leading row groupings with and without the column grouping. The grand total is the result's `totals`. */
+ * result, whose listed groups' they are): by the leading row groupings with and without the column grouping. The grand total is
+ * the result's `totals`. */
 export interface PivotTotals {
   /** the groupings down the side (their keys), outer first */
   rows: string[];
@@ -120,6 +122,8 @@ export interface PivotTotals {
   column: string;
   /** each with the groupings it is by (`by`: their keys; their values and labels) and every measure */
   totals: (Row & { by: string[] })[];
+  /** false when there are more subtotals than the server computes: none are given */
+  complete: boolean;
 }
 
 export interface ChartChoice {
@@ -330,7 +334,8 @@ export const reportsApi = {
     api.post<{ id: string }>("/reports", body),
   update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: Visual }) => api.put(`/reports/${id}`, body),
   remove: (id: string) => api.del(`/reports/${id}`),
-  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
+  /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one) */
+  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any; chart?: string }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
   schedules: (id: string) => api.get<Schedule[]>(`/reports/${id}/schedules`),
   addSchedule: (id: string, body: any) => api.post<{ id: string }>(`/reports/${id}/schedules`, body),
   dashboardSchedules: (id: string) => api.get<Schedule[]>(`/dashboards/${id}/schedules`),

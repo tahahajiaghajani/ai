@@ -73,8 +73,10 @@ public sealed record ReportInput(Guid? WorkspaceId, string? Title, string? Descr
 public sealed record DashboardInput(Guid? WorkspaceId, string? Title, string? Description, string? Kind, JsonNode? Layout, JsonNode? Filters, JsonNode? Settings);
 public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title);
 /// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions. On a dashboard, a missing time
-/// range means the stored one and preset <c>all</c> means none (each widget's own report's range).</summary>
-public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative);
+/// range means the stored one and preset <c>all</c> means none (each widget's own report's range).
+/// <c>Chart</c>: the chart a saved report is drawn as on screen when it is not its own (a pivot's subtotals come with a result
+/// drawn as one).</summary>
+public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative, string? Chart = null);
 
 /// <summary>
 /// Schedules «هر روز ساعت ۷:۳۰», «هر هفته شنبه ساعت ۸», «هر ماه روز ۱ ساعت ۹» (Jalali day of month, clamped to
@@ -628,7 +630,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var sc = engine.Context(who);
                 var (ds, scope) = await engine.Resolve(sc, report.Query.Dataset, ct);
                 if (!scope.CanExport) return null;
-                var result = await engine.Run(sc, report.Query, ct);
+                var result = await engine.Run(sc, report.Query, ct, chart: report.Chart ?? "table");
                 var facts = Narrative.Facts(result, report.Query);
                 // described like the interactive export: what is measured, the period and the filters
                 return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts), report.Chart)], report.Title);
@@ -657,9 +659,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         if (!scope.CanExport) continue;
                         // the dashboard's own filters, as its interactive export applies and describes them
                         var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
-                        var result = await engine.Run(sc, spec, ct);
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)),
-                            w.Str("chart") ?? rep.Chart));
+                        var drawn = w.Str("chart") ?? rep.Chart;
+                        var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }

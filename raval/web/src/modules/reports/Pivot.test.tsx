@@ -1,14 +1,27 @@
 // A pivot table: every measure under each value across, an outer grouping's lines folding their inner ones, and the server's
-// subtotals and grand total — a cut result's «جمع» was the sum of the cells shown, and an average had none.
+// subtotals and grand total — a cut result's «جمع» was the sum of the cells shown, and an average had none. The server computes
+// them for a result drawn as a pivot only: one switched to a pivot on screen is run again for them.
 // Run: npx vitest run src/modules/reports
 import { ConfigProvider } from "antd";
-import { afterEach, describe, expect, it } from "vitest";
-import { click, renderRoutes, waitFor } from "@/modules/process/testing";
-import type { QueryResult, ResultColumn } from "./api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
+import type { QueryResult, ReportOutput, ResultColumn } from "./api";
 import { PivotTable } from "./charts/ReportChart";
 import { pivotModel } from "./charts/pivot";
+import { ReportView } from "./ReportView";
+
+// jsdom draws no canvas
+vi.mock("echarts-for-react", async () => {
+  const React = await import("react");
+  const FakeChart = React.forwardRef(function FakeChart(_props: unknown, ref: React.Ref<unknown>) {
+    React.useImperativeHandle(ref, () => ({ getEchartsInstance: () => ({}) }));
+    return React.createElement("div", { className: "fake-chart" });
+  });
+  return { default: FakeChart };
+});
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   document.body.innerHTML = "";
 });
 
@@ -38,6 +51,7 @@ const cut: QueryResult = {
       { by: ["d1"], d1: "car", d1Label: "خودرو", m0: 45, m1: 118 },
       { by: ["d1"], d1: "personal", d1Label: "شخصی", m0: 30, m1: 80 },
     ],
+    complete: true,
   },
   truncated: true, cached: false, elapsedMs: 2, warnings: [],
 };
@@ -62,6 +76,7 @@ const deep: QueryResult = {
       { by: ["d0", "d1"], d0: "thr", d1: "home", m0: 15 }, { by: ["d0", "d1"], d0: "thr", d1: "car", m0: 8 }, { by: ["d0", "d1"], d0: "isf", d1: "home", m0: 5 },
       { by: ["d2"], d2: "ok", m0: 25 }, { by: ["d2"], d2: "no", m0: 3 },
     ],
+    complete: true,
   },
 };
 
@@ -104,11 +119,14 @@ describe("a pivot table", () => {
   });
 
   it("without the server's subtotals shows the cells and the grand total, and says so", async () => {
-    const page = await show({ ...cut, pivot: null });
+    const page = await show({ ...cut, pivot: { rows: ["d0"], column: "d1", totals: [], complete: false } });
     expect(body(page.div)[0]).toEqual(["تهران", "۳۰", "۱۰۰", "۳۰", "۱۲۰", "—", "—"]);
     expect(texts(page.div.querySelectorAll(".ant-table-summary td")).slice(-2)).toEqual(["۱۳۵", "۱۰۵"]);
     expect(page.div.textContent).toContain("جمع‌های جزء برای این تعداد گروه حساب نشد.");
     await page.unmount();
+    const none = await show({ ...cut, pivot: null });
+    expect(none.div.textContent).toContain("جمع‌های جزء در دسترس نیست.");
+    await none.unmount();
   });
 });
 
@@ -131,5 +149,47 @@ describe("a pivot's model", () => {
     expect(pivotModel({ ...cut, columns: [cut.columns[0], cut.columns[1]] })).toBeNull();
     expect(pivotModel(cut)!.exact).toBe(true);
     expect(pivotModel({ ...cut, pivot: undefined })!.exact).toBe(false);
+    expect(pivotModel({ ...cut, pivot: { ...cut.pivot!, totals: [], complete: false } })).toMatchObject({ exact: false, tooMany: true });
+  });
+});
+
+describe("a result switched to a pivot on screen", () => {
+  // drawn as stacked bars, the server sent no subtotals
+  const output: ReportOutput = {
+    spec: { dataset: "form:loan", dimensions: [{ field: "branch" }, { field: "loanType" }], measures: [{ agg: "count" }, { agg: "avg", field: "amount" }], limit: 3 },
+    understood: "وام‌ها به تفکیک شعبه و نوع",
+    result: { ...cut, pivot: null },
+    chart: { type: "stacked", reason: "مقایسهٔ گروه‌ها با تفکیک دوم", alternatives: ["pivot"], stacked: true },
+    narrative: { facts: [], text: "", polished: false },
+    canExport: false,
+  };
+  const tehran = (root: ParentNode) => body(root).find((cells) => cells[0] === "تهران");
+
+  it("is run again for its subtotals: an ad hoc one by its spec", async () => {
+    const calls = fakeApi({ "POST /reports/query": () => ({ ...output, result: cut }) });
+    const page = await renderRoutes([{ path: "/", element: <ReportView output={output} visual={{ type: "pivot" }} /> }], "/");
+    await waitFor(() => tehran(page.div)?.[5] === "۷۰", "Tehran's subtotal");
+    expect(calls.map((c) => [c.method, c.path])).toEqual([["POST", "/reports/query"]]);
+    expect(calls[0].body.spec).toEqual({ ...output.spec, chart: "pivot" });
+    await page.unmount();
+  });
+
+  it("is run again for its subtotals: a saved one by its report, drawn as on screen", async () => {
+    const calls = fakeApi({ "POST /reports/r1/run": () => ({ ...output, result: cut }) });
+    const page = await renderRoutes([{ path: "/", element: <ReportView output={output} visual={{ type: "pivot" }} reportId="r1" /> }], "/");
+    await waitFor(() => tehran(page.div)?.[5] === "۷۰", "Tehran's subtotal");
+    expect(calls.map((c) => [c.method, c.path, c.body])).toEqual([["POST", "/reports/r1/run", { chart: "pivot" }]]);
+    await page.unmount();
+  });
+
+  it("is not run again when it came with them, or is drawn otherwise", async () => {
+    const calls = fakeApi({});
+    const page = await renderRoutes([{ path: "/", element: <ReportView output={{ ...output, result: cut }} visual={{ type: "pivot" }} /> }], "/");
+    await waitFor(() => tehran(page.div)?.[5] === "۷۰", "Tehran's subtotal");
+    await page.unmount();
+    const bars = await renderRoutes([{ path: "/", element: <ReportView output={output} /> }], "/");
+    await waitFor(() => !!bars.div.querySelector(".fake-chart"), "the chart");
+    expect(calls).toEqual([]);
+    await bars.unmount();
   });
 });

@@ -58,6 +58,11 @@ public static class ChartAdvisor
         };
     }
 
+    /// <summary>The chart a result is drawn as, as the web draws it: <paramref name="chart"/> — a saved report's, a dashboard
+    /// widget's, the one on screen — if it fits the result, else the spec's if that fits, else the advisor's.</summary>
+    public static string Drawn(string? chart, QuerySpec spec, QueryResult r) =>
+        chart is not null && Types.Contains(chart) && Fits(chart, spec, r) ? chart : Recommend(spec, r).Type;
+
     public static ChartChoice Recommend(QuerySpec spec, QueryResult r)
     {
         var choice = Choose(spec, r);

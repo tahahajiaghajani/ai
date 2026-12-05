@@ -78,7 +78,7 @@ public static class ExcelExport
         ws.RightToLeft = true;
         var r = sheet.Result;
         const int top = 4;
-        var (row, cols, header) = sheet.Chart == "pivot" && r.Pivot is { } pivot && r.Measures.Any() && r.Dimensions.Count() >= 2
+        var (row, cols, header) = sheet.Chart == "pivot" && r.Pivot is { Complete: true } pivot && r.Measures.Any() && r.Dimensions.Count() >= 2
             ? Pivot(ws, r, pivot, top)
             : Table(ws, r, top);
 

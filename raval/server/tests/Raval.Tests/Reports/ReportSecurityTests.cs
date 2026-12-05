@@ -619,7 +619,7 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         var dataset = FormDatasets.KeyOf("rpt-grade-pivot");
         var spec = new QuerySpec
         {
-            Dataset = dataset, Dimensions = [new() { Field = "name" }, new() { Field = "grade" }],
+            Dataset = dataset, Chart = "pivot", Dimensions = [new() { Field = "name" }, new() { Field = "grade" }],
             Measures = [new() { Agg = "count" }, new() { Agg = "count", Field = "balance" }],
         };
         var r = await fx.Run(S.Clerk1, spec);
@@ -663,7 +663,7 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Fresh();
         var spec = new QuerySpec
         {
-            Dataset = FormDatasets.KeyOf("rpt-tagged"), Dimensions = [new() { Field = "tags" }, new() { Field = "branch" }],
+            Dataset = FormDatasets.KeyOf("rpt-tagged"), Chart = "pivot", Dimensions = [new() { Field = "tags" }, new() { Field = "branch" }],
             Measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }],
         };
         var r = await fx.Run(S.Clerk1, spec);

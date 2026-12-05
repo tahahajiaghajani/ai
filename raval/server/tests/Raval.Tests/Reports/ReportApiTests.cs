@@ -310,6 +310,11 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         await admin.PutAsJsonAsync($"/api/reports/{id}", new { title = "وام‌ها", spec, visual = new { type = "table" } });
         using var flat = new XLWorkbook(await (await admin.GetAsync($"/api/reports/{id}/export")).Content.ReadAsStreamAsync());
         Assert.Equal(["شعبه", "نوع وام", "نتیجه بررسی", .. labels], Enumerable.Range(1, 5).Select(c => flat.Worksheets.First().Cell(4, c).GetString()));
+        // and its run has no subtotals, until the screen draws it as a pivot and asks for them
+        Assert.Null((await admin.PostJson($"/api/reports/{id}/run", new { }))["result"]!["pivot"]);
+        var pivoted = (await admin.PostJson($"/api/reports/{id}/run", new { chart = "pivot" }))["result"]!["pivot"]!;
+        Assert.True(pivoted["complete"]!.GetValue<bool>());
+        Assert.Equal(totals.Count, pivoted["totals"]!.AsArray().Count);
     }
 
     [DbFact]
