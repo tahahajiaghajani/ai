@@ -355,8 +355,16 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task Demand(UserContext who, Guid securableId, Perm required, CancellationToken ct = default, string? message = null)
     {
         who.Require();
-        if (!await Has(who, securableId, required, ct)) throw ApiException.Forbidden(message ?? "دسترسی لازم برای این کار را ندارید.");
+        if (!await Has(who, securableId, required, ct)) throw Refusal(securableId, message);
     }
+
+    /// <summary>
+    /// The refusal of a right on a securable: 403 naming the securable in <c>extra.securableId</c>, so that the page showing
+    /// it offers «درخواست دسترسی» for it (<c>/access/request?securable=</c>; the request page shows its title only to
+    /// someone who may browse it). Global rights are refused on the system root, where global levels are requested.
+    /// </summary>
+    public static ApiException Refusal(Guid securableId, string? message = null) =>
+        new(403, "forbidden", message ?? "دسترسی لازم برای این کار را ندارید.") { Extra = new { securableId } };
 
     public async Task<Perm> Global(UserContext who, CancellationToken ct = default)
     {
@@ -368,7 +376,7 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     public async Task DemandGlobal(UserContext who, Perm required, CancellationToken ct = default)
     {
         who.Require();
-        if (!(await Global(who, ct)).Has(required)) throw ApiException.Forbidden();
+        if (!(await Global(who, ct)).Has(required)) throw Refusal(WellKnown.SystemSecurable);
     }
 
     /// <summary>

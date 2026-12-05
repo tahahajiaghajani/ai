@@ -431,7 +431,7 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
     public async Task Demand(UserContext who, DocumentRow d, LibraryRow lib, Perm perm, CancellationToken ct = default, string? message = null)
     {
         who.Require();
-        if (!await Allows(who, d, lib, perm, ct)) throw ApiException.Forbidden(message ?? "دسترسی لازم برای این کار را ندارید.");
+        if (!await Allows(who, d, lib, perm, ct)) throw AccessService.Refusal(EffectiveSecurable(d, lib), message);
     }
 
     /// <summary>The rights the server decides per document with the row filters of the granting assignments

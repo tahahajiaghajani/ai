@@ -162,7 +162,10 @@ function AllRequests() {
   return (
     <>
       <Radio.Group value={status} onChange={(e) => setStatus(e.target.value)} optionType="button" style={{ marginBottom: 12 }}
-        options={[{ value: "pending", label: "در انتظار" }, { value: "approved", label: "تأییدشده" }, { value: "rejected", label: "ردشده" }, { value: "", label: "همه" }]} />
+        options={[
+          { value: "manager", label: "در انتظار مدیر" }, { value: "pending", label: "در انتظار" }, { value: "approved", label: "تأییدشده" },
+          { value: "rejected", label: "ردشده" }, { value: "expired", label: "منقضی" }, { value: "", label: "همه" },
+        ]} />
       <ErrorAlert error={q.error} />
       <RequestsTable rows={q.data ?? []} loading={q.isLoading} mode="all" onChanged={() => refresh("access-requests")} />
       <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>تصمیم دربارهٔ هر درخواست با مدیران دسترسی همان مورد است (صفحهٔ «دسترسی و جانشینی» آن‌ها).</Typography.Paragraph>

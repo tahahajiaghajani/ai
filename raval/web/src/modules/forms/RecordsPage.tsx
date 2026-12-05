@@ -11,6 +11,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { RqlInput } from "@/components/RqlInput";
@@ -135,7 +136,7 @@ export function RecordsPage() {
   const effectiveGroup = groupBy ?? view?.definition.groupBy ?? undefined;
 
   if (detail.isLoading) return <div className="page"><Spin /></div>;
-  if (!form) return <div className="page"><Alert type="error" title={errorMessage(detail.error)} /></div>;
+  if (!form) return <div className="page">{refusedSecurable(detail.error) ? <AccessDenied error={detail.error} /> : <Alert type="error" title={errorMessage(detail.error)} />}</div>;
 
   const exportUrl = (format: "xlsx" | "csv") => {
     const p = new URLSearchParams();
@@ -167,6 +168,7 @@ export function RecordsPage() {
     can(form, "add") && form.currentVersion && { key: "import", icon: <UploadOutlined />, label: "ورود از اکسل یا CSV", onClick: () => setImporting(true) },
     can(form, "delete") && { key: "bin", icon: <RestOutlined />, label: deleted ? "بازگشت به فهرست" : "حذف‌شده‌ها", onClick: () => { setDeleted(!deleted); setPage(1); } },
     (can(form, "manage_permissions") || can(form, "share")) && { key: "perm", icon: <LockOutlined />, label: "دسترسی‌ها", onClick: () => setPerm(true) },
+    !can(form, "manage_permissions") && requestAccessItem(form.securableId, nav),
     can(form, "manage_lists") && { key: "design", icon: <EditOutlined />, label: "طراحی فرم", onClick: () => nav(`/forms/${id}/design`) },
   ].filter(Boolean) as any[];
 

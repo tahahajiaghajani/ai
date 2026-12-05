@@ -77,6 +77,10 @@ function Policy() {
       </SettingsForm>
       <SettingsForm section="identity" title="درخواست دسترسی و توکن‌ها">
         <Form.Item name="accessRequestsEnabled" valuePropName="checked"><Checkbox>کاربران می‌توانند برای موارد درخواست دسترسی دهند</Checkbox></Form.Item>
+        <Form.Item name="accessRequestsManagerFirst" valuePropName="checked" extra="بدون مدیر، درخواست مستقیم به مدیران دسترسی مورد می‌رود.">
+          <Checkbox>نخست مدیر درخواست‌کننده تأیید کند</Checkbox>
+        </Form.Item>
+        <Form.Item name="accessRequestExpiryDays" label="مهلت تصمیم دربارهٔ درخواست (روز، ۰ = بی‌پایان)"><InputNumber min={0} max={3650} /></Form.Item>
         <Space wrap>
           <Form.Item name="apiTokenDefaultDays" label="عمر پیش‌فرض توکن API (روز)"><InputNumber min={1} /></Form.Item>
           <Form.Item name="apiTokenMaxDays" label="بیشترین عمر توکن (روز، ۰ = بی‌پایان مجاز)"><InputNumber min={0} /></Form.Item>

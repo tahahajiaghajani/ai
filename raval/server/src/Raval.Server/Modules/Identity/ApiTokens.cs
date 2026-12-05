@@ -12,7 +12,7 @@ using Raval.Core.Settings;
 namespace Raval.Modules.Identity;
 
 [SettingsSection("identity", Perm.ManageSecurity)]
-public sealed class IdentitySettings
+public sealed class IdentitySettings : IValidatedSettings
 {
     /// <summary>Lifetime of a new API token when none is given.</summary>
     public int ApiTokenDefaultDays { get; set; } = 90;
@@ -20,6 +20,20 @@ public sealed class IdentitySettings
     public int ApiTokenMaxDays { get; set; } = 365;
     /// <summary>People may ask for access to items (SharePoint "request access").</summary>
     public bool AccessRequestsEnabled { get; set; } = true;
+    /// <summary>
+    /// A request goes first to the requester's manager (their own manager, else the manager of their unit or of the
+    /// nearest unit above), then to the people who manage the item's permissions. Without a manager it goes straight on.
+    /// </summary>
+    public bool AccessRequestsManagerFirst { get; set; }
+    /// <summary>An open request nobody decided expires this many days after it was made or the manager confirmed it (0 = never).</summary>
+    public int AccessRequestExpiryDays { get; set; } = 30;
+
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (AccessRequestExpiryDays is < 0 or > 3650) errors["accessRequestExpiryDays"] = ["مهلت درخواست باید بین ۰ (بی‌پایان) و ۳۶۵۰ روز باشد."];
+        return errors;
+    }
 }
 
 public sealed record ApiTokenInput(string? Name, Guid? UserId, List<string>? Scopes, DateTime? ExpiresAt, string? Description);

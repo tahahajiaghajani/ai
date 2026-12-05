@@ -6,6 +6,7 @@ import { Alert, Button, Card, Form, Input, Result, Spin, message } from "antd";
 import { PlayCircleOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, refusedSecurable } from "@/components/AccessDenied";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import { flattenFields, type FieldStates, type FormSchema } from "@/components/forms/schema";
 import { CaseNumber } from "./shared";
@@ -75,6 +76,7 @@ export function StartPage() {
   }, [draft.data]);
 
   if (info.isLoading || (draftId && draft.isLoading)) return <div className="page"><Spin /></div>;
+  if (refusedSecurable(info.error)) return <div className="page"><AccessDenied error={info.error} title="این فرایند را نمی‌توانید آغاز کنید" /></div>;
   if (info.error || !info.data) return <div className="page"><Result status="warning" title="این فرایند را نمی‌توانید آغاز کنید" subTitle={errorMessage(info.error)} /></div>;
   const p = info.data;
   const formMissing = !!f && !f.available;

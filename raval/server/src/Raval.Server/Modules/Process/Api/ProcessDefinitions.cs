@@ -60,7 +60,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         var p = await Get(id, ct);
         var mine = await access.Effective(who, p.SecurableId, ct);
         if (!mine.Has(Perm.BrowseStructure) && !mine.Has(perm)) throw ApiException.NotFound("فرایند پیدا نشد.");
-        if (!mine.Has(perm)) throw ApiException.Forbidden();
+        if (!mine.Has(perm)) throw AccessService.Refusal(p.SecurableId);
         return p;
     }
 

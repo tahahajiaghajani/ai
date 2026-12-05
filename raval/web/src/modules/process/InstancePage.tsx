@@ -9,6 +9,7 @@ import {
 import { BulbOutlined, DeleteOutlined, EditOutlined, LockOutlined, MoreOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, RedoOutlined, StopOutlined, SwapOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "./bpmn/bpmn";
@@ -63,6 +64,7 @@ export function InstancePage() {
   }, [q.data?.xml]);
 
   if (q.isLoading) return <div className="page"><Spin /></div>;
+  if (refusedSecurable(q.error)) return <div className="page"><AccessDenied error={q.error} extra={<Button onClick={() => nav("/cases")}>پرونده‌ها</Button>} /></div>;
   if (q.error || !q.data) return <div className="page"><Result status="404" title="پرونده پیدا نشد" subTitle={errorMessage(q.error)} extra={<Button onClick={() => nav("/cases")}>پرونده‌ها</Button>} /></div>;
   const d = q.data;
   const i = d.instance;
@@ -100,6 +102,8 @@ export function InstancePage() {
           <>
             {d.rights.view && <Button onClick={() => setDialog("comment")}>نوشتن نظر</Button>}
             {adminItems.length > 0 && <Dropdown menu={{ items: adminItems }}><Button icon={<MoreOutlined />} loading={busy}>مدیریت</Button></Dropdown>}
+            {/* the case's own permissions, or its process's */}
+            {!d.rights.managePermissions && <RequestAccessButton securableId={i.securableId ?? i.process.securableId} compact />}
           </>
         }
       />

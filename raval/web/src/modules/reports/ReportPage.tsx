@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
@@ -147,7 +148,7 @@ export function ReportPage() {
   const file = params.get("file");
 
   if (report.isLoading) return <div className="page"><Spin /></div>;
-  if (!report.data) return <div className="page"><Alert type="error" title={errorMessage(report.error)} /></div>;
+  if (!report.data) return <div className="page">{refusedSecurable(report.error) ? <AccessDenied error={report.error} /> : <Alert type="error" title={errorMessage(report.error)} />}</div>;
   const r = report.data;
   const manage = r.permissions.includes("manage_reports");
   const output = preview ?? run.data;
@@ -188,7 +189,7 @@ export function ReportPage() {
               {manage && dirty && <Button type="primary" icon={<SaveOutlined />} onClick={save}>ذخیرهٔ تغییرات</Button>}
               {manage && <Button icon={<EditOutlined />} onClick={() => setEditing((e) => !e)}>{editing ? "پایان ویرایش" : "ویرایش"}</Button>}
               {manage && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)}>ارسال زمان‌بندی‌شده</Button>}
-              {r.permissions.includes("manage_permissions") && <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button>}
+              {r.permissions.includes("manage_permissions") ? <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button> : <RequestAccessButton securableId={r.securableId} compact />}
               {manage && (
                 <Popconfirm title="این گزارش حذف شود؟" onConfirm={async () => { await reportsApi.remove(r.id); nav("/reports?tab=saved"); }}>
                   <Button danger icon={<DeleteOutlined />} />

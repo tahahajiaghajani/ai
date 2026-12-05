@@ -8,6 +8,7 @@ import { allWorkspaceTabs } from "@/app/modules";
 import { api, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
+import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 
 export function useWorkspaces() {
@@ -61,13 +62,14 @@ function WorkspacePage() {
   const [perm, setPerm] = useState(false);
   const ws = useQuery({ queryKey: ["workspace", id], queryFn: () => api.get<Workspace>(`/workspaces/${id}`) });
   if (ws.isLoading) return <div className="page"><Spin /></div>;
-  if (!ws.data) return <div className="page"><Typography.Text type="danger">{errorMessage(ws.error)}</Typography.Text></div>;
+  if (!ws.data) return <div className="page">{refusedSecurable(ws.error) ? <AccessDenied error={ws.error} /> : <Typography.Text type="danger">{errorMessage(ws.error)}</Typography.Text>}</div>;
   const w = ws.data;
   const tabs = allWorkspaceTabs();
   const canPerm = w.permissions.includes("manage_permissions");
   return (
     <div className="page">
-      <PageHeader title={w.name} subtitle={w.description} actions={canPerm && <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button>} />
+      <PageHeader title={w.name} subtitle={w.description}
+        actions={canPerm ? <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button> : <RequestAccessButton securableId={w.securableId} />} />
       {tabs.length === 0 ? <Empty description="هنوز ماژولی برای این فضا فعال نیست" /> : (
         <Tabs items={tabs.map((t) => ({ key: t.key, label: t.label, children: t.render(w) }))} destroyOnHidden />
       )}

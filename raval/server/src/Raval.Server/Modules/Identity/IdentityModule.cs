@@ -66,8 +66,8 @@ public sealed class IdentityModule : IModule
     }
 }
 
-/// <summary>Daily: access-review reminders and auto-apply, clean-up of long-expired memberships and role holdings.</summary>
-public sealed class IdentityHousekeepingJob(AccessReviewService reviews, Db db, AuditService audit) : IJobHandler
+/// <summary>Daily: access-review reminders and auto-apply, expiry of access requests nobody decided, clean-up of long-expired memberships and role holdings.</summary>
+public sealed class IdentityHousekeepingJob(AccessReviewService reviews, AccessRequestService requests, Db db, AuditService audit) : IJobHandler
 {
     public const string KindName = "identity.housekeeping";
     public string Kind => KindName;
@@ -76,6 +76,7 @@ public sealed class IdentityHousekeepingJob(AccessReviewService reviews, Db db, 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
         var r = await reviews.Housekeeping(ct);
+        var expiredRequests = await requests.Expire(ct);
         var memberships = await db.Exec("delete from iam.group_members where expires_at < now() - interval '30 days'", ct: ct);
         var holdings = await db.Exec("delete from iam.user_roles where valid_to < now() - interval '90 days'", ct: ct);
         if (memberships + holdings > 0)
@@ -85,6 +86,7 @@ public sealed class IdentityHousekeepingJob(AccessReviewService reviews, Db db, 
             ["reviews"] = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(r, Core.Http.Json.Options)),
             ["expiredMemberships"] = memberships,
             ["expiredHoldings"] = holdings,
+            ["expiredRequests"] = expiredRequests,
         });
     }
 }

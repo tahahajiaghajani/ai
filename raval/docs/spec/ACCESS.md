@@ -68,6 +68,21 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   `permissions.sensitivity_changed`). Shares are marked `role_assignments.shared` and audited `permissions.shared`; the
   sharer sees only their own shares on the item's panel and in «اشتراک‌های من» (`GET /api/sharing/mine`) and takes them
   back (`permissions.share_revoked`), also once they lost «share». Whoever manages the item is not bound by the policy.
+- **Access requests** (SharePoint «Request access», `AccessRequestService`, `/api/access-requests`): every refusal of
+  a right on a securable names it — `AccessService.Refusal(securableId, message)`, thrown by `Demand`, `DemandGlobal`
+  and `DemandAny` (the system root) and by the modules' own checks (`DocAccess.Demand`, `ProcessDefinitions.Visible`,
+  `Saved.ReportFor/DashboardFor`, `RecordSecurity.DemandCreate`) — as problem+json `extra.securableId`, and the web's
+  refusal pages (`AccessDenied`: administration pages on the root, the form fill page, item pages answered 403) and
+  item menus (`requestAccessItem`/`RequestAccessButton`, for people who do not manage the item's permissions) open
+  `/access/request?securable=`. Items the person may not read still answer 404 (nothing reveals them); the request
+  page shows a title only to someone who may browse it. The people who manage the securable's permissions decide (a
+  lower level, an end date, on the item or where its permissions are defined), never the requester. Identity settings:
+  `AccessRequestsManagerFirst` — the requester's manager (their own, else the manager of their unit or the nearest
+  unit above, as process routing finds it) confirms first (status `manager`, audited `access_request.endorsed`; the
+  manager reads the item's title only when they may browse it; the item's managers are asked after it, and a decision
+  of theirs before it is refused 409 `awaiting_manager`); `AccessRequestExpiryDays` (default 30, 0 = never) — an open
+  request nobody decided in time is no longer offered, a late decision is refused 409 `expired`, and the daily
+  `identity.housekeeping` marks it `expired`, tells the requester and audits `access_request.expired`.
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).

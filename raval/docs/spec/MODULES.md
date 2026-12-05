@@ -221,8 +221,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Users (CRUD, enable/disable, unlock, reset password, force change, attributes for ABAC, manager, org unit,
   import from Excel/CSV, export), groups (local, dynamic rule with ConditionBuilder over user fields, nested,
   owners, members with expiry), org chart (tree editor, unit kinds, managers, codes, move), business roles and
-  holders per unit, delegations (out-of-office), access requests (request → approve by managers of the
-  securable), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
+  holders per unit, delegations (out-of-office), access requests (from every refusal page and item menu, optionally
+  confirmed first by the requester's manager, decided by the managers of the securable, expiring when nobody decides;
+  see ACCESS.md), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
   and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts).
 - **Directory (LDAP/Active Directory):** settings section (server, port, LDAPS/StartTLS, bind DN/password secret,

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Alert, Button, Card, Form, Input, Modal, Result, Space, Spin, Tag, Tooltip, TreeSelect, Typography, message, type FormInstance } from "antd";
+import { Alert, Button, Card, Form, Input, Modal, Space, Spin, Tag, Tooltip, TreeSelect, Typography, message, type FormInstance } from "antd";
 import { CopyOutlined, SaveOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -7,6 +7,7 @@ import { useAuth } from "@/app/auth";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import type { FieldDef } from "@/components/ConditionBuilder";
+import { AccessDenied } from "@/components/AccessDenied";
 
 export const ROOT_SECURABLE = "00000000-0000-0000-0000-000000000001";
 
@@ -19,7 +20,8 @@ export const ADMIN_CODES = [
 /** Shows the page only to people holding one of the global permission codes. */
 export function Guard({ any, children }: { any: string[]; children: ReactNode }) {
   const { canAny } = useAuth();
-  if (!canAny(any)) return <Result status="403" title="دسترسی ندارید" subTitle="این بخش به دسترسی مدیریتی دیگری نیاز دارد." />;
+  // administration rights are global: they are requested on the system root
+  if (!canAny(any)) return <AccessDenied securableId={ROOT_SECURABLE} subTitle="این بخش به دسترسی مدیریتی دیگری نیاز دارد." />;
   return <>{children}</>;
 }
 
