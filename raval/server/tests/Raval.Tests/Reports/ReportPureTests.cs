@@ -714,6 +714,26 @@ public class ReportPureTests
         Assert.True(Narrative.Verify("بیشترین مقدار ۲۶۰ بوده است. این مقدار در آبان ثبت شده است.", rise));
     }
 
+    /// <summary>The report's period may be named with its numbers, which are no counts («۳۰ روز اخیر» has no 30 requests), and
+    /// a year of the labels is a year only where it is dated («آبان ۱۴۰۵», «در سال ۱۴۰۵»).</summary>
+    [Fact]
+    public void ThePeriodsNumbersAndTheLabelsYearsAreNoCounts()
+    {
+        var recent = BranchFacts(new PeriodInfo(Now.AddDays(-30), Now, "۳۰ روز اخیر"));
+        Assert.False(Narrative.Verify("تهران ۳۰ درخواست داشته است.", recent));
+        Assert.False(Narrative.Verify("در ۳۰ روز اخیر، ۳۰ درخواست از تهران بوده است.", recent));
+        Assert.True(Narrative.Verify("در ۳۰ روز گذشته تهران با ۴۵۰ درخواست در صدر است.", recent));
+        var thisYear = BranchFacts(new PeriodInfo(Jalali.ToUtc(1405, 1, 1), Now, "امسال (۱۴۰۵)"));
+        Assert.False(Narrative.Verify("تهران ۱۴۰۵ درخواست داشته است.", thisYear));
+        Assert.True(Narrative.Verify("امسال (۱۴۰۵) تهران با ۴۵۰ درخواست در صدر است.", thisYear));
+        Assert.True(Narrative.Verify("در سال ۱۴۰۵ تهران با ۴۵۰ درخواست در صدر است.", thisYear));
+        var rise = MonthlyFacts(i => 100.0 + i * 20);
+        Assert.False(Narrative.Verify("در این دوره ۱۴۰۵ درخواست ثبت شده است.", rise));
+        Assert.False(Narrative.Verify("در ۱۴۰۵ مورد درخواست ثبت شده است.", rise));
+        Assert.True(Narrative.Verify("در آبان ۱۴۰۵ بیشترین مقدار (۲۶۰) ثبت شده است.", rise));
+        Assert.True(Narrative.Verify("در ۱۴۰۵ روند افزایشی بوده است.", rise));
+    }
+
     /// <summary>A recommendation is advice: a change word there is a goal, but it keeps the insights' numbers, their process,
     /// step or day, and their directions as a narrative does.</summary>
     [Fact]

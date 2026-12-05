@@ -9,7 +9,10 @@ namespace Raval.Modules.Reports;
 /// Whether a text a model wrote from facts (<see cref="Narrative.Polish"/>, the insights' recommendations) keeps to them.
 /// <list type="bullet">
 /// <item>Every number in it — in digits or in words («چهارصد و پنجاه»), with its magnitude («میلیون», «هزار میلیارد») and
-/// unit («٪», «برابر», ریال/تومان, ساعت/روز …), fraction words («نیمی», «یک سوم») too — is a number of a fact.</item>
+/// unit («٪», «برابر», ریال/تومان, ساعت/روز …), fraction words («نیمی», «یک سوم») too — is a number of a fact. A year of
+/// the labels is a year where a word of time dates it («آبان ۱۴۰۵», «سال ۱۴۰۵», «در ۱۴۰۵»), a number elsewhere («در این
+/// دوره ۱۴۰۵ درخواست»). The report's period (<see cref="Fact.Context"/>) may be named anywhere, its numbers with their own
+/// unit («سی روز», not «۳۰ درخواست»).</item>
 /// <item>A label (a grouping's value, a time bucket, a compared period, a quoted name) or a measure in a number's clause is
 /// tied to the nearest number there (on a tie, the one before it), and that number is the label's in a fact
 /// (<see cref="Fact.Pairs"/>, or the fact has both when it pairs nothing) or the measure's. A number no label ties, that
@@ -25,7 +28,7 @@ namespace Raval.Modules.Reports;
 /// not turn the level a fact gives (unusual, the highest, the lowest). In advice (the recommendations) a change word that no
 /// fact gives a direction to is a goal, not a claim. «کاهش دهید», «افزایش یابد» and the like state no direction.</item>
 /// </list>
-/// The report's period (<see cref="Fact.Context"/>) may be named anywhere. A number it cannot read is no fact.
+/// A number it cannot read is no fact.
 /// </summary>
 public static partial class FactCheck
 {
@@ -182,6 +185,16 @@ public static partial class FactCheck
     private static readonly Dictionary<string, decimal> Small = new(StringComparer.Ordinal) { ["یک"] = 1, ["دو"] = 2, ["سه"] = 3 };
     private static readonly Dictionary<string, decimal> Ordinals = new(StringComparer.Ordinal) { ["سوم"] = 3, ["چهارم"] = 4, ["پنجم"] = 5, ["دهم"] = 10 };
 
+    /// <summary>Counted things: a labels' year right before one is a count («۱۴۰۵ مورد»), not a year.</summary>
+    private static readonly HashSet<string> Counters = ["مورد", "عدد", "فقره", "نفر", "بار", "واحد"];
+
+    /// <summary>Words that date a year written after them: a month, a season, «سال», «امسال».</summary>
+    private static readonly HashSet<string> Dating =
+        [.. Jalali.MonthNames.Concat(Periods.Seasons).Concat(["سال", "امسال", "پارسال"]).Select(w => NlParser.Normalize(w).Trim())];
+
+    /// <summary>Words a year may follow as a year unless a unit or a count follows it («در ۱۴۰۵», but «در ۱۴۰۵ مورد»).</summary>
+    private static readonly HashSet<string> MaybeDating = ["در", "طی", "تا", "از", "پایان", "ابتدای", "اول", "اوایل", "اواخر", "نیمه", "انتهای", "سراسر"];
+
     // ------------------------------------------------------------------------------------------ directions
     /// <summary>What a word of direction speaks of: a change, a level, or — a comparison with a label — whichever the facts
     /// make of that label (<see cref="Problem"/>).</summary>
@@ -262,7 +275,7 @@ public static partial class FactCheck
         private readonly Dictionary<string, List<(string[] Words, string Key)>> _byFirst = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
 
-        /// <summary>Years of the labels: written alone («در ۱۴۰۵») they name a time, not an amount.</summary>
+        /// <summary>Years of the labels: dated («آبان ۱۴۰۵», «در ۱۴۰۵») they name a time, not an amount.</summary>
         public HashSet<string> Years { get; } = new(StringComparer.Ordinal);
 
         public void Add(Fact f)
@@ -372,12 +385,18 @@ public static partial class FactCheck
             };
         }
 
-        /// <summary>The numbers of the report's period («۳۰ روز اخیر» written «سی روز اخیر»): they may be written and belong to no label.</summary>
-        public static Known Scope(IEnumerable<string> context) =>
-            new() { Quantities = Reading.Of(string.Join("\n", context), new Vocabulary()).Quantities, IsScope = true };
+        /// <summary>The numbers of the report's period («۳۰ روز اخیر» written «سی روز اخیر»): they may be written and belong to
+        /// no label, with their own unit only (the period's 30 days are no 30 requests).</summary>
+        public static Known Scope(IEnumerable<string> context) => new()
+        {
+            // its year («امسال (۱۴۰۵)») is a date: written dated it is read as one, written as a count it is no number of it
+            Quantities = [.. Reading.Of(string.Join("\n", context), new Vocabulary()).Quantities
+                .Where(q => !(q.Unit == Unit.None && decimal.IsInteger(q.Value) && q.Value is >= 1200 and <= 1599))],
+            IsScope = true,
+        };
 
         /// <summary>Whether <paramref name="q"/> is one of the fact's numbers.</summary>
-        public bool Has(Quantity q) => Quantities.Any(x => Same(q, x));
+        public bool Has(Quantity q) => Quantities.Any(x => IsScope ? x.Unit == q.Unit && x.Value == q.Value : Same(q, x));
 
         /// <summary>Whether <paramref name="keys"/> (a label or a measure) may own <paramref name="q"/> here: the fact is of the
         /// measure, or a pair ties the label to it, or the fact pairs nothing and has the label.</summary>
@@ -475,6 +494,11 @@ public static partial class FactCheck
                 Array.Fill(used, true, i, hit.Next - i);
                 i = hit.Next - 1;
             }
+            string? Word(int k, int of) => k >= 0 && k < n && run[k] == run[of] ? r.Words[k] : null;
+            // a labels' year after a word of time is a year («آبان ۱۴۰۵», «سال ۱۴۰۵», «در ۱۴۰۵»), not before a unit or a count
+            bool Dated(int p) =>
+                Word(p - 1, p) is { } before && (Dating.Contains(before)
+                    || (MaybeDating.Contains(before) && !(Word(p + 1, p) is { } after && (Units.ContainsKey(after) || Counters.Contains(after)))));
             // numbers, within a run of words between punctuation and names
             for (var i = 0; i < n; i++)
             {
@@ -484,7 +508,7 @@ public static partial class FactCheck
                 var words = r.Words.GetRange(i, end - i + 1);
                 for (var j = 0; j < words.Count; j++)
                 {
-                    if (vocabulary.Years.Contains(words[j])) { used[i + j] = true; continue; }
+                    if (vocabulary.Years.Contains(words[j]) && Dated(i + j)) { used[i + j] = true; continue; }
                     if (Number(words, j) is not { } q) continue;
                     r.Quantities.Add(q with { Start = i + q.Start, End = i + q.End });
                     Array.Fill(used, true, i + q.Start, q.End - q.Start + 1);
