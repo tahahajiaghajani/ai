@@ -142,7 +142,9 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
     /// time, and a review opened ten minutes earlier with ten days to go: at low risk in office hours — the Saturday 10:05 of
     /// the failures, when every past review fell on a Friday or a Monday evening and took no working time — before and after
     /// them, on Thursday, Friday and a holiday. A task whose working budget is spent while its due time is still ahead (due on
-    /// Saturday morning on Wednesday evening, due Thursday evening on Thursday) has not breached it.
+    /// Saturday morning on Wednesday evening, due Thursday evening on Thursday) has not breached it, but is at risk: no past
+    /// review was done outside office hours at that working time. No answer reads a low risk with a probable finish after
+    /// the due time.
     /// </summary>
     [DbFact]
     public async Task SlaRiskAtEveryTimeOfTheWeek()
@@ -164,6 +166,11 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         ];
         var nodes = new List<string>();
         var wrong = new List<string>();
+        void Agrees(string when, JsonNode r)
+        {
+            if (r["level"]!.ToString() == "low" && r["expectedFinish"]?.GetValue<DateTime>() is { } finish && finish > r["dueAt"]!.GetValue<DateTime>())
+                wrong.Add($"{when}: low risk, yet probably done after the due time: {r.ToJsonString()}");
+        }
         try
         {
             for (var i = 0; i < times.Length; i++)
@@ -192,6 +199,7 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
                     if (r["level"]!.ToString() != "low" || r["basis"]!.ToString() != "step" || r["samples"]!.GetValue<int>() != 48
                         || Math.Abs(r["elapsedHours"]!.GetValue<double>() - elapsed) > 0.01)
                         wrong.Add($"{when}: {r.ToJsonString()}");
+                    Agrees(when, r);
                 }
                 finally
                 {
@@ -199,8 +207,11 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
                 }
             }
 
-            // Wednesday 20:00: opened at 14:00 and due at 07:00 on Saturday, its working time is spent at 15:30, yet it may be
-            // done tonight as the four rejected reviews of that history were, at exactly that working time
+            // Wednesday 20:00: opened at 14:00 and due at 07:00 on Saturday, its working time is spent at 15:30. The four
+            // rejected reviews of that history took exactly that working time too, but were done in office hours (09:00 on a
+            // Saturday): one like them would be done by now, so they are no comparison, and nothing says it will be done
+            // before office hours resume — high, with no probable finish (round 6 read them as done tonight: "low risk", and a
+            // probable finish at 07:30 on Saturday, after the due time)
             var wednesday = times[4].At;
             var spent = Guid.CreateVersion7();
             await db.Exec("""
@@ -210,8 +221,10 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
             using (ClockAt(wednesday))
             {
                 var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={spent}")).AsArray().Single()!;
-                if (r["level"]!.ToString() != "low" || r["elapsedHours"]!.GetValue<double>() != 1.5 || r["budgetHours"]!.GetValue<double>() != 1.5)
+                if (r["level"]!.ToString() != "high" || r["elapsedHours"]!.GetValue<double>() != 1.5 || r["budgetHours"]!.GetValue<double>() != 1.5
+                    || r["expectedFinish"] is not null)
                     wrong.Add($"Wednesday 20:00, due Saturday 07:00: {r.ToJsonString()}");
+                Agrees("Wednesday 20:00, due Saturday 07:00", r);
             }
             // Thursday 11:00: opened at 10:50 and due at 18:00 the same day, no working time at all before it; half of the past
             // reviews needed working time it will not get
@@ -226,12 +239,63 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
                 var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={none}")).AsArray().Single()!;
                 if (r["level"]!.ToString() != "medium" || r["elapsedHours"]!.GetValue<double>() != 0 || r["budgetHours"]!.GetValue<double>() != 0)
                     wrong.Add($"Thursday 11:00, due Thursday 18:00: {r.ToJsonString()}");
+                Agrees("Thursday 11:00, due Thursday 18:00", r);
             }
             Assert.True(wrong.Count == 0, string.Join("\n", wrong));
         }
         finally
         {
             await db.Exec("delete from bpm.tasks where process_id = @p and node_id = any(@nodes)", new { p = S.Process, nodes = nodes.ToArray() });
+        }
+    }
+
+    /// <summary>
+    /// A step always done on Thursday mornings, outside office hours, within an hour of being opened: on Thursday at 11:00 a
+    /// review opened at 10:50 and due at 18:00 has no working time to its due time, yet is at low risk, and it is probably done
+    /// at 11:50 — an hour after it was opened, as the past ones were — not when office hours resume on Saturday, after its due
+    /// time (round 6 read "low risk" with a probable finish at 07:30 on Saturday). Due at 11:30, the same review is late.
+    /// </summary>
+    [DbFact]
+    public async Task AStepDoneOutsideOfficeHoursIsExpectedWhenSuchStepsAreDone()
+    {
+        var db = fx.App.Database.Db;
+        var instance = S.Instances.First(i => i.Variant == "open").Id;
+        var thursday = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0);
+        await db.Tx(async (c, tx) =>
+        {
+            for (var w = 1; w <= 10; w++)
+            {
+                var created = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 9, 0).AddDays(-7 * w);
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, completed_at, completed_by, due_at, outcome)
+                    values (gen_random_uuid(), @instance, @p, 'thursday', 'بررسی کارشناس', @clerk, 'completed', @created, @completed, @clerk, @due, 'approve')
+                    """, new { instance, p = S.Process, clerk = S.Clerk1, created, completed = created.AddHours(1), due = created.AddHours(9) }));
+            }
+        });
+        var (evening, soon) = (Guid.CreateVersion7(), Guid.CreateVersion7());
+        foreach (var (id, due) in new[] { (evening, thursday.AddHours(7)), (soon, thursday.AddMinutes(30)) })
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@id, @instance, @p, 'thursday', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { id, instance, p = S.Process, clerk = S.Clerk2, created = thursday.AddMinutes(-10), due });
+        try
+        {
+            var monitor = await fx.Client("rpt_monitor");
+            JsonArray risks;
+            using (ClockAt(thursday))
+                risks = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={evening},{soon}")).AsArray();
+            var (r, s) = (risks[0]!, risks[1]!);
+            Assert.Equal(("low", "step", 10), (r["level"]!.ToString(), r["basis"]!.ToString(), r["samples"]!.GetValue<int>()));
+            Assert.Equal((0.0, 0.0, 0.0), (r["elapsedHours"]!.GetValue<double>(), r["budgetHours"]!.GetValue<double>(), r["expectedRemainingHours"]!.GetValue<double>()));
+            Assert.Equal(thursday.AddMinutes(50), r["expectedFinish"]!.GetValue<DateTime>());
+            Assert.True(r["expectedFinish"]!.GetValue<DateTime>() <= r["dueAt"]!.GetValue<DateTime>());
+
+            Assert.Equal("high", s["level"]!.ToString());
+            Assert.Equal(thursday.AddMinutes(50), s["expectedFinish"]!.GetValue<DateTime>());
+        }
+        finally
+        {
+            await db.Exec("delete from bpm.tasks where process_id = @p and node_id = 'thursday'", new { p = S.Process });
         }
     }
 

@@ -219,33 +219,59 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     };
 
     /// <summary>
-    /// P(task ends after its due time | still open now) from the working-time durations of completed tasks of the same
-    /// process step (falling back to the whole process, then to elapsed/budget), and the expected remaining time.
+    /// P(task ends after its due time | still open now) from how long the completed tasks of the same process step took
+    /// (falling back to the whole process, then to elapsed/budget), and how long it will probably have taken when done.
     /// <para>
-    /// All three are working time, and the working clock stands still outside office hours, on the weekend and on
-    /// holidays: a task opened then has had no working time yet, and a step done entirely then took none. So the steps the
-    /// task is compared with are those that took at least as long as it has so far (x ≥ elapsed — at zero, every step, the
-    /// ones done outside office hours included: they finished in time), and the one pseudo-step that keeps the estimate
-    /// defined when few or none did is late with the elapsed/budget probability (<see cref="Heuristic"/>), not one half.
-    /// The answer therefore depends on the working time behind the task, not on the hour of the week it is asked at.
+    /// Durations are working time, and the working clock stands still outside office hours, on the weekend and on
+    /// holidays: a task opened then has had no working time yet, and a step done entirely then took none. So a duration is
+    /// a <see cref="WorkSpan"/>, the working time and how long the clock had stood still when the step was done, and it
+    /// reads the same way for the risk and for the finish. The steps the task is compared with are those that took at least
+    /// as long as it has so far: more working time, or as much and done no sooner in the stretch the clock stands still in
+    /// than now is (at zero working time, the ones done outside office hours that long or longer after being opened; one of
+    /// the same working time done in office hours would be done by now). A step is late when it took longer than the task's
+    /// budget (<see cref="BusinessCalendar.Budget"/>): more working time, or — due before office hours resume — as much, but
+    /// done later in that stretch than the due time. The one pseudo-step that keeps the estimate defined when few or none
+    /// did is late with the elapsed/budget probability (<see cref="Heuristic"/>), not one half. The answer depends on the
+    /// time behind the task, not on the hour of the week it is asked at.
     /// </para>
-    /// A task is overdue when it has had more working time than its budget; a spent budget whose due time is still ahead
-    /// (due before the next working minute) may yet be met outside office hours, as the steps that took exactly that long
-    /// were. Being past the due time on the calendar is the caller's to judge.
+    /// The expected span is the median of the compared steps' spans: <see cref="BusinessCalendar.At"/> turns it into the
+    /// probable finish, which is after the due time only when the median step is late — when at least half the steps the
+    /// task is compared with are late, so never with a low risk. A task whose span is longer than its budget is overdue.
     /// </summary>
-    public static (double? Risk, double? ExpectedRemaining, string Basis) EstimateRisk(IReadOnlyList<double> history, double elapsed, double? budget, int minSamples = 8)
+    public static (double? Risk, WorkSpan? Expected, string Basis) EstimateRisk(IReadOnlyList<WorkSpan> history, WorkSpan elapsed, WorkSpan? budget, int minSamples = 8)
     {
-        if (budget is not null && elapsed > budget) return (1, null, "overdue");
+        if (budget is { } limit && elapsed.CompareTo(limit) > 0) return (1, null, "overdue");
         if (history.Count >= minSamples)
         {
-            var atRisk = history.Where(x => x >= elapsed).ToList();
-            var expected = atRisk.Count == 0 ? (double?)null : Stats.Median(atRisk.Select(x => x - elapsed).ToList());
-            if (budget is null) return (null, expected, "history");
-            var risk = (history.Count(x => x > budget.Value) + Heuristic(elapsed, budget.Value)) / (atRisk.Count + 1.0);
+            var atRisk = history.Where(x => x.CompareTo(elapsed) >= 0).Order().ToList();
+            var expected = Median(atRisk);
+            if (budget is not { } b) return (null, expected, "history");
+            var risk = (atRisk.Count(x => x.CompareTo(b) > 0) + Heuristic(elapsed.Hours, b.Hours)) / (atRisk.Count + 1.0);
             return (Math.Clamp(risk, 0, 1), expected, "history");
         }
-        if (budget is null) return (null, null, "none");
-        return (Heuristic(elapsed, budget.Value), null, "heuristic");
+        if (budget is not { } rule) return (null, null, "none");
+        return (Heuristic(elapsed.Hours, rule.Hours), null, "heuristic");
+    }
+
+    /// <summary>The estimate in working hours alone, as in office hours, where the clock never stands still; the expected
+    /// remaining working hours instead of the expected span.</summary>
+    public static (double? Risk, double? ExpectedRemaining, string Basis) EstimateRisk(IReadOnlyList<double> history, double elapsed, double? budget, int minSamples = 8)
+    {
+        var now = WorkSpan.FromHours(elapsed);
+        var (risk, expected, basis) = EstimateRisk(history.Select(x => WorkSpan.FromHours(x)).ToList(), now, budget is { } b ? WorkSpan.FromHours(b) : null, minSamples);
+        return (risk, expected is { } x ? (x.Working - now.Working).TotalHours : null, basis);
+    }
+
+    /// <summary>The middle of sorted spans; of an even count, the middle two's: halfway between their working times when they
+    /// differ (the clock runs in between), halfway between the times they stood still when not.</summary>
+    private static WorkSpan? Median(List<WorkSpan> sorted)
+    {
+        if (sorted.Count == 0) return null;
+        var hi = sorted[sorted.Count / 2];
+        if (sorted.Count % 2 == 1) return hi;
+        var lo = sorted[sorted.Count / 2 - 1];
+        static TimeSpan Mid(TimeSpan a, TimeSpan b) => a + TimeSpan.FromTicks((b.Ticks - a.Ticks) / 2);
+        return lo.Working == hi.Working ? new WorkSpan(lo.Working, Mid(lo.Still, hi.Still)) : new WorkSpan(Mid(lo.Working, hi.Working), TimeSpan.Zero);
     }
 
     /// <summary>The elapsed/budget rule: low until about 80% of the working budget is spent; a budget of no working time
@@ -263,8 +289,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     {
         var cal = await BusinessCalendar.Load(settings, db, now, ct);
         var since = now.AddDays(-365);
-        var cache = new Dictionary<(Guid, string?), List<double>>();
-        async Task<List<double>> History(Guid process, string? node)
+        var cache = new Dictionary<(Guid, string?), List<WorkSpan>>();
+        async Task<List<WorkSpan>> History(Guid process, string? node)
         {
             if (cache.TryGetValue((process, node), out var h)) return h;
             var rows = await db.Query<(DateTime CreatedAt, DateTime CompletedAt)>("""
@@ -273,15 +299,15 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
                   and completed_at > @since
                 order by completed_at desc limit 500
                 """, new { process, node, since }, ct);
-            h = rows.Select(r => cal.WorkingMinutes(r.CreatedAt, r.CompletedAt) / 60).ToList();
+            h = rows.Select(r => cal.Span(r.CreatedAt, r.CompletedAt)).ToList();
             cache[(process, node)] = h;
             return h;
         }
         var result = new List<TaskRisk>();
         foreach (var t in tasks)
         {
-            var elapsed = cal.WorkingMinutes(t.CreatedAt, now) / 60;
-            double? budget = t.DueAt is { } due ? cal.WorkingMinutes(t.CreatedAt, due) / 60 : null;
+            var elapsed = cal.Span(t.CreatedAt, now);
+            WorkSpan? budget = t.DueAt is { } due ? cal.Budget(t.CreatedAt, due) : null;
             // past its due time on the calendar: breached, though no working time may have passed since (due on Thursday)
             var pastDue = t.DueAt is { } d && now > d;
             var history = await History(t.ProcessId, t.NodeId);
@@ -291,13 +317,13 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
                 var all = await History(t.ProcessId, null);
                 if (all.Count >= 8) { history = all; basis = "process"; }
             }
-            var (risk, remaining, how) = pastDue ? (1, null, "overdue") : EstimateRisk(history, elapsed, budget);
+            var (risk, expected, how) = pastDue ? (1, null, "overdue") : EstimateRisk(history, elapsed, budget);
             if (how is not "history") basis = how;
             var level = Level(risk, how);
             var monitor = sc.IsSystem || (await sc.Rows(t.ProcessSecurable, Perm.MonitorInstances, ct)).Allowed;
-            result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed, 2),
-                budget is null ? null : Math.Round(budget.Value, 2), remaining is null ? null : Math.Round(remaining.Value, 2),
-                remaining is null ? null : cal.AddWorkingMinutes(now, remaining.Value * 60), t.DueAt, basis, monitor ? history.Count : null,
+            result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed.Hours, 2),
+                budget is null ? null : Math.Round(budget.Value.Hours, 2), expected is null ? null : Math.Round((expected.Value.Working - elapsed.Working).TotalHours, 2),
+                expected is null ? null : cal.At(now, elapsed, expected.Value), t.DueAt, basis, monitor ? history.Count : null,
                 t.ProcessName, t.Name, t.AssigneeId));
         }
         return result;

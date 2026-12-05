@@ -290,8 +290,8 @@ public class AnalyticsPureTests
         Assert.Equal("medium", AnalyticsService.Level(fresh, "history"));
         Assert.Equal(5, half!.Value, 6);
 
-        // opened at 14:00, it is 20:00 and the due time is 07:00 on Saturday: one and a half working hours spent of one and a
-        // half. Not breached: it may yet be done tonight, as the steps that took exactly that long were
+        // in office hours, where the clock never stands still, a task that has had all its working budget is due right now
+        // (ASpentBudgetIsReadByWhenInTheStretchPastStepsWereDone has the evening)
         double[] evening = [1.5, 1.5, 1.5, 1.5, 3, 3, 3, 3, 3, 3];
         var (spent, _, spentBasis) = AnalyticsService.EstimateRisk(evening, 1.5, 1.5);
         Assert.Equal("history", spentBasis);
@@ -306,5 +306,140 @@ public class AnalyticsPureTests
         var (rule, _, ruleBasis) = AnalyticsService.EstimateRisk([1, 2], 0, 0);
         Assert.Equal(("heuristic", "high"), (ruleBasis, AnalyticsService.Level(rule, ruleBasis)));
         Assert.Equal(AnalyticsService.Heuristic(1, 1), AnalyticsService.Heuristic(0, 0));
+    }
+
+    private static WorkSpan Span(int workingMinutes, int stillMinutes = 0) => new(TimeSpan.FromMinutes(workingMinutes), TimeSpan.FromMinutes(stillMinutes));
+
+    /// <summary>
+    /// The working clock of the default calendar (Saturday to Wednesday, 07:30–15:30): a span is the working time and how long
+    /// the clock has stood still since it last ran — since the end of office hours, or since the task was opened outside them;
+    /// at 07:30 sharp it has not run yet. The budget to a due time the clock runs at is any span of that working time; the
+    /// instant a span is reached runs the clock forward, then stands still as long as the span did, until office hours resume.
+    /// </summary>
+    [Fact]
+    public void BusinessCalendarSpansTellHowLongTheClockStoodStill()
+    {
+        var cal = BusinessCalendar.Default;
+        var opened = Jalali.ToUtc(1405, 9, 11, 14, 0); // Wednesday 14:00
+        Assert.Equal(Span(60), cal.Span(opened, Jalali.ToUtc(1405, 9, 11, 15, 0)));
+        Assert.Equal(Span(90), cal.Span(opened, Jalali.ToUtc(1405, 9, 11, 15, 30)));
+        Assert.Equal(Span(90, 270), cal.Span(opened, Jalali.ToUtc(1405, 9, 11, 20, 0)));
+        Assert.Equal(Span(90, 3810), cal.Span(opened, Jalali.ToUtc(1405, 9, 14, 7, 0))); // Saturday 07:00: 63½ hours since 15:30 on Wednesday
+        Assert.Equal(Span(90, 3840), cal.Span(opened, Jalali.ToUtc(1405, 9, 14, 7, 30)));
+        Assert.Equal(Span(120), cal.Span(opened, Jalali.ToUtc(1405, 9, 14, 8, 0)));
+        var thursday = Jalali.ToUtc(1405, 9, 12, 10, 50);
+        Assert.Equal(Span(0, 10), cal.Span(thursday, thursday.AddMinutes(10)));
+        Assert.Equal(default, cal.Span(thursday, thursday));
+        var holiday = new BusinessCalendar([0, 1, 2, 3, 4], new TimeSpan(7, 30, 0), new TimeSpan(15, 30, 0),
+            [DateOnly.FromDateTime(Jalali.ToTehran(Jalali.ToUtc(1405, 9, 14)).Date)]);
+        Assert.Equal(Span(90, 5250), holiday.Span(opened, Jalali.ToUtc(1405, 9, 15, 7, 0))); // Saturday a holiday: until Sunday 07:00
+
+        Assert.Equal(Span(90, 3810), cal.Budget(opened, Jalali.ToUtc(1405, 9, 14, 7, 0)));
+        Assert.Equal(new WorkSpan(TimeSpan.FromMinutes(90), TimeSpan.MaxValue), cal.Budget(opened, Jalali.ToUtc(1405, 9, 14, 7, 30)));
+        Assert.Equal(new WorkSpan(TimeSpan.FromMinutes(240), TimeSpan.MaxValue), cal.Budget(opened, Jalali.ToUtc(1405, 9, 14, 10, 0)));
+        Assert.Equal(Span(90), cal.Budget(opened, Jalali.ToUtc(1405, 9, 11, 15, 30)));
+
+        var evening = Jalali.ToUtc(1405, 9, 11, 20, 0);
+        var elapsed = cal.Span(opened, evening);
+        Assert.Equal(Jalali.ToUtc(1405, 9, 11, 21, 0), cal.At(evening, elapsed, Span(90, 330)));
+        Assert.Equal(Jalali.ToUtc(1405, 9, 14, 7, 30), cal.At(evening, elapsed, Span(90, 6000))); // stands still no longer than the clock does
+        Assert.Equal(Jalali.ToUtc(1405, 9, 14, 8, 0), cal.At(evening, elapsed, Span(120)));
+        Assert.Equal(evening, cal.At(evening, elapsed, Span(60)));
+        Assert.Equal(evening, cal.At(evening, elapsed, elapsed));
+        var afternoon = Jalali.ToUtc(1405, 9, 11, 15, 0);
+        Assert.Equal(Jalali.ToUtc(1405, 9, 11, 17, 30), cal.At(afternoon, cal.Span(opened, afternoon), Span(90, 120)));
+        Assert.Equal(Jalali.ToUtc(1405, 9, 11, 15, 10), cal.At(afternoon, cal.Span(opened, afternoon), Span(70, 120))); // the clock runs there
+        foreach (var t in new[] { evening, Jalali.ToUtc(1405, 9, 11, 23, 59), Jalali.ToUtc(1405, 9, 12, 10, 0), Jalali.ToUtc(1405, 9, 14, 7, 0),
+                     Jalali.ToUtc(1405, 9, 14, 7, 30), Jalali.ToUtc(1405, 9, 14, 7, 31), Jalali.ToUtc(1405, 9, 14, 15, 30), Jalali.ToUtc(1405, 9, 14, 16, 0) })
+            Assert.Equal(t, cal.At(evening, elapsed, cal.Span(opened, t)));
+    }
+
+    /// <summary>
+    /// The risk and the probable finish read a span the same way, whatever the time of the week: over random tasks (opened,
+    /// asked about and due on a ten-minute grid that hits the edges of office hours, the weekend and a holiday) and random
+    /// histories, a past step's span reaches an instant after the due time exactly when it is longer than the budget, and the
+    /// probable finish is after the due time only when at least half the steps the task is compared with are late, so never
+    /// at a low risk (round 6: a task due before office hours resume read "low risk" and "probable finish after the due time").
+    /// </summary>
+    [Fact]
+    public void TheProbableFinishIsAfterTheDueTimeOnlyWhenMostComparedStepsAreLate()
+    {
+        var cal = new BusinessCalendar([0, 1, 2, 3, 4], new TimeSpan(7, 30, 0), new TimeSpan(15, 30, 0),
+            [DateOnly.FromDateTime(Jalali.ToTehran(Jalali.ToUtc(1405, 9, 14)).Date)]);
+        var origin = Jalali.ToUtc(1405, 9, 1);
+        DateTime Slot(int n) => origin.AddMinutes(10 * n);
+        const int day = 6 * 24;
+        var rnd = new Random(1405);
+        int steps = 0, lateFinishes = 0, stillFinishes = 0;
+        for (var n = 0; n < 3000; n++)
+        {
+            var opened = rnd.Next(0, 14 * day);
+            var now = opened + rnd.Next(0, rnd.Next(2) == 0 ? day / 4 : 4 * day);
+            var due = now + 1 + rnd.Next(0, rnd.Next(2) == 0 ? day / 2 : 5 * day);
+            var elapsed = cal.Span(Slot(opened), Slot(now));
+            var budget = cal.Budget(Slot(opened), Slot(due));
+            var history = Enumerable.Range(0, rnd.Next(8, 25)).Select(_ =>
+            {
+                var c = rnd.Next(0, 21 * day);
+                return cal.Span(Slot(c), Slot(c + rnd.Next(0, rnd.Next(2) == 0 ? day / 3 : 3 * day)));
+            }).ToList();
+            var compared = history.Where(x => x.CompareTo(elapsed) >= 0).ToList();
+            foreach (var x in compared)
+            {
+                var reached = cal.At(Slot(now), elapsed, x);
+                Assert.True(reached >= Slot(now), $"{x} reached before now");
+                Assert.True(x.CompareTo(budget) > 0 == reached > Slot(due),
+                    $"opened {Jalali.Format(Slot(opened), true)}, now {Jalali.Format(Slot(now), true)}, due {Jalali.Format(Slot(due), true)}: {x} reaches {Jalali.Format(reached, true)}, budget {budget}");
+                steps++;
+            }
+            var (risk, expected, basis) = AnalyticsService.EstimateRisk(history, elapsed, budget);
+            if (expected is not { } e) continue;
+            var finish = cal.At(Slot(now), elapsed, e);
+            if (e.Working == elapsed.Working) stillFinishes++;
+            if (finish <= Slot(due)) continue;
+            lateFinishes++;
+            var late = compared.Count(x => x.CompareTo(budget) > 0);
+            Assert.True(late * 2 >= compared.Count, $"{late} of {compared.Count} late, yet the probable finish {Jalali.Format(finish, true)} is after the due time {Jalali.Format(Slot(due), true)}");
+            Assert.NotEqual("low", AnalyticsService.Level(risk, basis));
+        }
+        Assert.True(steps > 10_000 && lateFinishes > 100 && stillFinishes > 50, $"{steps} steps, {lateFinishes} late finishes, {stillFinishes} finishes while the clock stands still");
+    }
+
+    /// <summary>
+    /// A task due before office hours resume has its working budget spent; whether it will be late depends on when, in the
+    /// stretch the clock stands still in, the past steps of that working time were done. Opened at 14:00 on Wednesday, it is
+    /// 20:00 and it is due at 07:00 on Saturday: steps that took one and a half working hours done in office hours (at 09:00 on
+    /// a Saturday, say) are no comparison — this one would be done by now — and those that took longer are late, so the risk
+    /// is high; steps done at 21:00 after such working hours are not late, and it is probably done at 21:00 too.
+    /// </summary>
+    [Fact]
+    public void ASpentBudgetIsReadByWhenInTheStretchPastStepsWereDone()
+    {
+        var cal = BusinessCalendar.Default;
+        var opened = Jalali.ToUtc(1405, 9, 11, 14, 0);
+        var now = Jalali.ToUtc(1405, 9, 11, 20, 0);
+        var due = Jalali.ToUtc(1405, 9, 14, 7, 0);
+        var (elapsed, budget) = (cal.Span(opened, now), cal.Budget(opened, due));
+        Assert.Equal((Span(90, 270), Span(90, 3810)), (elapsed, budget));
+
+        WorkSpan[] inOfficeHours = [.. Enumerable.Repeat(Span(90), 4), .. Enumerable.Repeat(Span(180), 6)];
+        var (risk, expected, basis) = AnalyticsService.EstimateRisk(inOfficeHours, elapsed, budget);
+        Assert.Equal((6 + AnalyticsService.Heuristic(1.5, 1.5)) / 7, risk!.Value, 6);
+        Assert.Equal("high", AnalyticsService.Level(risk, basis));
+        Assert.True(cal.At(now, elapsed, expected!.Value) > due);
+
+        WorkSpan[] inTheEvening = [.. Enumerable.Repeat(Span(90, 330), 7), .. Enumerable.Repeat(Span(180), 3)];
+        (risk, expected, basis) = AnalyticsService.EstimateRisk(inTheEvening, elapsed, budget);
+        Assert.Equal((3 + AnalyticsService.Heuristic(1.5, 1.5)) / 11, risk!.Value, 6);
+        Assert.Equal("medium", AnalyticsService.Level(risk, basis));
+        Assert.Equal(Span(90, 330), expected);
+        Assert.Equal(Jalali.ToUtc(1405, 9, 11, 21, 0), cal.At(now, elapsed, expected!.Value));
+
+        // done at 21:00 after its working hours, but asked about at 22:00: those steps are no comparison any more
+        (risk, expected, basis) = AnalyticsService.EstimateRisk(inTheEvening, cal.Span(opened, Jalali.ToUtc(1405, 9, 11, 22, 0)), budget);
+        Assert.Equal(("high", Span(180)), (AnalyticsService.Level(risk, basis), expected!.Value));
+        // and due at 20:30 that evening, the steps done at 21:00 are late
+        (risk, _, _) = AnalyticsService.EstimateRisk(inTheEvening, elapsed, cal.Budget(opened, Jalali.ToUtc(1405, 9, 11, 20, 30)));
+        Assert.Equal((10 + AnalyticsService.Heuristic(1.5, 1.5)) / 11, risk!.Value, 6);
     }
 }
