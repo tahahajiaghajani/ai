@@ -87,8 +87,10 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   **Maker-checker:** the initiator (and anyone who did an earlier step marked exclusive) cannot complete an
   approval step when `SecuritySettings.MakerChecker` is on.
 - **Banking acts:** **initial («پاراف») and signature («امضا»)** of the task's holder, recorded in the task's
-  actions with the person, the time, the step and the SHA-256 seal of the case data they read (the saved form
-  data as they may read it, without their unsent draft, and the case's files); refused when the case changed
+  actions with the person, the time, the step and the seal of the case data they read (the saved form data as
+  they may read it, without their unsent draft, and the case's files): an HMAC-SHA-256 under a key derived from the
+  installation's master key, so the seal shown in the history and on the printout to people who read a value
+  masked gives nothing of it away (nobody can recompute it off the server); refused when the case changed
   after the page was read (`seal_changed`) or the same act over the same seal exists (`already_sealed`). A
   signature re-checks the person: the one-time code of their two-step sign-in, else their password (failures
   count toward the account's lockout). **Bulk** complete (one outcome the selected steps share), forward (one

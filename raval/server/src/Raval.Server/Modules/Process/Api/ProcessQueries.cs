@@ -630,8 +630,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, r.Mode, r.Schema, fieldStates = ProcessEngine.StatesJson(r.States), r.Data, r.RecordId,
                 readOnly = !holder || task.Status != "open", available = r.Schema is not null || Forms is null,
             };
-        // the seal of what the holder reads here (their unsent draft aside): initials and signatures are given over it
-        var attest = holder && task.Status == "open" && inst.Status == "active";
+        // the seal of what the holder reads here (their unsent draft aside): initials and signatures are given over it (keyed
+        // by the installation's master key: without one nothing is sealed)
+        var attest = holder && task.Status == "open" && inst.Status == "active" && engine.CanSeal;
         var seal = attest ? await engine.SealOf(who, task, inst, ct, reading is { OwnDraft: false } ? reading : null) : null;
         var signWith = attest ? await AuthModule.ReauthenticateWith(me, services, ct) : null;
         // the same previous step the engine would return to, offered only when returning there cannot strand the case

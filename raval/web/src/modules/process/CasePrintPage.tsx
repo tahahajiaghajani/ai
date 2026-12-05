@@ -100,7 +100,7 @@ export function CasePrintPage() {
         <h4>پاراف و امضا</h4>
         {f.signatures.length === 0 ? <div className="muted">پاراف یا امضایی ثبت نشده است.</div> : (
           <table className="raval-print-table raval-signatures">
-            <thead><tr><th>مرحله</th><th>نوع</th><th>نام</th><th>زمان</th><th>تأیید هویت</th><th>اثر داده (SHA-256)</th><th>یادداشت</th></tr></thead>
+            <thead><tr><th>مرحله</th><th>نوع</th><th>نام</th><th>زمان</th><th>تأیید هویت</th><th>اثر داده (HMAC-SHA-256)</th><th>یادداشت</th></tr></thead>
             <tbody>
               {f.signatures.map((s) => (
                 <tr key={s.id}>

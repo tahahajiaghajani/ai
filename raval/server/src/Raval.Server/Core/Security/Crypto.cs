@@ -48,6 +48,10 @@ public sealed class SecretProtector
 
     public string? ProtectOrNull(string? plain) => string.IsNullOrEmpty(plain) ? null : Protect(plain);
     public string? UnprotectOrNull(string? stored) => string.IsNullOrEmpty(stored) ? null : Unprotect(stored);
+
+    /// <summary>A 256-bit key of its own for one purpose (HKDF-SHA-256 of the master key, the purpose as its info): keyed
+    /// hashes made with it cannot be recomputed without the master key, and say nothing of the other keys.</summary>
+    public byte[] DeriveKey(string purpose) => HKDF.DeriveKey(HashAlgorithmName.SHA256, _key, 32, info: Encoding.UTF8.GetBytes(purpose));
 }
 
 /// <summary>

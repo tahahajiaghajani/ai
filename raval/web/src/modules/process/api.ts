@@ -157,7 +157,7 @@ export interface BulkResult {
   failed: number;
 }
 
-/** An initial («پاراف») or signature («امضا») over the SHA-256 seal of the case data the person read. */
+/** An initial («پاراف») or signature («امضا») over the seal of the case data the person read (HMAC-SHA-256 keyed by the server). */
 export interface CaseSignature {
   id: string;
   action: "paraf" | "sign";
@@ -288,7 +288,8 @@ export interface TaskDetail {
   canAct: boolean;
   /** The SLA-breach risk of the open task (null when it is not open or cannot be read). */
   risk?: TaskRiskTag | null;
-  /** SHA-256 of the case data the holder reads on this page (their unsent draft aside): initials and signatures carry it. */
+  /** The seal of the case data the holder reads on this page (their unsent draft aside; HMAC-SHA-256 keyed by the server,
+   *  so it gives nothing away to people who read a value masked): initials and signatures carry it. */
   seal?: string | null;
   /** How a signature is confirmed: the one-time code of the person's two-step sign-in, else their password. */
   signWith?: "password" | "code" | null;

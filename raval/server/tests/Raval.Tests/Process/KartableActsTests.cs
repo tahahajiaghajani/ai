@@ -151,6 +151,67 @@ public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
         Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync($"/api/instances/{r.InstanceId}/print")).StatusCode);
     }
 
+    /// <summary>
+    /// The seal goes to everyone who may read the case (the history, the printout), among them people who read masked a
+    /// value the signer read in full; they know everything else that was sealed. Keyed by the server, the seal cannot be
+    /// recomputed from the data — so it gives nothing of the hidden value away, even to someone who guesses it right.
+    /// </summary>
+    [DbFact]
+    public async Task ASealShownToOthersGivesNothingOfAValueMaskedFromThem()
+    {
+        var signer = await app.CreateUser(Uniq("sm_head"));
+        var monitor = await app.CreateUser(Uniq("sm_mon"));
+        var init = await app.CreateUser(Uniq("sm_init"));
+        var formKey = Uniq("smform");
+        app.Forms.AddForm(formKey, ("amount", "مبلغ", "number", false, false), ("nationalCode", "کد ملی", "text", false, true));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start("start", new { form = new { key = formKey } })}}
+            {{B.User("check", B.UserTask(signer, new { form = new { key = formKey } }), "تأیید رئیس شعبه")}}
+            {{B.End()}}{{B.Flows("start", "check", "end")}}
+            """));
+        await app.Grant(p.SecurableId, "user", monitor, Raval.Core.Access.BuiltinLevels.Monitor.Id);
+        var r = await app.Start(p, init, new { amount = 5_000_000, nationalCode = "0012345679" });
+        var t = await app.OneTask(r.InstanceId, "check");
+        var before = app.Forms.ViewsSensitive;
+        app.Forms.ViewsSensitive = who => who.IsSystem || who.User?.Id == signer; // the branch head may read the national code
+        try
+        {
+            var signerPage = await Detail(signer, t.Id);
+            var signed = (JsonObject)signerPage["form"]!["data"]!.DeepClone();
+            Assert.Equal("0012345679", signed["nationalCode"]!.GetValue<string>());
+            var seal = signerPage["seal"]!.GetValue<string>();
+            await app.Engine(e => e.Paraf(Ctx(signer), t.Id, new SealInput(seal, null), false, default));
+
+            // the monitor reads the national code masked, and the branch head's seal in the case history and on the printout
+            var page = await Detail(monitor, t.Id);
+            Assert.Equal("••••5679", page["form"]!["data"]!["nationalCode"]!.GetValue<string>());
+            Assert.Equal(seal, page["history"]!.AsArray().Single(x => x!["action"]?.GetValue<string>() == "paraf")!["data"]!["seal"]!.GetValue<string>());
+            var file = J(await Q(q => q.CaseFile(Ctx(monitor), r.InstanceId, null, app.Services.GetRequiredService<Raval.Core.Audit.AuditService>(), default)));
+            Assert.Equal(seal, file["signatures"]![0]!["seal"]!.GetValue<string>());
+
+            // rebuilt with every other input and even the right national code, an unkeyed hash is not the seal: nobody can
+            // test guesses of the hidden digits against it
+            foreach (var v in new[] { 1, 2 })
+            {
+                var doc = new JsonObject
+                {
+                    ["v"] = v, ["instance"] = r.InstanceId.ToString(), ["number"] = r.Number, ["task"] = t.Id.ToString(), ["node"] = "check",
+                    ["data"] = signed.DeepClone(), ["files"] = new JsonArray(),
+                };
+                var plain = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(ProcessEngine.Canonical(doc))));
+                Assert.NotEqual(seal, plain);
+                // … while the server's key binds it to exactly what the branch head read
+                if (v == 2)
+                {
+                    var key = app.Services.GetRequiredService<SecretProtector>().DeriveKey(ProcessEngine.SealKeyPurpose);
+                    Assert.Equal(seal, Convert.ToHexStringLower(System.Security.Cryptography.HMACSHA256.HashData(key,
+                        System.Text.Encoding.UTF8.GetBytes(ProcessEngine.Canonical(doc)))));
+                }
+            }
+        }
+        finally { app.Forms.ViewsSensitive = before; }
+    }
+
     [DbFact]
     public async Task BulkActionsRunTheSingleActionOnEachTaskWithAResultPerTask()
     {

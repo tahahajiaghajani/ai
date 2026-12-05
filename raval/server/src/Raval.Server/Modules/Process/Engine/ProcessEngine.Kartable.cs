@@ -9,6 +9,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Forms;
 using Raval.Core.Http;
+using Raval.Core.Security;
 
 namespace Raval.Modules.Bpm.Engine;
 
@@ -24,8 +25,8 @@ public sealed record SignInput(string? Seal, string? Note, string? Password, str
 public sealed record SealResult(string Seal, DateTime At);
 
 /// <summary>
-/// Kartable acts bound to the person: initials and signatures over a SHA-256 of the case data they read, and the recall of
-/// a forward its receiver has not opened yet.
+/// Kartable acts bound to the person: initials and signatures over a seal of the case data they read (keyed by the server,
+/// <see cref="ProcessEngine.SealOf"/>), and the recall of a forward its receiver has not opened yet.
 /// </summary>
 public sealed partial class ProcessEngine
 {
@@ -71,13 +72,29 @@ public sealed partial class ProcessEngine
 
     private static readonly JsonSerializerOptions CanonicalText = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
+    /// <summary>What the key of the seals is derived for (<see cref="SecretProtector.DeriveKey"/>).</summary>
+    public const string SealKeyPurpose = "raval/bpm/task-seal/v2";
+
+    /// <summary>Whether initials and signatures can be sealed: the seal's key comes from the installation's master key.</summary>
+    public bool CanSeal => services.GetService<SecretProtector>() is not null;
+
+    private byte[] SealKey() =>
+        (services.GetService<SecretProtector>()
+         ?? throw new ApiException(503, "no_master_key", "کلید اصلی رمزنگاری (security.masterKey) پیکربندی نشده است؛ پاراف و امضا ممکن نیست."))
+        .DeriveKey(SealKeyPurpose);
+
     /// <summary>
-    /// The seal of a task's page: SHA-256 (hex) of the case data <paramref name="who"/> reads there — the saved form data as
-    /// <see cref="ReadTask"/> gives it (masked values as they see them, never their own unsent draft) and the case's files
-    /// (name and content hash) — with the case, the task and its step, as canonical JSON (keys sorted, no spaces).
+    /// The seal of a task's page: HMAC-SHA-256 (hex), under a key derived from the installation's master key, of the case
+    /// data <paramref name="who"/> reads there — the saved form data as <see cref="ReadTask"/> gives it (masked values as they
+    /// see them, never their own unsent draft) and the case's files (name and content hash) — with the case, the task and
+    /// its step, as canonical JSON (keys sorted, no spaces). The case history and the printout show it to everyone who may
+    /// read the case, among them people who read masked or not at all a value the signer read in full: keyed, a seal cannot
+    /// be recomputed off the server, so nothing of that value can be guessed from it (a plain hash of the rest of what they
+    /// read and a few guessed digits would give it away).
     /// </summary>
     public async Task<string> SealOf(UserContext who, TaskRow task, InstanceRow inst, CancellationToken ct, TaskReading? reading = null)
     {
+        var key = SealKey();
         reading ??= await ReadTask(who, task, inst, withDraft: false, ct);
         var files = await db.Query<(Guid Id, string Name, string Sha256)>("""
             select a.id, a.name, b.sha256 from bpm.attachments a join core.blobs b on b.id = a.blob_id
@@ -85,7 +102,7 @@ public sealed partial class ProcessEngine
             """, new { id = inst.Id }, ct);
         var doc = new JsonObject
         {
-            ["v"] = 1,
+            ["v"] = 2,
             ["instance"] = inst.Id.ToString(),
             ["number"] = inst.Number,
             ["task"] = task.Id.ToString(),
@@ -93,7 +110,7 @@ public sealed partial class ProcessEngine
             ["data"] = reading?.Data.DeepClone(),
             ["files"] = new JsonArray(files.Select(f => (JsonNode?)new JsonObject { ["id"] = f.Id.ToString(), ["name"] = f.Name, ["sha256"] = f.Sha256 }).ToArray()),
         };
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Canonical(doc))));
+        return Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(Canonical(doc))));
     }
 
     /// <summary>JSON with object keys in ordinal order and no insignificant spaces (strings escaped minimally).</summary>
