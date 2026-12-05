@@ -19,7 +19,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     [DbFact]
     public async Task CatalogueIsTrimmedAndMasked()
     {
-        var analyst = await fx.App.Login("rpt_analyst");
+        var analyst = await fx.Client("rpt_analyst");
         var cat = await analyst.GetJson("/api/reports/catalog");
         var datasets = cat["datasets"]!.AsArray();
         var loan = datasets.First(d => d!["key"]!.ToString() == ReportSeed.Dataset)!;
@@ -30,7 +30,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.DoesNotContain(datasets, d => d!["key"]!.ToString() is "audit" or "aiUsage");
         Assert.NotEmpty(cat["examples"]!.AsArray());
 
-        var nobody = await fx.App.Login("rpt_nobody");
+        var nobody = await fx.Client("rpt_nobody");
         var none = (await nobody.GetJson("/api/reports/catalog"))["datasets"]!.AsArray();
         Assert.DoesNotContain(none, d => d!["key"]!.ToString() == ReportSeed.Dataset);
         var r = await nobody.PostAsJsonAsync("/api/reports/query", new { spec = new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } } } });
@@ -43,7 +43,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     [DbFact]
     public async Task QueryReturnsRowsChartAndNarrative()
     {
-        var c = await fx.App.Login("rpt_analyst");
+        var c = await fx.Client("rpt_analyst");
         var res = await c.PostJson("/api/reports/query", new
         {
             spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "sum", field = "amount" } } },
@@ -61,7 +61,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     [DbFact]
     public async Task NaturalLanguageWithRulesAndWithTheModel()
     {
-        var c = await fx.App.Login("rpt_analyst");
+        var c = await fx.Client("rpt_analyst");
         fx.App.Ai.Available = false;
         try
         {
@@ -180,7 +180,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     [DbFact]
     public async Task SavedReportsAreSecurablesUnderTheWorkspace()
     {
-        var analyst = await fx.App.Login("rpt_analyst");
+        var analyst = await fx.Client("rpt_analyst");
         var created = await analyst.PostJson("/api/reports", new
         {
             workspaceId = S.Workspace, title = "وام‌ها به تفکیک شعبه",
@@ -190,7 +190,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var id = created["id"]!.ToString();
 
         // the Tehran reader inherits «view reports» from the workspace and sees only their rows
-        var reader = await fx.App.Login("rpt_tehran");
+        var reader = await fx.Client("rpt_tehran");
         Assert.Contains((await reader.GetJson("/api/reports")).AsArray(), r => r!["id"]!.ToString() == id);
         var run = await reader.PostJson($"/api/reports/{id}/run", new { });
         Assert.Equal(["tehran"], run["result"]!["rows"]!.AsArray().Select(r => r!["d0"]!.ToString()));
@@ -206,7 +206,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var p = Periods.Resolve(new TimeRangeSpec { Preset = "last_n", Last = 60, Unit = "day" }, DateTime.UtcNow)!;
         Assert.Equal(S.Records.Count(x => x.LoanType == "home" && !x.Shared && x.CreatedAt >= p.From && x.CreatedAt < p.To), (int)N(filtered["result"]!["totals"]!["m0"]));
 
-        var nobody = await fx.App.Login("rpt_nobody");
+        var nobody = await fx.Client("rpt_nobody");
         Assert.Equal(HttpStatusCode.NotFound, (await nobody.GetAsync($"/api/reports/{id}")).StatusCode);
         Assert.DoesNotContain((await nobody.GetJson("/api/reports")).AsArray(), r => r!["id"]!.ToString() == id);
         Assert.Equal(HttpStatusCode.Forbidden, (await reader.PostAsJsonAsync("/api/reports", new { workspaceId = S.Workspace, title = "x", spec = new { dataset = "instances", measures = new[] { new { agg = "count" } } } })).StatusCode);
@@ -238,7 +238,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     [DbFact]
     public async Task DashboardsRunWidgetsWithGlobalFilters()
     {
-        var analyst = await fx.App.Login("rpt_analyst");
+        var analyst = await fx.Client("rpt_analyst");
         var r1 = (await analyst.PostJson("/api/reports", new
         {
             workspaceId = S.Workspace, title = "روند ثبت وام",
@@ -276,7 +276,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(2, wb.Worksheets.Count);
 
         // the Tehran reader cannot see process cases: that widget is empty for them, the dashboard still works
-        var reader = await fx.App.Login("rpt_tehran");
+        var reader = await fx.Client("rpt_tehran");
         var forReader = await reader.PostJson($"/api/dashboards/{d}/run", new { });
         Assert.True(forReader["widgets"]![1]!["ok"]!.GetValue<bool>());
         Assert.Equal(0, N(forReader["widgets"]![1]!["output"]!["result"]!["rows"]![0]!["m0"]));
@@ -434,7 +434,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     [DbFact]
     public async Task ScheduledReportsArriveAsNotificationsWithTheirFile()
     {
-        var analyst = await fx.App.Login("rpt_analyst");
+        var analyst = await fx.Client("rpt_analyst");
         var id = (await analyst.PostJson("/api/reports", new
         {
             workspaceId = S.Workspace, title = "گزارش روزانهٔ وام",
@@ -460,7 +460,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
             Assert.Equal(1, outcome.Result!["sent"]!.GetValue<int>());
             Assert.Equal(1, outcome.Result!["skipped"]!.GetValue<int>());
         }
-        var reader = await fx.App.Login("rpt_tehran");
+        var reader = await fx.Client("rpt_tehran");
         var notes = await reader.GetJson("/api/notifications");
         var note = notes["items"]!.AsArray().First(n => n!["kind"]!.ToString() == "report.scheduled")!;
         var blobId = note["data"]!["blobId"]!.ToString();
@@ -468,7 +468,7 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(HttpStatusCode.OK, file.StatusCode);
         using (var wb = new XLWorkbook(await file.Content.ReadAsStreamAsync()))
             Assert.Contains(wb.Worksheets.First().RowsUsed(), r => r.Cell(1).GetString() == "جمع کل" && r.Cell(2).GetString() == (S.Records.Count(x => x.Branch == "tehran" && !x.Shared)).ToString());
-        var nobody = await fx.App.Login("rpt_nobody");
+        var nobody = await fx.Client("rpt_nobody");
         Assert.Equal(HttpStatusCode.Forbidden, (await nobody.GetAsync($"/api/files/{blobId}")).StatusCode);
         Assert.DoesNotContain((await nobody.GetJson("/api/notifications"))["items"]!.AsArray(), n => n!["kind"]!.ToString() == "report.scheduled");
         var row = await fx.App.Database.Db.Row("select last_status, next_run_at from rpt.schedules where id = @sid::uuid", new { sid });

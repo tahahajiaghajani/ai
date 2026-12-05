@@ -241,7 +241,15 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         // subtree's units, deeper or shallower now, may become or stop being the unit a department's name picks
         var oldParents = unit.Path.Where(u => u != id).ToHashSet();
         var newParents = parent.Path.ToHashSet();
-        await access.DemandGrantable(who, await access.GlobalCarriedToSubUnits(oldParents.Union(newParents).Except(oldParents.Intersect(newParents)), ct), ct);
+        Guid[] changed = [.. oldParents.Union(newParents).Except(oldParents.Intersect(newParents))];
+        await access.DemandGrantable(who, await access.GlobalCarriedToSubUnits(changed, ct), ct);
+        // a business role the actor holds in the subtree gains or loses for them on any securable what is granted to it
+        // "with sub-units" in those parents (their own unit in it is measured with the placements below)
+        if (who.User is { IsSystemAdmin: false } me && await db.Scalar<bool>("""
+                select exists(select 1 from iam.user_roles ur join iam.org_units o on o.id = ur.org_unit_id
+                              where ur.user_id = @me and @id = any(o.path) and (ur.valid_to is null or ur.valid_to > now()))
+                """, new { me = me.Id, id }, ct))
+            await access.DemandGrantable(who, await access.CarriedToSubUnits(changed, everywhere: true, ct), self: true, ct);
         var names = await db.Query<(string Name, string? Code)>("select name, code from iam.org_units where @id = any(path) and deleted_at is null", new { id }, ct);
         await Placing(who, names.SelectMany(n => new[] { n.Name, n.Code }), async (c, tx) =>
         {

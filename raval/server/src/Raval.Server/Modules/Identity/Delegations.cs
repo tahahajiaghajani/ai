@@ -21,14 +21,19 @@ public sealed record DelegationInput(Guid? FromUserId, Guid ToUserId, DateTime? 
 /// users) manage anyone's, but like every other administrative change (<see cref="AdminGuard"/>) none that brings
 /// someone else's work to themselves: a delegation whose delegate is the acting administrator, or passes the work on
 /// to them, is made by the delegator — unless the administrator could already do all of that work. That holds
-/// whichever link of the chain comes last (<see cref="DemandNoChainToRecorder"/>). Overlapping delegations of the
-/// same scope are refused so the delegate is unambiguous.
+/// whichever link of the chain comes last (<see cref="ChainToRecorder"/>). Overlapping delegations of the
+/// same scope are refused so the delegate is unambiguous. The kartable's «جانشین من» records through here too.
 /// </summary>
 public sealed class DelegationService(Db db, AuditService audit, Notifier notifier, AccessService access, SettingsService settings)
 {
     public const int MaxDays = 366;
     /// <summary>Delegations the engine follows from the delegator (<c>Assignment.Delegate</c>): the delegate and two more.</summary>
     private const int Hops = 3;
+    /// <summary>The one lock every write of a delegation takes in its transaction before it reads others.</summary>
+    private const string LockSql = "select pg_advisory_xact_lock(hashtext('raval.delegations.chain'))";
+
+    /// <summary>Test hook: awaited by <see cref="Create"/> at the end of its transaction, before the commit.</summary>
+    internal static readonly AsyncLocal<Func<Task>?> BeforeCommit = new();
 
     public Task<List<JsonObject>> List(Guid? userId, bool activeOnly, CancellationToken ct) => db.Rows("""
         select d.id, d.from_user, f.display_name as from_name, f.username::text as from_username, d.to_user, t.display_name as to_name,
@@ -46,8 +51,31 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         limit 500
         """, new { userId, activeOnly }, ct);
 
-    private static HashSet<Guid>? ScopeProcesses(JsonNode? scope) =>
-        scope?["processes"] is JsonArray a ? a.Select(x => Guid.TryParse(x?.ToString(), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToHashSet() : null;
+    /// <summary>The processes a scope names, by id or by key: the engine follows both (the kartable recorded keys before,
+    /// the account page ids).</summary>
+    private static List<string>? ScopeEntries(JsonNode? scope) =>
+        scope?["processes"] is JsonArray a
+            ? a.Select(x => x is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : "").Where(s => s.Length > 0).Distinct().ToList()
+            : null;
+
+    /// <summary>Whether a scope entry names the process, as the engine matches them (<c>Assignment.Delegate</c>).</summary>
+    private static bool Names(string entry, (Guid Id, string Key, Guid SecurableId) process) =>
+        entry == process.Key || Guid.TryParse(entry, out var g) && g == process.Id;
+
+    /// <summary>
+    /// Of <paramref name="processes"/>, those the person recording the delegation may see or start — the processes the
+    /// pickers offer (the account page's, trimmed by BrowseStructure; the kartable's, by StartProcess). Any other process
+    /// counts as not found, so that naming a key does not tell whether a process the person may not see has it.
+    /// </summary>
+    private async Task<List<(Guid Id, string Key, Guid SecurableId)>> Visible(UserContext who, List<(Guid Id, string Key, Guid SecurableId)> processes,
+        CancellationToken ct)
+    {
+        var visible = new List<(Guid Id, string Key, Guid SecurableId)>();
+        foreach (var p in processes)
+            if ((await access.Effective(who, p.SecurableId, ct) & (Perm.BrowseStructure | Perm.StartProcess)) != Perm.None)
+                visible.Add(p);
+        return visible;
+    }
 
     /// <summary>
     /// Whether work delegated to <paramref name="to"/> from <paramref name="validFrom"/> to <paramref name="validTo"/>
@@ -100,33 +128,22 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         """;
 
     /// <summary>
-    /// Refuses the link <paramref name="linkId"/> (inserted in <paramref name="tx"/>, not yet committed) when it closes a
-    /// chain that brings the work of a delegation an administrator recorded on someone else's behalf to that
-    /// administrator (<see cref="ChainsToRecorderSql"/>): whoever adds the last link — the delegate naming the
-    /// administrator later, or another administrator — the delegator's work would reach the recorder as if they had
-    /// named themselves, which only the delegator decides; a recorder who could already do it all is exempt
-    /// (<see cref="CouldAlreadyDo"/>). Every writer of iam.delegations calls this in its transaction; the check runs under
-    /// one lock, so two halves of a chain written at once cannot pass each other. Refusals are audited.
+    /// A chain the link <paramref name="linkId"/> (inserted in <paramref name="tx"/>, not yet committed) closes that brings
+    /// the work of a delegation an administrator recorded on someone else's behalf to that administrator
+    /// (<see cref="ChainsToRecorderSql"/>), or null: whoever adds the last link — the delegate naming the administrator
+    /// later, or another administrator — the delegator's work would reach the recorder as if they had named themselves,
+    /// which only the delegator decides; a recorder who could already do it all is exempt (<see cref="CouldAlreadyDo"/>).
+    /// <see cref="Create"/>, the one writer of iam.delegations, refuses such a link; it checks under the delegations'
+    /// lock, so two halves of a chain written at once cannot pass each other.
     /// </summary>
-    public async Task DemandNoChainToRecorder(UserContext who, Npgsql.NpgsqlTransaction tx, Guid linkId, CancellationToken ct)
+    private async Task<(Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)?> ChainToRecorder(
+        Npgsql.NpgsqlTransaction tx, Guid linkId, CancellationToken ct)
     {
-        var c = tx.Connection!;
-        await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtext('raval.delegations.chain'))", null, ct));
-        var chains = await c.QueryAsync<(Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)>(
+        var chains = await tx.Connection!.QueryAsync<(Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)>(
             tx.Cmd(ChainsToRecorderSql, new { linkId, hops = Hops }, ct));
         foreach (var x in chains)
-        {
-            if (await CouldAlreadyDo(x.Recorder, ct)) continue;
-            var link = await c.QueryFirstAsync<(Guid From, Guid To)>(tx.Cmd("select from_user, to_user from iam.delegations where id = @linkId", new { linkId }, ct));
-            // the refusal rolls back the transaction it is found in: it is audited after the rollback
-            throw ApiException.Forbidden(
-                $"با این جانشینی کارها و تأییدهای «{x.DelegatorName}» به «{x.RecorderName}» می‌رسد که جانشینی «{x.DelegatorName}» را از طرف او ثبت کرده است؛ " +
-                $"سپردن کار کسی به ثبت‌کنندهٔ جانشینی‌اش تصمیم خود اوست. جانشین دیگری انتخاب کنید یا از «{x.DelegatorName}» بخواهید جانشینی‌اش را خودش ثبت کند.")
-                .Audited(who, "delegation.refused", "delegation", null, new
-                {
-                    from = link.From, to = link.To, reason = "chain_reaches_recorder", recorder = x.Recorder, delegator = x.Delegator,
-                });
-        }
+            if (!await CouldAlreadyDo(x.Recorder, ct)) return x;
+        return null;
     }
 
     public async Task<Guid> Create(UserContext who, DelegationInput input, bool admin, CancellationToken ct)
@@ -142,12 +159,12 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         else if (validTo <= DateTime.UtcNow) errors["validTo"] = ["تاریخ پایان گذشته است."];
         else if ((validTo.Value - validFrom).TotalDays > MaxDays) errors["validTo"] = ["جانشینی بیش از یک سال مجاز نیست."];
         var scope = input.Scope ?? new JsonObject { ["all"] = true };
-        var processes = ScopeProcesses(scope);
         var all = scope["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True;
-        if (!all && (processes is null || processes.Count == 0)) errors["scope"] = ["دامنهٔ جانشینی را مشخص کنید: همهٔ کارها یا چند فرایند."];
+        var named = all ? [] : ScopeEntries(scope) ?? [];
+        if (!all && named.Count == 0) errors["scope"] = ["دامنهٔ جانشینی را مشخص کنید: همهٔ کارها یا چند فرایند."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (all) scope = new JsonObject { ["all"] = true };
-        else scope = new JsonObject { ["processes"] = new JsonArray([.. processes!.Select(p => (JsonNode)p.ToString())]) };
+        else scope = new JsonObject { ["processes"] = new JsonArray([.. named.Select(p => (JsonNode)p)]) };
 
         // someone else's work is not routed to the administrator who records the delegation (directly or through the
         // delegate's own delegations): that is the delegator's decision, unless the administrator could already do it all
@@ -165,28 +182,52 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         }
 
         var id = Guid.CreateVersion7();
-        await db.Tx(async (c, tx) =>
+        (Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)? chain = null;
+        try
         {
+            await Write();
+        }
+        catch (ApiException) when (chain is { } x)
+        {
+            // recorded once the transaction rolled the link back (written in it, the record would go too)
+            await audit.Log(who, "delegation.refused", "delegation", null, new
+            {
+                from, to = input.ToUserId, reason = "chain_reaches_recorder", recorder = x.Recorder, delegator = x.Delegator,
+            }, ct: ct);
+            throw;
+        }
+        return id;
+
+        Task Write() => db.Tx(async (c, tx) =>
+        {
+            // before the delegations below are read: of two written at once, the second sees the first
+            await c.ExecuteAsync(tx.Cmd(LockSql, null, ct));
             var people = (await c.QueryAsync<(Guid Id, string Name, string Status)>(tx.Cmd(
                 "select id, display_name, status from iam.users where id = any(@ids) and deleted_at is null", new { ids = new[] { from, input.ToUserId } }, ct))).ToDictionary(x => x.Id);
             if (!people.ContainsKey(from)) throw ApiException.BadRequest("کاربر اصلی پیدا نشد.");
             if (!people.TryGetValue(input.ToUserId, out var to)) throw ApiException.BadRequest("جانشین پیدا نشد.");
             if (to.Status != "active") throw ApiException.BadRequest("حساب جانشین غیرفعال است.");
+            List<(Guid Id, string Key, Guid SecurableId)> processes = [];
             if (!all)
             {
-                var known = (await c.QueryAsync<Guid>(tx.Cmd("select id from bpm.processes where id = any(@ids) and deleted_at is null", new { ids = processes!.ToArray() }, ct))).Count();
-                if (known != processes!.Count) throw ApiException.BadRequest("بعضی از فرایندهای انتخاب‌شده پیدا نشدند.");
+                // a process the person may not see is not found, as one that does not exist (the same answer for both)
+                processes = await Visible(who, (await c.QueryAsync<(Guid Id, string Key, Guid SecurableId)>(tx.Cmd(
+                    "select id, key, securable_id from bpm.processes where deleted_at is null and (id = any(@ids) or key = any(@named))",
+                    new { ids = named.Select(n => Guid.TryParse(n, out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray(), named = named.ToArray() }, ct))).ToList(), ct);
+                if (named.Any(n => !processes.Any(p => Names(n, p)))) throw ApiException.BadRequest("بعضی از فرایندهای انتخاب‌شده پیدا نشدند.");
+                // kept by id: a key names whichever process holds it, also one created after this one is deleted
+                scope = new JsonObject { ["processes"] = new JsonArray([.. processes.Select(p => p.Id).Distinct().Select(pid => (JsonNode)pid.ToString())]) };
             }
-            // one delegate per scope and time: overlapping windows clash when either covers everything or they share a process
+            // one delegate per scope and time: overlapping windows clash when either covers everything or they share a
+            // process, named by id or by key (a scope without a process list counts as everything, as the kartable shows it)
             var overlapping = await c.QueryAsync<JsonNode>(tx.Cmd("""
                 select scope from iam.delegations
                 where from_user = @from and revoked_at is null and valid_from < @validTo and valid_to > @validFrom
                 """, new { from, validFrom, validTo }, ct));
             foreach (var other in overlapping)
             {
-                var otherAll = other["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True;
-                var otherProcesses = ScopeProcesses(other) ?? [];
-                if (all || otherAll || otherProcesses.Overlaps(processes!))
+                var otherAll = other["all"]?.GetValueKind() == System.Text.Json.JsonValueKind.True || other["processes"] is not JsonArray;
+                if (all || otherAll || (ScopeEntries(other) ?? []).Any(n => processes.Any(p => Names(n, p))))
                     throw ApiException.Conflict("در این بازه جانشینی دیگری با همین دامنه ثبت شده است؛ ابتدا آن را لغو کنید.", "overlap");
             }
             await c.ExecuteAsync(tx.Cmd("""
@@ -194,7 +235,10 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
                 values (@id, @from, @to, @scope, @validFrom, @validTo, @reason, @by)
                 """, new { id, from, to = input.ToUserId, scope = new Jsonb(scope), validFrom, validTo, reason = IdentityText.Trim(input.Reason), by = me.Id }, ct));
             // nor does a link added later pass someone's work on to the administrator who recorded their delegation
-            await DemandNoChainToRecorder(who, tx, id, ct);
+            if ((chain = await ChainToRecorder(tx, id, ct)) is { } closed)
+                throw ApiException.Forbidden(
+                    $"با این جانشینی کارها و تأییدهای «{closed.DelegatorName}» به «{closed.RecorderName}» می‌رسد که جانشینی «{closed.DelegatorName}» را از طرف او ثبت کرده است؛ " +
+                    $"سپردن کار کسی به ثبت‌کنندهٔ جانشینی‌اش تصمیم خود اوست. جانشین دیگری انتخاب کنید یا از «{closed.DelegatorName}» بخواهید جانشینی‌اش را خودش ثبت کند.");
             await audit.Log(who, "delegation.created", "delegation", id.ToString(), new
             {
                 from, to = input.ToUserId, scope, validFrom, validTo, input.Reason, onBehalf = from != me.Id, toActor,
@@ -206,8 +250,8 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
                 await notifier.Add(tx, Notice.Of(from, "delegation.created", "برای شما جانشین تعیین شد",
                     $"{who.DisplayName} از {Jalali.Format(validFrom, true, true)} تا {Jalali.Format(validTo!.Value, true, true)} «{to.Name}» را جانشین شما کرد.",
                     "/my-access?tab=delegations"), ct);
+            if (BeforeCommit.Value is { } hold) await hold();
         }, ct);
-        return id;
     }
 
     public async Task Revoke(UserContext who, Guid id, bool admin, CancellationToken ct)

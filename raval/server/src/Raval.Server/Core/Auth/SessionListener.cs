@@ -1,0 +1,87 @@
+using Dapper;
+using Npgsql;
+using Raval.Core.Data;
+
+namespace Raval.Core.Auth;
+
+/// <summary>
+/// Changes of sessions and accounts written outside this process (the command line's reset-admin, another server on
+/// the same database, a statement run by hand) reach the session cache: the database announces them on
+/// <see cref="Channel"/> at their commit (migration 0504) and the cache forgets what it holds of them. While nothing
+/// listens (start, a lost connection) announcements are lost, so each time it listens (again) the cache forgets
+/// everything. Changes this process makes itself are forgotten at once by the code that makes them; hearing them
+/// again costs a spare reload.
+/// </summary>
+public sealed class SessionListener(Db db, SessionStore sessions, ILogger<SessionListener> log) : BackgroundService
+{
+    public const string Channel = "raval_sessions";
+    /// <summary>The listener's connection, as pg_stat_activity names it.</summary>
+    public const string ApplicationName = "raval session listener";
+
+    private readonly TaskCompletionSource _listening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes once the listener listens for the first time.</summary>
+    internal Task Listening => _listening.Task;
+
+    /// <summary>Tests: each announcement, once the cache has forgotten what it names.</summary>
+    internal event Action<string>? Heard;
+
+    /// <summary>Tests: each time the listener listens (again), once the cache has forgotten everything.</summary>
+    internal event Action? Listened;
+
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                // a connection of its own, outside the pool, for the life of the process (as the job listener's)
+                await using var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(db.ConnectionString)
+                {
+                    Pooling = false, KeepAlive = 30, ApplicationName = ApplicationName,
+                }.ConnectionString);
+                await c.OpenAsync(stop);
+                c.Notification += (_, e) => Hear(e.Payload);
+                await c.ExecuteAsync($"listen {Channel}");
+                // what changed while nothing listened is unknown
+                sessions.ForgetAll();
+                _listening.TrySetResult();
+                Listened?.Invoke();
+                while (!stop.IsCancellationRequested) await c.WaitAsync(TimeSpan.FromSeconds(30), stop);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception e)
+            {
+                log.LogWarning(e, "session listener reconnecting");
+                await Task.Delay(TimeSpan.FromSeconds(5), stop).ContinueWith(_ => { });
+            }
+        }
+    }
+
+    private void Hear(string payload)
+    {
+        if (payload.StartsWith("s:", StringComparison.Ordinal)) sessions.ForgetSession(payload[2..]);
+        else if (payload.StartsWith("u:", StringComparison.Ordinal) && Guid.TryParse(payload.AsSpan(2), out var userId)) sessions.Forget(userId);
+        Heard?.Invoke(payload);
+    }
+
+    /// <summary>Tests: completes once everything announced before the call has been heard (a channel delivers in the
+    /// order of the commits, so a marker announced now comes after all of it).</summary>
+    internal async Task Settled(CancellationToken ct = default)
+    {
+        await Listening.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        var marker = "m:" + Guid.NewGuid().ToString("N");
+        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnHeard(string p)
+        {
+            if (p == marker) heard.TrySetResult();
+        }
+        Heard += OnHeard;
+        try
+        {
+            await db.Exec("select pg_notify(@channel, @marker)", new { channel = Channel, marker }, ct);
+            await heard.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        }
+        finally { Heard -= OnHeard; }
+    }
+}

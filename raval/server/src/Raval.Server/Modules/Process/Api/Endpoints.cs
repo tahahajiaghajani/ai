@@ -23,7 +23,7 @@ public sealed record VariablesRequest(JsonObject? Set, string[]? Remove);
 public sealed record CommentRequest(string Body, Guid? TaskId);
 public sealed record AttachRequest(Guid[] BlobIds, Guid? TaskId);
 public sealed record DraftRequest(Guid ProcessId, string? Title, JsonObject? Data);
-public sealed record DelegationRequest(Guid ToUserId, DateTime ValidFrom, DateTime ValidTo, string? Reason, string[]? Processes);
+public sealed record DelegationRequest(Guid ToUserId, DateTime? ValidFrom, DateTime? ValidTo, string? Reason, string[]? Processes);
 public sealed record DecisionTestRequest(JsonNode? Definition, JsonObject? Inputs);
 
 /// <summary>/api/processes — definitions, drafts, lint, publish, versions, start, simple and AI designers, messages and signals.</summary>
@@ -415,35 +415,21 @@ public static class KartableEndpoints
                 order by d.valid_from desc
                 """, new { me }, ct));
         });
-        g.MapPost("/delegations", async (DelegationRequest input, UserContext who, Db db, AuditService audit, Raval.Modules.Identity.DelegationService delegations,
-            CancellationToken ct) =>
+        // recorded and revoked like the account page's (DelegationService): one delegate per scope and time, at most a
+        // year, processes that exist (named here by key), nothing passed on to whoever recorded a delegation on someone's
+        // behalf, the delegate notified
+        g.MapPost("/delegations", async (DelegationRequest input, UserContext who, Raval.Modules.Identity.DelegationService delegations, CancellationToken ct) =>
         {
-            var me = who.Require().Id;
-            if (input.ToUserId == me) throw ApiException.BadRequest("جانشین نمی‌تواند خودتان باشید.");
-            if (input.ValidTo <= input.ValidFrom) throw ApiException.Validation(new Dictionary<string, string[]> { ["validTo"] = ["پایان بازه باید پس از آغاز آن باشد."] });
-            if (!await db.Scalar<bool>("select exists(select 1 from iam.users where id = @u and status = 'active' and deleted_at is null)", new { u = input.ToUserId }, ct))
-                throw ApiException.BadRequest("جانشین انتخاب‌شده فعال نیست.");
             var scope = input.Processes is { Length: > 0 } procs
                 ? new JsonObject { ["processes"] = new JsonArray(procs.Select(x => (JsonNode?)x).ToArray()) }
                 : new JsonObject { ["all"] = true };
-            var id = Guid.CreateVersion7();
-            await db.Tx(async (c, tx) =>
-            {
-                await c.ExecuteAsync(tx.Cmd("""
-                    insert into iam.delegations (id, from_user, to_user, scope, valid_from, valid_to, reason, created_by) values (@id, @me, @to, @scope, @from, @until, @reason, @me)
-                    """, new { id, me, to = input.ToUserId, scope = new Jsonb(scope), from = input.ValidFrom.ToUniversalTime(), until = input.ValidTo.ToUniversalTime(), reason = input.Reason }, ct));
-                // not a link that passes work an administrator delegated on someone's behalf on to that administrator
-                await delegations.DemandNoChainToRecorder(who, tx, id, ct);
-                await audit.Write(who, "delegation.created", "delegation", id.ToString(), new { to = input.ToUserId, input.ValidFrom, input.ValidTo, input.Processes }, null, tx, ct);
-            }, ct);
+            var id = await delegations.Create(who, new Raval.Modules.Identity.DelegationInput(null, input.ToUserId, input.ValidFrom, input.ValidTo, scope, input.Reason),
+                admin: false, ct);
             return Results.Ok(new { id });
         });
-        g.MapDelete("/delegations/{id:guid}", async (Guid id, UserContext who, Db db, AuditService audit, CancellationToken ct) =>
+        g.MapDelete("/delegations/{id:guid}", async (Guid id, UserContext who, Raval.Modules.Identity.DelegationService delegations, CancellationToken ct) =>
         {
-            var me = who.Require().Id;
-            var n = await db.Exec("update iam.delegations set revoked_at = now() where id = @id and from_user = @me and revoked_at is null", new { id, me }, ct);
-            if (n == 0) throw ApiException.NotFound("جانشینی پیدا نشد.");
-            await audit.Write(who, "delegation.revoked", "delegation", id.ToString(), new { id }, ct: ct);
+            await delegations.Revoke(who, id, admin: false, ct);
             return Results.Ok(new { ok = true });
         });
     }

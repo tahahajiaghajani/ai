@@ -109,14 +109,15 @@ public static class AdminGuard
         }
     }
 
-    /// <summary>Whether the acting person is (today) in the group — directly, nested or by a dynamic rule — or holds the business role.</summary>
+    /// <summary>Whether the acting person is (today) in the group — directly, nested or by a dynamic rule, also one that
+    /// takes them in at another moment (office hours, from a date) — or holds the business role.</summary>
     public static async Task<bool> ActorIn(this AccessService access, UserContext who, string principalType, Guid principalId, CancellationToken ct)
     {
         if (who.User is not { } me) return false;
         var p = await access.Principals(me.Id, ct);
         return principalType switch
         {
-            "group" => p.Groups.Contains(principalId),
+            "group" => p.Groups.Contains(principalId) || (await access.GroupsByRuleAtOtherMoments(p, ct)).Contains(principalId),
             "role" => p.Roles.Any(r => r.RoleId == principalId),
             "org_unit" => p.OrgUnitPath.Contains(principalId),
             _ => false,

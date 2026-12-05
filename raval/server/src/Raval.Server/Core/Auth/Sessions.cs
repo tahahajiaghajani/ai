@@ -16,11 +16,64 @@ namespace Raval.Core.Auth;
 /// <summary>
 /// Server-side sessions: the cookie holds a random token, the database its SHA-256 (iam.sessions), so sessions
 /// can be listed and revoked. Idle and absolute timeouts come from the security settings. Validations are cached
-/// for 20 seconds; last_seen_at is written at most once a minute.
+/// for 20 seconds; last_seen_at is written at most once a minute. A revocation or a change of what a session carries
+/// wins over a validation that read the session before it, however late that validation would keep what it read.
+/// Changes written outside this process reach the cache through <see cref="SessionListener"/>.
 /// </summary>
 public sealed class SessionStore(Db db, SettingsService settings)
 {
-    private readonly ConcurrentDictionary<string, (SessionUser User, DateTime CachedAt, DateTime LastSeenWrite)> _cache = new();
+    private static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(20);
+    private sealed record Entry(SessionUser User, DateTime CachedAt, DateTime LastSeenWrite, long SessionGen, long UserGen, long Epoch);
+    private readonly ConcurrentDictionary<string, Entry> _cache = new();
+
+    // Changes count up in striped generations (by hash: bounded memory, and a count never goes back, so a captured value
+    // cannot come round again; sharing a stripe only costs a spare reload): a session's (Revoke, MarkMfaPassed) and a
+    // person's (RevokeAll, Forget: every session of theirs). A cached validation carries the counts of its session and
+    // person and is served only while both are unchanged. The session's count is read before the database read; the
+    // person is known only after it, so _userChanges, which every change of a person bumps before their stripe, keeps a
+    // validation from storing what such a change overtook: either it reads the person's count after the bump (and then
+    // sees _userChanges moved) or before it (and then carries a count that no longer matches). A change bumps before and
+    // after its write, and again once the transaction it runs in commits (until then others still read the old row).
+    private readonly long[] _sessionGens = new long[4096];
+    private readonly long[] _userGens = new long[4096];
+    private long _userChanges;
+    // every change at once (ForgetAll): read before the database read, like a session's count
+    private long _epoch;
+
+    /// <summary>Tests: awaited by a validation of this flow once it has read the session, before it decides what to keep
+    /// (a barrier for races with revocations).</summary>
+    internal static readonly AsyncLocal<Func<Task>?> AfterRead = new();
+
+    private static int Stripe(string sessionId, long[] gens) => (int)((uint)sessionId.GetHashCode() % (uint)gens.Length);
+    private static int Stripe(Guid userId, long[] gens) => (int)((uint)userId.GetHashCode() % (uint)gens.Length);
+
+    private void BumpSession(string sessionId)
+    {
+        Interlocked.Increment(ref _sessionGens[Stripe(sessionId, _sessionGens)]);
+        _cache.TryRemove(sessionId, out _);
+    }
+
+    private void BumpUser(Guid userId)
+    {
+        Interlocked.Increment(ref _userChanges);
+        Interlocked.Increment(ref _userGens[Stripe(userId, _userGens)]);
+        foreach (var k in _cache.Where(x => x.Value.User.Id == userId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
+    }
+
+    /// <summary>What was read of the session before now is not served, nor what was read before the commit of the
+    /// transaction this runs in (outside one, that is now).</summary>
+    private void SessionChanged(string sessionId)
+    {
+        BumpSession(sessionId);
+        db.AfterCommit(() => BumpSession(sessionId));
+    }
+
+    /// <summary>As <see cref="SessionChanged"/>, for every session of the person.</summary>
+    private void UserChanged(Guid userId)
+    {
+        BumpUser(userId);
+        db.AfterCommit(() => BumpUser(userId));
+    }
 
     public async Task<string> Create(Guid userId, bool mfaPassed, string? ip, string? userAgent, CancellationToken ct = default)
     {
@@ -29,17 +82,26 @@ public sealed class SessionStore(Db db, SettingsService settings)
         var id = Tokens.Sha256(token);
         await db.Tx(async (c, tx) =>
         {
+            // the account's row first, and only while it is in service: a disable or delete that commits before this is
+            // seen (the update waits for the row and checks it again), one after it waits for this sign-in and then ends
+            // its session too (iam.users_end_sessions, which takes the account's row before its sessions, as here)
+            if (await c.ExecuteAsync(tx.Cmd("""
+                    update iam.users set last_login_at = now(), failed_logins = 0, locked_until = null
+                    where id = @userId and status = 'active' and deleted_at is null
+                    """, new { userId }, ct)) == 0)
+                throw ApiException.Unauthorized("حساب کاربری فعال نیست.");
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.sessions (id, user_id, expires_at, ip, user_agent, mfa_passed)
                 values (@id, @userId, now() + make_interval(hours => @hours), @ip, @ua, @mfaPassed)
                 """, new { id, userId, hours = s.SessionMaxHours, ip, ua = userAgent is { Length: > 300 } u ? u[..300] : userAgent, mfaPassed }, ct));
-            // keep at most N sessions per person: the oldest go first
-            await c.ExecuteAsync(tx.Cmd("""
+            // keep at most N sessions per person: the oldest go first, cached or not
+            var ended = await c.QueryAsync<string>(tx.Cmd("""
                 update iam.sessions set revoked_at = now()
                 where id in (select id from iam.sessions where user_id = @userId and revoked_at is null
                              order by last_seen_at desc offset @max)
+                returning id
                 """, new { userId, max = Math.Max(1, s.MaxSessionsPerUser) }, ct));
-            await c.ExecuteAsync(tx.Cmd("update iam.users set last_login_at = now(), failed_logins = 0, locked_until = null where id = @userId", new { userId }, ct));
+            foreach (var e in ended) SessionChanged(e);
         }, ct);
         return token;
     }
@@ -48,7 +110,14 @@ public sealed class SessionStore(Db db, SettingsService settings)
     {
         var id = Tokens.Sha256(token);
         var now = DateTime.UtcNow;
-        if (_cache.TryGetValue(id, out var hit) && now - hit.CachedAt < TimeSpan.FromSeconds(20)) return hit.User;
+        var sessionStripe = Stripe(id, _sessionGens);
+        var epoch = Interlocked.Read(ref _epoch);
+        var sessionGen = Interlocked.Read(ref _sessionGens[sessionStripe]);
+        var hit = _cache.TryGetValue(id, out var cached) ? cached : null;
+        if (hit is not null && hit.Epoch == epoch && hit.SessionGen == sessionGen && hit.UserGen == Interlocked.Read(ref _userGens[Stripe(hit.User.Id, _userGens)])
+            && now - hit.CachedAt < CacheFor)
+            return hit.User;
+        var userChanges = Interlocked.Read(ref _userChanges);
         var s = await settings.Get<SecuritySettings>(ct);
         var row = await db.One<SessionRow>("""
             select s.id, s.user_id, s.expires_at, s.last_seen_at, s.mfa_passed, s.revoked_at,
@@ -56,6 +125,7 @@ public sealed class SessionStore(Db db, SettingsService settings)
             from iam.sessions s join iam.users u on u.id = s.user_id
             where s.id = @id
             """, new { id }, ct);
+        if (AfterRead.Value is { } hold) await hold();
         if (row is null || row.RevokedAt is not null || row.ExpiresAt <= now || row.Status != "active" || row.DeletedAt is not null
             || row.LastSeenAt.AddMinutes(s.SessionIdleMinutes) <= now)
         {
@@ -63,38 +133,58 @@ public sealed class SessionStore(Db db, SettingsService settings)
             return null;
         }
         var user = new SessionUser(row.UserId, row.Username, row.DisplayName, row.OrgUnitId, row.IsSystemAdmin, row.MfaPassed, row.MustChangePassword, id);
-        var lastWrite = hit.LastSeenWrite;
+        var lastWrite = hit?.LastSeenWrite ?? default;
         if (now - lastWrite > TimeSpan.FromMinutes(1))
         {
             await db.Exec("update iam.sessions set last_seen_at = now() where id = @id", new { id }, ct);
             lastWrite = now;
         }
-        _cache[id] = (user, now, lastWrite);
+        // kept only when no change of the session or of its person came after the read (the age counts from the read);
+        // the person's count is read before that check (see _userChanges)
+        var userGen = Interlocked.Read(ref _userGens[Stripe(user.Id, _userGens)]);
+        if (Interlocked.Read(ref _userChanges) == userChanges && Interlocked.Read(ref _sessionGens[sessionStripe]) == sessionGen
+            && Interlocked.Read(ref _epoch) == epoch)
+            _cache[id] = new Entry(user, now, lastWrite, sessionGen, userGen, epoch);
         return user;
     }
 
     public async Task Revoke(string sessionId, CancellationToken ct = default)
     {
-        _cache.TryRemove(sessionId, out _);
+        SessionChanged(sessionId);
         await db.Exec("update iam.sessions set revoked_at = now() where id = @sessionId and revoked_at is null", new { sessionId }, ct);
+        SessionChanged(sessionId);
     }
 
     public async Task RevokeAll(Guid userId, string? exceptSessionId = null, CancellationToken ct = default)
     {
-        foreach (var k in _cache.Where(x => x.Value.User.Id == userId && x.Key != exceptSessionId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
+        UserChanged(userId);
         await db.Exec("update iam.sessions set revoked_at = now() where user_id = @userId and revoked_at is null and id is distinct from @exceptSessionId",
             new { userId, exceptSessionId }, ct);
+        UserChanged(userId);
     }
 
     public async Task MarkMfaPassed(string sessionId, CancellationToken ct = default)
     {
-        _cache.TryRemove(sessionId, out _);
+        SessionChanged(sessionId);
         await db.Exec("update iam.sessions set mfa_passed = true where id = @sessionId", new { sessionId }, ct);
+        SessionChanged(sessionId);
     }
 
-    public void Forget(Guid userId)
+    /// <summary>The person's account changed (administrator flag, name, status): their sessions' cached validations are
+    /// not served again, nor what a validation read before the change and keeps later. Call it once the change is
+    /// written (inside its transaction it counts again at the commit).</summary>
+    public void Forget(Guid userId) => UserChanged(userId);
+
+    /// <summary>The session changed (revoked, two-step sign-in passed) outside this store: as <see cref="Revoke"/> does
+    /// for its own change.</summary>
+    public void ForgetSession(string sessionId) => SessionChanged(sessionId);
+
+    /// <summary>Nothing cached before now is served, nor what a validation read before now and keeps later: for changes
+    /// that may have been missed (the session listener, once it listens again).</summary>
+    public void ForgetAll()
     {
-        foreach (var k in _cache.Where(x => x.Value.User.Id == userId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
+        Interlocked.Increment(ref _epoch);
+        _cache.Clear();
     }
 
     /// <summary>API tokens: "Authorization: Bearer rv_…" for integrations (scoped to the owner's permissions).</summary>

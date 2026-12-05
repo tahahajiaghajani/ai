@@ -42,7 +42,7 @@ public sealed record ImportCommitInput(List<ImportRowInput>? Rows, string? Mode,
 /// the action it will take), then the rows the administrator accepts are applied in one transaction. Export writes
 /// the same columns, so export → edit → import round-trips. Headers may be Persian or English.
 /// </summary>
-public sealed class UserImportService(Db db, AccessService access, AuditService audit, SettingsService settings, SodService sod)
+public sealed class UserImportService(Db db, AccessService access, AuditService audit, SettingsService settings, SodService sod, SessionStore sessions)
 {
     public const int MaxRows = 20_000;
     /// <summary>Columns an import file may have (a dozen known ones plus attributes).</summary>
@@ -657,6 +657,8 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                         EmployeeNo = d.EmployeeNo is null ? null : p.EmployeeNo, Title = d.Title is null ? null : p.Title, unit, status,
                         attrs = new Jsonb(newAttrs),
                     }, ct));
+                    // what a session carries (an account disabled here also loses its sessions: iam.users_end_sessions)
+                    if (changed.Contains("status") || changed.Contains("displayName") || changed.Contains("orgUnitId")) sessions.Forget(id);
                     await audit.Log(who, "user.updated", "user", id.ToString(), new
                     {
                         via = "import", row = r.Row, changed,

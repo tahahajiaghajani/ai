@@ -61,19 +61,6 @@ public class ApiException : Exception
     public static ApiException TooMany(string message, int retryAfterSeconds) =>
         new(429, "too_many", message) { Extra = new { retryAfter = retryAfterSeconds } };
     public static ApiException Unavailable(string message, string code = "unavailable") => new(503, code, message);
-
-    /// <summary>The audit row of this refusal, written by the error handler after the request's transactions ended.</summary>
-    public Raval.Core.Audit.AuditedRefusal? Audit { get; private set; }
-
-    /// <summary>Records this refusal in the audit log once the request's transactions have rolled back: a refusal found
-    /// inside a transaction cannot write its audit row there, the rollback would take it along
-    /// (<see cref="Raval.Core.Audit.AuditedRefusal"/>).</summary>
-    public ApiException Audited(Raval.Core.Auth.UserContext who, string action, string? objectType = null, string? objectId = null,
-        object? details = null, Guid? workspaceId = null)
-    {
-        Audit = new Raval.Core.Audit.AuditedRefusal(who, action, objectType, objectId, details, workspaceId);
-        return this;
-    }
 }
 
 /// <summary>
@@ -123,20 +110,6 @@ public static class ErrorHandling
                 else if (ex is PostgresException pg)
                     ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
                         .LogWarning("database refused [{TraceId}] {Method} {Path}: {SqlState} {Message}", ctx.TraceIdentifier, ctx.Request.Method, ctx.Request.Path, pg.SqlState, pg.MessageText);
-                // a refusal found inside a transaction is audited now: the request's transactions have rolled back
-                if (ex is ApiException { Audit: { } refusal })
-                {
-                    try
-                    {
-                        await ctx.RequestServices.GetRequiredService<Raval.Core.Audit.AuditService>().Write(refusal.Who, refusal.Action,
-                            refusal.ObjectType, refusal.ObjectId, refusal.Details, refusal.WorkspaceId, ct: CancellationToken.None);
-                    }
-                    catch (Exception e)
-                    {
-                        ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Raval.Errors")
-                            .LogError(e, "the audit row of a refusal was not written [{TraceId}] {Action}", ctx.TraceIdentifier, refusal.Action);
-                    }
-                }
                 // Clear() drops what the failing endpoint set for its own answer (a file name, a frame policy for a
                 // preview) and every other header with it: the security headers go back on, as the defaults, and the
                 // HSTS policy the request already had stays
