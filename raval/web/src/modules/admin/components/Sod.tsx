@@ -196,7 +196,7 @@ function RuleForm({ rule, onClose, onSaved }: { rule: Partial<SodRule> | null; o
         </Form.Item>
         {kind === "levels" ? (
           <>
-            <Form.Item name="securableId" label="مورد" rules={required("موردی را که دو سطح روی آن جدا می‌شوند انتخاب کنید.")}>
+            <Form.Item name="securableId" label="مورد" extra="روی خود مورد و هر چه زیر آن است." rules={required("موردی را که دو سطح روی آن جدا می‌شوند انتخاب کنید.")}>
               <SecurablePicker label={rule?.securableId ? where(rule) : undefined} />
             </Form.Item>
             <Space wrap>

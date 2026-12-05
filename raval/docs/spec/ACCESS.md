@@ -85,18 +85,21 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   `identity.housekeeping` marks it `expired`, tells the requester and audits `access_request.expired`.
 - **Separation of duties** (`SodService`, `/api/admin/sod`, page «دسترسی‌ها ← تفکیک وظایف»): a static rule keeps two
   sides apart for one person — two roles or groups (a role held at any unit; a group with its nested and dynamic
-  memberships), or two permission levels held on one securable (migration 0508: `sod_rules.securable_id`). A level is
-  held where the person's grants on that securable's ACL (allows minus denies that always apply and always reach them —
-  not through a membership or a role holding that ends, nor a dynamic rule that may let them go at some moment —, at the
-  moment) give every right in it, so a level that includes another holds both (full control holds every level rule's two sides;
-  the form warns about such a pair); a system administrator's bypass of the ACL is not a grant. A rule `block`s (409
+  memberships), or two permission levels held on one securable and what is under it (migration 0508:
+  `sod_rules.securable_id`). A level is held where the grants of one ACL read on that securable or under it — its own,
+  or that of an item, list or folder under it with permissions of its own: a rule on the payments list holds on each
+  payment shared on its own too — give the person every right in it (allows minus denies that always apply and always
+  reach them — not through a membership or a role holding that ends, nor a dynamic rule that may let them go at some
+  moment —, at the moment; global rights only on the system root's ACL), so a level that includes another holds both
+  (full control holds every level rule's two sides; the form warns about such a pair); a system administrator's bypass
+  of the ACL is not a grant. A rule `block`s (409
   `sod_conflict` naming the person, audited `sod.blocked` after the rollback) or `warn`s (`sod.warning`). Every change
   that can give someone a side compares what the people it concerns hold before and after it, inside its transaction
   (`SodService.Guard` + `SodCheck.Before`/`Include`, serialised per person with advisory locks): group members added
   or renewed, a group nested in another, a dynamic group's rule, a profile change (unit, title, manager, attributes)
   and a new or imported user (dynamic groups, unit and role grants), a unit moved in the org chart, a role held or
-  renewed, a grant, a revoke (taking back a deny) or restored inheritance on an ACL a level rule reads
-  (`IAclChangeGuard`, run by `Securables`), and what takes something away, since a deny it carried may have withheld a
+  renewed, a grant, a revoke (taking back a deny), broken or restored inheritance on an ACL read on a level rule's
+  securable or under it (`IAclChangeGuard`, run by `Securables`), and what takes something away, since a deny it carried may have withheld a
   level and a dynamic group may read it: a membership or a role holding removed or ended (also by a group's owner), a
   group taken out of another, a group or a role deleted, an access review's removals (completing it by hand is
   refused; a review that applies itself leaves the lines behind the conflict unapplied, noted, and applies the rest).

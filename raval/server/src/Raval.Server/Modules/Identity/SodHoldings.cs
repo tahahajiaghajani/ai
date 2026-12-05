@@ -48,9 +48,11 @@ public sealed record SodWithout(string Type, Guid Id, Guid? UnitId)
 /// rule takes the person in at some moment (<see cref="RuleChange.MayHold"/> over <see cref="PrincipalSet.RuleContext"/>),
 /// with the groups it is nested in;</item>
 /// <item>a permission level on a securable: every right of the level (its object rights, its global ones on the system
-/// root only) given on the securable's ACL to the person — through a grant to them, a group, a unit, a business role in
-/// the grant's scope or everyone (<see cref="AccessService.PrincipalMatches"/>) — whether or not its condition or start
-/// date holds now, less what a deny takes away for good: no condition, started, no end, and reaching the person for good
+/// root only) given to the person by one ACL read on the securable or under it — its own ACL, or that of an item, list
+/// or folder under it with permissions of its own (a rule on the payments list holds on each of its payments too) —
+/// through a grant to them, a group, a unit, a business role in the grant's scope or everyone
+/// (<see cref="AccessService.PrincipalMatches"/>), whether or not its condition or start date holds now, less what a
+/// deny takes away for good: no condition, started, no end, and reaching the person for good
 /// (them, everyone, their unit, or a group or business role they hold without an end — not through a membership or a
 /// holding that ends, nor a dynamic rule that may let them go at some moment: when that lapses the level is theirs, and
 /// nothing checks a date passing). A system administrator's bypass of the ACLs is not counted: only what the ACL
@@ -87,29 +89,52 @@ public static class SodHoldings
         var namedRoles = sides.Where(s => s.Type == "role").Select(s => s.Id).ToHashSet();
         var levelSides = sides.Where(s => s.Type == "level" && s.SecurableId is not null).ToList();
 
-        // level rules: the ACL each securable reads now, its unexpired assignments and the rights of the levels
-        var aclOf = new Dictionary<Guid, Guid>();
+        // level rules: what each side needs (a level's object rights; on the system root its global ones too, which
+        // only the root's ACL gives), the ACLs read on its securable and under it (its own, and each one under it that
+        // gives something: an unexpired allow), and their unexpired assignments
+        var levelSet = new Dictionary<SodSide, (long Need, Guid[] Acls)>();
         var grants = new Dictionary<Guid, List<AssignmentRow>>();
-        var levelPerms = new Dictionary<Guid, long>();
         if (levelSides.Count > 0)
         {
-            var securables = levelSides.Select(s => s.SecurableId!.Value).Distinct().ToArray();
+            var levels = levelSides.Select(s => s.Id).Distinct().ToArray();
+            var levelPerms = (await db.Query<(Guid Id, long Permissions)>("select id, permissions from iam.permission_levels where id = any(@levels)", new { levels }, ct))
+                .ToDictionary(l => l.Id, l => l.Permissions);
+            var needs = new Dictionary<SodSide, long>();
+            foreach (var side in levelSides)
+                if (levelPerms.TryGetValue(side.Id, out var rights) && (rights & (side.SecurableId == WellKnown.SystemSecurable ? ~0L : Perms.ObjectMask)) is var need and not 0)
+                    needs[side] = need;
+            static bool RootOnly(long need) => (need & ~Perms.ObjectMask) != 0;
+            var securables = needs.Keys.Select(s => s.SecurableId!.Value).Distinct().ToArray();
+            var walk = needs.Where(n => !RootOnly(n.Value)).Select(n => n.Key.SecurableId!.Value).Distinct().ToArray();
+            var read = securables.ToDictionary(s => s, _ => new HashSet<Guid>());
             foreach (var (id, acl) in await db.Query<(Guid, Guid)>("select id, acl_id from iam.securables where id = any(@securables)", new { securables }, ct))
-                aclOf[id] = acl;
-            var acls = aclOf.Values.Distinct().ToArray();
+                read[id].Add(acl);
+            // each ACL that gives something, walked up its securable's ancestors to the securables the rules name
+            if (walk.Length > 0)
+                foreach (var (id, acl) in await db.Query<(Guid, Guid)>("""
+                    with recursive givers(acl) as (
+                      select distinct securable_id from iam.role_assignments where effect = 'allow' and (valid_to is null or valid_to > now())),
+                    up(acl, id) as (
+                      select acl, acl from givers
+                      union
+                      select up.acl, s.parent_id from up join iam.securables s on s.id = up.id where s.parent_id is not null)
+                    select id, acl from up where id = any(@walk)
+                    """, new { walk }, ct))
+                    read[id].Add(acl);
+            foreach (var (side, need) in needs)
+                if (read[side.SecurableId!.Value] is { Count: > 0 } acls)
+                    levelSet[side] = (need, RootOnly(need) ? [.. acls.Where(a => a == WellKnown.SystemSecurable)] : [.. acls]);
+            var wanted = levelSet.Values.SelectMany(l => l.Acls).Distinct().ToArray();
             foreach (var a in await db.Query<AssignmentRow>("""
                 select ra.id, ra.securable_id, ra.principal_type, ra.principal_id, ra.scope_unit_id, ra.include_descendants,
                        ra.permission_level_id, ra.effect, ra.condition, ra.row_filter, ra.valid_from, ra.valid_to, pl.permissions
                 from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
-                where ra.securable_id = any(@acls) and (ra.valid_to is null or ra.valid_to > now())
-                """, new { acls }, ct))
+                where ra.securable_id = any(@wanted) and (ra.valid_to is null or ra.valid_to > now())
+                """, new { wanted }, ct))
             {
                 if (!grants.TryGetValue(a.SecurableId, out var list)) grants[a.SecurableId] = list = [];
                 list.Add(a);
             }
-            var levels = levelSides.Select(s => s.Id).Distinct().ToArray();
-            foreach (var (id, perms) in await db.Query<(Guid, long)>("select id, permissions from iam.permission_levels where id = any(@levels)", new { levels }, ct))
-                levelPerms[id] = perms;
         }
 
         // groups: nesting, and the dynamic groups whose members (or the members of a group they are nested in) matter
@@ -185,6 +210,7 @@ public static class SodHoldings
         };
 
         var now = DateTime.UtcNow;
+        var sets = new List<(PrincipalSet P, PrincipalSet Lasting, HashSet<SodSide> Held)>(people.Count);
         foreach (var person in people)
         {
             var links = memberships.GetValueOrDefault(person.Id) ?? [];
@@ -216,19 +242,65 @@ public static class SodHoldings
                 if (namedRoles.Contains(h.RoleId)) held.Add(new("role", h.RoleId, null));
             foreach (var g in p.Groups)
                 if (namedGroups.Contains(g)) held.Add(new("group", g, null));
-            Dictionary<Guid, long>? given = null;
-            foreach (var side in levelSides)
-            {
-                var securable = side.SecurableId!.Value;
-                if (!aclOf.TryGetValue(securable, out var acl) || !levelPerms.TryGetValue(side.Id, out var rights)) continue;
-                given ??= [];
-                if (!given.TryGetValue(acl, out var mine)) given[acl] = mine = Given(grants.GetValueOrDefault(acl) ?? [], p, lasting, now);
-                var need = rights & (securable == WellKnown.SystemSecurable ? ~0L : Perms.ObjectMask);
-                if (need != 0 && (mine & need) == need) held.Add(side);
-            }
+            sets.Add((p, lasting, held));
             result[person.Id] = held;
         }
+        if (levelSet.Count > 0) HoldLevels(sets, levelSet, grants, now);
         return result;
+    }
+
+    /// <summary>
+    /// Marks each level side held by whom one of its ACLs gives every right it needs. Only the people an ACL's allows
+    /// name (a person, a group's members, a unit's people, a role's holders, everyone) are measured on it, so the work
+    /// follows the grants rather than the number of people times the number of ACLs.
+    /// </summary>
+    private static void HoldLevels(List<(PrincipalSet P, PrincipalSet Lasting, HashSet<SodSide> Held)> sets,
+        Dictionary<SodSide, (long Need, Guid[] Acls)> sides, Dictionary<Guid, List<AssignmentRow>> grants, DateTime now)
+    {
+        var byUser = new Dictionary<Guid, int>();
+        var byGroup = new Dictionary<Guid, List<int>>();
+        var byUnit = new Dictionary<Guid, List<int>>();
+        var byRole = new Dictionary<Guid, List<int>>();
+        static void Index(Dictionary<Guid, List<int>> index, Guid key, int i)
+        {
+            if (!index.TryGetValue(key, out var list)) index[key] = list = [];
+            list.Add(i);
+        }
+        for (var i = 0; i < sets.Count; i++)
+        {
+            var p = sets[i].P;
+            byUser[p.UserId] = i;
+            foreach (var g in p.Groups) Index(byGroup, g, i);
+            // a unit's grant names its people, «with sub-units» the people under it too
+            foreach (var u in p.OrgUnitPath.Concat(p.OrgUnitId is { } own ? [own] : []).Distinct()) Index(byUnit, u, i);
+            foreach (var r in p.Roles.Select(h => h.RoleId).Distinct()) Index(byRole, r, i);
+        }
+        IEnumerable<int> Named(AssignmentRow a) => a.PrincipalType switch
+        {
+            "everyone" => Enumerable.Range(0, sets.Count),
+            "user" => a.PrincipalId is { } u && byUser.TryGetValue(u, out var i) ? [i] : [],
+            "group" => a.PrincipalId is { } g && byGroup.TryGetValue(g, out var l) ? l : [],
+            "org_unit" => a.PrincipalId is { } u && byUnit.TryGetValue(u, out var l) ? l : [],
+            "role" => a.PrincipalId is { } r && byRole.TryGetValue(r, out var l) ? l : [],
+            _ => [],
+        };
+        foreach (var (side, (need, acls)) in sides)
+            foreach (var acl in acls)
+            {
+                if (grants.GetValueOrDefault(acl) is not { } list) continue;
+                long offered = 0;
+                foreach (var a in list)
+                    if (a.Effect != "deny") offered |= a.Permissions;
+                if ((offered & need) != need) continue;
+                var named = new HashSet<int>();
+                foreach (var a in list)
+                    if (a.Effect != "deny" && (a.Permissions & need) != 0) named.UnionWith(Named(a));
+                foreach (var i in named)
+                {
+                    var (p, lasting, held) = sets[i];
+                    if (!held.Contains(side) && (Given(list, p, lasting, now) & need) == need) held.Add(side);
+                }
+            }
     }
 
     /// <summary>The rights an ACL gives the person (<paramref name="p"/>) at some moment: unexpired allows (conditions

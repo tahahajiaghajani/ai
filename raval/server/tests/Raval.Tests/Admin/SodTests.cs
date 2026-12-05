@@ -151,6 +151,60 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     [DbFact]
+    public async Task ALevelRuleOnAListHoldsOnItsItems()
+    {
+        var adminId = await app.User("si_admin", admin: true);
+        var admin = await app.Login("si_admin");
+        var clerkId = await app.User("si_clerk", displayName: "کارمند پرداخت i");
+        var bossId = await app.User("si_boss", displayName: "رئیس خزانه i");
+        var designerId = await app.User("si_designer", displayName: "طراح i");
+        var designer = await app.Login("si_designer");
+        var access = app.Get<AccessService>();
+        var securables = app.Get<Securables>();
+        Guid ws = default, list = default, payment = default, other = default;
+        await app.Db.Tx(async (c, tx) =>
+        {
+            ws = await securables.Create(tx, "workspace", null, "si-ws", adminId, null);
+            list = await securables.Create(tx, "form", ws, "فهرست پرداخت i", adminId, ws);
+            payment = await securables.Create(tx, "record", list, "پرداخت ۹۹", adminId, ws);
+            other = await securables.Create(tx, "record", list, "پرداخت ۱۰۰", adminId, ws);
+        });
+        access.InvalidateSecurables();
+        var approveOnly = Guid.Parse((await admin.PostJson("/api/permission-levels", new { code = "si_approve_only", name = "فقط تأیید (فهرست)", scope = "object", permissions = new[] { "browse", "view", "approve" } })).Str("id"));
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        // the payments list has permissions of its own: the clerk contributes, a designer designs (and may share)
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{list}/permissions", Grant("user", clerkId, contribute)));
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{list}/permissions", Grant("user", designerId, BuiltinLevels.Design.Id)));
+        const string name = "ثبت و تأیید پرداخت (فهرست)";
+        await admin.PostJson("/api/admin/sod/rules", new { name, leftType = "level", leftId = contribute, rightType = "level", rightId = approveOnly, securableId = list, enforcement = "block" });
+        Assert.Equal(409, await admin.Status(HttpMethod.Post, $"/api/securables/{list}/permissions", Grant("user", clerkId, approveOnly)));
+
+        // a payment of the list given permissions of its own is held to the list's rule: shared or granted, refused
+        var shared = await designer.Send(HttpMethod.Post, $"/api/securables/{payment}/permissions",
+            new { principalType = "user", principalId = clerkId, permissionLevelId = approveOnly, breakInheritance = true });
+        Assert.True(shared.Status == 409, $"{shared.Status} {shared.Body?.ToJsonString()}");
+        Assert.Equal("sod_conflict", shared.Body.Str("code"));
+        Assert.Equal(409, await admin.Status(HttpMethod.Post, $"/api/securables/{payment}/permissions", Grant("user", clerkId, approveOnly)));
+        access.InvalidateSecurables();
+        Assert.False((await access.EffectiveFor(clerkId, payment, null)).Has(Perm.ApproveItems));
+        // someone who contributes nowhere on it may approve a payment
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{payment}/permissions", Grant("user", bossId, approveOnly)));
+
+        // and a group that approves on another payment, when the clerk joins it
+        var approvers = (await admin.PostJson("/api/admin/groups", new { name = "تأییدکنندگان پرداخت ۱۰۰" })).Str("id");
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{other}/permissions", Grant("group", approvers, approveOnly)));
+        Assert.Equal(409, await admin.Status(HttpMethod.Post, $"/api/admin/groups/{approvers}/members", new { userIds = new[] { clerkId } }));
+
+        // what nobody checked (written straight into a payment's permissions) shows as a violation of the list's rule
+        Assert.Null(Violation(await admin.GetJson("/api/admin/sod/violations"), name, clerkId));
+        await app.Db.Exec("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @other, 'user', @clerkId, @approveOnly)",
+            new { other, clerkId, approveOnly });
+        access.InvalidateSecurables();
+        Assert.NotNull(Violation(await admin.GetJson("/api/admin/sod/violations"), name, clerkId));
+        Assert.Null(Violation(await admin.GetJson("/api/admin/sod/violations"), name, bossId));
+    }
+
+    [DbFact]
     public async Task TakingADenyBackAnyWayIsHeldToTheRules()
     {
         var adminId = await app.User("sd_admin", admin: true);

@@ -111,30 +111,46 @@ public sealed class SodCheck
     /// </summary>
     public async Task BeforeGroups(Guid[] groups, CancellationToken ct)
     {
+        // a level rule's securable reads an ACL that grants to these groups, or is above one (SodHoldings: a level is
+        // held on the securable and under it)
         var about = (await _db.Query<Guid>("""
-            with recursive up(id) as (select unnest(@groups::uuid[]) union select gg.parent_id from iam.group_groups gg join up on gg.child_id = up.id)
+            with recursive up(id) as (select unnest(@groups::uuid[]) union select gg.parent_id from iam.group_groups gg join up on gg.child_id = up.id),
+            given(acl) as (select distinct ra.securable_id from iam.role_assignments ra where ra.principal_type = 'group' and ra.principal_id in (select id from up)),
+            above(id) as (select acl from given union select s.parent_id from above join iam.securables s on s.id = above.id where s.parent_id is not null)
             select r.id from iam.sod_rules r
             where (r.left_type = 'group' and r.left_id in (select id from up)) or (r.right_type = 'group' and r.right_id in (select id from up))
-               or exists(select 1 from iam.securables s join iam.role_assignments ra on ra.securable_id = s.acl_id
-                         where s.id = r.securable_id and ra.principal_type = 'group' and ra.principal_id in (select id from up))
-            """, new { groups }, ct)).ToHashSet();
+               or r.securable_id in (select s.id from iam.securables s where s.acl_id in (select acl from given))
+               or (r.securable_id in (select id from above) and {UnderRoot})
+            """.Replace("{UnderRoot}", HeldUnderTheRoot), new { groups, root = WellKnown.SystemSecurable, objectMask = Perms.ObjectMask }, ct)).ToHashSet();
         if (about.Count > 0) await Before(null, ct, keep: r => about.Contains(r.Id));
     }
 
     /// <summary>
     /// <see cref="Before"/> for a change of the ACLs <paramref name="securableIds"/> read (a grant, a deny taken back,
-    /// inheritance restored): everyone, under the rules on levels held where those ACLs are read; without such a rule
-    /// there is nothing to read.
+    /// inheritance broken or restored): everyone, under the rules on levels held where those ACLs are read — a rule
+    /// whose securable reads one of them, or is above one of these securables (a level is held on a rule's securable and
+    /// under it: <see cref="SodHoldings"/>); without such a rule there is nothing to read.
     /// </summary>
     public async Task BeforeAcls(IReadOnlyCollection<Guid> securableIds, CancellationToken ct)
     {
         if (securableIds.Count == 0) return;
         var about = (await _db.Query<Guid>("""
+            with recursive above(id) as (
+              select unnest(@ids::uuid[])
+              union
+              select s.parent_id from above join iam.securables s on s.id = above.id where s.parent_id is not null)
             select r.id from iam.sod_rules r join iam.securables s on s.id = r.securable_id
-            where s.acl_id in (select acl_id from iam.securables where id = any(@ids))
-            """, new { ids = securableIds.ToArray() }, ct)).ToHashSet();
+            where s.acl_id in (select acl_id from iam.securables where id = any(@ids)) or (s.id in (select id from above) and {UnderRoot})
+            """.Replace("{UnderRoot}", HeldUnderTheRoot), new { ids = securableIds.ToArray(), root = WellKnown.SystemSecurable, objectMask = Perms.ObjectMask }, ct)).ToHashSet();
         if (about.Count > 0) await Before(null, ct, keep: r => about.Contains(r.Id));
     }
+
+    /// <summary>SQL over a level rule <c>r</c>: one of its levels can be held below the root's ACL — always on a
+    /// securable other than the root, on the root only a level without system rights (those only the root's ACL gives).</summary>
+    private const string HeldUnderTheRoot = """
+        exists(select 1 from iam.permission_levels pl where pl.id in (r.left_id, r.right_id)
+               and (r.securable_id <> @root or (pl.permissions & ~(@objectMask::bigint)) = 0))
+        """;
 
     /// <summary>People the change creates: they held nothing before it.</summary>
     public void Include(IEnumerable<Guid> users) => _people.UnionWith(users);
