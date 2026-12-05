@@ -586,28 +586,14 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         var bulk = Id(await Start(w.Clerk, form, new { action = "set", records = all.Select(id => new { id, version = 1 }).ToArray(), set = Set(("note", "گروهی")) }));
         await RunBulk();
         Assert.Equal(3, Int((await Summary(w.Clerk, form, bulk))["succeeded"]));
-
-        // one notification per watcher for the operation, about the records they can read
-        async Task<List<(string Title, string? Body)>> Watch(Guid user) => (await app.Database.Db.Query<(string, string?)>(
-            "select title, body from core.notifications where user_id = @user and kind = 'forms.watch' and data->>'formId' = @form",
-            new { user, form = form.ToString() })).ToList();
-        var manager = Assert.Single(await Watch(w.ManagerId));
-        Assert.StartsWith("۳ رکورد", manager.Title);
-        Assert.Contains("«یادداشت»", manager.Body);
-        Assert.Contains("کارمند شعبه", manager.Body);                      // the manager reads the history (Read level): who changed it
-        Assert.Contains(r3.Number!, manager.Body);
-        var reader = Assert.Single(await Watch(readerId));
-        Assert.StartsWith("۲ رکورد", reader.Title);
-        Assert.DoesNotContain(r3.Number!, reader.Body);
-        Assert.Empty(await Watch(w.ClerkId));                                // their own change is not news to them
-        // the debounced per-record notifications do not tell it again
+        // each change's own event is taken out of the debounced per-record notifications
         Assert.Equal(0, await app.Count("""
             select count(*) from forms.watch_events e join forms.record_history h on h.id = e.history_id where h.record_id = any(@all) and h.changed_by = @clerk
             """, new { all, clerk = w.ClerkId }));
-        await app.WithScope(sp => sp.GetRequiredService<Collaboration>().SendDue(sp.GetRequiredService<Notifier>(), DateTime.UtcNow.AddHours(1)));
-        Assert.Single(await Watch(w.ManagerId));
-        Assert.Single(await Watch(readerId));
-        Assert.Empty(await Watch(w.ClerkId));
+        // the operation's notification waits until its records are quiet: what a rule does in reaction is told with it
+        await app.WithScope(sp => sp.GetRequiredService<Collaboration>().SendDue(sp.GetRequiredService<Notifier>()));
+        Assert.Equal(0, await app.Count("select count(*) from core.notifications where kind = 'forms.watch' and data->>'formId' = @form",
+            new { form = form.ToString() }));
 
         // automation: once per record
         await app.Automate();
@@ -616,6 +602,35 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         Assert.Equal(all.ToHashSet(), runs.Select(r => r.RecordId).ToHashSet());
         Assert.All(runs, r => Assert.Equal("ok", r.Status));
         foreach (var id in all) Assert.Equal(1, (await Data(id))["counter"]!.GetValue<double>());
+
+        // one notification per watcher for the operation and what followed it, about the records they can read — the rule's
+        // change of each record is not told again record by record
+        await Digest();
+        var manager = Assert.Single(await WatchNotes(w.ManagerId, form));
+        Assert.StartsWith("۳ رکورد", manager.Title);
+        Assert.Contains("«یادداشت»", manager.Body);
+        Assert.Contains("«شمارنده»", manager.Body);                        // the rule's reaction, told with the change
+        Assert.Contains("کارمند شعبه", manager.Body);                      // the manager reads the history (Read level): who changed it
+        Assert.Contains(r3.Number!, manager.Body);
+        var reader = Assert.Single(await WatchNotes(readerId, form));
+        Assert.StartsWith("۲ رکورد", reader.Title);
+        Assert.Contains("«شمارنده»", reader.Body);
+        Assert.DoesNotContain(r3.Number!, reader.Body);
+        // their own change is not news to them; what the rule did after it is, once
+        var clerk = Assert.Single(await WatchNotes(w.ClerkId, form));
+        Assert.DoesNotContain("«یادداشت»", clerk.Body);
+        Assert.Contains("«شمارنده»", clerk.Body);
+        await Digest();
+        Assert.Single(await WatchNotes(w.ManagerId, form));
+        Assert.Single(await WatchNotes(readerId, form));
+        Assert.Single(await WatchNotes(w.ClerkId, form));
+
+        // a later change, after the notification: told on its own, as any single change
+        await AutomationWorld.Update(w.Admin, form, r1.Id, new { customer = "یک", amount = 10, branch = "A", note = "گروهی", counter = 1 });
+        await Digest();
+        var notes = await WatchNotes(w.ManagerId, form);
+        Assert.Equal(2, notes.Count);
+        Assert.Contains("«مبلغ»", notes[1].Body);
     }
 
     [DbFact]
@@ -655,6 +670,35 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         Assert.Equal(2, notes.Count);
         Assert.Single(notes, n => (n.Title + n.Body).Contains(r1.Number!) && n.Body!.Contains("«یادداشت»"));
         Assert.Single(notes, n => (n.Title + n.Body).Contains(r2.Number!) && n.Body!.Contains("«یادداشت»"));
+    }
+
+    [DbFact]
+    public async Task AWatcherOfManyChangedRecordsGetsOneNotificationAlsoWhenARuleReacts()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkreact");
+        await Rules.Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "یادداشت تازه",
+            trigger = new { type = "record.updated", fields = new[] { "note" } },
+            actions = new object[] { new { type = "setField", field = "counter", mode = "value", value = 1 } },
+        });
+        var all = new List<Guid>();
+        for (var i = 0; i < 5; i++) all.Add((await Rec(w.Clerk, form, new { customer = "م" + i, amount = i, branch = "A" })).Id);
+        await app.Automate();
+        foreach (var r in all) (await w.Manager.PostAsync($"/api/forms/{form}/records/{r}/watch", null)).EnsureSuccessStatusCode();
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = any(@all)", new { all = all.ToArray() });
+
+        var bulk = Id(await Start(w.Clerk, form, new { action = "set", records = all.Select(id => new { id, version = 1 }).ToArray(), set = Set(("note", "گروهی")) }));
+        await RunBulk();
+        Assert.Equal(5, Int((await Summary(w.Clerk, form, bulk))["succeeded"]));
+        await app.Automate();
+        await Digest();
+        var notes = await WatchNotes(w.ManagerId, form);
+        Assert.True(notes.Count == 1, $"{notes.Count} notifications: " + string.Join(" || ", notes.Select(n => n.Title + " :: " + n.Body)));
+        Assert.StartsWith("۵ رکورد", notes[0].Title);
+        Assert.Contains("«یادداشت»", notes[0].Body);
+        Assert.Contains("«شمارنده»", notes[0].Body);
     }
 
     // ------------------------------------------------------------------------------------------ a board's column

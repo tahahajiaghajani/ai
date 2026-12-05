@@ -49,8 +49,9 @@ public sealed record BulkExportInput(string? Format, BulkQuery? Query = null, Li
 /// per record), <see cref="RecordStore.Delete"/>, <see cref="RecordStore.AddComment"/> and <see cref="Collaboration.Watch"/>
 /// — and stores the result of each record, with a Persian reason when it failed. A record the person may not read fails
 /// with the same reason as one that does not exist, and the report names only the records they can read now. Watchers
-/// hear of the operation once (<see cref="Collaboration.BulkNotices"/>) instead of once per record; the person who started
-/// it gets one notification when it ends. Only they can see its progress and report, and cancel it: the job stops before
+/// hear of the operation once, with what followed it on its records (Collaboration.Bulk, sent by the watchers' digest
+/// <see cref="Collaboration.SendDue"/> once its records are quiet), instead of once per record; the person who started it
+/// gets one notification when it ends. Only they can see its progress and report, and cancel it: the job stops before
 /// its next record, the remaining ones are reported as not done.
 /// </summary>
 public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordPatch patch, RecordQuery query, RecordSecurity security,
@@ -548,9 +549,10 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
 
     /// <summary>
     /// After a record's result is stored: the change's own event is taken out of the debounced notifications and the
-    /// watchers to tell in the operation's one notification are stored with the result — in one transaction, both or
-    /// neither. When that fails (or stops before it ends) the change stays with the debounced notifications, so its
-    /// watchers hear of it either way.
+    /// watchers to tell in the operation's one notification are stored with the result, with the record's history the
+    /// change is told up to (later changes of it are kept for that notification) — in one transaction, both or neither.
+    /// When that fails (or stops before it ends) the change stays with the debounced notifications, so its watchers hear
+    /// of it either way.
     /// </summary>
     private async Task TakeNotice(Guid bulkId, ItemRow item, Outcome outcome, Guid actor, CancellationToken ct)
     {
@@ -559,9 +561,10 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         {
             await db.Tx(async (c, tx) =>
             {
-                if (await collab.TakeForBulk(tx, bulkId, item.RecordId, outcome.History, outcome.Comment, actor, ct) is not { } watchers) return;
-                if (await c.ExecuteAsync(tx.Cmd("update forms.bulk_items set watchers = @watchers where bulk_id = @bulkId and seq = @seq and status = 'done'",
-                        new { bulkId, seq = item.Seq, watchers }, ct)) != 1)
+                if (await collab.TakeForBulk(tx, bulkId, item.RecordId, outcome.History, outcome.Comment, actor, ct) is not { } taken) return;
+                if (await c.ExecuteAsync(tx.Cmd("""
+                        update forms.bulk_items set watchers = @watchers, history_id = @upTo where bulk_id = @bulkId and seq = @seq and status = 'done'
+                        """, new { bulkId, seq = item.Seq, watchers = taken.Watchers, upTo = taken.HistoryId }, ct)) != 1)
                     throw new InvalidOperationException("the record's result is not stored as done");
             }, ct);
         }
@@ -652,9 +655,9 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
 
     /// <summary>
     /// Ends an operation, once (whoever moves it out of queued/running): the records left are reported as not done, the
-    /// outcome is audited by <paramref name="who"/> (the system when it ends without the person), the watchers get their one
-    /// notification each — whoever ends it — and the person who started it, unless they cancelled it themselves or are
-    /// no longer active, one with the outcome and the way to the report. With <paramref name="stoppedJob"/> (the state of
+    /// outcome is audited by <paramref name="who"/> (the system when it ends without the person), and the person who started
+    /// it, unless they cancelled it themselves or are no longer active, gets one notification with the outcome and the way
+    /// to the report. The watchers get theirs from the digest, once the operation's records are quiet, whoever ends it. With <paramref name="stoppedJob"/> (the state of
     /// its job, for the audit) it ends the operation only while that job is still stopped: a job the queue's operator gave
     /// back meanwhile («تلاش دوباره») carries the operation on instead. Returns whether it ended it.
     /// </summary>
@@ -681,19 +684,11 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
                 form = form?.Key, bulk = op.Id, action = op.Action, o.Total, o.Succeeded, o.Unchanged, o.Failed, o.Skipped, error, job = stoppedJob,
             }, form?.WorkspaceId, tx, ct);
             if (form is null) return true;
-            // whoever ends it — its job, the person cancelling it, the system when their account was disabled meanwhile — the
-            // changes were theirs: the watchers hear of them as made by them, and they hear how it ended while they are active
-            var person = await c.QueryFirstOrDefaultAsync<(string? Name, bool Active)>(tx.Cmd(
-                "select display_name, status = 'active' and deleted_at is null from iam.users where id = @id", new { id = op.CreatedBy }, ct));
-            // the watchers: one notification each, for all the records whose change they are to hear of
-            var told = (await c.QueryAsync<(Guid UserId, Guid[] Records)>(tx.Cmd("""
-                select w.user_id, array_agg(i.record_id order by i.seq)
-                from forms.bulk_items i cross join lateral unnest(i.watchers) as w(user_id)
-                where i.bulk_id = @id and i.status = 'done' group by w.user_id
-                """, new { id = op.Id }, ct))).ToList();
-            await collab.BulkNotices(tx, form, new BulkChange(op.Id, op.Action, Keys(op.Params), J.Str(op.Params, "body"), op.CreatedBy, person.Name ?? ""),
-                told, notifier, ct);
-            if (status != "cancelled" && person.Active)
+            // the watchers' notifications follow from the digest once the records are quiet (Collaboration.Bulk), whoever ends
+            // it; the person hears how it ended, unless it ended without them (their account disabled meanwhile)
+            var active = await c.ExecuteScalarAsync<bool>(tx.Cmd(
+                "select exists (select 1 from iam.users where id = @id and status = 'active' and deleted_at is null)", new { id = op.CreatedBy }, ct));
+            if (status != "cancelled" && active)
                 await notifier.Add(tx, new NotificationInput(op.CreatedBy, "forms.bulk",
                     status == "done" ? $"عملیات گروهی روی «{form.Title}» پایان یافت" : $"عملیات گروهی روی «{form.Title}» متوقف شد",
                     OutcomeText(o, error), $"/forms/{form.Id}/records?bulk={op.Id}", new { formId = form.Id, bulkId = op.Id }), ct);

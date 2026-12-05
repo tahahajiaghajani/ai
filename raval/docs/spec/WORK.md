@@ -127,8 +127,8 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
 
 ## E. Bulk changes — owner: forms
 Server `Modules/Forms/Services/BulkOps.cs` (the job `forms.bulk`, engine lane), `Services/Collaboration.Bulk.cs` (the
-watchers' notifications), endpoints in `Modules/Forms/BulkEndpoints.cs`, migration `0150_forms_bulk.sql`
-(`forms.bulk_ops`, `forms.bulk_items`); web `web/src/modules/forms/bulk/**`, the selection of `RecordsPage.tsx` and the
+watchers' notifications), endpoints in `Modules/Forms/BulkEndpoints.cs`, migrations `0150_forms_bulk.sql`
+(`forms.bulk_ops`, `forms.bulk_items`) and `0151_forms_bulk_notice.sql` (`forms.bulk_follow_ups`); web `web/src/modules/forms/bulk/**`, the selection of `RecordsPage.tsx` and the
 several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests.cs`.
 
 - **What:** `POST /api/forms/{id}/records/bulk` `{ action, records | query, set?, comment? }` — `set` (fields, `$status`, or
@@ -160,8 +160,12 @@ several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests
 - **Notifications:** watchers hear of the operation once — one notification per watcher for all its records they can
   read now, with the debounced per-record notification of each of those changes taken out (§D) — telling the labels of
   the fields changed that are not hidden from them (no values), who changed them only to readers of every record's
-  history, and nothing of drafts. The person who started it gets one notification when it ends (or stops), linking to
-  its report (`/forms/{id}/records?bulk={bid}`).
+  history, and nothing of drafts. It is sent by the watchers' digest once the operation has ended and its records are
+  quiet (2 minutes; 10 at the latest), whoever ended it, and tells what changed those records after it until then too
+  (an automation rule reacting to the change, a quick edit: «سپس …», labels only) instead of a notification per record
+  for each of those changes (`forms.bulk_follow_ups`, migration `0151_forms_bulk_notice.sql`); a change after it is sent
+  is told on its own. The person who started it gets one notification when it ends (or stops), linking to its report
+  (`/forms/{id}/records?bulk={bid}`).
 - **Web:** the records table chooses rows (kept across pages, with their versions) and, once a whole page is chosen,
   «انتخاب همهٔ N رکورد منطبق»; another view, filter, search or layout starts a new choice. «عملیات گروهی» offers what
   the person's rights on the form allow; the operation is followed in a dialog (progress, «لغو عملیات», then the
