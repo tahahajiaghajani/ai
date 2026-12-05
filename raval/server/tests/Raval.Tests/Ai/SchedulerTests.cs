@@ -1085,6 +1085,49 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ACallTheModelWorksOnUntilItsDeadlineIsAModelTimeoutNotABusyQueue()
+    {
+        Targets(Target(capacity: 1));
+        // the model works on the call until its deadline
+        var ran = Chat(1, timeout: TimeSpan.FromMilliseconds(300));
+        _s.Enqueue(ran);
+        await Wait.Until(() => _exec.IsRunning(ran), what: "running");
+        await Wait.Until(() => ran.IsFinished, what: "deadline");
+        Assert.Equal(WorkOutcome.Timeout, ran.Outcome);
+        var e = await Refusal(ran);
+        Assert.True(e.ModelTimedOut);
+        Assert.Equal("پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.", e.Message);
+
+        // waiting in the queue until the deadline is a busy queue …
+        var blocker = Chat(0);
+        _s.Enqueue(blocker);
+        await Wait.Until(() => _exec.IsRunning(blocker), what: "the model is busy");
+        var waited = Chat(2, timeout: TimeSpan.FromMilliseconds(300));
+        _s.Enqueue(waited);
+        await Wait.Until(() => waited.IsFinished, what: "deadline in the queue");
+        Assert.False((await Refusal(waited)).ModelTimedOut);
+        // … and so is a call that waited ten minutes and had just started when its deadline came
+        var late = Chat(3, timeout: TimeSpan.FromSeconds(1));
+        _s.Enqueue(late);
+        _time.Advance(TimeSpan.FromMinutes(10));
+        _exec.Finish(blocker);
+        await Wait.Until(() => _exec.IsRunning(late), what: "started at last");
+        await Wait.Until(() => late.IsFinished, 3000, "deadline");
+        Assert.Equal(WorkOutcome.Timeout, late.Outcome);
+        Assert.False((await Refusal(late)).ModelTimedOut);
+
+        // as is one waiting again after the provider refused its attempt (429)
+        _exec.Immediate = (_, _) => TooMany(1);
+        var refused = Chat(4, timeout: TimeSpan.FromSeconds(2));
+        _s.Enqueue(refused);
+        await Wait.Until(() => refused.IsFinished, 5000, "deadline after a 429");
+        Assert.Equal(WorkOutcome.Timeout, refused.Outcome);
+        Assert.Equal(1, refused.Attempts);
+        Assert.False((await Refusal(refused)).ModelTimedOut);
+        _s.Dispose();
+    }
+
+    [Fact]
     public async Task LazyLoadedTargetWakesAndReportsLoading()
     {
         var state = TargetState.Unloaded;

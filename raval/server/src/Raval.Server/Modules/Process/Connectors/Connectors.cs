@@ -378,6 +378,9 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
             else value = (await ai.Chat(new ChatRequest { Messages = messages, MaxTokens = c["maxTokens"].I() ?? 1024 }, caller, ct)).Content.Trim();
         }
         catch (AiUnavailableException e) { return Unavailable(c, rv, e.Message); }
+        // the model worked on it until the call's deadline: a failed attempt (retried, then an incident or the error
+        // boundary), not "not now" — the same prompt would take the model's time again and again
+        catch (AiBusyException e) when (e.ModelTimedOut) { return ConnectorOutcome.Fail(e.Message, retryAfter: TimeSpan.FromSeconds(Math.Max(30, e.RetryAfterSeconds))); }
         // busy (queue full, waited too long): not a failure of the task — it is asked again after Retry-After
         catch (AiBusyException e) { return ConnectorOutcome.Later(TimeSpan.FromSeconds(Math.Max(30, e.RetryAfterSeconds)), e.Message); }
         var result = new JsonObject { [rv] = value?.DeepClone(), [rv + "Status"] = "ok" };

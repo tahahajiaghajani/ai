@@ -786,10 +786,13 @@ internal sealed class AiScheduler : IDisposable
     {
         if (item.TimedOut)
         {
-            var started = item.StartedAt is not null || item.Attempts > 0;
-            Finish(item, WorkOutcome.Timeout, new AiBusyException(30, started
+            // the model took the call's time when the deadline came while it ran, after at least as long a run as the wait
+            // before it; a call still waiting (also after an attempt the provider refused), or one that waited most of its
+            // time and had just started, was not served in time: a busy queue
+            var ran = item.StartedAt is { } started && now - started >= started - item.EnqueuedAt;
+            Finish(item, WorkOutcome.Timeout, new AiBusyException(30, ran
                 ? "پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید."
-                : "زمان انتظار در صف هوش مصنوعی تمام شد؛ کمی بعد دوباره تلاش کنید.") { Extra = new { retryAfter = 30, reason = "timeout" } }, now, finished);
+                : "زمان انتظار در صف هوش مصنوعی تمام شد؛ کمی بعد دوباره تلاش کنید.") { ModelTimedOut = ran, Extra = new { retryAfter = 30, reason = "timeout" } }, now, finished);
         }
         else if (item.AdminCancelled) Finish(item, WorkOutcome.Error, new AiUnavailableException("مدیر سامانه این درخواست را لغو کرد."), now, finished);
         else if (item.ShuttingDown) Finish(item, WorkOutcome.Error, new AiUnavailableException("سرویس هوش مصنوعی در حال توقف است."), now, finished);

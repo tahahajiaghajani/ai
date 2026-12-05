@@ -58,6 +58,32 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AModelThatWorksOnTheTaskUntilItsDeadlineUsesUpItsAttempts()
+    {
+        var u = await User("aideadline");
+        var p = await app.Deploy(AiProcess(u, retries: 2));
+        var asked = 0;
+        // what the AI scheduler throws when the model worked on the call until its deadline (a long prompt on a CPU model,
+        // a model looping to its token limit): not "busy", a failed attempt
+        app.Ai.Responder = _ =>
+        {
+            Interlocked.Increment(ref asked);
+            throw new AiBusyException(30, "پاسخ مدل بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.") { ModelTimedOut = true };
+        };
+        try
+        {
+            var r = await app.Start(p, u);
+            for (var i = 0; i < 6; i++) await app.RunJobs(TimeSpan.FromMinutes(31));
+            // retried once, then an incident: not asked again every 30 s for ever with the case waiting silently
+            Assert.Equal(2, asked);
+            var incident = Assert.Single(await app.Incidents(r.InstanceId));
+            Assert.Equal("ask", incident.Node);
+            Assert.Contains("بیش از حد طول کشید", incident.Error);
+        }
+        finally { app.Ai.Responder = null; }
+    }
+
+    [DbFact]
     public async Task UnderMemoryPressureAnAiTaskWaitsWithoutHoldingAWorker()
     {
         var u = await User("aipressure");
