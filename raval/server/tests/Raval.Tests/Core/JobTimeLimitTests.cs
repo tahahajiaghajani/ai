@@ -1,9 +1,11 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Jobs;
 using Raval.Core.Resources;
 using Raval.Core.Settings;
+using Raval.Modules.Admin;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -35,6 +37,23 @@ public sealed class DeafJob : IJobHandler
     {
         await Release.Task;
         Interlocked.Increment(ref Finished);
+        return JobOutcome.Done();
+    }
+}
+
+/// <summary>Never looks at its token: each run waits until the test lets that run (by its number) go.</summary>
+public sealed class DeafRunsJob : IJobHandler
+{
+    private static int _runs;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, TaskCompletionSource> Gates = new();
+    public static TaskCompletionSource Gate(int run) => Gates.GetOrAdd(run, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+    public string Kind => "test.deaf_runs";
+    public string Lane => Lanes.Engine;
+    public TimeSpan? TimeLimit => TimeSpan.FromSeconds(1);
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        await Gate(Interlocked.Increment(ref _runs)).Task;
         return JobOutcome.Done();
     }
 }
@@ -119,6 +138,38 @@ public class JobTimeLimitTests(TestApp app) : IClassFixture<TestApp>
             DeafJob.Release.TrySetResult();
             q.LaneConcurrency.Remove(Lanes.Reports);
             await settings.Set(q, null);
+        }
+    }
+
+    [DbFact]
+    public async Task EveryHandlerGivenUpIsListedUntilItReturnsTwoRunsOfOneJobToo()
+    {
+        app.Services.GetRequiredService<JobRegistry>().Add(new DeafRunsJob());
+        var worker = app.Services.GetRequiredService<JobWorker>();
+        var id = await Queue.Enqueue(Lanes.Engine, "test.deaf_runs", new { }, new EnqueueOptions(MaxAttempts: 3));
+        int Listed() => worker.Abandoned().Count(a => a.Id == id);
+        try
+        {
+            // it hangs and is given up, runs again and hangs again: two handlers of one job still run in this process
+            Assert.Equal(("queued", 1), await Until(id, j => j.Attempts == 1 && j.Status == "queued").ContinueWith(t => (t.Result.Status, t.Result.Attempts)));
+            await Db.Exec("update core.jobs set run_at = now() where id = @id", new { id });
+            Assert.Equal(("queued", 2), await Until(id, j => j.Attempts == 2 && j.Status == "queued").ContinueWith(t => (t.Result.Status, t.Result.Attempts)));
+            Assert.Equal(2, Listed());
+
+            // the first returns at last: the second is still listed, and the health alert about them stays
+            DeafRunsJob.Gate(1).TrySetResult();
+            for (var i = 0; i < 50 && Listed() > 1; i++) await Task.Delay(100);
+            Assert.Equal(1, Listed());
+            Assert.Equal(HealthRules.Warning, AlertRules.Abandoned(worker.Abandoned(), Environment.MachineName).Severity);
+
+            DeafRunsJob.Gate(2).TrySetResult();
+            for (var i = 0; i < 50 && Listed() > 0; i++) await Task.Delay(100);
+            Assert.Equal(0, Listed());
+        }
+        finally
+        {
+            await Queue.Cancel(id);
+            for (var n = 1; n <= 3; n++) DeafRunsJob.Gate(n).TrySetResult();
         }
     }
 

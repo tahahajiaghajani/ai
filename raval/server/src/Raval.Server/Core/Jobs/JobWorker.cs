@@ -44,7 +44,9 @@ public sealed class JobWorker(
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _wake = new();
     private readonly ConcurrentDictionary<string, int> _running = new();
     private readonly ConcurrentDictionary<Guid, Running> _inflight = new();
-    private readonly ConcurrentDictionary<Guid, AbandonedRun> _abandoned = new();
+    /// <summary>Handlers given up that still run, per run (the job's id and its claim's mark): one job may have more than
+    /// one (it hung, ran again and hung again), and each is listed until it returns.</summary>
+    private readonly ConcurrentDictionary<(Guid Job, DateTime Run), AbandonedRun> _abandoned = new();
     private readonly ConcurrentDictionary<string, (long Done, long Failed, double TotalMs)> _stats = new();
     private readonly FairClaim _fair = new();
 
@@ -330,10 +332,11 @@ public sealed class JobWorker(
             return await work;
         }
         var abandoned = new AbandonedRun(job.Id, job.Kind, job.Lane, run.StartedAt, DateTime.UtcNow, Environment.MachineName);
-        _abandoned[job.Id] = abandoned;
+        var key = (job.Id, job.RunStartedAt);
+        _abandoned[key] = abandoned;
         _ = work.ContinueWith(async t =>
         {
-            _abandoned.TryRemove(job.Id, out _);
+            _abandoned.TryRemove(key, out _);
             log.LogWarning(t.Exception?.GetBaseException(), "job {Kind} {Id}, given up at {GivenUpAt:O}, ended at last ({Status})", job.Kind, job.Id, abandoned.GivenUpAt, t.Status);
             await scope.DisposeAsync();
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
