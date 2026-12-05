@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Jint;
 using Raval.Core.Persian;
+using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
@@ -345,30 +346,140 @@ public class TehranTimeSqlTests(TestDb fx) : IClassFixture<TestDb>
         Assert.True(wrong.Count == 0, $"{wrong.Count} of {rows.Count} instants:\n" + string.Join("\n", wrong.Take(20)));
     }
 
-    /// <summary>Every Gregorian day of the Jalali years 1200–1700 converts in SQL (core.g2j, and core.jalali_date at 09:00
-    /// UTC, between 12:26 and 14:00 in Tehran) as tehran-cases.json and the server (<see cref="Jalali.Parts"/>) convert it.</summary>
+    /// <summary>A Tehran wall-clock time reads in SQL (core.tehran_instant) as tehran-cases.json and the server read it: a
+    /// time the clocks skipped with the offset before the change, one they repeated with the offset after it.</summary>
+    [DbFact]
+    public async Task SqlReadsWallClockTimesAsTheCasesSay()
+    {
+        var walls = TehranCases.Walls;
+        await using var c = await fx.Db.OpenAsync();
+        var got = (await c.QueryAsync<DateTime>("select core.tehran_instant(w) from unnest(@w::timestamp[]) with ordinality u(w, i) order by i",
+            new { w = walls.Select(x => x.Tehran).ToArray() })).ToList();
+        Assert.Equal(walls.Count, got.Count);
+        var wrong = walls.Zip(got).Where(p => p.Second != p.First.At)
+            .Select(p => $"{p.First.Tehran:yyyy-MM-ddTHH:mm:ss} ({p.First.Kind}): {p.Second:O}, the cases {p.First.At:O}").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
+    }
+
+    /// <summary>Every Gregorian day of the Jalali years 1200–1700 converts in SQL (core.g2j, core.jalali_ymd, core.jalali_date
+    /// at 09:00 UTC — between 12:26 and 14:00 in Tehran — and back with core.j2g) as tehran-cases.json and the server
+    /// (<see cref="Jalali.Parts"/>) convert it; a day the calendar does not have is none in SQL either.</summary>
     [DbFact]
     public async Task SqlConvertsEveryDayFrom1200To1700AsTheServer()
     {
         var days = TehranCases.EveryDay().ToList();
         await using var c = await fx.Db.OpenAsync();
-        var sql = (await c.QueryAsync<(DateTime Day, int Y, int M, int D, string Key)>("""
-            select d, j.jy, j.jm, j.jd, core.jalali_date((d::date + time '09:00') at time zone 'UTC')
+        var sql = (await c.QueryAsync<(DateTime Day, int Y, int M, int D, int Ymd, string Key)>("""
+            select d, j.jy, j.jm, j.jd, core.jalali_ymd(d::date), core.jalali_date((d::date + time '09:00') at time zone 'UTC')
             from generate_series(@first::timestamp, @last::timestamp, interval '1 day') d,
                  core.g2j(extract(year from d)::int, extract(month from d)::int, extract(day from d)::int) j
             order by d
             """, new { first = days[0].Gregorian, last = days[^1].Gregorian }, commandTimeout: 300)).ToList();
+        var back = (await c.QueryAsync<DateTime?>("select core.j2g(y, m, d) from unnest(@y::int[], @m::int[], @d::int[]) with ordinality u(y, m, d, i) order by i",
+            new { y = days.Select(x => x.Jalali.Y).ToArray(), m = days.Select(x => x.Jalali.M).ToArray(), d = days.Select(x => x.Jalali.D).ToArray() },
+            commandTimeout: 300)).ToList();
         Assert.Equal(days.Count, sql.Count);
+        Assert.Equal(days.Count, back.Count);
         var wrong = new List<string>();
         for (var i = 0; i < days.Count; i++)
         {
             var (j, g) = days[i];
             var server = Jalali.Parts(Jalali.FromTehran(g.AddHours(12)));
             var key = $"{j.Y:0000}-{j.M:00}-{j.D:00}";
-            if (sql[i].Day != g || (sql[i].Y, sql[i].M, sql[i].D) != j || sql[i].Key != key || server != j)
-                wrong.Add($"{g:yyyy-MM-dd}: the cases {key}, SQL {sql[i].Y}/{sql[i].M}/{sql[i].D} ({sql[i].Key}), the server {server.Year}/{server.Month}/{server.Day}");
+            if (sql[i].Day != g || (sql[i].Y, sql[i].M, sql[i].D) != j || sql[i].Ymd != j.Y * 10000 + j.M * 100 + j.D || sql[i].Key != key || back[i] != g || server != j)
+                wrong.Add($"{g:yyyy-MM-dd}: the cases {key}, SQL {sql[i].Y}/{sql[i].M}/{sql[i].D} ({sql[i].Ymd}, {sql[i].Key}, back {back[i]:yyyy-MM-dd}), the server {server.Year}/{server.Month}/{server.Day}");
         }
         Assert.True(wrong.Count == 0, $"{wrong.Count} days:\n" + string.Join("\n", wrong.Take(20)));
+        foreach (var (y, m, d) in TehranCases.NoSuchDays)
+            Assert.Null(await c.QuerySingleAsync<DateTime?>("select core.j2g(@y, @m, @d)", new { y, m, d }));
+    }
+
+    /// <summary>Every bucket of reports (<see cref="Buckets.Sql"/>: day, week, month, quarter, year, hour, weekday, month of
+    /// the year) gives in SQL the key the server's clock and calendar give (<see cref="Buckets.KeyOf"/>) every seven hours
+    /// from 1900 to 2040 — every hour of the day on every day of the week — and around every transition.</summary>
+    [DbFact]
+    public async Task SqlBucketsAreTheServersAtEveryInstant()
+    {
+        static string Server(string bucket, DateTime at) => bucket switch
+        {
+            "hour" => Jalali.ToTehran(at).Hour.ToString(CultureInfo.InvariantCulture),
+            "weekday" => Periods.WeekdayIndex(Jalali.ToTehran(at)).ToString(CultureInfo.InvariantCulture),
+            "month_of_year" => Jalali.Parts(at).Month.ToString(CultureInfo.InvariantCulture),
+            _ => Buckets.KeyOf(bucket, at),
+        };
+        var grid = TehranCases.Grid(7);
+        await using var c = await fx.Db.OpenAsync();
+        var got = (await c.QueryAsync<string>(
+            $"select concat_ws('|', {string.Join(", ", Buckets.All.Select(b => Buckets.Sql(b, "t")))}) from unnest(@at::timestamptz[]) with ordinality u(t, i) order by i",
+            new { at = grid.ToArray() }, commandTimeout: 300)).ToList();
+        Assert.Equal(grid.Count, got.Count);
+        var wrong = new List<string>();
+        for (var i = 0; i < grid.Count; i++)
+            if (string.Join("|", Buckets.All.Select(b => Server(b, grid[i]))) is var server && got[i] != server)
+                wrong.Add($"{grid[i]:O}: SQL {got[i]}, the server {server}");
+        Assert.True(wrong.Count == 0, $"{wrong.Count} of {grid.Count} instants ({string.Join("|", Buckets.All)}):\n" + string.Join("\n", wrong.Take(20)));
+    }
+
+    /// <summary>A form's date-only value (rpt.ts) is its day's Tehran midnight on the one clock, every day from 1900 to 2040
+    /// as the server reads it (<see cref="TehranClock.FromTehran"/>): +03:26 before 1314, and a day whose midnight the clocks
+    /// skipped (every first day of summer time) starts at the change.</summary>
+    [DbFact]
+    public async Task AFormsDateIsItsTehranMidnight()
+    {
+        var days = new List<DateTime>();
+        for (var d = new DateTime(1900, 1, 1); d.Year < 2041; d = d.AddDays(1)) days.Add(d);
+        await using var c = await fx.Db.OpenAsync();
+        var got = (await c.QueryAsync<DateTime>("select rpt.ts(d) from unnest(@d::text[]) with ordinality u(d, i) order by i",
+            new { d = days.Select(x => x.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray() }, commandTimeout: 300)).ToList();
+        Assert.Equal(days.Count, got.Count);
+        var wrong = days.Zip(got).Where(p => p.Second != TehranClock.FromTehran(p.First))
+            .Select(p => $"{p.First:yyyy-MM-dd}: {p.Second:O}, the server {TehranClock.FromTehran(p.First):O}").ToList();
+        Assert.True(wrong.Count == 0, $"{wrong.Count} days:\n" + string.Join("\n", wrong.Take(20)));
+        Assert.Equal(new DateTime(1930, 6, 13, 20, 34, 0), got[days.IndexOf(new DateTime(1930, 6, 14))]);
+        Assert.Equal(new DateTime(1978, 3, 24, 20, 0, 0), got[days.IndexOf(new DateTime(1978, 3, 25))]); // Tehran's 01:00
+        Assert.Equal(new DateTime(2021, 3, 21, 20, 30, 0), got[days.IndexOf(new DateTime(2021, 3, 22))]);
+    }
+
+    /// <summary>Nothing in SQL reads a named zone any more. The clock, the calendar and the keys of reports are immutable for
+    /// real, and the keys are inlined into the queries that call them — no function call a row but the calendar's
+    /// arithmetic (core.jalali_ymd), which is what keeps buckets over millions of rows fast; at -infinity and infinity the
+    /// clock keeps the instant and the keys are none (a report never fails on such a value).</summary>
+    [DbFact]
+    public async Task SqlReadsNoZoneAndItsClockIsImmutableAndInlined()
+    {
+        await using var c = await fx.Db.OpenAsync();
+        var zones = (await c.QueryAsync<string>("""
+            select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname not in ('pg_catalog', 'information_schema') and p.prosrc ~* 'asia/|''iran'''
+            """)).ToList();
+        Assert.True(zones.Count == 0, "functions that read a named zone: " + string.Join(", ", zones));
+
+        var volatility = (await c.QueryAsync<(string Name, string Volatility)>("""
+            select p.oid::regprocedure::text, p.provolatile::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where (n.nspname = 'core' and p.proname in ('tehran_offset', 'tehran_time', 'tehran_instant', 'jalali_ymd', 'jalali_day', 'j2g',
+                                                        'g2j', 'jalali_parts', 'jalali_year', 'jalali_month', 'jalali_date', 'jalali_quarter'))
+               or (n.nspname = 'rpt' and p.proname in ('jalali_week', 'weekday', 'hour', 'jalali_month_no'))
+            """)).ToList();
+        Assert.Equal(16, volatility.Count);
+        Assert.All(volatility, f => Assert.True(f.Volatility == "i", f.Name + " is not immutable"));
+
+        var plan = string.Join("\n", await c.QueryAsync<string>("""
+            explain verbose
+            select core.tehran_time(t), core.tehran_instant(w), core.jalali_date(t), core.jalali_month(t), core.jalali_year(t),
+                   rpt.jalali_week(t), rpt.weekday(t), rpt.hour(t), rpt.jalali_month_no(t)
+            from unnest(array[now()], array[localtimestamp]) u(t, w)
+            """));
+        foreach (var f in new[] { "tehran_offset", "tehran_time", "tehran_instant", "jalali_day", "jalali_date", "jalali_month", "jalali_year", "jalali_week", "weekday", "hour", "jalali_month_no" })
+            Assert.False(plan.Contains(f + "("), $"{f} is not inlined:\n{plan}");
+        Assert.Contains("jalali_ymd(", plan);
+        Assert.Contains("width_bucket(", plan);
+
+        var edges = await c.QuerySingleAsync<string?[]>("""
+            select array[core.tehran_time('infinity')::text, core.tehran_time('-infinity')::text, core.tehran_instant('infinity')::text,
+                         core.jalali_date('infinity'), rpt.jalali_week('-infinity'), core.jalali_month('-infinity'), core.jalali_quarter('infinity'),
+                         core.jalali_year('infinity')::text, rpt.hour('infinity')::text, rpt.weekday('-infinity')::text, rpt.jalali_month_no('infinity')::text]
+            """);
+        Assert.Equal(new string?[] { "infinity", "-infinity", "infinity", null, null, null, null, null, null, null, null }, edges);
     }
 }
 
