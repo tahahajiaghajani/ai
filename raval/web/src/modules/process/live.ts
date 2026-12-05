@@ -29,10 +29,16 @@ export function concerns(p: Pending, q: Query): boolean {
 /**
  * The refresh a kartable push triggers, coalesced: a busy group queue pushes to every member on every task event, and
  * every open kartable, home widget, task or case page used to refetch at once on each push. Now the kartable lists and
- * counts are refreshed at most once per window (only those on screen refetch; a fetch already running is not repeated),
- * and an open task or case page only when the push names its task or case.
+ * counts are refreshed at most once per window (only those on screen refetch), and an open task or case page only when
+ * the push names its task or case.
+ *
+ * Every push is followed by a fetch that starts after it: a fetch already on its way (the person's own refresh, the
+ * poll, the refresh of an earlier push on a slow server) may have read the server before the change. It is not
+ * cancelled — under load each refresh would cancel the one before it and no answer would ever arrive — but its query is
+ * refreshed once more when it ends.
  */
-export function createKartableRefresh(qc: Pick<QueryClient, "invalidateQueries">, windowMs = KARTABLE_REFRESH_MS, now: () => number = Date.now) {
+export function createKartableRefresh(qc: Pick<QueryClient, "invalidateQueries" | "getQueryCache">, windowMs = KARTABLE_REFRESH_MS,
+  now: () => number = Date.now) {
   let last = Number.NEGATIVE_INFINITY;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: Pending | undefined;
@@ -43,8 +49,15 @@ export function createKartableRefresh(qc: Pick<QueryClient, "invalidateQueries">
     pending = undefined;
     if (!p) return;
     last = now();
+    const page = (q: Query) => concerns(p, q);
+    const onTheirWay = qc.getQueryCache().findAll({ fetchStatus: "fetching", predicate: (q) => q.queryKey[0] === "kartable" || page(q) });
     void qc.invalidateQueries({ queryKey: ["kartable"] }, { cancelRefetch: false });
-    void qc.invalidateQueries({ predicate: (q) => concerns(p, q) }, { cancelRefetch: false });
+    void qc.invalidateQueries({ predicate: page }, { cancelRefetch: false });
+    for (const q of onTheirWay) {
+      // resolves when the fetch on its way ends (it is reused, not restarted); then one that reads the change
+      const again = () => qc.invalidateQueries({ queryKey: q.queryKey, exact: true }, { cancelRefetch: false });
+      void again().then(again);
+    }
   };
 
   return (data?: KartablePush) => {
