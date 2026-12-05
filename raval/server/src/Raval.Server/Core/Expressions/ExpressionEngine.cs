@@ -166,7 +166,8 @@ public sealed class ExpressionEngine
     private static string? HostClock(Prepared<Acornima.Ast.Script> prepared)
     {
         if (prepared.ReferencedGlobals?.Contains("Intl") == true) return HostClockError;
-        foreach (var n in Acornima.Ast.NodeExtensions.DescendantNodesAndSelf(prepared.Program))
+        if (prepared.Program is not { } program) return null;
+        foreach (var n in Acornima.Ast.NodeExtensions.DescendantNodesAndSelf(program))
             if (n is Acornima.Ast.CallExpression
                 {
                     Callee: Acornima.Ast.MemberExpression { Computed: false, Property: Acornima.Ast.Identifier { Name: "toLocaleString" or "toLocaleDateString" or "toLocaleTimeString" } },
