@@ -971,8 +971,8 @@ public sealed partial class EngineRun
     {
         var type = def.Type;
         var value = cycleOverride ?? def.Value;
-        if (cycleOverride is not null) type = cycleOverride.StartsWith("cron:") ? "cron" : "cycle";
-        if (type == "cron" && value.StartsWith("cron:")) value = value[5..];
+        if (cycleOverride is not null) type = cycleOverride.StartsWith("cron:", StringComparison.Ordinal) ? "cron" : "cycle";
+        if (type == "cron" && value.StartsWith("cron:", StringComparison.Ordinal)) value = value[5..];
         if (TimerSpec.IsExpression(value))
         {
             var v = Eval(TimerSpec.StripExpression(value), VarsFor(inst, t), "زمان‌سنج");

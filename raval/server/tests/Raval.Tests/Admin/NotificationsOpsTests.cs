@@ -117,7 +117,7 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
     [DbFact]
     public async Task BackupProducesDumpAndBlobMirror()
     {
-        if (Directory.Exists("/usr/lib/postgresql/16/bin")) app.Options.Db.PgBinDir = "/usr/lib/postgresql/16/bin";
+        app.Options.Db.PgBinDir = TestDb.PgBin;
         await app.User("op_admin", admin: true);
         var admin = await app.Login("op_admin");
         var blob = await app.Get<BlobStore>().Save(new MemoryStream(Encoding.UTF8.GetBytes("سند آزمایشی")), "doc.txt", "text/plain", null);
@@ -140,7 +140,7 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal("failed", (await app.WaitJob(Guid.Parse(bad.Str("jobId")), 60)).Status);
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.backups where status = 'failed')"));
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.notifications where kind = 'backup.failed')"));
-        if (Directory.Exists("/usr/lib/postgresql/16/bin")) app.Options.Db.PgBinDir = "/usr/lib/postgresql/16/bin"; else app.Options.Db.PgBinDir = null;
+        app.Options.Db.PgBinDir = TestDb.PgBin;
 
         var health = await admin.GetJson("/api/admin/health");
         var checks = health["checks"]!.AsArray().Select(c => c!.Str("key")).ToList();
@@ -289,6 +289,9 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.True(found["total"]!.GetValue<int>() >= 1);
         var csv = await admin.GetStringAsync("/api/admin/audit/export?format=csv&action=test.");
         Assert.Contains("test.tamper", csv);
+        // RFC 4180 line ends whichever system the server runs on
+        Assert.EndsWith("\r\n", csv);
+        Assert.DoesNotMatch("(?<!\r)\n", csv);
     }
 
     [DbFact]

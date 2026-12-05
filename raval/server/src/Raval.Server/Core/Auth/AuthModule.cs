@@ -37,7 +37,7 @@ public sealed class AuthModule : IModule
         g.MapPost("/login", Login).AllowAnonymous().RequireRateLimiting("login");
         g.MapPost("/logout", async (HttpContext http, UserContext who, SessionStore sessions) =>
         {
-            if (who.User is { } u && !u.SessionId.StartsWith("api:")) await sessions.Revoke(u.SessionId);
+            if (who.User is { } u && !u.SessionId.StartsWith("api:", StringComparison.Ordinal)) await sessions.Revoke(u.SessionId);
             http.Response.Cookies.Delete(AppInfo.SessionCookie);
             return Results.Ok(new { ok = true });
         }).AllowAnonymous();

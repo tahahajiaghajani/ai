@@ -1,8 +1,8 @@
 // Browser side of the validation parity: the same cases as server tests/Raval.Tests/Forms/FormValidatorTests.cs must give the same answers.
 // Run: npx vitest run --dir src/components/forms
 import { describe, expect, it } from "vitest";
-import { applyCalcs, validateForm } from "@/components/forms/FormRenderer";
-import type { FormSchema } from "@/components/forms/schema";
+import { applyCalcs, exprScope, fieldMode, validateForm } from "@/components/forms/FormRenderer";
+import type { FieldComponent, FormSchema } from "@/components/forms/schema";
 
 const S = (json: string) => JSON.parse(json) as FormSchema;
 
@@ -107,5 +107,27 @@ describe("parity with the server's FormValidator", () => {
     expect(validateForm(s, { items: [] }).items).toBeUndefined();
     expect(validateForm(s, { items: [{ title: "a" }, { title: "b" }, { title: "c" }, { title: "d" }] }).items).toBe("حداکثر ۳ ردیف مجاز است.");
     expect(validateForm(s, { items: [{ title: "a", qty: "x" }] }).items).toBe("ردیف ۱: عدد درست نیست.");
+  });
+
+  it("text helpers read values as the server does", () => {
+    const s = S(`{"components":[
+      {"type":"hidden","key":"ref"},
+      {"type":"number","key":"n","label":"عدد"},
+      {"type":"user","key":"manager","label":"مدیر"},
+      {"type":"multiselect","key":"tags","label":"برچسب‌ها","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"}]},
+      {"type":"calc","key":"code","label":"کد","calc":"upper(ref)"},
+      {"type":"calc","key":"note","label":"یادداشت","calc":"trim(n)"},
+      {"type":"calc","key":"isNew","label":"تازه","calc":"iif(contains(ref, 'n'), 'yes', 'no')"},
+      {"type":"calc","key":"boss","label":"مدیر","calc":"lower(manager.name) + faDigits(n)"},
+      {"type":"calc","key":"refLength","label":"طول","calc":"len(trim(ref))"},
+      {"type":"calc","key":"tagText","label":"برچسب‌ها","calc":"toText(tags)"},
+      {"type":"text","key":"title","label":"عنوان","visibleIf":"!startsWith(ref, 'n')"}]}`);
+    const title = s.components.find((c) => c.key === "title") as FieldComponent;
+    const d = applyCalcs(s, {});
+    expect([d.code, d.note, d.isNew, d.boss, d.refLength, d.tagText]).toEqual(["", "", "no", "", 0, ""]);
+    expect(fieldMode(title, exprScope(s, d)).visible).toBe(true);
+    const full = applyCalcs(s, { ref: "new-7", n: 12, tags: ["a", "b"] });
+    expect([full.code, full.note, full.isNew, full.boss, full.tagText]).toEqual(["NEW-7", "12", "yes", "۱۲", "a,b"]);
+    expect(fieldMode(title, exprScope(s, full)).visible).toBe(false);
   });
 });

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -913,6 +914,46 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         // staff who read only their own records do not get the form-wide numbers
         Assert.DoesNotContain(await Insights("rpt_clerk2", "anomaly"), Of);
         Assert.DoesNotContain(await Insights("rpt_clerk1", "anomaly"), Of);
+    }
+
+    [DbFact]
+    public async Task AnAnomalyInsightAPersianServerWroteIsReplacedAfterTheUpgrade()
+    {
+        // a form whose records burst yesterday: the daily job finds the unusual day
+        var (form, _) = await NewForm("rpt-upgrade", BranchSchema, null, (S.Manager, BuiltinLevels.Design.Id, null));
+        var today = Periods.Utc(Periods.LocalToday(DateTime.UtcNow));
+        await Db.Exec("""
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+            select gen_random_uuid(), @form, 1, 'U-' || d, '{"branch":"tehran"}'::jsonb, 'submitted', @owner, @owner, @today - make_interval(days => d) + interval '12 hours', now()
+            from generate_series(2, 61) d;
+            insert into forms.records (id, form_id, form_version, number, data, status, owner_id, created_by, created_at, updated_at)
+            select gen_random_uuid(), @form, 1, 'B-' || n, '{"branch":"tehran"}'::jsonb, 'submitted', @owner, @owner, @today - interval '12 hours', now()
+            from generate_series(1, 30) n;
+            """, new { form, today, owner = S.Manager });
+        Fresh();
+        await GenerateInsights();
+        var dataset = FormDatasets.KeyOf("rpt-upgrade");
+        async Task<List<string>> Open() => [.. await Db.Query<string>(
+            "select fingerprint from rpt.insights where kind = 'anomaly' and dismissed_at is null and scope->>'dataset' = @dataset", new { dataset })];
+        var fingerprint = Assert.Single(await Open());
+        Assert.Matches(@":20\d{6}$", fingerprint); // the Gregorian day
+
+        // the same insight as a server whose account was set to Persian wrote it before raval.exe pinned the invariant
+        // culture: "yyyyMMdd" in fa-IR's Persian calendar
+        var day = DateTime.ParseExact(fingerprint[^8..], "yyyyMMdd", CultureInfo.InvariantCulture);
+        var pc = new PersianCalendar();
+        var persian = $"{fingerprint[..^8]}{pc.GetYear(day):0000}{pc.GetMonth(day):00}{pc.GetDayOfMonth(day):00}";
+        await Db.Exec("update rpt.insights set fingerprint = @persian where fingerprint = @fingerprint", new { persian, fingerprint });
+
+        // the upgrade's migration (the database here was migrated before the row was written), then the new version's
+        // first daily run replaces the insight: one, not the old one beside the new
+        var upgrade = Migrator.Embedded().Single(m => m.Name == "0404_insights_gregorian_fingerprints.sql");
+        await Db.Exec(upgrade.Sql);
+        Assert.Equal([fingerprint], await Open());
+        await GenerateInsights();
+        Assert.Equal([fingerprint], await Open());
+        await Db.Exec(upgrade.Sql); // once more: nothing left to change
+        Assert.Equal([fingerprint], await Open());
     }
 
     [DbFact]

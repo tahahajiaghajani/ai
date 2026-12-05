@@ -175,9 +175,10 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
         var timeline = await queries.Timeline(instanceId, ct);
         var initiator = inst.InitiatorId is { } ini ? await db.Scalar<string?>("select display_name from iam.users where id = @ini", new { ini }, ct) : null;
         var open = await db.Query<string>("select name from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting')", new { instanceId }, ct);
+        // '\n' and not AppendLine (the OS newline): the Windows service sends the model the prompt the tests see
         var facts = new StringBuilder();
-        facts.AppendLine($"فرایند: {p.Name} · پرونده {inst.Number} · {inst.Title}");
-        facts.AppendLine($"آغاز: {Jalali.Format(inst.StartedAt, true)} توسط {initiator ?? "سامانه"} · وضعیت: {StatusLabel(inst.Status)}");
+        facts.Append($"فرایند: {p.Name} · پرونده {inst.Number} · {inst.Title}").Append('\n');
+        facts.Append($"آغاز: {Jalali.Format(inst.StartedAt, true)} توسط {initiator ?? "سامانه"} · وضعیت: {StatusLabel(inst.Status)}").Append('\n');
         foreach (var e in timeline.TakeLast(60))
         {
             var at = e["at"]?.GetValue<DateTime>() is { } d ? Jalali.Format(d, true) : "";
@@ -189,11 +190,11 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
                 "comment" => $"{at} — نظر {e["actorName"]}: {Truncate(e["note"]?.GetValue<string>(), 300)}",
                 _ => null,
             };
-            if (line is not null) facts.AppendLine(line);
+            if (line is not null) facts.Append(line).Append('\n');
         }
         var vars = new StringBuilder();
         foreach (var (k, v) in (await Readable(who, inst, rights, ct)).Take(40))
-            vars.AppendLine($"{k}: {Truncate(v is JsonValue jv && jv.TryGetValue<string>(out var sv) ? sv : v!.ToJsonString(), 200)}");
+            vars.Append($"{k}: {Truncate(v is JsonValue jv && jv.TryGetValue<string>(out var sv) ? sv : v!.ToJsonString(), 200)}").Append('\n');
         var fallback = $"{ProcessText.Case(inst.Number)} در فرایند «{p.Name}» در {Jalali.Format(inst.StartedAt, true, true)} " +
                        $"{(initiator is null ? "" : $"توسط {initiator} ")}آغاز شد. وضعیت: {StatusLabel(inst.Status)}." +
                        (open.Any() ? $" مرحلهٔ جاری: {string.Join("، ", open)}." : "") +

@@ -135,7 +135,7 @@ public static class AiGatewayExtensions
     public static JsonNode? TryParse(string text)
     {
         var s = text.Trim();
-        if (s.StartsWith("```")) s = s.Trim('`').Trim();
+        if (s.StartsWith("```", StringComparison.Ordinal)) s = s.Trim('`').Trim();
         if (s.StartsWith("json", StringComparison.OrdinalIgnoreCase)) s = s[4..];
         var start = s.IndexOfAny(['{', '[']);
         var end = s.LastIndexOfAny(['}', ']']);

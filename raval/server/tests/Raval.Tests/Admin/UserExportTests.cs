@@ -17,6 +17,9 @@ public class UserExportTests(AdminApp app) : IClassFixture<AdminApp>
         // the reported way: the page always sent status= (and q=) even with no filter
         var csv = await admin.GetStringAsync("/api/admin/users/export?format=csv&q=&status=");
         Assert.Contains("ux_one", csv);
+        // RFC 4180 line ends whichever system the server runs on
+        Assert.EndsWith("\r\n", csv);
+        Assert.DoesNotMatch("(?<!\r)\n", csv);
         Assert.Contains("ux_two", csv);
         var listed = await admin.GetJson("/api/admin/users?q=&status=&source=");
         Assert.Contains(listed["items"]!.AsArray(), u => u!.Str("username") == "ux_one");

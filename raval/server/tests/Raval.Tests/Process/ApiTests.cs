@@ -385,6 +385,7 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.True(sum["ai"]!.GetValue<bool>());
         var prompt = string.Join("\n", app.Ai.Requests.SelectMany(x => x.Messages).Select(m => m.Content));
         Assert.DoesNotContain("0012345679", prompt);
+        Assert.DoesNotContain('\r', prompt); // the same lines from the Windows service
         Assert.Contains("amount", prompt);
         app.Ai.Available = false;
         var plain = await c.PostJson($"/api/instances/{r.InstanceId}/ai/summary", new { });

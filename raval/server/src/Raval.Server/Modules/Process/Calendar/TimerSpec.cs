@@ -126,13 +126,13 @@ public static class TimerSpec
     public static bool IsExpression(string value)
     {
         var v = value.Trim();
-        return (v.StartsWith("${") || v.StartsWith("#{") || v.StartsWith("{{")) && v.EndsWith('}');
+        return (v.StartsWith("${", StringComparison.Ordinal) || v.StartsWith("#{", StringComparison.Ordinal) || v.StartsWith("{{", StringComparison.Ordinal)) && v.EndsWith('}');
     }
 
     public static string StripExpression(string value)
     {
         var v = value.Trim();
-        if (v.StartsWith("{{")) return v[2..^2].Trim();
+        if (v.StartsWith("{{", StringComparison.Ordinal)) return v[2..^2].Trim();
         return v[2..^1].Trim();
     }
 }

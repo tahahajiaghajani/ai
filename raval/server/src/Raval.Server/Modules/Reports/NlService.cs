@@ -179,19 +179,20 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         var candidates = guesses.Count > 0 ? guesses.ToList() : visible.Select(v => v.Dataset).Take(25).ToList();
         var schema = Schema(candidates);
         var (jy, jm, jd) = Jalali.Parts(sc.NowUtc);
+        // '\n' and not AppendLine (the OS newline): the Windows service sends the model the prompt the tests see
         var prompt = new StringBuilder();
-        prompt.AppendLine("تو پرسش فارسی کاربر را به «مشخصهٔ گزارش» (JSON) تبدیل می‌کنی؛ SQL نمی‌نویسی و عددی حدس نمی‌زنی.");
-        prompt.AppendLine($"امروز {Periods.FaDate(jy, jm, jd)} (تقویم جلالی) است.");
-        prompt.AppendLine("قواعد: فقط کلیدهای فهرست‌شده را به کار ببر. اگر سنجه‌ای گفته نشده، agg=count بدون field.");
-        prompt.AppendLine("برای «به تفکیک/بر اساس/هر X» آن فیلد را در dimensions بگذار؛ برای تفکیک زمانی یک فیلد تاریخ با bucket (day، week، jalali_month، jalali_quarter، jalali_year، hour، weekday).");
-        prompt.AppendLine("برای «N تای اول/برتر» sort=desc و limit=N. فیلتر گزینه‌ای را با value گزینه بنویس، نه برچسب آن.");
-        prompt.AppendLine("بازهٔ زمانی: timePreset (today، yesterday، this_week، last_week، this_month، last_month، this_quarter، last_quarter، this_year، last_year) یا lastN+lastUnit یا jalaliYear (+jalaliMonth).");
-        prompt.AppendLine("عملگرهای فیلتر: eq ne gt gte lt lte in nin contains between empty notEmpty isMe inMyUnit withinLastDays olderThanDays.");
-        prompt.AppendLine();
-        prompt.AppendLine("منبع‌های داده:");
-        foreach (var ds in candidates) prompt.AppendLine(DescribeForModel(ds));
+        prompt.Append("تو پرسش فارسی کاربر را به «مشخصهٔ گزارش» (JSON) تبدیل می‌کنی؛ SQL نمی‌نویسی و عددی حدس نمی‌زنی.").Append('\n');
+        prompt.Append($"امروز {Periods.FaDate(jy, jm, jd)} (تقویم جلالی) است.").Append('\n');
+        prompt.Append("قواعد: فقط کلیدهای فهرست‌شده را به کار ببر. اگر سنجه‌ای گفته نشده، agg=count بدون field.").Append('\n');
+        prompt.Append("برای «به تفکیک/بر اساس/هر X» آن فیلد را در dimensions بگذار؛ برای تفکیک زمانی یک فیلد تاریخ با bucket (day، week، jalali_month، jalali_quarter، jalali_year، hour، weekday).").Append('\n');
+        prompt.Append("برای «N تای اول/برتر» sort=desc و limit=N. فیلتر گزینه‌ای را با value گزینه بنویس، نه برچسب آن.").Append('\n');
+        prompt.Append("بازهٔ زمانی: timePreset (today، yesterday، this_week، last_week، this_month، last_month، this_quarter، last_quarter، this_year، last_year) یا lastN+lastUnit یا jalaliYear (+jalaliMonth).").Append('\n');
+        prompt.Append("عملگرهای فیلتر: eq ne gt gte lt lte in nin contains between empty notEmpty isMe inMyUnit withinLastDays olderThanDays.").Append('\n');
+        prompt.Append('\n');
+        prompt.Append("منبع‌های داده:").Append('\n');
+        foreach (var ds in candidates) prompt.Append(DescribeForModel(ds)).Append('\n');
         if (rules is not null)
-            prompt.AppendLine().AppendLine("برداشت اولیهٔ تحلیل‌گر قاعده‌محور (ممکن است ناقص باشد): " + rules.ToJson().ToJsonString(Json.Options));
+            prompt.Append('\n').Append("برداشت اولیهٔ تحلیل‌گر قاعده‌محور (ممکن است ناقص باشد): " + rules.ToJson().ToJsonString(Json.Options)).Append('\n');
         var answer = await ai.ChatJson([ChatMessage.System(prompt.ToString()), ChatMessage.User(q)], schema,
             new AiCaller(sc.Who.User?.Id, "reports.nl", AiPriority.Interactive), 700, ct: ct);
         var spec = FromModel(answer, candidates, visible);

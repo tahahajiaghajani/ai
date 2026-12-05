@@ -739,10 +739,10 @@ public class LlamaRuntimeTests : IAsyncLifetime
         Assert.True(again.FullOffload, string.Join(" | ", again.Warnings));
     }
 
-    [Fact]
+    [UnixFact("the stand-in llama-server is a shell script; Windows runs only a program named llama-server.exe")]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
     public async Task CancelledGpuRedetectKeepsTheDevicesItHad()
     {
-        if (OperatingSystem.IsWindows()) return; // the stand-in llama-server below is a shell script
         var dir = Path.Combine(_dir, "llama", "vulkan");
         Directory.CreateDirectory(dir);
         var exe = Path.Combine(dir, LlamaDevices.ExeName);
@@ -772,5 +772,15 @@ public class LlamaRuntimeTests : IAsyncLifetime
         await Wait.Until(() => _host.Started.Count == 2 && _runtime.View(ModelRoles.Chat).State == RoleState.Ready, 10_000, "restarted with chat-b");
         Assert.Equal("chat-b", _runtime.View(ModelRoles.Chat).Model!.Name);
         Assert.EndsWith("chat-b.gguf", _host.Started.Last().Args[1]);
+    }
+}
+
+/// <summary>A fact that needs a Unix stand-in program: on Windows it is reported as skipped, with the reason, rather than
+/// passing without running.</summary>
+public sealed class UnixFactAttribute : FactAttribute
+{
+    public UnixFactAttribute(string windows)
+    {
+        if (OperatingSystem.IsWindows()) Skip = windows;
     }
 }

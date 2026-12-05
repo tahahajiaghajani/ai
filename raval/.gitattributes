@@ -1,0 +1,12 @@
+# Raval is built and installed on Windows, where Git for Windows checks text files out with CRLF (core.autocrlf=true,
+# also on the CI runners). Text files are checked out with LF on every platform instead, so the Windows build (raval.exe,
+# the web app, the installer) compiles and embeds the bytes the tests ran with: C# raw string literals, the migrations
+# the Migrator hashes, JSON test cases and fixtures read byte for byte, deps.json (whose hash names the CI cache).
+* text=auto eol=lf
+# What Windows people and programs read as it is keeps the platform's line endings: the PowerShell scripts (Windows
+# PowerShell 5.1 runs them on build machines), the guide and licence texts copied into the installation (the Notepad of
+# Windows Server 2016 shows an LF-only file as one line); Inno Setup's script stays CRLF as it is committed.
+*.ps1 text !eol
+*.md text !eol
+*.txt text !eol
+*.iss -text !eol

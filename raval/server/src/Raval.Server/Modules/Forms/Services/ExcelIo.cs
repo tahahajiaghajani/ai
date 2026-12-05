@@ -92,9 +92,10 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         string type;
         if (format == "csv")
         {
+            // CRLF line ends (RFC 4180) on every system, not the OS's NewLine
             var sb = new StringBuilder();
-            sb.AppendLine(string.Join(",", columns.Select(c => Csv(Header(c)))));
-            for (var r = 0; r < items.Count; r++) sb.AppendLine(string.Join(",", columns.Select(c => CsvCell(Cell(r, c)))));
+            sb.Append(string.Join(",", columns.Select(c => Csv(Header(c))))).Append("\r\n");
+            for (var r = 0; r < items.Count; r++) sb.Append(string.Join(",", columns.Select(c => CsvCell(Cell(r, c))))).Append("\r\n");
             bytes = [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(sb.ToString())];
             name = form.Key + ".csv";
             type = "text/csv; charset=utf-8";
@@ -126,7 +127,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                         for (var c = 0; c < cols.Count; c++)
                         {
                             var v = gr[cols[c].Key];
-                            SetCell(gs.Cell(line, c + 2), FieldTypes.Numeric.Contains(cols[c].Type) && J.Num(v) is { } n ? n : v is JsonValue jv && J.Text(jv)?.StartsWith("••") == true ? J.Text(v) : ValueText.Display(cols[c], v));
+                            SetCell(gs.Cell(line, c + 2), FieldTypes.Numeric.Contains(cols[c].Type) && J.Num(v) is { } n ? n : v is JsonValue jv && J.Text(jv)?.StartsWith("••", StringComparison.Ordinal) == true ? J.Text(v) : ValueText.Display(cols[c], v));
                         }
                         line++;
                     }

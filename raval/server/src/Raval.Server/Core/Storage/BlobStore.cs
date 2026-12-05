@@ -157,13 +157,19 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         return sp < 0 ? (cmd, "") : (cmd[..sp], cmd[(sp + 1)..]);
     }
 
+    /// <summary>The name a file is stored and downloaded under: its last path segment, without the characters no Windows
+    /// file name may hold. Fixed rather than the OS's: Path.GetInvalidFileNameChars is only '/' and NUL on Linux, and
+    /// Path.GetFileName drops a leading "x:" on Windows; the people downloading are on Windows either way.</summary>
     public static string SafeName(string name)
     {
-        name = Path.GetFileName(name.Replace('\\', '/'));
-        foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+        name = name.Replace('\\', '/');
+        name = name[(name.LastIndexOf('/') + 1)..];
+        foreach (var c in NotInFileNames) name = name.Replace(c, '_');
         if (name.Length > 200) name = name[..150] + Path.GetExtension(name);
         return string.IsNullOrWhiteSpace(name) ? "file" : name;
     }
+
+    private static readonly char[] NotInFileNames = ['"', '<', '>', '|', ':', '*', '?', .. Enumerable.Range(0, 32).Select(i => (char)i)];
 
     /// <summary>The type of a file by its extension (lower case, with the dot); unknown extensions, scripts and
     /// style sheets are application/octet-stream, which browsers never run.</summary>

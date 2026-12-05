@@ -209,6 +209,7 @@ public class RqlApiTests(TestApp app) : IClassFixture<TestApp>
             Assert.NotNull(request.JsonSchema);
             var prompt = string.Join("\n", request.Messages.Select(m => m.Content));
             Assert.Contains("amount | مبلغ | عدد", prompt);
+            Assert.DoesNotContain('\r', prompt); // the same lines from the Windows service
             Assert.Contains("«در حال بررسی»", prompt);
             Assert.Contains("«تهران»", prompt);
             // never record values, never a sensitive field (not even its options)

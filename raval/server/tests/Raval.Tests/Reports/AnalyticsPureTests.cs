@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Analytics;
@@ -122,6 +123,22 @@ public class AnalyticsPureTests
         var a = Assert.Single(found);
         Assert.Equal(("up", series[66].Item1), (a.Direction, a.Day));
         Assert.Equal("critical", a.Severity);
+    }
+
+    [Fact]
+    public void AnAnomalysFingerprintHasTheGregorianDayInEveryCulture()
+    {
+        // the key that replaces yesterday's insight with today's: on a thread set to Persian (fa-IR), whose own calendar is
+        // the Persian one, it stays the day of the anomaly's data (the migration 0404 rewrote those written otherwise)
+        string? fingerprint = null;
+        var thread = new Thread(() =>
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fa-IR");
+            fingerprint = InsightsJob.AnomalyFingerprint("form:loans", new DateTime(2026, 12, 3, 20, 30, 0, DateTimeKind.Utc));
+        });
+        thread.Start();
+        thread.Join();
+        Assert.Equal("anomaly:form:loans:20261203", fingerprint);
     }
 
     [Fact]

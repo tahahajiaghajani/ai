@@ -239,6 +239,9 @@ public class FormsApiTests(TestApp app) : IClassFixture<TestApp>
         var csv = await admin.GetAsync($"/api/forms/{formId}/export?format=csv&q=" + Uri.EscapeDataString("مشتری 3"));
         var text = Encoding.UTF8.GetString(await csv.Content.ReadAsByteArrayAsync());
         Assert.Contains("مشتری 3", text);
+        // RFC 4180 line ends whichever system the server runs on
+        Assert.EndsWith("\r\n", text);
+        Assert.DoesNotMatch("(?<!\r)\n", text);
         Assert.DoesNotContain("مشتری 4", text);
         await using var c = await app.Database.Db.OpenAsync();
         Assert.Equal(3, await c.ExecuteScalarAsync<long>("select count(*) from core.audit_log where action = 'forms.exported' and object_id = @id", new { id = formId.ToString() }));
@@ -398,6 +401,7 @@ public class FormsApiTests(TestApp app) : IClassFixture<TestApp>
             Assert.Equal(75000000, values["amount"]!.GetValue<long>());
             var sent = string.Join("\n", app.Ai.Requests.SelectMany(r => r.Messages).Select(m => m.Content)) + app.Ai.Requests.Last().JsonSchema!.ToJsonString();
             Assert.DoesNotContain("nationalCode", sent);                              // sensitive field never described to the model
+            Assert.DoesNotContain('\r', sent);                                       // the same lines from the Windows service
             Assert.DoesNotContain("0499370899", sent);                                // nor its value in the text
             Assert.Contains("[محرمانه]", sent);
 

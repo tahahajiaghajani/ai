@@ -23,7 +23,7 @@ public static class DocumentText
             ".docx" => Docx(bytes),
             ".txt" or ".md" or ".csv" or ".json" or ".xml" or ".html" or ".htm" => Plain(bytes),
             _ when type == "application/pdf" => Pdf(bytes),
-            _ when type.StartsWith("text/") => Plain(bytes),
+            _ when type.StartsWith("text/", StringComparison.Ordinal) => Plain(bytes),
             _ => null,
         };
         if (text is null) return null;

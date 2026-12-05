@@ -149,7 +149,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         try
         {
             var password = options.Server.CertificatePassword;
-            if (password is not null && password.StartsWith("v1:") && services.GetService<SecretProtector>() is { } p) password = p.Unprotect(password);
+            if (password is not null && password.StartsWith("v1:", StringComparison.Ordinal) && services.GetService<SecretProtector>() is { } p) password = p.Unprotect(password);
             using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password);
             var days = (cert.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays;
             var status = days < 7 ? "critical" : days < 30 ? "warning" : "ok";

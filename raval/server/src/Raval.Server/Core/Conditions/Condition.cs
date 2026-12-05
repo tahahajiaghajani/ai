@@ -153,7 +153,7 @@ public static class ConditionEvaluator
 
         var name = o["field"]?.GetValue<string>() ?? "";
         var op = o["op"]?.GetValue<string>() ?? "eq";
-        var left = name.StartsWith("user.") || name.StartsWith("env.") ? ctx.Ref(name) : field(name);
+        var left = name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal) ? ctx.Ref(name) : field(name);
         var right = o["ref"] is JsonValue r ? ctx.Ref(r.GetValue<string>()) : o["value"];
 
         switch (op)
@@ -670,7 +670,7 @@ public sealed class ConditionSql
         var op = o["op"]?.GetValue<string>() ?? "eq";
         JsonNode? right = o["ref"] is JsonValue r ? _ctx.Ref(r.GetValue<string>()) : o["value"];
 
-        if (name.StartsWith("user.") || name.StartsWith("env."))
+        if (name.StartsWith("user.", StringComparison.Ordinal) || name.StartsWith("env.", StringComparison.Ordinal))
         {
             // no row column involved: decide now
             var bound = ConditionEvaluator.Evaluate(o, _ => null, _ctx);

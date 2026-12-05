@@ -34,9 +34,10 @@ internal static class Proc
         if (!OperatingSystem.IsWindows()) return new UTF8Encoding(false);
         try
         {
-            // console programs (sc.exe, icacls, netsh) write in the OEM code page
+            // console programs (sc.exe, icacls, netsh) write in the system's OEM code page (720 on a Persian Windows), not
+            // in the process culture's: raval.exe runs with the invariant culture (ProcessCulture), whose is always 437
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            return Encoding.GetEncoding((int)Win32.GetOEMCP());
         }
         catch { return Encoding.Default; }
     });

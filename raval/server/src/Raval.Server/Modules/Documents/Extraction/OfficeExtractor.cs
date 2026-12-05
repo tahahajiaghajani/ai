@@ -92,7 +92,7 @@ internal static class OfficeExtractor
             if (st.StyleParagraphProperties?.OutlineLevel?.Val?.Value is int ol) return ol;
             var name = (st.StyleName?.Val?.Value ?? "").Trim().ToLowerInvariant();
             if (name == "title") return 0;
-            if (name.StartsWith("heading ") && int.TryParse(name[8..], out var h)) return h - 1;
+            if (name.StartsWith("heading ", StringComparison.Ordinal) && int.TryParse(name[8..], out var h)) return h - 1;
             if (st.BasedOn?.Val?.Value is { } b && all.TryGetValue(b, out var parent)) return Level(parent, depth + 1);
             return null;
         }

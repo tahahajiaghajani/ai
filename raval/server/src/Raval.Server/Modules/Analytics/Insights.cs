@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -128,6 +129,15 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
 
     private static JsonObject ScopeOf(ProcessRow p) => new() { ["processId"] = p.Id.ToString(), ["processName"] = p.Name };
 
+    /// <summary>
+    /// An anomaly insight's fingerprint: what it is about and its day as the Gregorian yyyyMMdd of <c>data.day</c>, in any
+    /// culture. Before raval.exe pinned the invariant culture a server whose account was set to Persian wrote the Persian
+    /// calendar's day here (anomaly:…:14050912); migration 0404 rewrote those, so the first run after the upgrade replaces
+    /// them instead of showing each anomaly twice.
+    /// </summary>
+    internal static string AnomalyFingerprint(string subject, DateTime day) =>
+        "anomaly:" + subject + ":" + day.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+
     public async Task<List<InsightDraft>> Generate(CancellationToken ct)
     {
         // insights are read by everyone who reads all of the process or form (InsightStore.CanRead): count only what they all see
@@ -160,7 +170,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         foreach (var a in (await analytics.Anomalies(sc, p.Id, 2, ct)).Take(3))
         {
             var label = AnalyticsService.Metrics[a.Metric];
-            list.Add(new InsightDraft("anomaly", $"anomaly:{p.Id}:{a.Metric}:{a.Day.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)}", ScopeOf(p), p.SecurableId,
+            list.Add(new InsightDraft("anomaly", AnomalyFingerprint($"{p.Id}:{a.Metric}", a.Day), ScopeOf(p), p.SecurableId,
                 $"{(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی {label} در «{name}»",
                 $"{label} در {Jalali.Format(a.Day, persianDigits: true)}: {Fmt.Number(a.Value, 0)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} در روزهای مشابه.",
                 JsonSerializer.SerializeToNode(a, Json.Options), a.Severity, TimeSpan.FromDays(7)));
@@ -225,7 +235,7 @@ public sealed class InsightsJob(Db db, AnalyticsService analytics, ReportEngine 
         var series = r.Rows.Select(x => (Day: Buckets.StartOf("day", x["d0"]?.ToString()) ?? today, Value: (double)(ReportEngine.Num(x["m0"]) ?? 0))).ToList();
         var list = new List<InsightDraft>();
         foreach (var a in AnomalyDetector.Scan("records", series, 2).Take(1))
-            list.Add(new InsightDraft("anomaly", $"anomaly:{ds.Key}:{a.Day.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)}", new JsonObject { ["formId"] = ds.FormId?.ToString(), ["dataset"] = ds.Key, ["formName"] = ds.Label },
+            list.Add(new InsightDraft("anomaly", AnomalyFingerprint(ds.Key, a.Day), new JsonObject { ["formId"] = ds.FormId?.ToString(), ["dataset"] = ds.Key, ["formName"] = ds.Label },
                 ds.SecurableId, $"{(a.Direction == "up" ? "افزایش" : "کاهش")} غیرعادی ثبت «{ds.Label}»",
                 $"{Fmt.Number(a.Value, 0)} مورد در {Jalali.Format(a.Day, persianDigits: true)} در برابر میانهٔ {Fmt.Number(a.Baseline, 1)} در روزهای مشابه.",
                 JsonSerializer.SerializeToNode(a, Json.Options), a.Severity, TimeSpan.FromDays(7)));
