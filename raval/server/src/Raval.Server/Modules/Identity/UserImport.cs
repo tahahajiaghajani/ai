@@ -53,6 +53,12 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     private const long MaxXlsxUnpacked = 200L * 1024 * 1024;
     /// <summary>The import's commit body (the previewed rows as JSON), well above what a <see cref="MaxFileMb"/> file gives.</summary>
     public const long MaxCommitBytes = 64L * 1024 * 1024;
+    /// <summary>Local groups one row may name (a cell of thousands is not read name by name).</summary>
+    public const int MaxGroupsPerRow = 100;
+    /// <summary>Messages listed per row (the last of them says how many more there are) …</summary>
+    private const int MaxRowMessages = 5;
+    /// <summary>… and in all: past it, a row lists only its first message (and how many more it has).</summary>
+    private const int MaxMessages = 5_000;
 
     private static readonly (string Key, string Header, string[] Aliases)[] Columns =
     [
@@ -101,6 +107,13 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             if (col.Key is not null && !map.ContainsValue(col.Key)) map[i] = col.Key;
         }
         if (!map.ContainsValue("username")) throw ApiException.BadRequest("ستون «نام کاربری» (username) در سطر اول فایل پیدا نشد.");
+        // the attribute columns are checked once, by their names in the header, not once per row
+        var badNames = attrs.Values.Where(n => !IdentityText.AttributeKeyPattern().IsMatch(n)).Distinct().ToList();
+        if (badNames.Count > 0)
+            throw ApiException.BadRequest((badNames.Count == 1 ? "نام ستون ویژگی " : "نام ستون‌های ویژگی ") + Quoted(badNames, "ستون") +
+                                          " درست نیست: نام ویژگی باید با حرف لاتین شروع شود و فقط حرف، عدد و _ داشته باشد.");
+        if (attrs.Values.Distinct().Count() > IdentityText.MaxAttributes)
+            throw ApiException.BadRequest($"فایل بیش از {PersianText.FormatNumber(IdentityText.MaxAttributes)} ستون ویژگی دارد؛ هر کاربر بیش از این ویژگی ندارد.");
         if (table.Rows.Count > MaxRows) throw ApiException.BadRequest($"حداکثر {PersianText.FormatNumber(MaxRows)} سطر در هر بار.");
         var rows = new List<ImportRowInput>();
         foreach (var (row, cells) in table.Rows)
@@ -295,8 +308,39 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         return l;
     }
 
+    private static readonly char[] ListSeparators = [',', '،', ';', '|'];
+
     private static string[] SplitList(string? s) =>
-        string.IsNullOrWhiteSpace(s) ? [] : s.Split([',', '،', ';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string.IsNullOrWhiteSpace(s) ? [] : s.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>The group names of a row: at most one past <see cref="MaxGroupsPerRow"/> (the rest of a longer list is not split).</summary>
+    private static string[] GroupNames(string? s) =>
+        string.IsNullOrWhiteSpace(s) ? [] : s.Split(ListSeparators, MaxGroupsPerRow + 1, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>«a»، «b»، «c» and how many more <paramref name="noun"/>s: a message that stays short whatever the file holds.</summary>
+    private static string Quoted(IReadOnlyList<string> names, string noun)
+    {
+        const int shown = 3;
+        var quoted = string.Join("، ", names.Take(shown).Select(n => $"«{(n.Length > 60 ? n[..60] + "…" : n)}»"));
+        return names.Count <= shown ? quoted : $"{quoted} و {PersianText.FormatNumber(names.Count - shown)} {noun} دیگر";
+    }
+
+    /// <summary>
+    /// The messages of the preview and the commit stay proportionate to the file: at most <see cref="MaxRowMessages"/>
+    /// per row (the last says how many more), and once <see cref="MaxMessages"/> are listed, one per row.
+    /// </summary>
+    private static void Compact(List<RowResult> results)
+    {
+        var listed = 0;
+        for (var i = 0; i < results.Count; i++)
+        {
+            var r = results[i];
+            var cap = listed >= MaxMessages ? 1 : MaxRowMessages - 1;
+            if (r.Errors.Count > cap + 1)
+                results[i] = r = r with { Errors = [.. r.Errors.Take(cap), $"و {PersianText.FormatNumber(r.Errors.Count - cap)} خطای دیگر."] };
+            listed += r.Errors.Count;
+        }
+    }
 
     private static string? NormalizeStatus(string? s) => s is null ? null : PersianText.Normalize(s).Trim() switch
     {
@@ -350,8 +394,10 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 if (string.Equals(mgr, r.Username, StringComparison.OrdinalIgnoreCase)) errors.Add("کاربر نمی‌تواند مدیر خودش باشد.");
                 else if (!lookup.Users.ContainsKey(mgr) && !inFile.ContainsKey(mgr)) errors.Add($"مدیر «{mgr}» پیدا نشد.");
             }
-            foreach (var g in SplitList(r.Groups))
-                if (!lookup.Groups.ContainsKey(PersianText.Normalize(g))) errors.Add($"گروه محلی «{g}» پیدا نشد.");
+            var groups = GroupNames(r.Groups);
+            if (groups.Length > MaxGroupsPerRow) errors.Add($"بیش از {PersianText.FormatNumber(MaxGroupsPerRow)} گروه در یک سطر آمده است.");
+            else if (groups.Where(g => !lookup.Groups.ContainsKey(PersianText.Normalize(g))).Distinct().ToList() is { Count: > 0 } missing)
+                errors.Add(missing.Count == 1 ? $"گروه محلی «{missing[0]}» پیدا نشد." : $"گروه‌های محلی {Quoted(missing, "گروه")} پیدا نشدند.");
             if (NormalizeStatus(r.Status) == "?") errors.Add("وضعیت باید «فعال» یا «غیرفعال» باشد.");
             if (r.Password is { } pwd)
             {
@@ -470,7 +516,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             if (cur is not null)
                 try { await access.DemandContains(who, cur.Id, ct); }
                 catch (ApiException e) { errors.Add(e.Message); }
-            foreach (var g in SplitList(d.Groups))
+            foreach (var g in GroupNames(d.Groups))
             {
                 var gid = lookup.Groups[PersianText.Normalize(g)];
                 if (!manageGroups && !owned.Contains(gid)) errors.Add($"افزودن به گروه «{g}» دسترسی مدیریت گروه‌ها یا مالکیت آن گروه را می‌خواهد.");
@@ -503,6 +549,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     {
         var results = await Validate(rows, mode, ct);
         await Authorize(who, results, await LoadLookup(ct), ct);
+        Compact(results);
         return new
         {
             rows = results,
@@ -625,7 +672,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                     var mid = ids.TryGetValue(mgr, out var inFile) ? inFile : lookup.Users[mgr].Id;
                     await c.ExecuteAsync(tx.Cmd("update iam.users set manager_id = @mid where id = @id", new { id, mid }, ct));
                 }
-                foreach (var g in SplitList(r.Data.Groups))
+                foreach (var g in GroupNames(r.Data.Groups))
                 {
                     var gid = lookup.Groups[PersianText.Normalize(g)];
                     await sod.Enforce(who, id, "group", gid, tx, ct);
@@ -643,6 +690,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             await audit.Log(who, "user.imported", "user", null, new { created, updated, rejected = results.Count - ok.Count, mode, source }, tx: tx, ct: ct);
         }, ct);
         foreach (var id in touched) access.InvalidatePrincipals(id);
+        Compact(results);
         return new
         {
             created,

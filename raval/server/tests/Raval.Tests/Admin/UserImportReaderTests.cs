@@ -407,3 +407,57 @@ public class UserImportEndpointTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(UserImportService.MaxCommitBytes, Limit("/api/admin/users/import"));
     }
 }
+
+/// <summary>
+/// The preview's messages stay proportionate to the file: the attribute columns are checked once, by their names in the
+/// header; a row lists a few messages at most (the last says how many more), one each once many are listed; and a list
+/// of groups is neither split nor checked name by name past what a row may name.
+/// </summary>
+public class UserImportPreviewTests(AdminApp app) : IClassFixture<AdminApp>
+{
+    private static List<ImportRowInput> Parse(string csv) => UserImportService.Parse(new MemoryStream(Encoding.UTF8.GetBytes(csv)), "users.csv");
+
+    [DbFact]
+    public async Task APreviewIsNotManyTimesLargerThanItsFile()
+    {
+        var adminId = await app.User("pv_admin", admin: true);
+
+        // the reported file: 2,000 rows under 499 attribute columns whose names are not attribute names (a million
+        // messages and a 140 MB preview before): one message, for the header
+        var header = "username," + string.Join(",", Enumerable.Range(1, 499).Select(i => "attr:" + i + "x"));
+        var csv = new StringBuilder(header).Append('\n');
+        var ones = string.Join(",", Enumerable.Repeat("1", 499));
+        for (var r = 0; r < 2_000; r++) csv.Append('u').Append(r).Append(',').Append(ones).Append('\n');
+        var e = Assert.Throws<ApiException>(() => Parse(csv.ToString()));
+        Assert.Contains("«1x»، «2x»، «3x» و ۴۹۶ ستون دیگر", e.Message);
+        // more attribute columns than a person may have attributes
+        e = Assert.Throws<ApiException>(() => Parse("username," + string.Join(",", Enumerable.Range(1, 101).Select(i => "attr:a" + i)) + "\nali\n"));
+        Assert.Contains("۱۰۰", e.Message);
+
+        // valid columns, and rows with more problems than anyone reads: each lists five messages at most
+        csv.Clear().Append("username,groups,manager,status,nationalCode,mobile,email,")
+            .Append(string.Join(",", Enumerable.Range(1, 100).Select(i => "attr:a" + i))).Append('\n');
+        var attrs = string.Join(",", Enumerable.Repeat("1", 100));
+        var someGroups = string.Join("|", Enumerable.Range(1, 50).Select(i => "g" + i));
+        var manyGroups = string.Join("|", Enumerable.Range(1, 1_000).Select(i => "g" + i));
+        for (var r = 0; r < 2_000; r++)
+            csv.Append('u').Append(r).Append(',').Append(r % 2 == 0 ? someGroups : manyGroups).Append(",nobody,?,123,123,x,").Append(attrs).Append('\n');
+        var bytes = Encoding.UTF8.GetBytes(csv.ToString());
+        var rows = UserImportService.Parse(new MemoryStream(bytes), "users.csv");
+        using var scope = app.Services.CreateScope();
+        var preview = await scope.ServiceProvider.GetRequiredService<UserImportService>().Preview(app.Ctx(adminId, "pv_admin", admin: true), rows, "create", default);
+        var response = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(preview, Json.Options);
+        var listed = System.Text.Json.Nodes.JsonNode.Parse(response)!["rows"]!.AsArray().Select(r => r!["errors"]!.AsArray().Select(x => x!.GetValue<string>()).ToList()).ToList();
+        Assert.True(response.Length < 3L * bytes.Length, $"file {bytes.Length:N0} bytes, preview {response.Length:N0} bytes");
+        Assert.All(listed, l => Assert.InRange(l.Count, 2, 5));
+        Assert.Equal("و ۳ خطای دیگر.", listed[0][^1]);   // seven problems: no name, email, mobile, national code, manager, groups, status
+        Assert.Equal(1_000 * 5 + 1_000 * 2, listed.Sum(l => l.Count)); // five a row until 5,000 are listed, then one (and how many more)
+
+        // unknown groups are one message naming the first few; a list longer than a row may name is not checked name by name
+        var groups = await scope.ServiceProvider.GetRequiredService<UserImportService>().Preview(app.Ctx(adminId, "pv_admin", admin: true),
+            Parse($"username,displayName,groups\na1,الف,{someGroups}\na2,ب,{manyGroups}\n"), "create", default);
+        var messages = System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(groups, Json.Options))!["rows"]!.AsArray()
+            .Select(r => Assert.Single(r!["errors"]!.AsArray())!.GetValue<string>()).ToList();
+        Assert.Equal(["گروه‌های محلی «g1»، «g2»، «g3» و ۴۷ گروه دیگر پیدا نشدند.", "بیش از ۱۰۰ گروه در یک سطر آمده است."], messages);
+    }
+}
