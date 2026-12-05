@@ -11,6 +11,36 @@ own migration files. Persian UI text everywhere; English code and comments.
 
 ---
 
+## 0. Workspaces — core
+Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `tests/Raval.Tests/Workspaces/`.
+
+- Created by holders of `create_workspaces` (the creator gets full control). «تنظیمات» on the workspace page
+  (`manage_workspace`) changes the name and description (`PUT /api/workspaces/{id}`, trimmed, the securable renamed,
+  audited `workspace.updated`; the key stays) and archives or restores the workspace after a confirmation
+  (`POST /api/workspaces/{id}/archive[?restore=true]`: idempotent, answers `archivedAt`, audited
+  `workspace.archived` / `workspace.restored`). The list has a «بایگانی‌شده» filter (`GET /api/workspaces?archived=true`).
+- **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records and
+  processes are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
+  restore, owner, Excel/CSV import and its preview), record comments, links (from either end), form design and
+  publishing, process design, publishing and archiving, decision tables, case comments and files, and case starts by
+  hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation.
+  What is the reader's own stays open: saved views, watching a record, permissions (`PermissionsPanel`).
+  Each write asks inside its own transaction (`FormStore.RequireWritable(form, tx)`, `WorkspaceGuard.RequireWritable(tx, ids)`:
+  the workspace row key-share locked until it commits; archiving takes it for update, so an archive waits for the writes
+  in flight). Its content stays readable at its address and in lists scoped to it (`?workspaceId=`; the record page
+  answers `form.archived` and no edit, delete or comment rights, list items `editable: false`, form summaries
+  `workspaceArchived`, decision tables `canEdit: false`); global lists — workspaces, `/api/forms`, `/api/forms/mine`,
+  `/api/processes`, startable processes, `/api/decisions` — leave it out.
+- Archiving is refused (409 `in_use`) while cases of its processes are active or suspended. While it is archived a
+  timer start's occurrences pass without a case (the next one stays queued, so the timer starts cases again once it is
+  restored), a call activity of another workspace's process into one of its processes stops as an incident (retried
+  after the restore), automation runs are skipped with `workspace_archived` and a schedule's occurrence passes with
+  the reason on the rule (`last_error`); its rules are not created, changed, switched or deleted.
+- Not covered yet: document libraries (their uploads and edits do not ask `WorkspaceGuard`), and new reports in an
+  archived workspace are refused as «not found» (`Reports/Saved.cs`).
+
+---
+
 ## 1. Forms & lists — owner: forms
 Server `Modules/Forms/**`, web `web/src/modules/forms/**` **and** the shared form files
 `web/src/components/forms/**` (schema, renderer — other modules only import them), tests `tests/Raval.Tests/Forms/`.

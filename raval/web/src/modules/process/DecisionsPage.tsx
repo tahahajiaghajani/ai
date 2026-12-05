@@ -53,7 +53,8 @@ export function DecisionsPage({ workspace }: { workspace?: Workspace }) {
   const nav = useNavigate();
   const list = useQuery({ queryKey: ["decisions", workspace?.id ?? "all"], queryFn: () => api.get<DecisionSummary[]>("/decisions", { workspaceId: workspace?.id }) });
   const workspaces = useQuery({ queryKey: ["workspaces"], queryFn: () => api.get<Workspace[]>("/workspaces"), staleTime: 60_000 });
-  const designable = (workspace ? [workspace] : workspaces.data ?? []).filter((w) => w.permissions.includes("design_process"));
+  // no new tables in an archived workspace (its tables answer canEdit false)
+  const designable = (workspace ? [workspace] : workspaces.data ?? []).filter((w) => !w.archivedAt && w.permissions.includes("design_process"));
   const [creating, setCreating] = useState(false);
   const table = (
     <>

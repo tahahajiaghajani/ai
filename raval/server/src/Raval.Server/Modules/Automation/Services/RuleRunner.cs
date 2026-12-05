@@ -19,6 +19,7 @@ using Raval.Modules.Automation.Model;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Automation.Services;
 
@@ -184,6 +185,9 @@ public sealed class RuleRunner(
         // switched off and on again since the run was queued (to stop a loop, say): the rule never reacts to events from
         // before it was switched on — the outbox does not queue them either — however long the run waited
         if (run.RuleEnabledAt is { } queuedUnder && rule.EnabledAt > queuedUnder) return Outcome.Skip(SkipCodes.Disabled, RunQueue.SwitchedOnAgain);
+        // queued before the rule's workspace was archived: it runs nothing until the workspace is restored (asked again
+        // in the run's transaction, below)
+        if (await WorkspaceGuard.ArchivedName(db, rule.WorkspaceId, ct) is not null) return Outcome.Skip(SkipCodes.WorkspaceArchived, RunQueue.WorkspaceArchived);
         var identity = await identities.Resolve(rule, ct);
         if (!identity.Ok) return Outcome.Skip(identity.SkipCode!, identity.Error!);
         var who = identity.Who!;
@@ -206,6 +210,12 @@ public sealed class RuleRunner(
         {
             await db.Tx(async (c, tx) =>
             {
+                // the workspace row key-share locked: an archive waits for the run's changes, a run after it changes nothing
+                if (await WorkspaceGuard.Archived(tx, [rule.WorkspaceId], ct) is not null)
+                {
+                    skipped = Outcome.Skip(SkipCodes.WorkspaceArchived, RunQueue.WorkspaceArchived);
+                    return;
+                }
                 var row = await forms.Record(run.RecordId, tx, lockRow: true, ct);
                 if (row is null || row.DeletedAt is not null || row.FormId != form.Id) { skipped = Outcome.Skip(SkipCodes.Deleted, "رکورد حذف شده است."); return; }
                 if (row.Status == "draft") { skipped = Outcome.Skip(SkipCodes.Draft, "رکورد پیش‌نویس است؛ قاعده‌ها روی رکوردهای ثبت‌شده اجرا می‌شوند."); return; }

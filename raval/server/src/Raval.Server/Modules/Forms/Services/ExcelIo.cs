@@ -258,6 +258,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
     public async Task<JsonObject> Preview(UserContext who, FormRow form, ImportPreviewInput input, CancellationToken ct = default)
     {
         await security.DemandCreate(who, form, ct);
+        await forms.RequireWritable(form);
         var schema = await Published(form, ct);
         var (headers, rows) = await Load(who, input.BlobId, ct);
         var mapping = SuggestMapping(headers, schema);
@@ -281,6 +282,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
     public async Task<JsonObject> Import(UserContext who, FormRow form, ImportInput input, CancellationToken ct = default)
     {
         await security.DemandCreate(who, form, ct);
+        await forms.RequireWritable(form);
         var version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
         var schema = await Published(form, ct);
         var (headers, rows) = await Load(who, input.BlobId, ct);
@@ -305,6 +307,8 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         var afterCommit = new AfterCommitWork();
         await using var c = await db.OpenAsync(ct);
         await using var tx = await c.BeginTransactionAsync(ct);
+        // the whole import (dry run or not) as one write: an archive of the workspace waits for it
+        await forms.RequireWritable(form, tx, ct);
         for (var i = 0; i < rows.Count; i++)
         {
             var data = new JsonObject();

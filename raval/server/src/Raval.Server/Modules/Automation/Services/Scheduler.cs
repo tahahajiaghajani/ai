@@ -7,6 +7,7 @@ using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Core.Settings;
 using Raval.Modules.Automation.Model;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Automation.Services;
 
@@ -91,6 +92,8 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
             return 0;
         }
 
+        // a rule of an archived workspace: the occurrence passes (no run, nobody told), the next one is set and the rule says why
+        if (await WorkspaceGuard.Archived(tx, [rule.WorkspaceId], ct) is not null) return await Stop(RunQueue.WorkspaceArchived);
         var identity = await identities.Resolve(rule, ct);
         if (!identity.Ok) return await Stop(identity.Error!);
         var who = identity.Who!;

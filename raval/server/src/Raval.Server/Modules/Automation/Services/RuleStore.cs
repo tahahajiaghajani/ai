@@ -6,6 +6,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Modules.Automation.Model;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Automation.Services;
 
@@ -54,6 +55,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, v.WorkspaceId, ct);
             var sid = await securables.Create(tx, SecurableType, v.ParentSecurableId, v.Name, who.Id, v.WorkspaceId, ct: ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into auto.rules (id, workspace_id, form_id, securable_id, name, description, enabled, enabled_at, trigger_type, trigger, condition,
@@ -79,6 +81,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, rule.WorkspaceId, ct);
             var current = await c.ExecuteScalarAsync<int?>(tx.Cmd("select version from auto.rules where id = @id and deleted_at is null for update", new { id }, ct))
                 ?? throw ApiException.NotFound("قاعده پیدا نشد.");
             if (input.Version is { } expected && expected != current)
@@ -111,6 +114,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
         var next = enabled && rule.Def.Schedule is { } s ? ScheduleCalc.Next(s, DateTime.UtcNow) : rule.NextRunAt;
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, rule.WorkspaceId, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update auto.rules set enabled = @enabled, enabled_at = case when @enabled then now() else enabled_at end, next_run_at = @next,
                   version = version + 1, updated_by = @by, updated_at = now()
@@ -125,6 +129,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
         var (rule, _) = await Visible(who, id, Perm.ManageLists, ct);
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, rule.WorkspaceId, ct);
             await c.ExecuteAsync(tx.Cmd("update auto.rules set deleted_at = now(), enabled = false, updated_by = @by, updated_at = now() where id = @id", new { id, by = who.Id }, ct));
             await audit.Write(who, "automation.rule_deleted", SecurableType, id.ToString(), new { name = rule.Name, form = rule.FormId }, rule.WorkspaceId, tx, ct);
         }, ct);

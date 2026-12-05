@@ -11,6 +11,7 @@ using Raval.Core.Http;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Bpm.Api;
 
@@ -79,6 +80,13 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         return p;
     }
 
+    /// <summary>Refuses design in an archived workspace (<see cref="WorkspaceGuard"/>) before the lint and other heavy work;
+    /// the write asks again inside its transaction.</summary>
+    private async Task RequireWritable(Guid workspaceId, CancellationToken ct)
+    {
+        if (await WorkspaceGuard.ArchivedName(db, workspaceId, ct) is { } name) throw WorkspaceGuard.Refusal(name);
+    }
+
     private static void Validate(ProcessInput i)
     {
         var errors = new Dictionary<string, string[]>();
@@ -90,14 +98,17 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task<Guid> Create(UserContext who, ProcessInput input, CancellationToken ct)
     {
         Validate(input);
-        var ws = await db.One<(Guid Id, Guid SecurableId)>("select id, securable_id from core.workspaces where id = @id and archived_at is null", new { id = input.WorkspaceId }, ct);
+        var ws = await db.One<(Guid Id, Guid SecurableId, string Name, bool Archived)>(
+            "select id, securable_id, name, archived_at is not null from core.workspaces where id = @id", new { id = input.WorkspaceId }, ct);
         if (ws.Id == Guid.Empty) throw ApiException.BadRequest("فضای کاری پیدا نشد.");
         await access.Demand(who, ws.SecurableId, Perm.DesignProcess, ct, "برای ساخت فرایند در این فضای کاری دسترسی طراحی فرایند لازم است.");
+        if (ws.Archived) throw WorkspaceGuard.Refusal(ws.Name);
         if (await db.Scalar<bool>("select exists(select 1 from bpm.processes where key = @Key and deleted_at is null)", input, ct))
             throw ApiException.Conflict("فرایندی با این کلید وجود دارد.", "duplicate");
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);
             var sid = await securables.Create(tx, "process", ws.SecurableId, input.Name.Trim(), who.Id, ws.Id, ct: ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into bpm.processes (id, workspace_id, securable_id, key, name, description, category, icon, status, draft_xml, settings, created_by, draft_updated_at, draft_updated_by)
@@ -116,6 +127,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task Update(UserContext who, Guid id, ProcessInput input, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
+        await RequireWritable(p.WorkspaceId, ct);
         if (string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = ["نام فرایند لازم است."] });
         if (input.Settings is { } s)
         {
@@ -128,6 +140,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         }
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, p.WorkspaceId, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update bpm.processes set name = @Name, description = @Description, category = @Category, icon = @Icon, settings = coalesce(@settings, settings), updated_at = now()
                 where id = @id
@@ -140,10 +153,12 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task Archive(UserContext who, Guid id, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
+        await RequireWritable(p.WorkspaceId, ct);
         if (await db.Scalar<bool>("select exists(select 1 from bpm.instances where process_id = @id and status in ('active', 'suspended'))", new { id }, ct))
             throw ApiException.Conflict("این فرایند پرونده‌های در جریان دارد؛ ابتدا آن‌ها را ببندید.", "in_use");
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, p.WorkspaceId, ct);
             await c.ExecuteAsync(tx.Cmd("update bpm.processes set status = 'archived', deleted_at = now(), key = key || '~' || substr(md5(random()::text), 1, 6) where id = @id", new { id }, ct));
             await ProcessEngine.CancelJobs(tx, $"bpm:tstart:{id}:%", ct);
             await audit.Write(who, "process.archived", "process", id.ToString(), new { p.Key, p.Name }, p.WorkspaceId, tx, ct);
@@ -153,13 +168,18 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task<Linter.LintResult> SaveDraft(UserContext who, Guid id, string xml, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
+        await RequireWritable(p.WorkspaceId, ct);
         var lint = await Linter.Run(xml, expressions, ReferencesIn(p.WorkspaceId), ct);
         if (lint.Model is null && lint.Issues.Any(i => i.Code is "xml" or "not_bpmn" or "empty"))
             throw new ApiException(422, "bpmn_invalid", lint.Issues[0].Message);
         RefuseInlineSecrets(lint);
         if (lint.Model is { } model) await connections.DemandUse(who, p, BpmnParser.Parse(p.DraftXml).Model, model, "save", ct);
-        await db.Exec("update bpm.processes set draft_xml = @xml, draft_updated_at = now(), draft_updated_by = @by, updated_at = now() where id = @id",
-            new { id, xml, by = who.Id }, ct);
+        await db.Tx(async (c, tx) =>
+        {
+            await WorkspaceGuard.RequireWritable(tx, p.WorkspaceId, ct);
+            await c.ExecuteAsync(tx.Cmd("update bpm.processes set draft_xml = @xml, draft_updated_at = now(), draft_updated_by = @by, updated_at = now() where id = @id",
+                new { id, xml, by = who.Id }, ct));
+        }, ct);
         return lint;
     }
 
@@ -181,6 +201,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     public async Task<PublishResult> Publish(UserContext who, Guid id, PublishInput input, CancellationToken ct)
     {
         var p = await Visible(who, id, Perm.DesignProcess, ct);
+        await RequireWritable(p.WorkspaceId, ct);
         var xml = input.Xml ?? p.DraftXml;
         var lint = await Linter.Run(xml, expressions, ReferencesIn(p.WorkspaceId), ct);
         RefuseInlineSecrets(lint);
@@ -192,6 +213,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, p.WorkspaceId, ct);
             await c.ExecuteAsync(tx.Cmd("select 1 from bpm.processes where id = @id for update", new { id }, ct));
             version = await c.ExecuteScalarAsync<int>(tx.Cmd("select coalesce(max(version), 0) + 1 from bpm.process_versions where process_id = @id", new { id }, ct));
             var versionId = Guid.CreateVersion7();
@@ -235,6 +257,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     {
         var (wsId, wsSecurable) = await DecisionWorkspace(input.WorkspaceId, ct);
         await access.Demand(who, wsSecurable, Perm.DesignProcess, ct, "برای ساخت جدول تصمیم دسترسی طراحی فرایند لازم است.");
+        await RequireWritable(wsId, ct);
         if (string.IsNullOrWhiteSpace(input.Key) || !KeyPattern().IsMatch(input.Key))
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["کلید باید با حرف کوچک لاتین شروع شود و فقط حرف، عدد، - و _ داشته باشد."] });
         if (string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = ["نام لازم است."] });
@@ -246,6 +269,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         var def = DecisionDefinition.From(input.Definition).ToJson();
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, wsId, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into bpm.decisions (id, workspace_id, key, name, description, version, definition, created_by, updated_at) values (@id, @wsId, @Key, @Name, @Description, 1, @def, @by, now())
                 """, new { id, wsId, input.Key, Name = input.Name.Trim(), input.Description, def = new Jsonb(def), by = who.Id }, ct));
@@ -262,14 +286,16 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     {
         var row = await db.One<(Guid Id, Guid? WorkspaceId)>("select id, workspace_id from bpm.decisions where id = @id and deleted_at is null", new { id }, ct);
         if (row.Id == Guid.Empty) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
-        var (_, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
+        var (wsId, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
         await access.Demand(who, wsSecurable, Perm.DesignProcess, ct);
+        await RequireWritable(wsId, ct);
         if (string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = ["نام لازم است."] });
         if (ValidateDecision(input.Definition) is { Count: > 0 } errs) throw ApiException.Validation(new Dictionary<string, string[]> { ["definition"] = [.. errs] });
         var def = DecisionDefinition.From(input.Definition).ToJson();
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, wsId, ct);
             version = await c.ExecuteScalarAsync<int?>(tx.Cmd("""
                 update bpm.decisions set name = @Name, description = @Description, definition = @def, version = version + 1, updated_at = now()
                 where id = @id and deleted_at is null returning version
@@ -293,11 +319,13 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
     {
         var row = await db.One<(Guid Id, Guid? WorkspaceId, string Key)>("select id, workspace_id, key from bpm.decisions where id = @id and deleted_at is null", new { id }, ct);
         if (row.Id == Guid.Empty) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
-        var (_, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
+        var (wsId, wsSecurable) = await DecisionWorkspace(row.WorkspaceId, ct);
         await access.Demand(who, wsSecurable, Perm.DesignProcess, ct);
+        await RequireWritable(wsId, ct);
         var kept = 0;
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, wsId, ct);
             // locked first: a version being published with the table finishes (and is counted) before the check
             if (await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select id from bpm.decisions where id = @id and deleted_at is null for update", new { id }, ct)) is null)
                 throw ApiException.NotFound("جدول تصمیم پیدا نشد.");

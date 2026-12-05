@@ -50,6 +50,8 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         var (row, schema, _) = await records.Readable(who, form, recordId, ct: ct);
         var current = (await forms.Current(form, ct)).Parsed;
         if (!await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)) throw ApiException.Forbidden("اجازهٔ ویرایش این رکورد را ندارید.");
+        // the save and the owner change ask again inside their transactions
+        await forms.RequireWritable(form);
 
         if (set.ContainsKey("$owner"))
         {
@@ -152,7 +154,8 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, await security.FieldAccess(who, schema, current, ct), masked);
         var item = RecordStore.RecordJson(row, data);
         item["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray());
-        item["editable"] = await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
+        item["editable"] = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
+                           && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
         return new JsonObject { ["id"] = recordId, ["readable"] = true, ["version"] = row.Version, ["record"] = item };
     }
 
@@ -165,6 +168,7 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         if (owner is null) throw Invalid("$owner", "مالک تازه را انتخاب کنید؛ رکورد بی‌مالک نمی‌ماند.");
         await db.Tx(async (c, tx) =>
         {
+            await forms.RequireWritable(form, tx, ct);
             var locked = await c.QueryFirstOrDefaultAsync<OwnerRow>(tx.Cmd(
                 "select r.version, r.owner_id, u.display_name as owner_name from forms.records r left join iam.users u on u.id = r.owner_id where r.id = @id and r.deleted_at is null for update of r",
                 new { id = row.Id }, ct)) ?? throw ApiException.NotFound("رکورد پیدا نشد.");

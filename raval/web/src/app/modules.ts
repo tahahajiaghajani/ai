@@ -32,6 +32,9 @@ export interface Workspace {
   description?: string;
   icon?: string;
   color?: string;
+  createdAt?: string;
+  /** Set while the workspace is archived: read-only (the server refuses writes into it) until it is restored. */
+  archivedAt?: string | null;
   permissions: string[];
 }
 

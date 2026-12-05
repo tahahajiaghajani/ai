@@ -10,6 +10,7 @@ using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Forms.Services;
 
@@ -33,6 +34,8 @@ public sealed class FormRow
     public DateTime UpdatedAt { get; set; }
     public DateTime? DeletedAt { get; set; }
     public string? WorkspaceName { get; set; }
+    /// <summary>When the form's workspace was archived (frozen, <see cref="FormStore.RequireWritable"/>), as the form was read.</summary>
+    public DateTime? WorkspaceArchivedAt { get; set; }
 
     /// <summary>Settings that apply now: those of the current published version.</summary>
     public FormSettingsDef LiveSettings => ParsedSchema.ParseSettings(Settings);
@@ -47,7 +50,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
 {
     public const string Columns = """
         f.id, f.workspace_id, f.securable_id, f.key, f.title, f.description, f.icon, f.kind, f.status, f.current_version,
-        f.draft_schema, f.settings, f.draft_rev, f.created_by, f.created_at, f.updated_at, f.deleted_at, w.name as workspace_name
+        f.draft_schema, f.settings, f.draft_rev, f.created_by, f.created_at, f.updated_at, f.deleted_at, w.name as workspace_name,
+        w.archived_at as workspace_archived_at
         """;
 
     [GeneratedRegex("^[a-z][a-z0-9_-]{1,60}$")] private static partial Regex FormKeyRe();
@@ -73,6 +77,19 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             """, new { ids = ids.ToArray(), keys = keys.ToArray() }, ct)).ToList();
 
     public async Task<FormRow> Require(Guid id, CancellationToken ct = default) => await Get(id, ct) ?? throw ApiException.NotFound("فرم پیدا نشد.");
+
+    /// <summary>
+    /// Refuses a write into a form of an archived workspace (409 <see cref="WorkspaceGuard.Code"/>): records, comments,
+    /// links, imports and design. Inside the writing transaction (<paramref name="tx"/>) the workspace row is read
+    /// key-share locked until it ends (<see cref="WorkspaceGuard"/>): an archive waits for the write, a write after it is
+    /// refused. Without one it answers as the form was read (an early refusal before heavy work: the write's transaction
+    /// asks again).
+    /// </summary>
+    public async Task RequireWritable(FormRow form, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    {
+        if (tx is not null) await WorkspaceGuard.RequireWritable(tx, form.WorkspaceId, ct);
+        else if (form.WorkspaceArchivedAt is not null) throw WorkspaceGuard.Refusal(form.WorkspaceName);
+    }
 
     /// <summary>A published version's schema (cached; versions never change).</summary>
     public async Task<(JsonObject Raw, ParsedSchema Parsed)?> Version(Guid formId, int version, CancellationToken ct = default, NpgsqlTransaction? tx = null)
@@ -137,10 +154,11 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
 
     public async Task<Guid> Create(UserContext who, FormInput input, CancellationToken ct = default)
     {
-        var ws = await db.One<(Guid Id, Guid SecurableId, string Name)>("select id, securable_id, name from core.workspaces where id = @id and archived_at is null",
-            new { id = input.WorkspaceId }, ct);
+        var ws = await db.One<(Guid Id, Guid SecurableId, string Name, bool Archived)>(
+            "select id, securable_id, name, archived_at is not null from core.workspaces where id = @id", new { id = input.WorkspaceId }, ct);
         if (ws.Id == Guid.Empty) throw ApiException.NotFound("فضای کاری پیدا نشد.");
         await access.Demand(who, ws.SecurableId, Perm.ManageLists, ct, "برای ساخت فرم در این فضای کاری دسترسی طراحی لازم است.");
+        if (ws.Archived) throw WorkspaceGuard.Refusal(ws.Name);
         var key = (input.Key ?? "").Trim().ToLowerInvariant();
         var errors = new Dictionary<string, string[]>();
         if (!FormKeyRe().IsMatch(key)) errors["key"] = ["کلید باید با حرف لاتین کوچک شروع شود و فقط حرف، عدد، - و _ داشته باشد."];
@@ -155,6 +173,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);
             var sid = await securables.Create(tx, "form", ws.SecurableId, input.Title.Trim(), who.Id, ws.Id, ct: ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into forms.forms (id, workspace_id, securable_id, key, title, description, icon, kind, draft_schema, created_by)
@@ -171,6 +190,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     {
         var form = await Require(id, ct);
         await access.Demand(who, form.SecurableId, Perm.ManageLists, ct, "برای طراحی این فرم دسترسی لازم است.");
+        await RequireWritable(form);
         var errors = new Dictionary<string, string[]>();
         string? newKey = null;
         if (input.Key is { } k && k.Trim().ToLowerInvariant() != form.Key)
@@ -191,6 +211,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         int rev = 0;
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(form, tx, ct);
             var current = await c.ExecuteScalarAsync<int>(tx.Cmd("select draft_rev from forms.forms where id = @id for update", new { id }, ct));
             if (input.Schema is not null && input.Rev is { } r && r != current)
                 throw ApiException.Conflict("طرح این فرم را شخص دیگری در این فاصله ذخیره کرده است؛ صفحه را دوباره بارگذاری کنید.", "draft_conflict");
@@ -214,6 +235,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     {
         var form = await Require(id, ct);
         await access.Demand(who, form.SecurableId, Perm.ManageLists, ct, "برای انتشار این فرم دسترسی طراحی لازم است.");
+        await RequireWritable(form);
         var issues = await Lint(form.DraftSchema, ct);
         if (FormLinter.HasErrors(issues))
             throw new ApiException(422, "lint", "طرح فرم خطا دارد و منتشر نمی‌شود.")
@@ -231,6 +253,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(form, tx, ct);
             version = await c.ExecuteScalarAsync<int>(tx.Cmd("select coalesce(max(version), 0) + 1 from forms.form_versions where form_id = @id", new { id }, ct));
             await c.ExecuteAsync(tx.Cmd("""
                 insert into forms.form_versions (form_id, version, schema, published_by, note) values (@id, @version, @schema, @by, @note)
@@ -253,13 +276,19 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     {
         var form = await Require(id, ct);
         await access.Demand(who, form.SecurableId, Perm.ManageLists, ct);
+        await RequireWritable(form);
         var v = await Version(id, version, ct) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
         // the cached version is shared: the copy is cleaned (a version published before the server cleaned static HTML)
         var raw = (JsonObject)v.Raw.DeepClone();
         StaticHtml.CleanSchema(raw);
-        var rev = await db.Scalar<int>("update forms.forms set draft_schema = @schema, draft_rev = draft_rev + 1, updated_at = now() where id = @id returning draft_rev",
-            new { id, schema = new Jsonb(raw) }, ct);
-        await audit.Write(who, "form.version_restored", "form", id.ToString(), new { version }, form.WorkspaceId, ct: ct);
+        var rev = 0;
+        await db.Tx(async (c, tx) =>
+        {
+            await RequireWritable(form, tx, ct);
+            rev = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.forms set draft_schema = @schema, draft_rev = draft_rev + 1, updated_at = now() where id = @id returning draft_rev",
+                new { id, schema = new Jsonb(raw) }, ct));
+            await audit.Write(who, "form.version_restored", "form", id.ToString(), new { version }, form.WorkspaceId, tx, ct);
+        }, ct);
         return rev;
     }
 
@@ -267,20 +296,23 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     {
         var form = await Require(id, ct);
         await access.Demand(who, form.SecurableId, Perm.ManageLists, ct);
+        await RequireWritable(form);
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(form, tx, ct);
             await c.ExecuteAsync(tx.Cmd("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id", new { id }, ct));
             await audit.Write(who, "form.deleted", "form", id.ToString(), new { key = form.Key, title = form.Title }, form.WorkspaceId, tx, ct);
         }, ct);
     }
 
-    /// <summary>Forms the person may see (BrowseStructure), with their permission codes.</summary>
+    /// <summary>Forms the person may see (BrowseStructure), with their permission codes. Forms of archived workspaces are
+    /// left out, unless their workspace is the one asked for (its page in the archive: read-only).</summary>
     public async Task<List<(FormRow Form, Perm Perms)>> Visible(UserContext who, Guid? workspaceId, string? q, string? kind, bool publishedOnly, CancellationToken ct = default)
     {
         var rows = await db.Query<FormRow>($"""
             select {Columns} from forms.forms f join core.workspaces w on w.id = f.workspace_id
-            where f.deleted_at is null and w.archived_at is null
-              and (@workspaceId::uuid is null or f.workspace_id = @workspaceId)
+            where f.deleted_at is null
+              and (@workspaceId::uuid is null and w.archived_at is null or f.workspace_id = @workspaceId)
               and (@kind::text is null or f.kind = @kind)
               and (@published = false or f.current_version is not null)
               and (@q::text is null or core.fa_normalize(f.title || ' ' || f.key || ' ' || coalesce(f.description, '')) like '%' || core.fa_normalize(@q) || '%')
@@ -299,5 +331,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     {
         f.Id, f.Key, f.Title, f.Description, f.Icon, f.Kind, f.Status, f.CurrentVersion, f.WorkspaceId, f.WorkspaceName, f.SecurableId,
         f.CreatedAt, f.UpdatedAt, permissions = Raval.Core.Access.Perms.Codes(p),
+        // read-only until the workspace is restored (RequireWritable)
+        workspaceArchived = f.WorkspaceArchivedAt is not null,
     };
 }

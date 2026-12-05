@@ -8,6 +8,7 @@ using Raval.Core.Modules;
 using Raval.Core.Settings;
 using Raval.Modules.Automation.Model;
 using Raval.Modules.Automation.Services;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Automation;
 
@@ -161,6 +162,7 @@ public static class AutomationEndpoints
             if (rule.TriggerType != TriggerTypes.Manual || (rule.FormId is { } rf ? rf != row.FormId : rule.WorkspaceId != form.WorkspaceId))
                 throw ApiException.BadRequest("این قاعده دکمه‌ای برای این رکورد ندارد.");
             if (!rule.Enabled) throw ApiException.BadRequest("این قاعده غیرفعال است.");
+            if (form.WorkspaceArchivedAt is not null) throw WorkspaceGuard.Refusal(form.WorkspaceName);
             if (row.Status == "draft") throw ApiException.BadRequest("رکورد پیش‌نویس است؛ قاعده‌ها روی رکوردهای ثبت‌شده اجرا می‌شوند.");
             if (!await forms.CanEdit(who, form, current, row, null, ct)) throw ApiException.Forbidden("برای اجرای این دکمه اجازهٔ ویرایش رکورد لازم است.");
             var s = await settings.Get<AutomationSettings>(ct);
@@ -168,6 +170,7 @@ public static class AutomationEndpoints
             RunQueue.Created? created = null;
             await db.Tx(async (c, tx) =>
             {
+                await WorkspaceGuard.RequireWritable(tx, rule.WorkspaceId, ct);
                 var refr = new RuleRef(rule.Id, rule.WorkspaceId, rule.FormId, rule.OwnerId, rule.RateLimit, rule.EnabledAt, rule.Def);
                 created = await queue.Create(tx, new RunRequest(refr, form.Id, row.Id, "m:" + Guid.CreateVersion7(), TriggerTypes.Manual,
                     new JsonObject { ["manual"] = true }, who.Id, 1), s, new RunQueue.Counter(), ct);
@@ -201,7 +204,9 @@ public static class AutomationEndpoints
             if (row is null || form is null) throw ApiException.NotFound("رکورد پیدا نشد.");
             var current = await forms.Current(form, ct);
             if (!await forms.CanRead(who, form, current, row, null, ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
-            if (row.DeletedAt is not null || row.Status == "draft" || !await forms.CanEdit(who, form, current, row, null, ct)) return Results.Ok(Array.Empty<object>());
+            // a record of an archived workspace has no buttons: it is read-only until the workspace is restored
+            if (row.DeletedAt is not null || row.Status == "draft" || form.WorkspaceArchivedAt is not null || !await forms.CanEdit(who, form, current, row, null, ct))
+                return Results.Ok(Array.Empty<object>());
             var rules = await db.Query<RuleRow>($"""
                 select {RuleRow.Columns} from auto.rules r
                 where r.deleted_at is null and r.enabled and r.trigger_type = 'manual'

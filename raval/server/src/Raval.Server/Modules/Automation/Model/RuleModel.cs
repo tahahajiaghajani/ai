@@ -75,6 +75,8 @@ public static class SkipCodes
     public const string RuleLimit = "rule_limit";
     /// <summary>The rule changed while the run waited: its trigger no longer reacts to the run's event.</summary>
     public const string Changed = "rule_changed";
+    /// <summary>The rule's workspace is archived (frozen until it is restored: <c>WorkspaceGuard</c>).</summary>
+    public const string WorkspaceArchived = "workspace_archived";
 }
 
 public sealed class RuleRow

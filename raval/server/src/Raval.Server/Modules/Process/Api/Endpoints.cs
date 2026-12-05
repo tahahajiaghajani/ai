@@ -11,6 +11,7 @@ using Raval.Core.Modules;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Bpm.Api;
 
@@ -35,9 +36,12 @@ public static class ProcessEndpoints
 
         g.MapGet("/", async (Guid? workspaceId, string? q, UserContext who, Db db, AccessService access, CancellationToken ct) =>
         {
+            // the processes of archived workspaces only in their own workspace's list (read-only there)
             var rows = await db.Query<ProcessRow>($"""
-                select {ProcessRow.Columns} from bpm.processes
-                where deleted_at is null and (@workspaceId::uuid is null or workspace_id = @workspaceId)
+                select {ProcessRow.Columns} from bpm.processes p
+                where deleted_at is null
+                  and (@workspaceId::uuid is null and not exists (select 1 from core.workspaces w where w.id = p.workspace_id and w.archived_at is not null)
+                       or workspace_id = @workspaceId)
                   and (@q::text is null or core.fa_normalize(name || ' ' || key || ' ' || coalesce(category, '')) like '%' || core.fa_normalize(@q) || '%')
                 order by category nulls last, name
                 """, new { workspaceId, q }, ct);
@@ -455,14 +459,16 @@ public static class DecisionEndpoints
             var rows = await db.Query<(Guid Id, Guid? WorkspaceId, string Key, string Name, string? Description, int Version, DateTime UpdatedAt, Guid? WsSecurable)>("""
                 select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.updated_at, w.securable_id
                 from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id
-                where d.deleted_at is null and (@workspaceId::uuid is null or d.workspace_id = @workspaceId) order by d.name
+                where d.deleted_at is null and (@workspaceId::uuid is null and w.archived_at is null or d.workspace_id = @workspaceId) order by d.name
                 """, new { workspaceId }, ct);
+            // the tables of an archived workspace only in its own list, read-only
+            var frozen = workspaceId is { } wid && await WorkspaceGuard.ArchivedName(db, wid, ct) is not null;
             var result = new List<object>();
             foreach (var r in rows)
             {
                 var perms = r.WsSecurable is { } s ? await access.Effective(who, s, ct) : Perm.None;
                 if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.DesignProcess)) continue;
-                result.Add(new { r.Id, r.WorkspaceId, r.Key, r.Name, r.Description, r.Version, r.UpdatedAt, canEdit = perms.Has(Perm.DesignProcess) });
+                result.Add(new { r.Id, r.WorkspaceId, r.Key, r.Name, r.Description, r.Version, r.UpdatedAt, canEdit = !frozen && perms.Has(Perm.DesignProcess) });
             }
             return Results.Ok(result);
         });
@@ -470,13 +476,15 @@ public static class DecisionEndpoints
         g.MapGet("/{id:guid}", async (Guid id, UserContext who, Db db, AccessService access, CancellationToken ct) =>
         {
             var row = await db.Row("""
-                select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.definition, d.updated_at, w.securable_id as workspace_securable
+                select d.id, d.workspace_id, d.key, d.name, d.description, d.version, d.definition, d.updated_at, w.securable_id as workspace_securable,
+                       coalesce(w.archived_at is not null, false) as workspace_archived
                 from bpm.decisions d left join core.workspaces w on w.id = d.workspace_id where d.id = @id and d.deleted_at is null
                 """, new { id }, ct) ?? throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
             var ws = row["workspaceSecurable"]?.GetValue<Guid>();
             var perms = ws is { } s ? await access.Effective(who, s, ct) : Perm.None;
             if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.DesignProcess)) throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
-            row["canEdit"] = perms.Has(Perm.DesignProcess);
+            // a table of an archived workspace is read-only until it is restored
+            row["canEdit"] = perms.Has(Perm.DesignProcess) && row["workspaceArchived"]?.GetValue<bool>() != true;
             // the process versions that decide with the table and with which of its versions (pinned when each was
             // published), trimmed like the process list
             var usedBy = new JsonArray();

@@ -53,6 +53,7 @@ export const SKIP_LABELS: Record<string, string> = {
   rate_limit: "سقف اجرا برای این رکورد",
   rule_limit: "سقف اجرای قاعده در ساعت",
   rule_changed: "محرک قاعده تغییر کرده است",
+  workspace_archived: "فضای کاری بایگانی شده است",
 };
 
 export const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];

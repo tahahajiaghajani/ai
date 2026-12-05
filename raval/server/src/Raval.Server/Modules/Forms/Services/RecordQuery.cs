@@ -543,8 +543,10 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         // a record of a process case changes from the kartable, unless the person designs the list
         var manage = who.IsSystem || (await access.Effective(who, form.SecurableId, ct)).Has(Perm.ManageLists);
         var items = await Present(who, form, b, ordered, ct);
+        // nothing moves in a list of an archived workspace (FormStore.RequireWritable)
+        var frozen = form.WorkspaceArchivedAt is not null;
         for (var i = 0; i < ordered.Count; i++)
-            items[i]["editable"] = editable.Contains(ordered[i].Id) && (ordered[i].ProcessInstanceId is null || manage);
+            items[i]["editable"] = !frozen && editable.Contains(ordered[i].Id) && (ordered[i].ProcessInstanceId is null || manage);
         return ordered.Select((r, i) => (r.Id, items[i])).ToList();
     }
 

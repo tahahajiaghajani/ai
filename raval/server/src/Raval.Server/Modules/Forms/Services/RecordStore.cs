@@ -188,6 +188,8 @@ public sealed class RecordStore(
     {
         var c = tx.Connection!;
         var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
+        // nothing is written into an archived workspace: the API, imports, processes and automation all save through here
+        if (mode != SaveMode.Check) await forms.RequireWritable(form, tx, ct);
         RecordRow? existing = null;
         if (recordId is { } rid)
         {
@@ -725,6 +727,7 @@ public sealed class RecordStore(
         if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و حذف نمی‌شود.");
         await db.Tx(async (c, tx) =>
         {
+            await forms.RequireWritable(form, tx, ct);
             var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = now(), updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
                 new { recordId, by = who.Id }, ct));
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_history (record_id, version, action, changes, changed_by) values (@recordId, @v, 'delete', '{}'::jsonb, @by)",
@@ -741,6 +744,7 @@ public sealed class RecordStore(
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
         await db.Tx(async (c, tx) =>
         {
+            await forms.RequireWritable(form, tx, ct);
             // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared)
             if (row.Status != "draft" && await forms.Version(form.Id, row.FormVersion, ct, tx) is { } version)
             {
@@ -767,14 +771,20 @@ public sealed class RecordStore(
         var masked = new List<string>();
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, fieldAccess, masked);
         var deleted = row.DeletedAt is not null;
+        // a record of an archived workspace is read-only until the workspace is restored (FormStore.RequireWritable)
+        var frozen = form.WorkspaceArchivedAt is not null;
         var manage = perms.Has(Perm.ManageLists);
-        var canEdit = !deleted && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && (row.ProcessInstanceId is null || manage);
-        var canDelete = !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        var canEdit = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        var canDelete = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
         var mine = who.User is { } u && row.OwnerId == u.Id;
         return new JsonObject
         {
             ["record"] = RecordJson(row, data),
-            ["form"] = new JsonObject { ["id"] = form.Id, ["key"] = form.Key, ["title"] = form.Title, ["kind"] = form.Kind, ["securableId"] = form.SecurableId, ["currentVersion"] = form.CurrentVersion },
+            ["form"] = new JsonObject
+            {
+                ["id"] = form.Id, ["key"] = form.Key, ["title"] = form.Title, ["kind"] = form.Kind, ["securableId"] = form.SecurableId,
+                ["currentVersion"] = form.CurrentVersion, ["archived"] = frozen,
+            },
             ["schema"] = raw.DeepClone(),
             ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
             ["fieldAccess"] = StatesJson(fieldAccess),
@@ -782,8 +792,8 @@ public sealed class RecordStore(
             {
                 ["edit"] = canEdit,
                 ["delete"] = canDelete,
-                ["restore"] = deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
-                ["comment"] = !deleted && (perms.Has(Perm.Comment) || mine),
+                ["restore"] = !frozen && deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
+                ["comment"] = !frozen && !deleted && (perms.Has(Perm.Comment) || mine),
                 ["history"] = perms.Has(Perm.ViewVersions) || mine,
                 ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),
                 ["managePermissions"] = perms.Has(Perm.ManagePermissions),
@@ -899,6 +909,7 @@ public sealed class RecordStore(
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await forms.RequireWritable(form, tx, ct);
             await c.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body) values (@id, @recordId, @by, @body)",
                 new { id, recordId, by = who.Id, body }, ct));
             await audit.Write(who, "record.commented", "record", recordId.ToString(), new { form = form.Key, row.Number, comment = id }, form.WorkspaceId, tx, ct);
@@ -920,6 +931,7 @@ public sealed class RecordStore(
         if (author != who.User?.Id && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را حذف کند.");
         await db.Tx(async (c, tx) =>
         {
+            await forms.RequireWritable(form, tx, ct);
             await c.ExecuteAsync(tx.Cmd("update forms.record_comments set deleted_at = now() where id = @commentId", new { commentId }, ct));
             await audit.Write(who, "record.comment_deleted", "record", recordId.ToString(), new { comment = commentId }, form.WorkspaceId, tx, ct);
         }, ct);

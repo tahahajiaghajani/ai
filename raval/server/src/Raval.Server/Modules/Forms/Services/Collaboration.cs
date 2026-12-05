@@ -12,6 +12,7 @@ using Raval.Core.Persian;
 using Raval.Core.Realtime;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Forms.Services;
 
@@ -606,7 +607,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
     {
         var (row, _, _) = await records.Readable(who, form, recordId, includeDeleted: true, ct);
         var current = (await forms.Current(form, ct)).Parsed;
-        var canEdit = row.DeletedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct);
+        // a record of an archived workspace keeps its links as they are until the workspace is restored
+        var canEdit = form.WorkspaceArchivedAt is null && row.DeletedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct);
         var links = (await db.Query<LinkRow>("""
             select l.id, l.from_id, l.to_id, l.kind, l.created_at, cu.display_name as created_by_name, l.removed_at, ru.display_name as removed_by_name
             from forms.record_links l
@@ -673,9 +675,13 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         var targetForm = target.FormId == Guid.Empty || target.DeletedAt is not null ? null : await forms.Get(target.FormId, ct);
         if (targetForm is null || !await CanRead(who, targetForm, (await forms.Current(targetForm, ct)).Parsed, input.TargetId, false, ct))
             throw ApiException.NotFound("رکورد مقصد پیدا نشد.");
+        // a link is part of both records: neither may be in an archived workspace
+        await forms.RequireWritable(form);
+        await forms.RequireWritable(targetForm);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, [form.WorkspaceId, targetForm.WorkspaceId], ct);
             await LockLinks(tx, [link.From, link.To], ct);
             var duplicate = await c.ExecuteScalarAsync<bool>(tx.Cmd("""
                 select exists (select 1 from forms.record_links where removed_at is null and kind = @Kind
@@ -704,12 +710,18 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         who.Require();
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
         await DemandEdit(who, form, recordId, "برای برداشتن پیوند اجازهٔ ویرایش این رکورد لازم است.", ct);
+        await forms.RequireWritable(form);
         await db.Tx(async (c, tx) =>
         {
             var ends = await c.QueryFirstOrDefaultAsync<LinkRow>(tx.Cmd("""
                 select id, from_id, to_id, kind, created_at from forms.record_links
                 where id = @linkId and removed_at is null and (from_id = @recordId or to_id = @recordId)
                 """, new { linkId, recordId }, ct)) ?? throw ApiException.NotFound("پیوند پیدا نشد.");
+            // the other end's workspace too: a link is part of both records
+            var spaces = await c.QueryAsync<Guid>(tx.Cmd("""
+                select f.workspace_id from forms.records r join forms.forms f on f.id = r.form_id where r.id = any(@ids)
+                """, new { ids = new[] { ends.FromId, ends.ToId } }, ct));
+            await WorkspaceGuard.RequireWritable(tx, spaces.Append(form.WorkspaceId), ct);
             await LockLinks(tx, [ends.FromId, ends.ToId], ct);
             var kind = await c.ExecuteScalarAsync<string?>(tx.Cmd("""
                 update forms.record_links set removed_at = now(), removed_by = @by where id = @linkId and removed_at is null returning kind
