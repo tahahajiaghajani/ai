@@ -73,6 +73,8 @@ public static class SkipCodes
     public const string Depth = "depth";
     public const string RateLimit = "rate_limit";
     public const string RuleLimit = "rule_limit";
+    /// <summary>The rule changed while the run waited: its trigger no longer reacts to the run's event.</summary>
+    public const string Changed = "rule_changed";
 }
 
 public sealed class RuleRow

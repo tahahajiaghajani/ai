@@ -7,8 +7,8 @@ namespace Raval.Tests.Automation;
 /// <summary>
 /// A rule's hourly cap (AutomationSettings.MaxRunsPerRulePerHour): runs over it wait in line, oldest first, and go when
 /// the trailing hour has room — never more than the cap in any hour, and later events behind the ones already waiting.
-/// Raising the cap lets them through at once. A waiting run is not run when its rule was switched off and on again
-/// meanwhile.
+/// Raising the cap lets them through at once. A waiting run is for the rule as it is when it runs: not for an event its
+/// changed trigger no longer reacts to, and not when the rule was switched off and on again meanwhile.
 /// </summary>
 public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
 {
@@ -101,6 +101,71 @@ public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestA
             await app.Automation(s => s.MaxRunsPerRulePerHour = 1000);
             await app.Automate();
             Assert.Equal(records.ToHashSet(), Done(await app.Runs(rule)));
+        }
+        finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
+    }
+
+    [DbFact]
+    public async Task AWaitingRunForAnEventTheChangedTriggerNoLongerReactsToIsNotActedOn()
+    {
+        var w = await World();
+        await app.Automation(s => s.MaxRunsPerRulePerHour = 1);
+        try
+        {
+            var form = await w.Loan("changed");
+            var rule = await Create(w.Designer, CommentRule(w.Workspace, form, "خوش‌آمد", "پرونده ثبت شد."));
+            var r1 = await AutomationWorld.Record(w.Clerk, form, new { customer = "اول" });
+            // r2 is registered already approved (an import, a branch's paper file) and never changed afterwards
+            var r2 = await AutomationWorld.Record(w.Clerk, form, new { customer = "دوم", status = "approved" });
+            await app.Automate(); // r1 runs, r2 waits for the next hour
+            // the designer changes the rule: from now on it reacts to a change of the status to approved (payment)
+            var detail = await w.Designer.GetJson($"/api/automation/rules/{rule}");
+            var put = await w.Designer.PutAsJsonAsync($"/api/automation/rules/{rule}", new
+            {
+                name = "تأیید", enabled = true, version = detail["version"]!.GetValue<int>(),
+                trigger = new { type = "record.updated", fields = new[] { "status" } },
+                condition = J("""{"field":"status","op":"eq","value":"approved"}"""),
+                actions = new object[] { new { type = "comment", body = "تأیید ثبت شد؛ برای پرداخت ارسال شد." } },
+            });
+            Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+            await AnHourPasses(rule);
+            await app.Automate();
+            // r2 was created, never updated: the rule as it is now does not react to that
+            Assert.DoesNotContain("تأیید ثبت شد؛ برای پرداخت ارسال شد.", await Comments(r2));
+            var run = (await app.Runs(rule)).Single(r => r.RecordId == r2);
+            Assert.Equal("skipped", run.Status);
+            Assert.Equal("rule_changed", run.SkipCode);
+            Assert.Contains("محرک", run.Error);
+            Assert.Equal(["پرونده ثبت شد."], await Comments(r1));
+        }
+        finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
+    }
+
+    [DbFact]
+    public async Task AWaitingRunWhoseRuleChangedOnlyItsActionsRunsTheRuleAsItIsNow()
+    {
+        var w = await World();
+        await app.Automation(s => s.MaxRunsPerRulePerHour = 1);
+        try
+        {
+            var form = await w.Loan("kept");
+            var rule = await Create(w.Designer, CommentRule(w.Workspace, form, "خوش‌آمد", "پرونده ثبت شد."));
+            await AutomationWorld.Record(w.Clerk, form, new { customer = "اول" });
+            var r2 = await AutomationWorld.Record(w.Clerk, form, new { customer = "دوم" });
+            await app.Automate(); // r2 waits
+            // the wording of the comment is corrected; the trigger stays: the waiting record is still the rule's business
+            var detail = await w.Designer.GetJson($"/api/automation/rules/{rule}");
+            var put = await w.Designer.PutAsJsonAsync($"/api/automation/rules/{rule}", new
+            {
+                name = "خوش‌آمد", enabled = true, version = detail["version"]!.GetValue<int>(),
+                trigger = new { type = "record.created" },
+                actions = new object[] { new { type = "comment", body = "پرونده در دفتر ثبت شد." } },
+            });
+            Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+            await AnHourPasses(rule);
+            await app.Automate();
+            Assert.Equal("ok", (await app.Runs(rule)).Single(r => r.RecordId == r2).Status);
+            Assert.Equal(["پرونده در دفتر ثبت شد."], await Comments(r2));
         }
         finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
     }
