@@ -16,6 +16,10 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     private ReportSeed S => fx.Seed;
     private static decimal N(JsonNode? n) => ReportEngine.Num(n) ?? 0;
 
+    /// <summary>The same JSON value (jsonb keeps no key order).</summary>
+    private static void Same(string expected, JsonNode? actual) =>
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected), actual), $"expected {expected}, got {actual?.ToJsonString()}");
+
     [DbFact]
     public async Task CatalogueIsTrimmedAndMasked()
     {
@@ -233,6 +237,50 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
 
         Assert.Equal(HttpStatusCode.OK, (await analyst.DeleteAsync($"/api/reports/{id}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await analyst.GetAsync($"/api/reports/{id}")).StatusCode);
+    }
+
+    [DbFact]
+    public async Task AReportsGoalsAndCellRulesAreKeptAndChecked()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new object[] { new { agg = "count" }, new { agg = "sum", field = "amount" } } };
+        var visual = JsonNode.Parse("""
+            {"type":"bar","showTable":true,"colour":"red","measure":"m0",
+             "goals":{"m0":{"target":80,"critical":40,"min":0,"max":120,"note":"dropped",
+                            "rules":[{"op":"lt","value":40,"color":"critical"},{"op":"gte","value":80,"color":"good"}]},
+                      "m1":{"better":"lower","target":2.5e9,"critical":4e9},
+                      "m9":{"target":1},"d0":{"target":1},"m2":"x"}}
+            """)!;
+        var id = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌ها در برابر هدف", spec, visual }))["id"]!.ToString();
+        var kept = """
+            {"type":"bar","measure":"m0","showTable":true,"goals":{"m0":{"target":80,"critical":40,"min":0,"max":120,"rules":[{"op":"lt","value":40,"color":"critical"},{"op":"gte","value":80,"color":"good"}]},"m1":{"better":"lower","target":2500000000,"critical":4000000000}}}
+            """.Trim();
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+        // every run carries it: the report page, its dashboards' widgets
+        Same(kept, (await analyst.PostJson($"/api/reports/{id}/run", new { }))["extra"]!["visual"]);
+
+        // a goal that contradicts itself is refused, and the saved one stays
+        async Task<HttpResponseMessage> Put(object v) => await analyst.PutAsJsonAsync($"/api/reports/{id}", new { title = "وام‌ها در برابر هدف", visual = v });
+        foreach (var (bad, message) in new (string, string)[]
+                 {
+                     ("""{"goals":{"m0":{"target":40,"critical":80}}}""", "مرز قرمز باید پایین‌تر از هدف باشد."),
+                     ("""{"goals":{"m0":{"better":"lower","target":80,"critical":40}}}""", "وقتی کمتر بهتر است، مرز قرمز باید بالاتر از هدف باشد."),
+                     ("""{"goals":{"m0":{"min":10,"max":10}}}""", "ابتدای دامنهٔ عقربه باید کمتر از انتهای آن باشد."),
+                     ("""{"goals":{"m0":{"target":"زیاد"}}}""", "هدف، مرز قرمز و دامنهٔ عقربه باید عدد باشند."),
+                     ("""{"goals":{"m0":{"rules":[{"op":"between","value":1,"color":"good"}]}}}""", "هر قاعدهٔ رنگ"),
+                 })
+        {
+            var refused = await Put(JsonNode.Parse(bad)!);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+            Assert.Contains(message, await refused.Content.ReadAsStringAsync());
+        }
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+
+        // a change without a visual keeps it; one with a visual replaces it
+        Assert.Equal(HttpStatusCode.OK, (await analyst.PutAsJsonAsync($"/api/reports/{id}", new { title = "وام‌ها و هدف" })).StatusCode);
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+        Assert.Equal(HttpStatusCode.OK, (await Put(new { type = "gauge", goals = new { m0 = new { target = 150 } } })).StatusCode);
+        Same("""{"type":"gauge","goals":{"m0":{"target":150}}}""", (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
     }
 
     [DbFact]

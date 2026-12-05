@@ -4,6 +4,14 @@
 .rpt-kpi-label { color: rgba(0, 0, 0, 0.55); font-size: 13px; }
 .rpt-kpi-value { font-size: 26px; font-weight: 600; color: #1f2937; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rpt-kpi-delta { font-size: 12px; color: #374151; }
+.rpt-kpi-goal { font-size: 12px; color: #374151; }
+/* where a value stands against its goal (text stays dark on the light status colours) */
+.rpt-kpi-good { background: #f1fbf3; }
+.rpt-kpi-warning { background: #fffaeb; }
+.rpt-kpi-critical { background: #fdf2f2; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-good { background: #d4f2d9; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-warning { background: #fdebb3; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-critical { background: #f8cfcf; }
 
 .rpt-narrative { background: #f8fafc; border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 14px; line-height: 2; }
 .rpt-narrative ul { margin: 0; padding-inline-start: 18px; }

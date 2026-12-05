@@ -6,7 +6,9 @@ import type { EChartsOption } from "echarts";
 import { toGregorian, toJalaali, MONTHS } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
 import type { QueryResult, ResultColumn, Row } from "../api";
+import type { Goal } from "../api";
 import { cellLabel, dims as dimsOf, fmt, fmtCompact, measures as measuresOf, num } from "../format";
+import { gaugeBands, gaugeScale, goalStatus, type GoalStatus } from "./goals";
 
 export const FONT = "Vazirmatn, Tahoma, sans-serif";
 /** Categorical slots (validated: adjacent CVD ΔE ≥ 11.8, normal-vision ≥ 20.5 on white). */
@@ -16,6 +18,8 @@ export const SEQ = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#175
 /** Ordinal steps (funnel stages): the lightest still clears 2:1 on white. */
 export const ORDINAL = ["#0e3d7e", "#0f4a96", "#1757ac", "#1b64be", "#2370cd", "#257de0", "#338ced", "#519ced", "#6aabf1", "#84b9f3"];
 export const STATUS = { good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d" };
+/** Status colours behind text (table cells) and on a gauge's track: light enough for dark text. */
+export const STATUS_SOFT: Record<GoalStatus, string> = { good: "#d4f2d9", warning: "#fdebb3", critical: "#f8cfcf" };
 export const TEXT = "#1f2937";
 export const TEXT2 = "#6b7280";
 export const GRID = "#e9ecf1";
@@ -33,6 +37,8 @@ export interface ChartSettings {
   stacked?: boolean;
   /** measure column to draw (others of a different format would need a second axis) */
   measure?: string;
+  /** per measure column: target, red line, gauge scale, cell rules (the saved Visual's) */
+  goals?: Record<string, Goal>;
 }
 
 const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
@@ -486,39 +492,42 @@ function scatter(result: QueryResult): EChartsOption | null {
   } as EChartsOption;
 }
 
+/** One value on an arc: on the goal's scale with its red, amber and green track, a mark at the target, the bar in the colour of
+ * where the value stands; without a goal, from zero to a round number above the value (a ratio's to 100%). */
 function gauge(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const m = chartMeasures(result, s.measure)[0];
   if (!m) return null;
   const row: Row | undefined = result.totals ?? result.rows[0];
   const v = num(row?.[m.key]) ?? 0;
-  const percent = m.format === "percent";
-  const max = percent ? 1 : niceCeil(v * 1.25);
-  return {
-    ...base(),
-    series: [{
-      type: "gauge",
-      min: 0,
-      max,
-      startAngle: 210,
-      endAngle: -30,
-      progress: { show: true, width: 14, roundCap: true, itemStyle: { color: SERIES[0] } },
-      axisLine: { roundCap: true, lineStyle: { width: 14, color: [[1, "#e3edf9"]] } },
-      pointer: { show: false },
-      axisTick: { show: false },
-      splitLine: { show: false },
-      axisLabel: { show: false },
-      anchor: { show: false },
-      title: { show: true, offsetCenter: [0, "38%"], color: TEXT2, fontFamily: FONT, fontSize: 13 },
-      detail: { offsetCenter: [0, "0%"], color: TEXT, fontFamily: FONT, fontSize: 26, fontWeight: 600, formatter: (x: number) => fmtCompact(x, m.format) },
-      data: [{ value: v, name: m.label }],
-    }],
-  } as EChartsOption;
-}
-
-function niceCeil(v: number): number {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  return Math.ceil(v / p) * p;
+  const goal = s.goals?.[m.key];
+  const { min, max } = gaugeScale(v, goal, m.format === "percent");
+  const bands = gaugeBands(goal, min, max);
+  const status = goalStatus(v, goal);
+  const arc = { type: "gauge" as const, min, max, startAngle: 210, endAngle: -30, axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false }, anchor: { show: false } };
+  const target = goal?.target ?? null;
+  const series: any[] = [{
+    ...arc,
+    progress: { show: true, width: bands ? 8 : 14, roundCap: !bands, itemStyle: { color: status ? STATUS[status] : SERIES[0] } },
+    axisLine: { roundCap: !bands, lineStyle: { width: 14, color: bands ? bands.map(([at, st]) => [at, STATUS_SOFT[st]]) : [[1, "#e3edf9"]] } },
+    pointer: { show: false },
+    title: { show: true, offsetCenter: [0, "38%"], color: TEXT2, fontFamily: FONT, fontSize: 13 },
+    detail: { offsetCenter: [0, "0%"], color: TEXT, fontFamily: FONT, fontSize: 26, fontWeight: 600, formatter: (x: number) => fmtCompact(x, m.format) },
+    data: [{ value: v, name: target === null ? m.label : `${m.label} · هدف ${fmtCompact(target, m.format)}` }],
+  }];
+  // the target: a mark across the track that stays where it is
+  if (target !== null)
+    series.push({
+      ...arc,
+      z: 3,
+      axisLine: { show: false },
+      progress: { show: false },
+      pointer: { show: true, icon: "rect", width: 3, length: "22%", offsetCenter: [0, "-80%"], itemStyle: { color: TEXT } },
+      title: { show: false },
+      detail: { show: false },
+      silent: true,
+      data: [{ value: Math.min(max, Math.max(min, target)), name: "هدف" }],
+    });
+  return { ...base(), series } as EChartsOption;
 }
 
 // ---------------------------------------------------------------------------------------------- Jalali calendar heatmap

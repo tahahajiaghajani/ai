@@ -152,12 +152,33 @@ export interface NlAnswer {
   canExport: boolean;
 }
 
-/** How a saved report is drawn (chart type and options). */
+/** How a saved report is drawn (chart type and options); the server keeps only these (Visuals.cs). */
 export interface Visual {
   type?: string;
   stacked?: boolean;
   measure?: string;
   showTable?: boolean;
+  /** per measure column (m0 …): its target, red line, gauge scale and table cell rules */
+  goals?: Record<string, Goal>;
+}
+
+/** A table cell rule: a value above or below this one takes the colour. */
+export interface CellRule {
+  op: "gt" | "gte" | "lt" | "lte";
+  value: number;
+  color: "good" | "warning" | "critical";
+}
+
+/** A measure's goal (in its own unit; a percentage as a ratio, 0.95 for 95%). Green when the target is met, amber up to the
+ * red line, red beyond it (without one: red as soon as the target is missed); `better: "lower"` mirrors it. */
+export interface Goal {
+  target?: number | null;
+  critical?: number | null;
+  better?: "higher" | "lower";
+  /** the gauge's scale */
+  min?: number | null;
+  max?: number | null;
+  rules?: CellRule[];
 }
 
 export interface SavedReportItem {

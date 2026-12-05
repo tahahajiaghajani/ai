@@ -200,7 +200,14 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
   RTL legends. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
-  from the first and the previous stage; it takes 2–10 stages of an uncut result. **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
+  from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
+  `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when
+  met), a red line (amber between the two, red beyond; without one red as soon as the target is missed), `better:
+  lower` to mirror it, the gauge's `min`/`max`, and up to 10 table cell rules (`gt|gte|lt|lte` a value → good,
+  warning or critical; the first that holds wins, else the target decides). KPI tiles take the status colour and
+  show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
+  The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
+  (422; the same checks in `charts/goals.ts`). **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled

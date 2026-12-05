@@ -1,9 +1,10 @@
 import { forwardRef, useMemo } from "react";
 import ReactECharts from "echarts-for-react";
 import { Empty, Table, Typography } from "antd";
-import type { QueryResult, ResultColumn, Row } from "../api";
+import type { Goal, QueryResult, ResultColumn, Row } from "../api";
 import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
-import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, SURFACE, TEXT2, type ChartSettings } from "./options";
+import { cellStatus, goalStatus } from "./goals";
+import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, STATUS, SURFACE, TEXT2, type ChartSettings } from "./options";
 
 /**
  * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart. The ref is the ECharts component
@@ -16,8 +17,8 @@ export const ReportChart = forwardRef<ReactECharts, {
   height?: number;
 }>(function ReportChart({ result, type, settings, height = 340 }, ref) {
   const option = useMemo(() => (type === "kpi" || type === "table" || type === "pivot" ? null : buildOption(result, type, settings)), [result, type, settings]);
-  if (type === "kpi") return <KpiTiles result={result} />;
-  if (type === "table") return <ResultTable result={result} />;
+  if (type === "kpi") return <KpiTiles result={result} goals={settings?.goals} />;
+  if (type === "table") return <ResultTable result={result} goals={settings?.goals} />;
   if (type === "pivot") return <PivotTable result={result} />;
   if (!result.rows.length) return <Empty description="داده‌ای برای نمایش نیست" />;
   if (!option) return <Empty description="این نمودار برای این داده مناسب نیست؛ نوع دیگری را انتخاب کنید." />;
@@ -34,8 +35,9 @@ export const ReportChart = forwardRef<ReactECharts, {
 });
 
 // ---------------------------------------------------------------------------------------------- KPI tiles
-/** Stat tiles: label, compact value, change against the named previous period, and a sparkline when time is a dimension. */
-export function KpiTiles({ result, accent }: { result: QueryResult; accent?: string }) {
+/** Stat tiles: label, compact value, change against the named previous period, and a sparkline when time is a dimension;
+ * with a goal, the tile takes the colour of where the value stands and says how far it is «نسبت به هدف». */
+export function KpiTiles({ result, accent, goals }: { result: QueryResult; accent?: string; goals?: Record<string, Goal> }) {
   const ms = measuresOf(result.columns);
   const ds = dimsOf(result.columns);
   const timeDim = ds.find((d) => d.bucket && ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"].includes(d.bucket));
@@ -46,10 +48,20 @@ export function KpiTiles({ result, accent }: { result: QueryResult; accent?: str
       {ms.slice(0, 4).map((m, i) => {
         const v = values?.[m.key];
         const change = num(values?.[m.key + "Change"]);
+        const goal = goals?.[m.key];
+        const target = goal?.target ?? null;
+        const status = goalStatus(num(v), goal);
+        const color = status ? STATUS[status] : accent;
         return (
-          <div className="rpt-kpi" key={m.key} style={accent ? { borderTopColor: accent } : undefined}>
+          <div className={status ? `rpt-kpi rpt-kpi-${status}` : "rpt-kpi"} key={m.key} style={color ? { borderTopColor: color } : undefined}>
             <div className="rpt-kpi-label">{m.label}</div>
             <div className="rpt-kpi-value" title={fmt(v, m.format, m.unit)}>{m.format === "date" ? fmt(v, "date") : fmtCompact(v, m.format)}</div>
+            {target !== null && num(v) !== null && (
+              <div className="rpt-kpi-goal">
+                {target !== 0 && <>نسبت به هدف: {fmt(num(v)! / target, "percent")} </>}
+                <span className="muted">(هدف {fmt(target, m.format, m.unit)})</span>
+              </div>
+            )}
             {change !== null && result.comparePeriod && (
               <div className="rpt-kpi-delta">
                 {fmtChange(change)} <span className="muted">نسبت به {result.comparePeriod.label}</span>
@@ -87,8 +99,11 @@ function Sparkline({ result, column, timeKey }: { result: QueryResult; column: R
 }
 
 // ---------------------------------------------------------------------------------------------- table
-/** Rows with Persian labels and formatted numbers, the previous period next to each measure, and a grand-total row. */
-export function ResultTable({ result, pageSize = 20, size = "small" }: { result: QueryResult; pageSize?: number; size?: "small" | "middle" }) {
+/** Rows with Persian labels and formatted numbers, the previous period next to each measure, and a grand-total row; a measure
+ * with a goal colours its cells by their rules, else by where each stands against the target. */
+export function ResultTable({ result, pageSize = 20, size = "small", goals }: {
+  result: QueryResult; pageSize?: number; size?: "small" | "middle"; goals?: Record<string, Goal>;
+}) {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns);
   const compare = !!result.comparePeriod;
@@ -108,6 +123,10 @@ export function ResultTable({ result, pageSize = 20, size = "small" }: { result:
         align: "left" as const,
         className: "num",
         render: (v: any) => fmt(v, m.format, m.unit),
+        onCell: (row: Row) => {
+          const st = row.isOther ? null : cellStatus(num(row[m.key]), goals?.[m.key]);
+          return st ? { className: `rpt-cell-${st}` } : {};
+        },
         sorter: (a: Row, b: Row) => (num(a[m.key]) ?? -Infinity) - (num(b[m.key]) ?? -Infinity),
       },
       ...(compare

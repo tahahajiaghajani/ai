@@ -101,7 +101,7 @@ function WidgetView({ w, run, infographic, height, logImage }: {
   const title = w.title || run.report?.title;
   const refused = !out.canExport && <div className="rpt-print-refused">{title ? `«${title}»: ` : ""}{NOT_PRINTED}</div>;
   const cls = out.canExport ? "rpt-widget" : "rpt-widget rpt-no-export";
-  if (w.type === "kpi") return <>{refused}<div className={cls}><KpiTiles result={out.result} /></div></>;
+  if (w.type === "kpi") return <>{refused}<div className={cls}><KpiTiles result={out.result} goals={run.report?.visual?.goals} /></div></>;
   const fitting = fittingTypes(out.result);
   const wanted = w.chart ?? run.report?.visual?.type ?? out.spec.chart ?? out.chart.type;
   const type = fitting.includes(wanted) ? wanted : out.chart.type;
@@ -122,7 +122,7 @@ function WidgetView({ w, run, infographic, height, logImage }: {
           <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />} aria-label="تصویر نمودار" onClick={image} />
         )}>
         {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
-        <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked }} />
+        <ReportChart ref={ref} result={out.result} type={type} height={height} settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals }} />
         {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
       </Card>
     </>

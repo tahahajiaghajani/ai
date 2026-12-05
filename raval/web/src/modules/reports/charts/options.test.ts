@@ -1,7 +1,8 @@
-// Chart options: axis labels stay inside the card. Run: npx vitest run src/modules/reports
+// Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals.
+// Run: npx vitest run src/modules/reports
 import { describe, expect, it } from "vitest";
 import type { QueryResult } from "../api";
-import { buildOption, CONTAIN_LABELS, fittingTypes } from "./options";
+import { buildOption, CONTAIN_LABELS, fittingTypes, STATUS, STATUS_SOFT } from "./options";
 
 const months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر"];
 const monthly: QueryResult = {
@@ -87,5 +88,57 @@ describe("a funnel", () => {
     expect(buildOption(cut, "funnel")).toBeNull();
     // the other part-to-whole charts still take them (they fold the rest into «سایر»)
     expect(fittingTypes(stagesResult(null, 11))).toContain("pie");
+  });
+});
+
+// SLA compliance this month: 92% against a 95% target, red below 90%
+const compliance = (v: number, format = "percent"): QueryResult => ({
+  dataset: "system:tasks", datasetLabel: "کارها", noun: "کار",
+  columns: [{ key: "m0", label: "انجام در مهلت", role: "measure", type: "number", agg: "avg", format, masked: false }],
+  rows: [{ m0: v }], totals: { m0: v }, truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+
+describe("a gauge", () => {
+  it("with a goal draws its red, amber and green track, the bar in the colour of where the value stands, and the target", () => {
+    const o: any = buildOption(compliance(0.92), "gauge", { goals: { m0: { target: 0.95, critical: 0.9 } } });
+    const [arc, mark] = o.series;
+    expect([arc.min, arc.max]).toEqual([0, 1]);
+    expect(arc.axisLine.lineStyle.color.map((c: [number, string]) => c[1])).toEqual([STATUS_SOFT.critical, STATUS_SOFT.warning, STATUS_SOFT.good]);
+    expect(arc.axisLine.lineStyle.color[0][0]).toBeCloseTo(0.9);
+    expect(arc.progress.itemStyle.color).toBe(STATUS.warning);
+    expect(arc.data[0]).toEqual({ value: 0.92, name: "انجام در مهلت · هدف ۹۵٪" });
+    // the target's mark: a pointer that stays at 95% whatever the value
+    expect(mark.pointer.show).toBe(true);
+    expect(mark.data[0].value).toBe(0.95);
+    expect([mark.min, mark.max]).toEqual([0, 1]);
+    expect(mark.silent).toBe(true);
+  });
+
+  it("is green once the target is met, and red past the red line", () => {
+    const at = (v: number) => (buildOption(compliance(v), "gauge", { goals: { m0: { target: 0.95, critical: 0.9 } } }) as any).series[0].progress.itemStyle.color;
+    expect(at(0.97)).toBe(STATUS.good);
+    expect(at(0.85)).toBe(STATUS.critical);
+  });
+
+  it("of a count stands on the goal's scale, not always four-fifths full", () => {
+    const loans = compliance(37, "integer");
+    const plain: any = buildOption(loans, "gauge");
+    expect(plain.series).toHaveLength(1);
+    expect([plain.series[0].min, plain.series[0].max]).toEqual([0, 50]);
+    const planned: any = buildOption(loans, "gauge", { goals: { m0: { target: 120, min: 0, max: 150 } } });
+    expect([planned.series[0].min, planned.series[0].max]).toEqual([0, 150]);
+    expect(planned.series[0].progress.itemStyle.color).toBe(STATUS.critical);
+    expect(planned.series[1].data[0].value).toBe(120);
+    // a target beyond the scale is marked at its end
+    const beyond: any = buildOption(loans, "gauge", { goals: { m0: { target: 400, max: 150 } } });
+    expect(beyond.series[1].data[0].value).toBe(150);
+  });
+
+  it("without a target keeps its single colour and draws no mark", () => {
+    const o: any = buildOption(compliance(0.92), "gauge", { goals: { m0: { min: 0.5, max: 1 } } });
+    expect(o.series).toHaveLength(1);
+    expect(o.series[0].min).toBe(0.5);
+    expect(o.series[0].axisLine.lineStyle.color).toEqual([[1, "#e3edf9"]]);
+    expect(o.series[0].data[0].name).toBe("انجام در مهلت");
   });
 });

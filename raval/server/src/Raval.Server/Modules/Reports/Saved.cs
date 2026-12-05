@@ -235,6 +235,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var title = Title(input.Title);
         var ws = await Workspace(who, input.WorkspaceId, ct);
         var spec = await CheckSpec(who, input.Spec, ct);
+        var visual = Visuals.Clean(input.Visual);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
@@ -244,7 +245,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 values (@id, @ws, @sid, @title, @desc, @spec, @visual, @source, @prompt, @by)
                 """, new
             {
-                id, ws = ws.Id, sid, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(input.Visual ?? new JsonObject()),
+                id, ws = ws.Id, sid, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(visual),
                 source = input.Source is "ai" or "rules" ? input.Source : "manual", prompt = input.Prompt, by = who.Id,
             }, ct));
             await audit.Write(who, "report.created", "report", id.ToString(), new { title, dataset = spec.Dataset }, ws.Id, tx, ct);
@@ -258,11 +259,12 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var (r, _) = await ReportFor(who, id, Perm.ManageReports, ct);
         var title = Title(input.Title);
         var spec = input.Spec is null ? r.Query : await CheckSpec(who, input.Spec, ct);
+        var visual = input.Visual is null ? r.Visual : Visuals.Clean(input.Visual);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
                 update rpt.reports set title = @title, description = @desc, spec = @spec, visual = @visual, updated_at = now() where id = @id
-                """, new { id, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(input.Visual ?? r.Visual) }, ct));
+                """, new { id, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(visual) }, ct));
             if (title != r.Title) await securables.Rename(tx, r.SecurableId, title, ct);
             await audit.Write(who, "report.updated", "report", id.ToString(), new { title, dataset = spec.Dataset }, r.WorkspaceId, tx, ct);
         }, ct);

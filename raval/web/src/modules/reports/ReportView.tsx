@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type ReactECharts from "echarts-for-react";
 import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Tag, Tooltip, Typography, message } from "antd";
-import { BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
+import { AimOutlined, BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
 import { downloadPost, reportsApi, saveDataUrl, type NarrativeResult, type PrintFormat, type ReportOutput, type Visual } from "./api";
@@ -10,6 +10,7 @@ import { fittingTypes } from "./charts/options";
 import { chartPng } from "./charts/png";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable } from "./charts/ReportChart";
+import { GoalEditor } from "./GoalEditor";
 
 /** Facts as a short list, or the model's rewrite once its numbers were checked against the data. */
 export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: NarrativeResult; onPolish?: () => void; polishing?: boolean }) {
@@ -37,7 +38,8 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
  * A report result: chart (any fitting type), narrative, data table, and exports — PNG of the chart, PDF through the
  * browser's print, Excel from the server (the saved report's own export, or the ad-hoc spec). Exports are offered only
  * when the output may leave the screen (`canExport`); a print or image is allowed and audited by the server first, and
- * without the right the card prints as a notice only.
+ * without the right the card prints as a notice only. The measures' goals (`visual.goals`) colour the tiles, the gauge
+ * and the table's cells; whoever may change the visual sets them («هدف»).
  */
 export function ReportView({ output, title, visual, onVisualChange, reportId, height }: {
   output: ReportOutput;
@@ -54,6 +56,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
   const [measure, setMeasure] = useState<string | undefined>(visual?.measure);
   const [narrative, setNarrative] = useState<NarrativeResult>(output.narrative);
   const [polishing, setPolishing] = useState(false);
+  const [goalsOpen, setGoalsOpen] = useState(false);
 
   useEffect(() => {
     const p = visual?.type ?? output.spec.chart ?? output.chart.type;
@@ -130,6 +133,9 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
                 options={ms.map((m) => ({ value: m.key, label: m.label }))}
               />
             )}
+            {onVisualChange && ms.length > 0 && (
+              <Button size="small" icon={<AimOutlined />} onClick={() => setGoalsOpen(true)}>هدف</Button>
+            )}
             {output.canExport && (
               <Dropdown
                 menu={{
@@ -147,7 +153,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         }
       >
         {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-        <ReportChart ref={chartRef} result={r} type={type} settings={{ measure, stacked: visual?.stacked }} height={height} />
+        <ReportChart ref={chartRef} result={r} type={type} settings={{ measure, stacked: visual?.stacked, goals: visual?.goals }} height={height} />
         <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
           {r.period && <Tag>{r.period.label}</Tag>}
           {r.comparePeriod && <Tag>در مقایسه با {r.comparePeriod.label}</Tag>}
@@ -162,10 +168,13 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
             ghost
             style={{ marginTop: 8 }}
             defaultActiveKey={visual?.showTable ? ["t"] : []}
-            items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} /> }]}
+            items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} goals={visual?.goals} /> }]}
           />
         )}
       </Card>
+      {onVisualChange && (
+        <GoalEditor open={goalsOpen} onClose={() => setGoalsOpen(false)} measures={ms} goals={visual?.goals} onSave={(goals) => change({ goals })} />
+      )}
     </>
   );
 }
