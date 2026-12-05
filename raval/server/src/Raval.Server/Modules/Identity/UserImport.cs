@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using System.Text;
 using System.Text.Json.Nodes;
 using ClosedXML.Excel;
@@ -130,10 +129,11 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     }
 
     /// <summary>
-    /// The first sheet: its first used row as headers, then the used rows (empty ones skipped) up to one past the row
-    /// limit. Only cells that exist are read, so a sparse sheet (a cell in the last row or column) costs no more than
-    /// its cells; the unpacked size is checked before the workbook is opened, and a formula gives the value Excel saved
-    /// with it (the file's formulas are never calculated here).
+    /// The first sheet (<see cref="XlsxSheetReader"/>: the cells' values, streamed, never the workbook's object model):
+    /// its first row with a value as headers, then the rows with a value (empty ones skipped) up to one past the row
+    /// limit, each cell up to the header's width. Only cells that exist are read, so a sparse sheet (a cell in the last
+    /// row) costs no more than its cells; ranges the file declares (hyperlinks, array formulas …) are never expanded,
+    /// and a formula gives the value Excel saved with it (the file's formulas are never calculated here).
     /// </summary>
     private static Table ReadXlsx(Stream file, CancellationToken ct)
     {
@@ -151,57 +151,36 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             copy.Position = 0;
             file = copy;
         }
-        try
+        var sheet = XlsxSheetReader.Read(file, new XlsxSheetReader.Options
         {
-            using var zip = new ZipArchive(file, ZipArchiveMode.Read, leaveOpen: true);
-            long unpacked = 0;
-            foreach (var e in zip.Entries)
-                if ((unpacked += e.Length) > MaxXlsxUnpacked) throw ApiException.BadRequest("فایل اکسل برای ورود بیش از حد بزرگ است.");
-        }
-        catch (InvalidDataException) { throw ApiException.BadRequest("فایل اکسل خوانده نشد."); }
-        file.Position = 0;
-        using var wb = new XLWorkbook(file);
-        var ws = wb.Worksheets.First();
-        string?[]? headers = null;
-        var rows = new List<(int, string?[])>();
-        foreach (var r in ws.RowsUsed(XLCellsUsedOptions.AllContents))
+            MaxRows = MaxRows, MaxColumns = MaxColumns, MaxUnpackedBytes = MaxXlsxUnpacked,
+            // as much text as a CSV within the size limit can hold
+            MaxTextChars = MaxFileMb * 1024L * 1024L, TooManyColumns = TooManyColumns,
+        }, ct);
+        if (sheet.Headers is not { } head) return new Table(null, []);
+        var headers = Headers([.. head.Select(CellText)]);
+        var rows = new List<(int, string?[])>(sheet.Rows.Count);
+        foreach (var (number, cells) in sheet.Rows)
         {
-            ct.ThrowIfCancellationRequested();
-            var cells = r.CellsUsed(XLCellsUsedOptions.AllContents);
-            if (headers is null)
-            {
-                var used = cells.ToList();
-                var last = used.Count == 0 ? 0 : used.Max(c => c.Address.ColumnNumber);
-                if (last > MaxColumns * 4) throw TooManyColumns(); // a header cell far out (the names in between would all be empty)
-                var names = new string?[last];
-                foreach (var c in used) names[c.Address.ColumnNumber - 1] = CellText(c);
-                headers = Headers(names);
-                continue;
-            }
             var row = new string?[headers.Length];
-            var any = false;
-            foreach (var c in cells)
-            {
-                var col = c.Address.ColumnNumber;
-                if (col > headers.Length) continue;
-                row[col - 1] = CellText(c);
-                any |= !string.IsNullOrWhiteSpace(row[col - 1]);
-            }
-            if (!any) continue;
-            rows.Add((r.RowNumber(), row));
-            if (rows.Count > MaxRows) break;
+            foreach (var (col, cell) in cells)
+                if (col <= headers.Length) row[col - 1] = CellText(cell);
+            if (row.Any(x => !string.IsNullOrWhiteSpace(x))) rows.Add((number, row));
         }
         return new Table(headers, rows);
     }
 
-    private static string? CellText(IXLCell cell)
+    /// <summary>A cell as the import reads it: text as is, numbers without grouping or exponent, dates as yyyy-MM-dd (and the time when there is one).</summary>
+    private static string? CellText(XlsxSheetReader.Cell? cell) => cell switch
     {
-        var value = cell.HasFormula ? cell.CachedValue : cell.Value;
-        if (value.IsBlank) return null;
-        return value.IsNumber
-            ? value.GetNumber().ToString("0.##########", System.Globalization.CultureInfo.InvariantCulture)
-            : cell.HasFormula ? value.ToString(System.Globalization.CultureInfo.InvariantCulture) : cell.GetFormattedString();
-    }
+        null => null,
+        { Kind: XlsxSheetReader.Kind.Number } c => c.Number.ToString("0.##########", System.Globalization.CultureInfo.InvariantCulture),
+        { Kind: XlsxSheetReader.Kind.Boolean } c => c.Boolean ? "TRUE" : "FALSE",
+        { Kind: XlsxSheetReader.Kind.DateTime } c => c.DateTime.ToString(c.DateTime.TimeOfDay == TimeSpan.Zero ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss",
+            System.Globalization.CultureInfo.InvariantCulture),
+        { Kind: XlsxSheetReader.Kind.TimeSpan } c => $"{(int)c.TimeSpan.TotalHours:00}:{c.TimeSpan.Minutes:00}" + (c.TimeSpan.Seconds > 0 ? $":{c.TimeSpan.Seconds:00}" : ""),
+        { } c => c.Text,
+    };
 
     /// <summary>Reads characters from the first line already taken out of the reader, then from the reader; never more
     /// characters than the size limit has bytes (a stream of unknown length cannot grow one field without end).</summary>

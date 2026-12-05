@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Http;
+using Raval.Core.Security;
 using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
 
@@ -173,6 +174,208 @@ public class UserImportReaderTests
         var utf16 = Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes("username\tdisplayName\r\nali\tعلی\r\n")).ToArray();
         var u = Assert.Single(Parse(utf16, "users.csv"));
         Assert.Equal(("ali", "علی"), (u.Username, u.DisplayName));
+    }
+}
+
+/// <summary>
+/// An xlsx is read as a stream of cell values (<see cref="XlsxSheetReader"/>, the users and forms imports alike), never
+/// through the workbook's object model: the ranges a file declares are not expanded — a 6 KB file with a hyperlink or
+/// an array formula over the whole sheet once pinned a CPU or exhausted memory inside <c>new XLWorkbook()</c>, before
+/// any bound was checked — and only the shared strings the kept cells show are held.
+/// </summary>
+public class XlsxSheetReaderTests
+{
+    private const string Main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    private const string Rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    private static XlsxSheetReader.Options Limits(int rows = 100, long text = 1 << 20) => new()
+    {
+        MaxRows = rows, MaxColumns = 50, MaxUnpackedBytes = 50L * 1024 * 1024, MaxTextChars = text,
+        TooManyColumns = () => ApiException.BadRequest("ستون‌ها بیش از حد است."),
+    };
+
+    private static XlsxSheetReader.Sheet Read(byte[] bytes, XlsxSheetReader.Options? limits = null) =>
+        XlsxSheetReader.Read(new MemoryStream(bytes), limits ?? Limits());
+
+    /// <summary>A workbook saved by ClosedXML whose first sheet's XML gets <paramref name="fragment"/> before <paramref name="before"/>.</summary>
+    private static byte[] Crafted(Action<IXLWorksheet> fill, string before, string fragment)
+    {
+        using var plain = new MemoryStream();
+        using (var wb = new XLWorkbook())
+        {
+            fill(wb.Worksheets.Add("Sheet1"));
+            wb.SaveAs(plain);
+        }
+        var crafted = new MemoryStream();
+        using (var src = new ZipArchive(new MemoryStream(plain.ToArray()), ZipArchiveMode.Read))
+        using (var dst = new ZipArchive(crafted, ZipArchiveMode.Create, leaveOpen: true))
+            foreach (var e in src.Entries)
+            {
+                using var from = e.Open();
+                using var to = dst.CreateEntry(e.FullName).Open();
+                if (e.FullName.StartsWith("xl/worksheets/", StringComparison.Ordinal))
+                {
+                    var xml = new StreamReader(from).ReadToEnd();
+                    var at = xml.IndexOf(before, StringComparison.Ordinal);
+                    Assert.True(at > 0, before);
+                    to.Write(Encoding.UTF8.GetBytes(xml.Insert(at, fragment)));
+                }
+                else from.CopyTo(to);
+            }
+        return crafted.ToArray();
+    }
+
+    /// <summary>A package written by hand: one sheet (its sheetData), shared strings and styles when given.</summary>
+    private static byte[] Package(string sheetData, string? sharedStrings = null, string? styles = null, bool date1904 = false)
+    {
+        var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            void Part(string name, string xml)
+            {
+                using var w = new StreamWriter(zip.CreateEntry(name).Open());
+                w.Write(xml);
+            }
+            Part("[Content_Types].xml", """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>""");
+            Part("_rels/.rels", $"""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="{Rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>""");
+            Part("xl/workbook.xml", $"""<workbook xmlns="{Main}" xmlns:r="{Rel}"><workbookPr{(date1904 ? " date1904=\"1\"" : "")}/><sheets><sheet name="S" sheetId="1" r:id="rS"/></sheets></workbook>""");
+            Part("xl/_rels/workbook.xml.rels", $"""
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rT" Type="{Rel}/sharedStrings" Target="sharedStrings.xml"/>
+                  <Relationship Id="rY" Type="{Rel}/styles" Target="/xl/styles.xml"/>
+                  <Relationship Id="rS" Type="{Rel}/worksheet" Target="worksheets/../worksheets/sheet1.xml"/>
+                </Relationships>
+                """);
+            Part("xl/worksheets/sheet1.xml", $"""<worksheet xmlns="{Main}"><sheetData>{sheetData}</sheetData></worksheet>""");
+            if (sharedStrings is not null) Part("xl/sharedStrings.xml", $"""<sst xmlns="{Main}">{sharedStrings}</sst>""");
+            if (styles is not null) Part("xl/styles.xml", $"""<styleSheet xmlns="{Main}">{styles}</styleSheet>""");
+        }
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void RangesTheFileDeclaresAreNeverExpanded()
+    {
+        void Users(IXLWorksheet s)
+        {
+            s.Cell("A1").Value = "نام کاربری";
+            s.Cell("A2").Value = "ali";
+        }
+        // the reported files: 6 KB each, a hyperlink or an array formula over the whole sheet, and the other ranges a
+        // sheet may declare over it (merged cells, validation, conditional formats, a shared formula)
+        var files = new[]
+        {
+            Crafted(Users, "<x:printOptions", "<x:hyperlinks><x:hyperlink ref=\"C2:XFD1048576\" location=\"'Sheet1'!A1\" display=\"x\"/></x:hyperlinks>"),
+            Crafted(Users, "</x:sheetData>", "<x:row r=\"5\"><x:c r=\"C5\"><x:f t=\"array\" ref=\"C5:XFD1048576\">1</x:f><x:v>1</x:v></x:c></x:row>"),
+            Crafted(Users, "</x:sheetData>", "<x:row r=\"6\"><x:c r=\"B6\"><x:f t=\"shared\" ref=\"B6:XFD1048576\" si=\"0\">1</x:f><x:v>1</x:v></x:c></x:row>"),
+            Crafted(Users, "<x:printOptions", "<x:mergeCells><x:mergeCell ref=\"C2:XFD1048576\"/></x:mergeCells>"),
+            Crafted(Users, "<x:printOptions", "<x:conditionalFormatting sqref=\"A1:XFD1048576\"><x:cfRule type=\"expression\" priority=\"1\"><x:formula>1</x:formula></x:cfRule></x:conditionalFormatting>"),
+        };
+        foreach (var bytes in files)
+        {
+            Assert.True(bytes.Length < 10_000);
+            var watch = Stopwatch.StartNew();
+            var rows = UserImportService.Parse(new MemoryStream(bytes), "users.xlsx");
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), watch.Elapsed.ToString());
+            Assert.Equal("ali", Assert.Single(rows).Username);
+        }
+    }
+
+    [Fact]
+    public void ValuesComeOutAsTheSheetShowsThem()
+    {
+        var bytes = Xlsx(s =>
+        {
+            string[] heads = ["نام کاربری", "سمت", "ویژگی:n", "ویژگی:d", "ویژگی:dt", "ویژگی:t", "ویژگی:b", "ویژگی:e", "ویژگی:f"];
+            for (var i = 0; i < heads.Length; i++) s.Cell(1, i + 1).Value = heads[i];
+            s.Cell("A2").Value = "ali";
+            s.Cell("B2").Value = "کارشناس";
+            s.Cell("C2").Value = 1234.5;
+            s.Cell("D2").Value = new DateTime(2024, 1, 2);
+            s.Cell("E2").Value = new DateTime(2024, 1, 2, 10, 30, 0);
+            s.Cell("F2").Value = new TimeSpan(1, 2, 3, 4); // a day, two hours, …
+            s.Cell("G2").Value = true;
+            s.Cell("H2").Value = XLError.NoValueAvailable;
+            s.Cell("I2").Value = 45292;
+            s.Cell("I2").Style.NumberFormat.Format = "yyyy-mm-dd";
+        });
+        var row = Assert.Single(UserImportService.Parse(new MemoryStream(bytes), "users.xlsx"));
+        Assert.Equal(("ali", "کارشناس"), (row.Username, row.Title));
+        string A(string k) => row.Attributes![k]!.GetValue<string>();
+        Assert.Equal(["1234.5", "2024-01-02", "2024-01-02 10:30:00", "26:03:04", "TRUE", "#N/A", "2024-01-01"],
+            [A("n"), A("d"), A("dt"), A("t"), A("b"), A("e"), A("f")]);
+
+        // shared strings (rich text runs joined, phonetic runs left out), inline strings, formulas' saved values,
+        // number formats of the file's own, the 1904 date system
+        var sheet = Read(Package("""
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>عنوان</t></is></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>2</v></c></row>
+            <row r="3"><c r="A3" t="s"><v>1</v></c><c r="B3" t="str"><f>A3&amp;"!"</f><v>x!</v></c><c r="C3" s="1"><v>1</v></c><c r="D3" s="2"><f>NOW()</f><v>0.5</v></c></row>
+            """, """
+            <si><t>نام کاربری</t></si>
+            <si><r><t>ع</t></r><r><rPr><b/></rPr><t xml:space="preserve">لی </t></r><rPh sb="0" eb="1"><t>phonetic</t></rPh></si>
+            <si><t>مقدار</t></si>
+            """, """
+            <numFmts count="2"><numFmt numFmtId="164" formatCode="[$-fa-IR]yyyy/mm/dd;@"/><numFmt numFmtId="165" formatCode="[h]:mm"/></numFmts>
+            <cellStyleXfs count="1"><xf numFmtId="49"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs>
+            """,
+            date1904: true));
+        Assert.Equal(["نام کاربری", "عنوان", "مقدار", "مقدار"], sheet.Headers!.Select(h => h!.Value.Text));
+        var (number, cells) = Assert.Single(sheet.Rows);
+        Assert.Equal(3, number);
+        Assert.Equal("علی ", cells[0].Cell.Text);
+        Assert.Equal("x!", cells[1].Cell.Text);
+        Assert.Equal((XlsxSheetReader.Kind.DateTime, new DateTime(1904, 1, 2)), (cells[2].Cell.Kind, cells[2].Cell.DateTime));
+        Assert.Equal((XlsxSheetReader.Kind.TimeSpan, TimeSpan.FromHours(12)), (cells[3].Cell.Kind, cells[3].Cell.TimeSpan));
+    }
+
+    [Fact]
+    public void OnlyTheSharedStringsTheKeptCellsShowAreHeldAndCounted()
+    {
+        // unused items between used ones (a workbook's other sheets) keep their places; a long one is never held
+        var unused = $"<si><t>{new string('x', 30_000)}</t></si>";
+        var strings = "<si><t>username</t></si>" + unused + "<si><t>ali</t></si>" + unused + "<si><t>  </t></si><si><t>reza</t></si>";
+        var sheet = Read(Package("""
+            <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>2</v></c></row>
+            <row r="3"><c r="A3" t="s"><v>4</v></c></row>
+            <row r="4"><c r="A4" t="s"><v>5</v></c></row>
+            """, strings), Limits(text: 1_000));
+        Assert.Equal("username", sheet.Headers![0]!.Value.Text);
+        // a row of spaces is no row: the file's own row numbers stay
+        Assert.Equal([(2, "ali"), (4, "reza")], sheet.Rows.Select(r => (r.Row, r.Cells.Single().Cell.Text)));
+
+        // every cell that shows a string counts: one long string in many cells is as much text as many long strings
+        var many = string.Concat(Enumerable.Range(2, 40).Select(r => $"<row r=\"{r}\"><c r=\"A{r}\" t=\"s\"><v>1</v></c></row>"));
+        var e = Assert.Throws<ApiException>(() => Read(Package("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row>" + many,
+            "<si><t>username</t></si><si><t>" + new string('y', 1_000) + "</t></si>"), Limits(text: 30_000)));
+        Assert.Contains("بزرگ", e.Message);
+        // and no cell holds more than Excel lets one hold
+        e = Assert.Throws<ApiException>(() => Read(Package(
+            $"<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{new string('z', XlsxSheetReader.MaxCellChars + 1)}</t></is></c></row>")));
+        Assert.Contains("بزرگ", e.Message);
+    }
+
+    [Fact]
+    public void RowsStopOnePastTheLimitAndColumnsAtTheHeader()
+    {
+        var rows = string.Concat(Enumerable.Range(2, 1_000).Select(r => $"<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"XFD{r}\"><v>1</v></c></row>"));
+        var sheet = Read(Package("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>n</t></is></c></row>" + rows), Limits(rows: 10));
+        Assert.Equal(11, sheet.Rows.Count);
+        Assert.All(sheet.Rows, r => Assert.Equal(1, Assert.Single(r.Cells).Column));
+        // a header cell past the column limit is refused before the rows are read
+        Assert.Throws<ApiException>(() => Read(Package("<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"AZ1\"><v>2</v></c></row>")));
+        // not a workbook, or a workbook without its sheet
+        Assert.Contains("خوانده نشد", Assert.Throws<ApiException>(() => Read(Encoding.UTF8.GetBytes("username\nali\n"))).Message);
+        Assert.Equal("ok", Read(Package("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>ok</t></is></c></row>")).Headers![0]!.Value.Text);
+    }
+
+    private static byte[] Xlsx(Action<IXLWorksheet> fill)
+    {
+        using var wb = new XLWorkbook();
+        fill(wb.Worksheets.Add("کاربران"));
+        using var ms = new MemoryStream();
+        wb.SaveAs(ms);
+        return ms.ToArray();
     }
 }
 

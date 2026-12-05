@@ -11,6 +11,7 @@ using Raval.Core.Data;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Persian;
+using Raval.Core.Security;
 using Raval.Core.Storage;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
@@ -367,72 +368,61 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         ApiException.BadRequest($"فایل بیش از {FormValidator.FaNum(MaxImportColumns)} ستون دارد؛ فقط ستون‌های لازم را نگه دارید.");
 
     /// <summary>
-    /// The first sheet: its first used row as headers, then the used rows (empty rows skipped) up to one past the row
-    /// limit. Only cells that exist are read, so a sparse sheet (a cell in the last row or column) costs no more than
-    /// its cells; the unpacked size and the number of columns are checked first.
+    /// The first sheet (<see cref="XlsxSheetReader"/>: the cells' values, streamed, never the workbook's object model,
+    /// so ranges the file declares — hyperlinks, array formulas … — are never expanded): its first row with a value as
+    /// headers, then the rows with a value (empty rows skipped) up to one past the row limit. Only cells that exist are
+    /// read, so a sparse sheet (a cell in the last row or column) costs no more than its cells.
     /// </summary>
     private static (List<string>, List<List<JsonNode?>>) ReadXlsx(byte[] bytes, CancellationToken ct)
     {
-        try
+        var sheet = XlsxSheetReader.Read(new MemoryStream(bytes), new XlsxSheetReader.Options
         {
-            using var zip = new System.IO.Compression.ZipArchive(new MemoryStream(bytes), System.IO.Compression.ZipArchiveMode.Read);
-            long unpacked = 0;
-            foreach (var e in zip.Entries)
-                if ((unpacked += e.Length) > MaxXlsxUnpacked) throw ApiException.BadRequest("فایل اکسل برای ورود بیش از حد بزرگ است.");
-        }
-        catch (InvalidDataException) { throw ApiException.BadRequest("فایل اکسل خوانده نشد."); }
-        using var ms = new MemoryStream(bytes);
-        XLWorkbook wb;
-        try { wb = new XLWorkbook(ms); }
-        catch (Exception) { throw ApiException.BadRequest("فایل اکسل خوانده نشد."); }
-        using (wb)
+            MaxRows = MaxImport, MaxColumns = MaxImportColumns, MaxUnpackedBytes = MaxXlsxUnpacked,
+            MaxTextChars = MaxImportMb * 1024L * 1024L, TooManyColumns = TooManyColumns,
+        }, ct);
+        if (sheet.Headers is not { } head) return ([], []);
+        var headers = head.Select(HeaderText).ToList();
+        while (headers.Count > 0 && headers[^1].Length == 0) headers.RemoveAt(headers.Count - 1);
+        // the reader stopped at the row past the limit: every row is kept so that the limit is reported, not met by dropping some
+        var tooMany = sheet.Rows.Count > MaxImport;
+        var rows = new List<List<JsonNode?>>();
+        foreach (var (_, cells) in sheet.Rows)
         {
-            var ws = wb.Worksheets.First();
-            List<string>? headers = null;
-            var rows = new List<List<JsonNode?>>();
-            foreach (var r in ws.RowsUsed(XLCellsUsedOptions.AllContents))
-            {
-                ct.ThrowIfCancellationRequested();
-                var cells = r.CellsUsed(XLCellsUsedOptions.AllContents).ToList();
-                if (headers is null)
-                {
-                    var last = cells.Count == 0 ? 0 : cells.Max(c => c.Address.ColumnNumber);
-                    if (last > MaxImportColumns * 4) throw TooManyColumns();
-                    var names = new string[last];
-                    foreach (var c in cells) names[c.Address.ColumnNumber - 1] = c.GetFormattedString().Trim();
-                    headers = names.Select(n => n ?? "").ToList();
-                    while (headers.Count > 0 && headers[^1].Length == 0) headers.RemoveAt(headers.Count - 1);
-                    if (headers.Count > MaxImportColumns) throw TooManyColumns();
-                    continue;
-                }
-                var row = new JsonNode?[headers.Count];
-                foreach (var c in cells)
-                    if (c.Address.ColumnNumber <= headers.Count) row[c.Address.ColumnNumber - 1] = CellNode(c);
-                if (row.All(x => x is null)) continue;
-                rows.Add([.. row]);
-                if (rows.Count > MaxImport) break;
-            }
-            return (headers ?? [], rows);
+            ct.ThrowIfCancellationRequested();
+            var row = new JsonNode?[headers.Count];
+            foreach (var (col, cell) in cells)
+                if (col <= headers.Count) row[col - 1] = CellNode(cell);
+            if (row.All(x => x is null) && !tooMany) continue;
+            rows.Add([.. row]);
         }
+        return (headers, rows);
     }
 
-    private static JsonNode? CellNode(IXLCell cell)
+    private static string HeaderText(XlsxSheetReader.Cell? cell) => cell switch
     {
-        var v = cell.Value;
-        switch (v.Type)
+        null => "",
+        { Kind: XlsxSheetReader.Kind.Text or XlsxSheetReader.Kind.Error } c => c.Text?.Trim() ?? "",
+        { Kind: XlsxSheetReader.Kind.Boolean } c => c.Boolean ? "TRUE" : "FALSE",
+        { Kind: XlsxSheetReader.Kind.DateTime } c => c.DateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+        { Kind: XlsxSheetReader.Kind.TimeSpan } c => c.TimeSpan.ToString(@"hh\:mm", CultureInfo.InvariantCulture),
+        { } c => c.Number.ToString("0.##########", CultureInfo.InvariantCulture),
+    };
+
+    private static JsonNode? CellNode(XlsxSheetReader.Cell cell)
+    {
+        switch (cell.Kind)
         {
-            case XLDataType.Blank: return null;
-            case XLDataType.Boolean: return JsonValue.Create(v.GetBoolean());
-            case XLDataType.Number: return ValueNormalizer.Number(v.GetNumber());
-            case XLDataType.DateTime:
-                var dt = v.GetDateTime();
+            case XlsxSheetReader.Kind.Boolean: return JsonValue.Create(cell.Boolean);
+            case XlsxSheetReader.Kind.Number: return ValueNormalizer.Number(cell.Number);
+            case XlsxSheetReader.Kind.DateTime:
+                var dt = cell.DateTime;
                 return JsonValue.Create(dt.TimeOfDay == TimeSpan.Zero ? dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                     : Jalali.FromTehran(dt).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
-            case XLDataType.TimeSpan: return JsonValue.Create(v.GetTimeSpan().ToString(@"hh\:mm", CultureInfo.InvariantCulture));
-            case XLDataType.Text:
-                var s = v.GetText().Trim();
+            case XlsxSheetReader.Kind.TimeSpan: return JsonValue.Create(cell.TimeSpan.ToString(@"hh\:mm", CultureInfo.InvariantCulture));
+            case XlsxSheetReader.Kind.Text:
+                var s = cell.Text?.Trim() ?? "";
                 return s.Length == 0 ? null : JsonValue.Create(s);
-            default: return null;
+            default: return null; // an error value («#N/A»)
         }
     }
 
