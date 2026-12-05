@@ -540,6 +540,47 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task ACommitteeWhoseMembersAreAssignedByTheirPlaceRecognisesItsChair()
+    {
+        // no element variable: each member's task is assigned by its place in the list (committee[loopCounter]); a vote's
+        // member is still the list's item at that place, so the chair's approval is the chair's
+        var a = await User("cpl_a");
+        var b = await User("cpl_b");
+        var chair = await User("cpl_chair");
+        var init = await User("cpl_init");
+        var p = await app.Deploy(CommitteeProcess(new
+        {
+            assignment = new { rule = "expression", expression = "committee[loopCounter]" }, approval = true,
+            multiInstance = new { collection = "committee", outputCollection = "votes" },
+            committee = new { chair = "chairId", chairMustApprove = true, quorum = 2 },
+        }));
+        var r = await app.Start(p, init, new { committee = new[] { a.ToString(), b.ToString(), chair.ToString() }, chairId = chair.ToString() });
+        var tasks = await app.OpenTasks(r.InstanceId);
+        Assert.Equal(new[] { a, b, chair }.OrderBy(x => x), tasks.Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        await app.Complete(chair, tasks.Single(t => t.AssigneeId == chair).Id, "approve");
+        // two approvals with the chair's: decided, the third member's vote withdrawn
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        Assert.Contains("approved", await app.Trail(r.InstanceId));
+        var minutes = await Minutes(init, r.InstanceId);
+        Assert.True(minutes["approved"]!.GetValue<bool>(), minutes["reason"]?.GetValue<string>());
+        Assert.Contains("با موافقت رئیس کمیته", minutes["reason"]!.GetValue<string>());
+        // the votes the step hands on name their members
+        Assert.Equal([a.ToString(), chair.ToString()], (await app.Instance(r.InstanceId)).Variables["votes"]!.AsArray().Select(v => v!["item"]?.GetValue<string>()));
+
+        // all three approve, the chair last: carried, not «the vote ended before the chair's vote»
+        var r2 = await app.Start(p, init, new { committee = new[] { a.ToString(), b.ToString(), chair.ToString() }, chairId = chair.ToString() });
+        tasks = await app.OpenTasks(r2.InstanceId);
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        await app.Complete(b, tasks.Single(t => t.AssigneeId == b).Id, "approve");
+        Assert.Single(await app.OpenTasks(r2.InstanceId)); // two approvals without the chair's decide nothing
+        await app.Complete(chair, tasks.Single(t => t.AssigneeId == chair).Id, "approve");
+        var all = await Minutes(init, r2.InstanceId);
+        Assert.True(all["approved"]!.GetValue<bool>(), all["reason"]?.GetValue<string>());
+        Assert.Equal([false, false, true], all["votes"]!.AsArray().Select(v => v!["chair"]!.GetValue<bool>()));
+    }
+
+    [DbFact]
     public async Task TheCompletionConditionSeesWhoVotedWhat()
     {
         var a = await User("ccw_a");

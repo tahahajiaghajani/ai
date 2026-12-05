@@ -781,7 +781,10 @@ public sealed partial class EngineRun
         var outcomes = loop["outcomes"]?.DeepClone() as JsonObject ?? [];
         if (outcome is not null) outcomes[outcome] = (outcomes[outcome].I() ?? 0) + 1;
         var index = child.Loop?["index"].I() ?? 0;
-        var item = mi.ElementVariable is { } ev ? child.Vars?[ev]?.DeepClone() : null;
+        // a vote's member is the collection's item at its place (what the element variable was given): a step that assigns
+        // its members by place (committee[loopCounter]) has no element variable, and its chair is still recognised
+        var item = (loop["items"] is JsonArray all && index >= 0 && index < all.Count ? all[index]
+            : mi.ElementVariable is { } ev ? child.Vars?[ev] : null)?.DeepClone();
         var result = new JsonObject
         {
             ["index"] = index, ["item"] = item, ["outcome"] = outcome, ["by"] = child.D["by"]?.DeepClone(),

@@ -57,7 +57,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   gateways conditions (expression or ConditionBuilder), timers (ISO 8601 durations/dates, Jalali cron),
   messages/signals, call activity (process key + version binding latest/fixed), multi-instance
   (collection, element variable, completion condition, parallel/sequential; the condition also reads `results` —
-  every vote so far as {index, item, outcome, by, onBehalfOf, comment, at} — and `result`, the vote just cast), and
+  every vote so far as {index, item (the collection's item at the vote's place, with or without an element variable),
+  outcome, by, onBehalfOf, comment, at} — and `result`, the vote just cast), and
   a **committee** on a user task (`committee` {members picked or a collection expression, chair = a member's id or an
   expression, quorum = approvals needed (default more than half), chairMustApprove, vetoOutcome, approveOutcome
   `approve`, rejectOutcome `reject`}; the panel writes the parallel multi-instance, element variable `member`, the
