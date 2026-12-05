@@ -4,6 +4,7 @@ using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Bpm.Engine;
 
@@ -327,6 +328,8 @@ public sealed partial class ProcessEngine
         {
             var inst = await run.Load(instanceId);
             if (!await CanContribute(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden();
+            // the cases of an archived workspace (ended: it is archived only once they are) keep their history as it is
+            await WorkspaceGuard.RequireWritable(run.Tx, inst.Process.WorkspaceId, ct);
             if (taskId is { } tid && !await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.tasks where id = @tid and instance_id = @instanceId)", new { tid, instanceId }, ct)))
                 throw ApiException.NotFound("کار پیدا نشد.");
             await run.AddComment(instanceId, taskId, me, body);
@@ -358,7 +361,8 @@ public sealed partial class ProcessEngine
         {
             var inst = await run.Load(instanceId);
             if (!await CanContribute(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden();
-            var blobs = (await run.C.QueryAsync<(Guid Id, string FileName)>(run.Tx.Cmd(
+            await WorkspaceGuard.RequireWritable(run.Tx, inst.Process.WorkspaceId, ct);
+            var blobs =(await run.C.QueryAsync<(Guid Id, string FileName)>(run.Tx.Cmd(
                 "select id, file_name from core.blobs where id = any(@blobIds) and created_by = @me and scan_status <> 'infected'", new { blobIds, me }, ct))).ToList();
             if (blobs.Count == 0) throw ApiException.BadRequest("فایل‌ها پیدا نشدند؛ دوباره بارگذاری کنید.");
             foreach (var b in blobs)

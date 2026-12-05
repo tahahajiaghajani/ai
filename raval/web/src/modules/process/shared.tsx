@@ -5,7 +5,8 @@ import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Uplo
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
-import type { Attachment, TimelineEntry } from "./api";
+import { faNum } from "@/lib/persian";
+import type { Attachment, DecisionRecord, TimelineEntry } from "./api";
 import "./process.css";
 
 export const INSTANCE_STATUS: Record<string, { label: string; color: string }> = {
@@ -103,6 +104,17 @@ export function DateText({ value, withTime = true }: { value?: string | null; wi
   return <span title={formatJalali(value, true)}>{formatJalali(value, withTime)}</span>;
 }
 
+/** What a step decided with: the table, the version the case's process version decides with and the matched rules. */
+export function DecisionLine({ record }: { record: DecisionRecord }) {
+  const rules = record.matchedRules ?? [];
+  return (
+    <div className="muted">
+      جدول تصمیم «{record.name}» نسخهٔ {faNum(record.version)} —{" "}
+      {rules.length === 0 ? "هیچ قاعده‌ای منطبق نشد" : `${rules.length === 1 ? "قاعدهٔ منطبق" : "قاعده‌های منطبق"}: ${rules.map((n) => faNum(n)).join("، ")}`}
+    </div>
+  );
+}
+
 /** The case history: steps, kartable actions (with margin notes) and comments, oldest first. */
 export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
   if (items.length === 0) return <Empty description="هنوز رویدادی ثبت نشده است" />;
@@ -129,6 +141,7 @@ export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
                   {e.onBehalfOfName && <span className="muted"> به جانشینی از {e.onBehalfOfName}</span>}
                 </div>
               )}
+              {e.decision && <DecisionLine record={e.decision} />}
               {e.outcome && e.outcome !== "cancelled" && <OutcomeTag outcome={e.outcome} label={e.outcomeLabel} />}
               {e.outcome === "cancelled" && <Tag>لغو شد</Tag>}
               {!e.endedAt && <Tag color="blue">در جریان</Tag>}

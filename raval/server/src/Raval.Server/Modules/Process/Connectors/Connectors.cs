@@ -27,13 +27,20 @@ public static partial class Templates
     [GeneratedRegex(@"\{\{\s*(.+?)\s*\}\}", RegexOptions.Singleline)]
     private static partial Regex Placeholder();
 
+    /// <summary>The placeholders of a template as <see cref="Render"/> reads them (group 1: the expression).</summary>
+    public static Regex Placeholders => Placeholder();
+
+    /// <summary>Whether a placeholder's expression is a variable path (<c>a</c>, <c>a.b.c</c>): <see cref="Render"/> reads its
+    /// value itself; anything else is a JavaScript expression it evaluates.</summary>
+    public static bool IsPath(string expression) => expression.Trim().Split('.').All(JsonVars.IsIdentifier);
+
     public static string Render(string? template, IReadOnlyDictionary<string, JsonNode?> vars, ExpressionEngine e, TemplateMode mode = TemplateMode.Text)
     {
         if (string.IsNullOrEmpty(template)) return "";
         return Placeholder().Replace(template, m =>
         {
             var expr = m.Groups[1].Value.Trim();
-            var v = expr.Split('.').All(JsonVars.IsIdentifier) ? JsonExt.Path(vars, expr) : e.Evaluate(expr, vars);
+            var v = IsPath(expr) ? JsonExt.Path(vars, expr) : e.Evaluate(expr, vars);
             return Format(v, mode);
         });
     }
@@ -78,7 +85,8 @@ public sealed record ConnectorCall(JsonObject Config, IReadOnlyDictionary<string
 /// Service-task connectors that leave the server (HTTP/REST, SOAP, email, AI). They run in the engine lane job,
 /// outside any database transaction; the engine applies their result in a new transaction afterwards.
 /// </summary>
-public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine expressions, SettingsService settings, IAiGateway ai, Raval.Core.Data.Db db, ILogger<ExternalConnectors> log)
+public sealed class ExternalConnectors(ExpressionEngine expressions, SettingsService settings, IAiGateway ai, Raval.Core.Data.Db db,
+    ConnectionResolver connections, ConnectionClients clients, ILogger<ExternalConnectors> log)
 {
     public const string HttpClientName = "raval-connectors";
     public static readonly string[] Types = ["http", "soap", "email", "ai"];
@@ -116,13 +124,13 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
     {
         var c = call.Config;
         var s = await settings.Get<ProcessSettings>(ct);
-        var url = Templates.Render(c["url"].S(), call.Vars, expressions, TemplateMode.Url);
-        if (CheckUrl(url, s) is { } bad) return ConnectorOutcome.Fail(bad);
+        var target = await Target(call, s, ct);
+        if (target.Refused is { } bad) return ConnectorOutcome.Fail(bad);
         var method = new HttpMethod((c["method"].S() ?? "GET").ToUpperInvariant());
         var bodyTemplate = c["body"] is JsonObject or JsonArray ? c["body"]!.ToJsonString() : c["body"].S();
-        var body = !string.IsNullOrWhiteSpace(bodyTemplate) && method != HttpMethod.Get ? Templates.Render(bodyTemplate, call.Vars, expressions, TemplateMode.Json) : null;
-        var request = new Outgoing(method, url, Headers(c, call), body, c["contentType"].S() ?? "application/json");
-        var (status, respHeaders, text, contentType) = await Send(request, c, s, ct);
+        var body = !string.IsNullOrWhiteSpace(bodyTemplate) && method != HttpMethod.Get ? Templates.Render(bodyTemplate, target.Vars, expressions, TemplateMode.Json) : null;
+        var request = new Outgoing(method, target.Url, Headers(c, target), body, c["contentType"].S() ?? "application/json");
+        var (status, respHeaders, text, contentType) = await Send(request, c, s, target.Connection, ct);
         JsonNode? parsedBody = text;
         if (contentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true || text.TrimStart().StartsWith('{') || text.TrimStart().StartsWith('['))
             try { parsedBody = JsonNode.Parse(text); } catch (JsonException) { parsedBody = text; }
@@ -162,11 +170,50 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
 
     private const int MaxRedirects = 5;
 
-    private List<(string Name, string Value)> Headers(JsonObject c, ConnectorCall call)
+    /// <summary>
+    /// Where a call goes and what its templates read: without a connection, the URL as rendered over the case variables;
+    /// through one, under the connection's base URL (an absolute URL elsewhere is refused) with its secret values readable
+    /// as <c>{{secret.name}}</c> in the request — the variables, mappings and texts people read never hold them (a refusal
+    /// shows the URL with the secrets masked).
+    /// </summary>
+    private sealed record CallTarget(string Url, IReadOnlyDictionary<string, JsonNode?> Vars, ResolvedConnection? Connection, string? Refused);
+
+    private async Task<CallTarget> Target(ConnectorCall call, ProcessSettings s, CancellationToken ct)
     {
-        var list = new List<(string, string)>();
+        var c = call.Config;
+        var template = c["url"].S();
+        if (c["connection"].S() is not { Length: > 0 } name)
+        {
+            var plain = Templates.Render(template, call.Vars, expressions, TemplateMode.Url);
+            return new CallTarget(plain, call.Vars, null, CheckUrl(plain, s));
+        }
+        var conn = await connections.Resolve(name, ct) ?? throw new ConnectorRefused($"اتصال «{name}» پیدا نشد؛ مدیر یکپارچه‌سازی باید آن را بسازد یا مدل را اصلاح کنید.");
+        var vars = WithSecrets(call.Vars, conn.Values);
+        var shown = Templates.Render(template, WithSecrets(call.Vars, conn.Values.ToDictionary(kv => kv.Key, _ => "••••")), expressions, TemplateMode.Url);
+        if (ConnectionUrls.Within(conn.Base, Templates.Render(template, vars, expressions, TemplateMode.Url)) is not { } url)
+            return new CallTarget("", vars, conn,
+                $"نشانی «{shown}» بیرون از نشانی پایهٔ اتصال «{name}» ({conn.Base}) است؛ اعتبارنامه‌های اتصال فقط به نشانی پایهٔ آن فرستاده می‌شوند.");
+        // the allow-list's refusal names the URL with the secrets masked
+        var refused = CheckUrl(url.AbsoluteUri, s) is null ? null : CheckUrl(ConnectionUrls.Within(conn.Base, shown)?.ToString() ?? shown, s) ?? CheckUrl(url.AbsoluteUri, s);
+        return new CallTarget(url.AbsoluteUri, vars, conn, refused);
+    }
+
+    private static Dictionary<string, JsonNode?> WithSecrets(IReadOnlyDictionary<string, JsonNode?> vars, Dictionary<string, string> secrets) =>
+        new(vars) { ["secret"] = new JsonObject(secrets.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)JsonValue.Create(kv.Value)))) };
+
+    /// <summary>The task's headers (rendered; secret values readable) and then the connection's: its authentication and
+    /// secret headers win over a task header of the same name.</summary>
+    private List<(string Name, string Value)> Headers(JsonObject c, CallTarget target)
+    {
+        var list = new List<(string Name, string Value)>();
         if (c["headers"] is JsonObject headers)
-            foreach (var (k, v) in headers) list.Add((k, Templates.Render(v.S(), call.Vars, expressions)));
+            foreach (var (k, v) in headers) list.Add((k, Templates.Render(v.S(), target.Vars, expressions)));
+        if (target.Connection is { } conn)
+            foreach (var (k, v) in conn.Headers)
+            {
+                list.RemoveAll(h => string.Equals(h.Name, k, StringComparison.OrdinalIgnoreCase));
+                list.Add((k, v));
+            }
         return list;
     }
 
@@ -188,9 +235,9 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
     /// (<see cref="CheckUrl"/>), https never drops to http, and the configured headers — where credentials live — are not
     /// sent on once the host changes. 301/302/303 continue as GET without a body, 307/308 keep both.
     /// </summary>
-    private async Task<(int Status, JsonObject Headers, string Body, string? ContentType)> Send(Outgoing o, JsonObject c, ProcessSettings s, CancellationToken ct)
+    private async Task<(int Status, JsonObject Headers, string Body, string? ContentType)> Send(Outgoing o, JsonObject c, ProcessSettings s, ResolvedConnection? connection, CancellationToken ct)
     {
-        var client = http.CreateClient(HttpClientName);
+        var client = clients.For(connection);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(c["timeoutSeconds"].I() ?? s.ConnectorTimeoutSeconds, 1, 600)));
         var url = new Uri(o.Url);
@@ -263,15 +310,16 @@ public sealed class ExternalConnectors(IHttpClientFactory http, ExpressionEngine
     {
         var c = call.Config;
         var s = await settings.Get<ProcessSettings>(ct);
-        var url = Templates.Render(c["url"].S(), call.Vars, expressions, TemplateMode.Url);
-        if (CheckUrl(url, s) is { } bad) return ConnectorOutcome.Fail(bad);
-        var envelope = Templates.Render(c["envelope"].S(), call.Vars, expressions, TemplateMode.Xml);
+        var dest = await Target(call, s, ct);
+        if (dest.Refused is { } bad) return ConnectorOutcome.Fail(bad);
+        var url = dest.Url;
+        var envelope = Templates.Render(c["envelope"].S(), dest.Vars, expressions, TemplateMode.Xml);
         var v12 = c["soapVersion"].S() == "1.2";
         var action = c["soapAction"].S() ?? "";
         var request = v12
-            ? new Outgoing(HttpMethod.Post, url, Headers(c, call), envelope, "application/soap+xml", ContentType: $"application/soap+xml; charset=utf-8; action=\"{action}\"")
-            : new Outgoing(HttpMethod.Post, url, Headers(c, call), envelope, "text/xml", SoapAction: $"\"{action}\"");
-        var (status, _, text, _) = await Send(request, c, s, ct);
+            ? new Outgoing(HttpMethod.Post, url, Headers(c, dest), envelope, "application/soap+xml", ContentType: $"application/soap+xml; charset=utf-8; action=\"{action}\"")
+            : new Outgoing(HttpMethod.Post, url, Headers(c, dest), envelope, "text/xml", SoapAction: $"\"{action}\"");
+        var (status, _, text, _) = await Send(request, c, s, dest.Connection, ct);
         XDocument doc;
         try { doc = BpmnParser.Load(text); }
         catch (XmlException) { return ConnectorOutcome.Fail($"پاسخ سرویس SOAP خوانا نیست (وضعیت {Fa(status)})."); }

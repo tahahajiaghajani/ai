@@ -16,6 +16,7 @@ using Raval.Core.Settings;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Connectors;
 using Raval.Modules.Bpm.Model;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Bpm.Engine;
 
@@ -239,6 +240,8 @@ public sealed partial class ProcessEngine(
             : null;
         var result = await InRun(who, null, async run =>
         {
+            // an archived workspace's processes start no case (WorkspaceGuard): by hand, by message, by timer or by automation
+            await WorkspaceGuard.RequireWritable(run.Tx, p.WorkspaceId, ct);
             Guid? recordId = null;
             var vars = new JsonObject();
             if (startForm is { } def && Forms is { } forms)
@@ -509,13 +512,15 @@ public sealed partial class ProcessEngine(
         return count;
     }
 
-    /// <summary>Published processes whose current version starts with a message/signal of that name.</summary>
+    /// <summary>Published processes whose current version starts with a message/signal of that name (none of an archived
+    /// workspace: those start no case until it is restored).</summary>
     private async Task<List<(ProcessRow Process, string NodeId)>> EventStarts(string kind, string name, CancellationToken ct)
     {
         var field = kind == "message" ? "messageName" : "signalName";
         var rows = await db.Query<ProcessRow>($"""
             select {string.Join(", ", ProcessRow.Columns.Split(", ").Select(c => "p." + c))} from bpm.processes p
             join bpm.process_versions v on v.process_id = p.id and v.version = p.current_version
+            join core.workspaces w on w.id = p.workspace_id and w.archived_at is null
             where p.deleted_at is null and p.status = 'published'
               and jsonb_path_exists(v.model, '$.nodes.* ? (@.type == "startEvent" && @.scope == null && @.event.kind == $kind && @.event.{field} == $name)',
                                     jsonb_build_object('kind', @kind::text, 'name', @name::text))
@@ -825,6 +830,7 @@ public sealed partial class ProcessEngine(
     public async Task<JobOutcome> TimerStartJob(Guid jobId, JsonObject payload, CancellationToken ct)
     {
         if (payload["instanceId"].G() is { } started) return JobOutcome.Done(new JsonObject { ["instanceId"] = started.ToString(), ["result"] = "already started" });
+        if (payload.ContainsKey("skipped")) return JobOutcome.Done(new JsonObject { ["result"] = "workspace archived" });
         var processId = payload["processId"].G() ?? Guid.Empty;
         var versionId = payload["versionId"].G() ?? Guid.Empty;
         var nodeId = payload["nodeId"].S() ?? "";
@@ -833,26 +839,57 @@ public sealed partial class ProcessEngine(
         var current = await db.Scalar<Guid?>("select id from bpm.process_versions where process_id = @processId and version = @v", new { processId, v = p.CurrentVersion }, ct);
         if (current != versionId) return JobOutcome.Done(new JsonObject { ["result"] = "superseded" });
         var cycle = payload["cycle"].S();
+        if (await SkippedWhileArchived(jobId, p, versionId, nodeId, cycle, ct)) return JobOutcome.Done(new JsonObject { ["result"] = "workspace archived" });
         try
         {
             var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct, async (run, instanceId) =>
             {
                 var marked = await run.C.ExecuteAsync(run.Tx.Cmd("""
-                    update core.jobs set payload = payload || jsonb_build_object('instanceId', @instanceId::text) where id = @jobId and not jsonb_exists(payload, 'instanceId')
+                    update core.jobs set payload = payload || jsonb_build_object('instanceId', @instanceId::text)
+                    where id = @jobId and not jsonb_exists(payload, 'instanceId') and not jsonb_exists(payload, 'skipped')
                     """, new { jobId, instanceId }, ct));
-                if (marked == 0) throw new OccurrenceStarted(); // another run of this job committed its case meanwhile
-                if (cycle is null) return;
-                var cal = await calendar.Snapshot(ct);
-                var model = await models.Get(versionId, run.Tx, ct);
-                var def = model.Node(nodeId).Event!.Timer!;
-                var (due, remaining) = cycle.StartsWith("cron:", StringComparison.Ordinal)
-                    ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, run.Now, cal)
-                    : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, run.Now, cal);
-                if (due is not null)
-                    await Enqueue(run.Tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct);
+                // another run of this job committed its case meanwhile, or passed the occurrence while the workspace was archived
+                if (marked == 0) throw new OccurrenceStarted();
+                if (cycle is not null) await QueueNextStart(run.Tx, processId, versionId, nodeId, cycle, run.Now, ct);
             });
             return JobOutcome.Done(new JsonObject { ["instanceId"] = r.InstanceId.ToString() });
         }
         catch (OccurrenceStarted) { return JobOutcome.Done(new JsonObject { ["result"] = "already started" }); }
+    }
+
+    /// <summary>
+    /// An occurrence of a timer start event whose process's workspace is archived starts no case, and the schedule goes on:
+    /// the next occurrence is queued, so the timer starts cases again once the workspace is restored. The job's mark
+    /// (<c>skipped</c>) commits with that next occurrence: a run after it queues nothing again. False when the workspace is
+    /// not archived (the start then asks again inside its own transaction).
+    /// </summary>
+    private async Task<bool> SkippedWhileArchived(Guid jobId, ProcessRow p, Guid versionId, string nodeId, string? cycle, CancellationToken ct)
+    {
+        if (await WorkspaceGuard.ArchivedName(db, p.WorkspaceId, ct) is null) return false;
+        var skipped = false;
+        await db.Tx(async (c, tx) =>
+        {
+            if (await WorkspaceGuard.Archived(tx, [p.WorkspaceId], ct) is null) return;     // restored meanwhile: the case starts
+            skipped = true;
+            var marked = await c.ExecuteAsync(tx.Cmd("""
+                update core.jobs set payload = payload || jsonb_build_object('skipped', true)
+                where id = @jobId and not jsonb_exists(payload, 'skipped') and not jsonb_exists(payload, 'instanceId')
+                """, new { jobId }, ct));
+            if (marked > 0 && cycle is not null) await QueueNextStart(tx, p.Id, versionId, nodeId, cycle, clock.UtcNow, ct);
+        }, ct);
+        return skipped;
+    }
+
+    /// <summary>Queues the next occurrence of a repeating timer start (the rest of its cycle, or its cron) after <paramref name="now"/>.</summary>
+    private async Task QueueNextStart(NpgsqlTransaction tx, Guid processId, Guid versionId, string nodeId, string cycle, DateTime now, CancellationToken ct)
+    {
+        var cal = await calendar.Snapshot(ct);
+        var model = await models.Get(versionId, tx, ct);
+        var def = model.Node(nodeId).Event!.Timer!;
+        var (due, remaining) = cycle.StartsWith("cron:", StringComparison.Ordinal)
+            ? FirstStart(new TimerDef { Type = "cron", Value = cycle[5..] }, now, cal)
+            : FirstStart(new TimerDef { Type = "cycle", Value = cycle, BusinessTime = def.BusinessTime }, now, cal);
+        if (due is not null)
+            await Enqueue(tx, "bpm.timer.start", new { processId, versionId, nodeId, cycle = remaining }, due.Value, $"bpm:tstart:{processId}:{nodeId}:{due.Value.Ticks}", ct);
     }
 }

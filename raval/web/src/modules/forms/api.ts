@@ -22,6 +22,8 @@ export interface FormSummary {
   createdAt: string;
   updatedAt: string;
   permissions: string[];
+  /** The form's workspace is archived: the form and its records are read-only until it is restored. */
+  workspaceArchived?: boolean;
 }
 
 export interface FormDetail {
@@ -118,7 +120,12 @@ export interface FieldInfo {
 
 export interface LintIssue { severity: "error" | "warning"; key?: string | null; message: string }
 
-export const can = (form: { permissions: string[] } | undefined, code: string) => !!form?.permissions.includes(code);
+/** The permission codes that change a form or its records: none applies in a form of an archived workspace (read-only
+ * until the workspace is restored; the server refuses such writes with 409 workspace_archived). */
+const WRITE_CODES = new Set(["add", "edit", "delete", "comment", "manage_lists"]);
+
+export const can = (form: { permissions: string[]; workspaceArchived?: boolean } | undefined, code: string) =>
+  !!form?.permissions.includes(code) && !(form.workspaceArchived && WRITE_CODES.has(code));
 
 export const useFormDetail = (id?: string) =>
   useQuery({ queryKey: ["form", id], queryFn: () => api.get<FormDetail>(`/forms/${id}`), enabled: !!id });

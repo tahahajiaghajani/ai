@@ -50,7 +50,10 @@ export function useFormFields(key?: string | null) {
   return useQuery({ queryKey: ["form-fields", key], queryFn: () => processApi.formFields(key!), enabled: !!key, retry: false });
 }
 
-export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: any; element: BpmnElement | null; onOpenMatrix: (formKey?: string) => void }) {
+/** The model's decision tables are those of its process's workspace (workspaceId). */
+export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }: {
+  modeler: any; element: BpmnElement | null; onOpenMatrix: (formKey?: string) => void; workspaceId?: string;
+}) {
   const [, force] = useReducer((x: number) => x + 1, 0);
   // an external label (of an event, a gateway or a flow) stands for the element it labels
   const target = (element?.type === "label" ? element.labelTarget : element) ?? modeler?.get("canvas").getRootElement();
@@ -60,7 +63,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
     modeler.on("element.changed", h);
     return () => modeler.off("element.changed", h);
   }, [modeler, target]);
-  const ref = useReference();
+  const ref = useReference(workspaceId);
   const forms = useFormKeys();
   if (!modeler || !target) return null;
   const type = elementType(target);
@@ -110,7 +113,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
               <LazyInput value={cfg.message} onCommit={(message) => setCfg({ message })} />
             </Field>
           )}
-          <ConnectorEditor value={cfg.connector} onChange={(connector) => setCfg({ connector })} decisions={decisions} />
+          <ConnectorEditor value={cfg.connector} onChange={(connector) => setCfg({ connector })} decisions={decisions} connections={ref.data?.connections ?? []} />
         </>
       )}
 

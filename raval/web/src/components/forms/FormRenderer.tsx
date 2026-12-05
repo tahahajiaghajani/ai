@@ -17,7 +17,7 @@ import { parseInstant } from "@/lib/jalali";
 import { enDigits, faNum, numberToWords } from "@/lib/persian";
 import { cardBank, validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "@/lib/validators";
 import {
-  COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
+  ARRAY_TYPES, COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
   type Component, type FieldComponent, type FieldStates, type FormSchema,
 } from "./schema";
 
@@ -104,11 +104,19 @@ export function validateForm(schema: FormSchema, data: Record<string, any>, stat
       errors[f.key] = requiredMessage(f);
       continue;
     }
-    if (empty(v)) continue;
-    const err = checkValue(f, v, scope);
+    // an empty list still has to reach the designer's minimum (read as no items)
+    if (empty(v) && !hasMinItems(f)) continue;
+    const err = checkValue(f, empty(v) ? [] : v, scope);
     if (err) errors[f.key] = err;
   }
   return errors;
+}
+
+/** A list-valued field (grid, multiselect, checkboxes, users, files) with a minimum number of rows or items: the minimum
+ *  holds when the value is empty too, whether or not the field is required (server: FormValidator.HasMinItems). */
+export function hasMinItems(f: FieldComponent): boolean {
+  const positive = (x: unknown) => x !== undefined && x !== null && x !== "" && Number(x) > 0;
+  return ARRAY_TYPES.includes(f.type) && ((f.type === "grid" && (wholeRows(f.minRows, Math.ceil) ?? 0) > 0) || positive(f.validation?.min));
 }
 
 /** String(v) of JavaScript. */
@@ -243,9 +251,19 @@ function checkRules(f: FieldComponent, v: unknown, scope: Record<string, any>): 
   return null;
 }
 
+/** A row limit as whole rows, as the server reads it (J.Whole: a JSON number or a decimal string): a count is below 0.5
+ *  when it is below 1, above 2.5 when it is above 2. */
+function wholeRows(x: unknown, round: (n: number) => number): number | null {
+  if (typeof x !== "number" && !(typeof x === "string" && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(x))) return null;
+  const n = Number(x);
+  return Number.isNaN(n) || Math.abs(n) >= 2147483647 ? null : round(n) + 0;
+}
+
 function checkGrid(f: FieldComponent, rows: unknown[], scope: Record<string, any>): string | null {
-  if (f.minRows !== undefined && f.minRows !== null && rows.length < f.minRows) return `دست‌کم ${faNum(f.minRows)} ردیف لازم است.`;
-  if (f.maxRows !== undefined && f.maxRows !== null && rows.length > f.maxRows) return `حداکثر ${faNum(f.maxRows)} ردیف مجاز است.`;
+  const minRows = wholeRows(f.minRows, Math.ceil);
+  const maxRows = wholeRows(f.maxRows, Math.floor);
+  if (minRows !== null && rows.length < minRows) return `دست‌کم ${faNum(minRows)} ردیف لازم است.`;
+  if (maxRows !== null && rows.length > maxRows) return `حداکثر ${faNum(maxRows)} ردیف مجاز است.`;
   const cols = (f.components ?? []).filter((c) => !COMPUTED_TYPES.includes(c.type) && c.type !== "hidden");
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i] && typeof rows[i] === "object" && !Array.isArray(rows[i]) ? (rows[i] as Record<string, any>) : null;
@@ -255,8 +273,9 @@ function checkGrid(f: FieldComponent, rows: unknown[], scope: Record<string, any
       const cv = row?.[c.key];
       const prefix = `ردیف ${faNum(i + 1)}: `;
       if (c.required && (c.type === "checkbox" ? cv !== true : empty(cv))) return prefix + requiredMessage(c);
-      if (empty(cv)) continue;
-      const err = checkType(c, cv) ?? checkRules(c, cv, sc);
+      if (empty(cv) && !hasMinItems(c)) continue;
+      const value = empty(cv) ? [] : cv;
+      const err = checkType(c, value) ?? checkRules(c, value, sc);
       if (err) return prefix + err;
     }
   }
@@ -765,30 +784,44 @@ function Grid({ f, v, onChange, disabled }: { f: FieldComponent; v: any[]; onCha
 
 // ---- static content
 
+// The same lists as the server's StaticHtml (Modules/Forms/Model/StaticHtml.cs), which cleans the content when a schema is
+// saved and published; the browser cleans it again before showing it.
 const ALLOWED_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "UL", "OL", "LI", "H1", "H2", "H3", "H4", "SPAN", "DIV", "A", "SMALL", "BLOCKQUOTE", "HR", "TABLE", "THEAD", "TBODY", "TR", "TD", "TH"]);
+/** Dropped with everything in them; any other tag that is not allowed is unwrapped (its cleaned content takes its place). */
+const DROPPED_TAGS = new Set(["SCRIPT", "STYLE", "IFRAME", "FRAME", "FRAMESET", "OBJECT", "EMBED", "APPLET", "TEMPLATE", "SVG", "MATH",
+  "NOSCRIPT", "NOEMBED", "NOFRAMES", "TEXTAREA", "TITLE", "XMP", "PLAINTEXT"]);
+const SAFE_HREF = /^(https?:|mailto:|\/)/i;
 
-/** Keeps a small set of formatting tags and safe links; scripts, styles, events and other attributes are dropped. */
+/**
+ * Keeps a small set of formatting tags and safe links; scripts, styles, events and every other attribute are dropped.
+ * The result is built afresh from the parsed content (never by editing it in place), so a tag that is not allowed is
+ * unwrapped with its content cleaned however deeply it is nested.
+ */
 export function sanitizeHtml(html: string): string {
   if (typeof DOMParser === "undefined") return html.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c]!);
-  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
-  const clean = (node: Element) => {
-    for (const child of Array.from(node.children)) {
-      if (!ALLOWED_TAGS.has(child.tagName)) {
-        if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "SVG", "MATH"].includes(child.tagName)) child.remove();
-        else child.replaceWith(...Array.from(child.childNodes));
-        continue;
+  // an inert document: nothing in it runs or loads
+  const source = new DOMParser().parseFromString(html, "text/html");
+  const out = document.implementation.createHTMLDocument("");
+  const root = out.createElement("div");
+  const copy = (from: Node, to: Node, depth: number) => {
+    for (const child of Array.from(from.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) { to.appendChild(out.createTextNode(child.nodeValue ?? "")); continue; }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue; // comments, processing instructions
+      const tag = (child as Element).tagName.toUpperCase();
+      if (DROPPED_TAGS.has(tag) || depth > 200) continue;
+      if (!ALLOWED_TAGS.has(tag)) { copy(child, to, depth + 1); continue; }
+      const el = out.createElement(tag.toLowerCase());
+      if (tag === "A") {
+        const href = (child as Element).getAttribute("href")?.trim();
+        if (href && SAFE_HREF.test(href)) el.setAttribute("href", href);
+        el.setAttribute("target", "_blank");
+        el.setAttribute("rel", "noopener noreferrer");
       }
-      for (const attr of Array.from(child.attributes)) {
-        const keep = child.tagName === "A" && attr.name === "href" && /^(https?:|mailto:|\/)/i.test(attr.value.trim());
-        if (!keep) child.removeAttribute(attr.name);
-      }
-      if (child.tagName === "A") { child.setAttribute("target", "_blank"); child.setAttribute("rel", "noopener noreferrer"); }
-      clean(child);
+      to.appendChild(el);
+      copy(child, el, depth + 1);
     }
   };
-  const root = doc.body.firstElementChild!;
-  // repeat until stable: unwrapping can expose nested disallowed tags
-  for (let i = 0; i < 5; i++) clean(root);
+  copy(source.body, root, 0);
   return root.innerHTML;
 }
 

@@ -8,6 +8,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Documents;
 
@@ -41,6 +42,21 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     public async Task<FolderRow> Folder(Guid id, Guid libraryId, CancellationToken ct = default) =>
         await db.One<FolderRow>("select * from docs.folders where id = @id and library_id = @libraryId and deleted_at is null", new { id, libraryId }, ct)
         ?? throw ApiException.NotFound("پوشه پیدا نشد.");
+
+    /// <summary>
+    /// First inside every transaction that writes into a library — its settings, folders, documents, versions, locks,
+    /// approvals, recycle bin: the library's workspace is not archived (an archived workspace is frozen with its
+    /// libraries, <see cref="WorkspaceGuard"/>: 409 workspace_archived; the workspace row stays key-share locked until the
+    /// commit, so an archive waits for the write). Permissions and re-indexing stay open.
+    /// </summary>
+    internal static Task RequireWritable(NpgsqlTransaction tx, LibraryRow lib, CancellationToken ct) => WorkspaceGuard.RequireWritable(tx, lib.WorkspaceId, ct);
+
+    /// <summary>The same refusal at once, outside a transaction: before an upload's body is read, or for work queued
+    /// rather than written here (a summary).</summary>
+    internal async Task RequireWritableNow(LibraryRow lib, CancellationToken ct)
+    {
+        if (await WorkspaceGuard.ArchivedName(db, lib.WorkspaceId, ct) is { } name) throw WorkspaceGuard.Refusal(name);
+    }
 
     // ------------------------------------------------------------------------------------------ libraries
 
@@ -95,6 +111,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);
             var sid = await securables.Create(tx, "library", ws.SecurableId, input.Name.Trim(), who.User?.Id, ws.Id, ct: ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into docs.libraries (id, workspace_id, securable_id, key, name, description, settings, created_by)
@@ -114,6 +131,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var settings = ValidateSettings(input.Settings, lib.Parsed);
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.libraries set name = coalesce(@name, name), description = coalesce(@description, description), settings = @settings where id = @id",
                 new { id, name = input.Name?.Trim(), description = input.Description, settings = new Jsonb(settings.ToJson()) }, ct));
             if (input.Name is not null) await securables.Rename(tx, lib.SecurableId, input.Name.Trim(), ct);
@@ -135,6 +153,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.libraries set deleted_at = now() where id = @id", new { id }, ct));
             await audit.Write(who, "documents.library_deleted", "library", id.ToString(), new { lib.Key, lib.Name }, lib.WorkspaceId, tx, ct);
         }, ct);
@@ -182,6 +201,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             await InsertFolder(tx, id, lib, parent, name, who, ct);
             await audit.Write(who, "documents.folder_created", "folder", id.ToString(), new { library = libraryId, parent = parent?.Id, name }, lib.WorkspaceId, tx, ct);
         }, ct);
@@ -234,6 +254,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var parentId = moving ? target?.Id : folder.ParentId;
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             if (target is not null) await LockLiveFolder(tx, target.Id, ct);
             var clash = await c.ExecuteScalarAsync<bool>(tx.Cmd("""
                 select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null and id <> @id)
@@ -408,6 +429,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var batch = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = now(), deleted_by = @by, delete_batch = @batch where @id = any(path) and deleted_at is null",
                 new { id, by = who.User?.Id, batch }, ct));
             await c.ExecuteAsync(tx.Cmd("""
@@ -508,6 +530,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         if (!await MayRestore(who, lib, d.DeletedBy, DocAccess.EffectiveSecurable(d, lib), ct)) throw ApiException.Forbidden();
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             var folderAlive = d.FolderId is { } f && await LiveFolder(tx, f, ct);
             if (d.FolderId is not null && !folderAlive) await DemandRestoreAtRoot(who, lib, d.SecurableId, d.ScopeSecurableId, ct);
             var folder = folderAlive ? d.FolderId : null;
@@ -544,6 +567,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         if (!await MayRestore(who, lib, f.DeletedBy, await docAccess.FolderSecurable(f.Id, lib, ct), ct)) throw ApiException.Forbidden();
         await db.Tx(async (c, tx) =>
         {
+            await RequireWritable(tx, lib, ct);
             var parentAlive = f.ParentId is { } p && await LiveFolder(tx, p, ct);
             if (f.ParentId is not null && !parentAlive)
                 await DemandRestoreAtRoot(who, lib, f.SecurableId, await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select docs.folder_scope(@id)", new { id }, ct)), ct);
@@ -590,6 +614,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 await DemandDeleteTree(who, lib, f, folders.Where(x => x.SecurableId is not null).Select(x => x.SecurableId!.Value).ToList(), docs, ct);
                 await db.Tx(async (c, tx) =>
                 {
+                    await RequireWritable(tx, lib, ct);
                     await PurgeBatch(tx, batch, ct);
                     await audit.Write(who, "documents.folder_purged", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
                 }, ct);
@@ -602,6 +627,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden();
                 await db.Tx(async (c, tx) =>
                 {
+                    await RequireWritable(tx, lib, ct);
                     await PurgeDocuments(tx, [d.Id], ct);
                     await audit.Write(who, "documents.purged", "document", d.Id.ToString(), new { d.Name }, lib.WorkspaceId, tx, ct);
                 }, ct);

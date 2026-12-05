@@ -24,6 +24,12 @@ internal static class LibraryEndpoints
         g.MapGet("/", async (Guid? workspaceId, UserContext who, DocAccess docAccess, AccessService access, Db db, CancellationToken ct) =>
         {
             var libs = await docAccess.Libraries(workspaceId, ct: ct);
+            // the global list leaves archived workspaces out; the list of one workspace shows its libraries (read-only)
+            if (workspaceId is null)
+            {
+                var archived = (await db.Query<Guid>("select id from core.workspaces where archived_at is not null", ct: ct)).ToHashSet();
+                if (archived.Count > 0) libs = libs.Where(l => !archived.Contains(l.WorkspaceId)).ToList();
+            }
             var list = new List<JsonObject>();
             foreach (var l in libs)
             {

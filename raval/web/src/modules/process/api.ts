@@ -87,6 +87,8 @@ export interface TimelineEntry {
   action?: string;
   note?: string;
   data?: any;
+  /** A business rule task or DMN service task: the table it decided with, at which version, and the rules that matched. */
+  decision?: DecisionRecord | null;
   taskId?: string;
   taskName?: string;
   actorName?: string;
@@ -230,11 +232,50 @@ export interface DecisionDefinition {
   rules: { id?: string; inputs: string[]; outputs: string[]; annotation?: string }[];
 }
 
+/** What a step recorded about its decision: the table, the version the case's process version decides with (pinned
+ * when that version was published), the hit policy and the matched rules numbered from 1 — never inputs or outputs. */
+export interface DecisionRecord { key: string; id: string; name: string; version: number; hitPolicy: string; matchedRules: number[] }
+
+/** A process version that decides with a table, and with which of the table's versions. */
+export interface DecisionUse { processId: string; processName: string; processVersion: number; decisionVersion: number; current: boolean }
+
+/** What stands for a stored secret in a connection's answer: sent back unchanged, it keeps the stored one. */
+export const SECRET_MASK = "••••••••";
+
+/** A named connection of service tasks as people see it: the names of its secrets, never their values. */
+export interface ProcessConnection {
+  id: string;
+  securableId: string;
+  name: string;
+  title: string;
+  description?: string | null;
+  baseUrl: string;
+  authType: "none" | "basic" | "bearer";
+  username?: string | null;
+  password?: string | null;
+  token?: string | null;
+  headers: { name: string; value: string }[];
+  values: { name: string; value: string }[];
+  certificate?: { subject: string; issuer: string; thumbprint: string; notAfter: string } | null;
+  serverThumbprint?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  canManage: boolean;
+  canUse: boolean;
+  /** For integration administrators: the processes whose draft or versions call through it. */
+  usedBy?: { processId: string; name: string; draft: boolean; versions: number[] }[];
+}
+
+/** A connection a designer may put in a model (the properties panel's picker). */
+export interface ConnectionRef { name: string; title: string; baseUrl: string; values: string[] }
+
 export const processApi = {
   list: (workspaceId?: string) => api.get<ProcessSummary[]>("/processes", { workspaceId }),
   startable: () => api.get<{ id: string; key: string; name: string; description?: string; category?: string; workspaceId: string }[]>("/processes/startable"),
   get: (id: string) => api.get<ProcessDetail>(`/processes/${id}`),
-  reference: () => api.get<{ roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[] }>("/processes/reference"),
+  /** The properties panel's pickers; a model's decision tables are those of its workspace. */
+  reference: (workspaceId?: string) =>
+    api.get<{ roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[]; connections?: ConnectionRef[] }>("/processes/reference", { workspaceId }),
   formFields: (key: string, version?: number) =>
     api.get<{ available: boolean; formId?: string; title?: string; version?: number; fields: { key: string; label: string; type: string; sensitive: boolean; options: { value: string; label: string }[] }[] }>(
       `/processes/forms/${encodeURIComponent(key)}/fields`, { version }),
@@ -260,6 +301,6 @@ export function useKartableLive() {
   useLiveEvent("kartable.changed", handler);
 }
 
-export function useReference() {
-  return useQuery({ queryKey: ["process-reference"], queryFn: processApi.reference, staleTime: 120_000 });
+export function useReference(workspaceId?: string) {
+  return useQuery({ queryKey: ["process-reference", workspaceId ?? "all"], queryFn: () => processApi.reference(workspaceId), staleTime: 120_000 });
 }

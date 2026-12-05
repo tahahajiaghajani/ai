@@ -25,7 +25,13 @@ public sealed class ProcessModule : IModule
         services.AddSingleton<ModelCache>();
         services.AddSingleton<BusinessCalendar>();
         services.AddSingleton<AssignmentResolver>();
+        services.AddSingleton<ConnectionResolver>();
+        services.AddSingleton<ConnectionClients>();
         services.AddSingleton<ExternalConnectors>();
+        services.AddScoped<ConnectionStore>();
+        services.AddSingleton<CredentialMove>();
+        // after the core's start-up tasks (hosted services start in order): the schema is migrated by then
+        services.AddHostedService<CredentialMoveAtStart>();
         services.AddSingleton<AiTaskCalls>();
         // redirects are followed by the connector itself, hop by hop, against the allowed hosts (never by the handler)
         services.AddHttpClient(ExternalConnectors.HttpClientName, c => c.Timeout = Timeout.InfiniteTimeSpan)
@@ -53,5 +59,6 @@ public sealed class ProcessModule : IModule
         TaskEndpoints.Map(api);
         KartableEndpoints.Map(api);
         DecisionEndpoints.Map(api);
+        ConnectionEndpoints.Map(api);
     }
 }

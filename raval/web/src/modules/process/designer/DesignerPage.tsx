@@ -98,6 +98,11 @@ export function DesignerPage() {
       message.success("پیش‌نویس ذخیره شد.");
       qc.invalidateQueries({ queryKey: ["process", id] });
     } catch (e) {
+      // a credential typed into a task: the draft is not stored, the tasks that hold one are marked
+      if (e instanceof ApiError && e.code === "inline_secret" && e.extra?.issues) {
+        setIssues(e.extra.issues);
+        mark(e.extra.issues);
+      }
       message.error(errorMessage(e));
     } finally {
       setBusy(null);
@@ -133,7 +138,7 @@ export function DesignerPage() {
       qc.invalidateQueries({ queryKey: ["process", id] });
       qc.invalidateQueries({ queryKey: ["processes"] });
     } catch (e) {
-      if (e instanceof ApiError && e.code === "lint" && e.extra?.issues) {
+      if (e instanceof ApiError && (e.code === "lint" || e.code === "inline_secret") && e.extra?.issues) {
         setIssues(e.extra.issues);
         mark(e.extra.issues);
         setPublishOpen(false);
@@ -199,7 +204,7 @@ export function DesignerPage() {
       <div className="raval-designer">
         <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => { edits.current++; setDirty(true); }} onError={(m) => message.error(m)} />
         <div className="raval-props">
-          {modeler && <PropertiesPanel modeler={modeler} element={selected} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
+          {modeler && <PropertiesPanel modeler={modeler} element={selected} workspaceId={p?.workspaceId} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
           {issues && (
             <>
               <Typography.Title level={5} style={{ marginTop: 16 }}>نتیجهٔ بررسی</Typography.Title>

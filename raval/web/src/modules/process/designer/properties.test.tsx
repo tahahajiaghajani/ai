@@ -36,6 +36,25 @@ describe("properties panel", () => {
     await page.unmount();
   }, 30_000);
 
+  it("a business rule task offers the decision tables of the model's workspace", async () => {
+    const calls = fakeApi({
+      "GET /processes/reference": (_body, query) => ({
+        roles: [], processes: [], unitKinds: [],
+        decisions: query.get("workspaceId") === "w-credit" ? [{ id: "d1", key: "loan-authority", name: "ماتریس اختیارات تسهیلات" }] : [],
+      }),
+      "GET /forms": () => [],
+    });
+    const cfg = { decisionKey: "loan-authority" };
+    const bo = { $type: "bpmn:BusinessRuleTask", id: "Activity_Level", name: "تعیین سطح اختیار", extensionElements: { values: [{ $type: "raval:Config", value: JSON.stringify(cfg) }] } };
+    const task = { id: "Activity_Level", type: "bpmn:BusinessRuleTask", businessObject: bo };
+    const page = await renderRoutes([{ path: "/", element: <PropertiesPanel modeler={modelerWith([task])} element={task} workspaceId="w-credit" onOpenMatrix={() => {}} /> }], "/");
+    await waitFor(() => page.div.textContent!.includes("ماتریس اختیارات تسهیلات"), "the chosen table by its name");
+    const asked = calls.filter((c) => c.path === "/processes/reference");
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((c) => c.query.get("workspaceId") === "w-credit")).toBe(true);
+    await page.unmount();
+  }, 30_000);
+
   it("a step's field states read in Persian, with the fields' labels", async () => {
     fakeApi({
       "GET /processes/reference": () => ({ roles: [], decisions: [], processes: [], unitKinds: [] }),

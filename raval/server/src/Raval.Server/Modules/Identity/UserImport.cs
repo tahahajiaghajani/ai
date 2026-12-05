@@ -286,28 +286,31 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
 
     private sealed class Lookup
     {
-        public Dictionary<string, (Guid Id, string Source)> Users { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, (Guid Id, string Source, Guid? UnitId)> Users { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, Guid> NationalCodes { get; } = [];
         public Dictionary<string, Guid> EmployeeNos { get; } = [];
         public Dictionary<string, Guid> UnitsByCode { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, Guid> UnitsByName { get; } = [];
+        /// <summary>Units by normalized name: a name several units share lists them all (it names none of them).</summary>
+        public Dictionary<string, List<Guid>> UnitsByName { get; } = [];
         public Dictionary<string, Guid> Groups { get; } = [];
     }
 
     private async Task<Lookup> LoadLookup(CancellationToken ct)
     {
         var l = new Lookup();
-        foreach (var u in await db.Query<(Guid Id, string Username, string Source, string? NationalCode, string? EmployeeNo)>(
-                     "select id, username::text, source, national_code, employee_no from iam.users where deleted_at is null", ct: ct))
+        foreach (var u in await db.Query<(Guid Id, string Username, string Source, string? NationalCode, string? EmployeeNo, Guid? UnitId)>(
+                     "select id, username::text, source, national_code, employee_no, org_unit_id from iam.users where deleted_at is null", ct: ct))
         {
-            l.Users[u.Username] = (u.Id, u.Source);
+            l.Users[u.Username] = (u.Id, u.Source, u.UnitId);
             if (u.NationalCode is not null) l.NationalCodes[u.NationalCode] = u.Id;
             if (u.EmployeeNo is not null) l.EmployeeNos[u.EmployeeNo] = u.Id;
         }
         foreach (var o in await db.Query<(Guid Id, string Name, string? Code)>("select id, name, code from iam.org_units where deleted_at is null", ct: ct))
         {
             if (o.Code is not null) l.UnitsByCode[o.Code] = o.Id;
-            l.UnitsByName.TryAdd(PersianText.Normalize(o.Name), o.Id);
+            var name = PersianText.Normalize(o.Name);
+            if (l.UnitsByName.TryGetValue(name, out var same)) same.Add(o.Id);
+            else l.UnitsByName[name] = [o.Id];
         }
         foreach (var g in await db.Query<(Guid Id, string Name)>("select id, name from iam.groups where deleted_at is null and kind = 'local'", ct: ct))
             l.Groups[PersianText.Normalize(g.Name)] = g.Id;
@@ -393,8 +396,12 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                     else seenEmp[emp] = r.Row;
                 }
             }
-            if (r.OrgUnit is { } unit && !lookup.UnitsByCode.ContainsKey(unit) && !lookup.UnitsByName.ContainsKey(PersianText.Normalize(unit)))
-                errors.Add($"واحد «{unit}» پیدا نشد (کد یا نام واحد).");
+            if (r.OrgUnit is { } unit && !lookup.UnitsByCode.ContainsKey(unit))
+            {
+                if (!lookup.UnitsByName.TryGetValue(PersianText.Normalize(unit), out var named)) errors.Add($"واحد «{unit}» پیدا نشد (کد یا نام واحد).");
+                else if (named.Count > 1 && !(update && lookup.Users[r.Username!].UnitId is { } now && named.Contains(now)))
+                    errors.Add($"نام «{unit}» از آنِ {PersianText.FormatNumber(named.Count)} واحد است؛ به‌جای نام، کد واحد را بنویسید.");
+            }
             if (r.Manager is { } mgr)
             {
                 if (string.Equals(mgr, r.Username, StringComparison.OrdinalIgnoreCase)) errors.Add("کاربر نمی‌تواند مدیر خودش باشد.");
@@ -438,8 +445,19 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         from iam.users where id = any(@ids)
         """;
 
-    private static Guid? UnitOf(ImportRowInput d, Lookup lookup) =>
-        d.OrgUnit is null ? null : lookup.UnitsByCode.TryGetValue(d.OrgUnit, out var byCode) ? byCode : lookup.UnitsByName[PersianText.Normalize(d.OrgUnit)];
+    /// <summary>The unit a row names: by its code, or by a name only one unit has — a name several units share names the
+    /// unit the user is in already when it is one of them (an export writes a unit without a code by its name), and no
+    /// other (<see cref="Validate"/> refuses the row).</summary>
+    private static Guid? UnitOf(ImportRowInput d, Lookup lookup)
+    {
+        if (d.OrgUnit is null) return null;
+        if (lookup.UnitsByCode.TryGetValue(d.OrgUnit, out var byCode)) return byCode;
+        var named = lookup.UnitsByName.GetValueOrDefault(PersianText.Normalize(d.OrgUnit)) ?? [];
+        if (named.Count == 1) return named[0];
+        if (d.Username is { } u && lookup.Users.TryGetValue(u, out var user) && user.UnitId is { } now && named.Contains(now)) return now;
+        // the units changed since the rows were checked
+        throw ApiException.Conflict($"واحد «{d.OrgUnit}» دیگر به یک واحد نمی‌رسد؛ پیش‌نمایش را دوباره بگیرید.");
+    }
 
     /// <summary>An attribute as one cell (export): a list as its items joined by «، », a number or yes/no as JSON writes
     /// it, text as is; <see cref="FromCell"/> reads it back.</summary>

@@ -88,6 +88,7 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
         public DateTime EnabledAt { get; set; }
         public Guid OwnerId { get; set; }
         public int RateLimit { get; set; }
+        public bool WorkspaceArchived { get; set; }
     }
 
     public async Task<DispatchResult> Run(CancellationToken ct)
@@ -103,9 +104,12 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
             if (cursor is null) return new DispatchResult(0, 0, 0, false);
             var rules = s.Enabled
                 ? (await c.QueryAsync<RuleInfoRow>(tx.Cmd("""
-                    select id, workspace_id, form_id, trigger_type, trigger, enabled_at, owner_id, rate_limit from auto.rules
-                    where deleted_at is null and enabled and trigger_type in ('record.created', 'record.updated', 'record.status', 'record.commented')
-                    """, ct: ct))).Select(r => new RuleRef(r.Id, r.WorkspaceId, r.FormId, r.OwnerId, r.RateLimit, r.EnabledAt, TriggerDef.Parse(r.Trigger))).ToList()
+                    select r.id, r.workspace_id, r.form_id, r.trigger_type, r.trigger, r.enabled_at, r.owner_id, r.rate_limit,
+                           w.archived_at is not null as workspace_archived
+                    from auto.rules r join core.workspaces w on w.id = r.workspace_id
+                    where r.deleted_at is null and r.enabled and r.trigger_type in ('record.created', 'record.updated', 'record.status', 'record.commented')
+                    """, ct: ct))).Select(r => new RuleRef(r.Id, r.WorkspaceId, r.FormId, r.OwnerId, r.RateLimit, r.EnabledAt, TriggerDef.Parse(r.Trigger),
+                        r.WorkspaceArchived)).ToList()
                 : [];
             var counter = new RunQueue.Counter();
             var (history, historyRuns, more) = await History(tx, cursor, rules.Where(r => TriggerTypes.FromHistory(r.Def.Type)).ToList(), s, counter, ct);

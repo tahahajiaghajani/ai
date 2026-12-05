@@ -10,6 +10,7 @@ using Raval.Core.Jobs;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Model;
+using Raval.Modules.Workspaces;
 using NT = Raval.Modules.Bpm.Model.NodeTypes;
 
 namespace Raval.Modules.Bpm.Engine;
@@ -823,6 +824,9 @@ public sealed partial class EngineRun
         var key = node.CalledElement ?? throw new EngineFault($"فرایند فراخوانی‌شدهٔ «{node.DisplayName}» مشخص نیست.");
         var p = await C.QueryFirstOrDefaultAsync<ProcessRow>(Tx.Cmd($"select {ProcessRow.Columns} from bpm.processes where key = @key and deleted_at is null", new { key }, Ct))
             ?? throw new EngineFault($"فرایند «{key}» پیدا نشد.");
+        // an archived workspace's processes start no case, called ones neither: the call waits as an incident until it is restored
+        if (await WorkspaceGuard.Archived(Tx, [p.WorkspaceId], Ct) is { } frozen)
+            throw new EngineFault($"فرایند «{p.Name}» در فضای کاری بایگانی‌شدهٔ «{frozen}» است و پرونده‌ای در آن آغاز نمی‌شود؛ پس از بازگردانی فضای کاری دوباره تلاش کنید.");
         int? version = node.Str("binding") == "fixed" ? node.Config["version"].I() : p.CurrentVersion;
         if (version is null) throw new EngineFault($"فرایند «{p.Name}» نسخهٔ منتشرشده ندارد.");
         var versionId = await C.ExecuteScalarAsync<Guid?>(Tx.Cmd("select id from bpm.process_versions where process_id = @pid and version = @version", new { pid = p.Id, version }, Ct))

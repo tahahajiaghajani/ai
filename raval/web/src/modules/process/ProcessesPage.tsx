@@ -48,7 +48,9 @@ export function ProcessList({ workspace }: { workspace?: Workspace }) {
   const [creating, setCreating] = useState(false);
   const list = useQuery({ queryKey: ["processes", workspace?.id ?? "all"], queryFn: () => processApi.list(workspace?.id) });
   const workspaces = useWorkspacesList();
-  const designable = (workspace ? [workspace] : workspaces.data ?? []).filter((w) => w.permissions.includes("design_process"));
+  // an archived workspace's processes start no case and are not designed until it is restored (the server refuses both)
+  const frozen = !!workspace?.archivedAt;
+  const designable = (workspace ? [workspace] : workspaces.data ?? []).filter((w) => !w.archivedAt && w.permissions.includes("design_process"));
   const wsName = (id: string) => workspaces.data?.find((w) => w.id === id)?.name;
   const rows = (list.data ?? []).filter((p) => !q || (p.name + p.key + (p.category ?? "")).includes(q));
 
@@ -76,8 +78,8 @@ export function ProcessList({ workspace }: { workspace?: Workspace }) {
           {
             title: "", key: "x", render: (p) => (
               <Space size={4}>
-                {p.status === "published" && p.permissions.includes("start") && <Button size="small" icon={<PlayCircleOutlined />} onClick={() => nav(`/processes/${p.id}/start`)}>شروع</Button>}
-                {p.permissions.includes("design_process") && <Button size="small" icon={<EditOutlined />} onClick={() => nav(`/processes/${p.id}/design`)}>طراحی</Button>}
+                {!frozen && p.status === "published" && p.permissions.includes("start") && <Button size="small" icon={<PlayCircleOutlined />} onClick={() => nav(`/processes/${p.id}/start`)}>شروع</Button>}
+                {!frozen && p.permissions.includes("design_process") && <Button size="small" icon={<EditOutlined />} onClick={() => nav(`/processes/${p.id}/design`)}>طراحی</Button>}
               </Space>
             ),
           },

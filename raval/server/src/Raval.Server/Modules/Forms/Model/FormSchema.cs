@@ -289,8 +289,9 @@ public sealed class ParsedSchema
                 DependsOnTarget = (src["dependsOn"] as JsonObject) is { } d2 ? J.Str(d2, "targetField") : null,
             } : null,
             Components = columns,
-            MinRows = J.Int(c, "minRows"),
-            MaxRows = J.Int(c, "maxRows"),
+            // whole rows, as the browser compares a count with the limit: «at least 0.5» is at least one, «at most 2.5» at most two
+            MinRows = J.Whole(c, "minRows", Math.Ceiling),
+            MaxRows = J.Whole(c, "maxRows", Math.Floor),
             Totals = c["totals"] is JsonArray t ? t.Select(J.Text).OfType<string>().ToList() : null,
             ShowWords = c.ContainsKey("showWords") ? J.Bool(c, "showWords") : null,
             Decimals = J.Int(c, "decimals"),
@@ -373,6 +374,11 @@ public static class J
         : double.TryParse(x.ToJsonString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var p) ? p : double.NaN;
 
     public static int? Int(JsonObject o, string key) => Num(o, key) is { } d && !double.IsNaN(d) && Math.Abs(d) < int.MaxValue ? (int)d : null;
+
+    /// <summary>A count limit as a whole number, rounded the way a comparison of a count with it reads it (web: FormRenderer
+    /// checkGrid): <see cref="Math.Ceiling(double)"/> for a minimum, <see cref="Math.Floor(double)"/> for a maximum.</summary>
+    public static int? Whole(JsonObject o, string key, Func<double, double> round) =>
+        Num(o, key) is { } d && !double.IsNaN(d) && Math.Abs(d) < int.MaxValue ? (int)round(d) : null;
 }
 
 /// <summary>Columns and fields every record has besides its data (names start with $ so they never clash with field keys).</summary>

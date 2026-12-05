@@ -121,7 +121,8 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
   const qc = useQueryClient();
   const forms = useQuery({ queryKey: ["forms", ws.id], queryFn: () => api.get<FormSummary[]>("/forms", { workspaceId: ws.id }) });
   const [creating, setCreating] = useState(false);
-  const designer = ws.permissions.includes("manage_lists");
+  // nothing new in an archived workspace (each form's own actions follow its workspaceArchived: `can`)
+  const designer = !ws.archivedAt && ws.permissions.includes("manage_lists");
   return (
     <>
       <Space style={{ marginBottom: 12 }}>

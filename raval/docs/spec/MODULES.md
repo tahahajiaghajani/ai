@@ -11,6 +11,46 @@ own migration files. Persian UI text everywhere; English code and comments.
 
 ---
 
+## 0. Workspaces — core
+Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `tests/Raval.Tests/Workspaces/`.
+
+- Created by holders of `create_workspaces` (the creator gets full control). «تنظیمات» on the workspace page
+  (`manage_workspace`) changes the name and description (`PUT /api/workspaces/{id}`, trimmed, the securable renamed,
+  audited `workspace.updated`; the key stays: another one is refused, 422 on `key`) and archives or restores the workspace after a confirmation
+  (`POST /api/workspaces/{id}/archive[?restore=true]`: idempotent, answers `archivedAt`, audited
+  `workspace.archived` / `workspace.restored`). The list has a «بایگانی‌شده» filter (`GET /api/workspaces?archived=true`).
+- **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records,
+  processes and document libraries are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
+  restore, owner, Excel/CSV import and its preview), record comments, links (from either end), form design and
+  publishing, process design, publishing and archiving, decision tables, case comments and files, case starts by
+  hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation, and
+  in its libraries uploads (refused before the file is read; a file sent through `POST /api/documents` names the
+  refusal on its line), new versions, check-out and check-in, publishing and approval, metadata, moves, summaries,
+  deletes, version restore and removal, folders, the recycle bin (restore, purge), library settings and removal, and
+  new libraries (`LibraryService.RequireWritable`).
+  What is the reader's own stays open: saved views, watching a record, permissions (`PermissionsPanel`); re-indexing
+  a library or a document and the recycle bin's retention purge (`docs.purge`) keep running.
+  Each write asks inside its own transaction (`FormStore.RequireWritable(form, tx)`, `WorkspaceGuard.RequireWritable(tx, ids)`:
+  the workspace row key-share locked until it commits; archiving takes it for update, so an archive waits for the writes
+  in flight). Its content stays readable at its address and in lists scoped to it (`?workspaceId=`; the record page
+  answers `form.archived` and no edit, delete or comment rights, list items `editable: false`, form summaries
+  `workspaceArchived`, decision tables `canEdit: false`); global lists — workspaces, `/api/forms`, `/api/forms/mine`,
+  `/api/processes`, startable processes, `/api/decisions`, `/api/libraries` — leave it out.
+- Archiving is refused (409 `in_use`) while cases of its processes are active or suspended, and while cases of other
+  workspaces' processes that work with its forms are (a form key is unique across workspaces: their version shows one
+  at a start or a step or saves records in one, their case record is in one, or an open step shows one). While it is archived a
+  timer start's occurrences pass without a case (the next one stays queued, so the timer starts cases again once it is
+  restored), a call activity of another workspace's process into one of its processes stops as an incident (retried
+  after the restore), automation runs are skipped with `workspace_archived` and a schedule's occurrence passes with
+  the reason on the rule (`last_error`); its rules are not created, changed, switched or deleted.
+- Not covered yet: the documents pages still offer their write actions in an archived workspace (the server refuses
+  them; the permission codes they read are not trimmed), new reports in an
+  archived workspace are refused as «not found» (`Reports/Saved.cs`), and a case another workspace's process starts
+  after the archive still reaches the archived workspace's forms (the step is refused with `workspace_archived`, a record
+  task stops as an incident) until it is restored.
+
+---
+
 ## 1. Forms & lists — owner: forms
 Server `Modules/Forms/**`, web `web/src/modules/forms/**` **and** the shared form files
 `web/src/components/forms/**` (schema, renderer — other modules only import them), tests `tests/Raval.Tests/Forms/`.
@@ -24,6 +64,11 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   check, sensitive + mask, field access by principal, unique, indexed, width), live preview, JSON view,
   versions (draft → publish creates `forms.form_versions`; records keep their version), form settings
   (numbering prefix + Jalali-year reset, title template, drafts, item-level read/edit = SharePoint's "own items").
+  Static HTML («متن ثابت») keeps only an allowlist (a few formatting tags without attributes, links to http(s),
+  mailto or the app's own paths that open in a new tab; scripts, styles and embedded content dropped with their
+  content, any other tag unwrapped): the server cleans it when a schema is created, saved, restored and published
+  and serves older versions cleaned (`Model/StaticHtml.cs`); the browser cleans it again before it shows it
+  (`sanitizeHtml` in `FormRenderer.tsx`, the same lists).
 - **AI:** "generate a form from a Persian description" (LLM → schema JSON constrained by a JSON schema, then
   validated and normalised server-side; suggest validators from field names, e.g. «کد ملی» → nationalCode),
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive
@@ -36,7 +81,10 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   unique checks, read-only/hidden fields dropped from input, calc recomputed on the server.
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and
-  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view.
+  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view. The import
+  names people by id, username, employee number or a name no one else has; units by id, code, path («منطقه/واحد»
+  or the whole path) or a unique name; groups by id or name: a name that fits several (or none) fails its row with
+  a message on that field, never picks one of them.
 - **Indexes:** fields marked `indexed` get an expression index (`create index concurrently if not exists … on
   forms.records ((data->>'key')) where form_id = '…'`) created by a job on publish.
 - **API** (`/api/forms`): forms CRUD + publish + versions, `GET /api/forms/{id}/schema?version=`,
@@ -74,9 +122,67 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   mapping, timeout, retry), SOAP (envelope template + XPath mapping — banks' ESBs are SOAP), email,
   notification, create/update form record, AI task (prompt template over variables → variable, with JSON
   schema; autonomy levels suggest/act), set variables, DMN decision.
+- **Connections («اتصال‌های سرویس», `bpm.connections`, `/api/process-connections`, page `/process-connections`):**
+  credentials of REST/SOAP calls never live in a model (draft, published version, downloaded BPMN, API answer).
+  A connection is named (`connector.connection` in `raval:config`) and holds a base URL and what is sent to it:
+  basic or bearer authentication, secret headers (X-Api-Key …), secret values a request reads as
+  `{{secret.name}}` (URL, headers, JSON body, SOAP envelope — escaped like any value), a client certificate
+  (PFX, TLS client authentication, presented only to the base host) and an optional pinned SHA-256 server
+  certificate. Secrets are encrypted with the server's secret protection, answered as the mask `••••••••`
+  (sent back unchanged it keeps the stored value) and kept only for the scheme, host and port they were
+  typed for: moving the base URL elsewhere needs every secret typed again. A call through a connection
+  goes only under its base URL (an absolute URL elsewhere is refused at run time and by the linter's
+  `connection_url`); a redirect to another host drops the connection's headers; the connector allow-list
+  still applies. Integration administrators (`integrations`) create, change and delete connections (a
+  connection still used by a non-deleted process is not deleted); a designer puts one in a model only with
+  «طراحی فرایند» on the connection (its own ACL; the creator gets Full Control) — checked when a draft
+  changes or adds a call through it and for every call at publish, refusals audited
+  (`process.connection_refused`). Saving or publishing a model with a credential typed into it (a credential
+  header — Authorization, Cookie, X-Api-Key and any client «…-Key» such as Ocp-Apim-Subscription-Key or
+  x-functions-key, not Idempotency-Key — with literal text, user:password in the URL, a password/token/apiKey/
+  pin query parameter, envelope element (CDATA and comments included) or JSON body property with a literal
+  value, a bare number too) is refused (422 `inline_secret`). At such a place only a placeholder that reads a
+  value is fine — a variable path (`Bearer {{loginToken}}`), `{{secret.name}}` or `{{toNumber(secret.name)}}`;
+  any other placeholder expression (`{{'eyJ…'}}`, `{{'Bearer ' + t}}`) is text written into the model, the
+  request's structure is read around placeholders, never inside one, and a name a placeholder writes
+  (`?{{'apikey'}}=…`) is read as a credential's name. At start-up the server moves credentials found in stored
+  models into connections (one per destination and set of credentials, found again by fingerprint; the
+  literal — also a constant written inside a placeholder — becomes `{{secret.name}}`, a JSON number
+  `{{toNumber(secret.name)}}`, a URL's user:password becomes basic authentication) and rewrites the
+  draft, every version's XML and its parsed model; a task whose host comes from case variables
+  (`host_from_variables`) or whose credential a placeholder computes from case values (`computed_credential`)
+  is left as it is and reported once (`process.connection_move_skipped`); moved connections are usable by system
+  administrators until their use is granted.
 - **Decision tables (DMN):** editor + evaluator, hit policies UNIQUE, FIRST, PRIORITY, ANY, COLLECT (+ sum/min/
   max/count), RULE ORDER; input expressions and FEEL-like unary tests mapped to the condition language
-  (`< 1000`, `[1..5]`, `"a","b"`, `-`); amount-based authority matrix example.
+  (`< 1000`, `[1..5]`, `"a","b"`, `-`); amount-based authority matrix example. Drafts (migration 0252): saving keeps
+  an edit as the table's draft (`PUT /api/decisions/{id}` answers the published `version` and `draft`; rules equal to
+  the published ones leave none; `DELETE /api/decisions/{id}/draft` drops it; name and description apply at once), and
+  publishing it (`POST /api/decisions/{id}/publish`, with a note or the draft's; 409 `no_draft` without one; audited
+  `decision.published`) makes it the table's next version, immutable in `bpm.decision_versions` (who drafted it, who
+  published it). A table's `version` and `definition` are always the published ones — what a process version is
+  pinned to and what `POST /api/decisions/{id}/test` evaluates — so an edit reaches no process until the table is
+  published, and then only process versions published after it; the editor works on the draft («پیش‌نویس
+  منتشرنشده», «انتشار», «دور انداختن پیش‌نویس») and the list marks tables with one (`hasDraft`). A process's lint
+  and publish warnings name what the publish takes: `decision_changed` (a table at another version than the process's
+  current version decides with, or another table under the key) and `decision_draft` (a draft left out). The approval
+  a table publish should wait for (deployment governance) is not built: a designer of the workspace publishes.
+  Governance (migration 0251): a table key belongs to a workspace (unique there, the
+  same key elsewhere is another table) and a model's keys resolve in its process's workspace (lint
+  `unknown_decision`, the designer's picker asks `/api/processes/reference?workspaceId=`); publishing a process
+  version pins each table it names at its published version then (`bpm.process_decisions`, listed in the
+  `process.published` audit), and the engine decides only with the pinned version — a published table version reaches
+  process versions published afterwards, never a running case (case migration to another version takes that version's
+  pins; versions published before 0251 were pinned to the table's version at the upgrade, and one whose table was
+  gone then is pinned to the table of that key — of its workspace first — when it first decides once the table is
+  back). Each decision records
+  on its step (`bpm.activity_log.data.decision`, shown in the case history) the table, its version, the hit
+  policy and the matched rules (numbered from 1) — never input or output values. The table page lists the
+  process versions deciding with it (`usedBy`, trimmed like the process list). Deleting a table the current version
+  of a live process decides with is refused (409 `in_use`, naming the processes as `usedBy` does and only counting
+  those the person may not see); otherwise it is soft-deleted (gone from lists, pickers and new models, key
+  free again) and kept with its versions for the older process versions pinned to it (`keptFor`); the database
+  refuses to remove a pinned table version.
 - **Kartable (Persian inbox):** folders current (assigned or claimable by me/my groups/units/roles), follow-up
   (cases I started or forwarded), done, drafts, group queues; actions on a task: complete with outcome
   (approve/reject/custom), claim/unclaim, **forward/refer** with a margin note kept in history, CC

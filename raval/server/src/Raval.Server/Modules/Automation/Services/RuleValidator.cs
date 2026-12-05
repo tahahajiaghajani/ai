@@ -12,6 +12,7 @@ using Raval.Modules.Automation.Model;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Automation.Services;
 
@@ -99,13 +100,16 @@ public sealed partial class RuleValidator(
             workspaceId = form.WorkspaceId;
         }
         if (workspaceId is not { } wsId) throw ApiException.Validation(new Dictionary<string, string[]> { ["workspaceId"] = ["فضای کاری قاعده را انتخاب کنید."] });
-        var ws = await db.One<(Guid Id, Guid SecurableId)>("select id, securable_id from core.workspaces where id = @wsId and archived_at is null", new { wsId }, ct);
+        var ws = await db.One<(Guid Id, Guid SecurableId, string Name, bool Archived)>(
+            "select id, securable_id, name, archived_at is not null from core.workspaces where id = @wsId", new { wsId }, ct);
         if (ws.Id == Guid.Empty) throw ApiException.NotFound("فضای کاری پیدا نشد.");
         var parent = form?.SecurableId ?? ws.SecurableId;
         var perms = await access.Effective(who, parent, ct);
         if (!perms.Has(Perm.BrowseStructure) && !perms.Has(Perm.ManageLists)) throw ApiException.NotFound(form is null ? "فضای کاری پیدا نشد." : "فرم پیدا نشد.");
         if (!perms.Has(Perm.ManageLists))
             throw ApiException.Forbidden(form is null ? "برای مدیریت قاعده‌های اتوماسیون این فضای کاری دسترسی طراحی لازم است." : "برای مدیریت قاعده‌های اتوماسیون این فرم دسترسی طراحی لازم است.");
+        // the rules of an archived workspace stay as they are until it is restored
+        if (ws.Archived) throw WorkspaceGuard.Refusal(ws.Name);
         return (wsId, form, parent);
     }
 

@@ -150,11 +150,81 @@ public class FormValidatorTests
         var e = _v.Validate(s, D("""{"items":[{"qty":1}]}"""), null);
         Assert.Equal("ردیف ۱: «شرح» لازم است.", e["items"][0]);
         var e2 = _v.Validate(s, D("""{"items":[]}"""), null);
-        Assert.False(e2.ContainsKey("items"));                             // empty and not required
+        Assert.Equal("دست‌کم ۱ ردیف لازم است.", e2["items"][0]);         // a minimum holds on an empty grid, required or not
         var e3 = _v.Validate(s, D("""{"items":[{"title":"a"},{"title":"b"},{"title":"c"},{"title":"d"}]}"""), null);
         Assert.Equal("حداکثر ۳ ردیف مجاز است.", e3["items"][0]);
         var e4 = _v.Validate(s, D("""{"items":[{"title":"a","qty":"x"}]}"""), null);
         Assert.Equal("ردیف ۱: عدد درست نیست.", e4["items"][0]);
+    }
+
+    /// <summary>A designer's minimum number of rows or items (grid minRows; min of multiselect, checkboxes, users, files)
+    /// holds when the value is empty too, not only when «required» is ticked; same cases as parity.test.ts.</summary>
+    [Fact]
+    public void MinimumItemsHoldOnEmptyValues()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"checkbox","key":"guaranteed","label":"ضمانت دارد"},
+              {"type":"grid","key":"guarantors","label":"ضامن‌ها","minRows":2,"visibleIf":"guaranteed","components":[
+                {"type":"text","key":"name","label":"نام"},
+                {"type":"checkboxes","key":"docs","label":"مدارک","options":[{"value":"id","label":"شناسنامه"},{"value":"pay","label":"فیش"}],"validation":{"min":1}}]},
+              {"type":"multiselect","key":"tags","label":"برچسب","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"}],"validation":{"min":2}},
+              {"type":"users","key":"reviewers","label":"بازبین‌ها","validation":{"min":1}},
+              {"type":"files","key":"scans","label":"اسکن‌ها","validation":{"min":1}},
+              {"type":"grid","key":"notes","label":"یادداشت‌ها","validation":{"min":1},"components":[{"type":"text","key":"t","label":"متن"}]},
+              {"type":"grid","key":"free","label":"آزاد","components":[{"type":"text","key":"t","label":"متن"}]},
+              {"type":"multiselect","key":"zero","label":"صفر","options":[{"value":"a","label":"الف"}],"validation":{"min":0,"max":1}},
+              {"type":"users","key":"locked","label":"قفل","validation":{"min":1},"readOnlyIf":"true"}
+            ]}
+            """);
+        foreach (var data in new[] { """{"guaranteed":true}""", """{"guaranteed":true,"guarantors":[],"tags":[],"reviewers":null,"scans":[],"notes":[],"free":[],"zero":[]}""" })
+        {
+            var e = _v.Validate(s, D(data), null);
+            Assert.Equal("دست‌کم ۲ ردیف لازم است.", e["guarantors"][0]);
+            Assert.Equal("دست‌کم ۲ مورد انتخاب کنید.", e["tags"][0]);
+            Assert.Equal("دست‌کم ۱ مورد انتخاب کنید.", e["reviewers"][0]);
+            Assert.Equal("دست‌کم ۱ مورد انتخاب کنید.", e["scans"][0]);
+            Assert.Equal("دست‌کم ۱ مورد انتخاب کنید.", e["notes"][0]);
+            // no minimum, a zero minimum, a read-only field: no error
+            Assert.Equal(["guarantors", "notes", "reviewers", "scans", "tags"], e.Keys.Order(StringComparer.Ordinal).ToArray());
+        }
+        // a hidden grid is not checked; a row's cell keeps its own minimum
+        Assert.False(_v.Validate(s, D("""{"guaranteed":false}"""), null).ContainsKey("guarantors"));
+        var cells = _v.Validate(s, D("""{"guaranteed":true,"guarantors":[{"name":"الف","docs":["id"]},{"name":"ب"}]}"""), null);
+        Assert.Equal("ردیف ۲: دست‌کم ۱ مورد انتخاب کنید.", cells["guarantors"][0]);
+        var ok = _v.Validate(s, D("""
+            {"guaranteed":true,"guarantors":[{"name":"الف","docs":["id"]},{"name":"ب","docs":["pay"]}],"tags":["a","b"],
+             "reviewers":[{"id":"0197a5a4-2d3a-7000-8000-000000000001","name":"x"}],"scans":[{"id":"0197a5a4-2d3a-7000-8000-000000000002","name":"a.pdf"}],"notes":[{"t":"x"}]}
+            """), null);
+        Assert.Empty(ok);
+    }
+
+    /// <summary>A row limit that is not a whole number (the linter refuses one; a schema saved before it may hold one)
+    /// counts as the browser counts it: «at least 0.5 rows» is at least one, «at most 2.5» at most two; same cases as
+    /// parity.test.ts.</summary>
+    [Fact]
+    public void FractionalRowLimitsCountAsInTheBrowser()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"grid","key":"g","label":"ضامن‌ها","minRows":0.5,"maxRows":2.5,"components":[{"type":"text","key":"n","label":"نام"}]},
+              {"type":"grid","key":"h","label":"اقلام","minRows":"1.5","components":[{"type":"text","key":"n","label":"نام"}]}
+            ]}
+            """);
+        var empty = _v.Validate(s, D("{}"), null);
+        Assert.Equal("دست‌کم ۱ ردیف لازم است.", Assert.Single(empty["g"]));
+        Assert.Equal("دست‌کم ۲ ردیف لازم است.", Assert.Single(empty["h"]));
+        var one = _v.Validate(s, D("""{"g":[{"n":"a"}],"h":[{"n":"a"}]}"""), null);
+        Assert.Equal(["h"], one.Keys.ToArray());
+        Assert.Equal("دست‌کم ۲ ردیف لازم است.", Assert.Single(one["h"]));
+        var three = _v.Validate(s, D("""{"g":[{"n":"a"},{"n":"b"},{"n":"c"}],"h":[{"n":"a"},{"n":"b"}]}"""), null);
+        Assert.Equal(["g"], three.Keys.ToArray());
+        Assert.Equal("حداکثر ۲ ردیف مجاز است.", Assert.Single(three["g"]));
+
+        // the designer is told to write whole numbers
+        var issues = FormLinter.Lint(JsonNode.Parse("""{"components":[{"type":"grid","key":"g","label":"ضامن‌ها","minRows":0.5,"maxRows":2.5,"components":[{"type":"text","key":"n","label":"نام"}]}]}"""));
+        Assert.Equal(2, issues.Count(i => i.Severity == "error" && i.Key == "g" && i.Message.Contains("عدد صحیح")));
+        Assert.False(FormLinter.HasErrors(FormLinter.Lint(JsonNode.Parse("""{"components":[{"type":"grid","key":"g","label":"ضامن‌ها","minRows":1,"maxRows":3.0,"components":[{"type":"text","key":"n","label":"نام"}]}]}"""))));
     }
 
     [Fact]

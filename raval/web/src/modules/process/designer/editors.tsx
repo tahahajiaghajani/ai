@@ -1,8 +1,10 @@
 // Small editors of the properties panel. Inputs commit on blur (one undo step per edit, not per key).
 import { useEffect, useState, type ReactNode } from "react";
-import { Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip } from "antd";
+import { Alert, Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip } from "antd";
 import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
+import type { ConnectionRef } from "../api";
+import { inlineCredentials, secretNames } from "./credentials";
 
 /**
  * Commits what is still being typed: a LazyInput writes to the diagram only on blur, so anything that reads the diagram
@@ -206,11 +208,53 @@ export const CONNECTORS = [
   { value: "dmn", label: "جدول تصمیم" },
 ];
 
+/**
+ * The connection a REST or SOAP call goes through: its base URL and credentials (authentication, secret headers, secret
+ * values read as {{secret.name}}) live on the server, never in the model. Warns about credentials typed into the task
+ * (the server refuses to store them) and about secret values the connection does not have.
+ */
+export function ConnectionPicker({ c, set, connections }: { c: Record<string, any>; set: (patch: Record<string, any>) => void; connections: ConnectionRef[] }) {
+  const conn = connections.find((x) => x.name === c.connection);
+  const typed = inlineCredentials(c);
+  const secrets = secretNames(c);
+  const missing = conn ? secrets.filter((s) => !conn.values.includes(s)) : [];
+  return (
+    <>
+      <Field label="اتصال" help="نشانی پایه و اعتبارنامه‌ها (احراز هویت، سرآیندها و مقدارهای محرمانه) از اتصال می‌آید؛ مدل هرگز اعتبارنامه نگه نمی‌دارد.">
+        <Select allowClear showSearch optionFilterProp="label" value={c.connection} placeholder="بدون اتصال (بدون اعتبارنامه)"
+          notFoundContent="اتصالی به شما سپرده نشده است"
+          options={connections.map((x) => ({ value: x.name, label: `${x.title} (${x.name})` }))}
+          onChange={(connection) => set({ connection: connection || undefined })} />
+      </Field>
+      {conn && (
+        <div className="muted" style={{ fontSize: 12, marginTop: -8, marginBottom: 8 }}>
+          فراخوانی فقط زیر <span className="ltr">{conn.baseUrl}</span> (نشانی کامل یا مسیر نسبی).
+          {conn.values.length > 0 && <> مقدارهای محرمانه: {conn.values.map((v) => <code key={v} className="ltr" style={{ marginInlineStart: 4 }}>{`{{secret.${v}}}`}</code>)}</>}
+        </div>
+      )}
+      {c.connection && !conn && <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`اتصال «${c.connection}» نیست یا استفاده از آن به شما سپرده نشده است.`} />}
+      {typed.length > 0 && (
+        <Alert type="error" showIcon style={{ marginBottom: 8 }} title="اعتبارنامه در مدل نوشته شده است"
+          description={`${typed.join("، ")}: مدل ذخیره نمی‌شود. اعتبارنامه را در یک «اتصال» بگذارید و از احراز هویت و سرآیندهای آن یا {{secret.نام}} استفاده کنید.`} />
+      )}
+      {secrets.length > 0 && !c.connection && <Alert type="warning" showIcon style={{ marginBottom: 8 }} title="مقدارهای {{secret.…}} فقط از اتصال خوانده می‌شوند؛ اتصال را انتخاب کنید." />}
+      {missing.length > 0 && <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`اتصال این مقدارهای محرمانه را ندارد: ${missing.join("، ")}`} />}
+    </>
+  );
+}
+
 /** Service task connectors. Templates use {{expression}} over the process variables. */
-export function ConnectorEditor({ value, onChange, decisions }: { value?: Record<string, any> | null; onChange: (v: Record<string, any> | undefined) => void; decisions: { key: string; name: string }[] }) {
+export function ConnectorEditor({ value, onChange, decisions, connections = [] }: {
+  value?: Record<string, any> | null;
+  onChange: (v: Record<string, any> | undefined) => void;
+  decisions: { key: string; name: string }[];
+  connections?: ConnectionRef[];
+}) {
   const c = value ?? {};
   const set = (patch: Record<string, any>) => onChange({ ...c, ...patch });
   const type = c.type as string | undefined;
+  const conn = connections.find((x) => x.name === c.connection);
+  const urlHelp = conn ? `زیر ${conn.baseUrl}؛ مثل customers/{{nationalCode}}` : "مثل https://esb.bank/api/customers/{{nationalCode}}";
   const retries = (
     <Row gutter={8}>
       <Col span={12}><Field label="مهلت پاسخ (ثانیه)"><InputNumber min={1} max={600} value={c.timeoutSeconds} onChange={(timeoutSeconds) => set({ timeoutSeconds })} style={{ width: "100%" }} /></Field></Col>
@@ -224,9 +268,10 @@ export function ConnectorEditor({ value, onChange, decisions }: { value?: Record
       </Field>
       {type === "http" && (
         <>
+          <ConnectionPicker c={c} set={set} connections={connections} />
           <Row gutter={8}>
             <Col flex="110px"><Field label="روش"><Select value={c.method ?? "GET"} onChange={(method) => set({ method })} options={["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }))} /></Field></Col>
-            <Col flex={1}><Field label="نشانی" help="مثل https://esb.bank/api/customers/{{nationalCode}}"><LazyInput ltr value={c.url} onCommit={(url) => set({ url })} /></Field></Col>
+            <Col flex={1}><Field label="نشانی" help={urlHelp}><LazyInput ltr value={c.url} onCommit={(url) => set({ url })} /></Field></Col>
           </Row>
           <Field label="سرآیندها">
             <ListEditor value={Object.entries(c.headers ?? {}).map(([k, v]) => ({ k, v }))} empty={{ k: "", v: "" }}
@@ -248,7 +293,8 @@ export function ConnectorEditor({ value, onChange, decisions }: { value?: Record
       )}
       {type === "soap" && (
         <>
-          <Field label="نشانی سرویس"><LazyInput ltr value={c.url} onCommit={(url) => set({ url })} /></Field>
+          <ConnectionPicker c={c} set={set} connections={connections} />
+          <Field label="نشانی سرویس" help={conn ? `زیر ${conn.baseUrl}` : undefined}><LazyInput ltr value={c.url} onCommit={(url) => set({ url })} /></Field>
           <Row gutter={8}>
             <Col flex={1}><Field label="SOAPAction"><LazyInput ltr value={c.soapAction} onCommit={(soapAction) => set({ soapAction })} /></Field></Col>
             <Col flex="100px"><Field label="نسخه"><Select value={c.soapVersion ?? "1.1"} onChange={(soapVersion) => set({ soapVersion })} options={[{ value: "1.1", label: "1.1" }, { value: "1.2", label: "1.2" }]} /></Field></Col>

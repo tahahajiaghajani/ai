@@ -107,7 +107,8 @@ public static class FormEndpoints
             if (!p.Has(Perm.BrowseStructure)) throw ApiException.NotFound("فرم پیدا نشد.");
             var v = version ?? form.CurrentVersion ?? throw ApiException.NotFound("این فرم هنوز منتشر نشده است.");
             var s = await forms.Version(form.Id, v, ct) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
-            var canSubmit = p.Has(Perm.AddItems) && (form.LiveSettings.ItemEdit != "none" || p.Has(Perm.ManageLists)) && v == form.CurrentVersion;
+            var canSubmit = p.Has(Perm.AddItems) && (form.LiveSettings.ItemEdit != "none" || p.Has(Perm.ManageLists)) && v == form.CurrentVersion
+                            && form.WorkspaceArchivedAt is null;
             return Results.Ok(new
             {
                 form = FormStore.Summary(form, p),

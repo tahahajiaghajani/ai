@@ -9,8 +9,10 @@ using Raval.Modules.Automation.Model;
 
 namespace Raval.Modules.Automation.Services;
 
-/// <summary>The few facts about a rule the outbox, the scheduler and the manual button need to queue a run.</summary>
-public sealed record RuleRef(Guid Id, Guid WorkspaceId, Guid? FormId, Guid OwnerId, int RateLimit, DateTime EnabledAt, TriggerDef Def);
+/// <summary>The few facts about a rule the outbox, the scheduler and the manual button need to queue a run
+/// (<paramref name="WorkspaceArchived"/>: its runs are skipped, <see cref="SkipCodes.WorkspaceArchived"/>).</summary>
+public sealed record RuleRef(Guid Id, Guid WorkspaceId, Guid? FormId, Guid OwnerId, int RateLimit, DateTime EnabledAt, TriggerDef Def,
+    bool WorkspaceArchived = false);
 
 /// <summary>A run to create: which rule, which record, which event.</summary>
 public sealed record RunRequest(RuleRef Rule, Guid FormId, Guid RecordId, string EventKey, string Trigger, JsonObject Event, Guid? ActorId, int Depth);
@@ -57,7 +59,14 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
         Line? line = null;
         var wait = false;
         var cap = Cap(s);
-        if (r.Depth > s.Depth)
+        if (r.Rule.WorkspaceArchived)
+        {
+            // an event read after the archive (a record saved just before it): written down as skipped, as the run of an
+            // event queued before it is when it comes up (RuleRunner)
+            skip = SkipCodes.WorkspaceArchived;
+            error = WorkspaceArchived;
+        }
+        else if (r.Depth > s.Depth)
         {
             skip = SkipCodes.Depth;
             error = $"زنجیرهٔ قاعده‌ها از {Fa(s.Depth)} مرحله گذشت؛ برای جلوگیری از چرخه اجرا نشد.";
@@ -183,6 +192,9 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
 
     /// <summary>Why a run of a rule switched off or deleted is not run.</summary>
     public const string SwitchedOff = "قاعده غیرفعال یا حذف شده است.";
+
+    /// <summary>Why a rule of an archived workspace runs nothing (its runs, and its schedule's occurrences on the rule).</summary>
+    public const string WorkspaceArchived = "فضای کاری این قاعده بایگانی شده است؛ تا بازگردانی آن، قاعده اجرا نمی‌شود.";
 
     public const string RuleLimitNotice = "automation.rule_limit";
 
