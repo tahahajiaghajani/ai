@@ -5,7 +5,9 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Jobs;
 using Raval.Core.Modules;
+using Raval.Core.Persian;
 using Raval.Core.Security;
 using Raval.Core.Settings;
 
@@ -29,6 +31,8 @@ public sealed class AuthModule : IModule
         services.AddSingleton<SessionListener>();
         services.AddHostedService(sp => sp.GetRequiredService<SessionListener>());
         services.AddScoped<ISettingsSaveGuard, SecuritySettingsGuard>();
+        services.AddJobHandler<PasswordExpiryJob>();
+        services.AddDailyJob(PasswordExpiryJob.KindName, Lanes.System, _ => Task.FromResult<string?>("06:40"));
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)
@@ -185,12 +189,22 @@ public sealed class AuthModule : IModule
         var global = await access.Global(who, ct);
         var general = await settings.Get<GeneralSettings>(ct);
         var security = await settings.Get<SecuritySettings>(ct);
+        // within the policy's warning days: when the password of a local account expires (the account page says so)
+        DateTime? passwordExpiresAt = null;
+        if (security.PasswordMaxAgeDays > 0 && security.PasswordExpiryWarningDays > 0
+            && await db.Scalar<DateTime?>("""
+                select coalesce(password_changed_at, created_at) from iam.users
+                where id = @id and source = 'local' and not is_service and password_hash is not null
+                """, new { id = u.Id }, ct) is { } setAt
+            && PasswordPolicy.ExpiresAt(security, setAt) is { } expires && expires <= DateTime.UtcNow.AddDays(security.PasswordExpiryWarningDays))
+            passwordExpiresAt = expires;
         return Results.Ok(new
         {
             user = row,
             mfaPassed = u.MfaPassed,
             // the policy demands two-step sign-in of this person: the account page offers no switch-off
             mfaRequired = security.MfaRequired == "all" || (security.MfaRequired == "admins" && u.IsSystemAdmin),
+            passwordExpiresAt,
             permissions = Perms.Codes(global),
             org = new { name = general.OrgName },
             app = new { name = AppInfo.Name, nameEn = AppInfo.NameEn, version = AppInfo.Version },
@@ -201,22 +215,30 @@ public sealed class AuthModule : IModule
         SessionStore sessions, AuditService audit, CancellationToken ct)
     {
         var u = who.Require();
-        var row = await db.One<(string? Hash, string Source, DateTime? LockedUntil)>("select password_hash, source, locked_until from iam.users where id = @id", new { id = u.Id }, ct);
+        var row = await db.One<(string? Hash, string Source, DateTime? LockedUntil, bool MustChange, DateTime? ChangedAt)>(
+            "select password_hash, source, locked_until, must_change_password, password_changed_at from iam.users where id = @id", new { id = u.Id }, ct);
         if (row.Source != "local") throw ApiException.BadRequest("گذرواژهٔ حساب‌های دامنه در Active Directory تغییر می‌کند.");
         if (string.IsNullOrEmpty(req.Current)) throw ApiException.Validation(new Dictionary<string, string[]> { ["current"] = ["گذرواژهٔ فعلی را وارد کنید."] });
         if (string.IsNullOrEmpty(req.New)) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = ["گذرواژهٔ جدید را وارد کنید."] });
         // a locked account checks no password, as sign-in and the two-step endpoints: the lock ends the account's sessions,
         // but an API token (not a session) would otherwise keep guessing through it and change the password while it lasts
         if (row.LockedUntil > DateTime.UtcNow) throw Locked();
+        var s = await settings.Get<SecuritySettings>(ct);
+        // the minimum age keeps the history from being cycled through in one sitting; a password that must be changed
+        // (a reset, an expired one) is never held back
+        if (s.PasswordMinAgeDays > 0 && !row.MustChange && row.ChangedAt is { } changed && changed.AddDays(s.PasswordMinAgeDays) > DateTime.UtcNow)
+            throw ApiException.BadRequest($"گذرواژه را تا {Jalali.Format(changed.AddDays(s.PasswordMinAgeDays), true, true)} نمی‌توان دوباره تغییر داد " +
+                                          $"(کمترین عمر گذرواژه {PersianText.ToPersianDigits(s.PasswordMinAgeDays.ToString())} روز است).", "password_min_age");
         // a wrong current password counts like a failed sign-in: whoever holds a stolen session cannot find the password
         if (!await PasswordHasher.VerifyAsync(req.Current, row.Hash, ct))
         {
             await FailedCheck(who, "bad_password", db, settings, sessions, audit, ct);
             throw ApiException.BadRequest("گذرواژهٔ فعلی درست نیست.", "bad_password");
         }
-        var s = await settings.Get<SecuritySettings>(ct);
         var errors = PasswordPolicy.Check(req.New, s, u.Username);
-        if (req.New == req.Current) errors.Add("گذرواژهٔ جدید باید با قبلی فرق داشته باشد.");
+        if (req.New == req.Current) errors.Add(PasswordHistory.Message(0));
+        else if (errors.Count == 0 && await PasswordHistory.Reused(db, u.Id, req.New, s.PasswordHistoryCount, ct))
+            errors.Add(PasswordHistory.Message(s.PasswordHistoryCount));
         if (errors.Count > 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["new"] = [.. errors] });
         var newHash = await PasswordHasher.HashAsync(req.New, ct);
         await db.Exec("update iam.users set password_hash = @h, password_changed_at = now(), must_change_password = false, failed_logins = 0, updated_at = now() where id = @id",

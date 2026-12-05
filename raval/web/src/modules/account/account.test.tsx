@@ -48,6 +48,21 @@ describe("the account page", () => {
     await page.unmount();
   });
 
+  it("says when the password expires once the policy's warning days have come", async () => {
+    const soon = await renderAccount({
+      "GET /auth/me": () => me({}, { passwordExpiresAt: "2026-12-10T08:00:00Z" }),
+      "GET /auth/sessions": () => [session("s1", true)],
+    });
+    await waitFor(() => soon.page.div.textContent!.includes("منقضی می‌شود"), "the expiry warning");
+    expect(soon.page.div.textContent).toContain("۱۴۰۵/۰۹/۱۹");
+    await soon.page.unmount();
+
+    const later = await renderAccount({ "GET /auth/me": () => me(), "GET /auth/sessions": () => [session("s1", true)] });
+    await waitFor(() => later.page.div.textContent!.includes("تغییر گذرواژه"), "the account page");
+    expect(later.page.div.textContent).not.toContain("منقضی می‌شود");
+    await later.page.unmount();
+  });
+
   it("offers enrolment in two-step sign-in, and its switch-off only where the policy allows it", async () => {
     const { calls, page } = await renderAccount({
       "GET /auth/me": () => me(),

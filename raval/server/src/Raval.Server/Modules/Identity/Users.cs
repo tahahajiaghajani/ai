@@ -428,6 +428,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         if (string.IsNullOrEmpty(password)) password = temporary = IdentityText.TemporaryPassword(s, cur.Username);
         else if (PasswordPolicy.Check(password, s, cur.Username) is { Count: > 0 } pe)
             throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. pe] });
+        // a password the administrator chooses does not bring back one of the person's earlier ones either
+        else if (await PasswordHistory.Reused(db, id, password, s.PasswordHistoryCount, ct))
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [PasswordHistory.Message(s.PasswordHistoryCount)] });
         var mustChange = temporary is not null || input.MustChange != false;
         var hash = await PasswordHasher.HashAsync(password, ct);
         await db.Tx(async (c, tx) =>

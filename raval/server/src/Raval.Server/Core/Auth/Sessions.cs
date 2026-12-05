@@ -327,6 +327,9 @@ public interface IDirectoryAuthenticator
 
 public static class PasswordPolicy
 {
+    /// <summary>What is wrong with a new password under the policy (empty: nothing): length, character classes, the
+    /// user name, and the common and banned passwords (<see cref="BannedPasswords"/>). Reuse of earlier passwords needs
+    /// the account's history: <see cref="PasswordHistory"/>.</summary>
     public static List<string> Check(string? password, SecuritySettings s, string? username = null)
     {
         password ??= ""; // a missing field is a too-short password, not a server error
@@ -334,10 +337,17 @@ public static class PasswordPolicy
         if (password.Length < s.PasswordMinLength) errors.Add($"گذرواژه باید دست‌کم {Persian.PersianText.ToPersianDigits(s.PasswordMinLength.ToString())} نویسه باشد.");
         if (s.PasswordRequireDigit && !password.Any(char.IsDigit)) errors.Add("گذرواژه باید عدد داشته باشد.");
         if (s.PasswordRequireUpper && !password.Any(char.IsUpper)) errors.Add("گذرواژه باید حرف بزرگ لاتین داشته باشد.");
+        if (s.PasswordRequireLower && !password.Any(char.IsLower)) errors.Add("گذرواژه باید حرف کوچک لاتین داشته باشد.");
         if (s.PasswordRequireSymbol && password.All(char.IsLetterOrDigit)) errors.Add("گذرواژه باید نماد (مثل ! یا #) داشته باشد.");
         if (username is not null && password.Contains(username, StringComparison.OrdinalIgnoreCase)) errors.Add("گذرواژه نباید نام کاربری را داشته باشد.");
+        if (password.Length > 0 && BannedPasswords.Why(password, s.PasswordBannedWords) is { } banned) errors.Add(banned);
         return errors;
     }
+
+    /// <summary>When the password of a local account set at <paramref name="changedAt"/> expires under the policy (null:
+    /// passwords do not expire).</summary>
+    public static DateTime? ExpiresAt(SecuritySettings s, DateTime changedAt) =>
+        s.PasswordMaxAgeDays > 0 ? changedAt.AddDays(s.PasswordMaxAgeDays) : null;
 
     public static bool IpAllowed(SecuritySettings s, string? ip)
     {

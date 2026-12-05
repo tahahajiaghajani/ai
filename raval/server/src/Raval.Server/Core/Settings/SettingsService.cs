@@ -213,6 +213,14 @@ public sealed class SecuritySettings : IValidatedSettings
         var errors = new Dictionary<string, string[]>();
         SettingsRules.Range(errors, "passwordMinLength", PasswordMinLength, 8, 64, "کمترین طول گذرواژه", "نویسه");
         SettingsRules.Range(errors, "passwordMaxAgeDays", PasswordMaxAgeDays, 0, 3650, "عمر گذرواژه", "روز");
+        SettingsRules.Range(errors, "passwordMinAgeDays", PasswordMinAgeDays, 0, 30, "کمترین عمر گذرواژه", "روز");
+        if (PasswordMaxAgeDays > 0 && PasswordMinAgeDays >= PasswordMaxAgeDays)
+            SettingsRules.Add(errors, "passwordMinAgeDays", "کمترین عمر گذرواژه باید از عمر گذرواژه کمتر باشد؛ وگرنه گذرواژه پیش از آنکه بتوان عوضش کرد منقضی می‌شود.");
+        SettingsRules.Range(errors, "passwordHistoryCount", PasswordHistoryCount, 0, 24, "گذرواژه‌های پیشین که دوباره پذیرفته نمی‌شوند");
+        SettingsRules.Range(errors, "passwordExpiryWarningDays", PasswordExpiryWarningDays, 0, 90, "هشدار پیش از پایان عمر گذرواژه", "روز");
+        if (PasswordBannedWords.Count > 500) SettingsRules.Add(errors, "passwordBannedWords", "واژه‌های ممنوع نباید بیش از ۵۰۰ باشد.");
+        foreach (var w in PasswordBannedWords.Where(w => (w ?? "").Trim().Length is < 3 or > 64))
+            SettingsRules.Add(errors, "passwordBannedWords", $"«{w}»: هر واژهٔ ممنوع باید ۳ تا ۶۴ نویسه باشد.");
         SettingsRules.Range(errors, "lockoutThreshold", LockoutThreshold, 3, 20, "قفل پس از چند تلاش ناموفق");
         SettingsRules.Range(errors, "lockoutMinutes", LockoutMinutes, 1, 1440, "مدت قفل", "دقیقه");
         SettingsRules.Range(errors, "sessionIdleMinutes", SessionIdleMinutes, 5, 1440, "پایان نشست پس از بی‌کاری", "دقیقه");
@@ -227,9 +235,21 @@ public sealed class SecuritySettings : IValidatedSettings
 
     public int PasswordMinLength { get; set; } = 10;
     public bool PasswordRequireUpper { get; set; } = false;
+    public bool PasswordRequireLower { get; set; } = false;
     public bool PasswordRequireDigit { get; set; } = true;
     public bool PasswordRequireSymbol { get; set; } = false;
+    /// <summary>Local accounts must change a password older than this (0 = passwords do not expire).</summary>
     public int PasswordMaxAgeDays { get; set; } = 0;
+    /// <summary>A person changes their own password again only this many days after the last change (0 = at once); a
+    /// password they must change (reset, expired) is never held back.</summary>
+    public int PasswordMinAgeDays { get; set; } = 0;
+    /// <summary>Earlier passwords of an account that a new one may not repeat (besides the current one).</summary>
+    public int PasswordHistoryCount { get; set; } = 5;
+    /// <summary>With a maximum age: people are told this many days before their password expires (0 = not told).</summary>
+    public int PasswordExpiryWarningDays { get; set; } = 14;
+    /// <summary>Words no password may contain, in any case or keyboard layout (the bank's name, its brands), besides the
+    /// built-in list of common passwords (<see cref="Auth.BannedPasswords"/>).</summary>
+    public List<string> PasswordBannedWords { get; set => field = value ?? []; } = [];
     public int LockoutThreshold { get; set; } = 5;
     public int LockoutMinutes { get; set; } = 15;
     public int SessionIdleMinutes { get; set; } = 60;

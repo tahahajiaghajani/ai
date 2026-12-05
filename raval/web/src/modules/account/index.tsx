@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Card, Col, Descriptions, Form, Input, Row, Table, Tag, Typography, message } from "antd";
+import { Alert, Button, Card, Col, Descriptions, Form, Input, Row, Table, Tag, Typography, message } from "antd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RavalModule } from "@/app/modules";
 import { api, errorMessage } from "@/app/api";
@@ -75,6 +75,10 @@ function MyAccount() {
   return (
     <div className="page">
       <PageHeader title="حساب من" />
+      {me.passwordExpiresAt && (
+        <Alert type="warning" showIcon style={{ marginBottom: 16 }}
+          title={`گذرواژهٔ شما ${formatJalali(me.passwordExpiresAt, true)} منقضی می‌شود؛ پیش از آن گذرواژهٔ تازه‌ای بگذارید.`} />
+      )}
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={12}>
           <Card title="مشخصات" size="small">

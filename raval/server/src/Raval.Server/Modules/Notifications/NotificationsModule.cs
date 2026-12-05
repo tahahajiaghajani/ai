@@ -40,6 +40,7 @@ public sealed class NotificationsModule : IModule
         ["delegation.revoked"] = "لغو جانشینی",
         ["security.password_reset"] = "بازنشانی گذرواژهٔ من",
         ["security.mfa_reset"] = "بازنشانی ورود دومرحله‌ای من",
+        ["security.password_expiry"] = "پایان نزدیک عمر گذرواژهٔ من",
         ["audit.chain_broken"] = "هشدار زنجیرهٔ رویدادنگار",
         ["backup.failed"] = "خطای پشتیبان‌گیری",
         ["system.test"] = "اعلان آزمایشی",

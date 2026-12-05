@@ -38,8 +38,12 @@ function Policy() {
   return (
     <>
       <SettingsForm section="security" title="گذرواژه، قفل حساب و نشست"
-        transformIn={(v) => ({ ...v, ipAllowList: (v.ipAllowList ?? []).join("\n") })}
-        transformOut={(v) => ({ ...v, ipAllowList: String(v.ipAllowList ?? "").split(/[\s,،]+/).map((s: string) => s.trim()).filter(Boolean) })}>
+        transformIn={(v) => ({ ...v, ipAllowList: (v.ipAllowList ?? []).join("\n"), passwordBannedWords: (v.passwordBannedWords ?? []).join("\n") })}
+        transformOut={(v) => ({
+          ...v,
+          ipAllowList: String(v.ipAllowList ?? "").split(/[\s,،]+/).map((s: string) => s.trim()).filter(Boolean),
+          passwordBannedWords: String(v.passwordBannedWords ?? "").split(/[\n,،]+/).map((s: string) => s.trim()).filter(Boolean),
+        })}>
         <Row gutter={16}>
           <Col xs={24} md={8}><Form.Item name="passwordMinLength" label="کمترین طول گذرواژه"><InputNumber min={8} max={64} /></Form.Item></Col>
           <Col xs={24} md={16}>
@@ -47,17 +51,25 @@ function Policy() {
               <Space wrap>
                 <Form.Item name="passwordRequireDigit" valuePropName="checked" noStyle><Checkbox>عدد</Checkbox></Form.Item>
                 <Form.Item name="passwordRequireUpper" valuePropName="checked" noStyle><Checkbox>حرف بزرگ لاتین</Checkbox></Form.Item>
+                <Form.Item name="passwordRequireLower" valuePropName="checked" noStyle><Checkbox>حرف کوچک لاتین</Checkbox></Form.Item>
                 <Form.Item name="passwordRequireSymbol" valuePropName="checked" noStyle><Checkbox>نماد</Checkbox></Form.Item>
               </Space>
             </Form.Item>
           </Col>
           <Col xs={24} md={8}><Form.Item name="passwordMaxAgeDays" label="عمر گذرواژه (روز، ۰ = بی‌پایان)"><InputNumber min={0} max={3650} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="passwordMinAgeDays" label="کمترین عمر گذرواژه (روز، ۰ = بی‌درنگ)"><InputNumber min={0} max={30} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="passwordExpiryWarningDays" label="هشدار پیش از پایان عمر (روز)"><InputNumber min={0} max={90} /></Form.Item></Col>
+          <Col xs={24} md={8}><Form.Item name="passwordHistoryCount" label="گذرواژه‌های پیشینِ تکرارنشدنی"><InputNumber min={0} max={24} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="lockoutThreshold" label="قفل پس از چند تلاش ناموفق"><InputNumber min={3} max={20} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="lockoutMinutes" label="مدت قفل (دقیقه)"><InputNumber min={1} max={1440} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="sessionIdleMinutes" label="پایان نشست پس از بی‌کاری (دقیقه)"><InputNumber min={5} max={1440} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="sessionMaxHours" label="بیشترین عمر نشست (ساعت)"><InputNumber min={1} max={168} /></Form.Item></Col>
           <Col xs={24} md={8}><Form.Item name="maxSessionsPerUser" label="نشست هم‌زمان هر نفر"><InputNumber min={1} max={50} /></Form.Item></Col>
         </Row>
+        <Form.Item name="passwordBannedWords" label="واژه‌های ممنوع در گذرواژه (هر سطر یک واژه، مثل نام بانک)"
+          extra="گذرواژه‌های رایج، الگوهای صفحه‌کلید و واژه‌های فارسیِ تایپ‌شده با صفحه‌کلید لاتین همیشه پذیرفته نمی‌شوند.">
+          <Input.TextArea rows={2} placeholder={"mellat\nملت"} />
+        </Form.Item>
         <Form.Item name="mfaRequired" label="ورود دومرحله‌ای (TOTP)">
           <Radio.Group options={[{ value: "none", label: "اختیاری" }, { value: "admins", label: "الزامی برای مدیران سامانه" }, { value: "all", label: "الزامی برای همه" }]} />
         </Form.Item>

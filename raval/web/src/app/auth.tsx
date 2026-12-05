@@ -23,6 +23,8 @@ export interface Me {
   mfaPassed: boolean;
   /** the security policy demands two-step sign-in of this person (it cannot be switched off) */
   mfaRequired?: boolean;
+  /** within the policy's warning days: when the password of this (local) account expires */
+  passwordExpiresAt?: string | null;
   permissions: string[];
   org: { name: string };
   app: { name: string; nameEn: string; version: string };
