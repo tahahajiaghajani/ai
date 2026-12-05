@@ -46,7 +46,9 @@ public sealed class ServerOptions
     public string? WebRoot { get; set; }
     /// <summary>Reverse proxies or load balancers in front of Raval (IP addresses or CIDR ranges, e.g. "10.0.0.5",
     /// "10.20.0.0/16"): only a request from one of these has its X-Forwarded-For taken as the client's address (sign-in
-    /// limits, IP allow list, sessions, audit). Empty: the TCP peer is the client.</summary>
+    /// limits, IP allow list, sessions, audit). A chain (a load balancer in front of a reverse proxy) lists every hop: the
+    /// header is read from the right and the client is the first address that is not listed. List the proxies only, never
+    /// the ranges people's machines are in. Empty: the TCP peer is the client.</summary>
     public List<string> TrustedProxies { get; set; } = [];
     /// <summary>Sign-ins allowed per client address and minute (two-step codes have the same budget of their own); a
     /// branch behind one NAT address signs in through it at 8 o'clock. Accounts are protected by the lockout.</summary>

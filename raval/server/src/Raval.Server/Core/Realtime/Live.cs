@@ -21,6 +21,13 @@ public sealed class LiveHub : Hub
     }
 }
 
+/// <summary>What changed for one person in an engine transaction: the cases and tasks of theirs it touched.</summary>
+public sealed class KartableChange
+{
+    public HashSet<Guid> Instances { get; } = [];
+    public HashSet<Guid> Tasks { get; } = [];
+}
+
 public sealed class LiveEvents(IHubContext<LiveHub> hub)
 {
     /// <summary>A person hears of kartable changes at most once per window (the first change at once).</summary>
@@ -41,14 +48,16 @@ public sealed class LiveEvents(IHubContext<LiveHub> hub)
     /// <summary>
     /// "kartable.changed" for the people affected by an engine transaction, coalesced per person: the first change in a
     /// window goes out at once, the later ones in one push at the end of the window, naming every case and task that
-    /// changed (or <c>all</c> when there were many). A busy group queue — every new, claimed or released task of it
-    /// reaches all its members — so costs each member one push and one refresh per window, not one per task event.
+    /// changed for that person (or <c>all</c> when there were many). A busy group queue — every new, claimed or released
+    /// task of it reaches all its members — so costs each member one push and one refresh per window, not one per task
+    /// event. Each person hears only of their own cases and tasks: one transaction can span cases with different people
+    /// (a call activity opens the child case in the parent's step), and a push never names a case a person cannot open.
     /// </summary>
-    public Task KartableChanged(IEnumerable<Guid> users, IReadOnlyCollection<Guid> instances, IReadOnlyCollection<Guid> tasks)
+    public Task KartableChanged(IReadOnlyDictionary<Guid, KartableChange> changes)
     {
         var now = DateTime.UtcNow;
-        var atOnce = new List<string>();
-        foreach (var u in users.Distinct())
+        var atOnce = new List<(Guid User, object Data)>();
+        foreach (var (u, change) in changes)
         {
             var p = _kartable.GetOrAdd(u, _ => new Pending());
             lock (p)
@@ -56,10 +65,11 @@ public sealed class LiveEvents(IHubContext<LiveHub> hub)
                 if (!p.Scheduled && now >= p.NextAt)
                 {
                     p.NextAt = now + KartableWindow;
-                    atOnce.Add("u:" + u);
+                    atOnce.Add((u, change.Instances.Count + change.Tasks.Count > MaxIdsPerPush
+                        ? Data([], [], all: true) : Data(change.Instances.ToArray(), change.Tasks.ToArray(), all: false)));
                     continue;
                 }
-                Merge(p, instances, tasks);
+                Merge(p, change.Instances, change.Tasks);
                 if (p.Scheduled) continue;
                 p.Scheduled = true;
                 var user = u;
@@ -67,7 +77,7 @@ public sealed class LiveEvents(IHubContext<LiveHub> hub)
             }
         }
         return atOnce.Count == 0 ? Task.CompletedTask
-            : hub.Clients.Groups(atOnce).SendAsync("event", new { type = "kartable.changed", data = Data(instances, tasks, all: false) });
+            : Task.WhenAll(atOnce.Select(x => hub.Clients.Group("u:" + x.User).SendAsync("event", new { type = "kartable.changed", data = x.Data })));
     }
 
     private static void Merge(Pending p, IReadOnlyCollection<Guid> instances, IReadOnlyCollection<Guid> tasks)

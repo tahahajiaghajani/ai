@@ -99,6 +99,124 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task APushNamesToEachPersonOnlyTheCasesAndTasksThatConcernThem()
+    {
+        // the credit department's own process, called by a branch's loan process: one engine run (the officer finishes
+        // «prepare») moves the loan case on and opens the credit case with a task in the department's queue
+        var applicant = await app.CreateUser(Uniq("pp_app"));
+        var officer = await app.CreateUser(Uniq("pp_off"));
+        var credit1 = await app.CreateUser(Uniq("pp_cr1"));
+        var credit2 = await app.CreateUser(Uniq("pp_cr2"));
+        var creditDept = await app.CreateGroup(Uniq("pp_credit"), credit1, credit2);
+        var childKey = "pp_child_" + Guid.NewGuid().ToString("N")[..6];
+        await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("assess", new { assignment = B.ToGroup(creditDept) })}}{{B.End()}}{{B.Flows("start", "assess", "end")}}"""), childKey);
+        var loan = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("prepare", B.UserTask(officer))}}{{B.Call("credit", childKey, new { inputs = "none" })}}{{B.User("decide", B.UserTask(officer))}}{{B.End()}}
+            {{B.Flows("start", "prepare", "credit", "decide", "end")}}
+            """));
+        var r = await app.Start(loan, applicant, new { amount = 5_000_000_000 });
+        var prepare = await app.OneTask(r.InstanceId, "prepare");
+        await Task.Delay(LiveEvents.KartableWindow * 2); // nobody has a window open: the pushes go out at once
+        var before = new[] { officer, credit1, credit2 }.ToDictionary(u => u, u => app.Live.Count(u, "kartable.changed"));
+        await app.Complete(officer, prepare.Id);
+        var assess = await app.OneTask(r.InstanceId, "assess");
+        var child = assess.InstanceId;
+        Assert.NotEqual(r.InstanceId, child);
+        foreach (var u in before.Keys)
+            await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(u, "kartable.changed") > before[u], 5000, "every affected person is pushed");
+        (HashSet<Guid> Instances, HashSet<Guid> Tasks) Named(Guid u)
+        {
+            var pushed = app.Live.Data(u, "kartable.changed").Skip(before[u]).ToList();
+            Assert.All(pushed, d => Assert.False(d?["all"]?.GetValue<bool>() ?? false));
+            return (pushed.SelectMany(d => d?["instances"]?.AsArray() ?? []).Select(x => x!.GetValue<Guid>()).ToHashSet(),
+                pushed.SelectMany(d => d?["tasks"]?.AsArray() ?? []).Select(x => x!.GetValue<Guid>()).ToHashSet());
+        }
+        // the credit officers may not open the loan case: they hear of the credit case and its task only
+        foreach (var credit in new[] { credit1, credit2 })
+        {
+            var (instances, tasks) = Named(credit);
+            Assert.Equal([child], instances);
+            Assert.Equal([assess.Id], tasks);
+        }
+        Assert.False(await app.WithScope(async sp =>
+        {
+            try { await sp.GetRequiredService<ProcessQueries>().Instance(Ctx(credit1), r.InstanceId, default); return true; }
+            catch (ApiException e) when (e.Status == 404) { return false; }
+        }));
+        // the officer hears of their own step and case (their open pages refresh), not of the credit department's
+        var mine = Named(officer);
+        Assert.Contains(r.InstanceId, mine.Instances);
+        Assert.Contains(prepare.Id, mine.Tasks);
+        Assert.DoesNotContain(child, mine.Instances);
+        Assert.DoesNotContain(assess.Id, mine.Tasks);
+    }
+
+    [DbFact]
+    public async Task MembersOfARuleBasedCandidateGroupHearOfItsTasksAndOfAColleaguesClaim()
+    {
+        // a dynamic group: no rows in iam.group_members, a rule over the person's attributes decides who is in it; a static
+        // group may hold it as a member group
+        var team = Uniq("dyn_team");
+        var member1 = await app.CreateUser(Uniq("dyn_m1"));
+        var member2 = await app.CreateUser(Uniq("dyn_m2"));
+        var outsider = await app.CreateUser(Uniq("dyn_out"));
+        var starter = await app.CreateUser(Uniq("dyn_start"));
+        await app.Database.Db.Exec("update iam.users set attributes = jsonb_build_object('team', @team::text) where id = any(@ids)",
+            new { team, ids = new[] { member1, member2 } });
+        var dyn = Guid.CreateVersion7();
+        await app.Database.Db.Exec("insert into iam.groups (id, name, kind, rule) values (@dyn, @n, 'dynamic', @rule::jsonb)",
+            new { dyn, n = Uniq("dyn_group"), rule = $$"""{"field":"user.attributes.team","op":"eq","value":"{{team}}"}""" });
+        var outer = await app.CreateGroup(Uniq("dyn_outer"));
+        await app.Database.Db.Exec("insert into iam.group_groups (parent_id, child_id) values (@outer, @dyn)", new { outer, dyn });
+        app.Services.GetRequiredService<Raval.Core.Access.AccessService>().InvalidatePrincipals();
+        foreach (var queue in new[] { dyn, outer })
+        {
+            var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("review", new { assignment = B.ToGroup(queue) })}}{{B.End()}}{{B.Flows("start", "review", "end")}}"""));
+            await Task.Delay(LiveEvents.KartableWindow * 2);
+            var before = new[] { member1, member2, outsider }.ToDictionary(u => u, u => app.Live.Count(u, "kartable.changed"));
+            var r = await app.Start(p, starter);
+            var task = await app.OneTask(r.InstanceId, "review");
+            foreach (var m in new[] { member1, member2 })
+            {
+                // the task is in the member's group queue, and the member hears of it at once
+                var items = (Paged<JsonObject>)await Q(q => q.Kartable(Ctx(m), new KartableQuery("group", null, null, null, null, null), default));
+                Assert.Contains(items.Items, i => i["id"]?.GetValue<Guid>() == task.Id);
+                await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(m, "kartable.changed") > before[m], 5000, "a member hears of the new task in their queue");
+                Assert.Contains(app.Live.Data(m, "kartable.changed").Skip(before[m]), d => d?["tasks"]?.AsArray().Any(x => x!.GetValue<Guid>() == task.Id) == true);
+            }
+            Assert.Equal(before[outsider], app.Live.Count(outsider, "kartable.changed"));
+            // a colleague claims it: it leaves the other member's queue, and they hear of it
+            await Task.Delay(LiveEvents.KartableWindow * 2);
+            var beforeClaim = app.Live.Count(member2, "kartable.changed");
+            await app.Engine(e => e.Claim(Ctx(member1), task.Id, default));
+            await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(member2, "kartable.changed") > beforeClaim, 5000, "the colleague hears of the claim");
+            Assert.Contains(app.Live.Data(member2, "kartable.changed").Skip(beforeClaim), d => d?["tasks"]?.AsArray().Any(x => x!.GetValue<Guid>() == task.Id) == true);
+            Assert.Equal(before[outsider], app.Live.Count(outsider, "kartable.changed"));
+        }
+    }
+
+    [DbFact]
+    public async Task ACancelledGroupTaskLeavesTheQueueOfEveryMember()
+    {
+        var members = new[] { await app.CreateUser(Uniq("cx_m1")), await app.CreateUser(Uniq("cx_m2")) };
+        var group = await app.CreateGroup(Uniq("cx_group"), members);
+        var starter = await app.CreateUser(Uniq("cx_start"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("review", new { assignment = B.ToGroup(group) })}}{{B.End()}}{{B.Flows("start", "review", "end")}}"""));
+        var r = await app.Start(p, starter);
+        var task = await app.OneTask(r.InstanceId, "review");
+        await Task.Delay(LiveEvents.KartableWindow * 2);
+        var before = members.ToDictionary(m => m, m => app.Live.Count(m, "kartable.changed"));
+        // the case is cancelled while the task waits in the queue: nobody has claimed it
+        var admin = await app.AdminId();
+        await app.Engine(e => e.Cancel(Ctx(admin), r.InstanceId, null, default));
+        foreach (var m in members)
+        {
+            await Raval.Tests.Ai.Wait.Until(() => app.Live.Count(m, "kartable.changed") > before[m], 5000, "a member's queue drops the cancelled task");
+            Assert.Contains(app.Live.Data(m, "kartable.changed").Skip(before[m]), d => d?["tasks"]?.AsArray().Any(x => x!.GetValue<Guid>() == task.Id) == true);
+        }
+    }
+
+    [DbFact]
     public async Task AssigneeSuggestionsLeaveOutTheHolder()
     {
         var holder = await app.CreateUser(Uniq("sg_holder"));

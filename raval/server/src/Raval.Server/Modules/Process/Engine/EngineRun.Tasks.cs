@@ -125,7 +125,6 @@ public sealed partial class EngineRun
             states = new Jsonb(t.FieldStates), config = new Jsonb(t.Config), ret = new Jsonb(t.ReturnInfo), t.Approval, t.ParentTaskId,
         }, Ct));
         CreatedTasks.Add(t.Id);
-        ChangedTasks.Add(t.Id);
     }
 
     /// <summary>Participants, notifications and live refresh for a new task.</summary>
@@ -142,16 +141,23 @@ public sealed partial class EngineRun
         if (task.AssigneeId is { } a)
         {
             await Participant(inst.Row.Id, a, task.Kind == "info" ? "info" : "assignee");
-            await Notify(a, "task.assigned", $"کار جدید: {task.Name}", body, link);
+            await Notify(a, "task.assigned", $"کار جدید: {task.Name}", body, link, inst.Row.Id, task.Id);
         }
         foreach (var u in task.CandidateUsers)
-            await Notify(u, "task.available", $"کار جدید در صف: {task.Name}", body, link);
-        if (task.AssigneeId is null && (task.CandidateGroups.Length > 0 || task.CandidateUnits.Length > 0 || task.CandidateRoleKeys.Length > 0))
-        {
-            var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
-            var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
-            foreach (var u in await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct)) Affected.Add(u);
-        }
+            await Notify(u, "task.available", $"کار جدید در صف: {task.Name}", body, link, inst.Row.Id, task.Id);
+        if (task.AssigneeId is null) await AffectHolders(task);
+    }
+
+    /// <summary>Everyone whose kartable holds the task: its assignee, its candidate users and the members of its candidate
+    /// groups (nested and rule-based ones too), units and roles — at most ProcessSettings.LivePushLimit of each.</summary>
+    public async Task AffectHolders(TaskRow task)
+    {
+        if (task.AssigneeId is { } a) Affect(a, task.InstanceId, task.Id);
+        foreach (var u in task.CandidateUsers) Affect(u, task.InstanceId, task.Id);
+        var roles = (task.CandidateRoles ?? []).Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList();
+        if (task.CandidateGroups.Length == 0 && task.CandidateUnits.Length == 0 && roles.Count == 0) return;
+        var limit = (await _e.Settings.Get<ProcessSettings>(Ct)).LivePushLimit;
+        foreach (var u in await AssignmentResolver.ExpandUsers(Tx, [], task.CandidateGroups, task.CandidateUnits, roles, limit, Ct)) Affect(u, task.InstanceId, task.Id);
     }
 
     // ------------------------------------------------------------------------------------------ SLA
@@ -251,21 +257,22 @@ public sealed partial class EngineRun
 
     private async Task CancelTasksOf(TokenRow t, string reason)
     {
-        var rows = (await C.QueryAsync<(Guid Id, Guid? AssigneeId)>(Tx.Cmd("""
+        var rows = (await C.QueryAsync<TaskRow>(Tx.Cmd($$"""
             update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now(),
               return_info = coalesce(return_info, '{}'::jsonb) || jsonb_build_object('cancelReason', @reason::text)
-            where token_id = @id and status in ('open', 'waiting') returning id, assignee_id
+            where token_id = @id and status in ('open', 'waiting') returning {{TaskRow.Columns}}
             """, new { id = t.Id, now = Now, reason }, Ct))).ToList();
         foreach (var r in rows)
         {
-            if (r.AssigneeId is { } a) Affected.Add(a);
+            // a group task leaves the queue of everyone in the group too, not only its holder's kartable
+            await AffectHolders(r);
             await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{r.Id}:%", Ct);
         }
         if (rows.Count > 0)
-            foreach (var a in await C.QueryAsync<Guid?>(Tx.Cmd("""
-                update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now() where parent_task_id = any(@ids) and status in ('open', 'waiting') returning assignee_id
+            foreach (var info in await C.QueryAsync<(Guid Id, Guid? AssigneeId)>(Tx.Cmd("""
+                update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now() where parent_task_id = any(@ids) and status in ('open', 'waiting') returning id, assignee_id
                 """, new { ids = rows.Select(r => r.Id).ToArray(), now = Now }, Ct)))
-                if (a is { } ai) Affected.Add(ai);
+                if (info.AssigneeId is { } ai) Affect(ai, t.InstanceId, info.Id);
     }
 
     // ------------------------------------------------------------------------------------------ completion
@@ -295,9 +302,9 @@ public sealed partial class EngineRun
         await TaskAction(inst.Row.Id, task.Id, "complete", actor, onBehalfOf, null, comment, new JsonObject { ["outcome"] = outcome });
         await Participant(inst.Row.Id, actor, "performer");
         if (onBehalfOf is { } b) await Participant(inst.Row.Id, b, "performer");
-        Affected.Add(actor);
-        if (task.AssigneeId is { } a) Affected.Add(a);
-        foreach (var u in task.CandidateUsers) Affected.Add(u);
+        Affect(actor, inst.Row.Id, task.Id);
+        if (task.AssigneeId is { } a) Affect(a, inst.Row.Id, task.Id);
+        foreach (var u in task.CandidateUsers) Affect(u, inst.Row.Id, task.Id);
         if (task.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var token) && token.Live && token.WaitKind == "task")
         {
             token.D["outcome"] = outcome;
@@ -315,7 +322,6 @@ public sealed partial class EngineRun
 
     public async Task TaskAction(Guid instanceId, Guid? taskId, string action, Guid? actor, Guid? onBehalfOf, Guid? target, string? note, JsonObject? data = null)
     {
-        if (taskId is { } changed) ChangedTasks.Add(changed);
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.task_actions (id, task_id, instance_id, action, actor_id, on_behalf_of, target_user_id, note, data, created_at)
             values (@id, @taskId, @instanceId, @action, @actor, @onBehalfOf, @target, @note, @data, @now)
@@ -444,7 +450,7 @@ public sealed partial class EngineRun
         await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where parent_task_id = @id and status in ('open', 'waiting')", new { id = task.Id, now = Now }, Ct));
         await AddComment(inst.Row.Id, task.Id, actor, "برگشت: " + reason);
         await TaskAction(inst.Row.Id, task.Id, "return", actor, null, null, reason, new JsonObject { ["to"] = to });
-        Affected.Add(actor);
+        Affect(actor, inst.Row.Id, task.Id);
     }
 
     private async Task<JsonObject> ReturnInfo(Guid actor, string reason, string fromNode) => new()
@@ -487,7 +493,7 @@ public sealed partial class EngineRun
         await InsertTask(info);
         await Announce(inst, info);
         await TaskAction(inst.Row.Id, task.Id, "request_info", actor, null, from, question);
-        Affected.Add(actor);
+        Affect(actor, inst.Row.Id, task.Id);
     }
 
     /// <summary>The information arrived (or the request was withdrawn): the task continues and its SLA resumes.</summary>
@@ -513,6 +519,6 @@ public sealed partial class EngineRun
         if (answer is not null) await AddComment(inst.Row.Id, parent.Id, actor, "پاسخ درخواست اطلاعات: " + answer);
         await TaskAction(inst.Row.Id, parent.Id, answer is null ? "resume" : "answer_info", actor, null, null, answer);
         if (row.AssigneeId is { } a)
-            await Notify(a, "task.info", answer is null ? $"ادامهٔ کار: {row.Name}" : $"پاسخ درخواست اطلاعات: {row.Name}", answer, $"/tasks/{row.Id}");
+            await Notify(a, "task.info", answer is null ? $"ادامهٔ کار: {row.Name}" : $"پاسخ درخواست اطلاعات: {row.Name}", answer, $"/tasks/{row.Id}", inst.Row.Id, row.Id);
     }
 }

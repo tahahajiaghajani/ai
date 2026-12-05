@@ -295,6 +295,8 @@ public sealed class AssignmentResolver(ExpressionEngine expressions)
         await ExpandUsers(tx, Ids(principals, "user"), Ids(principals, "group"), Ids(principals, "org_unit"),
             principals.Where(p => p?["type"].S() == "role").Select(p => (p!["id"].G() ?? Guid.Empty, p["unitId"].G())).ToList(), 100_000, ct);
 
+    /// <summary>Active users behind candidates: users, members of the groups (nested ones and rule-based ones too), people
+    /// of the units, holders of the roles — each part at most <paramref name="limit"/>.</summary>
     public static async Task<List<Guid>> ExpandUsers(NpgsqlTransaction tx, Guid[] users, Guid[] groups, Guid[] units, List<(Guid Role, Guid? Unit)> roles, int limit, CancellationToken ct)
     {
         var c = tx.Connection!;
@@ -319,6 +321,81 @@ public sealed class AssignmentResolver(ExpressionEngine expressions)
                 limit @limit
                 """, new { role, unit, limit }, ct)))
                 result.Add(id);
+        if (groups.Length > 0)
+            foreach (var id in await DynamicMembers(tx, groups, limit, ct))
+                result.Add(id);
         return [.. result];
+    }
+
+    private sealed class Person
+    {
+        public Guid Id { get; set; }
+        public string Username { get; set; } = "";
+        public string? Title { get; set; }
+        public string? EmployeeNo { get; set; }
+        public Guid? ManagerId { get; set; }
+        public Guid? OrgUnitId { get; set; }
+        public JsonObject? Attributes { get; set; }
+        public Guid[]? UnitPath { get; set; }
+        public Guid[]? Groups { get; set; }
+        public Guid[]? Roles { get; set; }
+    }
+
+    /// <summary>
+    /// Active members of the rule-based (dynamic) groups among <paramref name="groups"/> and the groups nested in them, at
+    /// most <paramref name="limit"/>. They are no rows of iam.group_members: as AccessService decides a person's groups,
+    /// each rule is evaluated against the person — attributes, unit, title, manager, their own groups (with the groups
+    /// those are nested in) and roles — and a broken rule matches nobody. Read only when such a group is involved.
+    /// </summary>
+    private static async Task<List<Guid>> DynamicMembers(NpgsqlTransaction tx, Guid[] groups, int limit, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var rules = (await c.QueryAsync<(Guid Id, JsonNode Rule)>(tx.Cmd("""
+            with recursive g(id) as (
+              select unnest(@groups::uuid[])
+              union
+              select gg.child_id from iam.group_groups gg join g on gg.parent_id = g.id)
+            select gr.id, gr.rule from iam.groups gr
+            where gr.id in (select id from g) and gr.kind = 'dynamic' and gr.rule is not null and gr.deleted_at is null
+            """, new { groups }, ct))).ToList();
+        if (rules.Count == 0) return [];
+        var unitPaths = (await c.QueryAsync<(Guid Id, Guid[] Path)>(tx.Cmd("select id, path from iam.org_units", ct: ct))).ToDictionary(x => x.Id, x => x.Path);
+        var people = await c.QueryAsync<Person>(tx.Cmd("""
+            with recursive m(user_id, group_id) as (
+              select gm.user_id, gm.group_id from iam.group_members gm join iam.groups gr on gr.id = gm.group_id and gr.deleted_at is null
+              where gm.expires_at is null or gm.expires_at > now()
+              union
+              select m.user_id, gg.parent_id from iam.group_groups gg join m on gg.child_id = m.group_id),
+            mg as (select user_id, array_agg(group_id) as groups from m group by user_id),
+            mr as (select user_id, array_agg(distinct role_id) as roles from iam.user_roles where valid_to is null or valid_to > now() group by user_id)
+            select u.id, u.username::text as username, u.title, u.employee_no, u.manager_id, u.org_unit_id, u.attributes,
+                   ou.path as unit_path, mg.groups, mr.roles
+            from iam.users u
+            left join iam.org_units ou on ou.id = u.org_unit_id
+            left join mg on mg.user_id = u.id
+            left join mr on mr.user_id = u.id
+            where u.status = 'active' and u.deleted_at is null
+            """, ct: ct));
+        var now = DateTime.UtcNow;
+        var result = new List<Guid>();
+        foreach (var p in people)
+        {
+            var who = new Raval.Core.Conditions.ConditionContext
+            {
+                UserId = p.Id, Username = p.Username, Title = p.Title, EmployeeNo = p.EmployeeNo, ManagerId = p.ManagerId, OrgUnitId = p.OrgUnitId,
+                OrgUnitPath = p.UnitPath ?? [], Groups = p.Groups ?? [], Roles = p.Roles ?? [], Attributes = p.Attributes ?? new JsonObject(),
+                NowUtc = now, UnitPaths = unitPaths,
+            };
+            if (!rules.Any(r => Member(r.Rule, who))) continue;
+            result.Add(p.Id);
+            if (result.Count >= limit) break;
+        }
+        return result;
+    }
+
+    private static bool Member(JsonNode rule, Raval.Core.Conditions.ConditionContext who)
+    {
+        try { return Raval.Core.Conditions.ConditionEvaluator.Evaluate(rule, _ => null, who); }
+        catch { return false; } // a broken rule matches nobody (as in AccessService)
     }
 }

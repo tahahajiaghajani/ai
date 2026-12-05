@@ -112,16 +112,17 @@ public static class ServerHost
         {
             o.RejectionStatusCode = 429;
             o.OnRejected = (ctx, ct) => RateLimited(ctx.HttpContext, ctx.Lease, ct);
-            // per client address (behind a configured reverse proxy: the address it forwards); a branch behind one NAT
-            // address signs in through it, so the budget is a branch's morning, and two-step codes have their own
+            // per client address (behind a configured reverse proxy: the address it forwards; IPv6: per /64, see ClientKey);
+            // a branch behind one NAT address signs in through it, so the budget is a branch's morning, and two-step codes
+            // have their own
             var logins = Math.Max(1, options.Server.LoginsPerAddressPerMinute);
             foreach (var policy in new[] { "login", "mfa" })
-                o.AddPolicy(policy, ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+                o.AddPolicy(policy, ctx => RateLimitPartition.GetFixedWindowLimiter(ClientKey(ctx.Connection.RemoteIpAddress),
                     _ => new FixedWindowRateLimiterOptions { PermitLimit = logins, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
             // per person: generous bursts, protects the server from runaway scripts
             o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
                 ctx.Request.Path.StartsWithSegments("/api")
-                    ? RateLimitPartition.GetTokenBucketLimiter(ctx.User.FindFirst("sub")?.Value ?? ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+                    ? RateLimitPartition.GetTokenBucketLimiter(ctx.User.FindFirst("sub")?.Value ?? ClientKey(ctx.Connection.RemoteIpAddress),
                         _ => new TokenBucketRateLimiterOptions { TokenLimit = 200, TokensPerPeriod = 60, ReplenishmentPeriod = TimeSpan.FromSeconds(1), QueueLimit = 20 })
                     : RateLimitPartition.GetNoLimiter("static"));
         });
@@ -244,10 +245,14 @@ public static class ServerHost
     }
 
     /// <summary>X-Forwarded-For/-Proto are taken only from the configured reverse proxies (never from any client, which
-    /// could then pick its own address for the sign-in limit and the IP allow list); null when none is configured.</summary>
+    /// could then pick its own address for the sign-in limit and the IP allow list); null when none is configured.
+    /// The header is read from the right, one hop at a time, while the hop it came from is a configured proxy: the client
+    /// is the first address that is not one. With a load balancer and a reverse proxy both listed ("client, LB" from the
+    /// reverse proxy) that is the client, not the load balancer; entries a client wrote into the header itself are left of
+    /// its own and never reached. No limit on the hops: the configured proxies are what stops the walk.</summary>
     internal static ForwardedHeadersOptions? TrustedProxies(IEnumerable<string> proxies)
     {
-        var o = new ForwardedHeadersOptions { ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto, ForwardLimit = 1 };
+        var o = new ForwardedHeadersOptions { ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto, ForwardLimit = null };
         o.KnownProxies.Clear();
         o.KnownIPNetworks.Clear();
         foreach (var p in proxies.Select(p => p.Trim()).Where(p => p.Length > 0))
@@ -257,6 +262,23 @@ public static class ServerHost
             else throw new InvalidOperationException($"server.trustedProxies: \"{p}\" is not an IP address or CIDR range.");
         }
         return o.KnownProxies.Count + o.KnownIPNetworks.Count == 0 ? null : o;
+    }
+
+    /// <summary>
+    /// What a client's sign-in budget (and an anonymous request's share of the API limit) is kept under: an IPv4 address,
+    /// also when a dual-stack listener reports it IPv4-mapped; for IPv6 the address's /64. One machine owns its /64 and
+    /// picks any number of addresses in it (privacy addresses, or link-local ones on the server's segment): per address it
+    /// would get a fresh budget with each, and password spraying from it would never be limited. The full address is
+    /// still what the IP allow list, sessions and audit see.
+    /// </summary>
+    internal static string ClientKey(System.Net.IPAddress? address)
+    {
+        if (address is null) return "?";
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return address.ToString();
+        var bytes = address.GetAddressBytes(); // the scope id of a link-local address is not part of it
+        Array.Clear(bytes, 8, 8);
+        return new System.Net.IPAddress(bytes) + "/64";
     }
 
     /// <summary>A refusal of the rate limiter as every 429 of the API: problem+json with a Persian title and Retry-After.</summary>

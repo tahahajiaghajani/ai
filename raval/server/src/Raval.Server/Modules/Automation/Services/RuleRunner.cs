@@ -125,6 +125,8 @@ public sealed class RuleRunner(
     {
         var run = await db.One<RunRow>($"select {RunRow.Columns} from auto.runs ru where ru.id = @runId", new { runId }, ct);
         if (run is null || run.Status is not ("queued" or "running")) return JobOutcome.Done();
+        // still waiting in its rule's line (the hourly cap): it runs when RunQueue.Release lets it through
+        if (run.Status == "queued" && run.RunAt is null) return JobOutcome.Done();
         if (run.Status == "running" && run.Actions.Count > 0)
         {
             // its record changes committed before the server stopped: never do them twice
@@ -178,7 +180,10 @@ public sealed class RuleRunner(
     private async Task<Outcome> Execute(RunRow run, CancellationToken ct)
     {
         var rule = await db.One<RuleRow>($"select {RuleRow.Columns} from auto.rules r where r.id = @id", new { id = run.RuleId }, ct);
-        if (rule is null || rule.DeletedAt is not null || !rule.Enabled) return Outcome.Skip(SkipCodes.Disabled, "قاعده غیرفعال یا حذف شده است.");
+        if (rule is null || rule.DeletedAt is not null || !rule.Enabled) return Outcome.Skip(SkipCodes.Disabled, RunQueue.SwitchedOff);
+        // switched off and on again since the run was queued (to stop a loop, say): the rule never reacts to events from
+        // before it was switched on — the outbox does not queue them either — however long the run waited
+        if (run.RuleEnabledAt is { } queuedUnder && rule.EnabledAt > queuedUnder) return Outcome.Skip(SkipCodes.Disabled, RunQueue.SwitchedOnAgain);
         var identity = await identities.Resolve(rule, ct);
         if (!identity.Ok) return Outcome.Skip(identity.SkipCode!, identity.Error!);
         var who = identity.Who!;
@@ -216,6 +221,9 @@ public sealed class RuleRunner(
                 // the event as the identity may know it: not a change of fields hidden from it
                 if (ctx.TriggerOnHiddenField(rule.Def) is { } problem) { skipped = new Outcome(Discarded, null, problem, []); return; }
                 if (ctx.OnlyHiddenChanges(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
+                // the rule as it is now (a run can wait hours behind the hourly cap, and the rule be changed meanwhile): its
+                // new actions are not for an event its trigger no longer reacts to
+                if (!Triggers(rule.Def, run.EventKey, ev, ctx)) { skipped = Outcome.Skip(SkipCodes.Changed, TriggerChanged); return; }
                 if (Matches(ctx, condition) is not { } matched) { skipped = new Outcome("failed", null, BadCondition, []); return; }
                 if (!matched) { skipped = Outcome.Skip(SkipCodes.Condition, "شرط قاعده برقرار نبود."); return; }
                 await Internal(tx, ctx, x, ct);
@@ -344,6 +352,23 @@ public sealed class RuleRunner(
 
     /// <summary>A condition the evaluator cannot read (saved before rules were checked for it): the run fails in Persian.</summary>
     public const string BadCondition = "شرط قاعده درست نیست (مقدار یا مرجعی در آن خوانده نمی‌شود)؛ قاعده کاری انجام نداد. شرط قاعده را اصلاح کنید.";
+
+    public const string TriggerChanged = "محرک قاعده پس از این رویداد تغییر کرده است و قاعده دیگر به این رویداد واکنش نشان نمی‌دهد؛ کاری انجام نشد.";
+
+    /// <summary>
+    /// Whether the trigger reacts to the run's event, as the identity may know it (the changes of fields hidden from it left
+    /// out, as in a dry run): a history event matched again (the outbox matched the trigger it had then), a comment, a
+    /// schedule's occurrence or a button press only for a trigger of that kind.
+    /// </summary>
+    private static bool Triggers(TriggerDef def, string eventKey, EventData ev, RuleContext ctx)
+    {
+        if (eventKey.StartsWith("h:", StringComparison.Ordinal))
+            return ev.HistoryAction is { } action && TriggerMatch.Matches(def, action, ev.WasDraft, ctx.Status, ctx.VisibleChanges);
+        if (eventKey.StartsWith("c:", StringComparison.Ordinal)) return def.Type == TriggerTypes.Commented;
+        if (eventKey.StartsWith("s:", StringComparison.Ordinal)) return def.Type == TriggerTypes.Schedule;
+        if (eventKey.StartsWith("m:", StringComparison.Ordinal)) return def.Type == TriggerTypes.Manual;
+        return true;
+    }
 
     /// <summary>Whether the condition holds (null: it cannot be evaluated).</summary>
     private bool? Matches(RuleContext ctx, JsonNode? condition)

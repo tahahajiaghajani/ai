@@ -52,6 +52,7 @@ export const SKIP_LABELS: Record<string, string> = {
   depth: "زنجیرهٔ طولانی (جلوگیری از چرخه)",
   rate_limit: "سقف اجرا برای این رکورد",
   rule_limit: "سقف اجرای قاعده در ساعت",
+  rule_changed: "محرک قاعده تغییر کرده است",
 };
 
 export const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];

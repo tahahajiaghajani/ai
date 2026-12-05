@@ -94,7 +94,7 @@ public sealed partial class EngineRun
                 var body = SafeRender(c["body"].S(), vars);
                 var link = SafeRender(c["link"].S(), vars) ?? $"/instances/{inst.Row.Id}";
                 var users = await Targets(inst, t, c["to"]);
-                foreach (var u in users) await Notify(u, "process.notification", title, body, link);
+                foreach (var u in users) await Notify(u, "process.notification", title, body, link, inst.Row.Id);
                 return c["resultVariable"].S() is { } rv && JsonVars.IsIdentifier(rv) ? new JsonObject { [rv] = users.Count } : [];
             }
             case "formRecord":

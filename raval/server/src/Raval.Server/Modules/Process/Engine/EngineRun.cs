@@ -45,12 +45,20 @@ public sealed partial class EngineRun
     public UserContext Who { get; }
     public DateTime Now { get; }
     public CancellationToken Ct { get; }
-    /// <summary>People whose kartable changed (live push after commit).</summary>
-    public HashSet<Guid> Affected { get; } = [];
+    /// <summary>People whose kartable changed, each with the cases and tasks that changed for them (live push after commit;
+    /// open task and case pages refresh only for what the push names). One run can span cases with different people — a
+    /// call activity opens the child case in the parent's step — and a person hears only of their own.</summary>
+    public Dictionary<Guid, Raval.Core.Realtime.KartableChange> Affected { get; } = [];
     public List<Guid> CreatedTasks { get; } = [];
-    /// <summary>Tasks created or acted on (the live push names them, so open task pages refresh only for their own task).</summary>
-    public HashSet<Guid> ChangedTasks { get; } = [];
     public IReadOnlyCollection<InstanceState> Instances => _instances.Values;
+
+    /// <summary>Records that <paramref name="user"/>'s kartable changed: the case and (when one) the task of theirs.</summary>
+    public void Affect(Guid user, Guid instanceId, Guid? taskId = null)
+    {
+        if (!Affected.TryGetValue(user, out var change)) Affected[user] = change = new Raval.Core.Realtime.KartableChange();
+        change.Instances.Add(instanceId);
+        if (taskId is { } t) change.Tasks.Add(t);
+    }
 
     internal EngineRun(ProcessEngine engine, NpgsqlTransaction tx, UserContext who, DateTime now, CancellationToken ct)
     {
@@ -360,7 +368,7 @@ public sealed partial class EngineRun
             return;
         }
         if (inst.Row.InitiatorId is { } init)
-            await Notify(init, "process.completed", $"{ProcessText.Case(inst.Row.Number)} به پایان رسید", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
+            await Notify(init, "process.completed", $"{ProcessText.Case(inst.Row.Number)} به پایان رسید", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}", inst.Row.Id);
     }
 
     /// <summary>Ends an instance whose error nobody caught (and the call activities above it).</summary>
@@ -374,7 +382,7 @@ public sealed partial class EngineRun
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
         if (inst.Row.InitiatorId is { } init && inst.Row.ParentInstanceId is null)
-            await Notify(init, "process.failed", $"{ProcessText.Case(inst.Row.Number)} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}");
+            await Notify(init, "process.failed", $"{ProcessText.Case(inst.Row.Number)} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}", inst.Row.Id);
     }
 
     /// <summary>Cancels an instance and everything under it (tasks, timers, called instances).</summary>
@@ -1128,11 +1136,12 @@ public sealed partial class EngineRun
             """, new { id, now = Now, outcome, actor, data = new Jsonb(data) }, Ct));
     }
 
-    public async Task Notify(Guid userId, string kind, string title, string? body, string? link)
+    /// <summary>A notification about a case (and one of its tasks); the person's kartable push names them.</summary>
+    public async Task Notify(Guid userId, string kind, string title, string? body, string? link, Guid instanceId, Guid? taskId = null)
     {
         // Data is never null: the core Notifier cannot store a null data column (Dapper refuses a null Jsonb parameter)
         await _e.Notifier.Add(Tx, new Raval.Core.Realtime.NotificationInput(userId, kind, title, body, link, Data: new { kind, link }), Ct);
-        Affected.Add(userId);
+        Affect(userId, instanceId, taskId);
     }
 
     private static string? Join(params string?[] parts)

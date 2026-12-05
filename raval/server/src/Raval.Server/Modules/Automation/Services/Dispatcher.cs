@@ -7,7 +7,8 @@ using Raval.Modules.Automation.Model;
 
 namespace Raval.Modules.Automation.Services;
 
-public sealed record DispatchResult(int History, int Comments, int Runs, bool More);
+/// <summary>A dispatcher round: outbox rows read, runs queued from them, waiting runs let through (the hourly cap).</summary>
+public sealed record DispatchResult(int History, int Comments, int Runs, bool More, int Released = 0);
 
 /// <summary>
 /// The outbox reader («automation.dispatch»): reads forms.record_history (bigserial) and forms.record_comments after
@@ -24,6 +25,8 @@ public sealed record DispatchResult(int History, int Comments, int Runs, bool Mo
 /// snapshot's xmax is not listed in it, so neither of those can bound the wait.</para>
 /// <para>Comment ids are time-ordered uuids: comments of the last minutes are read again and the ones already
 /// handled are kept in auto.seen_comments.</para>
+/// <para>Every round also lets the runs waiting in their rule's line (the hourly cap) through as far as the trailing
+/// hour has room (<see cref="RunQueue.Release"/>), for every kind of rule.</para>
 /// </summary>
 public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, ILogger<Dispatcher> log)
 {
@@ -107,10 +110,13 @@ public sealed class Dispatcher(Db db, RunQueue runs, SettingsService settings, I
             var counter = new RunQueue.Counter();
             var (history, historyRuns, more) = await History(tx, cursor, rules.Where(r => TriggerTypes.FromHistory(r.Def.Type)).ToList(), s, counter, ct);
             var (comments, commentRuns, moreComments) = await Comments(tx, cursor, rules.Where(r => r.Def.Type == TriggerTypes.Commented).ToList(), s, counter, ct);
+            // runs waiting in their rule's line (the hourly cap) go as the trailing hour has room: only after the outbox
+            // reads, as any write takes this transaction's id (see History)
+            var released = s.Enabled ? await runs.Release(tx, s, ct) : 0;
             await c.ExecuteAsync(tx.Cmd("""
                 update auto.cursor set history_id = @HistoryId, gap_at = @GapAt, gap_xmax = @GapXmax, comments_since = @CommentsSince, updated_at = now() where id = 1
                 """, cursor, ct));
-            return new DispatchResult(history, comments, historyRuns + commentRuns, more || moreComments);
+            return new DispatchResult(history, comments, historyRuns + commentRuns, more || moreComments || released >= RunQueue.ReleaseBatch, released);
         }, ct);
         if (result.Runs > 0) log.LogDebug("automation: {Runs} runs queued from {History} history rows and {Comments} comments", result.Runs, result.History, result.Comments);
         return result;
