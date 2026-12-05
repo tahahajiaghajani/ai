@@ -37,6 +37,7 @@ public sealed class IdentityModule : IModule
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
 
         services.AddSingleton<ILdapGateway, LdapGateway>();
+        services.AddSingleton<LdapConnector>();
         services.AddSingleton<DirectoryService>();
         services.AddSingleton<IDirectoryAuthenticator>(sp => sp.GetRequiredService<DirectoryService>());
         services.AddScoped<Core.Security.ISettingsSaveGuard, DirectorySettingsGuard>();

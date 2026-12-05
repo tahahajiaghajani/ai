@@ -130,6 +130,7 @@ public sealed class DirectorySettingsGuard(SettingsService settings, AccessServi
         static string N(string? s) => s?.Trim() ?? "";
         static bool Same(string? x, string? y) => string.Equals(N(x), N(y), StringComparison.OrdinalIgnoreCase);
         return a.Enabled != b.Enabled || !Same(a.Host, b.Host) || a.Port != b.Port || !Same(a.Security, b.Security)
+            || !a.Servers().SequenceEqual(b.Servers()) || a.AllowInsecureConnection != b.AllowInsecureConnection
             || a.ValidateCertificate != b.ValidateCertificate || !Same(a.BindDn, b.BindDn)
             || (b.BindPassword != SettingsService.Mask && N(a.BindPassword) != N(b.BindPassword))
             || !Same(a.BaseDn, b.BaseDn) || !Same(a.UserBaseDn, b.UserBaseDn) || !Same(a.GroupBaseDn, b.GroupBaseDn)

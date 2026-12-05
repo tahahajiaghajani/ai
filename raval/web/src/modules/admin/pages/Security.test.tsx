@@ -100,6 +100,70 @@ async function pick(select: Element, label: string) {
   await click(option()!);
 }
 
+function directory() {
+  return {
+    enabled: true, host: "dc1.bank.local", port: 389, security: "none", validateCertificate: true, allowInsecureConnection: false,
+    fallbackHosts: ["dc2.bank.local"], bindDn: "CN=svc-raval,OU=Service,DC=bank,DC=local", bindPassword: "••••••••", baseDn: "DC=bank,DC=local",
+    userFilter: "(&(objectCategory=person)(objectClass=user))", groupFilter: "(objectClass=group)", attributes: { username: "sAMAccountName" },
+    importGroups: false, groupMappings: [], mapDepartments: true, unitMappings: [], defaultUnitId: null, createUsersOnLogin: true,
+    syncEnabled: false, syncIntervalMinutes: 360, disableMissingUsers: true, ssoEnabled: false, timeoutSeconds: 15,
+  };
+}
+
+describe("the directory connection", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  it("is saved unprotected only when acknowledged, keeps the fallback controllers and moves the port with the protocol", async () => {
+    let saved: any = null;
+    fakeApi({
+      "GET /meta": () => meta,
+      "GET /auth/me": () => me,
+      "GET /admin/settings/directory": () => directory(),
+      "PUT /admin/settings/directory": (body) => (saved = body),
+      "GET /admin/directory/status": () => ({
+        enabled: true, insecure: true, insecureAcknowledged: false, servers: ["dc1.bank.local:389", "dc2.bank.local:389"],
+        failing: [{ server: "dc2.bank.local:389", at: "2026-12-05T08:00:00Z", reason: "connection timed out" }],
+        users: 4, activeUsers: 3, groups: 0, lastRun: null,
+      }),
+      "GET /admin/directory/runs": () => [],
+      "GET /admin/groups": () => ({ items: [], total: 0 }),
+    });
+    const page = await renderRoutes([{ path: "/admin/security", element: <AuthProvider><SecurityPage /></AuthProvider> }], "/admin/security?tab=directory");
+    await waitFor(() => page.div.querySelector<HTMLInputElement>("input#host")?.value === "dc1.bank.local", "the stored connection");
+    // the page says the stored connection is not protected, and which controller rests
+    expect(page.div.textContent).toContain("اتصال به سرور دامنه امن نیست");
+    expect(page.div.textContent).toContain("dc2.bank.local:389");
+    expect(page.div.textContent).toContain("connection timed out");
+
+    // plain LDAP stored before the rule: not saved again until someone acknowledges it
+    expect(page.div.querySelector("input#allowInsecureConnection")).not.toBeNull();
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => page.div.textContent!.includes("اتصال ناامن فقط با این تأیید ذخیره می‌شود."), "the acknowledgement asked for");
+    expect(saved).toBeNull();
+
+    // LDAPS: the port follows, the acknowledgement goes, the fallback controllers stay
+    await pick(page.div.querySelector("#security")!.closest(".ant-select")!, "LDAPS (636)");
+    await waitFor(() => !page.div.querySelector("input#allowInsecureConnection"), "no acknowledgement for a protected connection");
+    expect(page.div.querySelector<HTMLInputElement>("input#port")!.value).toBe("636");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => saved !== null, "the save");
+    expect(saved).toMatchObject({ security: "ldaps", port: 636, validateCertificate: true, allowInsecureConnection: false, fallbackHosts: ["dc2.bank.local"] });
+
+    // a test lab's certificate that is not checked: saved with the acknowledgement
+    saved = null;
+    await click(page.div.querySelector<HTMLInputElement>("input#validateCertificate")!);
+    await waitFor(() => !!page.div.querySelector("input#allowInsecureConnection"), "the acknowledgement");
+    await click(page.div.querySelector<HTMLInputElement>("input#allowInsecureConnection")!);
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => saved !== null, "the second save");
+    expect(saved).toMatchObject({ security: "ldaps", validateCertificate: false, allowInsecureConnection: true });
+    await page.unmount();
+  });
+});
+
 const secretShown = (value: string) => [...document.querySelectorAll<HTMLInputElement>(".ant-modal input")].some((i) => i.value === value);
 
 describe("API tokens", () => {

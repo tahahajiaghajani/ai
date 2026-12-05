@@ -262,10 +262,16 @@ public sealed class FakeLdap : ILdapGateway
         Entries[dn] = new LdapEntry(dn, attrs);
     }
 
-    public ILdapSession Bind(DirectorySettings settings, string user, string password)
+    /// <summary>Domain controllers (host names) that cannot be reached; <see cref="Down"/>: none can.</summary>
+    public ConcurrentDictionary<string, bool> DownHosts { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Every bind as "host:port", in order (failover tests).</summary>
+    public ConcurrentQueue<string> Attempts { get; } = new();
+
+    public ILdapSession Bind(DirectorySettings settings, LdapServer server, string user, string password)
     {
         Interlocked.Increment(ref Binds);
-        if (Down) throw new LdapUnavailableException("سرور دامنه در دسترس نیست (آزمایشی).");
+        Attempts.Enqueue(server.ToString());
+        if (Down || DownHosts.ContainsKey(server.Host)) throw new LdapUnavailableException($"سرور دامنه {server.Host} در دسترس نیست (آزمایشی).");
         if (string.IsNullOrEmpty(user)) return new Session(this);
         if (string.IsNullOrEmpty(password)) throw new LdapBindException("گذرواژه خالی است.");
         if (string.Equals(user, ServiceDn, StringComparison.OrdinalIgnoreCase))

@@ -19,7 +19,7 @@ namespace Raval.Modules.Identity.Directory;
 /// group and department mapping, Windows single sign-on name resolution and the scheduled full sync (users,
 /// disabled accounts, managers, groups, memberships). Works entirely inside the bank network.
 /// </summary>
-public sealed class DirectoryService(Db db, SettingsService settings, ILdapGateway gateway, AccessService access, AuditService audit, SessionStore sessions,
+public sealed class DirectoryService(Db db, SettingsService settings, LdapConnector ldap, AccessService access, AuditService audit, SessionStore sessions,
     ILogger<DirectoryService> log)
     : IDirectoryAuthenticator
 {
@@ -48,7 +48,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
 
     private ILdapSession BindService(DirectorySettings s)
     {
-        try { return gateway.Bind(s, s.BindDn ?? "", s.BindPassword ?? ""); }
+        try { return ldap.Bind(s, s.BindDn ?? "", s.BindPassword ?? ""); }
         catch (LdapBindException e) { throw new LdapUnavailableException($"حساب سرویس دامنه پذیرفته نشد: {e.Message}", e); }
     }
 
@@ -84,11 +84,11 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                     entry = search.Search(s.UserBase, UserFilter(s, username), UserAttributes(s), 2).FirstOrDefault();
                     if (entry is null) return null;
                     // the real check: bind as the person
-                    using (gateway.Bind(s, entry.Dn, password)) { }
+                    using (ldap.Bind(s, entry.Dn, password)) { }
                 }
                 else
                 {
-                    search = gateway.Bind(s, BindName(s, username), password);
+                    search = ldap.Bind(s, BindName(s, username), password);
                     entry = search.Search(s.UserBase, UserFilter(s, username), UserAttributes(s), 2).FirstOrDefault();
                     if (entry is null) return null;
                 }
@@ -628,6 +628,12 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
     }
 
     // ------------------------------------------------------------------------------------------ diagnostics
+    /// <summary>
+    /// Tries the settings of the form (saved or not): which domain controller answers the service account, and samples of
+    /// users, groups and one person. A connection that is not protected (<see cref="DirectorySettings.IsInsecure"/>) is
+    /// not even tried until it is acknowledged as a test lab's: the test sends the service account's password as a
+    /// sign-in would.
+    /// </summary>
     public async Task<object> Test(DirectorySettings s, string? username, CancellationToken ct)
     {
         var warnings = new List<string>();
@@ -636,16 +642,28 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
         if (string.IsNullOrWhiteSpace(s.BaseDn) && string.IsNullOrWhiteSpace(s.UserBaseDn)) warnings.Add("مسیر پایهٔ جستجو (Base DN) تنظیم نشده است.");
         static TestStep Step(string name, bool ok, long ms, string? message) => new(name, ok, ms, message);
         var steps = new List<TestStep>();
+        const string connect = "اتصال و احراز هویت حساب سرویس";
+        if (s.IsInsecure() && !s.AllowInsecureConnection)
+        {
+            steps.Add(Step(connect, false, 0, "اتصال ناامن آزموده نشد: LDAPS یا StartTLS با بررسی گواهی را برگزینید، یا برای محیط آزمایشی ناامن بودن اتصال را صریحاً بپذیرید."));
+            return new { ok = false, steps, warnings, users = Array.Empty<object>(), groups = Array.Empty<object>() };
+        }
         var sw = Stopwatch.StartNew();
         ILdapSession? session = null;
         try
         {
-            session = string.IsNullOrWhiteSpace(s.BindDn) ? gateway.Bind(s, "", "") : BindService(s);
-            steps.Add(Step("اتصال و احراز هویت حساب سرویس", true, sw.ElapsedMilliseconds, string.IsNullOrWhiteSpace(s.BindDn) ? "اتصال ناشناس" : s.BindDn));
+            LdapServer answered;
+            if (string.IsNullOrWhiteSpace(s.BindDn)) session = ldap.Bind(s, "", "", out answered);
+            else
+                try { session = ldap.Bind(s, s.BindDn, s.BindPassword ?? "", out answered); }
+                catch (LdapBindException e) { throw new LdapUnavailableException($"حساب سرویس دامنه پذیرفته نشد: {e.Message}", e); }
+            steps.Add(Step(connect, true, sw.ElapsedMilliseconds, $"{answered} — {(string.IsNullOrWhiteSpace(s.BindDn) ? "اتصال ناشناس" : s.BindDn)}"));
+            foreach (var (server, _, reason) in ldap.Failing(s))
+                warnings.Add($"سرور {server} در دقیقهٔ گذشته پاسخ نداد ({reason})؛ تا دوباره پاسخ دهد، پس از سرورهای دیگر پرسیده می‌شود.");
         }
         catch (Exception e) when (e is LdapBindException or LdapUnavailableException)
         {
-            steps.Add(Step("اتصال و احراز هویت حساب سرویس", false, sw.ElapsedMilliseconds, e.Message));
+            steps.Add(Step(connect, false, sw.ElapsedMilliseconds, e.Message));
             return new { ok = false, steps, warnings, users = Array.Empty<object>(), groups = Array.Empty<object>() };
         }
         using (session)
@@ -713,7 +731,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
     public static void Map(IEndpointRouteBuilder api)
     {
         var g = api.Group("/admin/directory", "identity");
-        g.MapGet("/status", async (UserContext who, AccessService access, Db db, SettingsService settings, CancellationToken ct) =>
+        g.MapGet("/status", async (UserContext who, AccessService access, Db db, SettingsService settings, LdapConnector ldap, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageSecurity, ct);
             var s = await settings.Get<DirectorySettings>(ct);
@@ -722,6 +740,11 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                 enabled = s.Enabled && !string.IsNullOrWhiteSpace(s.Host),
                 s.SyncEnabled,
                 s.SsoEnabled,
+                // not protected (plain LDAP or no certificate check): acknowledged as a test lab's, or stored before the rule
+                insecure = s.IsInsecure(),
+                insecureAcknowledged = s.IsInsecure() && s.AllowInsecureConnection,
+                servers = s.Servers().Select(x => x.ToString()),
+                failing = ldap.Failing(s).Select(f => new { server = f.Server.ToString(), at = f.At, reason = f.Reason }),
                 users = await db.Scalar<long>("select count(*) from iam.users where source = 'ldap' and deleted_at is null", ct: ct),
                 activeUsers = await db.Scalar<long>("select count(*) from iam.users where source = 'ldap' and deleted_at is null and status = 'active'", ct: ct),
                 groups = await db.Scalar<long>("select count(*) from iam.groups where kind = 'ldap' and deleted_at is null", ct: ct),

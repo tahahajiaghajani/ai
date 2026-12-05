@@ -225,7 +225,7 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   securable), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
   and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts).
-- **Directory (LDAP/Active Directory):** settings section (server, port, LDAPS/StartTLS, bind DN/password secret,
+- **Directory (LDAP/Active Directory):** settings section (server and fallback domain controllers asked in order by `LdapConnector`, port, LDAPS by default or StartTLS with the certificate checked — plain LDAP or an unchecked certificate only with the acknowledged test-lab opt-out `allowInsecureConnection`, bind DN/password secret,
   base DN, user/group filters, attribute map, default unit), test connection, `IDirectoryAuthenticator`
   implementation (bind as the user, create/refresh the user row, map groups), scheduled sync (users, groups,
   memberships, manager, department → org unit mapping), Windows SSO resolution (`DOMAIN\user`).

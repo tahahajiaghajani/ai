@@ -203,10 +203,20 @@ function Directory() {
   };
   return (
     <>
+      {s?.insecure && (
+        <Alert type={s.insecureAcknowledged ? "warning" : "error"} showIcon style={{ marginBottom: 12 }} title={s.insecureAcknowledged
+          ? "اتصال به سرور دامنه امن نیست (برای محیط آزمایشی پذیرفته شده است)."
+          : "اتصال به سرور دامنه امن نیست؛ تا LDAPS یا StartTLS با بررسی گواهی برگزیده یا ناامن بودن آن صریحاً پذیرفته نشود، این بخش ذخیره نمی‌شود."} />
+      )}
+      {(s?.failing as any[] | undefined)?.map((f) => (
+        <Alert key={f.server} type="warning" showIcon style={{ marginBottom: 12 }}
+          title={<>سرور <span className="ltr">{f.server}</span> پاسخ نداد؛ تا دوباره پاسخ دهد، پس از سرورهای دیگر پرسیده می‌شود.</>} description={f.reason} />
+      ))}
       {s && (
         <Card size="small" style={{ marginBottom: 16 }}>
           <Space wrap size="large">
             <span>وضعیت: {s.enabled ? <Tag color="green">فعال</Tag> : <Tag>خاموش</Tag>}</span>
+            {(s.servers as string[] | undefined)?.length ? <span>سرورها: {(s.servers as string[]).map((x) => <Tag key={x} className="ltr">{x}</Tag>)}</span> : null}
             <span>کاربران دامنه: {faNum(s.activeUsers)} فعال از {faNum(s.users)}</span>
             <span>گروه‌های دامنه: {faNum(s.groups)}</span>
             <span>آخرین همگام‌سازی: {s.lastRun ? <><Tag color={s.lastRun.status === "ok" ? "green" : s.lastRun.status === "failed" ? "red" : "blue"}>{s.lastRun.status}</Tag><When value={s.lastRun.startedAt} /></> : "—"}</span>
@@ -216,7 +226,10 @@ function Directory() {
       )}
       <Row gutter={16}>
         <Col xs={24} xl={15}>
-          <SettingsForm section="directory" title="اتصال و نگاشت" form={form} onSaved={() => refresh("directory-status")}>
+          <SettingsForm section="directory" title="اتصال و نگاشت" form={form} onSaved={() => refresh("directory-status")}
+            // the acknowledgement goes with an unprotected connection: a protected one saves it off, so going back to plain
+            // LDAP later asks again
+            transformOut={(v) => ({ ...v, allowInsecureConnection: insecureDirectory(v) && v.allowInsecureConnection === true })}>
             <DirectoryFields groups={groups.data?.items ?? []} />
           </SettingsForm>
         </Col>
@@ -268,7 +281,23 @@ function Directory() {
   );
 }
 
+/** The usual port of each connection security: the port follows the choice while it is one of these. */
+const directoryPorts: Record<string, number> = { ldaps: 636, starttls: 389, none: 389 };
+
+/** Plain LDAP, or TLS without checking the server's certificate: saved only when acknowledged (as the server requires). */
+function insecureDirectory(v: { security?: string; validateCertificate?: boolean }) {
+  return v.security === "none" || v.validateCertificate === false;
+}
+
 function DirectoryFields({ groups }: { groups: any[] }) {
+  const form = Form.useFormInstance();
+  const security = Form.useWatch("security", form);
+  const validateCertificate = Form.useWatch("validateCertificate", form);
+  const insecure = insecureDirectory({ security, validateCertificate });
+  const securityChanged = (next: string) => {
+    const port = form.getFieldValue("port");
+    if (port == null || Object.values(directoryPorts).includes(port)) form.setFieldValue("port", directoryPorts[next]);
+  };
   return (
     <>
       <Form.Item name="enabled" valuePropName="checked"><Checkbox>ورود با حساب‌های Active Directory / LDAP</Checkbox></Form.Item>
@@ -277,11 +306,29 @@ function DirectoryFields({ groups }: { groups: any[] }) {
         <Col xs={12} md={5}><Form.Item name="port" label="درگاه"><InputNumber min={1} max={65535} className="ltr" /></Form.Item></Col>
         <Col xs={12} md={7}>
           <Form.Item name="security" label="رمزنگاری">
-            <Select options={[{ value: "ldaps", label: "LDAPS (636)" }, { value: "starttls", label: "StartTLS" }, { value: "none", label: "بدون رمزنگاری" }]} />
+            <Select onChange={securityChanged} options={[
+              { value: "ldaps", label: "LDAPS (636)" }, { value: "starttls", label: "StartTLS (389)" }, { value: "none", label: "بدون رمزنگاری (ناامن)" },
+            ]} />
           </Form.Item>
         </Col>
       </Row>
-      <Form.Item name="validateCertificate" valuePropName="checked"><Checkbox>بررسی گواهی سرور</Checkbox></Form.Item>
+      <Form.Item name="fallbackHosts" label="سرورهای جایگزین"
+        extra="اگر سرور بالا پاسخ ندهد، به ترتیب از این سرورها پرسیده می‌شود؛ درگاه هر سرور را می‌توان پس از «:» نوشت.">
+        <Select mode="tags" className="ltr" tokenSeparators={[",", "،", " ", "\n"]} notFoundContent={null} placeholder="dc2.bank.local" />
+      </Form.Item>
+      <Form.Item name="validateCertificate" valuePropName="checked"><Checkbox disabled={security === "none"}>بررسی گواهی سرور</Checkbox></Form.Item>
+      {insecure && (
+        <>
+          <Alert type="error" showIcon style={{ marginBottom: 12 }} title={security === "none"
+            ? "بدون رمزنگاری، گذرواژهٔ هر کسی که وارد می‌شود و گذرواژهٔ حساب سرویس خوانا از شبکه می‌گذرد."
+            : "بدون بررسی گواهی، هر کسی در مسیر شبکه می‌تواند خود را سرور دامنه جا بزند و گذرواژه‌ها را بگیرد."} />
+          <Form.Item name="allowInsecureConnection" valuePropName="checked" rules={[{
+            validator: (_, v) => (v ? Promise.resolve() : Promise.reject(new Error("اتصال ناامن فقط با این تأیید ذخیره می‌شود."))),
+          }]}>
+            <Checkbox>می‌دانم این اتصال امن نیست و فقط در محیط آزمایشی به کار می‌رود</Checkbox>
+          </Form.Item>
+        </>
+      )}
       <Row gutter={12}>
         <Col xs={24} md={14}><Form.Item name="bindDn" label="حساب سرویس (DN، UPN یا DOMAIN\user)"><Input className="ltr" placeholder="CN=svc-raval,OU=Service,DC=bank,DC=local" /></Form.Item></Col>
         <Col xs={24} md={10}><Form.Item name="bindPassword" label="گذرواژهٔ حساب سرویس"><SecretInput /></Form.Item></Col>
