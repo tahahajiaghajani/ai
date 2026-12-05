@@ -13,7 +13,8 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
 - `acl_id` = the securable whose assignments apply (itself when `inherits = false`). `Securables.BreakInheritance`
   (copy or not) / `RestoreInheritance` re-point the inheriting subtree in one statement.
 - `iam.role_assignments`: principal (`user | group | org_unit | role | everyone`), permission level, `effect`
-  allow/deny, `include_descendants` (org units: subtree; roles: holders in units under `scope_unit_id`),
+  allow/deny, `scope_unit_id` (roles only: the role's holders in that unit), `include_descendants` (org units:
+  subtree; roles with a scope unit: also holders in units under it; ignored otherwise),
   `condition` (ABAC over `user.*`/`env.*`, e.g. office hours or `user.attributes.grade >= 5`), `row_filter`
   (condition over item fields, e.g. `{"field":"branch","op":"eq","ref":"user.attributes.branch"}`),
   `valid_from/valid_to`, `granted_by`, `reason`.
@@ -24,6 +25,13 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
 ## Decisions
 - Principals of a person: user id, groups (direct, nested via `group_groups`, dynamic rules), org unit + its
   ancestors, business roles per unit (`iam.user_roles`). Cached 60 s, `InvalidatePrincipals` on membership changes.
+- **Business roles in a unit** («رئیس شعبه» of the Fars region and its branches): a role grant with a scope unit
+  matches holdings in that unit (with `include_descendants` also in units under it); a grant without one matches every
+  holding. A holding without a unit (`user_roles.org_unit_id` null) is the role with no unit: it matches only grants
+  without a scope unit, never one scoped to a unit (`AccessService.HoldingInScope`; `PrincipalDirectory.UsersOf`, which
+  reviews, reports and «who holds» read, agrees). «Check permissions» says «این سمت را در واحد این دسترسی ندارد» when
+  the person holds the role elsewhere. Process task routing is a separate rule: there a holding without a unit is a
+  candidate for the role in every unit (`ProcessEngine.RoleMatch`, `ActorScope.GlobalRoles`).
 - Effective = OR(allow levels of matching assignments on the ACL) AND NOT OR(deny levels). Global bits count only on
   the root. System administrators get everything unless `SecuritySettings.SeparationOfDuties` — then only
   management bits (`Perms.AdminManagement`), never business data.

@@ -86,7 +86,7 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
                     dataSource={d.assignments}
                     pagination={false}
                     columns={[
-                      { title: "گیرنده", render: (_, a: any) => <Space><Tag>{PRINCIPAL_LABEL[a.principal.type]}</Tag>{a.principal.name}{a.includeDescendants && <Tag color="green">با زیرمجموعه</Tag>}</Space> },
+                      { title: "گیرنده", render: (_, a: any) => <PrincipalCell a={a} /> },
                       { title: "سطح", render: (_, a: any) => <Space>{a.effect === "deny" ? <Tag color="red">منع</Tag> : null}{a.levelName}</Space> },
                       { title: "شرط / محدوده", render: (_, a: any) => <>{a.condition && <Tag color="gold">شرط</Tag>}{a.rowFilter && <Tag color="cyan">فیلتر ردیف</Tag>}{a.validTo && <Tag>تا {formatJalali(a.validTo)}</Tag>}</> },
                       { title: "دهنده", render: (_, a: any) => <span className="muted">{a.grantedByName ?? "سامانه"} · {formatJalali(a.grantedAt)}</span> },
@@ -115,20 +115,46 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
   );
 }
 
+/** Who an assignment is for: a business role with its unit scope («در منطقهٔ فارس»), a unit or role with its sub-units. */
+export function PrincipalCell({ a }: { a: any }) {
+  return (
+    <Space wrap size={4}>
+      <Tag>{PRINCIPAL_LABEL[a.principal.type]}</Tag>
+      {a.principal.name}
+      {a.scopeUnitId && <Tag color="orange">در {a.scopeUnitName ?? "واحدی که حذف شده"}</Tag>}
+      {a.includeDescendants && <Tag color="green">با زیرمجموعه</Tag>}
+    </Space>
+  );
+}
+
+/**
+ * What the add form sends for its principal: a business role may be scoped to a unit (only its holders there, and with
+ * «and sub-units» those in units under it); «and sub-units» means the subtree of a unit or of a role's scope unit only.
+ */
+export function principalOf(v: { principal?: Principal | null; scope?: Principal | null; includeDescendants?: boolean }) {
+  const type = v.principal?.type ?? "everyone";
+  const scopeUnitId = type === "role" ? v.scope?.id ?? null : null;
+  return {
+    principalType: type,
+    principalId: v.principal?.id ?? null,
+    scopeUnitId,
+    includeDescendants: (type === "org_unit" || scopeUnitId !== null) && !!v.includeDescendants,
+  };
+}
+
 function AddAssignment({ open, onClose, securableId, levels, rowFields, onDone }: {
   open: boolean; onClose: () => void; securableId: string; levels: Level[]; rowFields?: FieldDef[]; onDone: () => void;
 }) {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
   const principal: Principal | undefined = Form.useWatch("principal", form);
+  const scope: Principal | undefined = Form.useWatch("scope", form);
   const submit = async (v: any) => {
     setSaving(true);
     const saved = await change(() => api.post(`/securables/${securableId}/permissions`, {
-      principalType: v.principal?.type ?? "everyone",
-      principalId: v.principal?.id ?? null,
+      ...principalOf(v),
       permissionLevelId: v.level,
       effect: v.effect ?? "allow",
-      includeDescendants: !!v.includeDescendants,
       validTo: v.validTo ?? null,
       reason: v.reason,
       rowFilter: v.rowFilter ?? null,
@@ -147,7 +173,12 @@ function AddAssignment({ open, onClose, securableId, levels, rowFields, onDone }
         <Form.Item name="principal" label="گیرنده" rules={[{ required: true }]}>
           <PrincipalPicker types={["user", "group", "org_unit", "role", "everyone"]} />
         </Form.Item>
-        {principal?.type === "org_unit" && (
+        {principal?.type === "role" && (
+          <Form.Item name="scope" label="فقط دارندگان سمت در واحد">
+            <PrincipalPicker types={["org_unit"]} placeholder="همهٔ دارندگان سمت (هر واحد)" />
+          </Form.Item>
+        )}
+        {(principal?.type === "org_unit" || (principal?.type === "role" && !!scope)) && (
           <Form.Item name="includeDescendants" valuePropName="checked">
             <Checkbox>زیرمجموعه‌های واحد هم شامل شوند</Checkbox>
           </Form.Item>

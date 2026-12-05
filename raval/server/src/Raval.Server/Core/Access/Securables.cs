@@ -160,6 +160,16 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
             throw ApiException.BadRequest("سطح‌های سامانه‌ای فقط روی ریشهٔ سامانه داده می‌شوند.");
         if (input.Effect is not ("allow" or "deny")) throw ApiException.BadRequest("نوع دسترسی باید «اجازه» یا «منع» باشد.");
         if (input.PrincipalType != "everyone" && input.PrincipalId is null) throw ApiException.BadRequest("گیرندهٔ دسترسی مشخص نیست.");
+        // a unit scope narrows a business role to its holders in that unit (and, with «and sub-units», under it);
+        // «and sub-units» means the subtree of the org unit for an org unit, of the scope unit for a role, nothing else
+        if (input.ScopeUnitId is { } scope)
+        {
+            if (input.PrincipalType != "role") throw ApiException.BadRequest("محدودهٔ واحد فقط برای سمت معنا دارد.");
+            if (!await db.Scalar<bool>("select exists(select 1 from iam.org_units where id = @scope and deleted_at is null)", new { scope }, ct))
+                throw ApiException.BadRequest("واحد سازمانی محدوده پیدا نشد.");
+        }
+        if (input.IncludeDescendants && !(input.PrincipalType == "org_unit" || (input.PrincipalType == "role" && input.ScopeUnitId is not null)))
+            input = input with { IncludeDescendants = false };
         foreach (var cond in new[] { input.Condition, input.RowFilter })
             if (Condition.Validate(cond) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
 
@@ -184,7 +194,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
                 vf = input.ValidFrom, vt = input.ValidTo, by = who.User!.Id, reason = input.Reason,
             }, ct));
             await audit.Write(who, "permissions.granted", s.Type, securableId.ToString(),
-                new { assignment = id, input.PrincipalType, input.PrincipalId, level = level.Code, input.Effect, input.ValidTo, input.Reason, title = s.Title }, s.WorkspaceId, tx, ct);
+                new { assignment = id, input.PrincipalType, input.PrincipalId, input.ScopeUnitId, input.IncludeDescendants, level = level.Code, input.Effect, input.ValidTo, input.Reason, title = s.Title }, s.WorkspaceId, tx, ct);
         }, ct);
         access.InvalidateSecurables();
         return id;

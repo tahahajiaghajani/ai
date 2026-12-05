@@ -232,6 +232,79 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task ARoleGrantScopedToAUnitReachesOnlyTheHoldersThere()
+    {
+        var securables = app.Services.GetRequiredService<Securables>();
+        var access = app.Services.GetRequiredService<AccessService>();
+        var directory = app.Services.GetRequiredService<Raval.Modules.Identity.PrincipalDirectory>();
+        var sysId = await app.CreateUser("rus_sys", admin: true);
+        var sys = UserContext.For(new SessionUser(sysId, "rus_sys", "sys", null, true, true, false, "t"));
+        Guid fars = Guid.CreateVersion7(), shiraz = Guid.CreateVersion7(), tehran = Guid.CreateVersion7(), role = Guid.CreateVersion7();
+        await app.Database.Db.Exec("""
+            insert into iam.org_units (id, parent_id, name, kind, path) values (@fars, '00000000-0000-0000-0003-000000000001', 'منطقهٔ فارس', 'region', array['00000000-0000-0000-0003-000000000001'::uuid, @fars]);
+            insert into iam.org_units (id, parent_id, name, kind, path) values (@shiraz, @fars, 'شعبهٔ شیراز', 'branch', array['00000000-0000-0000-0003-000000000001'::uuid, @fars, @shiraz]);
+            insert into iam.org_units (id, parent_id, name, kind, path) values (@tehran, '00000000-0000-0000-0003-000000000001', 'منطقهٔ تهران', 'region', array['00000000-0000-0000-0003-000000000001'::uuid, @tehran]);
+            insert into iam.roles (id, code, name) values (@role, 'rus_branch_head', 'رئیس شعبه');
+            """, new { fars, shiraz, tehran, role });
+        // the same role held in a branch of Fars, in the Fars region itself, in another region and with no unit
+        var inBranch = await app.CreateUser("rus_branch");
+        var inRegion = await app.CreateUser("rus_region");
+        var elsewhere = await app.CreateUser("rus_tehran");
+        var noUnit = await app.CreateUser("rus_nounit");
+        foreach (var (user, unit) in new (Guid, Guid?)[] { (inBranch, shiraz), (inRegion, fars), (elsewhere, tehran), (noUnit, null) })
+            await app.Database.Db.Exec("insert into iam.user_roles (id, user_id, role_id, org_unit_id) values (gen_random_uuid(), @user, @role, @unit)", new { user, role, unit });
+        access.InvalidatePrincipals();
+        Guid tree = default, regionOnly = default, everywhere = default;
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            tree = await securables.Create(tx, "workspace", null, "rus-tree", sysId, null);
+            regionOnly = await securables.Create(tx, "workspace", null, "rus-region", sysId, null);
+            everywhere = await securables.Create(tx, "workspace", null, "rus-all", sysId, null);
+        });
+        access.InvalidateSecurables();
+        await securables.AddAssignment(sys, tree, new AssignmentInput("role", role, BuiltinLevels.ReadLevel.Id, ScopeUnitId: fars, IncludeDescendants: true));
+        await securables.AddAssignment(sys, regionOnly, new AssignmentInput("role", role, BuiltinLevels.ReadLevel.Id, ScopeUnitId: fars));
+        await securables.AddAssignment(sys, everywhere, new AssignmentInput("role", role, BuiltinLevels.ReadLevel.Id));
+
+        UserContext Ctx(Guid id) => UserContext.For(new SessionUser(id, id.ToString(), "u", null, false, true, false, "t"));
+        async Task<Guid[]> Readers(Guid ws)
+        {
+            var r = new List<Guid>();
+            foreach (var u in new[] { inBranch, inRegion, elsewhere, noUnit })
+                if (await access.Has(Ctx(u), ws, Perm.ViewItems)) r.Add(u);
+            return [.. r.Order()];
+        }
+        // «رئیس شعبه» of Fars and its branches: the holders in Fars and under it, never a holding without a unit
+        Assert.Equal(new[] { inBranch, inRegion }.Order(), await Readers(tree));
+        Assert.Equal(new[] { inRegion }, await Readers(regionOnly));
+        // a grant without a unit reaches every holder, the one without a unit included
+        Assert.Equal(new[] { inBranch, inRegion, elsewhere, noUnit }.Order(), await Readers(everywhere));
+
+        // the other direction (who is behind the grant: reviews, reports, «who holds») agrees
+        Assert.Equal(new[] { inBranch, inRegion }.Order(), (await directory.UsersOf("role", role, fars, true)).Order());
+        Assert.Equal(new[] { inRegion }, (await directory.UsersOf("role", role, fars, false)).Order());
+        Assert.Equal(new[] { inBranch, inRegion, elsewhere, noUnit }.Order(), (await directory.UsersOf("role", role, null, false)).Order());
+
+        // «check permissions» says why the holding without a unit does not count
+        var why = (await access.Explain(noUnit, tree)).Assignments.Single(a => a.Assignment.PrincipalType == "role");
+        Assert.False(why.Matched);
+        Assert.Equal("این سمت را در واحد این دسترسی ندارد", why.Why);
+        Assert.Equal("شامل این شخص نیست", (await access.Explain(sysId, tree)).Assignments.Single(a => a.Assignment.PrincipalType == "role").Why);
+
+        // the scope is recorded with the grant, and only a role takes one (in a unit that exists)
+        Assert.Equal(fars.ToString(), await app.Database.Db.Scalar<string>(
+            "select details->>'scopeUnitId' from core.audit_log where action = 'permissions.granted' and object_id = @tree and (details->>'includeDescendants')::boolean",
+            new { tree = tree.ToString() }));
+        var e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(sys, everywhere, new AssignmentInput("user", inBranch, BuiltinLevels.ReadLevel.Id, ScopeUnitId: fars)));
+        Assert.Equal(400, e.Status);
+        e = await Assert.ThrowsAsync<ApiException>(() => securables.AddAssignment(sys, everywhere, new AssignmentInput("role", role, BuiltinLevels.ReadLevel.Id, ScopeUnitId: Guid.CreateVersion7())));
+        Assert.Equal(400, e.Status);
+        // «and sub-units» without a scope unit means nothing for a role: it is not kept
+        var plain = await securables.AddAssignment(sys, everywhere, new AssignmentInput("role", role, BuiltinLevels.ContributeLevel.Id, IncludeDescendants: true));
+        Assert.False(await app.Database.Db.Scalar<bool>("select include_descendants from iam.role_assignments where id = @plain", new { plain }));
+    }
+
+    [DbFact]
     public async Task DynamicGroupInsideAGroupGrantsThroughTheParent()
     {
         var securables = app.Services.GetRequiredService<Securables>();

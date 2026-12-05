@@ -281,7 +281,7 @@ function MembershipTab({ u }: { u: any }) {
       <Typography.Title level={5}>سمت‌ها</Typography.Title>
       <Table size="small" rowKey="id" pagination={false} dataSource={u.roles} locale={{ emptyText: "سمتی ندارد" }} columns={[
         { title: "سمت", dataIndex: "roleName" },
-        { title: "واحد", dataIndex: "orgUnitName", render: (v) => v ?? "همهٔ واحدها" },
+        { title: "واحد", dataIndex: "orgUnitName", render: (v) => v ?? "بدون واحد" },
         { title: "اعتبار تا", dataIndex: "validTo", render: (v) => (v ? <When value={v} time={false} /> : "دائمی") },
       ]} />
       {(u.reports as any[]).length > 0 && (

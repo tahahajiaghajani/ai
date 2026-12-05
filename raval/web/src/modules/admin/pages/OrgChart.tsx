@@ -217,7 +217,7 @@ function Holders({ unitId, roleId }: { unitId?: string; roleId?: string }) {
             <Select placeholder="سمت" style={{ minWidth: 160 }} showSearch optionFilterProp="label" options={(roles.data ?? []).map((r) => ({ value: r.id, label: r.name }))} />
           </Form.Item>
         )}
-        {!unitId && <Form.Item name="orgUnitId"><OrgUnitSelect placeholder="در واحد (خالی = همه)" /></Form.Item>}
+        {!unitId && <Form.Item name="orgUnitId"><OrgUnitSelect placeholder="در واحد (خالی = بدون واحد)" /></Form.Item>}
         <Form.Item name="validTo"><JalaliDateInput placeholder="تا (اختیاری)" /></Form.Item>
         <Form.Item name="note"><Input placeholder="یادداشت" /></Form.Item>
         <Button type="primary" htmlType="submit">افزودن</Button>
@@ -227,7 +227,7 @@ function Holders({ unitId, roleId }: { unitId?: string; roleId?: string }) {
         columns={[
           { title: "شخص", dataIndex: "displayName" },
           ...(!roleId ? [{ title: "سمت", dataIndex: "roleName" }] : []),
-          ...(!unitId ? [{ title: "واحد", dataIndex: "orgUnitName", render: (v: string) => v ?? "همهٔ واحدها" }] : []),
+          ...(!unitId ? [{ title: "واحد", dataIndex: "orgUnitName", render: (v: string) => v ?? "بدون واحد" }] : []),
           { title: "تا", render: (_, h: any) => (h.validTo ? <Tag color={h.expired ? "red" : "default"}><When value={h.validTo} time={false} /></Tag> : "دائمی") },
           { title: "یادداشت", dataIndex: "note" },
           {
