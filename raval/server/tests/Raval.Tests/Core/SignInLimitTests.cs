@@ -198,6 +198,23 @@ public class SignInLimitTests(ProxiedApp app) : IClassFixture<ProxiedApp>
     }
 
     [DbFact]
+    public async Task OneIPv6MachineSprayingFromAddressesOfItsOwnSubnetHasOneBudget()
+    {
+        // one machine owns its /64: it can pick any number of addresses there (privacy addresses, or fe80:: ones on the
+        // server's segment); each must not bring a fresh budget
+        var statuses = await Task.WhenAll(Enumerable.Range(1, 31).Select(async i =>
+        {
+            using var c = app.From($"2001:db8:1:2::{i:x}");
+            return (await SignIn(c, "spray" + i, "Winter-2026")).StatusCode;
+        }));
+        Assert.Equal(30, statuses.Count(s => s == HttpStatusCode.Unauthorized));
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.TooManyRequests));
+        // another /64 (another machine or network) has its own
+        using var other = app.From("2001:db8:1:3::1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await SignIn(other, "spray0", "Winter-2026")).StatusCode);
+    }
+
+    [DbFact]
     public async Task TwoStepCodesHaveTheirOwnBudget()
     {
         using var nat = app.From("10.42.0.1");

@@ -64,6 +64,22 @@ public class ForwardedForTests
     }
 
     [Fact]
+    public void ASignInBudgetIsPerIPv4AddressAndPerIPv6Subnet()
+    {
+        static string Key(string ip) => ServerHost.ClientKey(IPAddress.Parse(ip));
+        Assert.Equal("10.60.0.7", Key("10.60.0.7"));
+        // a dual-stack listener reports IPv4 clients mapped: the same budget as the plain address
+        Assert.Equal(Key("10.60.0.7"), Key("::ffff:10.60.0.7"));
+        Assert.NotEqual(Key("10.60.0.7"), Key("10.60.0.8"));
+        // one machine's addresses in its /64 share one budget; another /64 has its own
+        Assert.Equal(Key("2001:db8:1:2::1"), Key("2001:db8:1:2:a1b2:c3d4:e5f6:1"));
+        Assert.Equal("2001:db8:1:2::/64", Key("2001:db8:1:2::1"));
+        Assert.NotEqual(Key("2001:db8:1:2::1"), Key("2001:db8:1:3::1"));
+        Assert.Equal(Key("fe80::1"), Key("fe80::abcd:1234"));
+        Assert.Equal("?", ServerHost.ClientKey(null));
+    }
+
+    [Fact]
     public void AnEntryThatIsNoAddressIsRefusedAtStart()
     {
         Assert.Null(ServerHost.TrustedProxies([]));
