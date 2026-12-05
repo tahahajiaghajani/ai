@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Raval.Core.Persian;
 
 namespace Raval.Modules.Ai.Runtime;
 
@@ -46,7 +47,7 @@ public sealed class LlamaProcessHost : ILlamaProcessHost, IDisposable
         };
         foreach (var a in plan.Args) psi.ArgumentList.Add(a);
         var log = new RollingLog(logPath);
-        log.Write($"==== {DateTime.Now:yyyy-MM-dd HH:mm:ss} start {plan.Display()}");
+        log.Write($"==== {TehranClock.Format(DateTime.UtcNow)} start {plan.Display()}");
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var hosted = new HostedProcess(p, log);
         if (!p.Start()) throw new InvalidOperationException("llama-server did not start");
@@ -74,7 +75,7 @@ public sealed class LlamaProcessHost : ILlamaProcessHost, IDisposable
             _log = log;
             p.Exited += (_, _) =>
             {
-                try { _log.Write($"==== {DateTime.Now:yyyy-MM-dd HH:mm:ss} exited with code {p.ExitCode}"); } catch { }
+                try { _log.Write($"==== {TehranClock.Format(DateTime.UtcNow)} exited with code {p.ExitCode}"); } catch { }
                 _exited.TrySetResult();
             };
         }

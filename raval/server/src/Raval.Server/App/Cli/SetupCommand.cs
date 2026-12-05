@@ -9,6 +9,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Security;
 using Raval.Core.Seed;
@@ -153,7 +154,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         foreach (var d in _names.DataFolders) Directory.CreateDirectory(Path.Combine(_dataDir, d));
         var errorFile = Path.Combine(_dataDir, "logs", "setup-error.txt");
         if (File.Exists(errorFile)) File.Delete(errorFile);
-        log.Open(Path.Combine(_dataDir, "logs", "setup.log"), $"raval setup {AppInfo.Version} - {DateTime.Now:yyyy-MM-dd HH:mm:ss} - {Environment.UserName}@{Environment.MachineName}");
+        log.Open(Path.Combine(_dataDir, "logs", "setup.log"), $"raval setup {AppInfo.Version} - {TehranClock.Format(DateTime.UtcNow)} - {Environment.UserName}@{Environment.MachineName}");
         log.Info($"data folder {_dataDir}{(created ? " (new)" : "")}; program folder {_installDir}");
     }
 
@@ -335,7 +336,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             File.WriteAllBytes(Path.Combine(tls, "raval.cer"), given.Export(X509ContentType.Cert));
             _cfg.Server.CertificatePath = null;
             _cfg.Server.CertificatePassword = string.IsNullOrEmpty(o.CertPassword) ? null : protector.Protect(o.CertPassword);
-            log.Info($"HTTPS certificate of the bank: {info.Subject}, issued by {info.Issuer}, valid until {info.NotAfterUtc:yyyy-MM-dd} (copied to {pfx})");
+            log.Info($"HTTPS certificate of the bank: {info.Subject}, issued by {info.Issuer}, valid until {TlsCertificates.Day(info.NotAfterUtc)} (copied to {pfx})");
             return;
         }
         var path = _cfg.Server.CertificatePath ?? pfx;
@@ -349,7 +350,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
                 if (!info.Ours || problems.Count == 0)
                 {
                     foreach (var p in problems) log.Warn($"certificate {info.Subject}: {p}");
-                    log.Info($"HTTPS certificate kept: {info.Subject}, valid until {info.NotAfterUtc:yyyy-MM-dd}");
+                    log.Info($"HTTPS certificate kept: {info.Subject}, valid until {TlsCertificates.Day(info.NotAfterUtc)}");
                     return;
                 }
                 log.Info($"the self-signed certificate is replaced: {string.Join("; ", problems)}");
@@ -371,7 +372,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         _cfg.Server.CertificatePath = null;
         _cfg.Server.CertificatePassword = protector.Protect(password);
         var names = TlsCertificates.Describe(cert);
-        log.Info($"self-signed HTTPS certificate for {string.Join(", ", names.DnsNames.Concat(names.IpAddresses))}, valid until {cert.NotAfter:yyyy-MM-dd}; " +
+        log.Info($"self-signed HTTPS certificate for {string.Join(", ", names.DnsNames.Concat(names.IpAddresses))}, valid until {TlsCertificates.Day(cert.NotAfter)}; " +
                  $"browsers trust it once {Path.Combine(tls, "raval.cer")} is installed as a trusted root (group policy), or use --cert with the bank's certificate");
     }
 
@@ -773,7 +774,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         {
             if (_dataDir.Length > 0 && Directory.Exists(Path.Combine(_dataDir, "logs")))
             {
-                var text = $"{_names.Product} setup failed ({DateTime.Now:yyyy-MM-dd HH:mm:ss}).\r\n\r\nReason: {log.Mask(reason)}\r\n\r\n" +
+                var text = $"{_names.Product} setup failed ({TehranClock.Format(DateTime.UtcNow)}).\r\n\r\nReason: {log.Mask(reason)}\r\n\r\n" +
                            $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n" +
                            (stillHeld.Count > 0 ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held); `raval service start` starts them as they are.\r\n" : "");
                 File.WriteAllText(Path.Combine(_dataDir, "logs", "setup-error.txt"), text, new UTF8Encoding(false));

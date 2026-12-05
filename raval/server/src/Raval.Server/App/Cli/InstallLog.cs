@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Raval.Core.Persian;
 
 namespace Raval.App.Install;
 
@@ -89,7 +90,7 @@ internal sealed partial class InstallLog : IDisposable
 
     private void Write(string level, string message)
     {
-        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [{level}] {Mask(message)}";
+        var line = $"{TehranClock.Format(DateTime.UtcNow)} [{level}] {Mask(message)}";
         lock (_gate)
         {
             if (level == "ERROR") Console.Error.WriteLine(line);

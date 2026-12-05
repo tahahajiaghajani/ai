@@ -125,6 +125,14 @@ public static class TehranClock
     };
 
     /// <summary>
+    /// Tehran's wall clock at an instant (read as <see cref="Instant"/> does) as text for logs and messages: on this clock,
+    /// never the machine's zone, and through the invariant culture — Gregorian with Latin digits, where a fa-IR process
+    /// culture would write the year of .NET's PersianCalendar (1405-09-14 for 2026-12-05).
+    /// </summary>
+    public static string Format(DateTime instant, string format = "yyyy-MM-dd HH:mm:ss") =>
+        ToTehran(Instant(instant)).ToString(format, CultureInfo.InvariantCulture);
+
+    /// <summary>
     /// The table as a <see cref="TimeZoneInfo"/>, for what needs one (Jint's Date objects): +03:30 with an adjustment rule
     /// for every period of another offset, from its transition to the tick before the next (rules in UTC compare instants
     /// exactly). tests/Core/TehranTimeTests.cs proves it is the table around every transition and every three hours.

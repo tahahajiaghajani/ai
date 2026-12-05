@@ -25,7 +25,6 @@ using Raval.Core.Seed;
 using Raval.Core.Settings;
 using Raval.Core.Storage;
 using Serilog;
-using Serilog.Events;
 
 namespace Raval.App;
 
@@ -45,15 +44,7 @@ public static class ServerHost
             WebRootPath = Directory.Exists(webRoot) ? webRoot : null,
         });
         builder.Host.UseWindowsService(o => o.ServiceName = AppInfo.ServiceName);
-        builder.Host.UseSerilog((_, cfg) => cfg
-            .MinimumLevel.Information()
-            .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
-            .MinimumLevel.Override("Microsoft.Hosting.Lifetime", LogEventLevel.Information)
-            .Enrich.FromLogContext()
-            .WriteTo.Console()
-            .WriteTo.File(Path.Combine(options.LogsDir, "raval-.log"), rollingInterval: RollingInterval.Day, retainedFileCountLimit: 30,
-                fileSizeLimitBytes: 100 * 1024 * 1024, rollOnFileSizeLimit: true, shared: true,
-                outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {SourceContext}: {Message:lj}{NewLine}{Exception}"));
+        builder.Host.UseSerilog((_, cfg) => ServerLog.Configure(cfg, options.LogsDir));
 
         ConfigureKestrel(builder, options);
         builderHook?.Invoke(builder);
