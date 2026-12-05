@@ -151,6 +151,8 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
         var file = await published.GetAsync($"/api/documents/{doc}/download");
         Assert.Equal(200, (int)file.StatusCode);
         Assert.Equal("نسخهٔ منتشرشده", await file.Content.ReadAsStringAsync());
+        // and its history («مشاهدهٔ نسخه‌ها» is used on the version read, like reading and taking the file)
+        Assert.Equal(["1.0"], (await published.GetJson($"/api/documents/{doc}/versions")).AsArray().Select(v => v!["label"].S()));
 
         // a filter only the draft meets shows nothing: the draft's existence is not told
         Assert.Empty((await drafts.GetJson($"/api/documents?libraryId={lib}"))["items"]!.AsArray());

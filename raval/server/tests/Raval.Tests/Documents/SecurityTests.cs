@@ -160,6 +160,98 @@ public class SecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("2.0", (await reader.GetJson($"/api/documents/{doc}"))["versionLabel"].S());
     }
 
+    /// <summary>
+    /// Rights that change a document decide on the document itself, a colleague's newer draft included, not on the
+    /// published version the person reads. A clerk may add versions to, edit and delete only what they changed last
+    /// (updatedBy isMe); a records officer may delete only what nobody changed for 30 days (updatedAt olderThanDays 30),
+    /// one document at a time or with its folder. The administrator saves a draft of some of them today: those are no
+    /// longer the clerk's last change, nor unchanged for 30 days.
+    /// </summary>
+    [DbFact]
+    public async Task RowFilteredChangeRightsDecideOnTheDocumentItself()
+    {
+        var (admin, ws) = await Setup("chg");
+        var lib = await Library(admin, ws, "chg-registry", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (clerkId, clerk) = await Person("chg_clerk");
+        await Grant(admin, libSec, clerkId, Read);
+        var own = (await admin.PostJson("/api/permission-levels", new { code = "chg_own", name = "ویرایش و حذف کارهای خود (آزمون)", permissions = new[] { "add", "edit", "delete" } }))["id"].G();
+        await Grant(admin, libSec, clerkId, own, rowFilter: JsonNode.Parse("""{"field":"updatedBy","op":"isMe"}"""));
+        var (officerId, officer) = await Person("chg_officer");
+        await Grant(admin, libSec, officerId, Read);
+        var stale = (await admin.PostJson("/api/permission-levels", new { code = "chg_stale", name = "حذف اسناد کهنه (آزمون)", permissions = new[] { "delete" } }))["id"].G();
+        await Grant(admin, libSec, officerId, stale, rowFilter: JsonNode.Parse("""{"field":"updatedAt","op":"olderThanDays","value":30}"""));
+
+        // the clerk's documents; the administrator's, 60 days old, two of them in folders
+        var edited = (await Upload(clerk, lib, "الف.txt", TestFiles.Utf8("نسخهٔ کارمند"), query: "&publish=true"))["documentId"].G();
+        var removed = (await Upload(clerk, lib, "ب.txt", TestFiles.Utf8("نسخهٔ کارمند"), query: "&publish=true"))["documentId"].G();
+        var clerks = (await Upload(clerk, lib, "د.txt", TestFiles.Utf8("نسخهٔ کارمند"), query: "&publish=true"))["documentId"].G();
+        var archived = (await Upload(admin, lib, "ج.txt", TestFiles.Utf8("نسخهٔ قدیمی"), query: "&publish=true"))["documentId"].G();
+        var old = (await Upload(admin, lib, "ه.txt", TestFiles.Utf8("نسخهٔ قدیمی"), query: "&publish=true"))["documentId"].G();
+        var changedFolder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "بایگانی ۱۴۰۰" }))["id"].G();
+        var oldFolder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "بایگانی ۱۳۹۹" }))["id"].G();
+        var inChanged = (await Upload(admin, lib, "و.txt", TestFiles.Utf8("نسخهٔ قدیمی"), changedFolder, query: "&publish=true"))["documentId"].G();
+        var inOld = (await Upload(admin, lib, "ز.txt", TestFiles.Utf8("نسخهٔ قدیمی"), oldFolder, query: "&publish=true"))["documentId"].G();
+        await using (var c = await app.Database.Db.OpenAsync())
+            await c.ExecuteAsync("""
+                update docs.document_versions set created_at = now() - interval '60 days' where document_id = any(@aged);
+                update docs.documents set created_at = now() - interval '60 days', updated_at = now() - interval '60 days' where id = any(@aged)
+                """, new { aged = new[] { archived, old, inChanged, inOld } });
+        // today the administrator saves a draft of two of the clerk's documents, of an old one and of the one in the first folder
+        foreach (var (d, name) in new[] { (edited, "الف.txt"), (removed, "ب.txt"), (archived, "ج.txt"), (inChanged, "و.txt") })
+            (await NewVersion(admin, d, name, TestFiles.Utf8("پیش‌نویس مدیر"))).EnsureSuccessStatusCode();
+        await using (var c = await app.Database.Db.OpenAsync())
+            Assert.Equal(4, await c.ExecuteScalarAsync<long>("""
+                select count(*) from docs.documents d join iam.users u on u.id = d.updated_by
+                where d.id = any(@ids) and u.username = 'chg_admin' and d.updated_at > now() - interval '1 hour' and d.status = 'draft'
+                  and d.published_version_id <> d.current_version_id
+                """, new { ids = new[] { edited, removed, archived, inChanged } }));
+
+        async Task<int> Status(Task<HttpResponseMessage> call) => (int)(await call).StatusCode;
+        // the clerk's own version is the one they read, the administrator's draft the one they would change
+        Assert.Equal(403, await Status(NewVersion(clerk, edited, "الف.txt", TestFiles.Utf8("نسخهٔ تازهٔ کارمند"))));
+        Assert.Equal(403, await Status(clerk.PutAsJsonAsync($"/api/documents/{edited}", new { title = "عنوان تازه" })));
+        Assert.Equal(403, await Status(clerk.DeleteAsync($"/api/documents/{removed}")));
+        Assert.DoesNotContain("edit", (await clerk.GetJson($"/api/documents/{edited}"))["permissions"]!.AsArray().Select(p => p.S()));
+        // a version 60 days old is read, a document changed today would be deleted, alone or with its folder
+        Assert.Equal(403, await Status(officer.DeleteAsync($"/api/documents/{archived}")));
+        Assert.Equal(403, await Status(officer.DeleteAsync($"/api/libraries/{lib}/folders/{changedFolder}")));
+        Assert.DoesNotContain("delete", (await officer.GetJson($"/api/documents/{archived}"))["permissions"]!.AsArray().Select(p => p.S()));
+
+        // where the filters hold for the document itself the same rights pass
+        Assert.Contains("edit", (await clerk.GetJson($"/api/documents/{clerks}"))["permissions"]!.AsArray().Select(p => p.S()));
+        Assert.Equal(200, await Status(NewVersion(clerk, clerks, "د.txt", TestFiles.Utf8("نسخهٔ تازهٔ کارمند"))));
+        Assert.Equal(200, await Status(officer.DeleteAsync($"/api/documents/{old}")));
+        Assert.Equal(200, await Status(officer.DeleteAsync($"/api/libraries/{lib}/folders/{oldFolder}")));
+    }
+
+    /// <summary>An approver whose «تأیید محتوا» is limited by a row filter (files under 1000 bytes) decides on the pending
+    /// version they would approve, not on the published version they read.</summary>
+    [DbFact]
+    public async Task RowFilteredApproverDecidesOnThePendingVersion()
+    {
+        var (admin, ws) = await Setup("rfa");
+        var lib = await Library(admin, ws, "rfa-circulars", new { contentApproval = true });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (chiefId, chief) = await Person("rfa_chief");
+        await Grant(admin, libSec, chiefId, Approve);
+        var (smallId, small) = await Person("rfa_small");
+        await Grant(admin, libSec, smallId, Read);
+        var level = (await admin.PostJson("/api/permission-levels", new { code = "rfa_small", name = "تأیید اسناد کوچک (آزمون)", permissions = new[] { "approve" } }))["id"].G();
+        await Grant(admin, libSec, smallId, level, rowFilter: JsonNode.Parse("""{"field":"size","op":"lt","value":1000}"""));
+
+        var doc = (await Upload(admin, lib, "بخشنامه.txt", TestFiles.Utf8("کوتاه"), query: "&publish=true"))["documentId"].G();
+        await chief.PostJson($"/api/documents/{doc}/approve", new { versionId = await CurrentVersion(admin, doc), comment = "تأیید" });
+        (await NewVersion(admin, doc, "بخشنامه.txt", TestFiles.Utf8(new string('ب', 5_000)))).EnsureSuccessStatusCode();
+        var pending = await admin.GetJson($"/api/documents/{doc}");
+        Assert.Equal(("pending_approval", 10_000L), (pending["status"].S(), pending["size"]!.GetValue<long>()));
+        // the approver reads the small published version; the version to approve is not small
+        Assert.Equal(10, (await small.GetJson($"/api/documents/{doc}"))["size"]!.GetValue<long>());
+        var r = await small.PostAsJsonAsync($"/api/documents/{doc}/approve", new { versionId = pending["currentVersionId"].G(), comment = "تأیید" });
+        Assert.Equal(403, (int)r.StatusCode);
+        Assert.Equal("pending_approval", (await admin.GetJson($"/api/documents/{doc}"))["status"].S());
+    }
+
     /// <summary>Uploads one file with the part's Content-Type the client chooses.</summary>
     private static async Task<JsonNode> UploadAs(HttpClient c, Guid libraryId, string name, string text, string contentType)
     {

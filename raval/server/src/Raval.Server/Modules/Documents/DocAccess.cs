@@ -23,8 +23,9 @@ namespace Raval.Modules.Documents;
 /// inheritance was broken, or given on the folder), the filters apply as they do under the library's ACL.</item>
 /// <item>Content approval: readers see the last published version; people who can edit or approve (and the author of
 /// the current version) see the current draft or pending version.</item>
-/// <item>Filters, sorts and row filters read the version the person sees (<see cref="DocAccess.ReadField"/>): a reader
-/// of the published version finds nothing by the status, size or time of a newer draft.</item>
+/// <item>Filters, sorts and the row filters of read rights read the version the person sees (<see cref="DocAccess.ReadField"/>):
+/// a reader of the published version finds nothing by the status, size or time of a newer draft. Rights that change the
+/// document (edit, delete, approve) decide on the document itself (<see cref="DocAccess.OnVersionRead"/>).</item>
 /// </list>
 /// </summary>
 public sealed class ReadScope
@@ -93,9 +94,9 @@ public sealed class ReadScope
 
 /// <summary>
 /// The status, file type, size and last change of the version a person reads of a document, as lists show them and
-/// filters, sorts and row filters read them (<see cref="DocAccess.ReadField"/>): the document's own columns (they describe
-/// its current version) when the person reads that, the version's own (its author and time) when they read the
-/// published version while a newer draft or pending version waits, none when they read no version.
+/// filters, sorts and the row filters of read rights read them (<see cref="DocAccess.ReadField"/>): the document's own
+/// columns (they describe its current version) when the person reads that, the version's own (its author and time) when
+/// they read the published version while a newer draft or pending version waits, none when they read no version.
 /// </summary>
 public sealed record VersionFields(string? Status, long? Size, string? ContentType, DateTime? UpdatedAt, Guid? UpdatedBy)
 {
@@ -317,54 +318,51 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
     public static Guid EffectiveSecurable(DocumentRow d, LibraryRow lib) => d.ScopeSecurableId ?? lib.SecurableId;
 
     /// <summary>
+    /// Rights a person uses on the version they read — reading it, taking its file, opening its history: their row filters
+    /// read that version (<see cref="VersionRead"/>), as the read scope's do in lists, counts and search. Every other right
+    /// acts on the document itself and its current version, a newer draft or pending version included — adding a version,
+    /// editing, moving, deleting, approving the pending version, deleting versions: its row filters read the document's own
+    /// columns, so a right limited to a person's own or to old documents never reaches a colleague's draft saved today.
+    /// </summary>
+    public static bool OnVersionRead(Perm perm) => perm is Perm.ViewItems or Perm.ExportData or Perm.ViewVersions;
+
+    /// <summary>
     /// Does the person hold <paramref name="perm"/> (one bit) on the document? The ACL that decides (the library's, or
     /// the unique permissions of the document or its folder) is read with the item-level row filters of the granting
-    /// assignments, as in the read scope — over the version the person reads, as there.
+    /// assignments, as in the read scope — over the version the person reads for the rights used on it
+    /// (<see cref="OnVersionRead"/>), over the document itself for the rights that change it.
     /// </summary>
     public Task<bool> Allows(UserContext who, DocumentRow d, LibraryRow lib, Perm perm, CancellationToken ct = default) =>
         Allows(who, d, lib, perm, () => VersionRead(who, d, lib, ct), ct);
 
-    /// <param name="read">the fields of the version the person reads (<see cref="VersionRead(UserContext, DocumentRow, LibraryRow, CancellationToken)"/>),
-    /// asked for only when a row filter decides</param>
+    /// <param name="read">the fields of the version the person reads (<see cref="VersionRead"/>), asked for only when a
+    /// row filter of a right used on that version decides</param>
     public async Task<bool> Allows(UserContext who, DocumentRow d, LibraryRow lib, Perm perm, Func<Task<VersionFields>> read, CancellationToken ct = default)
     {
         var rows = await access.Rows(who, EffectiveSecurable(d, lib), perm, ct);
         if (!rows.Allowed) return false;
         if (rows.All) return true;
         var ctx = (rows.Principals ?? await access.Principals(who.Id, ct)).Context(who.Ip);
-        var fields = await read();
+        var fields = OnVersionRead(perm) ? await read() : VersionFields.Current(d);
         return rows.Filters.Any(f => ConditionEvaluator.Evaluate(f, n => FieldValue(d, fields, n), ctx));
     }
 
     /// <summary>The status, file type, size and last change of the version of the document the person reads
-    /// (<c>vis.vid</c> of their read scope, whether or not they may read it): what row filters see in lists, so decisions
-    /// on the document see it too.</summary>
-    public async Task<VersionFields> VersionRead(UserContext who, DocumentRow d, LibraryRow lib, CancellationToken ct = default) =>
-        d.PublishedVersionId == d.CurrentVersionId ? VersionFields.Current(d) : (await VersionRead(who, [d], lib, ct))[d.Id];
-
-    /// <summary><see cref="VersionRead(UserContext, DocumentRow, LibraryRow, CancellationToken)"/> of several documents of
-    /// <paramref name="lib"/> at once.</summary>
-    public async Task<Dictionary<Guid, VersionFields>> VersionRead(UserContext who, IReadOnlyCollection<DocumentRow> docs, LibraryRow lib, CancellationToken ct = default)
+    /// (<c>vis.vid</c> of their read scope, whether or not they may read it): what the row filters of read rights see in
+    /// lists, so decisions on reading the document see it too.</summary>
+    public async Task<VersionFields> VersionRead(UserContext who, DocumentRow d, LibraryRow lib, CancellationToken ct = default)
     {
-        var result = new Dictionary<Guid, VersionFields>();
-        foreach (var d in docs) result[d.Id] = VersionFields.Current(d);
         // with nothing newer than the published version everyone reads the current one
-        var newer = docs.Where(d => d.PublishedVersionId != d.CurrentVersionId).DistinctBy(d => d.Id).ToDictionary(d => d.Id);
-        if (newer.Count == 0) return result;
+        if (d.PublishedVersionId == d.CurrentVersionId) return VersionFields.Current(d);
         var scope = await Scope(who, [lib], ct: ct);
-        var rows = await db.Query<(Guid Id, Guid? Vid, string? Status, long? Size, string? ContentType, DateTime? CreatedAt, Guid? CreatedBy)>($"""
-            select d.id, vis.vid, rv.status, rv.size, rv.content_type, rv.created_at, rv.created_by
+        var r = await db.One<(Guid? Vid, string? Status, long? Size, string? ContentType, DateTime? CreatedAt, Guid? CreatedBy)>($"""
+            select vis.vid, rv.status, rv.size, rv.content_type, rv.created_at, rv.created_by
             from docs.documents d {scope.Joins} left join docs.document_versions rv on rv.id = vis.vid
-            where d.id = any(@ids)
-            """, scope.Args(new { ids = newer.Keys.ToArray() }), ct);
-        foreach (var r in rows)
-        {
-            var d = newer[r.Id];
-            result[r.Id] = r.Vid is not { } vid ? VersionFields.None
-                : vid == d.CurrentVersionId ? VersionFields.Current(d)
-                : new VersionFields(r.Status, r.Size, r.ContentType, r.CreatedAt, r.CreatedBy);
-        }
-        return result;
+            where d.id = @id
+            """, scope.Args(new { id = d.Id }), ct);
+        return r.Vid is not { } vid ? VersionFields.None
+            : vid == d.CurrentVersionId ? VersionFields.Current(d)
+            : new VersionFields(r.Status, r.Size, r.ContentType, r.CreatedAt, r.CreatedBy);
     }
 
     public async Task Demand(UserContext who, DocumentRow d, LibraryRow lib, Perm perm, CancellationToken ct = default, string? message = null)

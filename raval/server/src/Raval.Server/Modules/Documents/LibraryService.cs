@@ -429,11 +429,9 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, await docAccess.FolderSecurable(root.Id, lib, ct), Perm.DeleteItems, ct, "برای حذف این پوشه دسترسی «حذف» لازم است.");
         foreach (var s in folderSecurables.Distinct())
             if (!await access.Has(who, s, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
-        // row filters read the version the person reads of each document, looked up once for all when one is needed
-        Task<Dictionary<Guid, VersionFields>>? read = null;
+        // a filtered «حذف» decides on each document itself, a newer draft included (DocAccess.OnVersionRead)
         foreach (var d in docs)
-            if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, async () => (await (read ??= docAccess.VersionRead(who, docs, lib, ct)))[d.Id], ct))
-                throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
+            if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden("برخی موارد درون این پوشه را نمی‌توانید حذف کنید.");
     }
 
     /// <summary>Recycle-bin entries of a library: deleted documents (not inside a deleted folder) and deleted folder
