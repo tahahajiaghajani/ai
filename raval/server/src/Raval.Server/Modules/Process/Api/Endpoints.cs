@@ -202,7 +202,7 @@ public static class ProcessEndpoints
             });
         });
 
-        g.MapGet("/reference", async (UserContext who, Db db, AccessService access, CancellationToken ct) =>
+        g.MapGet("/reference", async (UserContext who, Db db, AccessService access, Connectors.ConnectionStore connectionStore, CancellationToken ct) =>
         {
             // pickers of the properties panel: roles, decision tables and processes (for call activities) — the tables and
             // processes trimmed exactly like their lists (/api/decisions, /api/processes)
@@ -224,7 +224,13 @@ public static class ProcessEndpoints
                 if (perms.Has(Perm.BrowseStructure) || perms.Has(Perm.StartProcess)) processes.Add(new { p.Id, p.Key, p.Name, p.CurrentVersion });
             }
             var unitKinds = await db.Rows("select distinct kind from iam.org_units where deleted_at is null order by kind", ct: ct);
-            return Results.Ok(new { roles, decisions, processes, unitKinds });
+            // the connections the person may put in a model: names and destinations, never a secret
+            var connections = (await connectionStore.List(who, usableOnly: true, ct)).Select(c => new
+            {
+                name = c["name"]!.GetValue<string>(), title = c["title"]!.GetValue<string>(), baseUrl = c["baseUrl"]!.GetValue<string>(),
+                values = c["values"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()),
+            });
+            return Results.Ok(new { roles, decisions, processes, unitKinds, connections });
         });
     }
 }

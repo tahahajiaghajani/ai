@@ -126,7 +126,7 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var xml = B.Doc($$"""
             {{B.Start()}}
             {{B.Service("lookup", new { connector = new { type = "http", url = "https://esb.bank/customers",
-                headers = new Dictionary<string, string> { ["Authorization"] = "Basic ZXNidXNlcjpTM2NyM3RQYXNz" } } }, "استعلام مشتری")}}
+                headers = new Dictionary<string, string> { ["X-Channel"] = "branch-portal-7731" } } }, "استعلام مشتری")}}
             {{B.Script("calc", "vars.apiKey = 'K-9f8e7d';")}}
             {{B.Xor("gw", "f_gw_small")}}{{B.User("big", B.UserTask(clerk))}}{{B.User("small", B.UserTask(clerk))}}{{B.End()}}
             {{B.Flows("start", "lookup", "calc", "gw")}}{{B.Flow("gw", "big", "amount > 987654321")}}{{B.Flow("gw", "small", id: "f_gw_small")}}
@@ -134,7 +134,7 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             """);
         var p = await app.Deploy(xml);
         var r = await app.Start(p, clerk, new { amount = 5 });
-        string[] secrets = ["ZXNidXNlcjpTM2NyM3RQYXNz", "esb.bank", "K-9f8e7d", "987654321"];
+        string[] secrets = ["branch-portal-7731", "esb.bank", "K-9f8e7d", "987654321"];
 
         // the initiator's case page and a starter's version view: the diagram without its settings
         var clerkC = await app.Login(clerkName);
@@ -151,7 +151,7 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var designer = await app.Login(designerName);
         var full = (await designer.GetJson($"/api/processes/{p.Id}/versions/1"))["xml"]!.GetValue<string>();
         foreach (var s in secrets) Assert.Contains(s, full);
-        Assert.Contains("ZXNidXNlcjpTM2NyM3RQYXNz", (await designer.GetJson($"/api/instances/{r.InstanceId}"))["xml"]!.GetValue<string>());
+        Assert.Contains("branch-portal-7731", (await designer.GetJson($"/api/instances/{r.InstanceId}"))["xml"]!.GetValue<string>());
     }
 
     [DbFact]

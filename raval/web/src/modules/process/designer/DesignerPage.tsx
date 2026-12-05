@@ -98,6 +98,11 @@ export function DesignerPage() {
       message.success("پیش‌نویس ذخیره شد.");
       qc.invalidateQueries({ queryKey: ["process", id] });
     } catch (e) {
+      // a credential typed into a task: the draft is not stored, the tasks that hold one are marked
+      if (e instanceof ApiError && e.code === "inline_secret" && e.extra?.issues) {
+        setIssues(e.extra.issues);
+        mark(e.extra.issues);
+      }
       message.error(errorMessage(e));
     } finally {
       setBusy(null);
@@ -133,7 +138,7 @@ export function DesignerPage() {
       qc.invalidateQueries({ queryKey: ["process", id] });
       qc.invalidateQueries({ queryKey: ["processes"] });
     } catch (e) {
-      if (e instanceof ApiError && e.code === "lint" && e.extra?.issues) {
+      if (e instanceof ApiError && (e.code === "lint" || e.code === "inline_secret") && e.extra?.issues) {
         setIssues(e.extra.issues);
         mark(e.extra.issues);
         setPublishOpen(false);

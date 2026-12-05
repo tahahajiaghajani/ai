@@ -216,6 +216,9 @@ public sealed class ModelCache(Db db)
         _models[versionId] = m;
         return m;
     }
+
+    /// <summary>Drops a version's model after its stored model was rewritten (the move of inline credentials).</summary>
+    public void Forget(Guid versionId) => _models.TryRemove(versionId, out _);
 }
 
 [SettingsSection("process", Perm.ManageIntegrations)]

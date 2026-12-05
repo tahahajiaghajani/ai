@@ -1,5 +1,5 @@
-// The process module: kartable, cases, process designer, start pages, decision tables (discovered by app/modules.ts).
-import { ApartmentOutlined, FolderOpenOutlined, InboxOutlined, TableOutlined } from "@ant-design/icons";
+// The process module: kartable, cases, process designer, start pages, decision tables, service connections (discovered by app/modules.ts).
+import { ApartmentOutlined, ApiOutlined, FolderOpenOutlined, InboxOutlined, TableOutlined } from "@ant-design/icons";
 import type { RavalModule } from "@/app/modules";
 import { KartablePage } from "./KartablePage";
 import { TaskPage } from "./TaskPage";
@@ -10,6 +10,7 @@ import { StartPage } from "./StartPage";
 import { DesignerPage } from "./designer/DesignerPage";
 import { SimpleDesigner } from "./designer/SimpleDesigner";
 import { DecisionEditor, DecisionsPage } from "./DecisionsPage";
+import { ConnectionsPage } from "./ConnectionsPage";
 import { MyTasksWidget } from "./HomeWidget";
 
 export default {
@@ -19,6 +20,7 @@ export default {
     { key: "cases", label: "پرونده‌ها", path: "/cases", group: "work", icon: <FolderOpenOutlined />, order: 20 },
     { key: "processes", label: "فرایندها", path: "/processes", group: "design", icon: <ApartmentOutlined />, order: 20 },
     { key: "decisions", label: "جدول‌های تصمیم", path: "/decisions", group: "design", icon: <TableOutlined />, order: 30 },
+    { key: "process-connections", label: "اتصال‌های سرویس", path: "/process-connections", group: "design", icon: <ApiOutlined />, order: 40, permission: "integrations" },
   ],
   routes: [
     { path: "kartable", element: <KartablePage /> },
@@ -32,6 +34,7 @@ export default {
     { path: "processes/:id/start", element: <StartPage /> },
     { path: "decisions", element: <DecisionsPage /> },
     { path: "decisions/:id", element: <DecisionEditor /> },
+    { path: "process-connections", element: <ConnectionsPage /> },
   ],
   workspaceTabs: [
     { key: "processes", label: "فرایندها", order: 20, render: (ws) => <ProcessList workspace={ws} /> },

@@ -230,11 +230,41 @@ export interface DecisionDefinition {
   rules: { id?: string; inputs: string[]; outputs: string[]; annotation?: string }[];
 }
 
+/** What stands for a stored secret in a connection's answer: sent back unchanged, it keeps the stored one. */
+export const SECRET_MASK = "••••••••";
+
+/** A named connection of service tasks as people see it: the names of its secrets, never their values. */
+export interface ProcessConnection {
+  id: string;
+  securableId: string;
+  name: string;
+  title: string;
+  description?: string | null;
+  baseUrl: string;
+  authType: "none" | "basic" | "bearer";
+  username?: string | null;
+  password?: string | null;
+  token?: string | null;
+  headers: { name: string; value: string }[];
+  values: { name: string; value: string }[];
+  certificate?: { subject: string; issuer: string; thumbprint: string; notAfter: string } | null;
+  serverThumbprint?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  canManage: boolean;
+  canUse: boolean;
+  /** For integration administrators: the processes whose draft or versions call through it. */
+  usedBy?: { processId: string; name: string; draft: boolean; versions: number[] }[];
+}
+
+/** A connection a designer may put in a model (the properties panel's picker). */
+export interface ConnectionRef { name: string; title: string; baseUrl: string; values: string[] }
+
 export const processApi = {
   list: (workspaceId?: string) => api.get<ProcessSummary[]>("/processes", { workspaceId }),
   startable: () => api.get<{ id: string; key: string; name: string; description?: string; category?: string; workspaceId: string }[]>("/processes/startable"),
   get: (id: string) => api.get<ProcessDetail>(`/processes/${id}`),
-  reference: () => api.get<{ roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[] }>("/processes/reference"),
+  reference: () => api.get<{ roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[]; connections?: ConnectionRef[] }>("/processes/reference"),
   formFields: (key: string, version?: number) =>
     api.get<{ available: boolean; formId?: string; title?: string; version?: number; fields: { key: string; label: string; type: string; sensitive: boolean; options: { value: string; label: string }[] }[] }>(
       `/processes/forms/${encodeURIComponent(key)}/fields`, { version }),

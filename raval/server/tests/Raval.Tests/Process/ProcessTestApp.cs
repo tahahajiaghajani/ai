@@ -232,6 +232,13 @@ public sealed class ProcessTestApp : IAsyncLifetime
     private Guid? _admin;
     public async Task<Guid> AdminId() => _admin ??= await CreateUser("designer_" + Guid.NewGuid().ToString("N")[..6], admin: true);
 
+    /// <summary>Creates a named connection of service tasks (as a system administrator) and returns its id.</summary>
+    public async Task<Guid> CreateConnection(ConnectionInput input)
+    {
+        var who = Ctx(await AdminId(), "designer");
+        return await WithScope(sp => sp.GetRequiredService<ConnectionStore>().Create(who, input, default));
+    }
+
     public async Task<StartResult> Start(ProcessRow p, Guid starter, object? data = null, string? businessKey = null) =>
         await Engine(e => e.Start(Ctx(starter), p, new StartInput(data is null ? [] : JsonSerializer.SerializeToNode(data, Raval.Modules.Bpm.Model.ProcessModel.JsonOptions) as JsonObject, businessKey), default));
 

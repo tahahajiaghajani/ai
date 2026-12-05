@@ -14,7 +14,12 @@ public interface IReferenceChecker
     Task<bool> DecisionExists(string key, CancellationToken ct);
     /// <summary>Published versions of a process (null = unknown key; empty = never published).</summary>
     Task<int[]?> ProcessVersions(string key, CancellationToken ct);
+    /// <summary>A named connection of service tasks (null = unknown).</summary>
+    Task<ConnectionRef?> Connection(string name, CancellationToken ct) => Task.FromResult<ConnectionRef?>(null);
 }
+
+/// <summary>A named connection as models see it: its base URL and the names of its secret values (never the values).</summary>
+public sealed record ConnectionRef(string Name, string BaseUrl, IReadOnlySet<string> Values);
 
 /// <summary>
 /// Checks a model before publishing: errors block publishing, warnings are shown in the designer. Rules: dead
@@ -281,8 +286,8 @@ public static class Linter
         bool Has(string key) => c[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) || c[key] is JsonArray { Count: > 0 } || c[key] is JsonObject;
         string? missing = type switch
         {
-            "http" when !Has("url") => "نشانی (URL)",
-            "soap" when !Has("url") => "نشانی سرویس",
+            "http" when !Has("url") && !Has("connection") => "نشانی (URL)",
+            "soap" when !Has("url") && !Has("connection") => "نشانی سرویس",
             "soap" when !Has("envelope") => "پاکت SOAP",
             "email" when !Has("to") => "گیرنده",
             "email" when !Has("subject") => "موضوع",
@@ -298,6 +303,15 @@ public static class Linter
         if (missing is not null) issues.Add(LintIssue.Error("connector", $"اتصال «{name}»: {missing} مشخص نیست.", n.Id));
         if (type == "http" && c["method"]?.GetValue<string>() is { } method && method.ToUpperInvariant() is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE"))
             issues.Add(LintIssue.Error("connector", $"روش HTTP «{method}» در «{name}» پشتیبانی نمی‌شود.", n.Id));
+        // credentials live in connections, never in the model (drafts, published versions, exported files)
+        foreach (var f in InlineSecrets.Find(c))
+            issues.Add(LintIssue.Error("inline_secret",
+                $"{f.Place} در «{name}» اعتبارنامه‌ای (گذرواژه، توکن یا کلید) را مستقیم در مدل نگه می‌دارد؛ آن را در یک «اتصال» بگذارید و از احراز هویت و سرآیندهای اتصال یا {{{{secret.نام}}}} استفاده کنید.", n.Id));
+        var connection = c["connection"] is JsonValue cv && cv.TryGetValue<string>(out var cs) && !string.IsNullOrWhiteSpace(cs);
+        if (connection && !InlineSecrets.CallTypes.Contains(type))
+            issues.Add(LintIssue.Error("connector", $"اتصال نام‌دار فقط در فراخوانی REST و SOAP به کار می‌رود («{name}»).", n.Id));
+        if (!connection && InlineSecrets.SecretNames(c).Count > 0)
+            issues.Add(LintIssue.Error("secret_without_connection", $"«{name}» مقدار محرمانه ({{{{secret.…}}}}) می‌خواند اما اتصالی برای آن انتخاب نشده است.", n.Id));
         if (type == "setVariables" && c["assignments"] is JsonArray assigns)
             foreach (var a in assigns)
             {
@@ -408,6 +422,20 @@ public static class Linter
                 else if (form == n.Obj("form") && n.Obj("fieldStates") is { } states)
                     foreach (var (field, _) in states)
                         if (!fields.Contains(field)) issues.Add(LintIssue.Warning("unknown_field", $"فیلد «{field}» در فرم «{key}» نیست (وضعیت فیلدهای «{n.DisplayName}»).", n.Id));
+            }
+            if (n.Obj("connector") is { } call && call["connection"] is JsonValue cn && cn.TryGetValue<string>(out var cname) && !string.IsNullOrWhiteSpace(cname))
+            {
+                var conn = await refs.Connection(cname, ct);
+                if (conn is null) issues.Add(LintIssue.Error("unknown_connection", $"اتصال «{cname}» در «{n.DisplayName}» پیدا نشد.", n.Id));
+                else
+                {
+                    var url = call["url"] is JsonValue uv && uv.TryGetValue<string>(out var us) ? us : "";
+                    if (ConnectionUrls.Within(new Uri(conn.BaseUrl), InlineSecrets.StaticPrefix(url)) is null)
+                        issues.Add(LintIssue.Error("connection_url",
+                            $"نشانی «{url}» در «{n.DisplayName}» بیرون از نشانی پایهٔ اتصال «{cname}» ({conn.BaseUrl}) است یا میزبانش از متغیرها ساخته می‌شود؛ با اتصال، مسیری زیر نشانی پایه بنویسید.", n.Id));
+                    foreach (var secret in InlineSecrets.SecretNames(call).Where(x => !conn.Values.Contains(x)))
+                        issues.Add(LintIssue.Error("unknown_secret", $"مقدار محرمانهٔ «{secret}» در اتصال «{cname}» تعریف نشده است («{n.DisplayName}»).", n.Id));
+                }
             }
             var decision = n.Type == NodeTypes.BusinessRuleTask ? n.Str("decisionKey")
                 : n.Obj("connector") is { } dc && dc["type"]?.GetValue<string>() == "dmn" ? dc["decisionKey"]?.GetValue<string>() : null;

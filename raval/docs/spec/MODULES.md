@@ -82,6 +82,30 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   mapping, timeout, retry), SOAP (envelope template + XPath mapping — banks' ESBs are SOAP), email,
   notification, create/update form record, AI task (prompt template over variables → variable, with JSON
   schema; autonomy levels suggest/act), set variables, DMN decision.
+- **Connections («اتصال‌های سرویس», `bpm.connections`, `/api/process-connections`, page `/process-connections`):**
+  credentials of REST/SOAP calls never live in a model (draft, published version, downloaded BPMN, API answer).
+  A connection is named (`connector.connection` in `raval:config`) and holds a base URL and what is sent to it:
+  basic or bearer authentication, secret headers (X-Api-Key …), secret values a request reads as
+  `{{secret.name}}` (URL, headers, JSON body, SOAP envelope — escaped like any value), a client certificate
+  (PFX, TLS client authentication, presented only to the base host) and an optional pinned SHA-256 server
+  certificate. Secrets are encrypted with the server's secret protection, answered as the mask `••••••••`
+  (sent back unchanged it keeps the stored value) and kept only for the scheme, host and port they were
+  typed for: moving the base URL elsewhere needs every secret typed again. A call through a connection
+  goes only under its base URL (an absolute URL elsewhere is refused at run time and by the linter's
+  `connection_url`); a redirect to another host drops the connection's headers; the connector allow-list
+  still applies. Integration administrators (`integrations`) create, change and delete connections (a
+  connection still used by a non-deleted process is not deleted); a designer puts one in a model only with
+  «طراحی فرایند» on the connection (its own ACL; the creator gets Full Control) — checked when a draft
+  changes or adds a call through it and for every call at publish, refusals audited
+  (`process.connection_refused`). Saving or publishing a model with a credential typed into it (a credential
+  header with literal text, user:password in the URL, a password/token/apiKey query parameter, envelope
+  element or JSON body property with a literal value) is refused (422 `inline_secret`); values made only of
+  placeholders (`Bearer {{loginToken}}`) are fine. At start-up the server moves credentials found in stored
+  models into connections (one per destination and set of credentials, found again by fingerprint; the
+  literal becomes `{{secret.name}}`, a URL's user:password becomes basic authentication) and rewrites the
+  draft, every version's XML and its parsed model; a task whose host comes from case variables is left as it
+  is and reported once (`process.connection_move_skipped`); moved connections are usable by system
+  administrators until their use is granted.
 - **Decision tables (DMN):** editor + evaluator, hit policies UNIQUE, FIRST, PRIORITY, ANY, COLLECT (+ sum/min/
   max/count), RULE ORDER; input expressions and FEEL-like unary tests mapped to the condition language
   (`< 1000`, `[1..5]`, `"a","b"`, `-`); amount-based authority matrix example.

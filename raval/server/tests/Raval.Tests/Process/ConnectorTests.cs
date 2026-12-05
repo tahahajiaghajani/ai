@@ -44,10 +44,14 @@ public class ConnectorTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         };
         try
         {
+            // the key lives in a connection (never in the model) and is sent only to the connection's host
+            var connection = "partner-" + Guid.NewGuid().ToString("N")[..6];
+            await app.CreateConnection(new ConnectionInput(connection, "شریک", null, "https://api.partner.ir", "none", null, null, null,
+                [new SecretPair("X-Api-Key", "k-123")], null, null, null));
             var p = await app.Deploy(B.Doc($$"""
                 {{B.Start()}}
-                {{B.Service("call", new { connector = new { type = "http", url = "https://api.partner.ir/{{path}}", retries = 1,
-                    headers = new Dictionary<string, string> { ["X-Api-Key"] = "k-123" }, mappings = new[] { new { target = "name", expression = "response.body.name" } } } })}}
+                {{B.Service("call", new { connector = new { type = "http", connection, url = "https://api.partner.ir/{{path}}", retries = 1,
+                    mappings = new[] { new { target = "name", expression = "response.body.name" } } } })}}
                 {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "call", "next", "end")}}
                 """));
             async Task<Guid> Run(string path)

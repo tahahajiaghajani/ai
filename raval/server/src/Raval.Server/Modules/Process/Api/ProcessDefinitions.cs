@@ -40,11 +40,20 @@ public sealed class DbReferenceChecker(Db db, IFormRecords? forms) : IReferenceC
         if (id is null) return null;
         return (await db.Query<int>("select version from bpm.process_versions where process_id = @id order by version", new { id }, ct)).ToArray();
     }
+
+    public async Task<ConnectionRef?> Connection(string name, CancellationToken ct)
+    {
+        var row = await db.One<(string? Name, string BaseUrl, string? Values)>(
+            "select name, base_url, (secrets->'values')::text from bpm.connections where name = @name and deleted_at is null", new { name }, ct);
+        if (row.Name is null) return null;
+        var values = row.Values is null ? [] : (JsonNode.Parse(row.Values) as JsonObject ?? []).Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
+        return new ConnectionRef(row.Name, row.BaseUrl, values);
+    }
 }
 
 /// <summary>Process definitions: create, edit, draft BPMN, lint, publish versions; decision tables.</summary>
 public sealed partial class ProcessDefinitions(Db db, AccessService access, Securables securables, AuditService audit, ExpressionEngine expressions,
-    ProcessEngine engine, IServiceProvider services)
+    ProcessEngine engine, Connectors.ConnectionStore connections, IServiceProvider services)
 {
     public IReferenceChecker References => new DbReferenceChecker(db, services.GetService<IFormRecords>());
 
@@ -141,9 +150,18 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         var lint = await Linter.Run(xml, expressions, References, ct);
         if (lint.Model is null && lint.Issues.Any(i => i.Code is "xml" or "not_bpmn" or "empty"))
             throw new ApiException(422, "bpmn_invalid", lint.Issues[0].Message);
+        RefuseInlineSecrets(lint);
+        if (lint.Model is { } model) await connections.DemandUse(who, p, BpmnParser.Parse(p.DraftXml).Model, model, "save", ct);
         await db.Exec("update bpm.processes set draft_xml = @xml, draft_updated_at = now(), draft_updated_by = @by, updated_at = now() where id = @id",
             new { id, xml, by = who.Id }, ct);
         return lint;
+    }
+
+    /// <summary>A model with a credential typed into it is not stored (draft or version): credentials live in connections.</summary>
+    private static void RefuseInlineSecrets(Linter.LintResult lint)
+    {
+        var found = lint.Issues.Where(i => i.Code == "inline_secret").ToList();
+        if (found.Count > 0) throw new ApiException(422, "inline_secret", found[0].Message) { Extra = new { issues = found } };
     }
 
     public async Task<Linter.LintResult> Lint(UserContext who, Guid id, string? xml, CancellationToken ct)
@@ -159,9 +177,12 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         var p = await Visible(who, id, Perm.DesignProcess, ct);
         var xml = input.Xml ?? p.DraftXml;
         var lint = await Linter.Run(xml, expressions, References, ct);
+        RefuseInlineSecrets(lint);
         if (!lint.CanPublish)
             throw new ApiException(422, "lint", "فرایند خطا دارد و منتشر نمی‌شود.") { Extra = new { issues = lint.Issues } };
         var model = lint.Model!;
+        // the publisher puts every call of the version into service: each connection it calls through must be theirs to use
+        await connections.DemandUse(who, p, null, model, "publish", ct);
         var version = 0;
         await db.Tx(async (c, tx) =>
         {
@@ -177,7 +198,8 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
             p.CurrentVersion = version;
             p.Status = "published";
             await engine.ScheduleTimerStarts(tx, p, versionId, model, ct);
-            await audit.Write(who, "process.published", "process", id.ToString(), new { version, note = input.Note, warnings = lint.Issues.Count }, p.WorkspaceId, tx, ct);
+            await audit.Write(who, "process.published", "process", id.ToString(),
+                new { version, note = input.Note, warnings = lint.Issues.Count, connections = Connectors.ConnectionStore.ConnectionNames(model) }, p.WorkspaceId, tx, ct);
         }, ct);
         return new PublishResult(version, lint.Issues);
     }

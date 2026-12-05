@@ -110,7 +110,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix }: { modeler: a
               <LazyInput value={cfg.message} onCommit={(message) => setCfg({ message })} />
             </Field>
           )}
-          <ConnectorEditor value={cfg.connector} onChange={(connector) => setCfg({ connector })} decisions={decisions} />
+          <ConnectorEditor value={cfg.connector} onChange={(connector) => setCfg({ connector })} decisions={decisions} connections={ref.data?.connections ?? []} />
         </>
       )}
 
