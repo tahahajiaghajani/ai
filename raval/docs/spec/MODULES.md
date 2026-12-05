@@ -197,13 +197,19 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   computed deterministically (max/min/share/trend/change %) and optionally polished by the LLM using only those
   numbers. The polished text is kept only when it keeps to the facts (`FactCheck`), else the rule-based text is shown:
   every number — in digits or in words («چهارصد و پنجاه»), with its magnitude («میلیون»، «هزار میلیارد») and unit
-  («٪»، «برابر»، ریال/تومان, durations), fraction words («نیمی»، «یک سوم») too — is a number of a fact; a grouping value
-  (any of the result's, not only those the facts name), time bucket, compared period or measure is tied to the nearest
-  number of its clause (unless another value is nearer to it) and that number must be its own (`Fact.Pairs`); a change
-  word («افزایش»، «کاهش»، «رشد»، «افت» …) with numbers must be the direction of a fact they are of, none may turn a fact's
-  direction or give one to a flat trend, and «بالا/پایین» may not turn a level a fact calls unusual. The report's period
-  may be named freely. The insights' AI recommendations pass the same check as advice (a change word no insight gives a
-  direction to is a goal there) and are dropped otherwise.
+  («٪»، «برابر»، ریال/تومان, durations), fraction words («نیمی»، «یک سوم») too — is a number of a fact, and a vague one
+  («هزاران»، «صدها»، «چند صد») is none; a grouping value (any of the result's, not only those the facts name), time
+  bucket, compared period or measure is tied to the nearest number of its clause (unless another value is nearer to
+  it) and that number must be its own (`Fact.Pairs`); a number no grouping value ties is checked against its
+  sentence's values or — when its sentence names none — those of a sentence next to it that names some and states no
+  number; names listed before «به ترتیب» pair in order with the numbers after it. A word of direction — a noun of
+  change («افزایش»، «کاهش»، «رشد»، «افت» …), a comparative («بیشتر/کمتر»، «بالاتر»), a verb («کاسته شده»، «بالا رفته»),
+  denied or not («نداشته»، «بدون») — is read from what it is measured against («نسبت به»، «از … تا»; `Fact.Since`):
+  with numbers it must be the direction of a fact they are of, none may turn a fact's direction or give one to a flat
+  trend, a share is no change, and «بالا/پایین» may not turn a level a fact calls unusual. The report's period may be
+  named freely — its numbers with their own unit only («۳۰ روز», not «۳۰ درخواست»), a year only as a date. The
+  insights' AI recommendations pass the same check as advice (a change word no insight gives a direction to is a goal
+  there) and are dropped otherwise.
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter, bubble,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
   RTL legends. A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
