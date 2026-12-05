@@ -199,6 +199,34 @@ public class FormValidatorTests
         Assert.Empty(ok);
     }
 
+    /// <summary>A row limit that is not a whole number (the linter refuses one; a schema saved before it may hold one)
+    /// counts as the browser counts it: «at least 0.5 rows» is at least one, «at most 2.5» at most two; same cases as
+    /// parity.test.ts.</summary>
+    [Fact]
+    public void FractionalRowLimitsCountAsInTheBrowser()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"grid","key":"g","label":"ضامن‌ها","minRows":0.5,"maxRows":2.5,"components":[{"type":"text","key":"n","label":"نام"}]},
+              {"type":"grid","key":"h","label":"اقلام","minRows":"1.5","components":[{"type":"text","key":"n","label":"نام"}]}
+            ]}
+            """);
+        var empty = _v.Validate(s, D("{}"), null);
+        Assert.Equal("دست‌کم ۱ ردیف لازم است.", Assert.Single(empty["g"]));
+        Assert.Equal("دست‌کم ۲ ردیف لازم است.", Assert.Single(empty["h"]));
+        var one = _v.Validate(s, D("""{"g":[{"n":"a"}],"h":[{"n":"a"}]}"""), null);
+        Assert.Equal(["h"], one.Keys.ToArray());
+        Assert.Equal("دست‌کم ۲ ردیف لازم است.", Assert.Single(one["h"]));
+        var three = _v.Validate(s, D("""{"g":[{"n":"a"},{"n":"b"},{"n":"c"}],"h":[{"n":"a"},{"n":"b"}]}"""), null);
+        Assert.Equal(["g"], three.Keys.ToArray());
+        Assert.Equal("حداکثر ۲ ردیف مجاز است.", Assert.Single(three["g"]));
+
+        // the designer is told to write whole numbers
+        var issues = FormLinter.Lint(JsonNode.Parse("""{"components":[{"type":"grid","key":"g","label":"ضامن‌ها","minRows":0.5,"maxRows":2.5,"components":[{"type":"text","key":"n","label":"نام"}]}]}"""));
+        Assert.Equal(2, issues.Count(i => i.Severity == "error" && i.Key == "g" && i.Message.Contains("عدد صحیح")));
+        Assert.False(FormLinter.HasErrors(FormLinter.Lint(JsonNode.Parse("""{"components":[{"type":"grid","key":"g","label":"ضامن‌ها","minRows":1,"maxRows":3.0,"components":[{"type":"text","key":"n","label":"نام"}]}]}"""))));
+    }
+
     [Fact]
     public void SingleValueFieldsTakeOneValue()
     {

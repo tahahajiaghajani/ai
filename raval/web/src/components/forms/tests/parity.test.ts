@@ -138,4 +138,14 @@ describe("parity with the server's FormValidator", () => {
       reviewers: [{ id: "0197a5a4-2d3a-7000-8000-000000000001", name: "x" }], scans: [{ id: "0197a5a4-2d3a-7000-8000-000000000002", name: "a.pdf" }], notes: [{ t: "x" }],
     })).toEqual({});
   });
+
+  // FormValidatorTests.FractionalRowLimitsCountAsInTheBrowser
+  it("a row limit that is not a whole number counts whole rows, as on the server", () => {
+    const s = S(`{"components":[
+      {"type":"grid","key":"g","label":"ضامن‌ها","minRows":0.5,"maxRows":2.5,"components":[{"type":"text","key":"n","label":"نام"}]},
+      {"type":"grid","key":"h","label":"اقلام","minRows":"1.5","components":[{"type":"text","key":"n","label":"نام"}]}]}`);
+    expect(validateForm(s, {})).toEqual({ g: "دست‌کم ۱ ردیف لازم است.", h: "دست‌کم ۲ ردیف لازم است." });
+    expect(validateForm(s, { g: [{ n: "a" }], h: [{ n: "a" }] })).toEqual({ h: "دست‌کم ۲ ردیف لازم است." });
+    expect(validateForm(s, { g: [{ n: "a" }, { n: "b" }, { n: "c" }], h: [{ n: "a" }, { n: "b" }] })).toEqual({ g: "حداکثر ۲ ردیف مجاز است." });
+  });
 });

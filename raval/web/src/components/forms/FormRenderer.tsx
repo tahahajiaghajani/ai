@@ -115,7 +115,7 @@ export function validateForm(schema: FormSchema, data: Record<string, any>, stat
  *  holds when the value is empty too, whether or not the field is required (server: FormValidator.HasMinItems). */
 export function hasMinItems(f: FieldComponent): boolean {
   const positive = (x: unknown) => x !== undefined && x !== null && x !== "" && Number(x) > 0;
-  return ARRAY_TYPES.includes(f.type) && ((f.type === "grid" && positive(f.minRows)) || positive(f.validation?.min));
+  return ARRAY_TYPES.includes(f.type) && ((f.type === "grid" && (wholeRows(f.minRows, Math.ceil) ?? 0) > 0) || positive(f.validation?.min));
 }
 
 /** String(v) of JavaScript. */
@@ -249,9 +249,19 @@ function checkRules(f: FieldComponent, v: unknown, scope: Record<string, any>): 
   return null;
 }
 
+/** A row limit as whole rows, as the server reads it (J.Whole: a JSON number or a decimal string): a count is below 0.5
+ *  when it is below 1, above 2.5 when it is above 2. */
+function wholeRows(x: unknown, round: (n: number) => number): number | null {
+  if (typeof x !== "number" && !(typeof x === "string" && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(x))) return null;
+  const n = Number(x);
+  return Number.isNaN(n) || Math.abs(n) >= 2147483647 ? null : round(n) + 0;
+}
+
 function checkGrid(f: FieldComponent, rows: unknown[], scope: Record<string, any>): string | null {
-  if (f.minRows !== undefined && f.minRows !== null && rows.length < f.minRows) return `دست‌کم ${faNum(f.minRows)} ردیف لازم است.`;
-  if (f.maxRows !== undefined && f.maxRows !== null && rows.length > f.maxRows) return `حداکثر ${faNum(f.maxRows)} ردیف مجاز است.`;
+  const minRows = wholeRows(f.minRows, Math.ceil);
+  const maxRows = wholeRows(f.maxRows, Math.floor);
+  if (minRows !== null && rows.length < minRows) return `دست‌کم ${faNum(minRows)} ردیف لازم است.`;
+  if (maxRows !== null && rows.length > maxRows) return `حداکثر ${faNum(maxRows)} ردیف مجاز است.`;
   const cols = (f.components ?? []).filter((c) => !COMPUTED_TYPES.includes(c.type) && c.type !== "hidden");
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i] && typeof rows[i] === "object" && !Array.isArray(rows[i]) ? (rows[i] as Record<string, any>) : null;

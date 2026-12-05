@@ -192,6 +192,9 @@ public static partial class FormLinter
                 if (!colKeys.Add(ck)) issues.Add(LintIssue.Error(k, $"کلید ستون «{ck}» در جدول «{f.Label}» تکراری است."));
                 if (ParsedSchema.ParseField(co, allowGrid: false) is { } cf) LintField(cf, co, issues, colKnown, sourceForm, inGrid: true);
             }
+            foreach (var (limit, label) in new[] { ("minRows", "حداقل"), ("maxRows", "حداکثر") })
+                if (J.Num(node, limit) is { } n && !double.IsNaN(n) && n != Math.Floor(n))
+                    issues.Add(LintIssue.Error(k, $"{label} ردیف‌های «{f.Label}» باید عدد صحیح باشد."));
             if (f.MinRows is { } mr && f.MaxRows is { } xr && mr > xr) issues.Add(LintIssue.Error(k, $"در «{f.Label}» حداقل ردیف از حداکثر بیشتر است."));
             foreach (var t in f.Totals ?? [])
             {
