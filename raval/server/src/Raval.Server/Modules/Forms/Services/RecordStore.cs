@@ -115,6 +115,46 @@ public sealed class RecordStore(
         return await security.SensitiveInAnyVersion(form, (await forms.Current(form, ct)).Parsed, ct);
     }
 
+    public async Task<FormReading> ReadThrough(UserContext who, IReadOnlyCollection<FormRead> reads, JsonObject data, CancellationToken ct = default)
+    {
+        var ids = reads.Select(r => r.FormId).OfType<Guid>().ToHashSet();
+        var keys = reads.Where(r => r.FormId is null).Select(r => r.FormKey).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        // a form never published captured nothing: its draft has no rules yet
+        var found = (await forms.RulesOf(ids, keys, ct)).Where(f => f.CurrentVersion is not null).ToList();
+        var sensitive = new HashSet<string>(StringComparer.Ordinal);
+        var currents = new Dictionary<Guid, ParsedSchema>();
+        foreach (var form in found)
+        {
+            currents[form.Id] = (await forms.Current(form, ct)).Parsed;
+            sensitive.UnionWith(await security.SensitiveInAnyVersion(form, currents[form.Id], ct));
+        }
+        var result = FormValidator.Clone(data);
+        var masked = new HashSet<string>(StringComparer.Ordinal);
+        if (who.IsSystem || result.Count == 0 || found.Count == 0) return new FormReading(result, masked, sensitive);
+
+        var recordIds = reads.Select(r => r.RecordId).OfType<Guid>().Distinct().ToArray();
+        var records = recordIds.Length == 0 ? [] : (await db.Query<(Guid Id, Guid FormId, int FormVersion, Guid? SecurableId)>(
+            "select id, form_id, form_version, securable_id from forms.records where id = any(@recordIds)", new { recordIds }, ct)).ToDictionary(r => r.Id);
+        var done = new HashSet<(Guid Form, int? Version, Guid? Securable)>();
+        foreach (var read in reads)
+            foreach (var form in found.Where(f => read.FormId is { } id ? f.Id == id : f.Key == read.FormKey))
+            {
+                // a record is read by the version it was saved under, as on its page (ForReader); a record of another form
+                // tells nothing about this one
+                var record = read.RecordId is { } rid && records.TryGetValue(rid, out var r) && r.FormId == form.Id ? r : default;
+                var version = record.FormId == form.Id ? record.FormVersion : read.Version;
+                if (!done.Add((form.Id, version, record.SecurableId))) continue;
+                var current = currents[form.Id];
+                var schema = version is { } v && await forms.Version(form.Id, v, ct) is { } s ? s.Parsed : current;
+                var perms = await security.RecordPerms(who, form, record.SecurableId, ct);
+                var maskedHere = new List<string>();
+                result = RecordSecurity.ForReader(result, schema, current, perms.Has(Perm.ViewSensitive), await security.FieldAccess(who, schema, current, ct), maskedHere);
+                masked.UnionWith(maskedHere);
+            }
+        masked.RemoveWhere(k => !result.ContainsKey(k));
+        return new FormReading(result, masked, sensitive);
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());
