@@ -6,12 +6,14 @@ using Raval.Core.Conditions;
 using Raval.Core.Data;
 using Raval.Core.Forms;
 using Raval.Core.Http;
+using Raval.Core.Persian;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Api;
 
 public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30);
+/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock.</summary>
 public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);
 
 /// <summary>Read models of the module: kartable folders, case lists (security-trimmed), task and case details, timelines.</summary>
@@ -341,8 +343,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where.Add("i.process_id = @pid"); }
         if (!string.IsNullOrWhiteSpace(q.Status)) { args.Add("status", q.Status.Split(',')); where.Add("i.status = any(@status)"); }
         if (!string.IsNullOrWhiteSpace(q.Sla)) { args.Add("sla", q.Sla); where.Add("i.sla_status = @sla"); }
-        if (q.From is { } from) { args.Add("from", from); where.Add("i.started_at >= @from"); }
-        if (q.To is { } to) { args.Add("to", to); where.Add("i.started_at < @to"); }
+        // a day or time without a zone is Tehran's (never the database session's zone): TehranClock.Instant
+        if (q.From is { } from) { args.Add("from", TehranClock.Instant(from)); where.Add("i.started_at >= @from"); }
+        if (q.To is { } to) { args.Add("to", TehranClock.Instant(to)); where.Add("i.started_at < @to"); }
         if (q.Initiator is { } init) { args.Add("init", init); where.Add("i.initiator_id = @init"); }
         if (q.Mine == true && who.User is { } u) { args.Add("mine", u.Id); where.Add("exists (select 1 from bpm.participants mp where mp.instance_id = i.id and mp.user_id = @mine)"); }
         if (!string.IsNullOrWhiteSpace(q.Q))
