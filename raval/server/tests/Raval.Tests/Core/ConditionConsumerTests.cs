@@ -450,4 +450,33 @@ public class ConditionConsumerTests(TestDb db) : IClassFixture<TestDb>
         }
         Assert.True(problems.Count == 0, string.Join("\n", problems));
     }
+
+    /// <summary>Nothing orders against several values, so a comparison with a list never holds — a deny ordering against
+    /// one would never deny: saving it is refused where it shows (a list as the value or an end of «بین», a ref that is
+    /// always a list); a person's attribute holding a list is only known when evaluated.</summary>
+    [Fact]
+    public void OrderingAgainstSeveralValuesIsRefusedWhenSaved()
+    {
+        string[] refused =
+        [
+            """{"field":"amount","op":"gt","value":[1000]}""",
+            """{"field":"amount","op":"lte","value":"[1000, 2000]"}""",
+            """{"field":"amount","op":"between","value":[[1],2]}""",
+            """{"all":[{"field":"amount","op":"lt","ref":"user.groups"}]}""",
+            """{"not":{"field":"unit","op":"gte","ref":"user.orgUnitPath"}}""",
+        ];
+        foreach (var json in refused)
+            Assert.True(Condition.Validate(JsonNode.Parse(json)).Count == 1, json);
+        string[] accepted =
+        [
+            """{"field":"amount","op":"gt","value":1000}""",
+            """{"field":"amount","op":"between","value":[1000, 2000]}""",
+            """{"field":"amount","op":"lt","ref":"user.attributes.limit"}""",
+            """{"field":"amount","op":"in","value":[1000, 2000]}""",
+            """{"field":"tags","op":"eq","ref":"user.groups"}""",
+            """{"field":"amount","op":"gt","value":[]}""",
+        ];
+        foreach (var json in accepted)
+            Assert.True(Condition.Validate(JsonNode.Parse(json)).Count == 0, json);
+    }
 }

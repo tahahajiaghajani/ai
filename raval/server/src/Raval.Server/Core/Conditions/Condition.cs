@@ -73,6 +73,16 @@ public static class Condition
         if (string.IsNullOrEmpty(field)) errors.Add("فیلد شرط مشخص نیست.");
         else if (fieldExists is not null && !fieldExists(field)) errors.Add($"فیلد «{field}» وجود ندارد.");
         if (string.IsNullOrEmpty(op) || !Operators.Contains(op)) errors.Add($"عملگر «{op}» شناخته نیست.");
+        // nothing orders against several values (ConditionEvaluator.Orderable): such a comparison never holds — a deny that
+        // orders against a list would never deny — so it is refused where it can be seen, a list given as the value (or an
+        // end of «بین») and a ref that is always a list; a person's attribute holding a list is only known when evaluated
+        else if (op is "gt" or "gte" or "lt" or "lte" or "between")
+        {
+            var values = op == "between" ? (o["value"] as JsonArray)?.ToArray() ?? [] : [o["value"]];
+            if (values.Any(ConditionEvaluator.Several)
+                || op != "between" && o["ref"] is JsonValue r && r.GetValueKind() == JsonValueKind.String && r.GetValue<string>() is "user.groups" or "user.roles" or "user.orgUnitPath")
+                errors.Add($"شرط «{field}» با چند مقدار مقایسهٔ بزرگ‌تر/کوچک‌تری دارد که هرگز برقرار نیست؛ یک مقدار بدهید.");
+        }
     }
 }
 
