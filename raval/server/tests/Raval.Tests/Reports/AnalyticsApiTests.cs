@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Data;
 using Raval.Core.Jobs;
 using Raval.Modules.Analytics;
 using Raval.Modules.Bpm.Engine;
@@ -133,6 +134,105 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
 
         var nobody = await fx.App.Login("rpt_nobody");
         Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
+    }
+
+    /// <summary>
+    /// The engine's clock frozen at times of one week (Saturday 1405/09/07 … Friday 1405/09/13, office hours Saturday to
+    /// Wednesday 07:30–15:30), the seed's 48 review steps laid out behind each of them as the seed lays them behind its own
+    /// time, and a review opened ten minutes earlier with ten days to go: at low risk in office hours — the Saturday 10:05 of
+    /// the failures, when every past review fell on a Friday or a Monday evening and took no working time — before and after
+    /// them, on Thursday, Friday and a holiday. A task whose working budget is spent while its due time is still ahead (due on
+    /// Saturday morning on Wednesday evening, due Thursday evening on Thursday) has not breached it.
+    /// </summary>
+    [DbFact]
+    public async Task SlaRiskAtEveryTimeOfTheWeek()
+    {
+        var db = fx.App.Database.Db;
+        var instance = S.Instances.First(i => i.Variant == "open").Id;
+        var monitor = await fx.Client("rpt_monitor");
+        var holiday = new DateOnly(2026, 11, 28); // Saturday 1405/09/07
+        (string When, DateTime At, bool Holiday, double Elapsed)[] times =
+        [
+            ("Saturday 10:05, every past review on a Friday or a Monday evening", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), false, 1 / 6.0),
+            ("Saturday 06:30, before office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 6, 30), false, 0),
+            ("Monday 16:00, after office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 9, 16, 0), false, 0),
+            ("Tuesday 13:00, the seed's own time", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 10, 13, 0), false, 1 / 6.0),
+            ("Wednesday 20:00, the evening before the weekend", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 11, 20, 0), false, 0),
+            ("Thursday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0), false, 0),
+            ("Friday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 13, 11, 0), false, 0),
+            ("Saturday 10:05 on a holiday", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), true, 0),
+        ];
+        var nodes = new List<string>();
+        var wrong = new List<string>();
+        try
+        {
+            for (var i = 0; i < times.Length; i++)
+            {
+                var (when, at, isHoliday, elapsed) = times[i];
+                var node = $"week-{i}";
+                nodes.Add(node);
+                if (isHoliday) await db.Exec("insert into core.holidays (day, title, kind) values (@holiday, 'تعطیل آزمایشی', 'official') on conflict (day) do nothing", new { holiday });
+                await db.Tx(async (c, tx) =>
+                {
+                    foreach (var (_, created, completed) in ReportSeed.CompletedSteps(at).Where(s => s.Node == "review"))
+                        await c.ExecuteAsync(tx.Cmd("""
+                            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, completed_at, completed_by, due_at, outcome)
+                            values (gen_random_uuid(), @instance, @p, @node, 'بررسی کارشناس', @clerk, 'completed', @created, @completed, @clerk, @due, 'approve')
+                            """, new { instance, p = S.Process, node, clerk = S.Clerk1, created, completed, due = created.AddHours(24) }));
+                });
+                var fresh = Guid.CreateVersion7();
+                await db.Exec("""
+                    insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                    values (@fresh, @instance, @p, @node, 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                    """, new { fresh, instance, p = S.Process, node, clerk = S.Clerk2, created = at.AddMinutes(-10), due = at.AddDays(10) });
+                try
+                {
+                    using var _ = ClockAt(at);
+                    var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={fresh}")).AsArray().Single()!;
+                    if (r["level"]!.ToString() != "low" || r["basis"]!.ToString() != "step" || r["samples"]!.GetValue<int>() != 48
+                        || Math.Abs(r["elapsedHours"]!.GetValue<double>() - elapsed) > 0.01)
+                        wrong.Add($"{when}: {r.ToJsonString()}");
+                }
+                finally
+                {
+                    if (isHoliday) await db.Exec("delete from core.holidays where day = @holiday and title = 'تعطیل آزمایشی'", new { holiday });
+                }
+            }
+
+            // Wednesday 20:00: opened at 14:00 and due at 07:00 on Saturday, its working time is spent at 15:30, yet it may be
+            // done tonight as the four rejected reviews of that history were, at exactly that working time
+            var wednesday = times[4].At;
+            var spent = Guid.CreateVersion7();
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@spent, @instance, @p, 'week-4', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { spent, instance, p = S.Process, clerk = S.Clerk2, created = wednesday.AddHours(-6), due = Raval.Core.Persian.Jalali.ToUtc(1405, 9, 14, 7, 0) });
+            using (ClockAt(wednesday))
+            {
+                var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={spent}")).AsArray().Single()!;
+                if (r["level"]!.ToString() != "low" || r["elapsedHours"]!.GetValue<double>() != 1.5 || r["budgetHours"]!.GetValue<double>() != 1.5)
+                    wrong.Add($"Wednesday 20:00, due Saturday 07:00: {r.ToJsonString()}");
+            }
+            // Thursday 11:00: opened at 10:50 and due at 18:00 the same day, no working time at all before it; half of the past
+            // reviews needed working time it will not get
+            var thursday = times[5].At;
+            var none = Guid.CreateVersion7();
+            await db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@none, @instance, @p, 'week-5', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+                """, new { none, instance, p = S.Process, clerk = S.Clerk2, created = thursday.AddMinutes(-10), due = thursday.AddHours(7) });
+            using (ClockAt(thursday))
+            {
+                var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={none}")).AsArray().Single()!;
+                if (r["level"]!.ToString() != "medium" || r["elapsedHours"]!.GetValue<double>() != 0 || r["budgetHours"]!.GetValue<double>() != 0)
+                    wrong.Add($"Thursday 11:00, due Thursday 18:00: {r.ToJsonString()}");
+            }
+            Assert.True(wrong.Count == 0, string.Join("\n", wrong));
+        }
+        finally
+        {
+            await db.Exec("delete from bpm.tasks where process_id = @p and node_id = any(@nodes)", new { p = S.Process, nodes = nodes.ToArray() });
+        }
     }
 
     [DbFact]

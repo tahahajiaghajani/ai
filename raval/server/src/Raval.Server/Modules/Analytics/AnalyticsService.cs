@@ -221,22 +221,37 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     /// <summary>
     /// P(task ends after its due time | still open now) from the working-time durations of completed tasks of the same
     /// process step (falling back to the whole process, then to elapsed/budget), and the expected remaining time.
+    /// <para>
+    /// All three are working time, and the working clock stands still outside office hours, on the weekend and on
+    /// holidays: a task opened then has had no working time yet, and a step done entirely then took none. So the steps the
+    /// task is compared with are those that took at least as long as it has so far (x ≥ elapsed — at zero, every step, the
+    /// ones done outside office hours included: they finished in time), and the one pseudo-step that keeps the estimate
+    /// defined when few or none did is late with the elapsed/budget probability (<see cref="Heuristic"/>), not one half.
+    /// The answer therefore depends on the working time behind the task, not on the hour of the week it is asked at.
+    /// </para>
+    /// A task is overdue when it has had more working time than its budget; a spent budget whose due time is still ahead
+    /// (due before the next working minute) may yet be met outside office hours, as the steps that took exactly that long
+    /// were. Being past the due time on the calendar is the caller's to judge.
     /// </summary>
     public static (double? Risk, double? ExpectedRemaining, string Basis) EstimateRisk(IReadOnlyList<double> history, double elapsed, double? budget, int minSamples = 8)
     {
-        if (budget is not null && elapsed >= budget) return (1, null, "overdue");
+        if (budget is not null && elapsed > budget) return (1, null, "overdue");
         if (history.Count >= minSamples)
         {
-            var longer = history.Where(x => x > elapsed).ToList();
-            var expected = longer.Count == 0 ? (double?)null : Stats.Median(longer.Select(x => x - elapsed).ToList());
+            var atRisk = history.Where(x => x >= elapsed).ToList();
+            var expected = atRisk.Count == 0 ? (double?)null : Stats.Median(atRisk.Select(x => x - elapsed).ToList());
             if (budget is null) return (null, expected, "history");
-            var risk = (history.Count(x => x > budget.Value) + 0.5) / (longer.Count + 1.0);
+            var risk = (history.Count(x => x > budget.Value) + Heuristic(elapsed, budget.Value)) / (atRisk.Count + 1.0);
             return (Math.Clamp(risk, 0, 1), expected, "history");
         }
-        if (budget is null or <= 0) return (null, null, "none");
-        var ratio = elapsed / budget.Value;
-        return (Math.Round(1 / (1 + Math.Exp(-8 * (ratio - 0.8))), 4), null, "heuristic");
+        if (budget is null) return (null, null, "none");
+        return (Heuristic(elapsed, budget.Value), null, "heuristic");
     }
+
+    /// <summary>The elapsed/budget rule: low until about 80% of the working budget is spent; a budget of no working time
+    /// at all (due before the next working minute) is spent.</summary>
+    public static double Heuristic(double elapsed, double budget) =>
+        Math.Round(1 / (1 + Math.Exp(-8 * ((budget <= 0 ? 1 : elapsed / budget) - 0.8))), 4);
 
     public static string Level(double? risk, string basis) => basis == "overdue" ? "breached" : risk switch
     {
@@ -267,7 +282,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         {
             var elapsed = cal.WorkingMinutes(t.CreatedAt, now) / 60;
             double? budget = t.DueAt is { } due ? cal.WorkingMinutes(t.CreatedAt, due) / 60 : null;
-            if (t.DueAt is { } d && now > d) budget = Math.Min(budget ?? elapsed, elapsed);
+            // past its due time on the calendar: breached, though no working time may have passed since (due on Thursday)
+            var pastDue = t.DueAt is { } d && now > d;
             var history = await History(t.ProcessId, t.NodeId);
             var basis = "step";
             if (history.Count < 8)
@@ -275,9 +291,9 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
                 var all = await History(t.ProcessId, null);
                 if (all.Count >= 8) { history = all; basis = "process"; }
             }
-            var (risk, remaining, how) = EstimateRisk(history, elapsed, budget);
+            var (risk, remaining, how) = pastDue ? (1, null, "overdue") : EstimateRisk(history, elapsed, budget);
             if (how is not "history") basis = how;
-            var level = t.DueAt is { } dd && now > dd ? "breached" : Level(risk, how);
+            var level = Level(risk, how);
             var monitor = sc.IsSystem || (await sc.Rows(t.ProcessSecurable, Perm.MonitorInstances, ct)).Allowed;
             result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed, 2),
                 budget is null ? null : Math.Round(budget.Value, 2), remaining is null ? null : Math.Round(remaining.Value, 2),

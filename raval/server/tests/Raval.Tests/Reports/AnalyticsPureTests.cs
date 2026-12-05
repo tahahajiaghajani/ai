@@ -241,10 +241,10 @@ public class AnalyticsPureTests
         double[] history = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         var (fresh, remaining, basis) = AnalyticsService.EstimateRisk(history, 0, 8);
         Assert.Equal("history", basis);
-        Assert.Equal(3.5 / 11, fresh!.Value, 6);
+        Assert.Equal((3 + AnalyticsService.Heuristic(0, 8)) / 11, fresh!.Value, 6);
         Assert.Equal(6.5, remaining!.Value, 6);
         var (late, _, _) = AnalyticsService.EstimateRisk(history, 9, 10);
-        Assert.Equal(0.5, late!.Value, 6);
+        Assert.Equal((1 + AnalyticsService.Heuristic(9, 10)) / 4, late!.Value, 6);
         Assert.True(AnalyticsService.EstimateRisk(history, 7.5, 8).Risk > fresh);
         Assert.Equal((1.0, "overdue"), (AnalyticsService.EstimateRisk(history, 12, 10).Risk!.Value, AnalyticsService.EstimateRisk(history, 12, 10).Basis));
         Assert.Equal("low", AnalyticsService.Level(0.1, "history"));
@@ -256,5 +256,55 @@ public class AnalyticsPureTests
         Assert.Equal("heuristic", hb);
         Assert.True(h1 < 0.1 && h2 > 0.6);
         Assert.Null(AnalyticsService.EstimateRisk(history, 3, null).Risk);
+    }
+
+    /// <summary>
+    /// Outside office hours the working clock stands still: a task opened at night, on a weekend or a holiday has had no
+    /// working time yet, and a step done entirely outside office hours took none. Such steps finished in time and are part
+    /// of what the task is compared with; a task that has had more working time than every past step leans on the
+    /// elapsed/budget rule instead of reading one half; and a task whose working budget is spent while its due time is still
+    /// ahead (due before the next working minute) has not breached it.
+    /// </summary>
+    [Fact]
+    public void SlaRiskIsWellDefinedWhenTheWorkingClockStandsStill()
+    {
+        // every past step done after hours, the task opened after hours: all of them finished in time
+        double[] afterHours = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        var (atNight, remaining, basis) = AnalyticsService.EstimateRisk(afterHours, 0, 8);
+        Assert.Equal("history", basis);
+        Assert.Equal((0 + AnalyticsService.Heuristic(0, 8)) / 11, atNight!.Value, 6);
+        Assert.Equal("low", AnalyticsService.Level(atNight, basis));
+        Assert.Equal(0, remaining!.Value, 6);
+        // ten working minutes in, longer than every past step: what the elapsed/budget rule says, low early in a long budget and
+        // high late in it — not one half whatever the budget
+        var (tenMinutes, unknown, _) = AnalyticsService.EstimateRisk(afterHours, 1 / 6.0, 64);
+        Assert.Equal(AnalyticsService.Heuristic(1 / 6.0, 64), tenMinutes!.Value, 6);
+        Assert.Equal("low", AnalyticsService.Level(tenMinutes, "history"));
+        Assert.Null(unknown);
+        Assert.Equal("high", AnalyticsService.Level(AnalyticsService.EstimateRisk(afterHours, 7.5, 8).Risk, "history"));
+
+        // half the steps done after hours, half took ten working hours: at zero elapsed every step counts, not the long ones only
+        double[] mixed = [0, 0, 0, 0, 0, 10, 10, 10, 10, 10];
+        var (fresh, half, _) = AnalyticsService.EstimateRisk(mixed, 0, 8);
+        Assert.Equal((5 + AnalyticsService.Heuristic(0, 8)) / 11, fresh!.Value, 6);
+        Assert.Equal("medium", AnalyticsService.Level(fresh, "history"));
+        Assert.Equal(5, half!.Value, 6);
+
+        // opened at 14:00, it is 20:00 and the due time is 07:00 on Saturday: one and a half working hours spent of one and a
+        // half. Not breached: it may yet be done tonight, as the steps that took exactly that long were
+        double[] evening = [1.5, 1.5, 1.5, 1.5, 3, 3, 3, 3, 3, 3];
+        var (spent, _, spentBasis) = AnalyticsService.EstimateRisk(evening, 1.5, 1.5);
+        Assert.Equal("history", spentBasis);
+        Assert.Equal((6 + AnalyticsService.Heuristic(1.5, 1.5)) / 11, spent!.Value, 6);
+        Assert.Equal("high", AnalyticsService.Level(spent, spentBasis));
+        Assert.Equal((1.0, "overdue"), (AnalyticsService.EstimateRisk(evening, 1.6, 1.5).Risk!.Value, AnalyticsService.EstimateRisk(evening, 1.6, 1.5).Basis));
+
+        // due before the next working minute (opened on Thursday, due Thursday evening): no working budget at all
+        var (noBudget, _, noBudgetBasis) = AnalyticsService.EstimateRisk(mixed, 0, 0);
+        Assert.Equal((5 + AnalyticsService.Heuristic(0, 0)) / 11, noBudget!.Value, 6);
+        Assert.Equal("medium", AnalyticsService.Level(noBudget, noBudgetBasis));
+        var (rule, _, ruleBasis) = AnalyticsService.EstimateRisk([1, 2], 0, 0);
+        Assert.Equal(("heuristic", "high"), (ruleBasis, AnalyticsService.Level(rule, ruleBasis)));
+        Assert.Equal(AnalyticsService.Heuristic(1, 1), AnalyticsService.Heuristic(0, 0));
     }
 }
