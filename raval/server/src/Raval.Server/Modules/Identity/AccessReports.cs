@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Dapper;
+using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
@@ -112,7 +113,8 @@ public sealed class AccessReportService(Db db, AccessService access, PrincipalDi
             """, new { roots }, ct)).GroupBy(x => x.AclId).ToDictionary(x => x.Key, x => x.ToDictionary(y => y.Type, y => y.Count));
         var now = DateTime.UtcNow;
         var items = new List<object>();
-        foreach (var group in grants.GroupBy(g => g.SecurableId).OrderBy(g => g.First().WorkspaceName).ThenBy(g => g.First().STitle))
+        foreach (var group in grants.GroupBy(g => g.SecurableId)
+                     .OrderBy(g => g.First().WorkspaceName, ProcessCulture.PersianOrder).ThenBy(g => g.First().STitle, ProcessCulture.PersianOrder))
         {
             var s = group.First();
             string[]? effective = null;
@@ -207,7 +209,7 @@ public sealed class AccessReportService(Db db, AccessService access, PrincipalDi
             """, ct: ct);
         foreach (var u in unique) u["overLimit"] = (u["uniqueItems"]?.GetValue<int>() ?? 0) > uniqueLimit;
 
-        var direct = all.Where(g => g.PrincipalType == "user").OrderByDescending(g => g.WorkspaceName).Take(500).Select(g => Row(g, 1)).ToList();
+        var direct = all.Where(g => g.PrincipalType == "user").OrderByDescending(g => g.WorkspaceName, ProcessCulture.PersianOrder).Take(500).Select(g => Row(g, 1)).ToList();
         var directByWorkspace = all.Where(g => g.PrincipalType == "user").GroupBy(g => (g.WorkspaceId, g.WorkspaceName))
             .Select(x => new { workspaceId = x.Key.WorkspaceId, workspaceName = x.Key.WorkspaceName, grants = x.Count(), securables = x.Select(y => y.SecurableId).Distinct().Count() })
             .OrderByDescending(x => x.grants).ToList();

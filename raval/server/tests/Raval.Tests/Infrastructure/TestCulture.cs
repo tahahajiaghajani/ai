@@ -36,4 +36,15 @@ public class ProcessCultureTests
         // what the pin keeps away: with ICU (Linux, Windows 10 1903+ and Server 2022+) fa-IR's own calendar is the Persian one
         if (CultureInfo.GetCultureInfo("fa-IR").Calendar is PersianCalendar) Assert.Equal("1405-09-14", persian);
     }
+
+    [Fact]
+    public void Persian_text_sorts_in_Persian_order_with_the_invariant_culture()
+    {
+        // as the database's ICU fa-IR collation sorts them: «و» before «ه», Persian before Latin
+        string[] names = ["هادی", "Ali", "وحید", "یاسر", "admin", "گلناز", "بهرام", "علی"];
+        Assert.Equal(["بهرام", "علی", "گلناز", "وحید", "هادی", "یاسر", "admin", "Ali"], names.Order(ProcessCulture.PersianOrder));
+        // the default comparer follows the pinned invariant culture: Unicode's root order is another one
+        Assert.Equal("", CultureInfo.CurrentCulture.Name);
+        Assert.NotEqual(names.Order(ProcessCulture.PersianOrder), names.Order());
+    }
 }

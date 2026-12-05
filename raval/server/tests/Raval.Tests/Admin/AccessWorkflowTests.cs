@@ -226,4 +226,23 @@ public class AccessWorkflowTests(AdminApp app) : IClassFixture<AdminApp>
 
         Assert.Equal(403, await (await app.Login("x_user")).Status(HttpMethod.Get, "/api/admin/access/oversharing"));
     }
+
+    [DbFact]
+    public async Task AccessReportsSortPersianNamesInPersianOrder()
+    {
+        // the lists the reports sort in memory follow Persian alphabetical order, the order of the database's ICU fa-IR
+        // collation, whatever culture raval.exe runs with: the invariant one (Unicode's root order) puts «ه» before «و»
+        var adminId = await app.User("po_admin", admin: true);
+        var admin = await app.Login("po_admin");
+        string[] persian = ["گلناز", "وحید", "هادی", "یاسر"];
+        string[] created = ["یاسر", "هادی", "گلناز", "وحید"];
+        for (var i = 0; i < created.Length; i++) await admin.PostJson("/api/workspaces", new { key = $"po-{i}", name = created[i] });
+        List<string> Ours(JsonNode list) =>
+            [.. list.AsArray().Select(x => x!["securable"]!.Str("workspaceName")).OfType<string>().Where(persian.Contains)];
+
+        var report = await admin.GetJson($"/api/admin/access/principal?type=user&id={adminId}");
+        Assert.Equal(persian, Ours(report["items"]!));
+        var over = await admin.GetJson("/api/admin/access/oversharing");
+        Assert.Equal(persian.Reverse(), Ours(over["direct"]!)); // the direct grants kept: the last 500 by workspace name
+    }
 }
