@@ -448,10 +448,28 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
             """, new { ids }, ct)).ToHashSet();
 
     /// <summary>
+    /// What the rules that read a person's groups, business roles or unit hand out or take away with
+    /// <paramref name="change"/> (<see cref="RuleChange"/>): the assignments of the dynamic groups whose rule may answer
+    /// differently, and of the groups they are nested in, and the assignments whose condition may — also through those
+    /// dynamic groups, which conditions see. A dynamic group's rule sees no dynamic group: it sees
+    /// <paramref name="seenByDynamicRules"/> of the change.
+    /// </summary>
+    private async Task<List<AssignmentRow>> ThroughRules(RuleChange change, RuleChange seenByDynamicRules, bool everywhere, CancellationToken ct)
+    {
+        var rules = (await DynamicGroups(ct)).Where(d => seenByDynamicRules.MayFlip(d.Rule)).Select(d => d.Id).ToArray();
+        Guid[] flipped = rules.Length > 0 ? [.. await GroupsAndParents(rules, ct)] : [];
+        var conditions = change.And(RuleChange.Groups(flipped));
+        return await LiveAssignments(everywhere, "ra.condition is not null or (ra.principal_type = 'group' and ra.principal_id = any(@flipped))", new { flipped },
+            a => (a.PrincipalType == "group" && a.PrincipalId is { } g && flipped.Contains(g)) || (a.Condition is not null && conditions.MayFlip(a.Condition)), ct);
+    }
+
+    /// <summary>
     /// What a group, business role or org unit brings to whoever joins it and takes from whoever leaves it: its allow
     /// and deny assignments, a group's also those of the groups it is nested in, a unit's also those of its parent units
-    /// granted "with sub-units"; on the system root only, or <paramref name="everywhere"/>. Conditions, start dates and
-    /// role scopes are not narrowed down (the measure errs on the large side).
+    /// granted "with sub-units", and what the rules that read it hand out or take away (a dynamic group whose rule names
+    /// it or a unit above it, a condition that does or names such a dynamic group: <see cref="ThroughRules"/>); on the
+    /// system root only, or <paramref name="everywhere"/>. Conditions, start dates and role scopes are not narrowed down
+    /// (the measure errs on the large side).
     /// </summary>
     public async Task<List<Carried>> CarriedBy(string principalType, Guid principalId, bool everywhere, CancellationToken ct = default)
     {
@@ -459,11 +477,20 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         {
             case "group":
                 var groups = (await GroupsAndParents([principalId], ct)).ToArray();
-                return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'group' and ra.principal_id = any(@groups)", new { groups },
-                    a => a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g), ct));
+                var joined = RuleChange.Groups(groups);
+                // the members of a dynamic group (and so of the groups it is nested in) are no members for the rules of
+                // dynamic groups (LoadPrincipals)
+                var ruled = await db.Scalar<bool>("select exists(select 1 from iam.groups where id = @principalId and kind = 'dynamic')", new { principalId }, ct);
+                return PerSecurable([
+                    .. await LiveAssignments(everywhere, "ra.principal_type = 'group' and ra.principal_id = any(@groups)", new { groups },
+                        a => a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g), ct),
+                    .. await ThroughRules(joined, ruled ? RuleChange.None : joined, everywhere, ct)]);
             case "role":
-                return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'role' and ra.principal_id = @principalId", new { principalId },
-                    a => a.PrincipalType == "role" && a.PrincipalId == principalId, ct));
+                var role = RuleChange.Roles([principalId]);
+                return PerSecurable([
+                    .. await LiveAssignments(everywhere, "ra.principal_type = 'role' and ra.principal_id = @principalId", new { principalId },
+                        a => a.PrincipalType == "role" && a.PrincipalId == principalId, ct),
+                    .. await ThroughRules(role, role, everywhere, ct)]);
             case "org_unit":
                 var path = await db.Scalar<Guid[]>("select path from iam.org_units where id = @principalId", new { principalId }, ct) ?? [principalId];
                 return await CarriedByUnit(principalId, path, everywhere, ct);
@@ -477,25 +504,41 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     /// <paramref name="path"/> (ancestors from the root, the unit last): a unit as a change about to be committed leaves
     /// it, moved under other parents or not yet created, for which the stored path does not tell.
     /// </summary>
-    public async Task<List<Carried>> CarriedByUnit(Guid unitId, Guid[] path, bool everywhere, CancellationToken ct = default) =>
-        PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and (ra.principal_id = @unitId or ra.principal_id = any(@path))",
-            new { unitId, path },
-            a => a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == unitId || (a.IncludeDescendants && path.Contains(u))), ct));
+    public async Task<List<Carried>> CarriedByUnit(Guid unitId, Guid[] path, bool everywhere, CancellationToken ct = default)
+    {
+        var placed = RuleChange.Placement(unitId, path);
+        return PerSecurable([
+            .. await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and (ra.principal_id = @unitId or ra.principal_id = any(@path))",
+                new { unitId, path },
+                a => a.PrincipalType == "org_unit" && a.PrincipalId is { } u && (u == unitId || (a.IncludeDescendants && path.Contains(u))), ct),
+            .. await ThroughRules(placed, placed, everywhere, ct)]);
+    }
 
     /// <summary>Global rights a group, business role or org unit brings or takes (<see cref="CarriedBy"/> on the system root).</summary>
     public async Task<Perm> GlobalCarriedBy(string principalType, Guid principalId, CancellationToken ct = default) =>
         GlobalPart(await CarriedBy(principalType, principalId, everywhere: false, ct));
 
-    /// <summary>Grants "with sub-units" to any of <paramref name="unitIds"/>: what a subtree moved under (or away from) them gains (or loses).</summary>
+    /// <summary>
+    /// What a subtree moved under (or away from) <paramref name="unitIds"/> gains (or loses): grants "with sub-units" in
+    /// any of them — to the unit, or to a business role scoped to it for whoever holds the role in the subtree — and what
+    /// the rules that read a unit's ancestors hand out or take away (<see cref="ThroughRules"/>).
+    /// </summary>
     public async Task<List<Carried>> CarriedToSubUnits(IEnumerable<Guid> unitIds, bool everywhere, CancellationToken ct = default)
     {
         var units = unitIds.Distinct().ToArray();
         if (units.Length == 0) return [];
-        return PerSecurable(await LiveAssignments(everywhere, "ra.principal_type = 'org_unit' and ra.include_descendants and ra.principal_id = any(@units)", new { units },
-            a => a.PrincipalType == "org_unit" && a.IncludeDescendants && a.PrincipalId is { } u && units.Contains(u), ct));
+        var moved = RuleChange.Ancestors(units);
+        return PerSecurable([
+            .. await LiveAssignments(everywhere, """
+                ra.include_descendants and ((ra.principal_type = 'org_unit' and ra.principal_id = any(@units))
+                                            or (ra.principal_type = 'role' and ra.scope_unit_id = any(@units)))
+                """, new { units },
+                a => a.IncludeDescendants && ((a.PrincipalType == "org_unit" && a.PrincipalId is { } u && units.Contains(u))
+                                              || (a.PrincipalType == "role" && a.ScopeUnitId is { } s && units.Contains(s))), ct),
+            .. await ThroughRules(moved, moved, everywhere, ct)]);
     }
 
-    /// <summary>Global rights granted "with sub-units" to any of <paramref name="unitIds"/> (<see cref="CarriedToSubUnits"/> on the system root).</summary>
+    /// <summary>Global rights a subtree moved under (or away from) any of <paramref name="unitIds"/> gains (or loses) (<see cref="CarriedToSubUnits"/> on the system root).</summary>
     public async Task<Perm> GlobalCarriedToSubUnits(IEnumerable<Guid> unitIds, CancellationToken ct = default) =>
         GlobalPart(await CarriedToSubUnits(unitIds, everywhere: false, ct));
 
@@ -517,7 +560,8 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
     /// What starts or stops applying when a person's profile changes from <paramref name="before"/> to
     /// <paramref name="after"/> (see <see cref="WithProfile"/>): the assignments of dynamic groups whose rule answers
     /// differently (with the groups they are nested in), and assignments whose unit match or condition answers
-    /// differently, allow and deny; on the system root only, or <paramref name="everywhere"/>.
+    /// differently — a condition of the person's also when it may through those groups, which conditions see
+    /// (<see cref="RuleChange"/>) —, allow and deny; on the system root only, or <paramref name="everywhere"/>.
     /// </summary>
     public async Task<List<Carried>> ChangedByProfile(PrincipalSet before, PrincipalSet after, bool everywhere, CancellationToken ct = default)
     {
@@ -529,10 +573,14 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         }
         var flipped = (await DynamicGroups(ct)).Where(d => Eval(d.Rule, cb) != Eval(d.Rule, ca)).Select(d => d.Id).ToArray();
         Guid[] groups = flipped.Length > 0 ? [.. await GroupsAndParents(flipped, ct)] : [];
+        // both sides keep the person's groups as they are (WithProfile): the dynamic ones the change fills or empties are
+        // measured as a change of groups
+        var regrouped = RuleChange.Groups(groups);
         bool Applies(AssignmentRow a, PrincipalSet p, ConditionContext c) => PrincipalMatches(a, p) && (a.Condition is null || Eval(a.Condition, c));
         return PerSecurable(await LiveAssignments(everywhere,
             "ra.principal_type = 'org_unit' or ra.condition is not null or (ra.principal_type = 'group' and ra.principal_id = any(@groups))", new { groups },
-            a => (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) || Applies(a, before, cb) != Applies(a, after, ca), ct));
+            a => (a.PrincipalType == "group" && a.PrincipalId is { } g && groups.Contains(g)) || Applies(a, before, cb) != Applies(a, after, ca)
+                 || (a.Condition is not null && (PrincipalMatches(a, before) || PrincipalMatches(a, after)) && regrouped.MayFlip(a.Condition)), ct));
     }
 
     /// <summary>Global rights that start or stop applying with a profile change (<see cref="ChangedByProfile"/> on the system root).</summary>
