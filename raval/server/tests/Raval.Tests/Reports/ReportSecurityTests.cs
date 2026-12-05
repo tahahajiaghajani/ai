@@ -1062,4 +1062,43 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal("draft", forAdmin["d0"]!.ToString());
         Assert.Equal((await admin.GetJson($"/api/documents/{doc}"))["size"]!.GetValue<long>() / 1048576.0m, N(forAdmin["d1"]), 6);
     }
+
+    /// <summary>
+    /// The row filters of a reader's right read the version the reader reads (docs/spec/ACCESS.md, DocAccess.ReadField), in
+    /// reports as in the documents module's lists: once a newer draft waits, a filter the published version meets keeps the
+    /// document and one only the draft meets does not reveal it — under the library's permissions and under a document's own
+    /// permissions copied from the library alike.
+    /// </summary>
+    [DbFact]
+    public async Task DocumentRowFiltersReadTheVersionTheReaderReads()
+    {
+        var publishedOnly = await fx.App.CreateUser("rpt_docrfpub");
+        var largeOnly = await fx.App.CreateUser("rpt_docrflarge");
+        var admin = await fx.Client("rpt_admin");
+        var ws = await DocsApi.Workspace(admin, "rptdocrf");
+        var lib = await DocsApi.Library(admin, ws, "rpt-rf-versions", new { versioning = "major_minor" });
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, libSec, publishedOnly, DocsApi.Read, rowFilter: JsonNode.Parse("""{"field":"status","op":"eq","value":"published"}"""));
+        await DocsApi.Grant(admin, libSec, largeOnly, DocsApi.Read, rowFilter: JsonNode.Parse("""{"field":"size","op":"gt","value":10000}"""));
+        // published at 4 000 bytes, then a draft of 40 000 bytes waits: the document's own columns are the draft's
+        var doc = (await DocsApi.Upload(admin, lib, "آیین‌نامه.txt", TestFiles.Utf8(new string('ا', 2_000)), query: "&publish=true"))["documentId"]!.GetValue<Guid>();
+        (await DocsApi.NewVersion(admin, doc, "آیین‌نامه.txt", TestFiles.Utf8(new string('ب', 20_000)))).EnsureSuccessStatusCode();
+        Assert.Equal("draft", await Db.Scalar<string>("select status from docs.documents where id = @doc", new { doc }));
+
+        async Task Agree(string because)
+        {
+            Fresh();
+            Assert.True(await Documents("rpt_docrfpub", lib) == 1, $"{because}: the documents module lists it for the published-only reader");
+            Assert.True(await Count(publishedOnly, "documents", OfLibrary(lib)) == 1, $"{because}: reports count it for the published-only reader");
+            Assert.True(await Documents("rpt_docrflarge", lib) == 0, $"{because}: the documents module hides it from the large-only reader");
+            Assert.True(await Count(largeOnly, "documents", OfLibrary(lib)) == 0, $"{because}: reports hide it from the large-only reader");
+            // nor does a group or a filter on the reader's own columns bring the draft back
+            Assert.Equal(0, await Count(publishedOnly, "documents", $$"""{"all":[{{OfLibrary(lib)}},{"field":"status","op":"eq","value":"draft"}]}"""));
+        }
+        await Agree("under the library's permissions");
+
+        var docSec = (await admin.PostJson($"/api/documents/{doc}/securable", new { }))["securableId"]!.GetValue<Guid>();
+        await admin.PostJson($"/api/securables/{docSec}/inheritance", new { action = "break", copy = true });
+        await Agree("under the document's own permissions");
+    }
 }
