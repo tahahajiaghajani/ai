@@ -30,6 +30,8 @@ public sealed class FormSchemas(Db db, SchemaCache cache)
     /// The keys of «مسئول» user fields (<c>responsible</c>, type user or users) of every version of the given forms, from
     /// the stored schemas without parsing them — every one, nested ones too, so a few more than
     /// <see cref="Collaboration.ResponsibleFields"/> may count: a superset, for finding the records a person is named in.
+    /// The flag and the key are read as the parsed schema reads them (<see cref="J.Bool"/>: true or "true"; <see cref="J.Str"/>:
+    /// a key written as a number or a yes/no is its text), so no field the records page counts as «مسئول» is missed.
     /// Versions not read before are read in one query.
     /// </summary>
     public async Task<Dictionary<(Guid Form, int Version), string[]>> ResponsibleKeys(IEnumerable<FormRow> forms, CancellationToken ct)
@@ -43,8 +45,9 @@ public sealed class FormSchemas(Db db, SchemaCache cache)
         if (missing.Count == 0) return result;
         var rows = await db.Query<(Guid FormId, int Version, string[] Keys)>("""
             select v.form_id, v.version,
-                   array(select distinct x->>'key' from jsonb_path_query(v.schema, 'lax $.** ? (@.responsible == true && (@.type == "user" || @.type == "users"))') x
-                         where jsonb_typeof(x->'key') = 'string' order by 1) as keys
+                   array(select distinct x->>'key'
+                         from jsonb_path_query(v.schema, 'lax $.** ? ((@.responsible == true || @.responsible == "true") && (@.type == "user" || @.type == "users"))') x
+                         where jsonb_typeof(x->'key') in ('string', 'number', 'boolean') order by 1) as keys
             from forms.form_versions v
             join unnest(@forms::uuid[], @versions::int[]) as m(form_id, version) on m.form_id = v.form_id and m.version = v.version
             """, new { forms = missing.Select(m => m.Form).ToArray(), versions = missing.Select(m => m.Version).ToArray() }, ct);

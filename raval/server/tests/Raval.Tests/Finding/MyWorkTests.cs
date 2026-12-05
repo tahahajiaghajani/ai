@@ -234,6 +234,41 @@ public class MyWorkTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task AResponsibleFlagWrittenAsTextCountsAsOnTheRecordsPage()
+    {
+        var s = await Init();
+        // a schema from an import or the API, "responsible":"true": the records page, its watchers and «به من بسپار» read it
+        // as «مسئول»
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "mw_textflag", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"user","key":"reviewer","label":"بررسی‌کننده","responsible":"true"}
+            ],"settings":{"titleTemplate":"{{customer}}"}}
+            """);
+        var sid = await FormsKit.SecurableOf(s.Admin, form);
+        var (me, meId) = await Person(s, "mw_t11", "کارشناس یازدهم", BuiltinLevels.ContributeLevel.Id, null, sid);
+        var (lead, _) = await Person(s, "mw_t11_lead", "سرپرست یازدهم", BuiltinLevels.FullControl.Id, null, sid);
+        var named = Id(await FormsKit.Create(s.Admin, form, new { customer = "شرکت پرچم متنی", reviewer = User(meId) }));
+        var watchers = await me.GetJson(Url(form, named, "/watchers"));
+        Assert.True(watchers["watching"]!.GetValue<bool>());
+        Assert.Contains("responsible", watchers["reasons"]!.AsArray().Select(r => r!.GetValue<string>()));
+        // «کارهای من» says what the record's page says
+        var list = await Work(me);
+        Assert.Equal([named], Ids(list));
+        Assert.Equal(["assigned", "watching"], Reasons(list, named));
+        Assert.Equal((1L, 1L), (Count(list, "assigned"), Count(list, "watching")));
+
+        // the field empty: «به من بسپار» offers it — not the owner — and fills what it offered
+        var empty = Id(await FormsKit.Create(s.Admin, form, new { customer = "شرکت بی‌بررسی‌کننده" }));
+        await s.Admin.PostJson(Url(form, empty, "/comments"), new { body = "@mw_t11_lead ببینید." });
+        var item = Item(await Work(lead), empty);
+        Assert.Equal("reviewer", AssignField(item));
+        var answer = await (await Assign(lead, form, empty, item["version"]!.GetValue<int>())).Json();
+        Assert.Equal("reviewer", answer["field"]!.GetValue<string>());
+        Assert.Contains("assigned", Reasons(await Work(lead), empty));
+    }
+
+    [DbFact]
     public async Task UnwatchingDeletedCommentsAndAnotherOwnerTakeRecordsOut()
     {
         var s = await Init();
