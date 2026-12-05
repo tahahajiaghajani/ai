@@ -137,4 +137,95 @@ public class SharingTests(AdminApp app) : IClassFixture<AdminApp>
         await editor.DeleteJson($"/api/securables/{record}/permissions/{toGroup}");
         Assert.Empty((await editor.GetJson("/api/sharing/mine")).AsArray());
     }
+
+    /// <summary>
+    /// A share carries no end and no condition of the sharer's: one that reaches the sharer (themselves, a group they are
+    /// in, everyone) would keep their own access past its end or outside its condition. It may give them only what they
+    /// hold for good; with others they share as before.
+    /// </summary>
+    [DbFact]
+    public async Task AShareReachingTheSharerGivesThemNothingBeyondWhatTheyHoldForGood()
+    {
+        var sysId = await app.User("ss_sys", admin: true);
+        var sys = await app.Login("ss_sys");
+        var tempId = await app.User("ss_temp", displayName: "ویرایشگر تا فردا");
+        var onCallId = await app.User("ss_oncall", displayName: "ویرایشگر کشیک");
+        var visitorId = await app.User("ss_visitor", displayName: "ویرایشگر مهمان");
+        var deskId = await app.User("ss_desk", displayName: "ویرایشگر میز پرونده‌ها");
+        var steadyId = await app.User("ss_steady", displayName: "ویرایشگر ثابت");
+        var colleagueId = await app.User("ss_colleague", displayName: "همکار پرونده‌ها");
+        Guid team = Guid.CreateVersion7(), editors = Guid.CreateVersion7(), visitors = Guid.CreateVersion7();
+        await app.Db.Exec("""
+            insert into iam.groups (id, name, kind) values (@team, 'تیم پرونده‌ها', 'local'), (@editors, 'ویرایشگران ثابت', 'local'), (@visitors, 'ویرایشگران مهمان', 'local');
+            insert into iam.group_members (group_id, user_id) values
+              (@team, @temp), (@team, @oncall), (@team, @visitor), (@team, @desk), (@team, @steady), (@team, @colleague), (@editors, @steady);
+            insert into iam.group_members (group_id, user_id, expires_at) values (@visitors, @visitor, now() + interval '7 days');
+            update iam.users set attributes = '{"onDuty":"yes"}'::jsonb where id = @oncall;
+            update iam.users set attributes = '{"desk":"files"}'::jsonb where id = @desk;
+            """, new { team, editors, visitors, temp = tempId, oncall = onCallId, visitor = visitorId, desk = deskId, steady = steadyId, colleague = colleagueId });
+        var securables = app.Get<Securables>();
+        var access = app.Get<AccessService>();
+        Guid ws = default, record = default;
+        await app.Db.Tx(async (c, tx) =>
+        {
+            ws = await securables.Create(tx, "workspace", null, "ss-ws", sysId, null);
+            var form = await securables.Create(tx, "form", ws, "ss-form", sysId, ws);
+            record = await securables.Create(tx, "record", form, "پروندهٔ ۷", sysId, ws);
+        });
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+        await sys.PutJson("/api/admin/settings/sharing", new
+        {
+            enabled = true, sharersGroupId = (Guid?)null, allowEveryone = true, maxGroupSize = 10, defaultDays = 90, maxDays = 365, blockedSensitivities = new[] { "secret" },
+        });
+        // «ویرایش» on the workspace: until tomorrow, while on duty, through a membership that ends, through a dynamic
+        // group's rule, and for good (through a membership without an end)
+        var desks = (await sys.PostJson("/api/admin/groups", new { name = "میز پرونده‌ها (پویا)", kind = "dynamic", rule = JsonNode.Parse("""{"field":"user.attributes.desk","op":"eq","value":"files"}""") })).Str("id");
+        object Grant(string type, object id, object? validTo = null, JsonNode? condition = null) =>
+            new { principalType = type, principalId = id, permissionLevelId = BuiltinLevels.Edit.Id, validTo, condition };
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("user", tempId, validTo: DateTime.UtcNow.AddDays(1).ToString("yyyy-MM-dd"))));
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions",
+            Grant("user", onCallId, condition: JsonNode.Parse("""{"field":"user.attributes.onDuty","op":"eq","value":"yes"}"""))));
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("group", visitors)));
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("group", desks)));
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, $"/api/securables/{ws}/permissions", Grant("group", editors)));
+        access.InvalidatePrincipals();
+        var far = DateTime.UtcNow.AddDays(300).ToString("yyyy-MM-dd");
+        object Share(string type, Guid? id, Guid level, string? validTo = null) =>
+            new { principalType = type, principalId = id, permissionLevelId = level, validTo, breakInheritance = true };
+
+        // nobody shares with themselves: the self-share would outlive the grant ending tomorrow
+        var temp = await app.Login("ss_temp");
+        Assert.True((await access.EffectiveFor(tempId, record, null)).Has(Perm.ShareItems));
+        var (status, body) = await temp.Send(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("user", tempId, BuiltinLevels.Edit.Id, far));
+        Assert.True(status == 403, $"{status} {body?.ToJsonString()}");
+        Assert.Contains("خودتان", body.Str("title"));
+        var steady = await app.Login("ss_steady");
+        Assert.Equal(403, await steady.Status(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("user", steadyId, BuiltinLevels.Edit.Id)));
+
+        // a team they are in, or everyone: refused to whoever holds the level only for a while or under a condition
+        foreach (var (who, why) in new[] { ("ss_temp", "until tomorrow"), ("ss_oncall", "on duty"), ("ss_visitor", "a membership that ends"), ("ss_desk", "a dynamic group") })
+        {
+            var sharer = await app.Login(who);
+            (status, body) = await sharer.Send(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("group", team, BuiltinLevels.Edit.Id));
+            Assert.True(status == 403, $"{why}: {status} {body?.ToJsonString()}");
+            Assert.Contains("خودتان را هم در بر می‌گیرد", body.Str("title"));
+            Assert.Equal(403, await sharer.Status(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("everyone", null, BuiltinLevels.ReadLevel.Id)));
+            // with someone else they share as before
+            Assert.Equal(200, await sharer.Status(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("user", colleagueId, BuiltinLevels.ReadLevel.Id)));
+        }
+        Assert.False(await app.Db.Scalar<bool>("select exists(select 1 from iam.role_assignments where shared and principal_type <> 'user')"));
+
+        // once the grant has ended and the duty is over, nothing of theirs is left on the item
+        await app.Db.Exec("update iam.role_assignments set valid_to = now() - interval '1 minute' where principal_type = 'user' and principal_id = @tempId and not shared", new { tempId });
+        await app.Db.Exec("update iam.users set attributes = '{\"onDuty\":\"no\"}'::jsonb where id = @onCallId", new { onCallId });
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+        Assert.False((await access.EffectiveFor(tempId, record, null)).Has(Perm.EditItems));
+        Assert.False((await access.EffectiveFor(onCallId, record, null)).Has(Perm.EditItems));
+
+        // whoever holds the level for good shares it with a team they are in, or everyone: it gives them nothing new
+        Assert.Equal(200, await steady.Status(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("group", team, BuiltinLevels.Edit.Id)));
+        Assert.Equal(200, await steady.Status(HttpMethod.Post, $"/api/securables/{record}/permissions", Share("everyone", null, BuiltinLevels.ReadLevel.Id)));
+    }
 }

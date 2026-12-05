@@ -59,7 +59,11 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   discard a lock) but does not decide on that version: the page and the row carry `makerChecker` (the server's
   message) instead of offering «تأیید»/«رد».
 - **Sharing** (SharePoint «Share»): a holder of «share» (`ShareItems`, in «ویرایش» and «طراحی») on an item (record,
-  document, folder, case) who does not manage its permissions shares it — allow only, a level within their own rights —
+  document, folder, case) who does not manage its permissions shares it — allow only, a level within their own rights,
+  never with themselves, and with a group they are in (also by a dynamic rule), a unit they are in, a business role they
+  hold or «همه» only a level the item's ACL gives them for good (unconditional allows without a row filter or an end,
+  started, naming them, everyone, their unit, or a group or role they hold without an end and not by a dynamic rule):
+  a share carries none of the sharer's ends or conditions, so it must not keep their own access past them —
   under the sharing policy (`SharingSettings`, section «sharing», Security → policy, `ISharingPolicy`): sharing on or
   off, only members of a group, never «همه» unless allowed, groups, units and roles of at most `MaxGroupSize` people
   (0: people only), a default end (`DefaultDays`) and a latest one (`MaxDays`), and classifications never shared

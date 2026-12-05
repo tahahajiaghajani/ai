@@ -159,7 +159,8 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
         var share = !CanManageAcl(mine, securableId);
         if (share)
         {
-            // sharing: only allow, only levels within the person's own rights, only on items, under the sharing policy
+            // sharing: only allow, only levels within the person's own rights, only on items, under the sharing policy,
+            // and nothing for the sharer beyond what they hold for good (GuardSelfShare)
             if (!mine.Has(Perm.ShareItems) || input.Effect != "allow" || (levelPerms & ~mine) != Perm.None || !ItemTypes.Contains(target.Type))
                 throw ApiException.Forbidden("برای این اشتراک‌گذاری دسترسی کافی ندارید.");
             if (await SharingRefusal(who, target, ct) is { } why) throw ApiException.Forbidden(why);
@@ -187,6 +188,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
             input = input with { IncludeDescendants = false };
         foreach (var cond in new[] { input.Condition, input.RowFilter })
             if (Condition.Validate(cond) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
+        if (share) await GuardSelfShare(who, target, input, levelPerms, ct);
 
         var id = Guid.CreateVersion7();
         await AclTx(who, securableId, share ? "permissions.shared" : "permissions.granted", async (c, tx) =>
@@ -244,6 +246,55 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
     }
 
     // ------------------------------------------------------------------ sharing and classification
+
+    /// <summary>
+    /// A share reaching the sharer gives them nothing beyond what they hold for good. Their own rights may end (the
+    /// grant, or the membership or business role it reaches them through) or hold under a condition (the grant's
+    /// condition or row filter, a dynamic group's rule); the share carries none of that, so it would keep the level
+    /// theirs past its end or outside its condition. A share naming themselves is refused; one naming everyone, a unit
+    /// they are in, a business role they hold or a group they are (or by a dynamic rule may come to be) in may carry
+    /// only rights the item's ACL gives them for good: unconditional, started allows without an end, naming them,
+    /// everyone, their unit, or a group or business role they hold without an end — not by a dynamic group's rule.
+    /// </summary>
+    private async Task GuardSelfShare(UserContext who, SecurableRow target, AssignmentInput input, Perm levelPerms, CancellationToken ct)
+    {
+        var me = who.User!.Id;
+        if (input.PrincipalType == "user")
+        {
+            if (input.PrincipalId == me) throw ApiException.Forbidden("مورد را نمی‌توانید با خودتان به اشتراک بگذارید.");
+            return;
+        }
+        var p = await access.Principals(me, ct);
+        var named = new AssignmentRow
+        {
+            PrincipalType = input.PrincipalType, PrincipalId = input.PrincipalId, ScopeUnitId = input.ScopeUnitId, IncludeDescendants = input.IncludeDescendants,
+        };
+        if (!AccessService.PrincipalMatches(named, p)
+            && !(input.PrincipalType == "group" && input.PrincipalId is { } group && (await access.GroupsByRuleAtOtherMoments(p, ct)).Contains(group)))
+            return;
+        var groups = (await db.Query<Guid>("""
+            with recursive g(id) as (
+              select gm.group_id from iam.group_members gm join iam.groups gr on gr.id = gm.group_id and gr.deleted_at is null
+              where gm.user_id = @me and gm.expires_at is null
+              union
+              select gg.parent_id from iam.group_groups gg join g on gg.child_id = g.id)
+            select id from g
+            """, new { me }, ct)).ToHashSet();
+        var roles = (await db.Query<(Guid RoleId, Guid? UnitId, Guid[]? Path)>("""
+            select ur.role_id, ur.org_unit_id, ou.path from iam.user_roles ur left join iam.org_units ou on ou.id = ur.org_unit_id
+            where ur.user_id = @me and ur.valid_to is null
+            """, new { me }, ct)).Select(r => new PrincipalSet.RoleHolding(r.RoleId, r.UnitId, r.Path ?? [])).ToList();
+        var lasting = new PrincipalSet { UserId = me, OrgUnitId = p.OrgUnitId, OrgUnitPath = p.OrgUnitPath, Groups = groups, StaticGroups = groups, Roles = roles };
+        var now = DateTime.UtcNow;
+        var forGood = Perm.None;
+        foreach (var a in await access.Acl(target.AclId, ct))
+            if (a.Effect == "allow" && Condition.IsEmpty(a.Condition) && Condition.IsEmpty(a.RowFilter) && a.ValidTo is null
+                && (a.ValidFrom is not { } from || from <= now) && AccessService.PrincipalMatches(a, lasting))
+                forGood |= (Perm)a.Permissions;
+        if ((levelPerms & ~forGood) != Perm.None)
+            throw ApiException.Forbidden("این گیرنده خودتان را هم در بر می‌گیرد و دسترسی شما به این سطح پایان یا شرطی دارد؛ " +
+                                         "اشتراک نمی‌تواند آن را برای خودتان ماندگار کند. با دیگران جداگانه به اشتراک بگذارید.");
+    }
 
     /// <summary>Why the person may not share the item under the sharing policy, or null.</summary>
     public async Task<string?> SharingRefusal(UserContext who, SecurableRow item, CancellationToken ct = default)
