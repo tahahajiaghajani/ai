@@ -85,17 +85,17 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
         var id = Guid.CreateVersion7();
         var inserted = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
             insert into auto.runs (id, rule_id, workspace_id, form_id, record_id, event_key, trigger, event, actor_id, depth, status, skip_code, error,
-                                   finished_at, duration_ms, run_at)
+                                   finished_at, duration_ms, run_at, rule_enabled_at)
             values (@id, @rule, @ws, @form, @record, @key, @trigger, @ev, @actor, @depth,
                     case when @skip::text is null then 'queued' else 'skipped' end, @skip, @error,
                     case when @skip::text is null then null else now() end, case when @skip::text is null then null else 0 end,
-                    case when @skip::text is null and not @wait then now() end)
+                    case when @skip::text is null and not @wait then now() end, @enabledAt)
             on conflict (rule_id, event_key, record_id) do nothing
             returning id
             """, new
         {
             id, rule = r.Rule.Id, ws = r.Rule.WorkspaceId, form = r.FormId, record = r.RecordId, key = r.EventKey, trigger = r.Trigger,
-            ev = new Jsonb(r.Event), actor = r.ActorId, depth = r.Depth, skip, error, wait,
+            ev = new Jsonb(r.Event), actor = r.ActorId, depth = r.Depth, skip, error, wait, enabledAt = r.Rule.EnabledAt,
         }, ct));
         if (inserted is null) return null;
         if (skip is not null) return new Created(id, false);
@@ -128,11 +128,20 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
     /// <summary>
     /// Lets waiting runs through (every dispatcher round, inside its transaction): each rule's oldest first, as many as the
     /// runs let through in its trailing hour leave room for under the cap as it is now, at most <see cref="ReleaseBatch"/>.
-    /// Returns how many were let through.
+    /// Waiting runs of a rule deleted, switched off, or switched off and on again since they were queued are not run: a
+    /// rule never reacts to events from before it was switched on (the outbox does not queue them either). Returns how
+    /// many were let through.
     /// </summary>
     public async Task<int> Release(NpgsqlTransaction tx, AutomationSettings s, CancellationToken ct)
     {
         var c = tx.Connection!;
+        await c.ExecuteAsync(tx.Cmd("""
+            update auto.runs ru set status = 'skipped', skip_code = @code, finished_at = now(), duration_ms = 0,
+              error = case when r.deleted_at is null and r.enabled then @reenabled else @off end
+            from auto.rules r
+            where ru.status = 'queued' and ru.run_at is null and r.id = ru.rule_id
+              and (r.deleted_at is not null or not r.enabled or r.enabled_at > ru.rule_enabled_at)
+            """, new { code = SkipCodes.Disabled, reenabled = SwitchedOnAgain, off = SwitchedOff }, ct));
         var lines = (await c.QueryAsync<(Guid Rule, Guid Owner, long Recent)>(tx.Cmd("""
             select w.rule_id, r.owner_id,
                    (select count(*) from auto.runs x where x.rule_id = w.rule_id and x.status <> 'skipped' and x.run_at > now() - interval '1 hour')
@@ -163,6 +172,12 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
     /// <summary>A waiting run's reason (the run log shows it until the run is let through).</summary>
     private static string Waiting(int cap) =>
         $"این قاعده به سقف اجرای ساعتی خود ({Fa(cap)} اجرا در ساعت) رسیده است؛ این اجرا حذف نمی‌شود و به نوبت، پس از اجراهای در نوبتِ پیش از خود، انجام می‌شود (سقف اجرای ساعتی قاعده).";
+
+    /// <summary>Why a run queued before its rule was switched off and on again is not run.</summary>
+    public const string SwitchedOnAgain = "قاعده پس از این رویداد خاموش و دوباره روشن شده است؛ قاعده به رویدادهای پیش از روشن شدن دوباره‌اش واکنش نشان نمی‌دهد.";
+
+    /// <summary>Why a run of a rule switched off or deleted is not run.</summary>
+    public const string SwitchedOff = "قاعده غیرفعال یا حذف شده است.";
 
     public const string RuleLimitNotice = "automation.rule_limit";
 

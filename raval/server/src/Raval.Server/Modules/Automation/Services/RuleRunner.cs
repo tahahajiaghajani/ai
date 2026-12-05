@@ -180,7 +180,10 @@ public sealed class RuleRunner(
     private async Task<Outcome> Execute(RunRow run, CancellationToken ct)
     {
         var rule = await db.One<RuleRow>($"select {RuleRow.Columns} from auto.rules r where r.id = @id", new { id = run.RuleId }, ct);
-        if (rule is null || rule.DeletedAt is not null || !rule.Enabled) return Outcome.Skip(SkipCodes.Disabled, "قاعده غیرفعال یا حذف شده است.");
+        if (rule is null || rule.DeletedAt is not null || !rule.Enabled) return Outcome.Skip(SkipCodes.Disabled, RunQueue.SwitchedOff);
+        // switched off and on again since the run was queued (to stop a loop, say): the rule never reacts to events from
+        // before it was switched on — the outbox does not queue them either — however long the run waited
+        if (run.RuleEnabledAt is { } queuedUnder && rule.EnabledAt > queuedUnder) return Outcome.Skip(SkipCodes.Disabled, RunQueue.SwitchedOnAgain);
         var identity = await identities.Resolve(rule, ct);
         if (!identity.Ok) return Outcome.Skip(identity.SkipCode!, identity.Error!);
         var who = identity.Who!;

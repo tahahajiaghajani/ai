@@ -7,7 +7,8 @@ namespace Raval.Tests.Automation;
 /// <summary>
 /// A rule's hourly cap (AutomationSettings.MaxRunsPerRulePerHour): runs over it wait in line, oldest first, and go when
 /// the trailing hour has room — never more than the cap in any hour, and later events behind the ones already waiting.
-/// Raising the cap lets them through at once.
+/// Raising the cap lets them through at once. A waiting run is not run when its rule was switched off and on again
+/// meanwhile.
 /// </summary>
 public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
 {
@@ -38,6 +39,9 @@ public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestA
         trigger = new { type = "record.created" },
         actions = new object[] { new { type = "comment", body } },
     };
+
+    private Task<List<string>> Comments(Guid record) =>
+        app.Database.Db.Query<string>("select body from forms.record_comments where record_id = @record order by created_at", new { record }).ContinueWith(t => t.Result.ToList());
 
     [DbFact]
     public async Task EachHourAfterTheCapRunsNoMoreThanTheCapAndTheOldestFirst()
@@ -97,6 +101,47 @@ public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestA
             await app.Automation(s => s.MaxRunsPerRulePerHour = 1000);
             await app.Automate();
             Assert.Equal(records.ToHashSet(), Done(await app.Runs(rule)));
+        }
+        finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
+    }
+
+    [DbFact]
+    public async Task SwitchingARuleOffAndOnAgainDropsWhatWasQueuedForIt()
+    {
+        var w = await World();
+        await app.Automation(s => s.MaxRunsPerRulePerHour = 1);
+        try
+        {
+            var form = await w.Loan("offon");
+            var rule = await Create(w.Designer, CommentRule(w.Workspace, form, "چرخه", "x"));
+            await AutomationWorld.Record(w.Clerk, form, new { customer = "اول" });
+            var r2 = await AutomationWorld.Record(w.Clerk, form, new { customer = "دوم" });
+            await app.Automate(); // r1 runs, r2 waits
+            // the owner is told the rule reached its cap, switches it off, fixes it and switches it on again
+            await w.Designer.PostJson($"/api/automation/rules/{rule}/enabled", new { enabled = false });
+            await w.Designer.PostJson($"/api/automation/rules/{rule}/enabled", new { enabled = true });
+            await AnHourPasses(rule);
+            await app.Automate();
+            var run = (await app.Runs(rule)).Single(r => r.RecordId == r2);
+            Assert.Equal("skipped", run.Status);
+            Assert.Equal("disabled", run.SkipCode);
+            Assert.Empty(await Comments(r2));
+            // a run already on its way (its job queued) when the rule is switched off and on is not run either
+            await app.Automation(s => s.MaxRunsPerRulePerHour = 1000);
+            var r3 = await AutomationWorld.Record(w.Clerk, form, new { customer = "سوم" });
+            while ((await app.Dispatch()).More) { }
+            Assert.Equal(1, await Jobs((await app.Runs(rule)).Where(r => r.RecordId == r3)));
+            await w.Designer.PostJson($"/api/automation/rules/{rule}/enabled", new { enabled = false });
+            await w.Designer.PostJson($"/api/automation/rules/{rule}/enabled", new { enabled = true });
+            await app.RunJobs();
+            var third = (await app.Runs(rule)).Single(r => r.RecordId == r3);
+            Assert.Equal("skipped", third.Status);
+            Assert.Equal("disabled", third.SkipCode);
+            Assert.Empty(await Comments(r3));
+            // events after it was switched on are its business again
+            var r4 = await AutomationWorld.Record(w.Clerk, form, new { customer = "چهارم" });
+            await app.Automate();
+            Assert.Equal(["x"], await Comments(r4));
         }
         finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
     }
