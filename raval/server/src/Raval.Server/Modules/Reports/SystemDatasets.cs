@@ -12,9 +12,10 @@ namespace Raval.Modules.Reports;
 /// <summary>
 /// Built-in datasets: process instances, tasks and the activity log (row security = the process module's rule:
 /// monitor permission on the process and its row filters, monitoring granted on a case's own ACL, or participation
-/// in the case), documents (the documents module's read scope: library rows and row filters, folder/document ACLs,
-/// drafts only for editors, approvers and their author), users (directory permission, contact fields sensitive),
-/// audit log (auditors) and AI usage (AI administrators).
+/// in the case), documents (the documents module's own read scope, DocAccess.Scope: library rows and row filters,
+/// folder/document ACLs and their row filters, and the version each person reads — the current draft only for editors,
+/// approvers and its author, whose status, file and time the others do not see), users (directory permission, contact
+/// fields sensitive), audit log (auditors) and AI usage (AI administrators).
 /// </summary>
 public static partial class SystemDatasets
 {
@@ -157,28 +158,21 @@ public static partial class SystemDatasets
             Key = "documents", Label = "اسناد", Noun = "سند", Group = "document",
             Description = "هر سند کتابخانه‌ها یک ردیف است.",
             Synonyms = ["سند", "مدرک", "فایل", "مستند", "بخشنامه", "پرونده الکترونیک"],
-            // ls: the library's securable; ds: the document's scope securable (its own or its nearest folder's, kept by the documents module)
-            From = "docs.documents d join docs.libraries l on l.id = d.library_id and l.deleted_at is null join iam.securables ls on ls.id = l.securable_id " +
-                   "left join iam.securables ds on ds.id = d.scope_securable_id",
+            // the scope joins what the documents module reads with (DocAccess: l the library, ls its securable, ds the document's
+            // scope securable, vis.vid the version the person reads) and vv, that version
+            From = "docs.documents d",
             DefaultTime = "createdAt", MeField = "createdBy", DefaultMeasureField = "sizeMb",
             ScopeOf = (sc, _, ct) => DocumentScope(sc, ct),
             Fields =
             [
                 Ref(FieldType.Library, "library", "کتابخانه", "d.library_id", ["مخزن", "کتابخانه اسناد"]),
-                Select("status", "وضعیت", "d.status", DocStatus, ["وضعیت سند"]),
-                Select("fileKind", "نوع فایل", """
-                    case when d.content_type ilike '%pdf%' then 'pdf'
-                         when d.content_type ilike '%word%' or d.content_type ilike '%msword%' then 'word'
-                         when d.content_type ilike '%sheet%' or d.content_type ilike '%excel%' then 'excel'
-                         when d.content_type ilike '%presentation%' or d.content_type ilike '%powerpoint%' then 'powerpoint'
-                         when d.content_type ilike 'image/%' then 'image'
-                         when d.content_type ilike 'text/%' then 'text' else 'other' end
-                    """, FileKinds, ["قالب فایل", "نوع سند"]),
-                Num("sizeMb", "حجم", "d.size / 1048576.0", "mb", "مگابایت", ["اندازه", "حجم فایل"]),
+                Select("status", "وضعیت", Seen("d.status", "vv.status"), DocStatus, ["وضعیت سند"]),
+                Select("fileKind", "نوع فایل", FileKindSql(Seen("d.content_type", "vv.content_type")), FileKinds, ["قالب فایل", "نوع سند"]),
+                Num("sizeMb", "حجم", $"{Seen("d.size", "vv.size")} / 1048576.0", "mb", "مگابایت", ["اندازه", "حجم فایل"]),
                 Date("createdAt", "تاریخ بارگذاری", "d.created_at", ["تاریخ ایجاد", "زمان بارگذاری"]),
-                Date("updatedAt", "آخرین تغییر", "d.updated_at", ["تاریخ تغییر"]),
+                Date("updatedAt", "آخرین تغییر", Seen("d.updated_at", "vv.created_at"), ["تاریخ تغییر"]),
                 Ref(FieldType.User, "createdBy", "بارگذاری‌کننده", "d.created_by", ["ایجاد کننده", "نویسنده"]),
-                Select("indexStatus", "وضعیت نمایه", "d.index_status", IndexStatus, ["نمایه"]),
+                Select("indexStatus", "وضعیت نمایه", Seen("d.index_status", "vv.index_status"), IndexStatus, ["نمایه"]),
                 new FieldDef
                 {
                     Key = "tags", Label = "برچسب", Type = FieldType.Multi, ElementType = FieldType.Text, Sql = "d.tags", Kind = FieldKind.TextArray,
@@ -373,59 +367,40 @@ public static partial class SystemDatasets
         return list;
     }
 
-    /// <summary>Document fields that access row filters (on a library securable) may name — the documents module's own
-    /// resolution (DocAccess.Field: built-in names and the library's metadata columns, typed).</summary>
-    public static (string Sql, FieldKind Kind)? DocumentRowField(string name, LibrarySettings library) => DocAccess.Field(name, library);
+    /// <summary>
+    /// A column of the version the person reads (DocAccess: <c>vis.vid</c>, <c>vv</c> that version): the document's own — those
+    /// of its current version — when they read the current version, else the version's. The documents module lists documents
+    /// so (DocumentService.List): readers of the published version do not get the draft's status, file or time.
+    /// </summary>
+    private static string Seen(string current, string version) => $"(case when vis.vid = d.current_version_id then {current} else {version} end)";
 
-    /// <summary>A document follows its library's permissions: no securable of its own or of a folder, or one with the library's ACL.</summary>
-    private const string SameAcl = "(ds.id is null or ds.acl_id = ls.acl_id)";
-    private const string OwnAcl = "(ds.id is not null and ds.acl_id <> ls.acl_id)";
+    private static string FileKindSql(string contentType) => $"""
+        case when {contentType} ilike '%pdf%' then 'pdf'
+             when {contentType} ilike '%word%' or {contentType} ilike '%msword%' then 'word'
+             when {contentType} ilike '%sheet%' or {contentType} ilike '%excel%' then 'excel'
+             when {contentType} ilike '%presentation%' or {contentType} ilike '%powerpoint%' then 'powerpoint'
+             when {contentType} ilike 'image/%' then 'image'
+             when {contentType} ilike 'text/%' then 'text' else 'other' end
+        """;
+
+    /// <summary>The version a person reads, after the documents module's joins (which define <c>vis</c>).</summary>
+    private const string VisibleVersion = " left join docs.document_versions vv on vv.id = vis.vid";
 
     /// <summary>
-    /// Documents a person may see — the documents module's read scope (DocAccess.Scope): documents under their library's
-    /// ACL by the library's row access (all rows or the row filters of the granting assignments), documents under unique
-    /// permissions (their own or a folder's) by that ACL; and only when the person sees a version of it — a published one,
-    /// or the current draft for those who edit or approve there and for its author.
-    /// Predicate over aliases <c>d</c> (docs.documents), <c>l</c> (its library), <c>ls</c> (the library's securable) and
-    /// <c>ds</c> (the document's scope securable: its own or its nearest folder's).
+    /// Documents a person may see — the documents module's own read scope (DocAccess.Scope, the SQL of its lists, counts,
+    /// search and retrieval): documents under their library's ACL by the library's row access (all rows or the row filters of
+    /// the granting assignments), documents under unique permissions (their own or a folder's) by that ACL and its row
+    /// filters; and only when the person reads a version of it — the published one, or the current draft for those who edit
+    /// or approve there and for its author. The scope brings its joins (<c>l</c> the library, <c>ls</c> its securable,
+    /// <c>ds</c> the document's scope securable, <c>vis</c> the version read) and <c>vv</c>, that version.
     /// </summary>
     public static async Task<Scope> DocumentScope(ScopeContext sc, CancellationToken ct)
     {
-        const string live = "d.deleted_at is null";
-        if (await sc.SeesEverything(ct)) return new Scope { Predicate = live };
-        var p = await sc.Principals(ct);
-        if (p is null || !p.Active) return Scope.Hidden;
+        if (!sc.IsSystem && await sc.Principals(ct) is not { Active: true }) return Scope.Hidden;
+        var read = await sc.Documents.Scope(sc.Who, await sc.Documents.Libraries(ct: ct), ct: ct);
         var ps = new SqlParams("sd");
-        var ctx = await sc.Condition(ct);
-        var libs = await sc.Db.Query<(Guid Id, Guid SecurableId, JsonObject? Settings)>("select id, securable_id, settings from docs.libraries where deleted_at is null", ct: ct);
-        var all = new List<Guid>();
-        var drafts = new List<Guid>();
-        var filtered = new List<string>();
-        var n = 0;
-        foreach (var (id, sec, settings) in libs)
-        {
-            var rows = await sc.Rows(sec, Perm.ViewItems, ct);
-            if (rows.Allowed)
-            {
-                if (rows.All) all.Add(id);
-                else
-                {
-                    var library = LibrarySettings.From(settings);
-                    var dp = new DynamicParameters();
-                    var compiler = new ConditionSql(name => DocumentRowField(name, library), ctx, dp, $"sdf{n++}_");
-                    var filter = string.Join(" or ", rows.Filters.Select(f => compiler.Compile(f)));
-                    ps.Merge(dp);
-                    filtered.Add($"(l.id = {ps.Add(id)} and ({filter}))");
-                }
-            }
-            if ((await sc.Rows(sec, Perm.EditItems, ct)).All || (await sc.Rows(sec, Perm.ApproveItems, ct)).All) drafts.Add(id);
-        }
-        var libraryRows = string.Join(" or ", filtered.Prepend($"l.id = any({ps.Add(all.ToArray())})"));
-        var access = $"(({SameAcl} and ({libraryRows})) or ({OwnAcl} and ds.acl_id = any({ps.Add((await sc.ViewAcls(ct)).ToArray())})))";
-        var draftAcls = (await sc.Access.AclIdsWith(sc.Who, Perm.EditItems, ct)).Union(await sc.Access.AclIdsWith(sc.Who, Perm.ApproveItems, ct)).ToArray();
-        var draft = $"(({SameAcl} and l.id = any({ps.Add(drafts.ToArray())})) or ({OwnAcl} and ds.acl_id = any({ps.Add(draftAcls)}))" +
-                    $" or exists (select 1 from docs.document_versions cv where cv.id = d.current_version_id and cv.created_by = {ps.Add(p.UserId)}))";
-        return new Scope { Predicate = $"{live} and {access} and (d.published_version_id is not null or {draft})", Args = ps.Values };
+        ps.Merge(read.Args());
+        return new Scope { Joins = read.Joins + VisibleVersion, Predicate = read.Where, Args = ps.Values };
     }
 
     public static JsonObject? AsObject(JsonNode? n) => n as JsonObject;

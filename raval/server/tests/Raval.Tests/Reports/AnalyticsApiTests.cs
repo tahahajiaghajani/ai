@@ -87,31 +87,41 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
     [DbFact]
     public async Task SlaRiskForTheKartable()
     {
-        // a fresh task next to the old overdue ones
-        var instance = S.Instances.First(i => i.Variant == "open").Id;
-        var fresh = Guid.CreateVersion7();
-        await fx.App.Database.Db.Exec("""
-            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
-            values (@fresh, @instance, @p, 'review', 'بررسی کارشناس', @clerk, 'open', now() - interval '10 minutes', now() + interval '10 days')
-            """, new { fresh, instance, p = S.Process, clerk = S.Clerk2 });
-        var old = await fx.App.Database.Db.Scalar<Guid>("select id from bpm.tasks where status = 'open' and id <> @fresh order by created_at limit 1", new { fresh });
+        // working time is the whole week here: the seed places its tasks relative to now, so with office hours the history of
+        // the step reads as no working time at all at some hours of the week (night and weekend tasks), and the fresh task's
+        // risk depended on when the tests ran
+        var settings = fx.App.Services.GetRequiredService<Raval.Core.Settings.SettingsService>();
+        var calendar = await settings.Get<Raval.Core.Settings.CalendarSettings>();
+        await settings.Set(new Raval.Core.Settings.CalendarSettings { WorkDays = [0, 1, 2, 3, 4, 5, 6], WorkStart = "00:00", WorkEnd = "23:59" }, null);
+        try
+        {
+            // a fresh task next to the old overdue ones
+            var instance = S.Instances.First(i => i.Variant == "open").Id;
+            var fresh = Guid.CreateVersion7();
+            await fx.App.Database.Db.Exec("""
+                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+                values (@fresh, @instance, @p, 'review', 'بررسی کارشناس', @clerk, 'open', now() - interval '10 minutes', now() + interval '10 days')
+                """, new { fresh, instance, p = S.Process, clerk = S.Clerk2 });
+            var old = await fx.App.Database.Db.Scalar<Guid>("select id from bpm.tasks where status = 'open' and id <> @fresh order by created_at limit 1", new { fresh });
 
-        var clerk2 = await fx.App.Login("rpt_clerk2");
-        var risks = await clerk2.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old},{Guid.NewGuid()}");
-        Assert.Equal(2, risks.AsArray().Count);
-        Assert.Equal(fresh.ToString(), risks[0]!["taskId"]!.ToString()); // the caller's order
-        Assert.Equal("low", risks[0]!["level"]!.ToString());
-        Assert.Equal("ریسک کم", risks[0]!["levelLabel"]!.ToString());
-        Assert.Equal("breached", risks[1]!["level"]!.ToString());
-        Assert.Null(risks[0]!["samples"]); // history size only for monitors
+            var clerk2 = await fx.App.Login("rpt_clerk2");
+            var risks = await clerk2.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old},{Guid.NewGuid()}");
+            Assert.Equal(2, risks.AsArray().Count);
+            Assert.Equal(fresh.ToString(), risks[0]!["taskId"]!.ToString()); // the caller's order
+            Assert.Equal("low", risks[0]!["level"]!.ToString());
+            Assert.Equal("ریسک کم", risks[0]!["levelLabel"]!.ToString());
+            Assert.Equal("breached", risks[1]!["level"]!.ToString());
+            Assert.Null(risks[0]!["samples"]); // history size only for monitors
 
-        var monitor = await fx.App.Login("rpt_monitor");
-        var open = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
-        Assert.Equal("breached", open[0]!["level"]!.ToString());
-        Assert.NotNull(open.AsArray().First(r => r!["taskId"]!.ToString() == fresh.ToString())!["samples"]);
+            var monitor = await fx.App.Login("rpt_monitor");
+            var open = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
+            Assert.Equal("breached", open[0]!["level"]!.ToString());
+            Assert.NotNull(open.AsArray().First(r => r!["taskId"]!.ToString() == fresh.ToString())!["samples"]);
 
-        var nobody = await fx.App.Login("rpt_nobody");
-        Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
+            var nobody = await fx.App.Login("rpt_nobody");
+            Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
+        }
+        finally { await settings.Set(calendar, null); }
     }
 
     [DbFact]

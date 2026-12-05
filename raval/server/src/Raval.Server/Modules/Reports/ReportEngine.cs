@@ -10,6 +10,8 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Settings;
+using Raval.Modules.Documents;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 
 namespace Raval.Modules.Reports;
 
@@ -77,12 +79,14 @@ public sealed class ReportCache
 /// transaction with a statement timeout, then labels (options, people, units, Jalali buckets), zero-filled time
 /// gaps, a «سایر» row, grand totals and the comparison with the previous period.
 /// </summary>
-public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, SettingsService settings, ReportCache cache, ILogger<ReportEngine> log)
+public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, SettingsService settings, ReportCache cache, DocAccess documents,
+    RecordSecurity records, ILogger<ReportEngine> log)
 {
     public const string Empty = "(خالی)";
 
     /// <param name="containerOnly">see <see cref="ScopeContext.ContainerOnly"/></param>
-    public ScopeContext Context(UserContext who, bool containerOnly = false) => new(who, access, db) { ContainerOnly = containerOnly };
+    public ScopeContext Context(UserContext who, bool containerOnly = false) =>
+        new(who, access, db) { ContainerOnly = containerOnly, Documents = documents, Records = records };
 
     public Task<(DatasetDef Dataset, Scope Scope)> Resolve(ScopeContext sc, string? key, CancellationToken ct = default) => catalog.Resolve(sc, key, ct);
 
@@ -107,13 +111,13 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         var q = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows);
         var raw = await Execute(q, s, ct);
         var truncated = raw.Rows.Count > q.Limit;
-        var rows = ToRows(q.Columns, raw.Rows.Take(q.Limit));
+        var rows = ToRows(q, raw.Rows.Take(q.Limit));
 
         JsonObject? totals = null;
         if (spec.Measures.Count > 0 && spec.Dimensions.Count > 0)
         {
             var tq = QueryCompiler.Compile(ds, spec, scope, ctx, period, s.MaxRows, grandTotal: true);
-            totals = ToRows(tq.Columns, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
+            totals = ToRows(tq, (await Execute(tq, s, ct)).Rows).FirstOrDefault();
         }
         else if (spec.Measures.Count > 0 && spec.Dimensions.Count == 0) totals = rows.FirstOrDefault()?.DeepClone() as JsonObject;
 
@@ -136,14 +140,14 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 if (cut < prevPeriod.To) prevPeriod = new Period(prevPeriod.From, cut, prevPeriod.Label + " تا روز مشابه");
             }
             var pq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows);
-            var prevRows = ToRows(pq.Columns, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
+            var prevRows = ToRows(pq, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
             var prev = new QueryResult { Columns = pq.Columns, Rows = prevRows };
             GapFill(prev, spec, prevPeriod, sc.NowUtc);
             MergePrevious(result, prev, spec, period, prevPeriod);
             if (spec.Dimensions.Count > 0)
             {
                 var ptq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows, grandTotal: true);
-                var ptot = ToRows(ptq.Columns, (await Execute(ptq, s, ct)).Rows).FirstOrDefault();
+                var ptot = ToRows(ptq, (await Execute(ptq, s, ct)).Rows).FirstOrDefault();
                 if (ptot is not null && result.Totals is not null) Change(result.Totals, ptot, result.Measures);
             }
             else if (result.Totals is not null && result.Rows.FirstOrDefault() is { } r0)
@@ -223,21 +227,30 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         _ => JsonValue.Create(Convert.ToString(v, CultureInfo.InvariantCulture)),
     };
 
-    private static List<JsonObject> ToRows(List<ResultColumn> cols, IEnumerable<object?[]> raw) =>
+    /// <summary>Rows of a query's result: each column's value, and on the rows that do not show a dimension's value its mask in
+    /// its place (<see cref="CompiledQuery.Masks"/>).</summary>
+    private static List<JsonObject> ToRows(CompiledQuery q, IEnumerable<object?[]> raw) =>
         raw.Select(values =>
         {
             var o = new JsonObject();
+            var cols = q.Columns;
             for (var i = 0; i < cols.Count && i < values.Length; i++)
             {
                 var v = values[i];
                 if (cols[i].Role == "measure" && v is decimal d && cols[i].Agg is "avg" or "median" or "p90") v = Math.Round(d, 6);
                 o[cols[i].Key] = Json(v);
             }
+            foreach (var (index, key) in q.Masks)
+                if (index < values.Length && values[index] is string mask) o[key] = mask;
             return o;
         }).ToList();
 
     // ------------------------------------------------------------------------------------------ labels
-    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names, «بله/خیر».</summary>
+    /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>
+    private static bool IsMask(string s) => s.StartsWith("••••", StringComparison.Ordinal);
+
+    /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names, «بله/خیر». A masked
+    /// column keeps the mask; the values it shows on rows the person reads them on are labelled as anywhere else.</summary>
     public async Task Label(List<ResultColumn> cols, List<JsonObject> rows, CancellationToken ct)
     {
         foreach (var c in cols.Where(c => c.Role == "dimension"))
@@ -245,8 +258,8 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             var f = c.Def;
             var type = f is null ? FieldType.Text : f.Type == FieldType.Multi ? f.ElementType : f.Type;
             Dictionary<string, string>? names = null;
-            if (!c.Masked && c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
-                names = await Names(type, rows.Select(r => r[c.Key] is JsonValue v ? ConditionStr(v) : null).Where(x => x is not null)!, ct);
+            if (c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
+                names = await Names(type, rows.Select(r => r[c.Key] is JsonValue v ? ConditionStr(v) : null).Where(x => x is not null && !(c.Masked && IsMask(x)))!, ct);
             foreach (var r in rows)
             {
                 var v = r[c.Key];
@@ -256,7 +269,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 else
                 {
                     var s = ConditionStr(v);
-                    label = c.Masked ? s
+                    label = c.Masked && (IsMask(s) || s.Length == 0) ? s
                         : type == FieldType.Bool ? (s == "true" ? "بله" : s == "false" ? "خیر" : s)
                         : names is not null ? names.GetValueOrDefault(s.ToLowerInvariant()) ?? s
                         : f?.OptionLabel(s) ?? OptionLabelLoose(f, s) ?? (type == FieldType.Number ? Raval.Core.Persian.PersianText.ToPersianDigits(s) : s);

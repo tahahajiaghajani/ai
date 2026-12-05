@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using Dapper;
 using Raval.Core.Conditions;
 using Raval.Core.Http;
+using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 
 namespace Raval.Modules.Reports;
 
@@ -128,6 +129,9 @@ public sealed class CompiledQuery
     public required List<ResultColumn> Columns { get; init; }
     /// <summary>Rows wanted; the SQL fetches one more to know whether the result was cut.</summary>
     public required int Limit { get; init; }
+    /// <summary>Selected after the columns: the mask of a dimension on the rows that do not show its value (index in the
+    /// selected values → the dimension's key), null on the rows that do. The row's value takes it (ReportEngine).</summary>
+    public IReadOnlyList<(int Index, string Key)> Masks { get; init; } = [];
 
     /// <summary>SQL text + parameter values: identical keys return identical rows, so people with the same access share entries.</summary>
     public string CacheKey
@@ -154,6 +158,37 @@ public static class QueryCompiler
     public static readonly string[] CompareModes = ["previous_period", "previous_year"];
 
     public static bool Masked(FieldDef f, Scope s) => f.Sensitive && !s.ViewSensitive;
+
+    /// <summary>
+    /// Whether values of a field sensitive on some rows (<see cref="Scope.Secret"/>) decide a spec's result — which rows
+    /// match (a filter, the time range), their groups (a dimension of an aggregated report, a time bucket), their order (a
+    /// sort, and with a limit which rows are listed) or a figure (an aggregate other than counting where it is filled) — as
+    /// the records list's rule reads it ("when sensitive values decide a filter, sort or group, only records whose sensitive
+    /// values the person may read take part"). Values a listing only shows are masked row by row instead.
+    /// </summary>
+    public static bool BySensitive(DatasetDef ds, QuerySpec spec, Scope scope, FieldDef? timeField)
+    {
+        bool Secret(string? key) => ds.Field(key) is { } f && scope.Secret(f);
+        var raw = spec.Measures.Count == 0;
+        return spec.Dimensions.Any(d => Secret(d.Field) && (!raw || d.Bucket is not null))
+            || spec.Measures.Any(m => ds.Field(m.Field) is { } f && scope.Secret(f) && !(m.Agg == "count" && f.Type != FieldType.Bool))
+            || FilterFields(spec.Filters).Any(Secret)
+            || timeField is not null && scope.Secret(timeField)
+            || spec.Sort.Any(s => SortPosition(spec, s.By) is int p && p <= spec.Dimensions.Count && Secret(spec.Dimensions[p - 1].Field));
+    }
+
+    /// <summary>
+    /// The rows a dimension shows its values on — SQL over the dataset's rows, "false" when it shows none — or null when it
+    /// shows them on every row; the other rows show the mask. A field masked for the person shows the values of the rows
+    /// whose sensitive values they read all the same (a record's own ACL granting «دیدن داده‌های حساس»,
+    /// <see cref="Scope.SensitiveRows"/>); a field sensitive on some rows, listed by someone who has that right on the
+    /// container, is masked on the rows whose own ACL withholds it — unless the query keeps to the rows they read it on
+    /// (<paramref name="readableOnly"/>, <see cref="BySensitive"/>).
+    /// </summary>
+    private static string? Shown(FieldDef f, Scope scope, bool readableOnly) =>
+        Masked(f, scope) ? scope.SensitiveRows ?? "false"
+        : scope.ViewSensitive && !readableOnly && scope.SensitiveRows is { } readable && scope.Secret(f) ? readable
+        : null;
 
     /// <summary>Checks a spec against the dataset; throws 422 with Persian messages.</summary>
     public static void Validate(DatasetDef ds, QuerySpec spec, Scope scope, int maxRows)
@@ -378,31 +413,57 @@ public static class QueryCompiler
         var select = new List<string>();
         var joins = new List<string>();
         var cols = new List<ResultColumn>();
+        var masks = new List<(string Sql, string Key)>();
         var raw = spec.Measures.Count == 0;
         var dims = grandTotal ? [] : spec.Dimensions;
+        FieldDef? timeField = null;
+        if (period is not null)
+        {
+            timeField = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
+            if (Masked(timeField, scope)) throw ApiException.BadRequest($"«{timeField.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
+        }
+        // rows whose sensitive values the person may not read take no part where sensitive values decide the result
+        var readableOnly = scope.ViewSensitive && scope.SensitiveRows is not null && BySensitive(ds, spec, scope, timeField);
 
         for (var i = 0; i < dims.Count; i++)
         {
             var d = dims[i];
             var f = ds.Field(d.Field)!;
-            var masked = Masked(f, scope);
-            string expr;
+            var shown = Shown(f, scope, readableOnly);
+            string expr, mask;
             if (f.Type == FieldType.Multi)
             {
-                joins.Add(f.ArrayIsJsonb ? $"left join lateral {f.ArraySql} mv{i} on true" : $"left join lateral unnest({f.ArraySql}) as mv{i}(v) on true");
+                // a row per value shown; a masked list is one mask, however many values it holds (the records list masks a list
+                // whole, RecordSecurity.Mask): only the lists of the rows that show them are unnested
+                if (shown is null)
+                    joins.Add(f.ArrayIsJsonb ? $"left join lateral {f.ArraySql} mv{i} on true" : $"left join lateral unnest({f.ArraySql}) as mv{i}(v) on true");
+                else if (shown != "false")
+                    joins.Add($"left join lateral (select x.v from {(f.ArrayIsJsonb ? $"{f.ArraySql} x" : $"unnest({f.ArraySql}) as x(v)")} where {shown}) mv{i} on true");
                 expr = $"mv{i}.v";
+                mask = $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
             }
-            else expr = f.Sql;
+            else
+            {
+                expr = f.Sql;
+                mask = $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
+            }
             // masking wins over a time bucket: a bucket of a masked date would be its value
-            var bucket = masked ? null : d.Bucket;
-            if (masked) expr = $"rpt.mask(({expr})::text, {(f.Mask == "last4" ? "'last4'" : "'all'")})";
+            var bucket = shown is null ? d.Bucket : null;
+            if (shown == "false") expr = mask;
+            else if (shown is not null)
+            {
+                // the rows that show the value keep it as it is (its type, order and labels); the others show the mask, selected
+                // apart and put in its place (ReportEngine) — a masked list has no value joined to it
+                masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}"));
+                if (f.Type != FieldType.Multi) expr = $"(case when {shown} then {expr} end)";
+            }
             else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             select.Add($"{expr} as d{i}");
             var type = bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
             cols.Add(new ResultColumn
             {
-                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = masked ? "text" : type, Field = f.Key, Bucket = bucket,
-                Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = masked, Def = f,
+                Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = shown == "false" ? "text" : type, Field = f.Key, Bucket = bucket,
+                Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = shown is not null, Def = f,
             });
         }
         for (var j = 0; j < spec.Measures.Count; j++)
@@ -419,6 +480,11 @@ public static class QueryCompiler
             });
         }
 
+        // the masks of the rows that do not show a dimension's value, after the columns (grouped and ordered with them)
+        var firstMask = dims.Count + spec.Measures.Count + 1;
+        var maskPositions = Enumerable.Range(firstMask, masks.Count).ToList();
+        for (var k = 0; k < masks.Count; k++) select.Add($"{masks[k].Sql} as x{k}");
+
         var where = new List<string> { "(" + scope.Predicate + ")" };
         if (spec.Filters is not null && !Condition.IsEmpty(spec.Filters))
         {
@@ -427,18 +493,16 @@ public static class QueryCompiler
             where.Add(compiler.Compile(spec.Filters));
             ps.Merge(dp);
         }
-        if (period is not null)
-        {
-            var tf = ds.Field(spec.TimeRange?.Field ?? ds.DefaultTime) ?? throw ApiException.BadRequest("فیلد بازهٔ زمانی پیدا نشد.");
-            if (Masked(tf, scope)) throw ApiException.BadRequest($"«{tf.Label}» محرمانه است؛ بازهٔ زمانی بر اساس آن ممکن نیست.");
-            where.Add($"({tf.Sql}) >= {ps.Add(period.From)} and ({tf.Sql}) < {ps.Add(period.To)}");
-        }
+        if (period is not null && timeField is not null)
+            where.Add($"({timeField.Sql}) >= {ps.Add(period.From)} and ({timeField.Sql}) < {ps.Add(period.To)}");
+        if (readableOnly) where.Add($"({scope.SensitiveRows})");
 
         var sql = new StringBuilder("select ").Append(string.Join(", ", select))
             .Append(" from ").Append(ds.From);
+        if (!string.IsNullOrEmpty(scope.Joins)) sql.Append(' ').Append(scope.Joins);
         foreach (var j in joins) sql.Append(' ').Append(j);
         sql.Append(" where ").Append(string.Join(" and ", where));
-        if (!raw && dims.Count > 0) sql.Append(" group by ").Append(string.Join(", ", Enumerable.Range(1, dims.Count)));
+        if (!raw && dims.Count > 0) sql.Append(" group by ").Append(string.Join(", ", Enumerable.Range(1, dims.Count).Concat(maskPositions)));
 
         var limit = grandTotal ? 1 : Math.Clamp(spec.Limit ?? (raw ? 500 : dims.Count == 0 ? 1 : 1000), 1, maxRows);
         if (!grandTotal && (dims.Count > 0))
@@ -455,9 +519,13 @@ public static class QueryCompiler
                 foreach (var i in timeDims) if (used.Add(i + 1)) order.Add($"{i + 1} asc nulls last");
             }
             for (var i = 0; i < dims.Count; i++) if (used.Add(i + 1)) order.Add($"{i + 1} asc nulls last");
+            order.AddRange(maskPositions.Select(p => $"{p} asc nulls last"));
             sql.Append(" order by ").Append(string.Join(", ", order));
         }
         sql.Append(" limit ").Append(limit + 1);
-        return new CompiledQuery { Sql = sql.ToString(), Params = ps, Columns = cols, Limit = limit };
+        return new CompiledQuery
+        {
+            Sql = sql.ToString(), Params = ps, Columns = cols, Limit = limit, Masks = masks.Select((m, k) => (firstMask - 1 + k, m.Key)).ToList(),
+        };
     }
 }

@@ -13,7 +13,7 @@ import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
-import { reportsApi, saveDataUrl, type Dashboard, type TimeRange, type Widget, type WidgetRun } from "./api";
+import { reportsApi, saveDataUrl, type Dashboard, type DashboardInput, type TimeRange, type Widget, type WidgetRun } from "./api";
 import { CHART_NAMES, PRESETS } from "./format";
 import { KpiTiles, ReportChart } from "./charts/ReportChart";
 import { fittingTypes } from "./charts/options";
@@ -115,6 +115,12 @@ function WidgetView({ w, run, infographic, height }: { w: Widget; run?: WidgetRu
  * missing range means «the stored one» to the server), so the widgets keep their own reports' ranges. */
 export const runTimeRange = (effective: TimeRange | null): TimeRange => effective ?? { preset: "all" };
 
+/** What the viewer has chosen (period and unit): the dashboard runs with it and its Excel file is made with it. */
+export const dashboardInput = (effective: TimeRange | null, unitId?: string | null): DashboardInput => ({
+  timeRange: runTimeRange(effective),
+  filters: unitId ? [{ field: "@unit", op: "eq", value: unitId }] : undefined,
+});
+
 export function DashboardPage() {
   const { id } = useParams();
   const [params] = useSearchParams();
@@ -133,11 +139,23 @@ export function DashboardPage() {
   const d = draft ?? dash.data;
   const storedTime = useMemo(() => (dash.data?.filters.find((f) => f.type === "time")?.value ?? null) as TimeRange | null, [dash.data]);
   const effectiveTime = time === undefined ? storedTime : time;
+  const input = dashboardInput(effectiveTime, unit?.id);
   const run = useQuery({
     queryKey: ["dashboard-run", id, effectiveTime, unit?.id, dash.dataUpdatedAt],
-    queryFn: () => reportsApi.runDashboard(id!, { timeRange: runTimeRange(effectiveTime), filters: unit ? [{ field: "@unit", op: "eq", value: unit.id }] : undefined }),
+    queryFn: () => reportsApi.runDashboard(id!, input),
     enabled: !!dash.data,
   });
+  const [exporting, setExporting] = useState(false);
+  const exportExcel = async () => {
+    setExporting(true);
+    try {
+      await reportsApi.exportDashboard(id!, input);
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setExporting(false);
+    }
+  };
   const reports = useQuery({ queryKey: ["reports", d?.workspaceId ?? "all", ""], queryFn: () => reportsApi.list(d?.workspaceId), enabled: editing && !!d });
 
   if (dash.isLoading) return <div className="page"><Spin /></div>;
@@ -199,7 +217,7 @@ export function DashboardPage() {
               {manage && !editing && <Button icon={<EditOutlined />} onClick={() => { setDraft(structuredClone(dash.data!)); setEditing(true); }}>ویرایش</Button>}
               {editing && <Button onClick={() => { setDraft(null); setEditing(false); }}>انصراف</Button>}
               <Button icon={<PrinterOutlined />} onClick={() => window.print()}>چاپ / PDF</Button>
-              <Button icon={<FileExcelOutlined />} onClick={() => { window.location.href = `/api/dashboards/${d.id}/export`; }}>اکسل</Button>
+              <Button icon={<FileExcelOutlined />} loading={exporting} onClick={exportExcel}>اکسل</Button>
               {manage && !editing && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)} />}
               {d.permissions.includes("manage_permissions") && !editing && <Button icon={<LockOutlined />} onClick={() => setPerm(true)} />}
               {manage && !editing && (

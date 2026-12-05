@@ -54,9 +54,15 @@ public sealed class ReportsModule : IModule
         };
     }
 
-    private static bool UsesSensitive(DatasetDef ds, QuerySpec spec) =>
-        spec.Dimensions.Any(d => ds.Field(d.Field)?.Sensitive == true) || spec.Measures.Any(m => ds.Field(m.Field)?.Sensitive == true)
-        || QueryCompiler.FilterFields(spec.Filters).Any(f => ds.Field(f)?.Sensitive == true);
+    /// <summary>Whether a spec reads a field that is sensitive on some rows — its own flag, or (forms) an older version's, whose
+    /// records keep it sensitive (<see cref="Scope.Secret"/>) — in a dimension, a measure, a filter or its time range (a
+    /// filter on its field): nothing of such a report goes to a model.</summary>
+    private static bool UsesSensitive(DatasetDef ds, QuerySpec spec, Scope scope)
+    {
+        bool Secret(string? key) => ds.Field(key) is { } f && scope.Secret(f);
+        return spec.Dimensions.Any(d => Secret(d.Field)) || spec.Measures.Any(m => Secret(m.Field)) || QueryCompiler.FilterFields(spec.Filters).Any(Secret)
+            || spec.TimeRange is { } range && Secret(range.Field ?? ds.DefaultTime);
+    }
 
     private static QuerySpec Spec(JsonNode? n)
     {
@@ -124,7 +130,7 @@ public sealed class ReportsModule : IModule
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, req.Polish == false ? null : "بازنویسی با هوش مصنوعی در دسترس نیست."));
             // the RQL text's conditions count too (on a sensitive field, nothing of the report goes to the model)
-            if (UsesSensitive(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct)))
+            if (UsesSensitive(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct), scope))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, "گزارش فیلد محرمانه دارد؛ متن با هوش مصنوعی بازنویسی نشد."));
             return Results.Ok(await Narrative.Polish(ai, new AiCaller(who.User?.Id, "reports.narrative", AiPriority.Standard), req.Title ?? NlService.Describe(ds, spec), facts, ct));
         });
@@ -285,11 +291,14 @@ public sealed class ReportsModule : IModule
             }
             return Results.Ok(new { id, widgets, timeRange = time });
         });
-        d.MapGet("/{id:guid}/export", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, CancellationToken ct) =>
+        // the Excel file of a dashboard as the viewer sees it: the same run-time period and unit as /run (POST), or the stored
+        // filters as the dashboard opens (GET)
+        async Task<IResult> ExportDashboard(Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
+            CancellationToken ct)
         {
             var (dash, _) = await store.DashboardFor(who, id, Perm.ExportData, ct);
             var sc = engine.Context(who);
-            var (time, filters) = Globals(dash, null);
+            var (time, filters) = Globals(dash, input);
             var sheets = new List<ExportSheet>();
             foreach (var w in dash.Layout.OfType<JsonObject>())
             {
@@ -306,9 +315,13 @@ public sealed class ReportsModule : IModule
                 catch (ApiException) { /* widget not available to this person */ }
             }
             var bytes = ExcelExport.Workbook(sheets, who.DisplayName);
-            await audit.Write(who, "dashboard.exported", "dashboard", id.ToString(), new { dash.Title, sheets = sheets.Count }, dash.WorkspaceId, ct: ct);
+            await audit.Write(who, "dashboard.exported", "dashboard", id.ToString(), new { dash.Title, sheets = sheets.Count, timeRange = time, filters }, dash.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(dash.Title));
-        });
+        }
+        d.MapGet("/{id:guid}/export", (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, CancellationToken ct) =>
+            ExportDashboard(id, null, who, store, engine, access, audit, ct));
+        d.MapPost("/{id:guid}/export", (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
+            CancellationToken ct) => ExportDashboard(id, input, who, store, engine, access, audit, ct));
         d.MapGet("/{id:guid}/schedules", async (Guid id, UserContext who, ReportStore store, CancellationToken ct) =>
         {
             await store.DashboardFor(who, id, Perm.ManageReports, ct);
