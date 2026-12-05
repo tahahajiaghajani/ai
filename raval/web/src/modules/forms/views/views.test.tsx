@@ -274,6 +274,121 @@ describe("the board", () => {
   });
 });
 
+// ------------------------------------------------------------------------------------------ several cards
+
+describe("several cards of the board", () => {
+  const groups = (): GroupData[] => [
+    { value: "new", label: "ثبت‌شده", lane: null, laneLabel: null, count: 3, records: [record("a", { status: "new" }), record("b", { status: "new" }, { editable: false })] },
+    { value: "review", label: "در حال بررسی", lane: null, laneLabel: null, count: 1, records: [record("c", { status: "review" }, { version: 5 })] },
+  ];
+  const options = { field: "status", columns: [{ value: "new" }, { value: "review" }, { value: "rejected" }] };
+  const form = (permissions: string[]) => ({
+    id: "f1", key: "loan", title: "وام", kind: "list" as const, status: "published" as const, currentVersion: 1, workspaceId: "w1", securableId: "s1",
+    createdAt: "", updatedAt: "", permissions,
+  });
+  const op = { id: "b1", formId: "f1", action: "set", status: "queued", total: 1, processed: 0, succeeded: 0, unchanged: 0, failed: 0, skipped: 0,
+    cancelRequested: false, selection: "ids", changes: [], createdAt: "" };
+  const routes = () => ({
+    "POST /forms/f1/records/query": () => ({ data: { groups: groups(), total: 4, field: "status", limit: 20, offset: 0 } }),
+    "POST /forms/f1/records/bulk": () => ({ data: op }),
+  });
+  const card = (div: HTMLElement, name: string) => [...div.querySelectorAll<HTMLElement>(".rv-card")].find((x) => x.textContent!.includes(name))!;
+  const check = async (div: HTMLElement, name: string) => {
+    await act(async () => { card(div, name).querySelector<HTMLInputElement>(".rv-card-check input")!.click(); });
+  };
+  const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>(".ant-dropdown-menu-item")].find((i) => i.textContent!.includes(text));
+  const bulkMenu = async (div: HTMLElement) => {
+    const b = [...div.querySelectorAll("button")].find((x) => x.textContent!.includes("عملیات گروهی"))!;
+    await act(async () => { b.click(); });
+  };
+  const starts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.path === "/forms/f1/records/bulk").map((c) => c.body);
+
+  it("moves the chosen cards to a column as one bulk change, with the versions seen, leaving those already there", async () => {
+    const calls = fakeApi(routes());
+    const started: string[] = [];
+    const page = await render(<BoardView formId="f1" query={{ rql: "amount > 10" }} options={options} fields={fields} onOpen={() => {}}
+      bulk={{ form: form(["view", "edit"]), onStarted: (o) => started.push(o.id) }} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    await check(page.div, "وام a");
+    // Ctrl+click chooses instead of opening the record
+    await act(async () => { card(page.div, "وام c").dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true })); });
+    expect(page.div.textContent).toContain("۲ کارت انتخاب شده است.");
+    expect(card(page.div, "وام c").classList.contains("rv-chosen")).toBe(true);
+
+    await bulkMenu(page.div);
+    await act(async () => { menuItem("در حال بررسی")!.click(); });
+    await waitFor(() => starts(calls).length === 1, "the operation");
+    expect(starts(calls)[0]).toEqual({ action: "set", records: [{ id: "a", version: 2 }], set: { status: "review" } });
+    expect(started).toEqual(["b1"]);
+    expect(page.div.querySelectorAll(".rv-chosen")).toHaveLength(0);
+    // nothing moved one card at a time
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    await page.unmount();
+  });
+
+  it("chooses with Space, forgets with Escape, and a chosen card dragged takes the others along", async () => {
+    const calls = fakeApi(routes());
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}}
+      bulk={{ form: form(["view", "edit"]), onStarted: () => {} }} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const space = async (name: string, k = " ") => {
+      await act(async () => { card(page.div, name).dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true })); });
+    };
+    await space("وام a");
+    await space("وام c");
+    expect(page.div.textContent).toContain("۲ کارت انتخاب شده است.");
+    await space("وام c", "Escape");
+    expect(page.div.textContent).not.toContain("کارت انتخاب شده است.");
+
+    await space("وام a");
+    await space("وام c");
+    await dragTo(card(page.div, "وام a"), page.div.querySelectorAll(".rv-cell")[2]);
+    await waitFor(() => starts(calls).length === 1, "the operation");
+    expect(starts(calls)[0]).toEqual({ action: "set", records: [{ id: "a", version: 2 }, { id: "c", version: 5 }], set: { status: "rejected" } });
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    await page.unmount();
+  });
+
+  it("moves every card of a column, its next pages too, through the board's own query", async () => {
+    const calls = fakeApi(routes());
+    const page = await render(<BoardView formId="f1" query={{ viewId: "v1", q: "علی" }} options={options} fields={fields} onOpen={() => {}}
+      bulk={{ form: form(["view", "edit"]), onStarted: () => {} }} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    const head = page.div.querySelectorAll<HTMLElement>(".rv-col-head")[0];
+    await act(async () => { head.querySelector<HTMLButtonElement>("button")!.click(); });
+    // the other columns (a column does not move into itself)
+    const targets = [...document.querySelectorAll(".ant-dropdown-menu-item")].map((i) => i.textContent);
+    expect(targets).toEqual(["در حال بررسی", "ردشده"]);
+    await act(async () => { menuItem("ردشده")!.click(); });
+    await waitFor(() => !!document.querySelector(".ant-modal-confirm"), "the confirmation");
+    expect(document.querySelector(".ant-modal-confirm")!.textContent).toContain("۳ رکورد");
+    await act(async () => { document.querySelector<HTMLButtonElement>(".ant-modal-confirm-btns .ant-btn-primary")!.click(); });
+    await waitFor(() => starts(calls).length === 1, "the operation");
+    expect(starts(calls)[0]).toEqual({ action: "set", query: { viewId: "v1", q: "علی", group: { field: "status", values: ["new"] } }, set: { status: "rejected" } });
+    await page.unmount();
+  });
+
+  it("offers no move to a person who may not edit the form's records, and nothing without the records page", async () => {
+    fakeApi(routes());
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}}
+      bulk={{ form: form(["view"]), onStarted: () => {} }} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    expect(page.div.querySelector(".rv-col-head button")).toBeNull();
+    await check(page.div, "وام c");
+    await bulkMenu(page.div);
+    expect(menuItem("دنبال کردن")).toBeDefined();
+    expect(menuItem("ردشده")).toBeUndefined();
+    expect(menuItem("تغییر فیلد")).toBeUndefined();
+    await page.unmount();
+
+    fakeApi(routes());
+    const plain = await render(<BoardView formId="f1" query={{}} options={options} fields={fields} onOpen={() => {}} />);
+    await waitFor(() => plain.div.querySelectorAll(".rv-card").length === 3, "the cards");
+    expect(plain.div.querySelector(".rv-card-check")).toBeNull();
+    await plain.unmount();
+  });
+});
+
 // ------------------------------------------------------------------------------------------ timeline
 
 describe("the timeline", () => {

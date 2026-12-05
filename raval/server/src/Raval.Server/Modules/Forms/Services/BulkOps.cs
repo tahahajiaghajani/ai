@@ -267,10 +267,37 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
             if (RecordSecurity.LooksMasked(value)) throw Invalid(key, $"«{f.Label}» را دوباره وارد کنید.");
             var normalized = ValueNormalizer.Normalize(f, value);
             if (!FormValidator.Empty(normalized) && FormValidator.CheckType(f, normalized!) is { } error) errors[key] = [$"«{f.Label}»: {error}"];
+            else if (FieldTypes.Principals.Contains(f.Type) && !FormValidator.Empty(normalized))
+            {
+                // people, groups and units by the names the directory gives them (as the save takes them): the operation
+                // describes its values with them, and one that does not exist is refused before any record is touched
+                if (await Named(f, normalized!, ct) is { } named) { clean[key] = named; continue; }
+                errors[key] = [$"مورد انتخاب‌شده در «{f.Label}» پیدا نشد."];
+            }
             clean[key] = value?.DeepClone();
         }
         if (errors.Count > 0) throw ApiException.Validation(errors, errors.Count == 1 ? errors.First().Value[0] : "مقدارهای واردشده درست نیستند.");
         return clean;
+    }
+
+    /// <summary>A person, group or unit value (normalized; a list for «users») with the names the directory has, or null when
+    /// one of them does not exist (or is deleted).</summary>
+    private async Task<JsonNode?> Named(FieldDef f, JsonNode value, CancellationToken ct)
+    {
+        var list = value is JsonArray a ? a.OfType<JsonObject>().ToList() : value is JsonObject o ? [o] : [];
+        if (list.Count == 0 || (value is JsonArray all && all.Count != list.Count)) return null;
+        var ids = list.Select(p => Guid.TryParse(J.Str(p, "id"), out var g) ? g : Guid.Empty).ToArray();
+        if (ids.Contains(Guid.Empty)) return null;
+        var sql = f.Type switch
+        {
+            "group" => "select id, name from iam.groups where id = any(@ids) and deleted_at is null",
+            "orgUnit" => "select id, name from iam.org_units where id = any(@ids) and deleted_at is null",
+            _ => "select id, display_name from iam.users where id = any(@ids) and deleted_at is null",
+        };
+        var names = (await db.Query<(Guid Id, string Name)>(sql, new { ids = ids.Distinct().ToArray() }, ct)).ToDictionary(x => x.Id, x => x.Name);
+        if (ids.Any(id => !names.ContainsKey(id))) return null;
+        var named = list.Select((p, i) => (JsonNode?)new JsonObject { ["type"] = J.Str(p, "type"), ["id"] = ids[i].ToString(), ["name"] = names[ids[i]] }).ToArray();
+        return f.Type == "users" ? new JsonArray(named) : named[0];
     }
 
     /// <summary>A comment for every record: the rules of one comment, and nobody named with @ — a bulk comment does not

@@ -6,7 +6,7 @@ import { CalendarOutlined, DeleteOutlined, FieldTimeOutlined, PlusOutlined, Proj
 import { STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
 import type { SavedView } from "../api";
 import { isBoardField, isColorField, isLaneField, NO_VALUE_LABEL } from "./board";
-import { BoardView } from "./BoardView";
+import { BoardView, type BoardBulk } from "./BoardView";
 import { CalendarView } from "./CalendarView";
 import { TimelineView } from "./TimelineView";
 import {
@@ -119,16 +119,18 @@ export function LayoutBar({ layout, onLayout, options, onOptions, fields, disabl
 }
 
 /** The chosen layout over the page's query (view, filter, search or RQL); the table stays on the page itself. */
-export function LayoutBody({ layout, options, formId, query, fields, onOpen }: {
+export function LayoutBody({ layout, options, formId, query, fields, onOpen, bulk }: {
   layout: LayoutKind;
   options: LayoutOptions;
   formId: string;
   query: BaseQuery;
   fields: FieldComponent[];
   onOpen: (r: LayoutRecord) => void;
+  /** bulk changes of several cards (the board) */
+  bulk?: BoardBulk;
 }) {
   const o = layoutOptions(options, fields);
-  if (layout === "board") return <BoardView formId={formId} query={query} options={o.board} fields={fields} onOpen={onOpen} />;
+  if (layout === "board") return <BoardView formId={formId} query={query} options={o.board} fields={fields} onOpen={onOpen} bulk={bulk} />;
   if (layout === "calendar") return <CalendarView formId={formId} query={query} options={o.calendar} fields={fields} onOpen={onOpen} />;
   if (layout === "timeline") return <TimelineView formId={formId} query={query} options={o.timeline} fields={fields} onOpen={onOpen} />;
   return null;

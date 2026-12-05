@@ -21,6 +21,12 @@
 .rv-card-number { display: block; font-size: 12px; color: rgba(0, 0, 0, 0.45); text-align: end; }
 .rv-card-field { font-size: 12px; margin-top: 2px; word-break: break-word; }
 .rv-card-menu { position: absolute; top: 4px; inset-inline-end: 4px; }
+.rv-col-tools { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+/* several cards chosen for a bulk change: the checkbox shows on hover and focus, on every card while some are chosen */
+.rv-card.rv-selectable { padding-inline-start: 32px; }
+.rv-card-check { position: absolute; top: 7px; inset-inline-start: 9px; opacity: 0; transition: opacity 0.1s; }
+.rv-card:hover .rv-card-check, .rv-card:focus-within .rv-card-check, .rv-card:focus .rv-card-check, .rv-choosing .rv-card-check, .rv-card.rv-chosen .rv-card-check { opacity: 1; }
+.rv-card.rv-chosen { background: #e6f0ff; border-color: #1f4e8c; }
 
 /* calendar */
 .rv-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 1px solid #e5e7eb; border-inline-start: 1px solid #e5e7eb; background: #fff; }

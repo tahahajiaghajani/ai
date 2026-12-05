@@ -1,4 +1,4 @@
-# Work management (round 2) — boards, query language, automation, collaboration
+# Work management (round 2) — boards, query language, automation, collaboration, bulk changes
 
 Jira's day-to-day strengths, on top of Raval's forms, records and processes (see `docs/research/COMPETITORS_FA.md`:
 Board/Calendar/Timeline, JQL, automation rules with a run log, watchers and links). Same rules as `MODULES.md`:
@@ -124,6 +124,50 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   record's case, merged by time, filterable.
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to
   a record the viewer cannot read never shows its title.
+
+## E. Bulk changes — owner: forms
+Server `Modules/Forms/Services/BulkOps.cs` (the job `forms.bulk`, engine lane), `Services/Collaboration.Bulk.cs` (the
+watchers' notifications), endpoints in `Modules/Forms/BulkEndpoints.cs`, migration `0150_forms_bulk.sql`
+(`forms.bulk_ops`, `forms.bulk_items`); web `web/src/modules/forms/bulk/**`, the selection of `RecordsPage.tsx` and the
+several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests.cs`.
+
+- **What:** `POST /api/forms/{id}/records/bulk` `{ action, records | query, set?, comment? }` — `set` (fields, `$status`, or
+  `$owner` alone, as the PATCH of one record takes them), `comment`, `watch`, `unwatch`, `delete` — on records chosen one by
+  one (`records: [{ id, version }]`, the version the person saw) or on every record a query of the records page matches
+  (`query`: view, filter, search, RQL, sort, a board's column `group: { field, values, lane?, lanes? }`), resolved when the
+  operation starts through the list's own security predicate, so it holds only records the person can read. At most
+  5,000 records (a larger selection is refused, never cut short); three operations under way per person. The chosen
+  records (or all a query matches) export through `POST /api/forms/{id}/records/export` `{ format, query?, ids? }`.
+- **Checked before any record is touched:** the action, field keys of the form, no system, automatic, table or file
+  fields, nothing hidden or read-only for the person, no masked value, values of the field's type, people, groups and
+  units that exist (named as the directory names them), an active new owner; a comment that names nobody with `@` (a
+  bulk comment does not notify people by name once per record).
+- **Each record as a single change:** the job runs as the person who started it (with the address they started it from,
+  for ABAC conditions), at most 50 records or about 5 seconds per run, through `RecordPatch` (validation of the whole
+  record, field access, process field states, the form's rules, row-level permissions, optimistic concurrency on the
+  version seen), `RecordStore.Delete` (with the version seen), `RecordStore.AddComment` and `Collaboration.Watch` —
+  history, audit and automation once per record. Each record's result is stored (`done`, `unchanged`, `failed` with a
+  Persian reason, `skipped`): a record the person may not read fails with the same reason as one that does not exist,
+  one changed since it was chosen fails as changed, and a refused save gives the form's own messages. A record being
+  changed when the server stopped is reported as of unknown outcome, never changed twice.
+- **Progress, cancel, report:** only the person who started an operation sees it (`GET …/bulk`, `…/bulk/{bid}`,
+  `…/bulk/{bid}/items?status=`) and can cancel it (`POST …/bulk/{bid}/cancel`): the job stops before its next record and
+  the rest are reported as not done. The report names (number, title, link) only the records the person can read now.
+  Finished operations are kept 30 days (`forms.bulk.cleanup`, daily).
+- **Notifications:** watchers hear of the operation once — one notification per watcher for all its records they can
+  read now, with the debounced per-record notification of each of those changes taken out (§D) — telling the labels of
+  the fields changed that are not hidden from them (no values), who changed them only to readers of every record's
+  history, and nothing of drafts. The person who started it gets one notification when it ends (or stops), linking to
+  its report (`/forms/{id}/records?bulk={bid}`).
+- **Web:** the records table chooses rows (kept across pages, with their versions) and, once a whole page is chosen,
+  «انتخاب همهٔ N رکورد منطبق»; another view, filter, search or layout starts a new choice. «عملیات گروهی» offers what
+  the person's rights on the form allow; the operation is followed in a dialog (progress, «لغو عملیات», then the
+  report). On the board, cards are chosen with their checkbox, Ctrl/⌘+click or Space (Escape forgets them) and move to
+  a column as one operation (a chosen card dragged takes the others along); a column's menu moves all its cards (every
+  page and lane: the board's own query).
+- **Acceptance:** a change to 200 records reports each failure in Persian; records the person cannot read or change are
+  neither changed nor named; automation runs once per changed record; a watcher of many changed records gets one
+  notification; a run changes at most one batch and a cancellation stops before the next record.
 
 ---
 

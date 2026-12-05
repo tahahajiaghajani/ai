@@ -5,7 +5,7 @@ import {
 } from "antd";
 import type { SorterResult } from "antd/es/table/interface";
 import {
-  DeleteOutlined, DownloadOutlined, EditOutlined, FilterOutlined, LockOutlined, MoreOutlined, PlusOutlined, RestOutlined, SaveOutlined,
+  DeleteOutlined, DownloadOutlined, EditOutlined, FilterOutlined, HistoryOutlined, LockOutlined, MoreOutlined, PlusOutlined, RestOutlined, SaveOutlined,
   TableOutlined, UploadOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -22,6 +22,9 @@ import { faNum } from "@/lib/persian";
 import { can, conditionFields, useFormDetail, useFormFields, useViews, type RecordItem, type RecordList, type SavedView, type ViewDefinition } from "./api";
 import { ImportWizard } from "./ImportWizard";
 import { LayoutBar, LayoutBody, layoutDefinition, useLayout } from "./views/LayoutSwitch";
+import { MAX_RECORDS, offerAll, pickRows, tableSelection, type BulkOp } from "./bulk/bulk";
+import { BulkMenu } from "./bulk/BulkMenu";
+import { BulkHistory, BulkProgress } from "./bulk/BulkProgress";
 
 const STATUS_COLOR: Record<string, string> = { draft: "default", submitted: "blue", archived: "purple" };
 
@@ -45,7 +48,8 @@ export function finishedRules(c: Condition | null | undefined): Condition | null
   return needsValue && !c.ref && blankValue ? null : c;
 }
 
-/** Records of a form or list: saved views, filter, search, sort, group, columns, Excel export/import, permissions. */
+/** Records of a form or list: saved views, filter, search, sort, group, columns, Excel export/import, permissions, and bulk
+ * changes to the chosen records or to all the list matches (./bulk). */
 export function RecordsPage() {
   const { id } = useParams();
   const nav = useNavigate();
@@ -126,6 +130,25 @@ export function RecordsPage() {
     placeholderData: (prev) => prev,
   });
 
+  // bulk changes: rows chosen one by one (with the version seen), or every record the list matches; another view, filter,
+  // search or layout starts a new choice. ?bulk= (the link of the notification that an operation ended) opens its report.
+  const [picked, setPicked] = useState<Map<string, number>>(() => new Map());
+  const [allChosen, setAllChosen] = useState(false);
+  const [bulkShown, setBulkShown] = useState<string | null>(null);
+  const [bulkHistory, setBulkHistory] = useState(false);
+  const choiceKey = JSON.stringify([viewId, activeFilter, advanced, advanced ? rqlRun?.text ?? "" : q, deleted, layout]);
+  useEffect(() => { setPicked(new Map()); setAllChosen(false); }, [choiceKey]);
+  const bulkId = bulkShown ?? params.get("bulk");
+  const closeBulk = () => {
+    setBulkShown(null);
+    if (params.has("bulk")) {
+      const next = new URLSearchParams(params);
+      next.delete("bulk");
+      setParams(next);
+    }
+  };
+  const onBulkStarted = (op: BulkOp) => { setPicked(new Map()); setAllChosen(false); setBulkShown(op.id); };
+
   const form = detail.data?.form;
   const schema: FormSchema | undefined = detail.data?.schema ?? detail.data?.draftSchema ?? undefined;
   const schemaFields = useMemo(() => (schema ? flattenFields(schema.components) : []), [schema]);
@@ -168,7 +191,12 @@ export function RecordsPage() {
     can(form, "delete") && { key: "bin", icon: <RestOutlined />, label: deleted ? "بازگشت به فهرست" : "حذف‌شده‌ها", onClick: () => { setDeleted(!deleted); setPage(1); } },
     (can(form, "manage_permissions") || can(form, "share")) && { key: "perm", icon: <LockOutlined />, label: "دسترسی‌ها", onClick: () => setPerm(true) },
     can(form, "manage_lists") && { key: "design", icon: <EditOutlined />, label: "طراحی فرم", onClick: () => nav(`/forms/${id}/design`) },
+    { key: "bulk", icon: <HistoryOutlined />, label: "عملیات‌های گروهی من", onClick: () => setBulkHistory(true) },
   ].filter(Boolean) as any[];
+
+  const pageItems = list.data?.items ?? [];
+  const total = list.data?.total ?? 0;
+  const selection = layout === "table" && !deleted ? tableSelection(picked, allChosen, base, total) : null;
 
   const groups = list.data?.groups;
   // a view, filter or search narrows the list (and the recycle bin): an empty table does not mean there is nothing
@@ -222,7 +250,21 @@ export function RecordsPage() {
         </>}
       </Space>
       {list.error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={errorMessage(list.error)} />}
-      {layout !== "table" && <LayoutBody layout={layout} options={layouts.options} formId={id!} query={base} fields={schemaFields} onOpen={(r) => nav(`/forms/${id}/records/${r.id}`)} />}
+      {layout !== "table" && <LayoutBody layout={layout} options={layouts.options} formId={id!} query={base} fields={schemaFields} onOpen={(r) => nav(`/forms/${id}/records/${r.id}`)}
+        bulk={{ form, onStarted: onBulkStarted }} />}
+      {selection && (
+        <Alert type="info" style={{ marginBottom: 8 }}
+          title={
+            <Space wrap size={4}>
+              <span>{allChosen ? `همهٔ ${faNum(total)} رکورد منطبق انتخاب شده است.` : `${faNum(picked.size)} رکورد انتخاب شده است.`}</span>
+              {offerAll(picked, allChosen, pageItems, total) && (total <= MAX_RECORDS
+                ? <Button type="link" size="small" onClick={() => setAllChosen(true)}>انتخاب همهٔ {faNum(total)} رکورد منطبق</Button>
+                : <Typography.Text type="secondary">بیش از {faNum(MAX_RECORDS)} رکورد منطبق است؛ برای عملیات روی همه، فهرست را محدودتر کنید.</Typography.Text>)}
+              <Button type="link" size="small" onClick={() => { setPicked(new Map()); setAllChosen(false); }}>لغو انتخاب</Button>
+            </Space>
+          }
+          action={<BulkMenu form={form} fields={schemaFields} selection={selection} query={base} onStarted={onBulkStarted} />} />
+      )}
       {layout === "table" && groups && groups.length > 0 && (
         <div style={{ marginBottom: 12 }}>
           <Space wrap>
@@ -250,7 +292,19 @@ export function RecordsPage() {
           ...tableColumns,
           { key: "_s", title: "وضعیت", width: 100, render: (_: unknown, r: RecordItem) => <Space size={2}><Tag color={STATUS_COLOR[r.status]}>{STATUS_LABELS[r.status]}</Tag>{r.uniquePermissions && <Tooltip title="دسترسی اختصاصی"><LockOutlined /></Tooltip>}</Space> },
         ]}
-        onRow={(r) => ({ style: { cursor: "pointer" }, onClick: () => nav(`/forms/${id}/records/${r.id}`) })}
+        rowSelection={deleted ? undefined : {
+          selectedRowKeys: allChosen ? pageItems.map((r) => r.id) : [...picked.keys()],
+          preserveSelectedRowKeys: true,
+          // with every matching record chosen, a row taken out leaves the rows of this page that are still ticked
+          onChange: (keys) => {
+            if (allChosen) { setAllChosen(false); setPicked(pickRows(new Map(), keys, pageItems)); }
+            else setPicked((prev) => pickRows(prev, keys, pageItems));
+          },
+        }}
+        onRow={(r) => ({
+          style: { cursor: "pointer" },
+          onClick: (e) => { if (!(e.target as HTMLElement).closest?.(".ant-table-selection-column")) nav(`/forms/${id}/records/${r.id}`); },
+        })}
         onChange={(pg, _filters, sorter) => {
           const s = (Array.isArray(sorter) ? sorter[0] : sorter) as SorterResult<RecordItem>;
           setSort(s?.order ? `${String(s.columnKey)}:${s.order === "ascend" ? "asc" : "desc"}` : undefined);
@@ -286,6 +340,8 @@ export function RecordsPage() {
         onDeleted={() => { setViewId(undefined); setParams({}); }} />
 
       {importing && <ImportWizard formId={id!} open={importing} onClose={(changed) => { setImporting(false); if (changed) qc.invalidateQueries({ queryKey: ["records", id] }); }} />}
+      {bulkId && <BulkProgress key={bulkId} formId={id!} bulkId={bulkId} onClose={closeBulk} />}
+      <BulkHistory formId={id!} open={bulkHistory} onClose={() => setBulkHistory(false)} onOpen={(b) => { setBulkHistory(false); setBulkShown(b); }} />
       <PermissionsPanel securableId={form.securableId} open={perm} onClose={() => setPerm(false)} title={`دسترسی‌های «${form.title}»`}
         rowFields={conditionFields(fields.data, false)} />
     </div>

@@ -397,7 +397,54 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         Assert.Equal(3, runs.Count);
         Assert.Equal(all.ToHashSet(), runs.Select(r => r.RecordId).ToHashSet());
         Assert.All(runs, r => Assert.Equal("ok", r.Status));
-        Assert.All(all, id => Assert.Equal(1, Data(id).Result["counter"]!.GetValue<double>()));
+        foreach (var id in all) Assert.Equal(1, (await Data(id))["counter"]!.GetValue<double>());
+    }
+
+    // ------------------------------------------------------------------------------------------ a board's column
+
+    [DbFact]
+    public async Task ABoardColumnMovesAsOneAndPeopleAreNamedByTheDirectory()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkboard");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یک", status = "registered", branch = "A" });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دو", status = "registered", branch = "B" });
+        var r3 = await Rec(w.Clerk, form, new { customer = "سه", status = "approved", branch = "A" });
+        var r4 = await Rec(w.Clerk, form, new { customer = "چهار", branch = "A" });
+
+        // the column «ثبت‌شده» (every lane) to «نیاز به تأیید»: the board's own query picks its records
+        var column = await Start(w.Clerk, form, new
+        {
+            action = "set", query = new { group = new { field = "status", values = new[] { "registered" } } }, set = Set(("status", "needs_approval")),
+        });
+        Assert.Equal(2, Int(column["total"]));
+        Assert.Equal("query", Str(column["selection"]));
+        await RunBulk();
+        Assert.Equal(2, Int((await Summary(w.Clerk, form, Id(column)))["succeeded"]));
+        var statuses = new List<string?>();
+        foreach (var r in new[] { r1, r2, r3 }) statuses.Add(Str((await Data(r.Id))["status"]));
+        Assert.Equal(new string?[] { "needs_approval", "needs_approval", "approved" }, statuses);
+
+        // one cell (column and lane), and «بدون مقدار» as a column: a person given by id, named as the directory names them
+        var cell = await Start(w.Clerk, form, new
+        {
+            action = "set",
+            query = new { group = new { field = "status", lane = "branch", values = new string?[] { "needs_approval", null }, lanes = new[] { "A" } } },
+            set = Set(("reviewer", w.ClerkId.ToString())),
+        });
+        Assert.Equal(2, Int(cell["total"]));                               // r1 (needs approval, A) and r4 (no status, A)
+        Assert.Equal("کارشناس", Str(cell["changes"]![0]!["label"]));
+        Assert.Equal("کارمند شعبه", Str(cell["changes"]![0]!["value"]));
+        await RunBulk();
+        Assert.Equal(2, Int((await Summary(w.Clerk, form, Id(cell)))["succeeded"]));
+        Assert.Equal(w.ClerkId.ToString(), Str((await Data(r4.Id))["reviewer"]!["id"]));
+        Assert.Equal("کارمند شعبه", Str((await Data(r1.Id))["reviewer"]!["name"]));
+        Assert.Null((await Data(r2.Id))["reviewer"]);
+
+        // nobody by that id: refused before any record is touched
+        var nobody = await TryStart(w.Clerk, form, new { action = "set", records = new[] { new { id = r3.Id, version = 1 } }, set = Set(("reviewer", Guid.NewGuid().ToString())) });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, nobody.StatusCode);
+        Assert.Equal("مورد انتخاب‌شده در «کارشناس» پیدا نشد.", Str((await FormsKit.ErrorBody(nobody))["title"]));
     }
 
     // ------------------------------------------------------------------------------------------ the other actions
