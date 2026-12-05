@@ -215,7 +215,7 @@ public sealed partial class EngineRun
     /// The table is the one the case's process version was published with, at the version it had then (bpm.process_decisions,
     /// <see cref="DecisionPins"/>): an edit of the table reaches versions published after it, never a running case. The step
     /// records the table, that version and the rules that matched (numbered from 1) in its activity row.
-    /// A version published before tables were pinned whose table was gone at the upgrade (0241 pins only the tables it
+    /// A version published before tables were pinned whose table was gone at the upgrade (0251 pins only the tables it
     /// finds) is pinned when it first decides once the table is back, to its version then — as the upgrade pinned the
     /// others: a table of the process's workspace first. Versions published since are pinned at publish (or not published).
     /// </summary>

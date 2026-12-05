@@ -150,13 +150,13 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Decision tables (DMN):** editor + evaluator, hit policies UNIQUE, FIRST, PRIORITY, ANY, COLLECT (+ sum/min/
   max/count), RULE ORDER; input expressions and FEEL-like unary tests mapped to the condition language
   (`< 1000`, `[1..5]`, `"a","b"`, `-`); amount-based authority matrix example. Every save is a new version
-  (`bpm.decision_versions`). Governance (migration 0241): a table key belongs to a workspace (unique there, the
+  (`bpm.decision_versions`). Governance (migration 0251): a table key belongs to a workspace (unique there, the
   same key elsewhere is another table) and a model's keys resolve in its process's workspace (lint
   `unknown_decision`, the designer's picker asks `/api/processes/reference?workspaceId=`); publishing a process
   version pins each table it names at its version then (`bpm.process_decisions`, listed in the
   `process.published` audit), and the engine decides only with the pinned version — editing a table reaches
   versions published afterwards, never a running case (case migration to another version takes that version's
-  pins; versions published before 0241 were pinned to the table's version at the upgrade, and one whose table was
+  pins; versions published before 0251 were pinned to the table's version at the upgrade, and one whose table was
   gone then is pinned to the table of that key — of its workspace first — when it first decides once the table is
   back). Each decision records
   on its step (`bpm.activity_log.data.decision`, shown in the case history) the table, its version, the hit

@@ -258,7 +258,7 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         Assert.Contains(hidden.Name, JsonNode.Parse(await (await c.DeleteAsync($"/api/decisions/{id}")).Content.ReadAsStringAsync())!["title"]!.GetValue<string>());
     }
 
-    /// <summary>A version published before the upgrade whose table was gone then got no pin (0241 pins only tables it
+    /// <summary>A version published before the upgrade whose table was gone then got no pin (0251 pins only tables it
     /// finds): once the table is back, the version is pinned to it as it is when the version first decides again — as the
     /// upgrade pinned the others — and keeps that table version.</summary>
     [DbFact]
@@ -274,7 +274,7 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         var versionId = await app.Database.Db.Scalar<Guid>("select id from bpm.process_versions where process_id = @id", new { id = p.Id });
         await app.Database.Db.Exec("delete from bpm.process_decisions where version_id = @versionId", new { versionId });
         await app.Database.Db.Exec("update bpm.decisions set deleted_at = now() where id = @id", new { id });
-        await app.Database.Db.Exec(Migrator.Embedded().Single(m => m.Name == "0241_decision_governance.sql").Sql);
+        await app.Database.Db.Exec(Migrator.Embedded().Single(m => m.Name == "0251_decision_governance.sql").Sql);
         Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.process_decisions where version_id = @versionId", new { versionId }));
 
         // without a table the case stops at the rule
@@ -312,7 +312,7 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         await app.Database.Db.Exec("delete from bpm.process_decisions where version_id = @versionId", new { versionId });
 
         // the upgrade pins it to the table as it is then, so its cases go on deciding as they did; running it again changes nothing
-        var upgrade = Migrator.Embedded().Single(m => m.Name == "0241_decision_governance.sql").Sql;
+        var upgrade = Migrator.Embedded().Single(m => m.Name == "0251_decision_governance.sql").Sql;
         await app.Database.Db.Exec(upgrade);
         await app.Database.Db.Exec(upgrade);
         Assert.Equal(2, await app.Database.Db.Scalar<int>(
