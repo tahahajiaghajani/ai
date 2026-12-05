@@ -245,6 +245,35 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
     }
 
     [DbFact]
+    public async Task AFieldLockedInARecordsStateIsNotChangedInThatRecord()
+    {
+        var w = await World();
+        var form = await FormsKit.Form(w.Admin, w.Workspace, $"bulklock_{Guid.NewGuid().ToString("N")[..6]}", """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"stage","label":"مرحله","options":[{"value":"new","label":"تازه"},{"value":"approved","label":"تأییدشده"}]},
+              {"type":"textarea","key":"note","label":"یادداشت","readOnlyIf":"stage == 'approved'"}
+            ]}
+            """);
+        var open = await Rec(w.Clerk, form, new { customer = "باز", stage = "new", note = "قبلی" });
+        var closed = await Rec(w.Clerk, form, new { customer = "بسته", stage = "new", note = "قبلی" });
+        var approve = await w.Clerk.PatchAsJsonAsync($"/api/forms/{form}/records/{closed.Id}", new { set = new { stage = "approved" }, expectedVersion = 1 });
+        approve.EnsureSuccessStatusCode();                                                    // the note is locked in this record from now on
+
+        // the field is not locked for the form (the check before the operation lets it through): each record decides
+        var bulk = Id(await Start(w.Clerk, form, new { action = "set", query = new { }, set = Set(("note", "بازبینی شد")) }));
+        await RunBulk();
+        var items = (await Items(w.Clerk, form, bulk)).ToDictionary(i => Str(i["recordId"])!);
+        Assert.Equal("done", Str(items[open.Id.ToString()]["status"]));
+        Assert.Equal("failed", Str(items[closed.Id.ToString()]["status"]));
+        Assert.Equal("«یادداشت» در این وضعیت رکورد قابل ویرایش نیست.", Str(items[closed.Id.ToString()]["message"]));
+        Assert.Equal("بازبینی شد", Str((await Data(open.Id))["note"]));
+        Assert.Equal("قبلی", Str((await Data(closed.Id))["note"]));
+        Assert.Equal(2, await Version(closed.Id));                                            // no new version, no history
+        Assert.Equal(0, await app.Count("select count(*) from forms.record_history where record_id = @id and version > 2", new { id = closed.Id }));
+    }
+
+    [DbFact]
     public async Task WhatHoldsForEveryRecordIsCheckedBeforeAnyIsTouched()
     {
         var w = await World();
