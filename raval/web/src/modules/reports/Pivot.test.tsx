@@ -128,6 +128,43 @@ describe("a pivot table", () => {
     expect(none.div.textContent).toContain("جمع‌های جزء در دسترس نیست.");
     await none.unmount();
   });
+
+  it("says a cut result lists its first rows only and its totals count every record, as its Excel file does", async () => {
+    const page = await show(cut);
+    expect(page.div.textContent).toContain("فقط ۳ ردیف اول آمده است؛ جمع‌ها همهٔ داده‌ها را می‌شمارند.");
+    await page.unmount();
+    // without subtotals, only the grand total
+    const bare = await show({ ...cut, pivot: { rows: ["d0"], column: "d1", totals: [], complete: false } });
+    expect(bare.div.textContent).toContain("فقط ۳ ردیف اول آمده است؛ جمع کل همهٔ داده‌ها را می‌شمارد.");
+    await bare.unmount();
+    const whole = await show(deep);
+    expect(whole.div.textContent).not.toContain("ردیف اول");
+    await whole.unmount();
+  });
+
+  it("totals a month without records as zero, as the server does", async () => {
+    // Mashhad's months: Ordibehesht had none, a zero row the server filled in with its zero total
+    const monthly: QueryResult = {
+      ...cut,
+      columns: [cut.columns[0], col("d1", "ماه", "dimension", { type: "bucket", bucket: "jalali_month" }), cut.columns[2]],
+      rows: [
+        { d0: "msh", d0Label: "مشهد", d1: "1405-01", d1Label: "فروردین", m0: 2 },
+        { d0: "msh", d0Label: "مشهد", d1: "1405-02", d1Label: "اردیبهشت", m0: 0 },
+      ],
+      totals: { m0: 2 },
+      truncated: false,
+      pivot: {
+        rows: ["d0"], column: "d1", complete: true,
+        totals: [
+          { by: ["d0"], d0: "msh", d0Label: "مشهد", m0: 2 },
+          { by: ["d1"], d1: "1405-01", d1Label: "فروردین", m0: 2 }, { by: ["d1"], d1: "1405-02", d1Label: "اردیبهشت", m0: 0 },
+        ],
+      },
+    };
+    const page = await show(monthly);
+    expect(texts(page.div.querySelectorAll(".ant-table-summary td"))).toEqual(["جمع کل", "۲", "۰", "۲"]);
+    await page.unmount();
+  });
 });
 
 describe("a pivot's model", () => {

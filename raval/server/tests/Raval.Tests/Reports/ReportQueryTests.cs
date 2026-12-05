@@ -163,6 +163,58 @@ public class ReportQueryTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task APivotsMonthsWithoutRecordsHaveTheirZeroTotals()
+    {
+        // Mashhad's loans of the lowest amount over twelve months: four records, the other months listed as zero rows — each with
+        // its total too (zero; an average none), as the months with records have the database's: the month across, its column
+        // total («—» on screen and blank in Excel before), and down, its row total
+        var filters = JsonNode.Parse("""{"all":[{"field":"branch","op":"eq","value":"mashhad"},{"field":"amount","op":"eq","value":50000000}]}""");
+        DimensionSpec month = new() { Field = "createdAt", Bucket = "jalali_month" }, branch = new() { Field = "branch" };
+        foreach (var (dims, t) in new[] { (new[] { branch, month }, "d1"), (new[] { month, branch }, "d0") })
+        {
+            var spec = new QuerySpec
+            {
+                Dataset = ReportSeed.Dataset, Chart = "pivot", Dimensions = [.. dims], Filters = filters,
+                Measures = [new() { Agg = "count" }, new() { Agg = "sum", Field = "amount" }, new() { Agg = "avg", Field = "amount" }],
+                TimeRange = new TimeRangeSpec { Preset = "last_n", Last = 12, Unit = "month" },
+            };
+            var r = await fx.Run(S.Admin, spec);
+            Assert.False(r.Truncated);
+            Assert.True(r.Pivot!.Complete);
+            var records = S.Records.Where(x => x.Branch == "mashhad" && x.Amount == 50_000_000m && x.CreatedAt >= r.Period!.From && x.CreatedAt < r.Period.To).ToList();
+            List<SeedRecord> Of(string m) => [.. records.Where(x => Buckets.KeyOf("jalali_month", x.CreatedAt) == m)];
+            var months = r.Rows.Select(x => x[t]!.ToString()).Distinct().ToList();
+            Assert.Contains(months, m => Of(m).Count == 0);
+            Assert.Contains(months, m => Of(m).Count > 0);
+            foreach (var m in months)
+            {
+                var total = Assert.Single(r.Pivot.Totals, x => By(x) == t && x[t]!.ToString() == m);
+                Assert.Equal(Of(m).Count, N(total["m0"]));
+                Assert.Equal(Of(m).Sum(x => x.Amount), N(total["m1"]));
+                if (Of(m).Count == 0) Assert.Null(total["m2"]);
+                Assert.Equal(Buckets.KeyLabel("jalali_month", m), total[t + "Label"]!.ToString());
+            }
+            Assert.Equal(months.Count, r.Pivot.Totals.Count(x => By(x) == t));
+            Assert.Equal(records.Count, N(r.Totals!["m0"]));
+
+            // the Excel file's: a month's count where it is totalled (the «جمع کل» row of its column, or its row's «جمع»)
+            using var wb = new ClosedXML.Excel.XLWorkbook(new MemoryStream(ExcelExport.Workbook([new ExportSheet("وام‌های مشهد", r, null, null, "pivot")])));
+            var ws = wb.Worksheets.First();
+            var used = ws.LastRowUsed()!.RowNumber();
+            var width = ws.LastColumnUsed()!.ColumnNumber();
+            int Row(string label) => Enumerable.Range(1, used).Single(i => ws.Cell(i, 1).GetString() == label);
+            int Column(string label) => Enumerable.Range(1, width).Single(c => ws.Cell(4, c).GetString() == label);
+            foreach (var m in months)
+            {
+                var label = Buckets.KeyLabel("jalali_month", m);
+                var cell = t == "d1" ? ws.Cell(Row("جمع کل"), Column(label)) : ws.Cell(Row(label), Column("جمع"));
+                Assert.False(cell.IsEmpty(), $"{label}'s total is blank");
+                Assert.Equal(Of(m).Count, cell.GetDouble());
+            }
+        }
+    }
+
+    [DbFact]
     public async Task ReportRqlNamesTheRecordColumnsAsTheRecordsListDoes()
     {
         var admin = await fx.Client("rpt_admin");

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import ReactECharts from "echarts-for-react";
 import { Empty, Table, Typography } from "antd";
+import { faNum } from "@/lib/persian";
 import type { Goal, QueryResult, ResultColumn, Row } from "../api";
 import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
 import { cellStatus, goalStatus } from "./goals";
@@ -208,6 +209,9 @@ export function PivotTable({ result, goals }: { result: QueryResult; goals?: Rec
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {single ? `${measures[0].label} · ` : ""}ستون‌ها: {across.label}
         {!exact && (tooMany ? " · جمع‌های جزء برای این تعداد گروه حساب نشد." : " · جمع‌های جزء در دسترس نیست.")}
+        {/* a cut result's totals are not its cells added up: as its Excel file says */}
+        {result.truncated &&
+          ` · فقط ${faNum(result.rows.length)} ردیف اول آمده است؛ ${exact ? "جمع‌ها همهٔ داده‌ها را می‌شمارند." : "جمع کل همهٔ داده‌ها را می‌شمارد."}`}
       </Typography.Text>
       <Table
         size="small"

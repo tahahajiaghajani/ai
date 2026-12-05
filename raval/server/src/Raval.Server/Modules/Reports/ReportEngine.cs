@@ -162,7 +162,10 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         {
             // a pivot's subtotals (of the groups a cut result lists) only for a result drawn as one; else the grand total alone
             if (ChartAdvisor.Drawn(chart, spec, result) == "pivot")
+            {
                 (result.Totals, result.Pivot) = await Pivot(ds, spec, scope, ctx, period, s, q.Columns, truncated ? result.Rows : null, ct);
+                if (!truncated && result.Pivot.Complete) GapTotals(result, result.Pivot);
+            }
             else result.Totals = await GrandTotal(ds, spec, scope, ctx, period, s, ct);
         }
 
@@ -509,13 +512,36 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 }
                 var k = RowKey(row, dims);
                 if (existing.TryGetValue(k, out var hit)) { filled.Add(hit); continue; }
-                foreach (var m in res.Measures) row[m.Key] = m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+                foreach (var m in res.Measures) row[m.Key] = Nothing(m);
                 filled.Add(row);
             }
         // rows outside the period (should not exist) and null time keys are kept at the end
         var seen = filled.ToHashSet();
         filled.AddRange(res.Rows.Where(r => !seen.Contains(r)));
         res.Rows = filled;
+    }
+
+    /// <summary>A measure of no records: zero for a count or a sum, else none.</summary>
+    private static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+
+    /// <summary>The subtotals of the time buckets a pivot's rows were filled with (<see cref="GapFill"/>: buckets without records,
+    /// which no total of the database's is by): what their zero cells add up to, as the buckets with records have theirs.</summary>
+    private static void GapTotals(QueryResult res, PivotTotals pivot)
+    {
+        var dims = res.Dimensions.ToList();
+        var time = dims.FirstOrDefault(c => Buckets.IsContinuous(c.Bucket));
+        if (time is null || dims.Count != 2) return;
+        var key = time.Key;
+        var have = pivot.Totals.Where(t => t["by"] is JsonArray { Count: 1 } by && by[0]?.ToString() == key && t[key] is not null)
+            .Select(t => ConditionStr(t[key]!)).ToHashSet();
+        foreach (var row in res.Rows)
+        {
+            if (row[key] is not JsonNode value || !have.Add(ConditionStr(value))) continue;
+            var total = new JsonObject { [key] = value.DeepClone(), [key + "Label"] = row[key + "Label"]?.DeepClone() };
+            foreach (var m in res.Measures) total[m.Key] = Nothing(m);
+            total["by"] = new JsonArray((JsonNode)key);
+            pivot.Totals.Add(total);
+        }
     }
 
     /// <summary>«سایر»: the grand total minus the listed groups (count and sum only).</summary>
