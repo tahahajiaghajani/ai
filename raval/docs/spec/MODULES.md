@@ -170,7 +170,8 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   Upload (single/multi/zip), preview (PDF in browser, text, images),
   download (audited; `ExportData`). Document files are served only by the documents endpoints (`/preview`,
   `/download`, which apply the document's own access and audit), never through `/api/files`.
-  Every access is audited: a download each time; a read — the file shown (`/preview`, `documents.previewed`), the
+  Every access is audited: a download each time; a read — the file shown (`/preview`, `documents.previewed`, each
+  request whatever range it asks for), the
   extracted text (`/content`, `documents.viewed`), a model given its passages for an answer (`documents.ai_used`) —
   once per person, version and ten minutes (`DocumentActivity`); changes and permission changes with the change. The
   document's **activity** («فعالیت», `GET /api/documents/{id}/activity`, newest first, paged) lists them for holders of

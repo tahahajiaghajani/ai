@@ -327,8 +327,9 @@ internal static class DocumentEndpoints
 
         // inline view in the browser: PDF, images and text (other types: GET content for the extracted text). The browser
         // can save and print an original file it shows, so PDF and images need «خروجی و چاپ» like a download (text is
-        // what «content» shows anyway); a view of a file is audited once per person, version and ten minutes (not per
-        // range request of the PDF viewer, nor per reload of the page).
+        // what «content» shows anyway). Every request is a read, whatever range it asks for (a range after the first byte
+        // is the rest of the file; several ranges are served whole), recorded once per person, version and ten minutes:
+        // the PDF viewer's range requests and the page's reloads are one row, not a row each.
         g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
             BlobStore blobs, DocumentActivity activity, CancellationToken ct) =>
         {
@@ -341,9 +342,7 @@ internal static class DocumentEndpoints
                 throw new ApiException(415, "no_preview", "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن استخراج‌شده را ببینید یا فایل را دریافت کنید.");
             if (kind is "pdf" or "image")
                 await docAccess.Demand(who, d, lib, Perm.ExportData, ct, "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد؛ متن استخراج‌شده را ببینید.");
-            var range = http.Request.Headers.Range.ToString();
-            if (range.Length == 0 || range.StartsWith("bytes=0-", StringComparison.OrdinalIgnoreCase))
-                await activity.Read(who, DocumentActivity.Previewed, d, lib, v, new JsonObject { ["blob"] = blob.Id.ToString() }, ct);
+            await activity.Read(who, DocumentActivity.Previewed, d, lib, v, new JsonObject { ["blob"] = blob.Id.ToString() }, ct);
             var h = http.Response.Headers;
             h.XFrameOptions = "SAMEORIGIN";
             h.CacheControl = "private, no-store";

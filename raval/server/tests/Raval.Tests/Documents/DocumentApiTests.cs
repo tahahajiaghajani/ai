@@ -353,6 +353,44 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>
+    /// Every request that takes bytes of the original file is a read, whatever range it asks for: one that goes straight
+    /// to the bytes after the first (all of a PDF but its «%») or asks for several ranges (served whole) is audited too,
+    /// and the viewer's further range requests within ten minutes are the same read.
+    /// </summary>
+    [DbFact]
+    public async Task EveryRangeOfTheFileShownIsAudited()
+    {
+        var (admin, ws) = await Setup("prange");
+        var lib = await Library(admin, ws, "plans");
+        var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
+        var (readerId, reader) = await Person("prange_reader");
+        var (otherId, other) = await Person("prange_other");
+        await Grant(admin, libSec, readerId, Read);
+        await Grant(admin, libSec, otherId, Read);
+        var pdf = TestFiles.Pdf(TestFiles.RtlPage("طرح محرمانهٔ ادغام", "متن کامل قرارداد"));
+        var doc = (await Upload(admin, lib, "طرح.pdf", pdf))["documentId"].G();
+        Task<HttpResponseMessage> Ranges(HttpClient c, params (long From, long? To)[] ranges)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, $"/api/documents/{doc}/preview") { Headers = { Range = new System.Net.Http.Headers.RangeHeaderValue() } };
+            foreach (var (from, to) in ranges) request.Headers.Range!.Ranges.Add(new System.Net.Http.Headers.RangeItemHeaderValue(from, to));
+            return c.SendAsync(request);
+        }
+
+        var rest = await Ranges(reader, (1, null));
+        Assert.Equal(206, (int)rest.StatusCode);
+        Assert.Equal(pdf[1..], await rest.Content.ReadAsByteArrayAsync());
+        Assert.Equal(1, await Audited("documents.previewed", doc, readerId));
+        Assert.Equal(206, (int)(await Ranges(reader, (0, 1023))).StatusCode);
+        Assert.Equal(206, (int)(await Ranges(reader, (2048, null))).StatusCode);
+        Assert.Equal(1, await Audited("documents.previewed", doc, readerId));
+
+        var whole = await Ranges(other, (10, 19), (0, 9));
+        Assert.True(whole.IsSuccessStatusCode);
+        Assert.NotEmpty(await whole.Content.ReadAsByteArrayAsync());
+        Assert.Equal(1, await Audited("documents.previewed", doc, otherId));
+    }
+
+    /// <summary>
     /// Reading a document's extracted text (what the page shows for Office files and to readers without «خروجی و چاپ»)
     /// is audited like showing its file: once per person, version and ten minutes, so a page's reloads and the PDF
     /// viewer's requests are one read, not a row each.
