@@ -20,7 +20,7 @@ namespace Raval.Core.Conditions;
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// Arrays (tags, multi-selects, a grid's rows): contains/ncontains ask what they hold — a row (an object, or its JSON text: a
-/// grid's row) as a JSON value, as jsonb compares it (a row jsonb cannot hold is held by none). An array
+/// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none). An array
 /// is no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty
 /// one equals a blank value.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
@@ -289,7 +289,8 @@ public static class ConditionEvaluator
     }
 
     /// <summary>Equality of normalised JSON values as jsonb has it: objects with the same names and equal values, arrays
-    /// element by element, numbers by value (1.0 is 1), texts, booleans and null as they are — no text equals a number.</summary>
+    /// element by element, numbers by their exact value (1.0 is 1; <see cref="ExactNumber"/>), texts, booleans and null as
+    /// they are — no text equals a number.</summary>
     private static bool SameJson(JsonNode? a, JsonNode? b)
     {
         switch (a, b)
@@ -305,28 +306,70 @@ public static class ConditionEvaluator
                 return kind switch
                 {
                     JsonValueKind.String => x.GetValue<string>() == y.GetValue<string>(),
-                    JsonValueKind.Number => SameNumber(x.ToJsonString(), y.ToJsonString()),
+                    JsonValueKind.Number => ExactNumber.Parse(x.ToJsonString()) is { } p && ExactNumber.Parse(y.ToJsonString()) is { } q && p == q,
                     _ => true,
                 };
             default: return false;
         }
     }
 
-    private static bool SameNumber(string a, string b) =>
-        decimal.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) && decimal.TryParse(b, NumberStyles.Float, CultureInfo.InvariantCulture, out var y)
-            ? x == y
-            : double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var dx) && double.TryParse(b, NumberStyles.Float, CultureInfo.InvariantCulture, out var dy)
-                ? dx.Equals(dy)
-                : a == b;
-
-    /// <summary>Whether PostgreSQL's jsonb can hold the value: no U+0000 in a name or a text (jsonb rejects \u0000).</summary>
+    /// <summary>Whether PostgreSQL's jsonb can hold the value: no U+0000 in a name or a text, and every number within the
+    /// range of numeric (<see cref="ExactNumber"/>).</summary>
     public static bool Storable(JsonNode? n) => n switch
     {
         JsonObject o => o.All(p => !p.Key.Contains('\0') && Storable(p.Value)),
         JsonArray a => a.All(Storable),
         JsonValue v when v.GetValueKind() == JsonValueKind.String => !v.GetValue<string>().Contains('\0'),
+        JsonValue v when v.GetValueKind() == JsonValueKind.Number => ExactNumber.Parse(v.ToJsonString()) is not null,
         _ => true,
     };
+
+    /// <summary>
+    /// A JSON number as PostgreSQL's numeric holds it, which is how jsonb compares numbers: exactly, by its sign, its
+    /// significant digits and the place of the first one (1.0 is 1 and -0 is 0; 1e400 is not 2e400, nor is a 32-digit
+    /// reference the one after it). <see cref="Parse"/> gives null for a number numeric cannot hold: more than 131072
+    /// digits before the point, more than 16383 after it as written, or an exponent beyond ±1073741823 (numeric_in).
+    /// </summary>
+    private readonly record struct ExactNumber(bool Negative, string Digits, long Place)
+    {
+        public static ExactNumber? Parse(string s)
+        {
+            var i = 0;
+            var negative = s.StartsWith('-');
+            if (negative) i++;
+            var start = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            var whole = s[start..i];
+            var fraction = "";
+            if (i < s.Length && s[i] == '.')
+            {
+                var from = ++i;
+                while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+                fraction = s[from..i];
+            }
+            long exponent = 0;
+            if (i < s.Length && s[i] is 'e' or 'E')
+            {
+                var below = ++i < s.Length && s[i] == '-';
+                if (i < s.Length && s[i] is '-' or '+') i++;
+                if (i == s.Length) return null;
+                for (; i < s.Length; i++)
+                {
+                    if (!char.IsAsciiDigit(s[i])) return null;
+                    exponent = exponent * 10 + (s[i] - '0');
+                    if (exponent > int.MaxValue / 2) return null;
+                }
+                if (below) exponent = -exponent;
+            }
+            if (i != s.Length || whole.Length + fraction.Length == 0) return null;
+            if (Math.Max(0, fraction.Length - exponent) > 16383) return null;
+            var digits = whole + fraction;
+            var first = digits.AsSpan().IndexOfAnyExcept('0');
+            if (first < 0) return new ExactNumber(false, "", 0);
+            var place = whole.Length - 1 - first + exponent;
+            return place >= 131072 ? null : new ExactNumber(negative, digits[first..].TrimEnd('0'), place);
+        }
+    }
 
     private static bool IsBoolean(JsonNode n) => n is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
 

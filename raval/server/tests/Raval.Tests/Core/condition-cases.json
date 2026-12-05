@@ -58,6 +58,17 @@
     { "condition": { "field": "tags", "op": "contains", "value": { "الف": 1 } }, "matches": [] },
 
     { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"\\u0000\"}" }, "matches": [] },
-    { "condition": { "field": "items", "op": "ncontains", "value": { "title": "\u0000" } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }
+    { "condition": { "field": "items", "op": "ncontains", "value": { "title": "\u0000" } }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":12345678901234567890123456789013}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":12345678901234567890123456789012.000}" }, "matches": [8] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":2e400}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":1E+400}" }, "matches": [9] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"title\":\"حساب\",\"price\":1.2345678901234567890123456789012e31}" }, "matches": [8] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1e131072}" }, "matches": [] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":0e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e131071}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+    { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1.5e-16382}" }, "matches": [] }
   ]
 }
