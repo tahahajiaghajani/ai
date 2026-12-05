@@ -27,3 +27,11 @@ export function importFileProblem(file: { name: string; size: number }, fa: (n: 
   if (file.size > IMPORT_MAX_MB * 1024 * 1024) return `حجم فایل ورود حداکثر ${fa(IMPORT_MAX_MB)} مگابایت است.`;
   return null;
 }
+
+/**
+ * The options of the import's commit, which sends the file the preview read (POST /admin/users/import/file): the mode,
+ * the accounts' source, and whether to make temporary passwords (only local accounts have passwords).
+ */
+export function importCommitParams(mode: string, source: string, generatePasswords: boolean): Record<string, string | boolean> {
+  return { mode: mode === "upsert" ? "upsert" : "create", source: source === "ldap" ? "ldap" : "local", generatePasswords: source !== "ldap" && generatePasswords };
+}

@@ -51,8 +51,14 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     public const int MaxFileMb = 30;
     /// <summary>Unpacked size of an xlsx (its XML parts): a few-KB zip can otherwise unpack to gigabytes.</summary>
     private const long MaxXlsxUnpacked = 200L * 1024 * 1024;
-    /// <summary>The import's commit body (the previewed rows as JSON), well above what a <see cref="MaxFileMb"/> file gives.</summary>
+    /// <summary>
+    /// The body of a commit that sends the rows as JSON (API clients). JSON repeats every attribute's name on every row,
+    /// so a valid file within <see cref="MaxFileMb"/> can make a far larger body: the page commits the file itself
+    /// (<c>POST /import/file</c>), read again within the preview's bounds.
+    /// </summary>
     public const long MaxCommitBytes = 64L * 1024 * 1024;
+    /// <summary>A request that carries an import file: the file limit plus the form's own bytes.</summary>
+    public const long MaxUploadBytes = MaxFileMb * 1024L * 1024L + 64 * 1024;
     /// <summary>Local groups one row may name (a cell of thousands is not read name by name).</summary>
     public const int MaxGroupsPerRow = 100;
     /// <summary>Messages listed per row (the last of them says how many more there are) …</summary>
@@ -793,32 +799,43 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
     }
 
     // ------------------------------------------------------------------------------------------ endpoints
+    /// <summary>The rows of the import file a form upload carries (.xlsx or .csv, within <see cref="MaxFileMb"/>).</summary>
+    private static async Task<List<ImportRowInput>> UploadedRows(HttpRequest req, CancellationToken ct)
+    {
+        if (!req.HasFormContentType) throw ApiException.BadRequest("فایل ارسال نشده است.");
+        var form = await req.ReadFormAsync(ct);
+        var file = form.Files.FirstOrDefault() ?? throw ApiException.BadRequest("فایل ارسال نشده است.");
+        if (!file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) && !file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+            throw ApiException.BadRequest("فقط فایل اکسل (.xlsx) یا CSV پذیرفته می‌شود.");
+        if (file.Length > MaxFileMb * 1024L * 1024L) throw FileTooLarge();
+        await using var s = file.OpenReadStream();
+        var buffer = new MemoryStream();
+        await s.CopyToAsync(buffer, ct);
+        buffer.Position = 0;
+        try { return Parse(buffer, file.FileName, ct); }
+        catch (Exception e) when (e is not (ApiException or OperationCanceledException))
+        {
+            throw ApiException.BadRequest("فایل خوانده نشد؛ قالب آن را بررسی کنید.");
+        }
+    }
+
     public static void Map(IEndpointRouteBuilder api)
     {
         var g = api.Group("/admin/users", "identity");
+        // the server stops reading past the file limit (plus the form's own bytes) instead of buffering up to its general upload limit
         g.MapPost("/import/preview", async (HttpRequest req, string? mode, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);
-            if (!req.HasFormContentType) throw ApiException.BadRequest("فایل ارسال نشده است.");
-            var form = await req.ReadFormAsync(ct);
-            var file = form.Files.FirstOrDefault() ?? throw ApiException.BadRequest("فایل ارسال نشده است.");
-            if (!file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) && !file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
-                throw ApiException.BadRequest("فقط فایل اکسل (.xlsx) یا CSV پذیرفته می‌شود.");
-            if (file.Length > MaxFileMb * 1024L * 1024L) throw FileTooLarge();
-            await using var s = file.OpenReadStream();
-            var buffer = new MemoryStream();
-            await s.CopyToAsync(buffer, ct);
-            buffer.Position = 0;
-            List<ImportRowInput> rows;
-            try { rows = Parse(buffer, file.FileName, ct); }
-            catch (Exception e) when (e is not (ApiException or OperationCanceledException))
-            {
-                throw ApiException.BadRequest("فایل خوانده نشد؛ قالب آن را بررسی کنید.");
-            }
-            return Results.Ok(await svc.Preview(who, rows, mode == "upsert" ? "upsert" : "create", ct));
-        }).DisableAntiforgery()
-          // the server stops reading past the file limit (plus the form's own bytes) instead of buffering up to its general upload limit
-          .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxFileMb * 1024L * 1024L + 64 * 1024));
+            return Results.Ok(await svc.Preview(who, await UploadedRows(req, ct), mode == "upsert" ? "upsert" : "create", ct));
+        }).DisableAntiforgery().WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxUploadBytes));
+        // the page's commit: the file the preview read, read again within the same bounds (its rows as JSON can be far larger)
+        g.MapPost("/import/file", async (HttpRequest req, string? mode, string? source, bool? generatePasswords, UserContext who, AccessService access,
+            UserImportService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageUsers, ct);
+            return Results.Ok(await svc.Commit(who, new ImportCommitInput(await UploadedRows(req, ct), mode, generatePasswords == true, source), ct));
+        }).DisableAntiforgery().WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxUploadBytes));
+        // the rows as JSON (API clients)
         g.MapPost("/import", async (ImportCommitInput input, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);

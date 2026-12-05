@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { IMPORT_MAX_MB, importFileProblem, usersExportUrl } from "./usersExport";
+import { IMPORT_MAX_MB, importCommitParams, importFileProblem, usersExportUrl } from "./usersExport";
 
 describe("usersExportUrl", () => {
   it("leaves empty filters out", () => {
@@ -27,5 +27,17 @@ describe("importFileProblem", () => {
   it("refuses other files and files over the limit, as the server does", () => {
     expect(importFileProblem({ name: "users.xls", size: 10 }, fa)).toContain("xlsx");
     expect(importFileProblem({ name: "users.csv", size: IMPORT_MAX_MB * 1024 * 1024 + 1 }, fa)).toBe(`حجم فایل ورود حداکثر «${IMPORT_MAX_MB}» مگابایت است.`);
+  });
+});
+
+describe("importCommitParams", () => {
+  it("sends the options with the file, as the commit reads them", () => {
+    expect(importCommitParams("upsert", "local", true)).toEqual({ mode: "upsert", source: "local", generatePasswords: true });
+    expect(importCommitParams("create", "local", false)).toEqual({ mode: "create", source: "local", generatePasswords: false });
+  });
+
+  it("makes no passwords for directory accounts", () => {
+    expect(importCommitParams("create", "ldap", true)).toEqual({ mode: "create", source: "ldap", generatePasswords: false });
+    expect(importCommitParams("anything", "other", true)).toEqual({ mode: "create", source: "local", generatePasswords: true });
   });
 });

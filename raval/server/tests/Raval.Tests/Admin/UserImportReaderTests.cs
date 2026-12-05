@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using ClosedXML.Excel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Metadata;
@@ -405,6 +407,48 @@ public class UserImportEndpointTests(AdminApp app) : IClassFixture<AdminApp>
             .Metadata.GetMetadata<IRequestSizeLimitMetadata>()?.MaxRequestBodySize;
         Assert.InRange(Limit("/api/admin/users/import/preview") ?? long.MaxValue, 30L * 1024 * 1024, 31L * 1024 * 1024);
         Assert.Equal(UserImportService.MaxCommitBytes, Limit("/api/admin/users/import"));
+    }
+
+    [DbFact]
+    public async Task WhatPreviewsCleanlyCommitsThroughItsFile()
+    {
+        await app.User("ic_admin", admin: true);
+        var admin = await app.Login("ic_admin");
+        var endpoints = app.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>().ToList();
+        long? Limit(string path) => endpoints
+            .Single(e => "/" + e.RoutePattern.RawText?.Trim('/') == path && e.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods.Contains("POST") == true)
+            .Metadata.GetMetadata<IRequestSizeLimitMetadata>()?.MaxRequestBodySize;
+
+        // the reported file: 20,000 rows of 100 attributes under 37-character names is 4 MB, but its rows as the
+        // preview's JSON (every name on every row) are some 92 MB, past the JSON commit's limit (a 413 under Kestrel)
+        var names = Enumerable.Range(1, 100).Select(i => $"branch_attribute_name_long_enough_{i:000}").ToList();
+        var csv = new StringBuilder("username,").Append(string.Join(",", names.Select(n => "attr:" + n))).Append('\n');
+        var ones = string.Join(",", Enumerable.Repeat("1", 100));
+        for (var r = 0; r < UserImportService.MaxRows; r++) csv.Append('u').Append(r).Append(',').Append(ones).Append('\n');
+        Assert.True(Encoding.UTF8.GetByteCount(csv.ToString()) < UserImportService.MaxFileMb * 1024L * 1024L);
+        var row = new ImportRowInput { Row = UserImportService.MaxRows + 1, Username = "u19999", Attributes = new JsonObject(names.Select(n => KeyValuePair.Create(n, (JsonNode?)"1"))) };
+        Assert.True((long)UserImportService.MaxRows * JsonSerializer.SerializeToUtf8Bytes(row, Json.Options).Length > UserImportService.MaxCommitBytes);
+        // so the page commits the file the preview read, within the preview's own limit
+        Assert.Equal(Limit("/api/admin/users/import/preview"), Limit("/api/admin/users/import/file"));
+
+        // and the file commits as it previewed: the rows without errors, the source and options as asked
+        var file = Encoding.UTF8.GetBytes("username,displayName,manager,attr:branch_code\nfc.one,یک,,101\nfc.two,دو,,102\nfc.bad,بد,nobody,103\n");
+        MultipartFormDataContent Form()
+        {
+            var form = new MultipartFormDataContent();
+            form.Add(new ByteArrayContent(file), "file", "users.csv");
+            return form;
+        }
+        using (var form = Form())
+            Assert.Equal(1, (await (await admin.PostAsync("/api/admin/users/import/preview?mode=create", form)).Json())["summary"]!["errors"]!.GetValue<int>());
+        JsonNode result;
+        using (var form = Form())
+            result = await (await admin.PostAsync("/api/admin/users/import/file?mode=create&source=ldap&generatePasswords=false", form)).Json();
+        Assert.Equal(2, result["created"]!.GetValue<int>());
+        Assert.Equal("fc.bad", Assert.Single(result["rejected"]!.AsArray())!.Str("username"));
+        Assert.Empty(result["passwords"]!.AsArray());
+        var one = await app.Db.One<(string Source, JsonObject Attributes)>("select source, attributes from iam.users where username = 'fc.one'");
+        Assert.Equal(("ldap", "101"), (one.Source, one.Attributes["branch_code"]!.GetValue<string>()));
     }
 }
 
