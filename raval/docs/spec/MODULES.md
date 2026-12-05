@@ -360,6 +360,21 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
+- **Data alerts** (`rpt.alerts`, `Alerts.cs`, «هشدار» on the report page): a measure column of a saved report
+  (`condition.measure` m0…) crossing a value (`op` gt|gte|lt|lte, in the measure's own unit, a percentage as its
+  ratio) or changing by at least a share against the previous period (`rise`|`fall`, the change as a ratio; the
+  report needs a time range, and is compared with the previous period unless it compares with the previous year) —
+  on its total, or on each row (`on: any`, the groups of a report by categories, «سایر» left out). Checked every 15
+  minutes, hour, 4 hours or day (`reports.alert.check` jobs, chained, re-queued by the reports tick) **as each
+  recipient**: someone who may not open the report is not checked, and each is told only their own number (their
+  row security and masks) by a `report.alert` notification (email/SMS as their preferences say) — at most once per
+  cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
+  again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
+  need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
+  do not see it. Changes are audited (`report.alert_created|updated|deleted|checked`), each alert sent as the
+  recipient's `report.alert_sent`; an archived workspace refuses changes (409) and its alerts are not checked. When
+  the report's measures change, an alert follows its measure (`Visuals.Moves`) or stops with the reason; a deleted
+  report's alerts stop.
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
   delivery, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
   its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every

@@ -43,6 +43,8 @@ public sealed class NotificationsModule : IModule
         ["security.mfa_reset"] = "بازنشانی ورود دومرحله‌ای من",
         ["audit.chain_broken"] = "هشدار زنجیرهٔ رویدادنگار",
         ["backup.failed"] = "خطای پشتیبان‌گیری",
+        ["report.scheduled"] = "گزارش زمان‌بندی‌شده",
+        ["report.alert"] = "هشدار دادهٔ گزارش",
         ["system.test"] = "اعلان آزمایشی",
     };
 

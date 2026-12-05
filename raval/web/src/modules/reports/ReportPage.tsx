@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Alert, Button, Drawer, Empty, Form, Input, InputNumber, List, Popconfirm, Select, Space, Spin, Switch, Tag, Typography, message } from "antd";
-import { ClockCircleOutlined, DeleteOutlined, EditOutlined, LockOutlined, SaveOutlined, SendOutlined } from "@ant-design/icons";
+import { BellOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, LockOutlined, SaveOutlined, SendOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { api, errorMessage } from "@/app/api";
@@ -11,6 +11,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 import { reportsApi, type QuerySpec, type ReportOutput, type Schedule, type Visual } from "./api";
+import { AlertsDrawer, byCategories, hasPeriod } from "./Alerts";
 import { Builder } from "./Builder";
 import { useCatalog } from "./ReportsPage";
 import { ReportView } from "./ReportView";
@@ -146,6 +147,7 @@ export function ReportPage() {
   const [title, setTitle] = useState<string | null>(null);
   const [perm, setPerm] = useState(false);
   const [schedules, setSchedules] = useState(false);
+  const [alerts, setAlerts] = useState(false);
   const [busy, setBusy] = useState(false);
   const file = params.get("file");
 
@@ -196,6 +198,7 @@ export function ReportPage() {
               {manage && dirty && <Button type="primary" icon={<SaveOutlined />} onClick={save}>ذخیرهٔ تغییرات</Button>}
               {manage && <Button icon={<EditOutlined />} onClick={() => setEditing((e) => !e)}>{editing ? "پایان ویرایش" : "ویرایش"}</Button>}
               {manage && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)}>ارسال زمان‌بندی‌شده</Button>}
+              {run.data && <Button icon={<BellOutlined />} onClick={() => setAlerts(true)}>هشدار</Button>}
               {r.permissions.includes("manage_permissions") ? <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button> : <RequestAccessButton securableId={r.securableId} compact />}
               {manage && (
                 <Popconfirm title="این گزارش حذف شود؟" onConfirm={async () => { await reportsApi.remove(r.id); nav("/reports?tab=saved"); }}>
@@ -227,6 +230,12 @@ export function ReportPage() {
       </Typography.Paragraph>
       <PermissionsPanel securableId={r.securableId} open={perm} onClose={() => setPerm(false)} title={`دسترسی‌های «${r.title}»`} />
       <SchedulesDrawer open={schedules} onClose={() => setSchedules(false)} reportId={r.id} />
+      {run.data && (
+        // of the report as saved (an alert is checked on the saved report, not on a preview)
+        <AlertsDrawer open={alerts} onClose={() => setAlerts(false)} reportId={r.id} manage={manage}
+          measures={run.data.result.columns.filter((c) => c.role === "measure")}
+          hasPeriod={hasPeriod(r.spec)} byCategories={byCategories(r.spec)} />
+      )}
     </div>
   );
 }

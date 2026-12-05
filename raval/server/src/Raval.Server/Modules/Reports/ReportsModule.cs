@@ -40,8 +40,10 @@ public sealed class ReportsModule : IModule
         services.AddSingleton<ReportEngine>();
         services.AddScoped<NlService>();
         services.AddScoped<ReportStore>();
+        services.AddScoped<AlertStore>();
         services.AddScoped<IBlobAccess, ReportBlobAccess>();
         services.AddJobHandler<ScheduleRunJob>();
+        services.AddJobHandler<AlertCheckJob>();
         services.AddJobHandler<ScheduleTickJob>();
         services.AddRecurringJob(ScheduleTickJob.KindName, Lanes.Reports, TimeSpan.FromMinutes(15));
     }
@@ -265,6 +267,27 @@ public sealed class ReportsModule : IModule
             var s = await store.ScheduleFor(who, sid, ct);
             await store.EnqueueRun(s.Id, DateTime.UtcNow, null, ct, now: true);
             await audit.Write(who, "report.schedule_run", "schedule", sid.ToString(), ct: ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        // ---- data alerts: a measure crossing a value or changing sharply, checked as each recipient
+        g.MapGet("/{id:guid}/alerts", async (Guid id, UserContext who, AlertStore alerts, CancellationToken ct) =>
+            Results.Ok(await alerts.List(who, id, ct)));
+        g.MapPost("/{id:guid}/alerts", async (Guid id, AlertInput input, UserContext who, AlertStore alerts, CancellationToken ct) =>
+            Results.Ok(new { id = await alerts.Create(who, id, input, ct) }));
+        g.MapPut("/alerts/{aid:guid}", async (Guid aid, AlertInput input, UserContext who, AlertStore alerts, CancellationToken ct) =>
+        {
+            await alerts.Update(who, aid, input, ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapDelete("/alerts/{aid:guid}", async (Guid aid, UserContext who, AlertStore alerts, CancellationToken ct) =>
+        {
+            await alerts.Delete(who, aid, ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapPost("/alerts/{aid:guid}/check", async (Guid aid, UserContext who, AlertStore alerts, CancellationToken ct) =>
+        {
+            await alerts.CheckNow(who, aid, ct);
             return Results.Ok(new { ok = true });
         });
 

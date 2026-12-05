@@ -321,6 +321,57 @@ export interface Schedule {
   when: string;
 }
 
+/** gt, gte, lt, lte: the value against `value`; rise, fall: its change against the previous period, at least `value` (a ratio). */
+export type AlertOp = "gt" | "gte" | "lt" | "lte" | "rise" | "fall";
+
+/** A data alert's condition: a measure column (m0 …) of the report, on its total or on each row (the groups of a report by categories). */
+export interface AlertCondition {
+  measure: string;
+  op: AlertOp;
+  /** in the measure's own unit (a percentage as its ratio); for rise and fall the change as a ratio (0.3 = ۳۰٪) */
+  value: number;
+  on: "total" | "any";
+}
+
+export interface ReportAlert {
+  id: string;
+  reportId: string;
+  title?: string | null;
+  condition: AlertCondition;
+  recipients: { type: string; id: string; name?: string | null }[];
+  everyMinutes: number;
+  cooldownMinutes: number;
+  enabled: boolean;
+  nextCheckAt?: string | null;
+  lastCheckedAt?: string | null;
+  /** ok | fired | failed | skipped */
+  lastStatus?: string | null;
+  lastError?: string | null;
+  createdBy?: string | null;
+  createdByName?: string | null;
+  /** set by the person (they may change it); else by whoever manages the report */
+  mine: boolean;
+  /** how often it is checked, in words */
+  every: string;
+  /** the last check for the person: whether it held, the total they saw and when they were last told */
+  firing?: boolean | null;
+  lastValue?: number | null;
+  lastFiredAt?: string | null;
+}
+
+export interface AlertInput {
+  title?: string | null;
+  measure: string;
+  op: AlertOp;
+  value: number;
+  on: "total" | "any";
+  /** none: the person themself (others need «مدیریت گزارش» on the report) */
+  recipients?: { type: string; id: string; name?: string | null }[];
+  everyMinutes: number;
+  cooldownMinutes: number;
+  enabled: boolean;
+}
+
 export const reportsApi = {
   catalog: () => api.get<Catalog>("/reports/catalog"),
   query: (spec: QuerySpec) => api.post<ReportOutput>("/reports/query", { spec }),
@@ -343,6 +394,11 @@ export const reportsApi = {
   updateSchedule: (sid: string, body: any) => api.put(`/reports/schedules/${sid}`, body),
   removeSchedule: (sid: string) => api.del(`/reports/schedules/${sid}`),
   runSchedule: (sid: string) => api.post(`/reports/schedules/${sid}/run`),
+  alerts: (id: string) => api.get<ReportAlert[]>(`/reports/${id}/alerts`),
+  addAlert: (id: string, body: AlertInput) => api.post<{ id: string }>(`/reports/${id}/alerts`, body),
+  updateAlert: (aid: string, body: AlertInput) => api.put(`/reports/alerts/${aid}`, body),
+  removeAlert: (aid: string) => api.del(`/reports/alerts/${aid}`),
+  checkAlert: (aid: string) => api.post(`/reports/alerts/${aid}/check`),
   dashboards: (workspaceId?: string) => api.get<DashboardItem[]>("/dashboards", { workspaceId }),
   dashboard: (id: string) => api.get<Dashboard>(`/dashboards/${id}`),
   createDashboard: (body: any) => api.post<{ id: string }>("/dashboards", body),

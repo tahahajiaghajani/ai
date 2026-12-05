@@ -271,6 +271,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 update rpt.reports set title = @title, description = @desc, spec = @spec, visual = @visual, updated_at = now() where id = @id
                 """, new { id, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(visual) }, ct));
             if (title != r.Title) await securables.Rename(tx, r.SecurableId, title, ct);
+            // its data alerts follow their measures (or stop, with the reason, when the new spec cannot check them)
+            if (input.Spec is not null) await AlertStore.Realign(c, tx, id, r.Query, spec, ct);
             await audit.Write(who, "report.updated", "report", id.ToString(), new { title, dataset = spec.Dataset }, r.WorkspaceId, tx, ct);
         }, ct);
     }
@@ -282,6 +284,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         {
             await c.ExecuteAsync(tx.Cmd("update rpt.reports set deleted_at = now() where id = @id", new { id }, ct));
             await c.ExecuteAsync(tx.Cmd("update rpt.schedules set enabled = false where report_id = @id", new { id }, ct));
+            await c.ExecuteAsync(tx.Cmd("update rpt.alerts set enabled = false, next_check_at = null where report_id = @id", new { id }, ct));
             await audit.Write(who, "report.deleted", "report", id.ToString(), new { r.Title }, r.WorkspaceId, tx, ct);
         }, ct);
     }
@@ -509,13 +512,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     {
         var schedule = input.Schedule as JsonObject ?? throw ApiException.BadRequest("زمان‌بندی لازم است.");
         ScheduleCalc.Read(schedule);
-        var recipients = new JsonArray();
-        foreach (var r in (input.Recipients as JsonArray ?? []).OfType<JsonObject>().Take(200))
-        {
-            var type = r.Str("type");
-            if (type is not ("user" or "group" or "org_unit") || !Guid.TryParse(r.Str("id"), out var rid)) continue;
-            recipients.Add(new JsonObject { ["type"] = type, ["id"] = rid.ToString(), ["name"] = r.Str("name") });
-        }
+        var recipients = ReportRecipients.Check(input.Recipients);
         if (recipients.Count == 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["recipients"] = ["دست‌کم یک گیرنده لازم است."] });
         return (schedule, recipients);
     }
@@ -670,7 +667,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         }
         else return JobOutcome.Done();
 
-        var users = await Recipients(s.Recipients, ct);
+        var users = await ReportRecipients.Expand(db, s.Recipients, ct);
         var sent = 0;
         var skipped = 0;
         foreach (var u in users)
@@ -723,9 +720,32 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         return JobOutcome.Done(result ?? new JsonObject { ["status"] = status });
     }
 
+}
+
+/// <summary>Whom a scheduled delivery or a data alert goes to: people, the members of groups (and of the groups nested in them)
+/// and of units — active accounts only.</summary>
+public static class ReportRecipients
+{
+    public const int MaxEntries = 200;
+    public const int MaxPeople = 500;
+
     public sealed record Recipient(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin);
 
-    private async Task<List<Recipient>> Recipients(JsonArray recipients, CancellationToken ct)
+    /// <summary>The recipients as entered: users, groups and units by id (with the name shown), at most 200; anything else is dropped.</summary>
+    public static JsonArray Check(JsonNode? input)
+    {
+        var recipients = new JsonArray();
+        foreach (var r in (input as JsonArray ?? []).OfType<JsonObject>().Take(MaxEntries))
+        {
+            var type = r.Str("type");
+            if (type is not ("user" or "group" or "org_unit") || !Guid.TryParse(r.Str("id"), out var rid)) continue;
+            recipients.Add(new JsonObject { ["type"] = type, ["id"] = rid.ToString(), ["name"] = r.Str("name") });
+        }
+        return recipients;
+    }
+
+    /// <summary>The people they name, at most 500.</summary>
+    public static async Task<List<Recipient>> Expand(Db db, JsonArray recipients, CancellationToken ct)
     {
         Guid[] Ids(string type) => recipients.OfType<JsonObject>().Where(r => r.Str("type") == type)
             .Select(r => Guid.TryParse(r.Str("id"), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray();
@@ -735,13 +755,14 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             where u.deleted_at is null and u.status = 'active'
               and (u.id = any(@users) or u.org_unit_id = any(@units)
                    or u.id in (select gm.user_id from iam.group_members gm where gm.group_id in (select id from g) and (gm.expires_at is null or gm.expires_at > now())))
-            limit 500
-            """, new { users = Ids("user"), groups = Ids("group"), units = Ids("org_unit") }, ct)).ToList();
+            order by u.id
+            limit @max
+            """, new { users = Ids("user"), groups = Ids("group"), units = Ids("org_unit"), max = MaxPeople }, ct)).ToList();
     }
 }
 
-/// <summary>Safety net (every 15 minutes): due schedules whose run job went missing are queued again.</summary>
-public sealed class ScheduleTickJob(Db db, ReportStore store) : IJobHandler
+/// <summary>Safety net (every 15 minutes): due schedules and data alerts whose job went missing are queued again.</summary>
+public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts) : IJobHandler
 {
     public const string KindName = "reports.schedules.tick";
     public string Kind => KindName;
@@ -757,6 +778,15 @@ public sealed class ScheduleTickJob(Db db, ReportStore store) : IJobHandler
             """, ct: ct);
         var n = 0;
         foreach (var (id, next) in due) { await store.EnqueueRun(id, next, null, ct); n++; }
-        return JobOutcome.Done(new JsonObject { ["queued"] = n });
+        var checks = await db.Query<(Guid Id, DateTime NextCheckAt)>("""
+            select a.id, a.next_check_at from rpt.alerts a
+            where a.enabled and a.next_check_at is not null and a.next_check_at < now() + interval '1 hour'
+              and not exists (select 1 from core.jobs j where j.kind = 'reports.alert.check' and j.status in ('queued', 'running') and j.payload->>'alertId' = a.id::text)
+            order by a.next_check_at
+            limit 200
+            """, ct: ct);
+        var m = 0;
+        foreach (var (id, next) in checks) { await alerts.Enqueue(id, next, null, ct); m++; }
+        return JobOutcome.Done(new JsonObject { ["queued"] = n, ["alerts"] = m });
     }
 }
