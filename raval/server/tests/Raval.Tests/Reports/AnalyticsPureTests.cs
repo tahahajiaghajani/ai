@@ -241,10 +241,10 @@ public class AnalyticsPureTests
         double[] history = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         var (fresh, remaining, basis) = AnalyticsService.EstimateRisk(history, 0, 8);
         Assert.Equal("history", basis);
-        Assert.Equal((3 + AnalyticsService.Heuristic(0, 8)) / 11, fresh!.Value, 6);
+        Assert.Equal(3.5 / 11, fresh!.Value, 6);
         Assert.Equal(6.5, remaining!.Value, 6);
         var (late, _, _) = AnalyticsService.EstimateRisk(history, 9, 10);
-        Assert.Equal((1 + AnalyticsService.Heuristic(9, 10)) / 4, late!.Value, 6);
+        Assert.Equal(1.5 / 4, late!.Value, 6);
         Assert.True(AnalyticsService.EstimateRisk(history, 7.5, 8).Risk > fresh);
         Assert.Equal((1.0, "overdue"), (AnalyticsService.EstimateRisk(history, 12, 10).Risk!.Value, AnalyticsService.EstimateRisk(history, 12, 10).Basis));
         Assert.Equal("low", AnalyticsService.Level(0.1, "history"));
@@ -256,6 +256,45 @@ public class AnalyticsPureTests
         Assert.Equal("heuristic", hb);
         Assert.True(h1 < 0.1 && h2 > 0.6);
         Assert.Null(AnalyticsService.EstimateRisk(history, 3, null).Risk);
+    }
+
+    /// <summary>
+    /// The late share of the steps a task is compared with is read with one pseudo-step late with probability one half: the
+    /// risk lies between that share and one half, however far into its budget the task is, so a share at a level's edge keeps
+    /// its level or leans to "medium". A step late 150 times in the 500 last read (the most history read) is at 0.3 and so
+    /// "medium" for a fresh task, and so is one late 3 times in 10 — round 6 made the pseudo-step late with the elapsed/budget
+    /// probability, about 0.002 for a fresh task, which read them as "low" (0.2994 and 0.273).
+    /// </summary>
+    [Fact]
+    public void TheRiskLiesBetweenTheLateShareOfPastStepsAndOneHalf()
+    {
+        double[] mostRead = [.. Enumerable.Repeat(10.0, 150), .. Enumerable.Repeat(2.0, 350)];
+        var (risk, _, basis) = AnalyticsService.EstimateRisk(mostRead, 0, 8);
+        Assert.Equal(("history", "medium"), (basis, AnalyticsService.Level(risk, basis)));
+        Assert.Equal(150.5 / 501, risk!.Value, 10);
+        double[] ten = [10, 10, 10, 2, 2, 2, 2, 2, 2, 2];
+        (risk, _, basis) = AnalyticsService.EstimateRisk(ten, 0, 8);
+        Assert.Equal(("history", "medium"), (basis, AnalyticsService.Level(risk, basis)));
+        Assert.Equal(3.5 / 11, risk!.Value, 10);
+
+        // every step compared at every elapsed time, late ones over the budget of eight hours and the others just within it
+        var wrong = new List<string>();
+        foreach (var n in new[] { 8, 9, 10, 11, 12, 15, 20, 33, 50, 100, 500 })
+            for (var late = 0; late <= n; late++)
+            {
+                double[] history = [.. Enumerable.Repeat(10.0, late), .. Enumerable.Repeat(7.9, n - late)];
+                var share = late / (double)n;
+                foreach (var elapsed in new[] { 0, 1 / 6.0, 4, 7.5, 7.9 })
+                {
+                    var (r, _, b) = AnalyticsService.EstimateRisk(history, elapsed, 8);
+                    var level = AnalyticsService.Level(r, b);
+                    if (b != "history" || Math.Abs(r!.Value - (late + 0.5) / (n + 1)) > 1e-9
+                        || r < Math.Min(share, 0.5) - 1e-9 || r > Math.Max(share, 0.5) + 1e-9
+                        || level != AnalyticsService.Level(share, "history") && level != "medium")
+                        wrong.Add($"{late} late of {n}, {elapsed} working hours in: {b} {r} {level}");
+                }
+            }
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong.Take(20)));
     }
 
     /// <summary>
@@ -272,36 +311,38 @@ public class AnalyticsPureTests
         double[] afterHours = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         var (atNight, remaining, basis) = AnalyticsService.EstimateRisk(afterHours, 0, 8);
         Assert.Equal("history", basis);
-        Assert.Equal((0 + AnalyticsService.Heuristic(0, 8)) / 11, atNight!.Value, 6);
+        Assert.Equal(0.5 / 11, atNight!.Value, 6);
         Assert.Equal("low", AnalyticsService.Level(atNight, basis));
         Assert.Equal(0, remaining!.Value, 6);
-        // ten working minutes in, longer than every past step: what the elapsed/budget rule says, low early in a long budget and
-        // high late in it — not one half whatever the budget
-        var (tenMinutes, unknown, _) = AnalyticsService.EstimateRisk(afterHours, 1 / 6.0, 64);
-        Assert.Equal(AnalyticsService.Heuristic(1 / 6.0, 64), tenMinutes!.Value, 6);
-        Assert.Equal("low", AnalyticsService.Level(tenMinutes, "history"));
+        // ten working minutes in, longer than every past step: the history tells nothing of what is left, so the elapsed/budget
+        // rule decides, low early in a long budget and high late in it — not one half whatever the budget
+        var (tenMinutes, unknown, ruled) = AnalyticsService.EstimateRisk(afterHours, 1 / 6.0, 64);
+        Assert.Equal((AnalyticsService.Heuristic(1 / 6.0, 64), "heuristic"), (tenMinutes!.Value, ruled));
+        Assert.Equal("low", AnalyticsService.Level(tenMinutes, ruled));
         Assert.Null(unknown);
-        Assert.Equal("high", AnalyticsService.Level(AnalyticsService.EstimateRisk(afterHours, 7.5, 8).Risk, "history"));
+        var (lateInIt, _, lateBasis) = AnalyticsService.EstimateRisk(afterHours, 7.5, 8);
+        Assert.Equal(("heuristic", "high"), (lateBasis, AnalyticsService.Level(lateInIt, lateBasis)));
 
         // half the steps done after hours, half took ten working hours: at zero elapsed every step counts, not the long ones only
         double[] mixed = [0, 0, 0, 0, 0, 10, 10, 10, 10, 10];
         var (fresh, half, _) = AnalyticsService.EstimateRisk(mixed, 0, 8);
-        Assert.Equal((5 + AnalyticsService.Heuristic(0, 8)) / 11, fresh!.Value, 6);
+        Assert.Equal(5.5 / 11, fresh!.Value, 6);
         Assert.Equal("medium", AnalyticsService.Level(fresh, "history"));
         Assert.Equal(5, half!.Value, 6);
 
-        // in office hours, where the clock never stands still, a task that has had all its working budget is due right now
+        // in office hours, where the clock never stands still, a task that has had all its working budget is due right now: six
+        // of the ten steps it is compared with took longer, which ten steps read as medium, leaning to one half
         // (ASpentBudgetIsReadByWhenInTheStretchPastStepsWereDone has the evening)
         double[] evening = [1.5, 1.5, 1.5, 1.5, 3, 3, 3, 3, 3, 3];
         var (spent, _, spentBasis) = AnalyticsService.EstimateRisk(evening, 1.5, 1.5);
         Assert.Equal("history", spentBasis);
-        Assert.Equal((6 + AnalyticsService.Heuristic(1.5, 1.5)) / 11, spent!.Value, 6);
-        Assert.Equal("high", AnalyticsService.Level(spent, spentBasis));
+        Assert.Equal(6.5 / 11, spent!.Value, 6);
+        Assert.Equal("medium", AnalyticsService.Level(spent, spentBasis));
         Assert.Equal((1.0, "overdue"), (AnalyticsService.EstimateRisk(evening, 1.6, 1.5).Risk!.Value, AnalyticsService.EstimateRisk(evening, 1.6, 1.5).Basis));
 
         // due before the next working minute (opened on Thursday, due Thursday evening): no working budget at all
         var (noBudget, _, noBudgetBasis) = AnalyticsService.EstimateRisk(mixed, 0, 0);
-        Assert.Equal((5 + AnalyticsService.Heuristic(0, 0)) / 11, noBudget!.Value, 6);
+        Assert.Equal(5.5 / 11, noBudget!.Value, 6);
         Assert.Equal("medium", AnalyticsService.Level(noBudget, noBudgetBasis));
         var (rule, _, ruleBasis) = AnalyticsService.EstimateRisk([1, 2], 0, 0);
         Assert.Equal(("heuristic", "high"), (ruleBasis, AnalyticsService.Level(rule, ruleBasis)));
@@ -386,8 +427,9 @@ public class AnalyticsPureTests
     /// The risk and the probable finish read a span the same way, whatever the time of the week: over random tasks (opened,
     /// asked about and due on a ten-minute grid that hits the edges of office hours, the weekend and a holiday) and random
     /// histories, a past step's span reaches an instant after the due time exactly when it is longer than the budget, and the
-    /// probable finish is after the due time only when at least half the steps the task is compared with are late, so never
-    /// at a low risk (round 6: a task due before office hours resume read "low risk" and "probable finish after the due time").
+    /// probable finish is after the due time only when at least half the steps the task is compared with are late, so at a
+    /// risk of at least one half, never a low one (round 6: a task due before office hours resume read "low risk" and
+    /// "probable finish after the due time").
     /// </summary>
     [Fact]
     public void TheProbableFinishIsAfterTheDueTimeOnlyWhenMostComparedStepsAreLate()
@@ -428,7 +470,7 @@ public class AnalyticsPureTests
             lateFinishes++;
             var late = compared.Count(x => x.CompareTo(budget) > 0);
             Assert.True(late * 2 >= compared.Count, $"{late} of {compared.Count} late, yet the probable finish {Jalali.Format(finish, true)} is after the due time {Jalali.Format(Slot(due), true)}");
-            Assert.NotEqual("low", AnalyticsService.Level(risk, basis));
+            Assert.True(risk >= 0.5 && AnalyticsService.Level(risk, basis) != "low", $"risk {risk} ({late} of {compared.Count} late), yet the probable finish is after the due time");
         }
         Assert.True(steps > 10_000 && lateFinishes > 100 && stillFinishes > 50, $"{steps} steps, {lateFinishes} late finishes, {stillFinishes} finishes while the clock stands still");
     }
@@ -452,13 +494,13 @@ public class AnalyticsPureTests
 
         WorkSpan[] inOfficeHours = [.. Enumerable.Repeat(Span(90), 4), .. Enumerable.Repeat(Span(180), 6)];
         var (risk, expected, basis) = AnalyticsService.EstimateRisk(inOfficeHours, elapsed, budget);
-        Assert.Equal((6 + AnalyticsService.Heuristic(1.5, 1.5)) / 7, risk!.Value, 6);
+        Assert.Equal(6.5 / 7, risk!.Value, 6);
         Assert.Equal("high", AnalyticsService.Level(risk, basis));
         Assert.True(cal.At(now, elapsed, expected!.Value) > due);
 
         WorkSpan[] inTheEvening = [.. Enumerable.Repeat(Span(90, 330), 7), .. Enumerable.Repeat(Span(180), 3)];
         (risk, expected, basis) = AnalyticsService.EstimateRisk(inTheEvening, elapsed, budget);
-        Assert.Equal((3 + AnalyticsService.Heuristic(1.5, 1.5)) / 11, risk!.Value, 6);
+        Assert.Equal(3.5 / 11, risk!.Value, 6);
         Assert.Equal("medium", AnalyticsService.Level(risk, basis));
         Assert.Equal(Span(90, 330), expected);
         Assert.Equal(Jalali.ToUtc(1405, 9, 11, 21, 0), cal.At(now, elapsed, expected!.Value));
@@ -468,6 +510,6 @@ public class AnalyticsPureTests
         Assert.Equal(("high", Span(180)), (AnalyticsService.Level(risk, basis), expected!.Value));
         // and due at 20:30 that evening, the steps done at 21:00 are late
         (risk, _, _) = AnalyticsService.EstimateRisk(inTheEvening, elapsed, cal.Budget(opened, Jalali.ToUtc(1405, 9, 11, 20, 30)));
-        Assert.Equal((10 + AnalyticsService.Heuristic(1.5, 1.5)) / 11, risk!.Value, 6);
+        Assert.Equal(10.5 / 11, risk!.Value, 6);
     }
 }

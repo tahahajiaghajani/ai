@@ -230,13 +230,17 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     /// than now is (at zero working time, the ones done outside office hours that long or longer after being opened; one of
     /// the same working time done in office hours would be done by now). A step is late when it took longer than the task's
     /// budget (<see cref="BusinessCalendar.Budget"/>): more working time, or — due before office hours resume — as much, but
-    /// done later in that stretch than the due time. The one pseudo-step that keeps the estimate defined when few or none
-    /// did is late with the elapsed/budget probability (<see cref="Heuristic"/>), not one half. The answer depends on the
-    /// time behind the task, not on the hour of the week it is asked at.
+    /// done later in that stretch than the due time. Their late share is read with one pseudo-step late with probability
+    /// one half (a symmetric prior), so a few steps read neither as surely late nor as surely in time, and the risk lies
+    /// between their late share and one half: a share at a level's edge keeps its level or leans to "medium". When no step
+    /// took as long as the task has, the history tells nothing of what is left and the elapsed/budget rule
+    /// (<see cref="Heuristic"/>) decides, as with too little history. The answer depends on the time behind the task, not
+    /// on the hour of the week it is asked at.
     /// </para>
     /// The expected span is the median of the compared steps' spans: <see cref="BusinessCalendar.At"/> turns it into the
     /// probable finish, which is after the due time only when the median step is late — when at least half the steps the
-    /// task is compared with are late, so never with a low risk. A task whose span is longer than its budget is overdue.
+    /// task is compared with are late, so the risk is at least one half. A task whose span is longer than its budget is
+    /// overdue.
     /// </summary>
     public static (double? Risk, WorkSpan? Expected, string Basis) EstimateRisk(IReadOnlyList<WorkSpan> history, WorkSpan elapsed, WorkSpan? budget, int minSamples = 8)
     {
@@ -246,8 +250,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
             var atRisk = history.Where(x => x.CompareTo(elapsed) >= 0).Order().ToList();
             var expected = Median(atRisk);
             if (budget is not { } b) return (null, expected, "history");
-            var risk = (atRisk.Count(x => x.CompareTo(b) > 0) + Heuristic(elapsed.Hours, b.Hours)) / (atRisk.Count + 1.0);
-            return (Math.Clamp(risk, 0, 1), expected, "history");
+            if (atRisk.Count > 0) return ((atRisk.Count(x => x.CompareTo(b) > 0) + 0.5) / (atRisk.Count + 1.0), expected, "history");
         }
         if (budget is not { } rule) return (null, null, "none");
         return (Heuristic(elapsed.Hours, rule.Hours), null, "heuristic");
@@ -275,7 +278,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     }
 
     /// <summary>
-    /// The elapsed/budget rule, for a process with too little history: low until about 80% of the working budget is spent.
+    /// The elapsed/budget rule, for a task with no past steps to go by (too little history, or none that took as long as it
+    /// has so far): low until about 80% of the working budget is spent.
     /// One working hour is added to both, so a short budget reads by how little working time is left of it, not only by its
     /// share: ten working minutes to the due time are high risk though none of them has passed, as no working time at all is
     /// (due before office hours resume), and the rule runs on from no budget to a long one without a step. A spent budget

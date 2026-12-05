@@ -140,11 +140,11 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
     /// The engine's clock frozen at times of one week (Saturday 1405/09/07 … Friday 1405/09/13, office hours Saturday to
     /// Wednesday 07:30–15:30), the seed's 48 review steps laid out behind each of them as the seed lays them behind its own
     /// time, and a review opened ten minutes earlier with ten days to go: at low risk in office hours — the Saturday 10:05 of
-    /// the failures, when every past review fell on a Friday or a Monday evening and took no working time — before and after
-    /// them, on Thursday, Friday and a holiday. A task whose working budget is spent while its due time is still ahead (due on
-    /// Saturday morning on Wednesday evening, due Thursday evening on Thursday) has not breached it, but is at risk: no past
-    /// review was done outside office hours at that working time. No answer reads a low risk with a probable finish after
-    /// the due time.
+    /// the failures, when every past review fell on a Friday or a Monday evening and took no working time, so that none took
+    /// the ten working minutes it has had and the elapsed/budget rule decides — before and after them, on Thursday, Friday and
+    /// a holiday. A task whose working budget is spent while its due time is still ahead (due on Saturday morning on Wednesday
+    /// evening, due Thursday evening on Thursday) has not breached it, but is at risk: no past review was done outside office
+    /// hours at that working time. No answer reads a low risk with a probable finish after the due time.
     /// </summary>
     [DbFact]
     public async Task SlaRiskAtEveryTimeOfTheWeek()
@@ -153,16 +153,16 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         var instance = S.Instances.First(i => i.Variant == "open").Id;
         var monitor = await fx.Client("rpt_monitor");
         var holiday = new DateOnly(2026, 11, 28); // Saturday 1405/09/07
-        (string When, DateTime At, bool Holiday, double Elapsed)[] times =
+        (string When, DateTime At, bool Holiday, double Elapsed, string Basis)[] times =
         [
-            ("Saturday 10:05, every past review on a Friday or a Monday evening", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), false, 1 / 6.0),
-            ("Saturday 06:30, before office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 6, 30), false, 0),
-            ("Monday 16:00, after office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 9, 16, 0), false, 0),
-            ("Tuesday 13:00, the seed's own time", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 10, 13, 0), false, 1 / 6.0),
-            ("Wednesday 20:00, the evening before the weekend", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 11, 20, 0), false, 0),
-            ("Thursday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0), false, 0),
-            ("Friday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 13, 11, 0), false, 0),
-            ("Saturday 10:05 on a holiday", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), true, 0),
+            ("Saturday 10:05, every past review on a Friday or a Monday evening", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), false, 1 / 6.0, "heuristic"),
+            ("Saturday 06:30, before office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 6, 30), false, 0, "step"),
+            ("Monday 16:00, after office hours", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 9, 16, 0), false, 0, "step"),
+            ("Tuesday 13:00, the seed's own time", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 10, 13, 0), false, 1 / 6.0, "step"),
+            ("Wednesday 20:00, the evening before the weekend", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 11, 20, 0), false, 0, "step"),
+            ("Thursday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 12, 11, 0), false, 0, "step"),
+            ("Friday 11:00", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 13, 11, 0), false, 0, "step"),
+            ("Saturday 10:05 on a holiday", Raval.Core.Persian.Jalali.ToUtc(1405, 9, 7, 10, 5), true, 0, "step"),
         ];
         var nodes = new List<string>();
         var wrong = new List<string>();
@@ -175,7 +175,7 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         {
             for (var i = 0; i < times.Length; i++)
             {
-                var (when, at, isHoliday, elapsed) = times[i];
+                var (when, at, isHoliday, elapsed, basis) = times[i];
                 var node = $"week-{i}";
                 nodes.Add(node);
                 if (isHoliday) await db.Exec("insert into core.holidays (day, title, kind) values (@holiday, 'تعطیل آزمایشی', 'official') on conflict (day) do nothing", new { holiday });
@@ -196,7 +196,7 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
                 {
                     using var _ = ClockAt(at);
                     var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={fresh}")).AsArray().Single()!;
-                    if (r["level"]!.ToString() != "low" || r["basis"]!.ToString() != "step" || r["samples"]!.GetValue<int>() != 48
+                    if (r["level"]!.ToString() != "low" || r["basis"]!.ToString() != basis || r["samples"]!.GetValue<int>() != 48
                         || Math.Abs(r["elapsedHours"]!.GetValue<double>() - elapsed) > 0.01)
                         wrong.Add($"{when}: {r.ToJsonString()}");
                     Agrees(when, r);
@@ -209,9 +209,9 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
 
             // Wednesday 20:00: opened at 14:00 and due at 07:00 on Saturday, its working time is spent at 15:30. The four
             // rejected reviews of that history took exactly that working time too, but were done in office hours (09:00 on a
-            // Saturday): one like them would be done by now, so they are no comparison, and nothing says it will be done
-            // before office hours resume — high, with no probable finish (round 6 read them as done tonight: "low risk", and a
-            // probable finish at 07:30 on Saturday, after the due time)
+            // Saturday): one like them would be done by now, so they are no comparison, and with no past review to go by the
+            // elapsed/budget rule reads a spent budget — high, with no probable finish (round 6 read them as done tonight: "low
+            // risk", and a probable finish at 07:30 on Saturday, after the due time)
             var wednesday = times[4].At;
             var spent = Guid.CreateVersion7();
             await db.Exec("""
@@ -221,8 +221,8 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
             using (ClockAt(wednesday))
             {
                 var r = (await monitor.GetJson($"/api/analytics/sla-risk?taskIds={spent}")).AsArray().Single()!;
-                if (r["level"]!.ToString() != "high" || r["elapsedHours"]!.GetValue<double>() != 1.5 || r["budgetHours"]!.GetValue<double>() != 1.5
-                    || r["expectedFinish"] is not null)
+                if (r["level"]!.ToString() != "high" || r["basis"]!.ToString() != "heuristic" || r["elapsedHours"]!.GetValue<double>() != 1.5
+                    || r["budgetHours"]!.GetValue<double>() != 1.5 || r["expectedFinish"] is not null)
                     wrong.Add($"Wednesday 20:00, due Saturday 07:00: {r.ToJsonString()}");
                 Agrees("Wednesday 20:00, due Saturday 07:00", r);
             }
