@@ -28,15 +28,23 @@ public sealed partial class Collaboration
 
     /// <summary>
     /// One record's own event of a bulk change — its history row (<paramref name="historyId"/>) or comment
-    /// (<paramref name="commentId"/>) — taken out of the debounced notifications under the record's digest lock: either it
-    /// is still unsent and taken here, or the digest has already told it (null). As the digest does, people put into or
-    /// taken out of a «مسئول» field by the change go on watching. Returns the record's watchers now, without
-    /// <paramref name="actor"/> (their own change is not news to them); whether each may read the record is decided when
-    /// the operation's notifications are sent.
+    /// (<paramref name="commentId"/>) — taken out of the debounced notifications under the record's digest lock, inside the
+    /// caller's transaction, which stores the watchers returned with the record's result: both or neither, so a change
+    /// whose watchers could not be stored stays with the debounced notifications. Either the event is still unsent and
+    /// taken here, or the digest has already told it (null); once the operation <paramref name="bulkId"/> has ended (its
+    /// notifications sent or being sent) nothing is taken either. As the digest does, people put into or taken out of a
+    /// «مسئول» field by the change go on watching. Returns the record's watchers now, without <paramref name="actor"/>
+    /// (their own change is not news to them); whether each may read the record is decided when the operation's
+    /// notifications are sent.
     /// </summary>
-    public async Task<Guid[]?> TakeForBulk(Guid recordId, long? historyId, Guid? commentId, Guid actor, CancellationToken ct) => await db.Tx(async (c, tx) =>
+    public async Task<Guid[]?> TakeForBulk(NpgsqlTransaction tx, Guid bulkId, Guid recordId, long? historyId, Guid? commentId, Guid actor,
+        CancellationToken ct)
     {
+        var c = tx.Connection!;
         await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = "forms.watch:" + recordId }, ct));
+        // after the record's lock, as the digest takes them; an operation that ended meanwhile sent its notifications
+        if (await c.ExecuteScalarAsync<bool?>(tx.Cmd("select status in ('queued', 'running') from forms.bulk_ops where id = @bulkId for share",
+                new { bulkId }, ct)) != true) return null;
         var taken = (await c.QueryAsync<long>(tx.Cmd("""
             delete from forms.watch_events where record_id = @recordId
               and ((@historyId::bigint is not null and history_id = @historyId) or (@commentId::uuid is not null and comment_id = @commentId))
@@ -59,7 +67,7 @@ public sealed partial class Collaboration
             await KeepAssignees(tx, row, schema, current, history, ct);
         }
         return (await EffectiveWatchers(tx, row, schema, current, ct)).Where(w => w.Id != actor).Select(w => w.Id).ToArray();
-    }, ct);
+    }
 
     /// <summary>
     /// The notifications of a finished bulk change, inside the transaction that finishes it: one per watcher in

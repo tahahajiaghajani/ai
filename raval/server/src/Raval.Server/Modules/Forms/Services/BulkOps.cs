@@ -139,8 +139,9 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         public DateTime? DeletedAt { get; set; }
     }
 
-    /// <summary>The outcome of one record: done, unchanged (it already had the values) or failed with a Persian reason.</summary>
-    private sealed record Outcome(string Status, string? Message = null, int? Version = null, Guid[]? Watchers = null);
+    /// <summary>The outcome of one record: done (with the history row or comment of its change), unchanged (it already had the
+    /// values) or failed with a Persian reason.</summary>
+    private sealed record Outcome(string Status, string? Message = null, int? Version = null, long? History = null, Guid? Comment = null);
 
     // ================================================================== start
 
@@ -532,16 +533,42 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
             var outcome = await Apply(who, form, op, item, notifier, ct);
             await db.Exec("""
                 with u as (
-                  update forms.bulk_items set status = @status, message = @message, version = @version, watchers = @watchers, at = now()
+                  update forms.bulk_items set status = @status, message = @message, version = @version, at = now()
                   where bulk_id = @bulkId and seq = @seq and status = 'running' returning status
                 )
                 update forms.bulk_ops o set processed = o.processed + 1,
                   succeeded = o.succeeded + (u.status = 'done')::int, unchanged = o.unchanged + (u.status = 'unchanged')::int,
                   failed = o.failed + (u.status = 'failed')::int
                 from u where o.id = @bulkId
-                """, new { bulkId, seq = item.Seq, status = outcome.Status, message = outcome.Message, version = outcome.Version, watchers = outcome.Watchers }, ct);
+                """, new { bulkId, seq = item.Seq, status = outcome.Status, message = outcome.Message, version = outcome.Version }, ct);
+            await TakeNotice(bulkId, item, outcome, who.Id, ct);
         }
         return true;
+    }
+
+    /// <summary>
+    /// After a record's result is stored: the change's own event is taken out of the debounced notifications and the
+    /// watchers to tell in the operation's one notification are stored with the result — in one transaction, both or
+    /// neither. When that fails (or stops before it ends) the change stays with the debounced notifications, so its
+    /// watchers hear of it either way.
+    /// </summary>
+    private async Task TakeNotice(Guid bulkId, ItemRow item, Outcome outcome, Guid actor, CancellationToken ct)
+    {
+        if (outcome.Status != "done" || (outcome.History is null && outcome.Comment is null)) return;
+        try
+        {
+            await db.Tx(async (c, tx) =>
+            {
+                if (await collab.TakeForBulk(tx, bulkId, item.RecordId, outcome.History, outcome.Comment, actor, ct) is not { } watchers) return;
+                if (await c.ExecuteAsync(tx.Cmd("update forms.bulk_items set watchers = @watchers where bulk_id = @bulkId and seq = @seq and status = 'done'",
+                        new { bulkId, seq = item.Seq, watchers }, ct)) != 1)
+                    throw new InvalidOperationException("the record's result is not stored as done");
+            }, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning(e, "bulk {Bulk}: watchers of record {Record} left to the debounced notifications", bulkId, item.RecordId);
+        }
     }
 
     /// <summary>Records still in <paramref name="from"/> get <paramref name="to"/> with a reason, counted.</summary>
@@ -605,11 +632,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
             history = h;
             version = ev + 1;
         }
-        Guid[]? watchers = null;
-        if (history is not null || comment is not null)
-            try { watchers = await collab.TakeForBulk(rid, history, comment, who.Id, ct); }
-            catch (Exception e) when (e is not OperationCanceledException) { log.LogWarning(e, "bulk {Bulk}: watchers of record {Record}", op.Id, rid); }
-        return new Outcome("done", null, version, watchers);
+        return new Outcome("done", null, version, history, comment);
     }
 
     private Task<long?> HistoryId(Guid recordId, int version, Guid by, CancellationToken ct) =>

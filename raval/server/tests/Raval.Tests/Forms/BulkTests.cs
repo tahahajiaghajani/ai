@@ -618,6 +618,45 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         foreach (var id in all) Assert.Equal(1, (await Data(id))["counter"]!.GetValue<double>());
     }
 
+    [DbFact]
+    public async Task WatchersHearOfAChangeWhoseOneNotificationCouldNotBeKept()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkkept");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یکم", amount = 100, branch = "A" });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دوم", amount = 200, branch = "A" });
+        foreach (var r in new[] { r1.Id, r2.Id }) (await w.Manager.PostAsync($"/api/forms/{form}/records/{r}/watch", null)).EnsureSuccessStatusCode();
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = any(@ids)", new { ids = new[] { r1.Id, r2.Id } });
+        // storing the watchers of r1's change fails (a lost connection, a full disk): its change must not be lost to them
+        await app.Database.Db.Exec($"""
+            create or replace function forms.test_refuse_bulk_watchers() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$;
+            drop trigger if exists test_refuse_bulk_watchers on forms.bulk_items;
+            create trigger test_refuse_bulk_watchers before update of watchers on forms.bulk_items for each row
+              when (new.record_id = '{r1.Id}' and new.watchers is not null) execute function forms.test_refuse_bulk_watchers();
+            """);
+        try
+        {
+            var bulk = Id(await Start(w.Clerk, form, new { action = "set", records = new[] { new { id = r1.Id, version = 1 }, new { id = r2.Id, version = 1 } },
+                set = Set(("note", "گروهی")) }));
+            await RunBulk();
+            var done = await Summary(w.Clerk, form, bulk);
+            Assert.Equal(("done", 2), (Str(done["status"]), Int(done["succeeded"])));
+        }
+        finally
+        {
+            await app.Database.Db.Exec("""
+                drop trigger if exists test_refuse_bulk_watchers on forms.bulk_items;
+                drop function if exists forms.test_refuse_bulk_watchers();
+                """);
+        }
+        // r2 in the operation's notification, r1 in its own debounced one: each change told once
+        await Digest();
+        var notes = await WatchNotes(w.ManagerId, form);
+        Assert.Equal(2, notes.Count);
+        Assert.Single(notes, n => (n.Title + n.Body).Contains(r1.Number!) && n.Body!.Contains("«یادداشت»"));
+        Assert.Single(notes, n => (n.Title + n.Body).Contains(r2.Number!) && n.Body!.Contains("«یادداشت»"));
+    }
+
     // ------------------------------------------------------------------------------------------ a board's column
 
     [DbFact]
