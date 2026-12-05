@@ -36,19 +36,34 @@ export function valueFor(op: string, value: unknown): unknown {
   return Array.isArray(value) ? (items[0] ?? "") : value;
 }
 
-/** A number as people type it: Persian or Arabic digits, «٬» between thousands, «٫» or «.» before decimals; null if none. */
+/**
+ * A number as people type it, as the server reads text of one (ConditionEvaluator.Number): Persian or Arabic digits, «٬»
+ * or "," between thousands, «٫» or "." before decimals, one sign; null if it is none ("1e3", "0x10" are not).
+ */
 export function typedNumber(text: string): number | null {
-  const t = enDigits(text).replace(/٬/g, "").replace(/٫/g, ".").trim();
-  if (t === "") return null;
-  const n = Number(t);
-  return isFinite(n) ? n : null;
+  const t = enDigits(text).replace(/[٬,]/g, "").replace(/٫/g, ".").trim();
+  return /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(t) ? Number(t) : null;
 }
 
-/** The values of a list typed as text, separated by «،» or «,» (numbers for a number field). */
+/**
+ * The number a number box's text holds, as its parser — AntD's own drops Persian and Arabic digits, so «۵۰۰» typed there
+ * was no number at all: NaN while it is no number yet (the value it had stays); blank text is no value, which the box
+ * reads from an empty answer.
+ */
+const numberBoxValue = (text?: string): number => (text?.trim() ? (typedNumber(text) ?? NaN) : ("" as unknown as number));
+
+/**
+ * The values of a list typed as text, separated by «،» or "," (numbers for a number field: there a "," between a digit and
+ * three more is a thousands separator, as in 1,500 — «1,500، 2,000» is two amounts).
+ */
 export function typedList(text: string, numeric?: boolean): unknown[] {
-  const parts = text.split(/[،,]/).map((s) => s.trim()).filter(Boolean);
-  return numeric ? parts.map(typedNumber).filter((n): n is number => n !== null) : parts;
+  if (!numeric) return text.split(/[،,]/).map((s) => s.trim()).filter(Boolean);
+  const grouped = /([0-9]),(?=[0-9]{3}(?![0-9]))/g; // the thousands separators, taken out before the list is split
+  return enDigits(text).replace(grouped, "$1").split(/[،,]/).map(typedNumber).filter((n): n is number => n !== null);
 }
+
+/** A yes/no field (a checkbox, a switch) compares as its text, true or false (lib/conditions.ts, the server alike). */
+const YES_NO = [{ value: "true", label: "بله" }, { value: "false", label: "خیر" }];
 
 /**
  * Editor of the shared condition language (lib/conditions.ts ↔ server Condition.cs): one group (all/any) of
@@ -115,13 +130,16 @@ function LeafRow({ leaf, fields, allowUserRefs, onChange, onRemove }: {
   const op = OPERATORS.find((o) => o.op === leaf.op);
   const useRef = !!leaf.ref;
   const numeric = f?.type === "number" || leaf.op === "withinLastDays" || leaf.op === "olderThanDays";
+  // a yes/no field without options of its own offers yes and no («بله» typed as text would match nothing)
+  const options = f?.options ?? (f?.type === "bool" ? YES_NO : undefined);
   const set = (value: unknown) => onChange({ ...leaf, value });
   // one value's box: an option, a number or text
   const box = (v: unknown, change: (x: unknown) => void, width = 180): ReactNode =>
-    f?.options ? (
-      <Select size="small" style={{ minWidth: 150 }} value={filled(v) ? v : undefined} options={f.options} onChange={change} />
+    options ? (
+      <Select size="small" style={{ minWidth: 150 }} value={filled(v) ? v : undefined} options={options} onChange={change} />
     ) : numeric ? (
-      <InputNumber size="small" value={typeof v === "number" ? v : typeof v === "string" ? typedNumber(v) : null} onChange={(x) => change(x ?? null)} />
+      <InputNumber size="small" value={typeof v === "number" ? v : typeof v === "string" ? typedNumber(v) : null} parser={numberBoxValue}
+        onChange={(x) => change(x ?? null)} />
     ) : (
       <Input size="small" style={{ width }} value={Array.isArray(v) ? v.join("، ") : ((v as string | null | undefined) ?? "")} onChange={(e) => change(e.target.value)} />
     );
@@ -142,8 +160,8 @@ function LeafRow({ leaf, fields, allowUserRefs, onChange, onRemove }: {
             <Select size="small" style={{ minWidth: 150 }} value={leaf.ref} onChange={(ref) => onChange({ ...leaf, ref })}
               options={USER_REFS} showSearch
               dropdownRender={(menu) => <>{menu}<div style={{ padding: 6 }}><Input size="small" placeholder="user.attributes.branch" onPressEnter={(e) => onChange({ ...leaf, ref: (e.target as HTMLInputElement).value })} /></div></>} />
-          ) : isList(leaf.op) && f?.options ? (
-            <Select size="small" style={{ minWidth: 150 }} mode="multiple" value={Array.isArray(leaf.value) ? leaf.value : []} options={f.options} onChange={set} />
+          ) : isList(leaf.op) && options ? (
+            <Select size="small" style={{ minWidth: 150 }} mode="multiple" value={Array.isArray(leaf.value) ? leaf.value : []} options={options} onChange={set} />
           ) : isList(leaf.op) ? (
             <ListInput value={leaf.value} numeric={numeric} onChange={set} />
           ) : leaf.op === "between" ? (
