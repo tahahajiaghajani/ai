@@ -20,14 +20,30 @@ public static class Lanes
     public const string Reports = "reports";  // exports, scheduled reports, analytics recomputation
     public const string System = "system";    // backups, cleanup, directory sync, audit verification
     public static readonly string[] All = [Engine, Ai, Ingest, Notify, Reports, System];
+
+    /// <summary>A lane's name for people (the queue page uses the same names).</summary>
+    public static string Persian(string lane) => lane switch
+    {
+        Engine => "موتور فرایند",
+        Ai => "هوش مصنوعی",
+        Ingest => "نمایه‌سازی اسناد",
+        Notify => "اعلان‌ها",
+        Reports => "گزارش‌ها",
+        System => "سامانه",
+        _ => lane,
+    };
 }
 
+/// <param name="Admit">Work a person asks for now (an upload, a reindex, a document summary): refused with <see cref="QueueFullException"/>
+/// when its owner's or its lane's backlog is full (<see cref="Backlog"/>). The system's own work and the steps that follow a
+/// job leave it false: they are never refused.</param>
 public sealed record EnqueueOptions(
     int Priority = 0,
     DateTime? RunAt = null,
     Guid? OwnerId = null,
     string? DedupeKey = null,
-    int MaxAttempts = 5);
+    int MaxAttempts = 5,
+    bool Admit = false);
 
 public enum JobOutcomeKind { Done, Retry, Fail, Continue }
 
@@ -101,15 +117,25 @@ public sealed class JobRow
     public JsonNode? Result { get; set; }
 }
 
-public sealed class JobQueue(Db db)
+public sealed class JobQueue(Db db, Backlog backlog)
 {
     public const string Channel = "raval_jobs";
 
     /// <summary>Queues a job. Inside a business transaction pass <paramref name="tx"/> so the job exists only if the change commits.
-    /// With a dedupe key, a queued or running job with the same key is reused.</summary>
+    /// With a dedupe key, a queued or running job with the same key is reused. With <see cref="EnqueueOptions.Admit"/> and an
+    /// owner, a full backlog refuses it (<see cref="QueueFullException"/>, 429 with Retry-After).</summary>
     public async Task<Guid> Enqueue(string lane, string kind, object payload, EnqueueOptions? options = null, NpgsqlTransaction? tx = null, CancellationToken ct = default)
     {
         options ??= new();
+        if (options.Admit && options.OwnerId is { } owner)
+        {
+            if (tx is not null) await backlog.Admit(tx.Connection!, tx, lane, owner, ct);
+            else
+            {
+                await using var c = await db.OpenAsync(ct);
+                await backlog.Admit(c, null, lane, owner, ct);
+            }
+        }
         var id = Guid.CreateVersion7();
         const string sql = """
             insert into core.jobs (id, lane, kind, payload, priority, run_at, owner_id, dedupe_key, max_attempts)

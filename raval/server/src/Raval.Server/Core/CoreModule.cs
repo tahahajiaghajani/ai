@@ -345,12 +345,16 @@ public sealed class CoreModule : IModule
             return Results.Ok(new { counts, lastHour = hour, lanes = worker.States() });
         });
         // the time limit of one run per lane and per kind (Core/Jobs/JobLimits.cs), for the queue page's settings
-        g.MapGet("/queue/limits", async (UserContext who, AccessService access, SettingsService settings, JobRegistry registry, CancellationToken ct) =>
+        g.MapGet("/queue/limits", async (UserContext who, AccessService access, SettingsService settings, JobRegistry registry, HardwareProfile profile,
+            Backlog backlog, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageQueue, ct);
             var q = await settings.Get<QueueSettings>(ct);
+            var (perOwner, perLane) = await backlog.Caps(ct);
             return Results.Ok(new
             {
+                // the caps of work people ask for (Core/Jobs/Backlog.cs): in force, and the hardware profile's
+                backlog = new { perOwner, perLane, defaultPerOwner = profile.BacklogPerOwner, defaultPerLane = profile.BacklogPerLane },
                 lanes = Lanes.All.Select(l => new
                 {
                     lane = l,

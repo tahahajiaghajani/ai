@@ -11,6 +11,7 @@ using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Resources;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
@@ -241,7 +242,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
                 string.IsNullOrWhiteSpace(objectType) ? null : objectType, string.IsNullOrWhiteSpace(objectId) ? null : objectId, from, to, q, ct);
             await audit.Log(who, "audit.exported", null, null, new { format, action, actorId, objectType, objectId, from, to, q, rows }, ct: ct);
             return Results.File(content, type, name);
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
     }
 }
 

@@ -1,4 +1,7 @@
 using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Resources;
+using Raval.Core.Settings;
 using Raval.Tests.Infrastructure;
 using static Raval.Tests.Automation.Rules;
 
@@ -216,5 +219,42 @@ public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestA
             Assert.Equal(["x"], await Comments(r4));
         }
         finally { await app.Automation(s => s.MaxRunsPerRulePerHour = 1000); }
+    }
+
+    /// <summary>A rule's owner with a full backlog of queued jobs (Core/Jobs/Backlog.cs): the run is not refused or lost,
+    /// it waits in line saying why, and runs once there is room.</summary>
+    [DbFact]
+    public async Task ARunWaitsWhileItsOwnersBacklogIsFullAndRunsWhenThereIsRoom()
+    {
+        var w = await World();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        await settings.Update<QueueSettings>(q => q.MaxQueuedPerOwner = 10, null);
+        try
+        {
+            var form = await w.Loan("backlog");
+            var rule = await Create(w.Designer, CommentRule(w.Workspace, form, "دفتر صف", "ثبت شد."));
+            // ten jobs of the designer wait in the engine lane (for a day: no worker takes them)
+            await app.Database.Db.Exec("""
+                insert into core.jobs (id, lane, kind, owner_id, run_at)
+                select gen_random_uuid(), 'engine', 'test.backlog', @owner, now() + interval '1 day' from generate_series(1, 10)
+                """, new { owner = w.DesignerId });
+            var record = await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری صف" });
+            await app.Automate();
+            var waiting = Assert.Single(await app.Runs(rule));
+            Assert.Equal("queued", waiting.Status);
+            Assert.Contains("کار مالک این قاعده در صف «موتور فرایند» در انتظار است", waiting.Error);
+            Assert.Equal(0, await Jobs([waiting]));
+
+            await app.Database.Db.Exec("delete from core.jobs where kind = 'test.backlog'");
+            await app.Automate();
+            var done = Assert.Single(await app.Runs(rule));
+            Assert.Equal(("ok", (string?)null), (done.Status, done.Error));
+            Assert.Equal(["ثبت شد."], await Comments(record));
+        }
+        finally
+        {
+            await settings.Update<QueueSettings>(q => q.MaxQueuedPerOwner = 0, null);
+            await app.Database.Db.Exec("delete from core.jobs where kind = 'test.backlog'");
+        }
     }
 }

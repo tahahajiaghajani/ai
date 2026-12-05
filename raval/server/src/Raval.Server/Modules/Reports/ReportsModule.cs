@@ -7,6 +7,7 @@ using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Resources;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
@@ -114,10 +115,10 @@ public sealed class ReportsModule : IModule
             if (!string.IsNullOrWhiteSpace(req.Rql)) spec = await RqlFilter.Apply(spec, ds, scope, req.Rql, sc, ct);
             var result = await engine.Run(sc, spec, ct);
             return Results.Ok(Present(ds, spec, result));
-        });
+        }).RequireRateLimiting(HeavyWork.Reports);
 
         g.MapPost("/nl", async (NlRequest req, UserContext who, ReportEngine engine, NlService nl, CancellationToken ct) =>
-            Results.Ok(await nl.Ask(engine.Context(who), req.Question, req.Dataset, req.Ai ?? true, ct)));
+            Results.Ok(await nl.Ask(engine.Context(who), req.Question, req.Dataset, req.Ai ?? true, ct))).RequireRateLimiting(HeavyWork.Reports);
 
         g.MapPost("/narrative", async (NarrativeRequest req, UserContext who, ReportEngine engine, IAiGateway ai, SettingsService settings, CancellationToken ct) =>
         {
@@ -133,7 +134,7 @@ public sealed class ReportsModule : IModule
             if (UsesSensitive(ds, await ReportEngine.WithRql(sc, spec, ds, scope, ct), scope))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, "گزارش فیلد محرمانه دارد؛ متن با هوش مصنوعی بازنویسی نشد."));
             return Results.Ok(await Narrative.Polish(ai, new AiCaller(who.User?.Id, "reports.narrative", AiPriority.Standard), req.Title ?? NlService.Describe(ds, spec), facts, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Reports);
 
         g.MapPost("/export", async (ExportRequest req, UserContext who, ReportEngine engine, AuditService audit, CancellationToken ct) =>
         {
@@ -146,7 +147,7 @@ public sealed class ReportsModule : IModule
             var bytes = ExcelExport.Workbook([new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)))], who.DisplayName);
             await audit.Write(who, "report.exported", "dataset", ds.Key, new { title, rows = result.Rows.Count, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(title));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
 
         g.MapGet("/questions", async (UserContext who, Db db, CancellationToken ct) =>
             Results.Ok(await db.Rows("""
@@ -194,7 +195,7 @@ public sealed class ReportsModule : IModule
             var result = await engine.Run(sc, spec, ct);
             result.Warnings.AddRange(warnings);
             return Results.Ok(Present(ds, spec, result, extra: new { r.Id, r.Title, r.Visual }));
-        });
+        }).RequireRateLimiting(HeavyWork.Reports);
 
         g.MapGet("/{id:guid}/export", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, CancellationToken ct) =>
         {
@@ -206,7 +207,7 @@ public sealed class ReportsModule : IModule
             var bytes = ExcelExport.Workbook([new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)))], who.DisplayName);
             await audit.Write(who, "report.exported", "report", id.ToString(), new { r.Title, rows = result.Rows.Count }, r.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(r.Title));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
 
         // ---- schedules
         g.MapGet("/{id:guid}/schedules", async (Guid id, UserContext who, ReportStore store, CancellationToken ct) =>
@@ -290,7 +291,7 @@ public sealed class ReportsModule : IModule
                 catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status }); }
             }
             return Results.Ok(new { id, widgets, timeRange = time });
-        });
+        }).RequireRateLimiting(HeavyWork.Reports);
         // the Excel file of a dashboard as the viewer sees it: the same run-time period and unit as /run (POST), or the stored
         // filters as the dashboard opens (GET)
         async Task<IResult> ExportDashboard(Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
@@ -319,9 +320,9 @@ public sealed class ReportsModule : IModule
             return Results.File(bytes, ExcelExport.ContentType, FileName(dash.Title));
         }
         d.MapGet("/{id:guid}/export", (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, CancellationToken ct) =>
-            ExportDashboard(id, null, who, store, engine, access, audit, ct));
+            ExportDashboard(id, null, who, store, engine, access, audit, ct)).RequireRateLimiting(HeavyWork.Files);
         d.MapPost("/{id:guid}/export", (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
-            CancellationToken ct) => ExportDashboard(id, input, who, store, engine, access, audit, ct));
+            CancellationToken ct) => ExportDashboard(id, input, who, store, engine, access, audit, ct)).RequireRateLimiting(HeavyWork.Files);
         d.MapGet("/{id:guid}/schedules", async (Guid id, UserContext who, ReportStore store, CancellationToken ct) =>
         {
             await store.DashboardFor(who, id, Perm.ManageReports, ct);

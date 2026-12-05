@@ -287,6 +287,8 @@ const LIMIT_SOURCE: Record<string, string> = { kind: "تنظیم همین نوع
 const MAX_LIMIT_MINUTES = 7 * 24 * 60;
 
 type Limits = {
+  /** The caps of work people ask for (uploads, AI requests, automation runs): in force, and the hardware profile's. */
+  backlog?: { perOwner: number; perLane: number; defaultPerOwner: number; defaultPerLane: number };
   lanes: { lane: string; defaultMinutes: number; minutes?: number | null }[];
   kinds: { kind: string; lane: string; handlerMinutes?: number | null; minutes: number; source: string }[];
 };
@@ -299,7 +301,13 @@ function QueueSettingsForm() {
   return (
     <SettingsForm section="queue" title="ظرفیت خط‌ها و ساعت کم‌باری"
       onSaved={() => refresh("queue-limits")}
-      transformIn={(v) => ({ ...v, laneConcurrency: Object.fromEntries(Object.keys(LANES).map((l) => [l, v.laneConcurrency?.[l] ?? null])) })}
+      transformIn={(v) => ({
+        ...v,
+        laneConcurrency: Object.fromEntries(Object.keys(LANES).map((l) => [l, v.laneConcurrency?.[l] ?? null])),
+        // 0 is «from the hardware»: an empty box showing the profile's cap
+        maxQueuedPerOwner: v.maxQueuedPerOwner || null,
+        maxQueuedPerLane: v.maxQueuedPerLane || null,
+      })}
       transformOut={(v) => {
         // limits of kinds the form does not list (a module no longer installed) stay as stored; a cleared box removes its own
         const timeLimitMinutes: Record<string, number> = { ...(qc.getQueryData<any>(["settings", "queue"])?.timeLimitMinutes ?? {}) };
@@ -311,6 +319,8 @@ function QueueSettingsForm() {
           ...v,
           laneConcurrency: Object.fromEntries(Object.entries(v.laneConcurrency ?? {}).filter(([, n]) => typeof n === "number" && (n as number) > 0)),
           timeLimitMinutes,
+          maxQueuedPerOwner: v.maxQueuedPerOwner || 0,
+          maxQueuedPerLane: v.maxQueuedPerLane || 0,
         };
       }}>
       <Card size="small" type="inner" title="کارگر هم‌زمان هر خط (خالی = از روی سخت‌افزار)" style={{ marginBottom: 16 }}>
@@ -319,6 +329,20 @@ function QueueSettingsForm() {
             <Col key={l} xs={12} md={8}><Form.Item name={["laneConcurrency", l]} label={label}><InputNumber min={1} max={64} /></Form.Item></Col>
           ))}
         </Row>
+      </Card>
+      <Card size="small" type="inner" title="سقف کارهای در صف (خالی = از روی سخت‌افزار)" style={{ marginBottom: 16 }}>
+        <Typography.Paragraph type="secondary">
+          بارگذاری سند، درخواست هوش مصنوعی و اجرای خودکارسازی تا این سقف‌ها در صف می‌روند؛ پس از آن به کاربر گفته می‌شود کی دوباره تلاش کند و اجرای
+          خودکارسازی در نوبت می‌ماند. کارهای خود سامانه هیچ‌گاه رد نمی‌شوند.
+        </Typography.Paragraph>
+        <Space wrap>
+          <Form.Item name="maxQueuedPerOwner" label="هر نفر در هر خط">
+            <InputNumber min={10} max={1_000_000} placeholder={faNum(limits.data?.backlog?.defaultPerOwner)} />
+          </Form.Item>
+          <Form.Item name="maxQueuedPerLane" label="هر خط">
+            <InputNumber min={10} max={1_000_000} placeholder={faNum(limits.data?.backlog?.defaultPerLane)} />
+          </Form.Item>
+        </Space>
       </Card>
       <Card size="small" type="inner" title="مهلت اجرای هر کار به دقیقه (خالی = پیش‌فرض)" style={{ marginBottom: 16 }}>
         <ErrorAlert error={limits.error} />

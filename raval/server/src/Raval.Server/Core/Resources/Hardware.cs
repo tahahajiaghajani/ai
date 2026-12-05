@@ -243,6 +243,16 @@ public sealed record HardwareProfile(
         };
     }
 
+    /// <summary>Most queued jobs one person may have in a lane, of work they ask for (the queue settings' cap overrides it;
+    /// <see cref="Jobs.Backlog"/>).</summary>
+    public int BacklogPerOwner => Tier switch { "laptop" => 500, "small" => 1_000, "medium" => 2_000, "large" => 5_000, _ => 10_000 };
+
+    /// <summary>Most queued jobs in a lane before work people ask for is refused (the queue settings' cap overrides it).</summary>
+    public int BacklogPerLane => Tier switch { "laptop" => 5_000, "small" => 10_000, "medium" => 20_000, "large" => 50_000, _ => 100_000 };
+
+    /// <summary>Heavy requests (exports, imports, report runs) served at once; more wait in a short line (<see cref="HeavyWork"/>).</summary>
+    public int HeavyRequests => Tier switch { "laptop" => 2, "small" => 3, "medium" => 4, "large" => 6, _ => 8 };
+
     /// <summary>The sizing in one line (logged at start-up): tier, machine, database pool, lane workers, AI slots.</summary>
     public string Describe() =>
         $"hardware profile {Tier} ({Hardware.LogicalCores} cores, {Hardware.TotalRamMb / 1024.0:0.#} GB RAM): database pool {DbPoolSize}, " +

@@ -121,6 +121,38 @@ describe("queue console", () => {
     expect(row("report.render")).toContain("پیش‌فرض خط");
     await page.unmount();
   });
+
+  it("shows the hardware's backlog caps in empty boxes and saves an emptied box as the hardware's", async () => {
+    const stored = {
+      laneConcurrency: {}, pausedLanes: [], offPeakStart: "19:00", offPeakEnd: "07:00", idleCpuPercent: 35, timeLimitMinutes: {},
+      maxQueuedPerOwner: 0, maxQueuedPerLane: 5000,
+    };
+    const calls = fakeApi({
+      "GET /admin/queue/stats": () => ({ counts: [], lastHour: [], lanes: [] }),
+      "GET /admin/settings/queue": () => ({ ...stored }),
+      "PUT /admin/settings/queue": (body) => ({ ...stored, ...body }),
+      "GET /admin/queue/limits": () => ({
+        backlog: { perOwner: 2000, perLane: 5000, defaultPerOwner: 2000, defaultPerLane: 20000 },
+        lanes: LANES.map((lane) => ({ lane, defaultMinutes: LANE_DEFAULTS[lane], minutes: null })), kinds: [],
+      }),
+    });
+    const page = await renderRoutes([{ path: "/admin/queue", element: <QueuePage /> }], "/admin/queue?tab=settings");
+    const owner = () => page.div.querySelector<HTMLInputElement>("input#maxQueuedPerOwner");
+    const lane = () => page.div.querySelector<HTMLInputElement>("input#maxQueuedPerLane");
+    await waitFor(() => !!owner() && owner()!.placeholder === "۲٬۰۰۰", "the caps");
+    // 0 is the hardware's: an empty box that shows it; a cap of its own shows in its box
+    expect(owner()!.value).toBe("");
+    expect(lane()!.value).toBe("5000");
+    expect(lane()!.placeholder).toBe("۲۰٬۰۰۰");
+
+    typeInto(owner()!, "300");
+    typeInto(lane()!, "");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    const put = calls.find((c) => c.method === "PUT")!.body;
+    expect([put.maxQueuedPerOwner, put.maxQueuedPerLane]).toEqual([300, 0]);
+    await page.unmount();
+  });
 });
 
 // The dead-letter tab: failed and dead jobs grouped by kind and error, run again or discarded by group or by the filter,

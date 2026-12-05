@@ -65,6 +65,7 @@ public static class ServerHost
         s.AddSingleton<AuditService>();
         s.AddSingleton<AuditSealer>();
         s.AddHostedService(sp => sp.GetRequiredService<AuditSealer>());
+        s.AddSingleton<Backlog>();
         s.AddSingleton<JobQueue>();
         s.AddSingleton<JobRegistry>();
         s.AddSingleton<JobWorker>();
@@ -110,6 +111,9 @@ public static class ServerHost
             foreach (var policy in new[] { "login", "mfa" })
                 o.AddPolicy(policy, ctx => RateLimitPartition.GetFixedWindowLimiter(ClientKey(ctx.Connection.RemoteIpAddress),
                     _ => new FixedWindowRateLimiterOptions { PermitLimit = logins, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            // server-wide lines for requests that hold the CPU and the database for long (HeavyWork), sized by the profile
+            o.AddPolicy(HeavyWork.Files, _ => RateLimitPartition.GetConcurrencyLimiter(HeavyWork.Files, _ => HeavyWork.FilesLine(profile)));
+            o.AddPolicy(HeavyWork.Reports, _ => RateLimitPartition.GetConcurrencyLimiter(HeavyWork.Reports, _ => HeavyWork.ReportsLine(profile)));
             // per person: generous bursts, protects the server from runaway scripts
             o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
                 ctx.Request.Path.StartsWithSegments("/api")
@@ -276,16 +280,21 @@ public static class ServerHost
     /// <summary>A refusal of the rate limiter as every 429 of the API: problem+json with a Persian title and Retry-After.</summary>
     private static async ValueTask RateLimited(HttpContext http, RateLimitLease lease, CancellationToken ct)
     {
-        var retry = lease.TryGetMetadata(MetadataName.RetryAfter, out var wait) ? Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)) : 60;
+        // the person's request rate tells when it has room again; a line of heavy work (a concurrency limiter) does not
+        var timed = lease.TryGetMetadata(MetadataName.RetryAfter, out var wait);
+        var line = http.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.RateLimiting.EnableRateLimitingAttribute>()?.PolicyName;
+        var heavy = !timed && HeavyWork.IsLine(line);
+        var retry = timed ? Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)) : heavy ? HeavyWork.RetryAfterSeconds : 60;
         var signIn = http.Request.Path.StartsWithSegments("/api/auth") || http.Request.Path.StartsWithSegments("/api/setup");
         var title = signIn
             ? $"تلاش‌های ورود از این نشانی شبکه بیش از حد است؛ {Raval.Core.Persian.PersianText.ToPersianDigits(retry.ToString())} ثانیهٔ دیگر دوباره تلاش کنید."
+            : heavy ? HeavyWork.Refusal(line!, retry)
             : $"درخواست‌ها بیش از حد زیاد است؛ {Raval.Core.Persian.PersianText.ToPersianDigits(retry.ToString())} ثانیهٔ دیگر دوباره تلاش کنید.";
         http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
         http.Response.Headers.RetryAfter = retry.ToString(System.Globalization.CultureInfo.InvariantCulture);
         http.Response.ContentType = "application/problem+json";
         await http.Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(
-            new { status = 429, code = "too_many", title, errors = (object?)null, extra = new { retryAfter = retry }, traceId = http.TraceIdentifier }, Json.Options), ct);
+            new { status = 429, code = heavy ? "busy" : "too_many", title, errors = (object?)null, extra = new { retryAfter = retry }, traceId = http.TraceIdentifier }, Json.Options), ct);
     }
 }
 

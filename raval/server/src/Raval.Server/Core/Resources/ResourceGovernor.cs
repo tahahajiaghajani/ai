@@ -34,10 +34,22 @@ public sealed class QueueSettings : IValidatedSettings
     public int IdleCpuPercent { get; set; } = 35;
     /// <summary>Time limits of one run in minutes, by job kind or by lane (a kind's wins; <see cref="Jobs.JobLimits"/>).</summary>
     public Dictionary<string, int> TimeLimitMinutes { get; set; } = [];
+    /// <summary>Most queued jobs one person may have in a lane, of work they ask for (uploads, AI requests, automation runs;
+    /// <see cref="Jobs.Backlog"/>); 0 = the hardware profile's.</summary>
+    public int MaxQueuedPerOwner { get; set; }
+    /// <summary>Most queued jobs in a lane before work people ask for is refused; 0 = the hardware profile's.</summary>
+    public int MaxQueuedPerLane { get; set; }
+
+    public const int MinBacklog = 10, MaxBacklog = 1_000_000;
 
     public Dictionary<string, string[]> Validate()
     {
         var e = new Dictionary<string, string[]>();
+        const string range = "بین ۱۰ و ۱٬۰۰۰٬۰۰۰ باشد (خالی = از روی سخت‌افزار).";
+        if (MaxQueuedPerOwner != 0 && MaxQueuedPerOwner is < MinBacklog or > MaxBacklog) e["maxQueuedPerOwner"] = ["سقف کارهای در صف هر نفر باید " + range];
+        if (MaxQueuedPerLane != 0 && MaxQueuedPerLane is < MinBacklog or > MaxBacklog) e["maxQueuedPerLane"] = ["سقف کارهای در صف هر خط باید " + range];
+        if (MaxQueuedPerOwner > 0 && MaxQueuedPerLane > 0 && MaxQueuedPerOwner > MaxQueuedPerLane)
+            e["maxQueuedPerOwner"] = ["سقف هر نفر نمی‌تواند از سقف خط بیشتر باشد."];
         var limits = TimeLimitMinutes.Where(x => string.IsNullOrWhiteSpace(x.Key) || x.Value < 1 || x.Value > Jobs.JobLimits.MaxMinutes).Select(x => x.Key).ToList();
         if (limits.Count > 0)
             e["timeLimitMinutes"] = [$"مهلت اجرا باید بین ۱ و {PersianText.ToPersianDigits(Jobs.JobLimits.MaxMinutes.ToString())} دقیقه باشد: {string.Join("، ", limits)}"];
