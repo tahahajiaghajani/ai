@@ -641,7 +641,15 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var hasPrevious = previous.NodeId is { } prevId && previous.By is not null && model.Nodes.TryGetValue(prevId, out var prevNode)
             && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.IsReturnTarget(prevId, task.NodeId);
         var regular = task.Kind is not ("info" or "rework");
-        var returnSteps = holder && task.Status == "open" && regular && task.ActionAllowed("return")
+        // the returns the engine takes from here: none from one instance of a multi-instance step, and to an earlier step only
+        // while no parallel branch or side path runs beside this one (EngineRun.CanGoBack)
+        var mayReturn = holder && task.Status == "open" && regular && task.ActionAllowed("return");
+        var live = mayReturn
+            ? (await db.Query<TokenRow>($"select {TokenRow.Columns} from bpm.tokens where instance_id = @i and status in ('active', 'waiting')", new { i = inst.Id }, ct)).ToList()
+            : [];
+        var token = live.FirstOrDefault(x => x.Id == task.TokenId);
+        var goBack = token is not null && EngineRun.CanGoBack(token, live);
+        var returnSteps = goBack
             ? EngineRun.ReturnTargets(model, task, await db.Query<ReturnTargetRow>(EngineRun.ReturnTargetsSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct))
             : [];
         var actions = new
@@ -652,8 +660,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             forward = task.Status == "open" && regular && (holder && task.ActionAllowed("forward") || rights.Manage),
             cc = task.Open && (holder && task.ActionAllowed("cc") || rights.Manage),
             @delegate = task.Status == "open" && regular && holder && task.ActionAllowed("delegate"),
-            returnPrevious = task.Status == "open" && regular && holder && task.ActionAllowed("return") && hasPrevious,
-            returnInitiator = task.Status == "open" && regular && holder && task.ActionAllowed("return") && inst.InitiatorId is not null,
+            returnPrevious = goBack && hasPrevious,
+            returnInitiator = token is { IsMiChild: false } && inst.InitiatorId is not null,
             returnStep = returnSteps.Count > 0,
             requestInfo = task.Status == "open" && regular && holder && task.ActionAllowed("requestInfo"),
             cancelInfo = task.Status == "waiting" && holder,

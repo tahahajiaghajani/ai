@@ -49,11 +49,20 @@ public sealed partial class EngineRun
             .ToList();
     }
 
+    /// <summary>
+    /// Whether the case may go back from a task's token to an earlier step (<see cref="ReturnToStep"/>,
+    /// <see cref="ReturnToPrevious"/>): never from one instance of a multi-instance step, and only while the token is the one
+    /// live token of its scope (no parallel branch or side path runs beside it, nor waits for it at a join). The task page
+    /// offers either return only when this holds.
+    /// </summary>
+    public static bool CanGoBack(TokenRow token, IEnumerable<TokenRow> live) =>
+        !token.IsMiChild && !live.Any(x => x.Live && x.ParentId == token.ParentId && x.Id != token.Id);
+
     /// <summary>Sends the case back to an earlier completed step of its path (<see cref="ReturnTargets"/>), to the person who did it there.</summary>
     public async Task ReturnToStep(InstanceState inst, TaskRow task, Guid actor, string reason, string nodeId)
     {
         var token = task.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var tk) && tk.Live ? tk : throw ApiException.Conflict("این کار دیگر فعال نیست.");
-        if (token.IsMiChild || inst.LiveIn(token.ParentId).Any(x => x.Id != token.Id))
+        if (!CanGoBack(token, inst.Tokens.Values))
             throw ApiException.Conflict("در مسیرهای موازی یا چندنمونه‌ای برگشت به مرحله‌های پیشین ممکن نیست؛ به آغازگر برگردانید یا ارجاع دهید.");
         var rows = await C.QueryAsync<ReturnTargetRow>(Tx.Cmd(ReturnTargetsSql, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
         var target = ReturnTargets(inst.Model, task, rows).FirstOrDefault(x => x.NodeId == nodeId)

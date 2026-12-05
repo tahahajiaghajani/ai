@@ -464,4 +464,67 @@ public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
         Assert.Equal("completed", (await app.Instance(r.InstanceId)).Status);
         Assert.Equal(2L, await app.Database.Db.Scalar<long>("select count(*) from bpm.tasks where instance_id = @id and node_id = 's2' and status = 'completed'", new { id = r.InstanceId }));
     }
+
+    /// <summary>
+    /// The engine takes no return to an earlier step from a parallel branch while another branch runs beside it (nor waits for
+    /// it at the join), and none at all from one instance of a multi-instance step: the task page offers only the returns the
+    /// engine takes, and offers them again once the branches have joined.
+    /// </summary>
+    [DbFact]
+    public async Task TheTaskPageOffersOnlyTheReturnsTheEngineTakes()
+    {
+        var a = await app.CreateUser(Uniq("pb_a"));
+        var b = await app.CreateUser(Uniq("pb_b"));
+        var c = await app.CreateUser(Uniq("pb_c"));
+        var d = await app.CreateUser(Uniq("pb_d"));
+        var init = await app.CreateUser(Uniq("pb_i"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s0", B.UserTask(a), "ثبت")}}{{B.And("split")}}{{B.User("s1", B.UserTask(b), "اعتبارسنجی")}}{{B.User("s2", B.UserTask(c), "بررسی حقوقی")}}
+            {{B.And("join")}}{{B.User("s3", B.UserTask(d), "تأیید رئیس شعبه")}}{{B.End()}}
+            {{B.Flows("start", "s0", "split")}}{{B.Flows("split", "s1", "join")}}{{B.Flows("split", "s2", "join")}}{{B.Flows("join", "s3", "end")}}
+            """));
+        var r = await app.Start(p, init);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s0")).Id);
+        var s1 = await app.OneTask(r.InstanceId, "s1");
+
+        async Task NoReturnBack(Guid who, TaskRow task)
+        {
+            var page = await Detail(who, task.Id);
+            Assert.False(page["actions"]!["returnStep"]!.GetValue<bool>());
+            Assert.False(page["actions"]!["returnPrevious"]!.GetValue<bool>());
+            Assert.Empty(StepIds(page));
+            Assert.True(page["actions"]!["returnInitiator"]!.GetValue<bool>());
+            Assert.Equal(409, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(who), task.Id, new ReturnInput("step", "x", "s0"), default)))).Status);
+            Assert.Equal(409, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(who), task.Id, new ReturnInput("previous", "x"), default)))).Status);
+        }
+        // beside the legal review still open, and beside it waiting at the join once done
+        await NoReturnBack(b, s1);
+        await app.Complete(c, (await app.OneTask(r.InstanceId, "s2")).Id);
+        await NoReturnBack(b, s1);
+        await app.Complete(b, s1.Id);
+
+        // after the join the step before the split is offered (and taken) again; the joined branches are not
+        var s3 = await app.OneTask(r.InstanceId, "s3");
+        var after = await Detail(d, s3.Id);
+        Assert.True(after["actions"]!["returnStep"]!.GetValue<bool>());
+        Assert.Equal(["s0"], StepIds(after));
+        await app.Engine(e => e.Return(Ctx(d), s3.Id, new ReturnInput("step", "مدارک ثبت ناقص است", "s0"), default));
+        Assert.Equal(a, (await app.OneTask(r.InstanceId, "s0")).AssigneeId);
+
+        // one member's vote of a committee: no return of any kind
+        var vote = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s0", B.UserTask(a), "ثبت")}}
+            {{B.User("vote", new { assignment = new { rule = "variable", variable = "member" }, approval = true,
+                multiInstance = new { collection = "committee", elementVariable = "member" } }, "رأی عضو کمیته", B.Mi(false))}}
+            {{B.End()}}{{B.Flows("start", "s0", "vote", "end")}}
+            """));
+        var rv = await app.Start(vote, init, new { committee = new[] { b.ToString(), c.ToString() } });
+        await app.Complete(a, (await app.OneTask(rv.InstanceId, "s0")).Id);
+        var mine = (await app.OpenTasks(rv.InstanceId)).Single(t => t.AssigneeId == b);
+        var votePage = await Detail(b, mine.Id);
+        Assert.True(votePage["canAct"]!.GetValue<bool>());
+        foreach (var flag in new[] { "returnStep", "returnPrevious", "returnInitiator" })
+            Assert.False(votePage["actions"]![flag]!.GetValue<bool>(), flag);
+        Assert.Equal(409, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Return(Ctx(b), mine.Id, new ReturnInput("initiator", "x"), default)))).Status);
+    }
 }
