@@ -79,6 +79,14 @@ public sealed class SessionStore(Db db, SettingsService settings)
         var id = Tokens.Sha256(token);
         await db.Tx(async (c, tx) =>
         {
+            // the account's row first, and only while it is in service: a disable or delete that commits before this is
+            // seen (the update waits for the row and checks it again), one after it waits for this sign-in and then ends
+            // its session too (iam.users_end_sessions, which takes the account's row before its sessions, as here)
+            if (await c.ExecuteAsync(tx.Cmd("""
+                    update iam.users set last_login_at = now(), failed_logins = 0, locked_until = null
+                    where id = @userId and status = 'active' and deleted_at is null
+                    """, new { userId }, ct)) == 0)
+                throw ApiException.Unauthorized("حساب کاربری فعال نیست.");
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.sessions (id, user_id, expires_at, ip, user_agent, mfa_passed)
                 values (@id, @userId, now() + make_interval(hours => @hours), @ip, @ua, @mfaPassed)
@@ -91,7 +99,6 @@ public sealed class SessionStore(Db db, SettingsService settings)
                 returning id
                 """, new { userId, max = Math.Max(1, s.MaxSessionsPerUser) }, ct));
             foreach (var e in ended) SessionChanged(e);
-            await c.ExecuteAsync(tx.Cmd("update iam.users set last_login_at = now(), failed_logins = 0, locked_until = null where id = @userId", new { userId }, ct));
         }, ct);
         return token;
     }

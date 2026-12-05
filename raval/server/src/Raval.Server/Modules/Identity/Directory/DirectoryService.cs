@@ -19,7 +19,8 @@ namespace Raval.Modules.Identity.Directory;
 /// group and department mapping, Windows single sign-on name resolution and the scheduled full sync (users,
 /// disabled accounts, managers, groups, memberships). Works entirely inside the bank network.
 /// </summary>
-public sealed class DirectoryService(Db db, SettingsService settings, ILdapGateway gateway, AccessService access, AuditService audit, ILogger<DirectoryService> log)
+public sealed class DirectoryService(Db db, SettingsService settings, ILdapGateway gateway, AccessService access, AuditService audit, SessionStore sessions,
+    ILogger<DirectoryService> log)
     : IDirectoryAuthenticator
 {
     private const string DisabledBySync = "در Active Directory غیرفعال است";
@@ -107,7 +108,11 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                         update iam.users set status = 'disabled', status_reason = @r, status_changed_at = now()
                         where source = 'ldap' and username = @username and status = 'active' returning id
                         """, new { username, r = DisabledBySync }, ct)))
+                    {
+                        // its sessions end with it (iam.users_end_sessions); cached validations are not served again
+                        sessions.Forget(off);
                         await audit.Log(UserContext.System(), "user.disabled", "user", off.ToString(), new { reason = DisabledBySync, source = "ldap", at = "sign-in" }, tx: tx, ct: ct);
+                    }
                 }, ct);
                 return null;
             }
@@ -349,6 +354,9 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                 id = cur.Id, profile.Username, profile.DisplayName, profile.Email, profile.Mobile, profile.NationalCode, profile.EmployeeNo, profile.Title,
                 unit, manager, ext = m.ExternalId, dn = m.Dn, attrs = new Jsonb(attrs), status, reason, changed,
             }, ct));
+            // what a session carries (an account disabled here also loses its sessions: iam.users_end_sessions)
+            if (cur.Status != status || cur.Username != profile.Username || cur.DisplayName != profile.DisplayName || cur.OrgUnitId != unit)
+                sessions.Forget(cur.Id);
             if (cur.Status != status)
                 await audit.Log(UserContext.System(), status == "active" ? "user.enabled" : "user.disabled", "user", cur.Id.ToString(), new { reason, source = "ldap" }, tx: tx, ct: ct);
             return new UpsertResult(cur.Id, changed ? UpsertKind.Updated : UpsertKind.Unchanged);
@@ -456,6 +464,8 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                         returning id
                         """, new { seen = seen.ToArray(), r = MissingBySync }, ct)).ToList();
                     disabled = ids.Count;
+                    // their sessions ended with the update (iam.users_end_sessions); cached validations are not served again
+                    foreach (var id in ids) sessions.Forget(id);
                     foreach (var id in ids) await audit.Log(UserContext.System(), "user.disabled", "user", id.ToString(), new { reason = MissingBySync, source = "ldap" }, ct: ct);
                 }
             }
