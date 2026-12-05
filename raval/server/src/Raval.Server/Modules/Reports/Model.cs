@@ -120,6 +120,9 @@ public sealed class DatasetDef
     /// as in the records list, so the same RQL text filters both.</summary>
     public IReadOnlyDictionary<string, string> RqlNames { get; init; } = NoRqlNames;
     public required Func<ScopeContext, DatasetDef, CancellationToken, Task<Scope>> ScopeOf { get; init; }
+    /// <summary>Its scope is narrower when the rows go to a model (<see cref="ScopeContext.ForAi"/>): not everything a person
+    /// reads of it may reach a model (documents of libraries whose AI is not open to them).</summary>
+    public bool AiScoped { get; init; }
 
     public static readonly IReadOnlyDictionary<string, string> NoRqlNames = new Dictionary<string, string>();
 
@@ -146,6 +149,7 @@ public sealed class DatasetDef
             Fields = Fields.Where(f => !hidden.Contains(f.Key)).Select(f => read is null ? f : read(f)).ToList(),
             DefaultTime = Keep(DefaultTime), MeField = Keep(MeField), UnitField = Keep(UnitField), DefaultMeasureField = Keep(DefaultMeasureField),
             SecurableId = SecurableId, WorkspaceId = WorkspaceId, FormId = FormId, FormVersion = FormVersion, RqlNames = RqlNames, ScopeOf = ScopeOf,
+            AiScoped = AiScoped,
         };
     }
 }
@@ -226,6 +230,12 @@ public sealed class ScopeContext(UserContext who, AccessService access, Db db)
     /// left out, since such readers may not see them.
     /// </summary>
     public bool ContainerOnly { get; init; }
+    /// <summary>
+    /// The rows go to a model (a narrative's facts): datasets marked <see cref="DatasetDef.AiScoped"/> read only what a model
+    /// may be given for the person — documents of libraries whose AI is open to them, with «استفاده از هوش مصنوعی»
+    /// (DocAccess.Scope(forAi)).
+    /// </summary>
+    public bool ForAi { get; init; }
     public bool IsSystem => Who.IsSystem;
     public Guid UserId => Who.User?.Id ?? Guid.Empty;
 

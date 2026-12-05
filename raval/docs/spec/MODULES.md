@@ -243,7 +243,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
   «به تفکیک …», chart words «دایره‌ای/میله‌ای/خطی/…»). Chart recommendation heuristics; narrative insights
   computed deterministically (max/min/share/trend/change %) and optionally polished by the LLM using only those
-  numbers (verified: every number in the text must appear in the result set).
+  numbers (verified: every number in the text must appear in the result set). Never polished when the report uses a
+  sensitive field, nor when its rows hold documents a model may not be given (a library whose AI is not open to the
+  person: the facts of the rows a model may read must be the same).
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
   RTL legends. **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and

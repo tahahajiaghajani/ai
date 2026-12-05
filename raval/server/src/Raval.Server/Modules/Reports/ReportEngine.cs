@@ -88,6 +88,11 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     public ScopeContext Context(UserContext who, bool containerOnly = false) =>
         new(who, access, db) { ContainerOnly = containerOnly, Documents = documents, Records = records };
 
+    /// <summary>The same person, time and container rule as <paramref name="sc"/>, for rows that go to a model
+    /// (<see cref="ScopeContext.ForAi"/>).</summary>
+    public ScopeContext AiContext(ScopeContext sc) =>
+        new(sc.Who, access, db) { ContainerOnly = sc.ContainerOnly, Documents = documents, Records = records, NowUtc = sc.NowUtc, ForAi = true };
+
     public Task<(DatasetDef Dataset, Scope Scope)> Resolve(ScopeContext sc, string? key, CancellationToken ct = default) => catalog.Resolve(sc, key, ct);
 
     /// <summary>The spec as it runs for this person: its RQL text (if any) parsed with their fields and names and AND-ed to

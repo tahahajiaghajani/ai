@@ -296,4 +296,52 @@ public class AiGovernanceTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("confidential", (await SettingsOf(admin, lib))["sensitivity"].S());
         await WaitJobs(app);
     }
+
+    /// <summary>A report's narrative over documents is rewritten by a model only when the documents a model may be given
+    /// make the same facts: names, tags and counts of a secret library's documents, or of a library whose AI is off, never
+    /// reach it (the plain text of the facts is still shown to their reader).</summary>
+    [DbFact]
+    public async Task AReportNarrativeNeverGivesAModelDocumentsOfALibraryWhoseAiIsNotOpen()
+    {
+        var (admin, ws) = await Setup("gov_rpt");
+        var open = await Library(admin, ws, "gov-rpt-open", new { aiEnabled = true });
+        var secret = await Library(admin, ws, "gov-rpt-secret", new { sensitivity = "secret" });
+        var off = await Library(admin, ws, "gov-rpt-off");
+        await UploadId(admin, open, "آیین‌نامه مسکن.txt", Housing);
+        // the largest of their report, so the facts name them
+        await UploadId(admin, secret, "طرح ادغام با بانک آینده.txt", string.Join("\n", Enumerable.Repeat(Secret, 20)));
+        await UploadId(admin, off, "فهرست حقوق مدیران.txt", string.Join("\n", Enumerable.Repeat(HousingTwo, 20)));
+        await WaitJobs(app);
+        object Spec(params Guid[] libraries) => new
+        {
+            spec = new
+            {
+                dataset = "documents", dimensions = new[] { new { field = "name" } }, measures = new[] { new { agg = "sum", field = "sizeMb" } },
+                filters = new { field = "library", op = "in", value = libraries },
+            },
+        };
+        List<string> Sent(int before) => app.Ai.Requests.Skip(before).SelectMany(r => r.Messages).Select(m => m.Content).ToList();
+
+        app.Ai.Responder = _ => "بیشتر اسناد این گزارش آیین‌نامه‌اند.";
+        try
+        {
+            foreach (var (lib, name) in new[] { (secret, "طرح ادغام با بانک آینده"), (off, "فهرست حقوق مدیران") })
+            {
+                var before = app.Ai.Requests.Count;
+                var narrative = await admin.PostJson("/api/reports/narrative", Spec(open, lib));
+                Assert.False(narrative["polished"]!.GetValue<bool>());
+                Assert.Contains("هوش مصنوعی آن‌ها برای شما باز نیست", narrative["note"].S());
+                Assert.Contains(name, narrative["text"].S()); // its reader still reads the facts
+                Assert.DoesNotContain(Sent(before), t => t.Contains(name, StringComparison.Ordinal));
+                Assert.Equal(before, app.Ai.Requests.Count);
+            }
+
+            // the documents of a library whose AI is open go to the model as before
+            var start = app.Ai.Requests.Count;
+            var polished = await admin.PostJson("/api/reports/narrative", Spec(open));
+            Assert.True(polished["polished"]!.GetValue<bool>(), polished.ToJsonString());
+            Assert.Contains(Sent(start), t => t.Contains("آیین‌نامه مسکن", StringComparison.Ordinal));
+        }
+        finally { app.Ai.Responder = null; }
+    }
 }
