@@ -322,6 +322,26 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         await RunBulk();
     }
 
+    [DbFact]
+    public async Task AtMostThreeOperationsAreUnderWayPerPersonAlsoWhenStartedTogether()
+    {
+        var w = await World();
+        var form = await w.Loan("bulktogether");
+        var (who, client) = await Person("b_together", form, w, BuiltinLevels.ContributeLevel.Id);
+        var r = await Rec(client, form, new { customer = "یک", amount = 1 });
+        // a double click or a script: starts sent together are counted one after another, never all against the same count
+        var answers = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+            TryStart(client, form, new { action = "watch", records = new[] { new { id = r.Id, version = 1 } } })));
+        Assert.Equal(BulkOps.MaxOpen, answers.Count(a => a.StatusCode == HttpStatusCode.OK));
+        foreach (var refused in answers.Where(a => a.StatusCode != HttpStatusCode.OK))
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, refused.StatusCode);
+            Assert.Contains("در جریان است", Str((await FormsKit.ErrorBody(refused))["title"]));
+        }
+        Assert.Equal(BulkOps.MaxOpen, await app.Count("select count(*) from forms.bulk_ops where created_by = @who and status in ('queued', 'running')", new { who }));
+        await RunBulk();
+    }
+
     // ------------------------------------------------------------------------------------------ batches and cancel
 
     [DbFact]

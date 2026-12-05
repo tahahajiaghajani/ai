@@ -180,16 +180,18 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
             if (input.Query!.ViewId is { } viewId) selection["viewId"] = viewId.ToString();
         }
 
-        var open = await db.Scalar<long>("""
-            select count(*) from forms.bulk_ops o join core.jobs j on j.id = o.job_id
-            where o.created_by = @me and o.status in ('queued', 'running') and j.status in ('queued', 'running')
-            """, new { me }, ct);
-        if (open >= MaxOpen)
-            throw ApiException.TooMany($"{Fa(MaxOpen)} عملیات گروهی شما هنوز در جریان است؛ پس از پایان یکی از آن‌ها دوباره امتحان کنید.", 30);
-
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
         {
+            // one start at a time per person, counted inside the transaction that adds it: starts sent together (a double
+            // click, a script) each see the ones before them, so no more than MaxOpen are ever under way
+            await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = "forms.bulk.start:" + me }, ct));
+            var open = await c.ExecuteScalarAsync<long>(tx.Cmd("""
+                select count(*) from forms.bulk_ops o join core.jobs j on j.id = o.job_id
+                where o.created_by = @me and o.status in ('queued', 'running') and j.status in ('queued', 'running')
+                """, new { me }, ct));
+            if (open >= MaxOpen)
+                throw ApiException.TooMany($"{Fa(MaxOpen)} عملیات گروهی شما هنوز در جریان است؛ پس از پایان یکی از آن‌ها دوباره امتحان کنید.", 30);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into forms.bulk_ops (id, form_id, action, params, selection, total, created_by, ip, user_agent)
                 values (@id, @formId, @action, @parameters, @selection, @total, @me, @ip, @ua)
