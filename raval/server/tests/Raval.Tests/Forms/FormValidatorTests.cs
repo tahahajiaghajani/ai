@@ -158,6 +158,45 @@ public class FormValidatorTests
     }
 
     [Fact]
+    public void TextHelpersReadValuesAsTheBrowserDoes()
+    {
+        // an empty hidden, number or user field is null in expressions (MissingValue), a member of a missing object undefined:
+        // the text helpers read both as no text and a list as its items joined with commas, as the browser does
+        // (String(v ?? "")), so the calc the person saw is the one stored (the same case in parity.test.ts)
+        var s = S("""
+            {"components":[
+              {"type":"hidden","key":"ref"},
+              {"type":"number","key":"n","label":"عدد"},
+              {"type":"user","key":"manager","label":"مدیر"},
+              {"type":"multiselect","key":"tags","label":"برچسب‌ها","options":[{"value":"a","label":"الف"},{"value":"b","label":"ب"}]},
+              {"type":"calc","key":"code","label":"کد","calc":"upper(ref)"},
+              {"type":"calc","key":"note","label":"یادداشت","calc":"trim(n)"},
+              {"type":"calc","key":"isNew","label":"تازه","calc":"iif(contains(ref, 'n'), 'yes', 'no')"},
+              {"type":"calc","key":"boss","label":"مدیر","calc":"lower(manager.name) + faDigits(n)"},
+              {"type":"calc","key":"refLength","label":"طول","calc":"len(trim(ref))"},
+              {"type":"calc","key":"tagText","label":"برچسب‌ها","calc":"toText(tags)"},
+              {"type":"text","key":"title","label":"عنوان","visibleIf":"!startsWith(ref, 'n')"}
+            ]}
+            """);
+        var d = _v.ApplyCalcs(s, D("{}"));
+        Assert.Equal("", d["code"]!.GetValue<string>());
+        Assert.Equal("", d["note"]!.GetValue<string>());
+        Assert.Equal("no", d["isNew"]!.GetValue<string>());
+        Assert.Equal("", d["boss"]!.GetValue<string>());
+        Assert.Equal(0, d["refLength"]!.GetValue<long>());
+        Assert.Equal("", d["tagText"]!.GetValue<string>());
+        Assert.True(_v.Mode(s.Fields.Single(f => f.Key == "title"), FormValidator.Scope(s, d), null).Visible);
+
+        var full = _v.ApplyCalcs(s, D("""{"ref":"new-7","n":12,"tags":["a","b"]}"""));
+        Assert.Equal("NEW-7", full["code"]!.GetValue<string>());
+        Assert.Equal("12", full["note"]!.GetValue<string>());
+        Assert.Equal("yes", full["isNew"]!.GetValue<string>());
+        Assert.Equal("۱۲", full["boss"]!.GetValue<string>());
+        Assert.Equal("a,b", full["tagText"]!.GetValue<string>());
+        Assert.False(_v.Mode(s.Fields.Single(f => f.Key == "title"), FormValidator.Scope(s, full), null).Visible);
+    }
+
+    [Fact]
     public void SingleValueFieldsTakeOneValue()
     {
         var s = S("""

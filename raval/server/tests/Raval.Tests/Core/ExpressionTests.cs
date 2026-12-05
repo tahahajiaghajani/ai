@@ -36,6 +36,61 @@ public class ExpressionTests
         Assert.True(_e.EvaluateBool("startsWith('سلام دنیا', p)", vars));
     }
 
+    /// <summary>The text helpers read null and undefined as no text, as the browser's String(v ?? "") does
+    /// (web/src/lib/expr.ts, the same table in web/src/components/forms/tests/parity.test.ts), not as the words "null" and
+    /// "undefined": an empty field that is not text-like (hidden, number, checkbox, user, calc …) is null in expressions, a
+    /// null-safe member read of a missing property undefined.</summary>
+    [Theory]
+    [InlineData("x")]
+    [InlineData("o.missing")]
+    [InlineData("undefined")]
+    public void Text_helpers_read_null_and_undefined_as_no_text(string missing)
+    {
+        var vars = new Dictionary<string, JsonNode?> { ["x"] = null, ["o"] = new JsonObject() };
+        string Text(string expr) => _e.Evaluate(expr.Replace("$", missing), vars)!.GetValue<string>();
+        bool Bool(string expr) => _e.EvaluateBool(expr.Replace("$", missing), vars);
+
+        Assert.Equal("", Text("upper($)"));
+        Assert.Equal("", Text("lower($)"));
+        Assert.Equal("", Text("trim($)"));
+        Assert.Equal("", Text("faDigits($)"));
+        Assert.Equal("", Text("enDigits($)"));
+        Assert.Equal(0, _e.Evaluate("len(trim($))".Replace("$", missing), vars)!.GetValue<long>());
+        Assert.False(Bool("contains($, 'ul')"));
+        Assert.False(Bool("contains($, 'def')"));
+        Assert.True(Bool("contains('متن', $)"));            // "متن".includes("")
+        Assert.False(Bool("startsWith($, 'n')"));
+        Assert.False(Bool("startsWith($, 'u')"));
+        Assert.True(Bool("startsWith('متن', $)"));
+        Assert.Equal("no", Text("iif(contains($, 'n'), 'yes', 'no')"));
+        Assert.False(Bool("validNationalCode($) || validLegalId($) || validSheba($) || validCard($) || validMobile($) || validPostalCode($)"));
+        Assert.True(Bool("isEmpty($)"));
+        Assert.Equal("", Text("toText($)"));
+        // an array's items and the value looked for stay String(v), as the browser's h.map(String).includes(String(n))
+        Assert.Equal(missing == "x", Bool("contains([null, 'a'], $)"));
+    }
+
+    /// <summary>Other values become text as JavaScript's String(v) makes them (the browser's helpers): a list is its items
+    /// joined with commas (a multiselect field's value), not Jint's own "(2)[]".</summary>
+    [Fact]
+    public void Text_helpers_read_lists_as_the_browser_does()
+    {
+        var vars = new Dictionary<string, JsonNode?>
+        {
+            ["tags"] = new JsonArray("a", "b"), ["phones"] = new JsonArray("09121234567"), ["nested"] = JsonNode.Parse("[[1,2],[3]]"),
+            ["due"] = new JsonArray("2026-12-01"),
+        };
+        Assert.Equal("a,b", _e.Evaluate("toText(tags)", vars)!.GetValue<string>());
+        Assert.Equal("A,B", _e.Evaluate("upper(tags)", vars)!.GetValue<string>());
+        Assert.Equal("a,b", _e.Evaluate("trim(tags)", vars)!.GetValue<string>());
+        Assert.Equal("۱,۲,۳", _e.Evaluate("faDigits(nested)", vars)!.GetValue<string>());
+        Assert.True(_e.EvaluateBool("startsWith(tags, 'a,') && contains(tags, 'b') && !contains(tags, 'a,b')", vars));
+        Assert.True(_e.EvaluateBool("contains(nested, '1,2')", vars));
+        Assert.True(_e.EvaluateBool("validMobile(phones)", vars));
+        Assert.Equal("2026-12-03", _e.Evaluate("addDays(due, 2)", vars)!.GetValue<string>());
+        Assert.Equal("1405/09/10", _e.Evaluate("jalali(due)", vars)!.GetValue<string>());
+    }
+
     [Fact]
     public void GridColumnAggregates()
     {

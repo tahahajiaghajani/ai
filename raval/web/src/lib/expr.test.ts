@@ -1,0 +1,45 @@
+// Browser side of the expression helpers' parity: the same cases as the server's tests/Raval.Tests/Core/ExpressionTests.cs
+// (Jint, which re-checks what the browser computed) must give the same answers here.
+// Run: npx vitest run src/lib/expr.test.ts
+import { describe, expect, it } from "vitest";
+import { evaluateExpr } from "./expr";
+
+describe("parity with the server's ExpressionEngine", () => {
+  // an empty field that is not text-like is null in expressions, a member of a missing object undefined
+  it.each(["x", "o.missing", "undefined"])("text helpers read %s as no text", (missing) => {
+    const vars = { x: null, o: {} };
+    const run = (expr: string) => evaluateExpr(expr.split("$").join(missing), vars);
+    const bool = (expr: string) => !!run(expr);
+
+    expect(run("upper($)")).toBe("");
+    expect(run("lower($)")).toBe("");
+    expect(run("trim($)")).toBe("");
+    expect(run("faDigits($)")).toBe("");
+    expect(run("enDigits($)")).toBe("");
+    expect(run("len(trim($))")).toBe(0);
+    expect(bool("contains($, 'ul')")).toBe(false);
+    expect(bool("contains($, 'def')")).toBe(false);
+    expect(bool("contains('متن', $)")).toBe(true);
+    expect(bool("startsWith($, 'n')")).toBe(false);
+    expect(bool("startsWith($, 'u')")).toBe(false);
+    expect(bool("startsWith('متن', $)")).toBe(true);
+    expect(run("iif(contains($, 'n'), 'yes', 'no')")).toBe("no");
+    expect(bool("validNationalCode($) || validLegalId($) || validSheba($) || validCard($) || validMobile($) || validPostalCode($)")).toBe(false);
+    expect(bool("isEmpty($)")).toBe(true);
+    expect(run("toText($)")).toBe("");
+    expect(bool("contains([null, 'a'], $)")).toBe(missing === "x");
+  });
+
+  it("text helpers read lists as String(list)", () => {
+    const vars = { tags: ["a", "b"], phones: ["09121234567"], nested: [[1, 2], [3]], due: ["2026-12-01"] };
+    expect(evaluateExpr("toText(tags)", vars)).toBe("a,b");
+    expect(evaluateExpr("upper(tags)", vars)).toBe("A,B");
+    expect(evaluateExpr("trim(tags)", vars)).toBe("a,b");
+    expect(evaluateExpr("faDigits(nested)", vars)).toBe("۱,۲,۳");
+    expect(evaluateExpr("startsWith(tags, 'a,') && contains(tags, 'b') && !contains(tags, 'a,b')", vars)).toBe(true);
+    expect(evaluateExpr("contains(nested, '1,2')", vars)).toBe(true);
+    expect(evaluateExpr("validMobile(phones)", vars)).toBe(true);
+    expect(evaluateExpr("addDays(due, 2)", vars)).toBe("2026-12-03");
+    expect(evaluateExpr("jalali(due)", vars)).toBe("1405/09/10");
+  });
+});

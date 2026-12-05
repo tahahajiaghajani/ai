@@ -144,9 +144,15 @@ public sealed class ExpressionEngine
         return engine;
     }
 
+    private static bool Missing(JsValue? v) => v is null || v.IsUndefined() || v.IsNull();
+
+    /// <summary>A value as the browser's helpers read text, String(v ?? "") (web/src/lib/expr.ts): null and undefined — an
+    /// empty field that is not text-like, a member of a missing object — are no text, not the words "null" and "undefined",
+    /// and anything else is JavaScript's String(v) (a list is its items joined with commas; Jint's own ToString() writes "(2)[]").</summary>
+    private static string Text(JsValue? v) => Missing(v) ? "" : TypeConverter.ToString(v!);
+
     private static void Helpers(Engine e)
     {
-        static bool Missing(JsValue? v) => v is null || v.IsUndefined() || v.IsNull();
         static double Num(JsValue? v) => v is null ? 0 : v.IsNumber() ? v.AsNumber()
             : v.IsString() && double.TryParse(PersianText.ToLatinDigits(v.AsString()).Replace(",", "").Replace("٬", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d
             : v.IsBoolean() ? (v.AsBoolean() ? 1 : 0) : 0;
@@ -172,38 +178,39 @@ public sealed class ExpressionEngine
         e.SetValue("round", new Func<JsValue, JsValue, double>((v, d) => Math.Round(Num(v), Missing(d) ? 0 : (int)Num(d), MidpointRounding.AwayFromZero)));
         e.SetValue("abs", new Func<JsValue, double>(v => Math.Abs(Num(v))));
         e.SetValue("toNumber", new Func<JsValue, double>(Num));
-        e.SetValue("toText", new Func<JsValue, string>(v => v.IsNull() || v.IsUndefined() ? "" : v.ToString()));
+        e.SetValue("toText", new Func<JsValue, string>(Text));
         e.SetValue("len", new Func<JsValue, double>(v => v.IsArray() ? v.AsArray().Length : v.IsString() ? v.AsString().Length : 0));
-        e.SetValue("upper", new Func<JsValue, string>(v => v.ToString().ToUpperInvariant()));
-        e.SetValue("lower", new Func<JsValue, string>(v => v.ToString().ToLowerInvariant()));
-        e.SetValue("trim", new Func<JsValue, string>(v => v.ToString().Trim()));
+        e.SetValue("upper", new Func<JsValue, string>(v => Text(v).ToUpperInvariant()));
+        e.SetValue("lower", new Func<JsValue, string>(v => Text(v).ToLowerInvariant()));
+        e.SetValue("trim", new Func<JsValue, string>(v => Text(v).Trim()));
+        // a list holds the value when String(item) is String(value), as the browser's h.map(String).includes(String(n))
         e.SetValue("contains", new Func<JsValue, JsValue, bool>((h, n) => h.IsArray()
-            ? h.AsArray().Any(x => x.ToString() == n.ToString())
-            : PersianText.Normalize(h.ToString()).Contains(PersianText.Normalize(n.ToString()))));
-        e.SetValue("startsWith", new Func<JsValue, JsValue, bool>((h, n) => PersianText.Normalize(h.ToString()).StartsWith(PersianText.Normalize(n.ToString()), StringComparison.Ordinal)));
+            ? h.AsArray().Any(x => TypeConverter.ToString(x) == TypeConverter.ToString(n))
+            : PersianText.Normalize(Text(h)).Contains(PersianText.Normalize(Text(n)), StringComparison.Ordinal)));
+        e.SetValue("startsWith", new Func<JsValue, JsValue, bool>((h, n) => PersianText.Normalize(Text(h)).StartsWith(PersianText.Normalize(Text(n)), StringComparison.Ordinal)));
         e.SetValue("isEmpty", new Func<JsValue, bool>(v => v.IsNull() || v.IsUndefined() || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
         e.SetValue("coalesce", new Func<JsValue[], JsValue>(a => a.FirstOrDefault(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == "")) ?? JsValue.Null));
         e.SetValue("iif", new Func<JsValue, JsValue, JsValue, JsValue>((c, a, b) => !Missing(c) && TypeConverter.ToBoolean(c) ? a ?? JsValue.Undefined : b ?? JsValue.Undefined));
         e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd")));
         e.SetValue("now", new Func<string>(() => DateTime.UtcNow.ToString("O")));
         e.SetValue("addDays", new Func<JsValue, JsValue, string>((d, n) =>
-            ParseDate(d) is { } dt ? dt.AddDays(Num(n)).ToString(d.ToString().Length <= 10 ? "yyyy-MM-dd" : "O") : ""));
+            ParseDate(d) is { } dt ? dt.AddDays(Num(n)).ToString(Text(d).Length <= 10 ? "yyyy-MM-dd" : "O") : ""));
         e.SetValue("diffDays", new Func<JsValue, JsValue, double>((a, b) =>
             ParseDate(a) is { } x && ParseDate(b) is { } y ? Math.Round((x - y).TotalDays, 2) : 0));
         e.SetValue("jalali", new Func<JsValue, string>(d => ParseDate(d) is { } dt ? Jalali.Format(dt.Kind == DateTimeKind.Utc ? dt : Jalali.FromTehran(dt)) : ""));
-        e.SetValue("faDigits", new Func<JsValue, string>(v => PersianText.ToPersianDigits(v.ToString())));
-        e.SetValue("enDigits", new Func<JsValue, string>(v => PersianText.ToLatinDigits(v.ToString())));
-        e.SetValue("validNationalCode", new Func<JsValue, bool>(v => IranValidators.NationalCode(v.ToString())));
-        e.SetValue("validLegalId", new Func<JsValue, bool>(v => IranValidators.LegalNationalId(v.ToString())));
-        e.SetValue("validSheba", new Func<JsValue, bool>(v => IranValidators.Sheba(v.ToString())));
-        e.SetValue("validCard", new Func<JsValue, bool>(v => IranValidators.CardNumber(v.ToString())));
-        e.SetValue("validMobile", new Func<JsValue, bool>(v => IranValidators.Mobile(v.ToString())));
-        e.SetValue("validPostalCode", new Func<JsValue, bool>(v => IranValidators.PostalCode(v.ToString())));
+        e.SetValue("faDigits", new Func<JsValue, string>(v => PersianText.ToPersianDigits(Text(v))));
+        e.SetValue("enDigits", new Func<JsValue, string>(v => PersianText.ToLatinDigits(Text(v))));
+        e.SetValue("validNationalCode", new Func<JsValue, bool>(v => IranValidators.NationalCode(Text(v))));
+        e.SetValue("validLegalId", new Func<JsValue, bool>(v => IranValidators.LegalNationalId(Text(v))));
+        e.SetValue("validSheba", new Func<JsValue, bool>(v => IranValidators.Sheba(Text(v))));
+        e.SetValue("validCard", new Func<JsValue, bool>(v => IranValidators.CardNumber(Text(v))));
+        e.SetValue("validMobile", new Func<JsValue, bool>(v => IranValidators.Mobile(Text(v))));
+        e.SetValue("validPostalCode", new Func<JsValue, bool>(v => IranValidators.PostalCode(Text(v))));
     }
 
     private static DateTime? ParseDate(JsValue v)
     {
-        var s = v.ToString();
+        var s = Text(v);
         if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d))
             return s.Length <= 10 ? DateTime.SpecifyKind(d.Date, DateTimeKind.Unspecified) : d;
         return Jalali.TryParse(s, out var j) ? j : null;
