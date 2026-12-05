@@ -125,6 +125,74 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to
   a record the viewer cannot read never shows its title.
 
+## E. Finding work: the header search and «کارهای من» — owner: finding
+Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyWork`, `SearchModule`) with
+`RecordSecurity.AcrossForms` and `AccessService.Warm`, migrations `0130_finding_work.sql`, `0131_my_work.sql`; web
+`web/src/app/GlobalSearch.tsx` in the header of `AppShell.tsx`, `web/src/modules/home/` (`MyWorkPage`, `MyWorkWidget`,
+`myWork.tsx`); tests `tests/Raval.Tests/Finding/**`, `web/src/app/GlobalSearch.test.tsx`,
+`web/src/modules/home/MyWork.test.tsx`.
+
+- **Header search** (`GET /api/search?q=&limit=`; 2–200 characters, the bidi controls a copied number carries removed —
+  every Bidi_Control character: U+061C, LRM and RLM, embeddings, overrides and isolates; `limit` per group, default 6,
+  at most 20): one box — Ctrl/⌘+K or «/» puts the cursor in it, Enter opens the first result —
+  answering five groups at once: records, cases, documents, forms and lists, workspaces; a group holding an exact
+  number comes first, each is capped and says `more` when there are others. Only the results of the text in the box
+  are offered (never those of the text typed before while the box waits to search the next): Enter pressed before they
+  come — a scanner, a quick typist — searches the text at once and opens its first result when it comes, unless the
+  text changes or the box is left meanwhile.
+  - **Records** of every published form the person may browse: by exact number across all of them, typed as people
+    type it (Persian or Arabic digits, any case: `core.fa_normalize`, index `records_number_norm_idx`), or by the
+    record's words (`r.search`, which never holds a sensitive value or a field hidden from anyone; titles are masked
+    when saved). Each form's row-level security — row filters, «own records only», own drafts, unique permissions and
+    their row filters, deny — is in the one WHERE clause (`RecordSecurity.AcrossForms`: the form list's rules), never
+    applied after fetching. Ranked: exact number, then the words' rank, then the latest. The words are PostgreSQL's:
+    «SX-1405-0001» in a text is «sx», «-1405», «-0001», so a number is found by itself, not inside other text.
+  - **Cases** among those the person may see (`ProcessQueries.VisibleInstances`: participant, current step, monitoring
+    rights): by exact number, or from three letters by number, title or business key as the cases list finds them.
+  - **Documents** through the documents' read scope (`DocAccess.Scope`) and the library list's text rule
+    (`DocumentService.TextMatchSql`) on the version the person reads: words of the name, title, tags, metadata and
+    content (whole words and the last one's beginning; a part of a file name inside a word is left to the library
+    page). Lexical only: no model takes part.
+  - **Forms and lists, workspaces** the person may browse, by name, key or description.
+- **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
+  records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
+  `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most
+  2 s (`SearchLimits`); a group that does not finish in time has its statement cancelled and answers empty with
+  `timedOut`, the others still come.
+- **Acceptance (search):** a record the person cannot read (row filter, unique permissions, a form they may not browse,
+  own records only, deny) is never found, by words nor by number; one number finds its record in every form the person
+  reads; a sensitive value or a field hidden from someone finds nothing; over 400 forms the search sends as many
+  statements as over 40 and answers within its bound.
+- **«کارهای من»** (`GET /api/me/work?tab=&page=&pageSize=` → `{ tab, page, pageSize, total, counts, items }`; page size
+  20 by default, at most 100; menu «کار من» › «کارهای من» at `/my-work`, home widget «کارهای من در فرم‌ها»): one list,
+  latest change first, of the records of every published form the person may browse that are theirs, with a tab and a
+  count for each reason — `owned` (they own it), `assigned` (named in a «مسئول» user/users field of the record's
+  version or the current one — the flag written `true` or `"true"`, as the record's page reads it), `watching` (as the record's watchers list counts: their own choice or a comment, having
+  created or owning it, being in a «مسئول» field — minus an «unwatch»), `mentioned` (named in a comment not deleted).
+  Each form's row-level security is in the one WHERE clause (`RecordSecurity.AcrossForms`), so a record the person can
+  no longer read — row filter, unique permissions, deny, a form they may not browse — leaves the list and the counts at
+  once. Being named in a field hidden from the person, or a sensitive one without ViewSensitive on the record, is not
+  told as `assigned` (it would tell the value); they still watch the record, as its page says. Statements do not grow
+  with the forms (`FormSchemas.ResponsibleKeys` finds the forms with «مسئول» fields without parsing every version).
+  Each item: `id`, `formId`, `formTitle`, `workspaceName`, `number`, `title` (masked when saved), `status`,
+  `statusLabel`, `updatedAt`, `version`, `reasons`, `link`, `assign`.
+- **«به من بسپار»** (`POST /api/me/work/assign { formId, recordId, expectedVersion }`; an item's `assign` is
+  `{ field, label }` when there is something for the person to take, else null — decided as the action decides it, so
+  it names the field the action fills; a process case's record only for who may design the list, as its save allows,
+  others change it from the kartable): the person goes into the record's first «مسئول» field (the record's version's
+  definition first) that the record patch lets them fill — not hidden or read-only for them nor in the open step of the
+  record's case, a value they see, and kept shown and editable by the form's rules (its own visibleIf and readOnlyIf,
+  its containers' visibleIf) in the state the record takes with them in it; a users field keeps the people already in
+  it — or, when the record's version has no «مسئول» field, becomes its owner (list design rights, as `$owner` anywhere). Done through the record patch path (`RecordPatch`): 404 for a
+  record or form they may not read or browse, 403 without edit rights or when none of the record's «مسئول» fields is
+  theirs to change, the case's open step and the form's rules, validation, 409 `version_conflict` with the current
+  version, history, audit (`record.updated` / `record.owner_changed`) and automation (`record.updated` rules on the
+  field) as any change. The answer is the patch's (`id, readable, version, record`) with `field, label, changed`
+  (`changed: false` — already theirs — writes no new version).
+- **Acceptance («کارهای من»):** the list and its counts hold only records the person may read and lose one as soon as
+  they may not; being named in a field hidden or masked for them is not told; «به من بسپار» goes through edit rights,
+  the version seen (409), history, audit and automation, and refuses an owner change to who may not design the list.
+
 ---
 
 **Integration order:** B's parser is used by A (search box, saved views) and C (conditions). Each part works without

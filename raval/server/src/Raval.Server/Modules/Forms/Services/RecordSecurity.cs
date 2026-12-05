@@ -31,15 +31,97 @@ public sealed class RecordSecurity(Db db, AccessService access)
 {
     public const string Join = "left join iam.securables rs on rs.id = r.securable_id";
 
-    private static int _seq;
+    /// <summary>Above this many unique ACLs in one form its records are decided by ACL alone (<see cref="AccessService.AclIdsWith"/>).</summary>
+    private const int ManyUniqueAcls = 300;
+
+    /// <summary>
+    /// The beginning of the names of the parameters one predicate adds to <paramref name="args"/>: the letter, the number of
+    /// parameters args holds so far and "_" — the first such that no name in args starts with it. A predicate adds its names
+    /// under it before the next one asks, so the predicates of one statement (the readable and the editable clauses of
+    /// «کارهای من», the view and recycle-bin clauses of a run log) never share a name, and the names depend on that
+    /// statement alone. No counter the process shares: one taken modulo 100000 gave a later predicate of a statement an
+    /// earlier one's names (its values then replaced), and an int one turned the names negative after 2^31 of them.
+    /// </summary>
+    private static string Prefix(DynamicParameters args, char letter)
+    {
+        var names = args.ParameterNames.ToList();
+        for (var n = names.Count; ; n++)
+        {
+            var p = string.Create(CultureInfo.InvariantCulture, $"{letter}{n}_");
+            if (!names.Exists(x => x.StartsWith(p, StringComparison.Ordinal))) return p;
+        }
+    }
 
     /// <summary>SQL boolean over r (forms.records) and rs (its securable) for <paramref name="perm"/> (ViewItems, EditItems, DeleteItems).</summary>
     public async Task<string> Predicate(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, CancellationToken ct = default)
     {
         if (who.IsSystem) return "true";
         if (who.User is null) return "false";
-        var p = "s" + Interlocked.Increment(ref _seq) % 100000 + "_";
-        var me = who.User.Id;
+        return (await Parts(who, form, schema, perm, args, Prefix(args, 's'), null, null, ct)).Sql;
+    }
+
+    /// <summary>
+    /// <see cref="Predicate"/> over the records of several forms at once (the header search, «کارهای من»): each form's own
+    /// rules — row filters compiled against its schema, itemLevel, own records and drafts, unique permissions — as
+    /// <c>(r.form_id = … and …)</c> joined with or; the forms whose records without unique permissions the person reads
+    /// all, and none with unique ones, share one <c>r.form_id = any(…)</c>, and forms of which they read nothing are left
+    /// out. The unique ACLs of all the forms are read in one query, so the statements do not grow with the forms.
+    /// </summary>
+    public async Task<string> AcrossForms(UserContext who, IReadOnlyList<(FormRow Form, ParsedSchema Schema)> forms, Perm perm, DynamicParameters args,
+        CancellationToken ct = default)
+    {
+        if (forms.Count == 0 || (who.User is null && !who.IsSystem)) return "false";
+        var p = Prefix(args, 'm');
+        if (who.IsSystem)
+        {
+            args.Add(p + "all", forms.Select(f => f.Form.Id).ToArray());
+            return $"(r.form_id = any(@{p}all))";
+        }
+        var unique = await UniqueAcls([.. forms.Select(f => f.Form.Id)], ct);
+        await access.Warm(unique.Values.Where(a => a.Count <= ManyUniqueAcls).SelectMany(a => a), ct);
+        HashSet<Guid>? granting = null;
+        async Task<HashSet<Guid>> Granting() => granting ??= await access.AclIdsWith(who, perm, ct);
+        var every = new List<Guid>();
+        var parts = new List<string>();
+        var i = 0;
+        var k = 0;
+        foreach (var (form, schema) in forms)
+        {
+            // each form's names under this predicate's own: "m3_0_me", "m3_1_c0", …
+            var x = await Parts(who, form, schema, perm, args, string.Create(CultureInfo.InvariantCulture, $"{p}{k++}_"),
+                unique.GetValueOrDefault(form.Id) ?? [], Granting, ct);
+            if (x.None) continue;
+            if (x.Every) { every.Add(form.Id); continue; }
+            var name = $"{p}f{i++}";
+            args.Add(name, form.Id);
+            parts.Add($"(r.form_id = @{name} and {x.Sql})");
+        }
+        if (every.Count > 0)
+        {
+            args.Add(p + "every", every.ToArray());
+            parts.Insert(0, $"(r.form_id = any(@{p}every) and (r.securable_id is null or rs.inherits))");
+        }
+        return parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
+    }
+
+    /// <summary>The ACL roots of each form's records with unique permissions (one query for all the forms).</summary>
+    private async Task<Dictionary<Guid, List<Guid>>> UniqueAcls(Guid[] formIds, CancellationToken ct) =>
+        (await db.Query<(Guid FormId, Guid AclId)>("""
+            select distinct r.form_id, s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
+            where r.form_id = any(@formIds) and r.securable_id is not null and not s.inherits
+            """, new { formIds }, ct)).GroupBy(x => x.FormId).ToDictionary(g => g.Key, g => g.Select(x => x.AclId).ToList());
+
+    /// <summary>A form's predicate (<see cref="Sql"/>); <see cref="Every"/>: it admits every record without unique permissions
+    /// and none with them, <see cref="None"/>: it admits no record.</summary>
+    private sealed record PredicateParts(string Sql, bool Every, bool None);
+
+    /// <summary>The predicate of one form for a person, its parameters named <paramref name="p"/>… (<see cref="Prefix"/>).
+    /// <paramref name="knownAcls"/>: the unique ACLs of the form's records when already read (<see cref="AcrossForms"/>),
+    /// <paramref name="granting"/>: the ACLs granting the permission, shared by the forms of one query.</summary>
+    private async Task<PredicateParts> Parts(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, string p,
+        IReadOnlyList<Guid>? knownAcls, Func<Task<HashSet<Guid>>>? granting, CancellationToken ct)
+    {
+        var me = who.User!.Id;
         args.Add(p + "me", me);
         var settings = form.LiveSettings;
         var formPerms = await access.Effective(who, form.SecurableId, ct);
@@ -64,22 +146,24 @@ public sealed class RecordSecurity(Db db, AccessService access)
             if (perm == Perm.ViewItems) ownerPart = own;
             else if (manage || settings.ItemEdit != "none") ownerPart = $"({own} and r.status = 'draft')";
         }
-        var unique = await UniquePart(who, form, schema, perm, args, ctx, p, ct);
+        var unique = await UniquePart(who, form, schema, perm, args, ctx, p, knownAcls, granting, ct);
         var inherit = $"(({container}){(ownerPart is null ? "" : " or " + ownerPart)})";
-        return $"(((r.securable_id is null or rs.inherits) and {inherit}) or (rs.inherits = false and {unique}))";
+        return new PredicateParts($"(((r.securable_id is null or rs.inherits) and {inherit}) or (rs.inherits = false and {unique}))",
+            Every: container == "true" && unique == "false", None: container == "false" && ownerPart is null && unique == "false");
     }
 
-    private async Task<string> UniquePart(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, ConditionContext ctx, string p, CancellationToken ct)
+    private async Task<string> UniquePart(UserContext who, FormRow form, ParsedSchema schema, Perm perm, DynamicParameters args, ConditionContext ctx, string p,
+        IReadOnlyList<Guid>? knownAcls, Func<Task<HashSet<Guid>>>? granting, CancellationToken ct)
     {
-        var acls = (await db.Query<Guid>("""
+        var acls = knownAcls ?? (await db.Query<Guid>("""
             select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
             where r.form_id = @formId and r.securable_id is not null and not s.inherits
             """, new { formId = form.Id }, ct)).ToList();
         if (acls.Count == 0) return "false";
-        if (acls.Count > 300)
+        if (acls.Count > ManyUniqueAcls)
         {
             // very many unique ACLs: decide by ACL only (row filters of item ACLs are not applied)
-            args.Add(p + "uacl", (await access.AclIdsWith(who, perm, ct)).ToArray());
+            args.Add(p + "uacl", (granting is null ? await access.AclIdsWith(who, perm, ct) : await granting()).ToArray());
             return $"(rs.acl_id = any(@{p}uacl))";
         }
         var compiler = new ConditionSql(f => Resolve(schema, f, allowSensitive: true), ctx, args, p + "u");

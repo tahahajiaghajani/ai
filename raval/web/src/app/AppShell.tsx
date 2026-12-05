@@ -7,12 +7,13 @@ import { allNav, NAV_GROUPS } from "./modules";
 import { useAuth } from "./auth";
 import { api } from "./api";
 import { useLiveEvent } from "./live";
+import { GlobalSearch } from "./GlobalSearch";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 
 const { Sider, Header, Content } = Layout;
 
-/** Signed-in frame: side menu (four groups), header with notifications and the person's menu, page outlet. */
+/** Signed-in frame: side menu (four groups), header with the search box, notifications and the person's menu, page outlet. */
 export function AppShell() {
   const { me, can, canAny, logout } = useAuth();
   const nav = useNavigate();
@@ -56,6 +57,7 @@ export function AppShell() {
         <Header className="no-print" style={{ background: "#fff", paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #eef0f3" }}>
           <Button type="text" icon={<MenuOutlined />} onClick={() => setCollapsed(!collapsed)} />
           <Typography.Text type="secondary">{me.org.name}</Typography.Text>
+          <GlobalSearch />
           <div style={{ flex: 1 }} />
           <Badge count={notifications.data?.unread ? (notifications.data.unread > 99 ? `${faNum(99)}+` : faNum(notifications.data.unread)) : 0} size="small">
             <Button type="text" icon={<BellOutlined />} onClick={() => setNotifOpen(true)} />

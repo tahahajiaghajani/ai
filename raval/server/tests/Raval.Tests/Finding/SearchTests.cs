@@ -1,0 +1,349 @@
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Data;
+using Raval.Core.Persian;
+using Raval.Modules.Search;
+using Raval.Tests.Documents;
+using Raval.Tests.Forms;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Finding;
+
+/// <summary>
+/// The header search (GET /api/search, docs/spec/WORK.md §E): records found by exact number across forms and by their
+/// words, each form's row-level security inside the query — row filters, «own records only», unique permissions, forms
+/// the person may not browse — sensitive values and fields hidden from someone never searchable, titles masked; cases by
+/// number among those the person may see; documents through their read scope; forms and workspaces they may browse.
+/// </summary>
+public class SearchTests(TestApp app) : IClassFixture<TestApp>
+{
+    private sealed record Setup(
+        HttpClient Admin, HttpClient Clerk, HttpClient Branch, HttpClient Outsider, Guid AdminId, Guid ClerkId, Guid BranchId, Guid OutsiderId,
+        Guid Workspace, Guid Loans, Guid Claims, Guid Vault, Guid Requests,
+        string L1, string L1Number, string L2, string C1, string C1Number, string V1, string V1Number);
+
+    // xUnit makes a new instance per test: the setup is shared per fixture (tests of a class run one at a time)
+    private static readonly Dictionary<TestApp, Setup> Setups = [];
+
+    private async Task<Setup> Init()
+    {
+        if (Setups.TryGetValue(app, out var existing)) return existing;
+        var adminId = await app.CreateUser("sr_admin", admin: true, displayName: "مدیر سامانه");
+        var clerkId = await app.CreateUser("sr_clerk", displayName: "کارشناس اعتبارات");
+        var branchId = await app.CreateUser("sr_branch", displayName: "کارشناس شعبهٔ ب");
+        var outsiderId = await app.CreateUser("sr_out", displayName: "همکار بیرونی");
+        var admin = await app.Login("sr_admin");
+        var ws = await FormsKit.Workspace(admin, "srch");
+        // three forms that number their records alike: one number names a record in each
+        var loans = await FormsKit.Form(admin, ws, "srch_loans", $$$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"nationalCode","key":"nationalCode","label":"کد ملی","sensitive":true,"mask":"last4"},
+              {"type":"textarea","key":"note","label":"یادداشت داخلی","access":{"hiddenFor":[{"type":"user","id":"{{{branchId}}}","name":"branch"}]}}
+            ],"settings":{"numbering":{"prefix":"SX-","digits":4},"titleTemplate":"{{customer}} {{nationalCode}}"}}
+            """);
+        var claims = await FormsKit.Form(admin, ws, "srch_claims", """
+            {"components":[{"type":"text","key":"customer","label":"مشتری","required":true}],
+             "settings":{"numbering":{"prefix":"SX-","digits":4},"titleTemplate":"{{customer}}"}}
+            """);
+        var vault = await FormsKit.Form(admin, ws, "srch_vault", """
+            {"components":[{"type":"text","key":"customer","label":"مشتری","required":true}],
+             "settings":{"numbering":{"prefix":"SX-","digits":4},"titleTemplate":"{{customer}}"}}
+            """);
+        // a list whose readers read their own records only
+        var requests = await FormsKit.Form(admin, ws, "srch_requests", """
+            {"components":[{"type":"text","key":"subject","label":"موضوع","required":true}],
+             "settings":{"numbering":{"prefix":"RQ-","digits":4},"titleTemplate":"{{subject}}","itemLevel":{"read":"own","edit":"own"}}}
+            """);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, loans), clerkId, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, claims), clerkId, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, loans), branchId, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"B"}""");
+        var requestsSid = await FormsKit.SecurableOf(admin, requests);
+        await FormsKit.Grant(admin, requestsSid, clerkId, BuiltinLevels.ContributeLevel.Id);
+        await FormsKit.Grant(admin, requestsSid, branchId, BuiltinLevels.ContributeLevel.Id);
+
+        var l1 = await FormsKit.Create(admin, loans, new { customer = "پارسا صنعت الف", branch = "A", nationalCode = "0499370899", note = "یادداشت‌رازآلود" });
+        var l2 = await FormsKit.Create(admin, loans, new { customer = "پارسا صنعت ب", branch = "B", nationalCode = "0012345679" });
+        var c1 = await FormsKit.Create(admin, claims, new { customer = "پارسا بیمه" });
+        var v1 = await FormsKit.Create(admin, vault, new { customer = "پارسا محرمانه" });
+        var s = new Setup(admin, await app.Login("sr_clerk"), await app.Login("sr_branch"), await app.Login("sr_out"), adminId, clerkId, branchId, outsiderId,
+            ws, loans, claims, vault, requests,
+            Id(l1), Num(l1), Id(l2), Id(c1), Num(c1), Id(v1), Num(v1));
+        Setups[app] = s;
+        return s;
+    }
+
+    private static string Id(JsonNode r) => r["id"]!.GetValue<string>();
+    private static string Num(JsonNode r) => r["number"]!.GetValue<string>();
+
+    private static Task<JsonNode> Search(HttpClient c, string q, int? limit = null) =>
+        c.GetJson($"/api/search?q={Uri.EscapeDataString(q)}" + (limit is { } l ? $"&limit={l}" : ""));
+
+    private static JsonNode Group(JsonNode result, string kind) => result["groups"]!.AsArray().Single(g => g!["kind"]!.GetValue<string>() == kind)!;
+
+    private static List<string> Ids(JsonNode result, string kind) =>
+        Group(result, kind)["items"]!.AsArray().Select(i => i!["id"]!.GetValue<string>()).ToList();
+
+    // ------------------------------------------------------------------ records
+
+    [DbFact]
+    public async Task ANumberFindsItsRecordInEveryFormThePersonReads()
+    {
+        var s = await Init();
+        // the three forms number alike: the same number names a record in each
+        Assert.Equal(s.L1Number, s.C1Number);
+        Assert.Equal(s.L1Number, s.V1Number);
+        // typed as people type it: Persian digits, lower case
+        var typed = PersianText.ToPersianDigits(s.L1Number.ToLowerInvariant());
+        var clerk = await Search(s.Clerk, typed);
+        Assert.Equal(new[] { s.L1, s.C1 }.Order(), Ids(clerk, "records").Order());
+        Assert.All(Group(clerk, "records")["items"]!.AsArray(), i =>
+        {
+            Assert.True(i!["exact"]!.GetValue<bool>());
+            Assert.Equal(s.L1Number, i["number"]!.GetValue<string>());
+            Assert.Equal($"/forms/{i["formId"]!.GetValue<string>()}/records/{i["id"]!.GetValue<string>()}", i["link"]!.GetValue<string>());
+        });
+        Assert.Equal(new[] { "فرم srch_claims", "فرم srch_loans" },
+            Group(clerk, "records")["items"]!.AsArray().Select(i => i!["formTitle"]!.GetValue<string>()).Order());
+        // a group with an exact number comes first
+        Assert.Equal("records", clerk["groups"]![0]!["kind"]!.GetValue<string>());
+        // the vault's record only for who reads the vault
+        Assert.Equal(new[] { s.L1, s.C1, s.V1 }.Order(), Ids(await Search(s.Admin, s.L1Number), "records").Order());
+        // a person who reads none of them finds none
+        Assert.Empty(Ids(await Search(s.Outsider, s.L1Number), "records"));
+    }
+
+    [DbFact]
+    public async Task ANumberCopiedWithItsBidiMarksFindsItsRecordAndCase()
+    {
+        var s = await Init();
+        var (p, v) = await Process(s, "srch_marks");
+        var own = await Case(p, v, "PRC-1405-000041", "پروندهٔ نشانه‌دار", s.ClerkId);
+        foreach (var mark in SearchTextTests.BidiControls)
+        {
+            var name = $"U+{(int)mark[0]:X4}";
+            var record = Group(await Search(s.Clerk, mark + s.L1Number + mark), "records")["items"]!.AsArray()
+                .SingleOrDefault(i => i!["id"]!.GetValue<string>() == s.L1);
+            Assert.True(record?["exact"]?.GetValue<bool>() == true, name);
+            Assert.True(Ids(await Search(s.Clerk, mark + "PRC-1405-000041" + mark), "cases") is [var found] && found == own.ToString(), name);
+        }
+    }
+
+    [DbFact]
+    public async Task WordsFindOnlyTheRecordsTheRowFiltersAdmit()
+    {
+        var s = await Init();
+        Assert.Equal(new[] { s.L1, s.L2, s.C1 }.Order(), Ids(await Search(s.Clerk, "پارسا"), "records").Order());
+        // the branch reader's row filter admits branch B only
+        var branch = await Search(s.Branch, "پارسا");
+        Assert.Equal([s.L2], Ids(branch, "records"));
+        Assert.False(Group(branch, "records")["more"]!.GetValue<bool>());
+        // nor does the number of a record outside the filter find it
+        Assert.Empty(Ids(await Search(s.Branch, s.L1Number), "records"));
+        Assert.Equal(new[] { s.L1, s.L2, s.C1, s.V1 }.Order(), Ids(await Search(s.Admin, "پارسا"), "records").Order());
+        Assert.Empty(Ids(await Search(s.Outsider, "پارسا"), "records"));
+        // prefix of the last word, Arabic letters as Persian
+        Assert.Equal(new[] { s.L1, s.L2 }.Order(), Ids(await Search(s.Clerk, "پارسا صنع"), "records").Order());
+    }
+
+    [DbFact]
+    public async Task CappedWithMoreAndRankedByExactNumber()
+    {
+        var s = await Init();
+        var capped = await Search(s.Admin, "پارسا", limit: 2);
+        Assert.Equal(2, Ids(capped, "records").Count);
+        Assert.True(Group(capped, "records")["more"]!.GetValue<bool>());
+        // a record whose words hold another's number comes after the record with that number (plain numbers: the words of
+        // «SX-1405-0001» are not «1405» and «0001» but «-1405» and «-0001», as PostgreSQL reads them)
+        var seq = await FormsKit.Form(s.Admin, s.Workspace, "srch_seq", """
+            {"components":[{"type":"text","key":"customer","label":"مشتری","required":true}],
+             "settings":{"numbering":{"prefix":"","yearly":false,"digits":6},"titleTemplate":"{{customer}}"}}
+            """);
+        var numbered = await FormsKit.Create(s.Admin, seq, new { customer = "شرکت شماره‌دار" });
+        var mention = Id(await FormsKit.Create(s.Admin, s.Claims, new { customer = "پیرو " + Num(numbered) }));
+        var hits = Group(await Search(s.Admin, Num(numbered)), "records")["items"]!.AsArray();
+        Assert.Equal([Id(numbered), mention], hits.Select(h => h!["id"]!.GetValue<string>()));
+        Assert.Equal([true, false], hits.Select(h => h!["exact"]!.GetValue<bool>()));
+        // too short: nothing is searched
+        var shortOne = await Search(s.Admin, "پ");
+        Assert.All(shortOne["groups"]!.AsArray(), g => Assert.Empty(g!["items"]!.AsArray()));
+    }
+
+    [DbFact]
+    public async Task SensitiveAndHiddenValuesAreNotSearchableAndTitlesAreMasked()
+    {
+        var s = await Init();
+        // the national code is sensitive: no one finds a record by it, those who may read it neither
+        foreach (var c in new[] { s.Admin, s.Clerk, s.Branch })
+            Assert.Empty(Ids(await Search(c, "0499370899"), "records"));
+        // a field hidden from someone is not searchable by anyone
+        foreach (var c in new[] { s.Admin, s.Clerk })
+            Assert.Empty(Ids(await Search(c, "یادداشت‌رازآلود"), "records"));
+        // the title holds the masked value, never the value
+        var l1 = Group(await Search(s.Clerk, s.L1Number), "records")["items"]!.AsArray().Single(i => i!["id"]!.GetValue<string>() == s.L1)!;
+        Assert.Equal("پارسا صنعت الف ••••0899", l1["title"]!.GetValue<string>());
+        Assert.DoesNotContain("0499370899", (await Search(s.Admin, "پارسا")).ToJsonString());
+    }
+
+    [DbFact]
+    public async Task OwnRecordsOnlyListsGiveEachTheirOwn()
+    {
+        var s = await Init();
+        var mine = Id(await FormsKit.Create(s.Clerk, s.Requests, new { subject = "درخواست‌آزمونی کارشناس" }));
+        var theirs = Id(await FormsKit.Create(s.Branch, s.Requests, new { subject = "درخواست‌آزمونی شعبه" }));
+        Assert.Equal([mine], Ids(await Search(s.Clerk, "درخواست‌آزمونی"), "records"));
+        Assert.Equal([theirs], Ids(await Search(s.Branch, "درخواست‌آزمونی"), "records"));
+        Assert.Equal(new[] { mine, theirs }.Order(), Ids(await Search(s.Admin, "درخواست‌آزمونی"), "records").Order());
+    }
+
+    [DbFact]
+    public async Task UniquePermissionsDecideARecordWhereverItIsFound()
+    {
+        var s = await Init();
+        var created = await FormsKit.Create(s.Admin, s.Loans, new { customer = "شرکت یکتاآزما", branch = "B" });
+        var (rid, number) = (Id(created), Num(created));
+        Assert.Equal([rid], Ids(await Search(s.Clerk, "یکتاآزما"), "records"));
+        Assert.Equal([rid], Ids(await Search(s.Branch, "یکتاآزما"), "records"));
+        // its own securable, still inheriting the form's permissions: nothing changes
+        var sid = Guid.Parse((await s.Admin.PostJson($"/api/forms/{s.Loans}/records/{rid}/securable", new { }))["securableId"]!.GetValue<string>());
+        Assert.Equal([rid], Ids(await Search(s.Clerk, "یکتاآزما"), "records"));
+        // unique permissions that hold no one: neither its words nor its number find it (a system administrator holds all)
+        await s.Admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = false });
+        Assert.Empty(Ids(await Search(s.Clerk, "یکتاآزما"), "records"));
+        Assert.DoesNotContain(rid, Ids(await Search(s.Clerk, number), "records"));
+        Assert.Empty(Ids(await Search(s.Branch, "یکتاآزما"), "records"));
+        Assert.Equal([rid], Ids(await Search(s.Admin, "یکتاآزما"), "records"));
+        // shared with the clerk: found again, by words and by number; with the branch reader for branch A records only: not;
+        // with someone who may not browse the form: not, as the record's page is not theirs either
+        await FormsKit.Grant(s.Admin, sid, s.ClerkId, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Grant(s.Admin, sid, s.BranchId, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"A"}""");
+        await FormsKit.Grant(s.Admin, sid, s.OutsiderId, BuiltinLevels.ReadLevel.Id);
+        Assert.Equal([rid], Ids(await Search(s.Clerk, "یکتاآزما"), "records"));
+        Assert.Contains(rid, Ids(await Search(s.Clerk, number), "records"));
+        Assert.Empty(Ids(await Search(s.Branch, "یکتاآزما"), "records"));
+        Assert.Empty(Ids(await Search(s.Outsider, "یکتاآزما"), "records"));
+        // a deny ends it at once
+        await DocsApi.Grant(s.Admin, sid, s.ClerkId, BuiltinLevels.ReadLevel.Id, effect: "deny");
+        Assert.Empty(Ids(await Search(s.Clerk, "یکتاآزما"), "records"));
+        Assert.DoesNotContain(rid, Ids(await Search(s.Clerk, number), "records"));
+    }
+
+    // ------------------------------------------------------------------ cases, documents, forms, workspaces
+
+    private async Task<(Guid Process, Guid Version)> Process(Setup s, string key)
+    {
+        var db = app.Database.Db;
+        var securables = app.Services.GetRequiredService<Securables>();
+        var wsSid = Guid.Parse((await s.Admin.GetJson($"/api/workspaces/{s.Workspace}"))["securableId"]!.GetValue<string>());
+        var id = Guid.CreateVersion7();
+        var version = Guid.CreateVersion7();
+        await db.Tx(async (c, tx) =>
+        {
+            var sid = await securables.Create(tx, "process", wsSid, key, s.AdminId, s.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into bpm.processes (id, workspace_id, securable_id, key, name, status, current_version) values (@id, @ws, @sid, @key, @name, 'published', 1)
+                """, new { id, ws = s.Workspace, sid, key, name = "فرایند " + key }));
+            await c.ExecuteAsync(tx.Cmd("insert into bpm.process_versions (id, process_id, version, bpmn_xml, model) values (@version, @id, 1, '<definitions/>', @model)",
+                new { version, id, model = new Jsonb(JsonNode.Parse("""{"nodes":[],"flows":[]}""")) }));
+        });
+        app.Services.GetRequiredService<AccessService>().InvalidateSecurables();
+        return (id, version);
+    }
+
+    private async Task<Guid> Case(Guid process, Guid version, string number, string title, Guid? participant)
+    {
+        var id = Guid.CreateVersion7();
+        await app.Database.Db.Exec("""
+            insert into bpm.instances (id, process_id, version_id, number, title, status, started_at) values (@id, @process, @version, @number, @title, 'active', now());
+            insert into bpm.participants (instance_id, user_id, role) select @id, @participant, 'initiator' where @participant::uuid is not null;
+            """, new { id, process, version, number, title, participant });
+        return id;
+    }
+
+    [DbFact]
+    public async Task CasesByNumberAmongThoseThePersonMaySee()
+    {
+        var s = await Init();
+        var (p, v) = await Process(s, "srch_proc");
+        var own = await Case(p, v, "PRC-1405-000031", "پروندهٔ وام آزمون", s.ClerkId);
+        var other = await Case(p, v, "PRC-1405-000032", "پروندهٔ وام آزمون", null);
+        // exact number, Persian digits
+        var hit = Group(await Search(s.Clerk, "prc-۱۴۰۵-۰۰۰۰۳۱"), "cases")["items"]!.AsArray().Single()!;
+        Assert.Equal(own.ToString(), hit["id"]!.GetValue<string>());
+        Assert.True(hit["exact"]!.GetValue<bool>());
+        Assert.Equal($"/instances/{own}", hit["link"]!.GetValue<string>());
+        Assert.Equal("فرایند srch_proc", hit["processName"]!.GetValue<string>());
+        // a case they are no participant of is not found, by number nor by title
+        Assert.Empty(Ids(await Search(s.Clerk, "PRC-1405-000032"), "cases"));
+        Assert.Equal([own.ToString()], Ids(await Search(s.Clerk, "وام آزمون"), "cases"));
+        // monitoring rights see every case of the process
+        Assert.Equal(new[] { own.ToString(), other.ToString() }.Order(), Ids(await Search(s.Admin, "وام آزمون"), "cases").Order());
+        Assert.Empty(Ids(await Search(s.Outsider, "PRC-1405-000031"), "cases"));
+    }
+
+    [DbFact]
+    public async Task DocumentsThroughTheirReadScope()
+    {
+        var s = await Init();
+        var open = await DocsApi.Library(s.Admin, s.Workspace, "srch_open");
+        var closed = await DocsApi.Library(s.Admin, s.Workspace, "srch_closed");
+        var lsid = (await s.Admin.GetJson($"/api/libraries/{open}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(s.Admin, lsid, s.ClerkId, BuiltinLevels.ReadLevel.Id);
+        var readable = await DocsApi.UploadId(s.Admin, open, "گزارش-کهربا.txt", "متن نخست");
+        var secret = await DocsApi.UploadId(s.Admin, closed, "کهربا-محرمانه.txt", "متن دوم");
+        var clerk = Group(await Search(s.Clerk, "کهربا"), "documents")["items"]!.AsArray();
+        var doc = Assert.Single(clerk)!;
+        Assert.Equal(readable.ToString(), doc["id"]!.GetValue<string>());
+        Assert.Equal($"/documents/{readable}", doc["link"]!.GetValue<string>());
+        Assert.Equal(new[] { readable.ToString(), secret.ToString() }.Order(), Ids(await Search(s.Admin, "کهربا"), "documents").Order());
+        Assert.Empty(Ids(await Search(s.Outsider, "کهربا"), "documents"));
+        // the content of the version the person reads
+        await DocsApi.WaitJobs(app);
+        var byContent = Ids(await Search(s.Clerk, "نخست"), "documents");
+        Assert.Equal([readable.ToString()], byContent);
+        Assert.Empty(Ids(await Search(s.Clerk, "دوم"), "documents"));
+    }
+
+    [DbFact]
+    public async Task FormsAndWorkspacesThePersonMayBrowse()
+    {
+        var s = await Init();
+        var forms = Group(await Search(s.Clerk, "srch"), "forms")["items"]!.AsArray();
+        Assert.Equal(new[] { "srch_claims", "srch_loans", "srch_requests" }, forms.Select(f => f!["key"]!.GetValue<string>()).Order());
+        Assert.Equal($"/forms/{s.Loans}/records", forms.Single(f => f!["key"]!.GetValue<string>() == "srch_loans")!["link"]!.GetValue<string>());
+        // the clerk may browse none of the workspace itself
+        Assert.Empty(Ids(await Search(s.Clerk, "srch"), "workspaces"));
+        var ws = Group(await Search(s.Admin, "فضای srch"), "workspaces")["items"]!.AsArray().Single()!;
+        Assert.Equal($"/workspaces/{s.Workspace}", ws["link"]!.GetValue<string>());
+        Assert.Contains(s.Vault.ToString(), Ids(await Search(s.Admin, "srch_vault"), "forms"));
+        Assert.Empty(Ids(await Search(s.Outsider, "srch"), "forms"));
+    }
+
+    [DbFact]
+    public async Task SignedInOnly()
+    {
+        var anonymous = app.Client();
+        Assert.Equal(401, await anonymous.GetAsync("/api/search?q=test").Status());
+    }
+}
+
+/// <summary>The text the header search searches (<see cref="SearchService.Clean"/>).</summary>
+public class SearchTextTests
+{
+    /// <summary>Every Bidi_Control character of Unicode — ALM, LRM, RLM, LRE…RLO, LRI…PDI: a number copied from a
+    /// right-to-left page, or from a message that isolates it, carries some of them.</summary>
+    public static readonly string[] BidiControls =
+        ["؜", "‎", "‏", "‪", "‫", "‬", "‭", "‮", "⁦", "⁧", "⁨", "⁩"];
+
+    [Fact]
+    public void EveryBidiControlIsDroppedAndNothingElse()
+    {
+        foreach (var mark in BidiControls)
+            Assert.True(SearchService.Clean($" {mark}SX-0001{mark} ") == "SX-0001", $"U+{(int)mark[0]:X4}");
+        // a Persian word's half-space is no bidi control: it stays (the search reads it as a space)
+        Assert.Equal("می‌خواهم", SearchService.Clean("می‌خواهم"));
+    }
+}

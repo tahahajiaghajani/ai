@@ -1,5 +1,5 @@
 import { Card, Col, Empty, List, Row, Typography } from "antd";
-import { HomeOutlined } from "@ant-design/icons";
+import { CheckSquareOutlined, HomeOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import type { RavalModule, Workspace } from "@/app/modules";
@@ -7,6 +7,8 @@ import { allHomeWidgets } from "@/app/modules";
 import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
+import { MyWorkPage } from "./MyWorkPage";
+import { MyWorkWidget } from "./MyWorkWidget";
 
 function Home() {
   const { me } = useAuth();
@@ -45,6 +47,10 @@ function Home() {
 
 export default {
   id: "home",
-  nav: [{ key: "home", label: "خانه", path: "/", group: "work", icon: <HomeOutlined />, order: 0 }],
-  routes: [{ index: true, element: <Home /> }],
+  nav: [
+    { key: "home", label: "خانه", path: "/", group: "work", icon: <HomeOutlined />, order: 0 },
+    { key: "my-work", label: "کارهای من", path: "/my-work", group: "work", icon: <CheckSquareOutlined />, order: 15 },
+  ],
+  routes: [{ index: true, element: <Home /> }, { path: "my-work", element: <MyWorkPage /> }],
+  homeWidgets: [{ key: "my-work", order: 15, span: 12, render: () => <MyWorkWidget /> }],
 } satisfies RavalModule;
