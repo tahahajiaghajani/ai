@@ -101,7 +101,8 @@ public sealed class PathsOptions
 
 public sealed class ResourceOptions
 {
-    /// <summary>auto | laptop | small | medium | large | xlarge</summary>
+    /// <summary>auto (from the hardware; a laptop gets the laptop tier) | server (from memory and processors only) |
+    /// laptop | small | medium | large | xlarge. Changed by `raval setup --profile` or on the Operations page.</summary>
     public string Profile { get; set; } = "auto";
     /// <summary>Memory load (percent of physical RAM in use) at which background work is throttled.</summary>
     public int MemoryHighPercent { get; set; } = 85;

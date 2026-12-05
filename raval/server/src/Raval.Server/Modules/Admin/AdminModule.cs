@@ -19,7 +19,7 @@ public sealed record HolidayImportInput(string? Text, bool Replace);
 
 /// <summary>
 /// Operations and system administration: health checks, health alerts, metrics for monitoring tools, backups and the
-/// master key's escrow, data retention, audit-chain verification and export, the queue's dead-letter view, the holiday
+/// master key's escrow, the hardware tier, data retention, audit-chain verification and export, the queue's dead-letter view, the holiday
 /// calendar and the administration overview. Settings sections themselves are served by the core (/api/admin/settings/{key}), as are the
 /// queue's lanes and jobs (/api/admin/queue/…).
 /// </summary>
@@ -39,6 +39,7 @@ public sealed class AdminModule : IModule
         services.AddScoped<RetentionService>();
         services.AddSingleton<DeadLetterService>();
         services.AddSingleton<KeyEscrowService>();
+        services.AddSingleton<HardwareTierService>();
 
         services.AddJobHandler<BackupJob>();
         services.AddDailyJob(BackupJob.KindName, Lanes.System, async sp =>
@@ -61,6 +62,7 @@ public sealed class AdminModule : IModule
         MetricsService.Map(api);
         DeadLetterService.Map(api);
         KeyEscrowService.Map(api);
+        HardwareTierService.Map(api);
 
         var g = api.Group("/admin", "admin");
         g.MapGet("/health", async (UserContext who, AccessService access, HealthService health, CancellationToken ct) =>

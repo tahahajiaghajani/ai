@@ -21,7 +21,7 @@ public static partial class Cli
     public static async Task<int> Run(string verb, string[] args)
     {
         if (Commands.TryGetValue(verb, out var handler)) return await handler(args);
-        Console.Error.WriteLine($"unknown command '{verb}'. Commands: serve, migrate, hw, version, dev-init, reset-admin, {string.Join(", ", Commands.Keys)}");
+        Console.Error.WriteLine($"unknown command '{verb}'. Commands: serve, migrate, version, dev-init, reset-admin, {string.Join(", ", Commands.Keys)}");
         return 2;
     }
 

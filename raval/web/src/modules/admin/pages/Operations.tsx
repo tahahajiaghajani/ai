@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Alert, Button, Card, Checkbox, Col, Form, Input, InputNumber, Popconfirm, Row, Select, Space, Table, Tabs, Tag, Typography, Upload } from "antd";
+import { Alert, Button, Card, Checkbox, Col, Descriptions, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Table, Tabs, Tag, Tooltip, Typography, Upload, message } from "antd";
 import { ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
@@ -7,7 +7,8 @@ import { api } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
-import { ErrorAlert, HEALTH, JsonView, Ltr, SettingsForm, TimeInput, When, bytes, run, timeRule, useRefresh } from "../shared";
+import { TIER_LABELS } from "@/modules/ai/labels";
+import { ErrorAlert, HARDWARE_TIERS, HEALTH, JsonView, Ltr, SettingsForm, TimeInput, When, bytes, run, timeRule, useRefresh } from "../shared";
 
 export default function OperationsPage() {
   const { can, canAny } = useAuth();
@@ -19,6 +20,8 @@ export default function OperationsPage() {
     ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
     // the master key's escrow (server: KeyEscrowService): its status for manage_system and health, taking and testing for system administrators
     ...(canAny(["manage_system", "health"]) ? [{ key: "key", label: "کلید اصلی", children: <MasterKey /> }] : []),
+    // the hardware tier (server: HardwareTierService): shown for manage_system and health, changed by manage_system
+    ...(canAny(["manage_system", "health"]) ? [{ key: "hardware", label: "سخت‌افزار", children: <Hardware /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
     // the settings sections «storage», «general», «documents», «reports» and «database» (server: Perm.ManageSystem)
     ...(can("manage_system") ? [
@@ -358,6 +361,149 @@ function VerifyEscrow({ onDone }: { onDone: () => unknown }) {
         <Alert type="warning" showIcon style={{ marginTop: 12 }}
           title={<>فایل باز شد اما کلید دیگری (شناسهٔ <Ltr>{result.keyId}</Ltr>) را نگه می‌دارد؛ پشتیبان‌هایی را باز می‌کند که با آن کلید گرفته شده‌اند.</>} />
       ))}
+    </Card>
+  );
+}
+
+const CPU_CLASSES: Record<string, string> = { mobile: "لپ‌تاپی", desktop: "رومیزی", server: "سرور", unknown: "نامعلوم" };
+const GPU_CLASSES: Record<string, string> = {
+  mobile: "لپ‌تاپی", discrete: "مجزا", integrated: "مجتمع", server: "نمایشگر مدیریتی سرور", virtual: "مجازی", unknown: "نامعلوم", none: "ندارد",
+};
+/** resources.profile's choices: auto and server decide from the hardware, the rest name a tier. */
+const TIER_CHOICES: { value: string; label: string; hint: string }[] = [
+  { value: "auto", label: "خودکار", hint: "از روی سخت‌افزار؛ لپ‌تاپ ردهٔ لپ‌تاپ می‌گیرد." },
+  { value: "server", label: "سرور", hint: "از روی حافظه و پردازنده‌ها، حتی اگر دستگاه لپ‌تاپ به نظر برسد." },
+  ...Object.entries(HARDWARE_TIERS).map(([value, label]) => ({ value, label, hint: "" })),
+];
+const choiceLabel = (v?: string | null) => TIER_CHOICES.find((c) => c.value === v)?.label ?? v ?? "—";
+
+/** The hardware tier of this server (server: HardwareTierService): what was detected, why the tier, what each tier sizes,
+ * and — for system administrators — the change of raval.json's resources.profile. */
+function Hardware() {
+  const q = useQuery({ queryKey: ["admin-hardware"], queryFn: () => api.get<any>("/admin/hardware") });
+  const refresh = useRefresh();
+  const d = q.data;
+  const hw = d?.hardware;
+  const gpus: any[] = hw?.gpus ?? [];
+  return (
+    <Row gutter={16}>
+      <Col xs={24} xl={14}>
+        <ErrorAlert error={q.error} />
+        {d && (
+          <Card size="small" title={<>ردهٔ سخت‌افزار سرور <Ltr>{d.machine}</Ltr></>} style={{ marginBottom: 12 }}>
+            {d.pending && (
+              <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+                title={`در raval.json «${choiceLabel(d.saved)}» ثبت شده و از راه‌اندازی دوبارهٔ سرویس روال به کار می‌رود.`} />
+            )}
+            {d.environment && (
+              <Alert type="info" showIcon style={{ marginBottom: 12 }}
+                title={<>رده را متغیر محیطی <Ltr>RAVAL_RESOURCES__PROFILE</Ltr> (<Ltr>{d.environment}</Ltr>) تعیین می‌کند.</>} />
+            )}
+            <Descriptions size="small" column={1} items={[
+              { key: "tier", label: "رده در حال اجرا", children: <><Tag color="blue">{HARDWARE_TIERS[d.tier] ?? d.tier}</Tag> {d.source}</> },
+              {
+                key: "kind", label: "نوع دستگاه",
+                children: <>{hw.kind.laptop ? <Tag color="orange">لپ‌تاپ</Tag> : <Tag>سرور یا رایانهٔ رومیزی</Tag>} {hw.kind.persian}</>,
+              },
+              { key: "auto", label: "پیشنهاد خودکار", children: `${HARDWARE_TIERS[d.auto] ?? d.auto} (با گزینهٔ «سرور»: ${HARDWARE_TIERS[d.server] ?? d.server})` },
+              {
+                key: "cpu", label: "پردازنده",
+                children: <><Ltr>{hw.cpuName ?? "—"}</Ltr> ({CPU_CLASSES[hw.cpuClass] ?? hw.cpuClass}) · {faNum(hw.logicalCores)} منطقی / {faNum(hw.physicalCores)} فیزیکی</>,
+              },
+              { key: "ram", label: "حافظه", children: `${faNum(Math.round(hw.totalRamMb / 1024))} گیگابایت` },
+              {
+                key: "gpu", label: "گرافیک",
+                children: gpus.length === 0 ? "ندارد" : gpus.map((g, i) => (
+                  <div key={i}><Ltr>{g.name}</Ltr> ({GPU_CLASSES[g.class] ?? g.class}{g.totalMb > 0 ? `، ${faNum(g.totalMb)} مگابایت` : ""})</div>
+                )),
+              },
+              {
+                key: "body", label: "بدنه و باتری",
+                children: `${d.chassis} · باتری: ${hw.battery ? "دارد" : "ندارد"}${hw.virtual ? " · ماشین مجازی" : ""}`,
+              },
+            ]} />
+          </Card>
+        )}
+        <Card size="small" title="آنچه هر رده تعیین می‌کند">
+          <Table size="small" rowKey="tier" loading={q.isLoading} dataSource={d?.tiers ?? []} pagination={false} scroll={{ x: true }} columns={[
+            {
+              title: "رده",
+              render: (_, t: any) => <>{HARDWARE_TIERS[t.tier] ?? t.tier} {t.tier === d?.tier && <Tag color="blue">در حال اجرا</Tag>}{t.tier === d?.auto && <Tag>پیشنهاد خودکار</Tag>}</>,
+            },
+            { title: "اتصال پایگاه داده", render: (_, t: any) => faNum(t.dbPoolSize) },
+            { title: "کارگر صف", render: (_, t: any) => faNum(t.workers) },
+            { title: "اسلات هوش مصنوعی", render: (_, t: any) => faNum(t.aiSlots) },
+            { title: "متن هر اسلات", render: (_, t: any) => faNum(t.aiContext) },
+            { title: "رشته", render: (_, t: any) => faNum(t.aiThreads) },
+            { title: "مدل", render: (_, t: any) => TIER_LABELS[t.modelTier] ?? t.modelTier },
+            {
+              title: "PostgreSQL",
+              render: (_, t: any) => (t.fits ? <Tag color="green">آماده</Tag> : (
+                <Tooltip title={`حداکثر اتصال PostgreSQL ${faNum(d?.maxConnections ?? 0)} است؛ این رده با «raval setup --profile ${t.tier}» روی سرور انتخاب می‌شود.`}>
+                  <Tag color="orange">با raval setup</Tag>
+                </Tooltip>
+              )),
+            },
+          ]} />
+        </Card>
+      </Col>
+      <Col xs={24} xl={10}>
+        {d?.mayChange ? (
+          <ChangeTier d={d} onDone={() => refresh("admin-hardware", "admin-resources")} />
+        ) : d && (
+          <Alert type="info" showIcon style={{ marginBottom: 12 }} title="تغییر رده فقط برای مدیر سامانه است." />
+        )}
+        <Card size="small" title="خط فرمان سرور">
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, marginBottom: 0 }}>
+            {"raval hw\nraval hw --json\nraval setup --profile server"}
+          </pre>
+        </Card>
+      </Col>
+    </Row>
+  );
+}
+
+/** A new resources.profile for raval.json; with the service it restarts at once, otherwise at the next start. */
+function ChangeTier({ d, onDone }: { d: any; onDone: () => unknown }) {
+  const [profile, setProfile] = useState<string>(d.saved ?? d.configured);
+  const [restart, setRestart] = useState<boolean>(!!d.canRestart);
+  const [busy, setBusy] = useState(false);
+  const fits = (tier: string) => (d.tiers as any[]).find((t) => t.tier === tier)?.fits ?? true;
+  const save = async () => {
+    setBusy(true);
+    const r = await run(() => api.put<any>("/admin/hardware/profile", { profile, restart: d.canRestart && restart }));
+    setBusy(false);
+    if (!r) return;
+    message.success(r.restarting ? "ثبت شد؛ سرویس روال تا چند ثانیهٔ دیگر دوباره راه‌اندازی می‌شود."
+      : r.pending ? "ثبت شد؛ از راه‌اندازی دوبارهٔ روال به کار می‌رود." : "ثبت شد.");
+    await onDone();
+  };
+  return (
+    <Card size="small" title="تغییر رده" style={{ marginBottom: 12 }}>
+      <Radio.Group value={profile} onChange={(e) => setProfile(e.target.value)} disabled={!!d.environment} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {TIER_CHOICES.map((c) => (
+          <Radio key={c.value} value={c.value} disabled={c.value === "auto" ? !fits(d.auto) : c.value === "server" ? !fits(d.server) : !fits(c.value)}>
+            {c.label}
+            {c.value === "auto" && <span className="muted"> ({HARDWARE_TIERS[d.auto] ?? d.auto})</span>}
+            {c.value === "server" && <span className="muted"> ({HARDWARE_TIERS[d.server] ?? d.server})</span>}
+            {c.hint && <div className="muted" style={{ fontSize: 12 }}>{c.hint}</div>}
+          </Radio>
+        ))}
+      </Radio.Group>
+      {d.canRestart ? (
+        <Checkbox checked={restart} onChange={(e) => setRestart(e.target.checked)} style={{ marginTop: 12 }}>
+          پس از ثبت، سرویس روال دوباره راه‌اندازی شود (چند ثانیه در دسترس نیست)
+        </Checkbox>
+      ) : (
+        <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
+          روال این‌جا به‌صورت سرویس ویندوز اجرا نمی‌شود: رده از راه‌اندازی دوبارهٔ آن به کار می‌رود.
+        </Typography.Paragraph>
+      )}
+      <div style={{ marginTop: 12 }}>
+        {/* the choice already in raval.json can still be applied by a restart while it waits for one */}
+        <Button type="primary" onClick={save} loading={busy}
+          disabled={!!d.environment || (profile === (d.saved ?? d.configured) && !(d.pending && d.canRestart && restart))}>ثبت</Button>
+      </div>
     </Card>
   );
 }

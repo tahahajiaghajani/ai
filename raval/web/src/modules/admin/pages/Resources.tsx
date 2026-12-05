@@ -127,7 +127,8 @@ export default function ResourcesPage() {
               { key: "cores", label: "هسته‌ها", children: `${faNum(d.hardware?.physicalCores)} فیزیکی / ${faNum(d.hardware?.logicalCores)} منطقی` },
               { key: "ram", label: "حافظه", children: `${faNum(Math.round((d.hardware?.totalRamMb ?? 0) / 1024))} گیگابایت` },
               { key: "avx", label: "AVX2 / AVX-512", children: `${d.hardware?.avx2 ? "دارد" : "ندارد"} / ${d.hardware?.avx512 ? "دارد" : "ندارد"}` },
-              { key: "gpu", label: "پردازندهٔ گرافیکی", children: (d.hardware?.gpus ?? []).map((g: any) => `${g.name} (${faNum(g.totalMb)} MB)`).join("، ") || "—" },
+              { key: "gpu", label: "پردازندهٔ گرافیکی", children: (d.hardware?.gpus ?? []).map((g: any) => (g.totalMb > 0 ? `${g.name} (${faNum(g.totalMb)} MB)` : g.name)).join("، ") || "—" },
+              { key: "kind", label: "نوع دستگاه", children: d.hardware?.kind ? `${d.hardware.kind.laptop ? "لپ‌تاپ" : "سرور یا رایانهٔ رومیزی"}: ${d.hardware.kind.persian}` : "—" },
               { key: "disk", label: "فضای آزاد داده‌ها", children: `${faNum(Math.round((d.hardware?.dataDiskFreeMb ?? 0) / 1024))} گیگابایت` },
             ]} />
           </Card>

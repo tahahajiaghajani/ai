@@ -125,6 +125,7 @@ internal static class HelpCommand
             "backup" => BackupCommand.Usage,
             "restore" => RestoreCommand.Usage,
             "key" => KeyCommand.Usage,
+            "hw" => HwCommand.Usage,
             "status" => StatusCommand.Usage,
             "uninstall" => UninstallCommand.Usage,
             "models" => ModelsCommand.Usage,
@@ -138,9 +139,10 @@ internal static class HelpCommand
                   raval restore <backup>           replace the database from a backup (--key-file on new hardware)
                   raval key status|export|verify   the master key's escrow, kept apart from the backups
                   raval models list|import         local AI models (GGUF)
+                  raval hw [--json]                the hardware, laptop or not, and the tier and sizing it gets
                   raval service start|stop|restart the services in the right order
                   raval uninstall [--purge]        remove the services (data kept unless --purge)
-                  raval migrate | hw | version | reset-admin <user> | dev-init
+                  raval migrate | version | reset-admin <user> | dev-init
                 Details: raval help <command>. Guide: docs/INSTALL_FA.md
                 """,
         };

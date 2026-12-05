@@ -288,9 +288,10 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Secret(ConfigMerge.Reveal(_cfg, _cfg.Db.AdminPassword));
         _hw = HardwareInfo.Detect(_dataDir);
         _profile = HardwareProfile.From(_hw, _cfg);
-        var gpus = _hw.Gpus.Count == 0 ? "no NVIDIA GPU found" : string.Join(", ", _hw.Gpus.Select(g => $"{g.Name} {g.TotalMb} MB"));
+        var gpus = _hw.Gpus.Count == 0 ? "no graphics adapter found" : string.Join(", ", _hw.Gpus.Select(g => $"{g.Name} ({g.Class}{(g.TotalMb > 0 ? $", {g.TotalMb} MB" : "")})"));
         log.Info($"hardware: {_hw.TotalRamMb} MB memory, {_hw.LogicalCores} logical / {_hw.PhysicalCores} physical cores, {gpus}; " +
-                 $"profile {_profile.Tier} (database pool {_profile.DbPoolSize}, AI slots {_profile.AiSlots}, model tier {_profile.ModelTier}); local AI {_cfg.Ai.Runtime}");
+                 $"laptop: {(_hw.Laptop ? "yes" : "no")} ({_hw.Kind.Reason}); " +
+                 $"profile {_profile.Tier} ({_profile.Source}; database pool {_profile.DbPoolSize}, AI slots {_profile.AiSlots}, model tier {_profile.ModelTier}); local AI {_cfg.Ai.Runtime}");
     }
 
     /// <summary>An existing installation's database cluster (raval.json's db.pgDataDir) is never replaced by an empty

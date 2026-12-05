@@ -329,3 +329,78 @@ describe("health alerts and monitoring", () => {
     await page.unmount();
   });
 });
+
+describe("hardware tier", () => {
+  afterEach(() => {
+    message.destroy();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+    auth.codes.clear();
+  });
+
+  const status = (over: Record<string, any> = {}) => ({
+    machine: "LAPTOP-7", tier: "laptop", configured: "auto", source: "خودکار: این دستگاه لپ‌تاپ است.", saved: "auto", pending: false,
+    environment: null, auto: "laptop", server: "medium", canRestart: true, mayChange: true, maxConnections: 60, chassis: "نوت‌بوک",
+    hardware: {
+      cpuName: "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", cpuClass: "mobile", logicalCores: 8, physicalCores: 4, totalRamMb: 32768,
+      gpus: [{ name: "Intel(R) Iris(R) Xe Graphics", vendor: "Intel", totalMb: 128, class: "mobile" }], battery: true, virtual: false,
+      kind: { laptop: true, reason: "portable chassis (notebook)", persian: "بدنهٔ دستگاه قابل حمل است (نوت‌بوک)." },
+    },
+    tiers: [
+      { tier: "laptop", dbPoolSize: 12, workers: 10, aiSlots: 1, aiContext: 4096, aiThreads: 2, modelTier: "lite", fits: true },
+      { tier: "small", dbPoolSize: 20, workers: 11, aiSlots: 2, aiContext: 8192, aiThreads: 3, modelTier: "standard", fits: true },
+      { tier: "medium", dbPoolSize: 30, workers: 18, aiSlots: 4, aiContext: 16384, aiThreads: 3, modelTier: "standard", fits: true },
+      { tier: "large", dbPoolSize: 50, workers: 24, aiSlots: 6, aiContext: 32768, aiThreads: 3, modelTier: "large", fits: false },
+      { tier: "xlarge", dbPoolSize: 80, workers: 32, aiSlots: 8, aiContext: 65536, aiThreads: 3, modelTier: "large", fits: false },
+    ],
+    ...over,
+  });
+
+  const radio = (root: ParentNode, label: string) => {
+    const found = [...root.querySelectorAll<HTMLLabelElement>("label.ant-radio-wrapper")].find((l) => l.textContent?.startsWith(label));
+    if (!found) throw new Error(`no choice ${label}`);
+    return found.querySelector("input")!;
+  };
+
+  it("shows why the machine got its tier and changes it with a restart of the service", async () => {
+    auth.codes.add("manage_system");
+    let state = status();
+    const calls = fakeApi({
+      "GET /admin/hardware": () => state,
+      "PUT /admin/hardware/profile": (body) => {
+        state = status({ saved: body.profile });
+        return { profile: body.profile, tier: "medium", pending: false, restarting: true };
+      },
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=hardware");
+    await waitFor(() => !!page.div.textContent?.includes("بدنهٔ دستگاه قابل حمل است"), "the decision");
+    const text = page.div.textContent ?? "";
+    expect(tabs(page.div)).toContain("سخت‌افزار");
+    expect(text).toContain("لپ‌تاپ یا آزمایشی");
+    expect(text).toContain("i7-1165G7");
+    expect(text).toContain("نوت‌بوک");
+    expect(text).toContain("سبک (لپ‌تاپ)");
+    // large and xlarge need PostgreSQL set up for them first: shown, not offered
+    expect(text).toContain("با raval setup");
+    expect(radio(page.div, "سرور بزرگ").disabled).toBe(true);
+    expect(radio(page.div, "خودکار").checked).toBe(true);
+    expect(button(page.div, "ثبت").disabled).toBe(true);
+    await click(radio(page.div, "سرور"));
+    await click(button(page.div, "ثبت"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the change");
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ profile: "server", restart: true });
+    await page.unmount();
+  });
+
+  it("shows operators the tier and a change waiting for the next start, without the form", async () => {
+    auth.codes.add("health");
+    fakeApi({
+      "GET /admin/hardware": () => status({ mayChange: false, canRestart: false, saved: "server", pending: true }),
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=hardware");
+    await waitFor(() => !!page.div.textContent?.includes("فقط برای مدیر سامانه"), "the notice");
+    expect(page.div.textContent).toContain("در raval.json «سرور» ثبت شده");
+    expect(page.div.querySelector("label.ant-radio-wrapper")).toBeNull();
+    await page.unmount();
+  });
+});

@@ -122,7 +122,7 @@ public class SetupOptionsTests
         Assert.Equal(PortMode.Auto, o.HttpsPort.Mode);
         Assert.Equal(PortMode.Disabled, o.HttpPort.Mode);
         Assert.Equal(PortRequest.Of(5544), o.PgPort);
-        Assert.Equal("auto", o.Profile); // the installer's "server" profile is the automatic hardware tier
+        Assert.Equal("server", o.Profile); // the installer's "server" choice: a tier from memory and processors, never the laptop tier
         Assert.Equal("off", o.Ai);
         Assert.True(o.Silent && o.NoBackup && !o.NoService && !o.Dev);
         Assert.True(o.HttpsGiven);

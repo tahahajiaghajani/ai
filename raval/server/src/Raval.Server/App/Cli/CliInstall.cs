@@ -3,7 +3,7 @@ using Raval.App.Install;
 namespace Raval.App;
 
 /// <summary>The installation verbs of raval.exe (implementations in App/Cli): setup, uninstall, status, backup, restore,
-/// key (the master key's escrow), models, service and help.</summary>
+/// key (the master key's escrow), hw (the hardware and the tier chosen from it), models, service and help.</summary>
 public static partial class Cli
 {
     static partial void RegisterInstallCommands()
@@ -14,6 +14,7 @@ public static partial class Cli
         Commands["backup"] = BackupCommand.Run;
         Commands["restore"] = RestoreCommand.Run;
         Commands["key"] = KeyCommand.Run;
+        Commands["hw"] = HwCommand.Run;
         // list/import (installer manifest helpers) here; verify (hash check against models.json) lives with the AI runtime
         Commands["models"] = args => args.FirstOrDefault(a => !a.StartsWith('-'))?.ToLowerInvariant() == "verify"
             ? Raval.Modules.Ai.Runtime.ModelCommands.Run(args)

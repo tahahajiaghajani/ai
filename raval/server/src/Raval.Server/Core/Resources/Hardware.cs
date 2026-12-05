@@ -1,11 +1,17 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics.X86;
+using System.Text.Json.Serialization;
 using Raval.App;
 
 namespace Raval.Core.Resources;
 
-public sealed record GpuInfo(string Name, string Vendor, long TotalMb, long FreeMb, string Source);
+/// <summary>A graphics adapter: NVIDIA's from nvidia-smi (with free memory), the others from the registry or sysfs.</summary>
+public sealed record GpuInfo(string Name, string Vendor, long TotalMb, long FreeMb, string Source)
+{
+    /// <summary>mobile, discrete, integrated, server, virtual or unknown (<see cref="GpuClasses"/>).</summary>
+    public string Class => GpuClasses.Of(this);
+}
 
 public sealed record HardwareInfo(
     string Os,
@@ -19,11 +25,35 @@ public sealed record HardwareInfo(
     long DataDiskFreeMb,
     IReadOnlyList<GpuInfo> Gpus)
 {
+    /// <summary>SMBIOS chassis type (3 desktop, 9 laptop, 10 notebook, 23 rack mount …); null when the firmware does not say.</summary>
+    public int? Chassis { get; init; }
+
+    /// <summary>A system battery (on Windows a UPS on USB reports itself as one too: <see cref="MachineKind"/> weighs that).</summary>
+    public bool Battery { get; init; }
+
+    /// <summary>The firmware names a hypervisor (VMware, Hyper-V, KVM …).</summary>
+    public bool Virtual { get; init; }
+
+    /// <summary>The processor's name, e.g. "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz".</summary>
+    public string? CpuName { get; init; }
+
+    /// <summary>mobile, desktop, server or unknown (<see cref="CpuClasses"/>).</summary>
+    public string CpuClass => CpuClasses.Of(CpuName);
+
+    /// <summary>The strongest class among the graphics adapters (<see cref="GpuClasses"/>); none without one.</summary>
+    public string GpuClass => GpuClasses.Summary(Gpus);
+
+    /// <summary>Whether this machine is a laptop, and why.</summary>
+    public MachineKind Kind => MachineKind.Of(this);
+
+    [JsonIgnore] public bool Laptop => Kind.Laptop;
+
     public static HardwareInfo Detect(string? dataDir = null)
     {
         var (total, avail) = Memory.Read();
         long diskFree = 0;
         try { if (dataDir is not null) diskFree = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dataDir))!).AvailableFreeSpace / (1024 * 1024); } catch { }
+        var facts = MachineFacts.Detect();
         return new HardwareInfo(
             RuntimeInformation.OSDescription,
             Environment.MachineName,
@@ -32,7 +62,13 @@ public sealed record HardwareInfo(
             System.Runtime.Intrinsics.X86.Avx2.IsSupported,
             System.Runtime.Intrinsics.X86.Avx512F.IsSupported,
             total, avail, diskFree,
-            DetectGpus());
+            Graphics.Detect())
+        {
+            Chassis = facts.Chassis,
+            Battery = facts.Battery,
+            Virtual = facts.Virtual,
+            CpuName = facts.CpuName,
+        };
     }
 
     private static int PhysicalCoreCount()
@@ -59,30 +95,6 @@ public sealed record HardwareInfo(
         }
         catch { }
         return Math.Max(1, Environment.ProcessorCount / 2);
-    }
-
-    /// <summary>NVIDIA GPUs via nvidia-smi (other vendors are found by the AI runtime through llama.cpp's device list).</summary>
-    private static List<GpuInfo> DetectGpus()
-    {
-        var list = new List<GpuInfo>();
-        try
-        {
-            var exe = OperatingSystem.IsWindows() ? "nvidia-smi.exe" : "nvidia-smi";
-            var psi = new ProcessStartInfo(exe, "--query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits")
-            { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-            using var p = Process.Start(psi);
-            if (p is null) return list;
-            var output = p.StandardOutput.ReadToEnd();
-            if (!p.WaitForExit(5000)) { p.Kill(); return list; }
-            foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var parts = line.Split(',').Select(x => x.Trim()).ToArray();
-                if (parts.Length >= 3 && long.TryParse(parts[1], out var t) && long.TryParse(parts[2], out var f))
-                    list.Add(new GpuInfo(parts[0], "NVIDIA", t, f, "nvidia-smi"));
-            }
-        }
-        catch { /* no NVIDIA driver */ }
-        return list;
     }
 }
 
@@ -226,12 +238,27 @@ public sealed record HardwareProfile(
 {
     public static readonly string[] Tiers = ["laptop", "small", "medium", "large", "xlarge"];
 
+    /// <summary>The values of resources.profile: auto (from the hardware; a laptop gets the laptop tier), server (from
+    /// memory and processors only, for a machine that serves others even when it looks like a laptop) or a tier.</summary>
+    public static readonly string[] Choices = ["auto", "server", .. Tiers];
+
+    /// <summary>The resources.profile this sizing was made from: auto, server or a tier (anything else counts as auto).</summary>
+    public string Configured { get; init; } = "auto";
+
+    /// <summary>A resources.profile value as one of <see cref="Choices"/> (unknown or empty: auto).</summary>
+    public static string Choice(string? value) =>
+        value?.Trim().ToLowerInvariant() is { } v && Choices.Contains(v) ? v : "auto";
+
     public static HardwareProfile From(HardwareInfo hw, RavalOptions options)
     {
-        var tier = options.Resources.Profile is { } p && Tiers.Contains(p) ? p : Classify(hw);
-        // keep cores for PostgreSQL and the web server: llama.cpp threads = physical cores minus a reserve
-        var aiThreads = Math.Max(2, hw.PhysicalCores - (hw.PhysicalCores >= 16 ? 4 : hw.PhysicalCores >= 8 ? 2 : 1));
-        return tier switch
+        var configured = Choice(options.Resources.Profile);
+        var tier = Tiers.Contains(configured) ? configured : Classify(hw, server: configured == "server");
+        // keep cores for PostgreSQL and the web server: llama.cpp threads = physical cores minus a reserve; on a laptop in
+        // the laptop tier half of them, so the person working on it keeps a responsive machine while the model answers
+        var aiThreads = tier == "laptop" && hw.Laptop
+            ? Math.Max(2, hw.PhysicalCores / 2)
+            : Math.Max(2, hw.PhysicalCores - (hw.PhysicalCores >= 16 ? 4 : hw.PhysicalCores >= 8 ? 2 : 1));
+        HardwareProfile sized = tier switch
         {
             // the engine lane's jobs are short database work, but timers, SLA, continuations, automation runs and connector
             // calls share its workers: two were too few on a 4-core VM at peak (automations 30-40 s behind)
@@ -241,6 +268,7 @@ public sealed record HardwareProfile(
             "large" => new(tier, 50, Lanes(8, 4, 3, 4, 3, 2), 6, 32768, aiThreads, "large", hw),
             _ => new("xlarge", 80, Lanes(12, 6, 4, 4, 4, 2), 8, 65536, aiThreads, "large", hw),
         };
+        return sized with { Configured = configured };
     }
 
     /// <summary>Most queued jobs one person may have in a lane, of work they ask for (the queue settings' cap overrides it;
@@ -253,13 +281,43 @@ public sealed record HardwareProfile(
     /// <summary>Heavy requests (exports, imports, report runs) served at once; more wait in a short line (<see cref="HeavyWork"/>).</summary>
     public int HeavyRequests => Tier switch { "laptop" => 2, "small" => 3, "medium" => 4, "large" => 6, _ => 8 };
 
-    /// <summary>The sizing in one line (logged at start-up): tier, machine, database pool, lane workers, AI slots.</summary>
+    /// <summary>The sizing in one line (logged at start-up): tier and how it was chosen, machine, database pool, lane workers, AI slots.</summary>
     public string Describe() =>
-        $"hardware profile {Tier} ({Hardware.LogicalCores} cores, {Hardware.TotalRamMb / 1024.0:0.#} GB RAM): database pool {DbPoolSize}, " +
-        $"lane workers {string.Join(", ", LaneConcurrency.Select(l => $"{l.Key} {l.Value}"))}, AI slots {AiSlots}, model tier {ModelTier}";
+        $"hardware profile {Tier} ({Source}; {Hardware.LogicalCores} cores, {Hardware.TotalRamMb / 1024.0:0.#} GB RAM, laptop: " +
+        $"{(Hardware.Laptop ? "yes" : "no")}, {Hardware.Kind.Reason}): database pool {DbPoolSize}, " +
+        $"lane workers {string.Join(", ", LaneConcurrency.Select(l => $"{l.Key} {l.Value}"))}, AI slots {AiSlots}, context {AiContext}, " +
+        $"threads {AiThreads}, model tier {ModelTier}";
 
-    public static string Classify(HardwareInfo hw)
+    /// <summary>How the tier was chosen, in words: resources.profile's tier, or what auto or server gave on this hardware.</summary>
+    public string Source => Configured switch
     {
+        _ when Tiers.Contains(Configured) => "set in resources.profile",
+        "auto" when Hardware.Laptop => "auto: a laptop",
+        "auto" => $"auto from {Hardware.LogicalCores} logical processors and {Gb(Hardware.TotalRamMb)} GB of memory",
+        _ => $"server: from {Hardware.LogicalCores} logical processors and {Gb(Hardware.TotalRamMb)} GB of memory, whatever the chassis and battery",
+    };
+
+    /// <summary><see cref="Source"/> in Persian (the Operations page).</summary>
+    public string SourcePersian => Configured switch
+    {
+        _ when Tiers.Contains(Configured) => "در raval.json (resources.profile) تعیین شده است.",
+        "auto" when Hardware.Laptop => "خودکار: این دستگاه لپ‌تاپ است.",
+        "auto" => $"خودکار، از روی {Fa(Hardware.LogicalCores)} پردازندهٔ منطقی و {Fa(Gb(Hardware.TotalRamMb))} گیگابایت حافظه.",
+        _ => $"سرور: از روی {Fa(Hardware.LogicalCores)} پردازندهٔ منطقی و {Fa(Gb(Hardware.TotalRamMb))} گیگابایت حافظه، بی‌توجه به بدنه و باتری.",
+    };
+
+    private static string Gb(long mb) => (mb / 1024.0).ToString("0.#", CultureInfo.InvariantCulture);
+
+    private static string Fa(object n) => Persian.PersianText.ToPersianDigits(Convert.ToString(n, CultureInfo.InvariantCulture)!.Replace('.', '٫'));
+
+    /// <summary>
+    /// The tier of this hardware: a laptop (<see cref="HardwareInfo.Kind"/>) gets the laptop tier — one AI slot, a 4096
+    /// context and the lite model keep it responsive — unless <paramref name="server"/>; any other machine one by memory
+    /// and logical processors.
+    /// </summary>
+    public static string Classify(HardwareInfo hw, bool server = false)
+    {
+        if (!server && hw.Laptop) return "laptop";
         var ram = hw.TotalRamMb / 1024.0;
         if (ram < 12 || hw.LogicalCores <= 4) return "laptop";
         if (ram < 24 || hw.LogicalCores <= 8) return "small";

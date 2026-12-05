@@ -192,6 +192,7 @@ public class ConfigMergeTests
         string Profile(string profile, string ai) => ConfigMerge.InstallerValues(ConfigMerge.Apply(o, Inputs(dir) with { Profile = profile, Ai = ai }, Names, NewPassword, SecretProtector.NewKey))["AiProfile"];
         Assert.Equal("laptop", Profile("laptop", "auto"));
         Assert.Equal("server", Profile("large", "auto"));
+        Assert.Equal("server", Profile("server", "auto"));
         Assert.Equal("off", Profile("laptop", "off"));
         Assert.Equal("auto", Profile("auto", "auto"));
     }
