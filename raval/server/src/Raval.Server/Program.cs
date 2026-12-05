@@ -13,6 +13,7 @@ namespace Raval;
 ///   raval hw                      hardware report and the profile chosen from it
 ///   raval dev-init                write a development raval.json (Linux/macOS, local PostgreSQL)
 ///   raval reset-admin <username>  new random password for a local account (break-glass)
+///   raval audit-head | audit-verify   sign the audit chain head into a file / check the database against it (Core/Audit)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
 /// Installation commands (setup, uninstall, backup, restore, status, models) live in App/Cli.
@@ -73,6 +74,10 @@ public static class Program
                 }
                 case "reset-admin":
                     return await Cli.ResetAdmin(rest);
+                case "audit-head":
+                    return await Raval.Core.Audit.AuditCommands.Head(rest);
+                case "audit-verify":
+                    return await Raval.Core.Audit.AuditCommands.Verify(rest);
                 case Raval.App.Install.DbServicePlan.Verb:
                     // the Windows service RavalDB: nothing of the web server is built or loaded
                     return Raval.App.Install.DbServiceCommand.Run(rest);

@@ -128,6 +128,7 @@ internal static class HelpCommand
             "uninstall" => UninstallCommand.Usage,
             "models" => ModelsCommand.Usage,
             "service" => ServiceCommand.Usage,
+            "audit-head" or "audit-verify" => Raval.Core.Audit.AuditCommands.Usage,
             _ => $"""
                 {AppInfo.NameEn} {AppInfo.Version} - raval.exe commands
                   raval [serve] [--data-dir DIR]   run the server (also as the Windows service {AppInfo.ServiceName})
@@ -138,6 +139,8 @@ internal static class HelpCommand
                   raval models list|import         local AI models (GGUF)
                   raval service start|stop|restart the services in the right order
                   raval uninstall [--purge]        remove the services (data kept unless --purge)
+                  raval audit-head [--out FILE]    sign the audit chain head into a file to keep elsewhere
+                  raval audit-verify [--head FILE] check the audit log against its chain and kept heads
                   raval migrate | hw | version | reset-admin <user> | dev-init
                 Details: raval help <command>. Guide: docs/INSTALL_FA.md
                 """,

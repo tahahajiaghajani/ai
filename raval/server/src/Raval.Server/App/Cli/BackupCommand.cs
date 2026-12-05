@@ -277,6 +277,8 @@ internal static class RestoreCommand
                 var applied = await Migrator.MigrateAsync(db.Source, m => log.Info(m));
                 await Seeder.Run(db, new InstallLogger(log));
                 log.Info($"{applied.Count} migration(s) applied");
+                if (await Raval.Core.Audit.AuditService.SetHeadsAside(db, options.DataDir, dump) is { } aside)
+                    log.Info($"audit chain heads kept before this restore moved to {aside}");
             }
             NpgsqlConnection.ClearAllPools();
 

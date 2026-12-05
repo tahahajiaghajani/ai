@@ -44,6 +44,8 @@ public sealed class AdminModule : IModule
         services.AddDailyJob(RetentionJob.KindName, Lanes.System, _ => Task.FromResult<string?>("03:30"));
         services.AddJobHandler<AuditVerifyJob>();
         services.AddRecurringJob(AuditVerifyJob.KindName, Lanes.System, TimeSpan.FromDays(7));
+        services.AddJobHandler<AuditHeadJob>();
+        services.AddDailyJob(AuditHeadJob.KindName, Lanes.System, _ => Task.FromResult<string?>("00:20"));
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)

@@ -100,3 +100,16 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   the settings page compares with the section as it is now and restores (`settings.restored`). Reading or restoring a
   section's history needs the right that saves it; a restore passes the section's save guards (the directory's rights
   checks) and validation like a save, and leaves secrets as they are.
+- **Audit log integrity:** `AuditSealer` chains every event to the one before it. With the server's master key the
+  chain is keyed — an HMAC-SHA256 under a key derived from `security.masterKey` (`AuditKey`), never stored in the
+  database — so someone who can write to the database cannot recompute it. Events sealed before the key keep their
+  unkeyed hash, pinned by a signed switch point (`core.audit_anchors`, audited `audit.keyed`); retention checkpoints
+  are signed. The chain's head is signed every night (job `admin.audit_head`) and kept as a file in
+  `<data>\audit\heads`; whoever may read the audit log downloads it (`GET /api/admin/audit/chain/head`, audited
+  `audit.head_exported`) to keep away from the server and later checks the database against it (page «رویدادنگار»,
+  `POST …/chain/head/verify`; `raval audit-head` and `raval audit-verify --head FILE` on the server). Verification
+  reports a changed or rewritten event, events removed from the middle or the end, an unsigned or forged checkpoint,
+  a log restored from an older copy and the table's guard turned off. The application's database account cannot
+  change or delete audit events (triggers from migration 0507) except the sealer sealing a new event and the archive
+  removing events a signed checkpoint covers; a restore sets the heads kept before it aside
+  (`audit.heads_set_aside`).

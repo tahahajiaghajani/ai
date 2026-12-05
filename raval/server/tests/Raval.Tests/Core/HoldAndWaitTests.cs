@@ -42,7 +42,7 @@ public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
     public async Task AuditChainVerificationNeedsOneConnectionAtATime()
     {
         await using var tiny = Tiny();
-        var chain = new AuditChainService(tiny, null!, null!, null!, null!, NullLogger<AuditChainService>.Instance);
+        var chain = new AuditChainService(tiny, null!, new Raval.Core.Audit.AuditService(tiny), null!, null!, NullLogger<AuditChainService>.Instance);
         var watch = Stopwatch.StartNew();
         var e = await Record.ExceptionAsync(() => chain.Verify(CancellationToken.None));
         Assert.True(e is null, $"after {watch.Elapsed}: {e}");
