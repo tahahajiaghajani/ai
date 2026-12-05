@@ -48,7 +48,7 @@ public sealed record UserProfile(string Username, string DisplayName, string? Em
 /// People (iam.users): local and directory accounts, service accounts, status, credentials, ABAC attributes,
 /// manager and org unit. Every change is audited; membership-relevant changes invalidate the access caches.
 /// </summary>
-public sealed class UserService(Db db, AccessService access, AuditService audit, SettingsService settings, SessionStore sessions, Notifier notifier)
+public sealed class UserService(Db db, AccessService access, AuditService audit, SettingsService settings, SessionStore sessions, Notifier notifier, SodService sod)
 {
     /// <summary>Attribute keys mirrored from the profile so ABAC conditions and dynamic groups can use them (user.attributes.title …).</summary>
     public static readonly string[] ProfileAttributes = ["title", "employeeNo", "department"];
@@ -250,8 +250,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         await DemandProfileGrantable(who, null, p, input.ManagerId, input.OrgUnitId, MergeAttributes(input.Attributes, p), ct);
 
         var id = Guid.CreateVersion7();
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "user.created", async (c, tx, check) =>
         {
+            check.Include([id]);
             await CheckUnique(c, tx, p, null, ct);
             await CheckReferences(c, tx, null, input.OrgUnitId, input.ManagerId, ct);
             await c.ExecuteAsync(tx.Cmd("""
@@ -343,8 +344,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         if (changed.Intersect(["username", "title", "employeeNo", "orgUnitId", "managerId", "attributes"]).Any())
             await DemandProfileGrantable(who, id, p, input.ManagerId, input.OrgUnitId, attrs, ct);
 
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "user.updated", async (c, tx, check) =>
         {
+            await check.Before([id], ct);
             await CheckUnique(c, tx, p, id, ct);
             await CheckReferences(c, tx, id, input.OrgUnitId, input.ManagerId, ct);
             await c.ExecuteAsync(tx.Cmd("""
@@ -375,8 +377,9 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         var p = new UserProfile(cur.Username, cur.DisplayName, cur.Email, cur.Mobile, cur.NationalCode, cur.EmployeeNo, cur.Title);
         var attrs = MergeAttributes(attributes, p, Department(cur.Attributes));
         await DemandProfileGrantable(who, id, p, cur.ManagerId, cur.OrgUnitId, attrs, ct);
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "user.attributes_changed", async (c, tx, check) =>
         {
+            await check.Before([id], ct);
             await c.ExecuteAsync(tx.Cmd("update iam.users set attributes = @attrs, updated_at = now() where id = @id", new { id, attrs = new Jsonb(attrs) }, ct));
             await audit.Log(who, "user.attributes_changed", "user", id.ToString(), new { from = cur.Attributes, to = attrs }, tx: tx, ct: ct);
         }, ct);

@@ -595,8 +595,10 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
 
         int created = 0, updated = 0;
         var touched = new List<Guid>();
-        await db.Tx(async (c, tx) =>
+        await sod.Guard(who, "user.imported", async (c, tx, check) =>
         {
+            // separation of duties: the people the file changes (profiles, managers, groups) and those it creates
+            await check.Before([.. ok.Where(r => r.Action != "create").Select(r => lookup.Users[r.Data.Username!].Id)], ct);
             var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in ok)
             {
@@ -628,6 +630,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                     ids[p.Username] = id;
                     created++;
                     touched.Add(id);
+                    check.Include([id]);
                 }
                 else
                 {
@@ -684,7 +687,6 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 foreach (var g in GroupNames(r.Data.Groups))
                 {
                     var gid = lookup.Groups[PersianText.Normalize(g)];
-                    await sod.Enforce(who, id, "group", gid, tx, ct);
                     var n = await c.ExecuteAsync(tx.Cmd("""
                         insert into iam.group_members (group_id, user_id, added_by, source) values (@gid, @id, @by, 'manual') on conflict do nothing
                         """, new { gid, id, by = who.User?.Id }, ct));

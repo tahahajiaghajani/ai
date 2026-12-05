@@ -83,6 +83,30 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   of theirs before it is refused 409 `awaiting_manager`); `AccessRequestExpiryDays` (default 30, 0 = never) — an open
   request nobody decided in time is no longer offered, a late decision is refused 409 `expired`, and the daily
   `identity.housekeeping` marks it `expired`, tells the requester and audits `access_request.expired`.
+- **Separation of duties** (`SodService`, `/api/admin/sod`, page «دسترسی‌ها ← تفکیک وظایف»): a static rule keeps two
+  sides apart for one person — two roles or groups (a role held at any unit; a group with its nested and dynamic
+  memberships), or two permission levels held on one securable (migration 0508: `sod_rules.securable_id`). A level is
+  held where the person's grants on that securable's ACL (allows minus denies that always apply, at the moment) give
+  every right in it, so a level that includes another holds both (full control holds every level rule's two sides;
+  the form warns about such a pair); a system administrator's bypass of the ACL is not a grant. A rule `block`s (409
+  `sod_conflict` naming the person, audited `sod.blocked` after the rollback) or `warn`s (`sod.warning`). Every change
+  that can give someone a side compares what the people it concerns hold before and after it, inside its transaction
+  (`SodService.Guard` + `SodCheck.Before`/`Include`, serialised per person with advisory locks): group members added
+  or renewed, a group nested in another, a dynamic group's rule, a profile change (unit, title, manager, attributes)
+  and a new or imported user (dynamic groups, unit and role grants), a unit moved in the org chart, a role held or
+  renewed, and a grant, a revoke (taking back a deny) or restored inheritance on an ACL a level rule reads
+  (`IAclChangeGuard`, run by `Securables`). Changes that must not be refused (the directory's sync) report instead
+  (`SodService.Reporting`: `sod.violation_found`), and the `identity.sod_watch` job (every 15 minutes) finds what no
+  check saw (the sync, a level's rights edited, rows written directly): it records findings (`iam.sod_findings`,
+  `sod.violation_found` / `sod.violation_resolved`) and tells the security administrators once per new violation
+  (notification `sod.violation`, again when an exception for it ends). Rules are edited in place (`PUT /rules/{id}`,
+  `sod.rule_changed` with `[{field, before, after}]`); other sides make another rule, so its exceptions in force are
+  revoked. A violation is accepted as an exception for a documented reason until a date at most a year away
+  (`POST /exceptions`, never one's own; `sod.exception_created`, revoked by `DELETE /exceptions/{id}`,
+  `sod.exception_revoked`): while in force the violation shows as accepted and changes that make it pass
+  (`sod.excepted`). Violations are computed in one pass over everyone and every rule (`GET /violations`, with since
+  when the watch saw each and the exception in force). Rules and violations need security administration or the
+  audit log to read, security administration to change.
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).

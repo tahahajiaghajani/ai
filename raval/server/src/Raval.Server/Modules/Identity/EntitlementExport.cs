@@ -168,15 +168,23 @@ public sealed class EntitlementExport(AccessReportService reports, SodService so
     {
         var at = DateTime.UtcNow;
         var rows = new List<object?[]>();
+        string Side(JsonNode? rule, string side) =>
+            $"{(Str(rule?[side + "Type"]) is "level" ? "سطح" : Name(PrincipalTypes, Str(rule?[side + "Type"])))} «{Str(rule?[side + "Name"])}»";
         foreach (var v in Items(Node(await sod.Violations(ct))))
         {
             var rule = v["rule"];
+            var on = Str(rule?["securableId"]) is null ? null : $"{Name(SecurableTypes, Str(rule?["securableType"]))}: {Str(rule?["securableTitle"])}";
             foreach (var u in Items(v["users"]))
-                rows.Add([Str(rule?["name"]), Str(rule?["enforcement"]) == "block" ? "جلوگیری" : "هشدار", Str(rule?["description"]), Str(u["username"]), Str(u["displayName"])]);
+                rows.Add([
+                    Str(rule?["name"]), Str(rule?["enforcement"]) == "block" ? "جلوگیری" : "هشدار", Str(rule?["description"]),
+                    $"{Side(rule, "left")} و {Side(rule, "right")}", on, Str(u["username"]), Str(u["displayName"]), Time(u["foundAt"]),
+                    Time(u["exception"]?["expiresAt"]), Str(u["exception"]?["reason"]),
+                ]);
         }
         var about = await About(who, "نقض تفکیک وظایف", at, ct, ("تعداد ردیف‌ها", rows.Count));
         await audit.Write(who, "sod.exported", null, null, new { rows = rows.Count }, ct: ct);
-        return TableExport.Xlsx("sod-violations", [new("نقض تفکیک وظایف", ["قاعده", "اجرا", "توضیح قاعده", "نام کاربری", "نام"], rows)], about, at);
+        return TableExport.Xlsx("sod-violations", [new("نقض تفکیک وظایف",
+            ["قاعده", "اجرا", "توضیح قاعده", "دو سو", "مورد", "نام کاربری", "نام", "دیده‌شده از", "استثنا تا", "دلیل استثنا"], rows)], about, at);
     }
 
     // ------------------------------------------------------------------------------------------ access reviews

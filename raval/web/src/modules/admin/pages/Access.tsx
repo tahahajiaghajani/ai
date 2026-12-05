@@ -13,6 +13,8 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { faNum } from "@/lib/persian";
 import { AccessReport } from "../components/AccessReport";
+import { SecurablePicker } from "../components/SecurablePicker";
+import { Sod } from "../components/Sod";
 import { DelegationForm, DelegationList, RequestsTable, ReviewDrawer, ReviewsTable } from "../components/Workflows";
 import { ErrorAlert, ExportButton, PRINCIPAL_TYPES, ROOT_SECURABLE, SECURABLE_TYPES, When, run, useRefresh } from "../shared";
 
@@ -196,19 +198,6 @@ function Reviews() {
   );
 }
 
-export function SecurablePicker({ value, onChange }: { value?: string; onChange?: (v: string) => void }) {
-  const [q, setQ] = useState("");
-  const list = useQuery({ queryKey: ["admin-securables", q], queryFn: () => api.get<any[]>("/admin/access/securables", { q }) });
-  return (
-    <Select showSearch filterOption={false} onSearch={setQ} value={value} onChange={onChange} placeholder="جستجوی فضای کاری، فرم، فرایند…" style={{ minWidth: 320 }}
-      loading={list.isFetching}
-      options={(list.data ?? []).map((s) => ({
-        value: s.id,
-        label: `${SECURABLE_TYPES[s.type] ?? s.type}: ${s.title ?? "—"}${s.workspaceName && s.type !== "workspace" ? ` (${s.workspaceName})` : ""}${s.inherits ? " — ارث‌بر" : ""}`,
-      }))} />
-  );
-}
-
 function CreateReview({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (id: string) => void }) {
   const [form] = Form.useForm();
   const kind = Form.useWatch("kind", form) ?? "securable";
@@ -370,60 +359,6 @@ function UniqueDrawer({ workspace, onClose, onOpen }: { workspace: any | null; o
           { title: "ارث‌بران", dataIndex: "inheritedBy", render: (v) => faNum(v) },
         ]} />
     </Drawer>
-  );
-}
-
-// ------------------------------------------------------------------------------------------ separation of duties
-function Sod() {
-  const { can } = useAuth();
-  const rules = useQuery({ queryKey: ["sod-rules"], queryFn: () => api.get<any[]>("/admin/sod/rules") });
-  const violations = useQuery({ queryKey: ["sod-violations"], queryFn: () => api.get<any[]>("/admin/sod/violations") });
-  const refresh = useRefresh();
-  const [form] = Form.useForm();
-  const after = () => refresh("sod-rules", "sod-violations");
-  const side = (p?: Principal) => (p ? { type: p.type, id: p.id } : null);
-  return (
-    <>
-      {can("manage_security") && (
-        <Card size="small" title="قاعدهٔ تازه" style={{ marginBottom: 16 }}>
-          <Form form={form} layout="vertical" initialValues={{ enforcement: "block" }} onFinish={async (v) => {
-            const l = side(v.left), r = side(v.right);
-            const ok = await run(() => api.post("/admin/sod/rules", { name: v.name, leftType: l?.type, leftId: l?.id, rightType: r?.type, rightId: r?.id, enforcement: v.enforcement, description: v.description }), "قاعده ثبت شد.", after);
-            if (ok) form.resetFields();
-          }}>
-            <Form.Item name="name" label="نام قاعده" rules={[{ required: true }]}><Input placeholder="ثبت و تأیید پرداخت" /></Form.Item>
-            <Space wrap>
-              <Form.Item name="left" label="سوی اول (سمت یا گروه)" rules={[{ required: true }]}><PrincipalPicker types={["role", "group"]} /></Form.Item>
-              <Form.Item name="right" label="سوی دوم (سمت یا گروه)" rules={[{ required: true }]}><PrincipalPicker types={["role", "group"]} /></Form.Item>
-            </Space>
-            <Form.Item name="enforcement" label="اجرا">
-              <Radio.Group options={[{ value: "block", label: "جلوگیری" }, { value: "warn", label: "فقط هشدار (ثبت در رویدادنگار)" }]} />
-            </Form.Item>
-            <Form.Item name="description" label="توضیح"><Input /></Form.Item>
-            <Button type="primary" htmlType="submit">ثبت قاعده</Button>
-          </Form>
-        </Card>
-      )}
-      <Table size="small" rowKey="id" loading={rules.isLoading} dataSource={rules.data ?? []} pagination={false} locale={{ emptyText: "قاعده‌ای تعریف نشده است" }}
-        columns={[
-          { title: "قاعده", dataIndex: "name" },
-          { title: "دو سو", render: (_, r: any) => <>{PRINCIPAL_TYPES[r.leftType]} «{r.leftName}» × {PRINCIPAL_TYPES[r.rightType]} «{r.rightName}»</> },
-          { title: "اجرا", dataIndex: "enforcement", render: (e) => (e === "block" ? <Tag color="red">جلوگیری</Tag> : <Tag color="orange">هشدار</Tag>) },
-          { title: "", width: 70, render: (_, r: any) => can("manage_security") && <Popconfirm title="قاعده حذف شود؟" onConfirm={() => run(() => api.del(`/admin/sod/rules/${r.id}`), "حذف شد.", after)}><Button size="small" type="link" danger>حذف</Button></Popconfirm> },
-        ]} />
-      <Space style={{ marginTop: 16, marginBottom: 8, width: "100%", justifyContent: "space-between" }}>
-        <Typography.Title level={5} style={{ margin: 0 }}>نقض‌های کنونی</Typography.Title>
-        <ExportButton path="/admin/sod/violations/export" />
-      </Space>
-      {(violations.data ?? []).length === 0 ? (
-        <Empty description="کسی هم‌زمان هر دو سوی یک قاعده را ندارد" />
-      ) : (
-        (violations.data as any[]).map((v) => (
-          <Alert key={v.rule.id} type={v.rule.enforcement === "block" ? "error" : "warning"} showIcon style={{ marginBottom: 8 }}
-            title={`«${v.rule.name}»: ${(v.users as any[]).map((u) => u.displayName).join("، ")}`} />
-        ))
-      )}
-    </>
   );
 }
 

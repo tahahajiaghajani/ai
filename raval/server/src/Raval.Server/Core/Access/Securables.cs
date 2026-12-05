@@ -30,9 +30,19 @@ public sealed record AssignmentView(
     bool IncludeDescendants, JsonNode? Condition, JsonNode? RowFilter, DateTime? ValidFrom, DateTime? ValidTo,
     Guid? GrantedBy, string? GrantedByName, DateTime GrantedAt, string? Reason, bool Shared = false);
 
-/// <summary>Creates securables and manages their ACLs (inheritance, assignments). Every change is audited.</summary>
-public sealed class Securables(Db db, AccessService access, AuditService audit, IEnumerable<ISharingPolicy> sharing)
+/// <summary>
+/// Creates securables and manages their ACLs (inheritance, assignments). Every change is audited; a change that can give
+/// someone rights (a grant, the removal of a deny, inheritance restored) runs through the <see cref="IAclChangeGuard"/>
+/// (separation of duties between permission levels).
+/// </summary>
+public sealed class Securables(Db db, AccessService access, AuditService audit, IEnumerable<ISharingPolicy> sharing, IEnumerable<IAclChangeGuard> guards)
 {
+    private readonly IAclChangeGuard? _guard = guards.SingleOrDefault();
+
+    /// <summary>A change of the ACL <paramref name="securableId"/> reads, in one transaction, through the guard.</summary>
+    private Task AclTx(UserContext who, Guid securableId, string change, Func<NpgsqlConnection, NpgsqlTransaction, Task> write, CancellationToken ct) =>
+        _guard is { } guard ? guard.Run(who, securableId, change, write, ct) : db.Tx(write, ct);
+
     /// <summary>Creates a securable inheriting from <paramref name="parentId"/> (default: the system root).</summary>
     public async Task<Guid> Create(NpgsqlTransaction tx, string type, Guid? parentId, string? title, Guid? ownerId, Guid? workspaceId, Guid? id = null, CancellationToken ct = default)
     {
@@ -85,7 +95,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
     {
         await access.Demand(who, id, Perm.ManagePermissions, ct);
         if (id == WellKnown.SystemSecurable) throw ApiException.BadRequest("ریشهٔ سامانه وراثت ندارد.");
-        await db.Tx(async (c, tx) =>
+        await AclTx(who, id, "permissions.inheritance_restored", async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @id for update", new { id }, ct))
                 ?? throw ApiException.NotFound();
@@ -179,7 +189,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
             if (Condition.Validate(cond) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
 
         var id = Guid.CreateVersion7();
-        await db.Tx(async (c, tx) =>
+        await AclTx(who, securableId, share ? "permissions.shared" : "permissions.granted", async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId for update", new { securableId }, ct))
                 ?? throw ApiException.NotFound();
@@ -217,7 +227,8 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
         var unshare = !CanManageAcl(mine, securableId);
         if (unshare && (row.Id == Guid.Empty || !row.Shared || row.GrantedBy != who.User?.Id)) throw ApiException.Forbidden();
         GuardRootLevel(who, securableId, mine, (Perm)row.Permissions);
-        await db.Tx(async (c, tx) =>
+        // taking a deny back gives what it withheld
+        await AclTx(who, securableId, unshare ? "permissions.share_revoked" : "permissions.revoked", async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId", new { securableId }, ct))
                 ?? throw ApiException.NotFound();

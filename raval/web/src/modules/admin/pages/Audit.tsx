@@ -27,6 +27,9 @@ const ACTIONS: Record<string, string> = {
   "backup.failed": "خطای پشتیبان‌گیری", "audit.verified": "بررسی زنجیره", "audit.exported": "خروجی رویدادنگار", "audit.pruned": "بایگانی رویدادنگار",
   "audit.keyed": "آغاز زنجیرهٔ کلیددار", "audit.head_exported": "دریافت سرآیند زنجیره", "audit.heads_set_aside": "کنار گذاشتن سرآیندهای پیشین",
   "sod.warning": "هشدار تفکیک وظایف", "sod.exported": "خروجی نقض تفکیک وظایف", "access_report.exported": "خروجی گزارش دسترسی",
+  "sod.blocked": "جلوگیری تفکیک وظایف", "sod.excepted": "گذر با استثنای تفکیک وظایف", "sod.violation_found": "نقض تازهٔ تفکیک وظایف",
+  "sod.violation_resolved": "رفع نقض تفکیک وظایف", "sod.rule_created": "ساخت قاعدهٔ تفکیک وظایف", "sod.rule_changed": "ویرایش قاعدهٔ تفکیک وظایف",
+  "sod.rule_deleted": "حذف قاعدهٔ تفکیک وظایف", "sod.exception_created": "پذیرش استثنای تفکیک وظایف", "sod.exception_revoked": "لغو استثنای تفکیک وظایف",
   "access_review.exported": "خروجی بازبینی دسترسی", "access_request.endorsed": "تأیید مدیرِ درخواست‌دهنده", "access_request.expired": "انقضای درخواست دسترسی",
   "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
 };

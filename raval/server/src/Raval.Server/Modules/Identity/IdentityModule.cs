@@ -24,6 +24,7 @@ public sealed class IdentityModule : IModule
     {
         services.AddSingleton<PrincipalDirectory>();
         services.AddSingleton<SodService>();
+        services.AddSingleton<Core.Access.IAclChangeGuard>(sp => sp.GetRequiredService<SodService>());
         services.AddSingleton<Core.Access.ISharingPolicy, SharingPolicy>();
         services.AddScoped<UserService>();
         services.AddScoped<UserImportService>();
@@ -44,6 +45,10 @@ public sealed class IdentityModule : IModule
         services.AddScoped<Core.Security.ISettingsSaveGuard, DirectorySettingsGuard>();
         services.AddJobHandler<DirectorySyncJob>();
         services.AddRecurringJob(DirectorySyncJob.KindName, Lanes.System, TimeSpan.FromMinutes(15));
+
+        // separation of duties made where nobody checks (the directory's sync, a level's rights edited): as often as the sync
+        services.AddJobHandler<SodWatchJob>();
+        services.AddRecurringJob(SodWatchJob.KindName, Lanes.System, TimeSpan.FromMinutes(15));
 
         services.AddJobHandler<IdentityHousekeepingJob>();
         services.AddDailyJob(IdentityHousekeepingJob.KindName, Lanes.System, _ => Task.FromResult<string?>("04:10"));
