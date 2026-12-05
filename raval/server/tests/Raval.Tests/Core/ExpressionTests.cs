@@ -37,9 +37,9 @@ public class ExpressionTests
     }
 
     /// <summary>The text helpers read null and undefined as no text, as the browser's String(v ?? "") does
-    /// (web/src/lib/expr.ts, the same table in web/src/components/forms/tests/parity.test.ts), not as the words "null" and
-    /// "undefined": an empty field that is not text-like (hidden, number, checkbox, user, calc …) is null in expressions, a
-    /// null-safe member read of a missing property undefined.</summary>
+    /// (web/src/lib/expr.ts; the same cases in web/src/lib/expr.test.ts), not as the words "null" and "undefined": an empty
+    /// field that is not text-like (hidden, number, checkbox, user, calc …) is null in expressions, a null-safe member read
+    /// of a missing property undefined.</summary>
     [Theory]
     [InlineData("x")]
     [InlineData("o.missing")]
@@ -89,6 +89,22 @@ public class ExpressionTests
         Assert.True(_e.EvaluateBool("validMobile(phones)", vars));
         Assert.Equal("2026-12-03", _e.Evaluate("addDays(due, 2)", vars)!.GetValue<string>());
         Assert.Equal("1405/09/10", _e.Evaluate("jalali(due)", vars)!.GetValue<string>());
+    }
+
+    /// <summary>An argument a call leaves out is undefined, as in the browser. Jint hands the helper null for it, on which
+    /// len, isEmpty and contains over a list threw a NullReferenceException that no fallback catches: a calc «len()» the
+    /// browser shows as 0 failed the record's save.</summary>
+    [Fact]
+    public void A_left_out_argument_reads_as_undefined()
+    {
+        var none = new Dictionary<string, JsonNode?>();
+        Assert.Equal(0, _e.Evaluate("len()", none)!.GetValue<long>());
+        Assert.True(_e.EvaluateBool("isEmpty()", none));
+        Assert.False(_e.EvaluateBool("contains([1])", none));
+        Assert.True(_e.EvaluateBool("contains(['undefined'])", none));
+        Assert.Equal("", _e.Evaluate("upper()", none)!.GetValue<string>());
+        Assert.True(_e.EvaluateBool("startsWith('متن')", none));
+        Assert.Equal(0, _e.Evaluate("diffDays('2026-12-01')", none)!.GetValue<long>());
     }
 
     [Fact]

@@ -42,4 +42,14 @@ describe("parity with the server's ExpressionEngine", () => {
     expect(evaluateExpr("addDays(due, 2)", vars)).toBe("2026-12-03");
     expect(evaluateExpr("jalali(due)", vars)).toBe("1405/09/10");
   });
+
+  it("an argument a call leaves out is undefined", () => {
+    expect(evaluateExpr("len()", {})).toBe(0);
+    expect(evaluateExpr("isEmpty()", {})).toBe(true);
+    expect(evaluateExpr("contains([1])", {})).toBe(false);
+    expect(evaluateExpr("contains(['undefined'])", {})).toBe(true);
+    expect(evaluateExpr("upper()", {})).toBe("");
+    expect(evaluateExpr("startsWith('متن')", {})).toBe(true);
+    expect(evaluateExpr("diffDays('2026-12-01')", {})).toBe(0);
+  });
 });

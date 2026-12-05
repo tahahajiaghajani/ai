@@ -144,12 +144,15 @@ public sealed class ExpressionEngine
         return engine;
     }
 
+    // An argument a call leaves out reaches a helper as null (Jint), where the browser's helper gets undefined.
     private static bool Missing(JsValue? v) => v is null || v.IsUndefined() || v.IsNull();
 
+    /// <summary>JavaScript's String(v) (a list is its items joined with commas; Jint's own ToString() writes "(2)[]").</summary>
+    private static string JsString(JsValue? v) => TypeConverter.ToString(v ?? JsValue.Undefined);
+
     /// <summary>A value as the browser's helpers read text, String(v ?? "") (web/src/lib/expr.ts): null and undefined — an
-    /// empty field that is not text-like, a member of a missing object — are no text, not the words "null" and "undefined",
-    /// and anything else is JavaScript's String(v) (a list is its items joined with commas; Jint's own ToString() writes "(2)[]").</summary>
-    private static string Text(JsValue? v) => Missing(v) ? "" : TypeConverter.ToString(v!);
+    /// empty field that is not text-like, a member of a missing object — are no text, not the words "null" and "undefined".</summary>
+    private static string Text(JsValue? v) => Missing(v) ? "" : JsString(v);
 
     private static void Helpers(Engine e)
     {
@@ -179,16 +182,16 @@ public sealed class ExpressionEngine
         e.SetValue("abs", new Func<JsValue, double>(v => Math.Abs(Num(v))));
         e.SetValue("toNumber", new Func<JsValue, double>(Num));
         e.SetValue("toText", new Func<JsValue, string>(Text));
-        e.SetValue("len", new Func<JsValue, double>(v => v.IsArray() ? v.AsArray().Length : v.IsString() ? v.AsString().Length : 0));
+        e.SetValue("len", new Func<JsValue, double>(v => Missing(v) ? 0 : v.IsArray() ? v.AsArray().Length : v.IsString() ? v.AsString().Length : 0));
         e.SetValue("upper", new Func<JsValue, string>(v => Text(v).ToUpperInvariant()));
         e.SetValue("lower", new Func<JsValue, string>(v => Text(v).ToLowerInvariant()));
         e.SetValue("trim", new Func<JsValue, string>(v => Text(v).Trim()));
         // a list holds the value when String(item) is String(value), as the browser's h.map(String).includes(String(n))
-        e.SetValue("contains", new Func<JsValue, JsValue, bool>((h, n) => h.IsArray()
-            ? h.AsArray().Any(x => TypeConverter.ToString(x) == TypeConverter.ToString(n))
+        e.SetValue("contains", new Func<JsValue, JsValue, bool>((h, n) => !Missing(h) && h.IsArray()
+            ? h.AsArray().Any(x => JsString(x) == JsString(n))
             : PersianText.Normalize(Text(h)).Contains(PersianText.Normalize(Text(n)), StringComparison.Ordinal)));
         e.SetValue("startsWith", new Func<JsValue, JsValue, bool>((h, n) => PersianText.Normalize(Text(h)).StartsWith(PersianText.Normalize(Text(n)), StringComparison.Ordinal)));
-        e.SetValue("isEmpty", new Func<JsValue, bool>(v => v.IsNull() || v.IsUndefined() || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
+        e.SetValue("isEmpty", new Func<JsValue, bool>(v => Missing(v) || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
         e.SetValue("coalesce", new Func<JsValue[], JsValue>(a => a.FirstOrDefault(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == "")) ?? JsValue.Null));
         e.SetValue("iif", new Func<JsValue, JsValue, JsValue, JsValue>((c, a, b) => !Missing(c) && TypeConverter.ToBoolean(c) ? a ?? JsValue.Undefined : b ?? JsValue.Undefined));
         e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd")));
