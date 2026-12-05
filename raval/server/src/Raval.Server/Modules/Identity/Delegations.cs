@@ -20,8 +20,9 @@ public sealed record DelegationInput(Guid? FromUserId, Guid ToUserId, DateTime? 
 /// candidate resolution and records "done by X on behalf of Y". People manage their own; administrators (manage
 /// users) manage anyone's, but like every other administrative change (<see cref="AdminGuard"/>) none that brings
 /// someone else's work to themselves: a delegation whose delegate is the acting administrator, or passes the work on
-/// to them, is made by the delegator — unless the administrator could already do all of that work. Overlapping
-/// delegations of the same scope are refused so the delegate is unambiguous.
+/// to them, is made by the delegator — unless the administrator could already do all of that work. That holds
+/// whichever link of the chain comes last (<see cref="DemandNoChainToRecorder"/>). Overlapping delegations of the
+/// same scope are refused so the delegate is unambiguous.
 /// </summary>
 public sealed class DelegationService(Db db, AuditService audit, Notifier notifier, AccessService access, SettingsService settings)
 {
@@ -70,10 +71,62 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
     /// (and not with separation of duties, which keeps business data from them). Whoever manages a process's cases
     /// (ManageInstances) takes over its tasks one by one instead, each reassignment checked and audited.
     /// </summary>
-    private async Task<bool> CouldAlreadyDo(UserContext who, CancellationToken ct)
+    private async Task<bool> CouldAlreadyDo(Guid userId, CancellationToken ct)
     {
-        var p = await access.Principals(who.Require().Id, ct);
+        var p = await access.Principals(userId, ct);
         return p.Active && p.IsSystemAdmin && !(await settings.Get<SecuritySettings>(ct)).SeparationOfDuties;
+    }
+
+    /// <summary>
+    /// Chains through the link <c>@linkId</c> that bring the work of a delegation recorded on someone else's behalf
+    /// (created_by ≠ from_user) to the person who recorded it: from that delegation on, the delegate's own delegations
+    /// as far as the engine follows them (<see cref="Hops"/> links in all, never back to the delegator), all of them
+    /// unrevoked, unexpired and live at one moment together. Scopes are not narrowed down (errs on the large side).
+    /// </summary>
+    private const string ChainsToRecorderSql = """
+        with recursive chain(recorder, delegator, u, lo, hi, depth, via) as (
+          select d.created_by, d.from_user, d.to_user, d.valid_from, d.valid_to, 1, d.id = @linkId
+          from iam.delegations d
+          where d.created_by is not null and d.created_by <> d.from_user and d.revoked_at is null and d.valid_to > now()
+          union all
+          select chain.recorder, chain.delegator, d.to_user, greatest(chain.lo, d.valid_from), least(chain.hi, d.valid_to), chain.depth + 1,
+                 chain.via or d.id = @linkId
+          from chain join iam.delegations d on d.from_user = chain.u
+          where chain.depth < @hops and chain.u <> chain.recorder and d.to_user <> chain.delegator
+            and d.revoked_at is null and d.valid_to > now() and greatest(chain.lo, d.valid_from) < least(chain.hi, d.valid_to))
+        select distinct chain.recorder, chain.delegator, r.display_name as recorder_name, f.display_name as delegator_name
+        from chain join iam.users r on r.id = chain.recorder join iam.users f on f.id = chain.delegator
+        where chain.u = chain.recorder and chain.via
+        """;
+
+    /// <summary>
+    /// Refuses the link <paramref name="linkId"/> (inserted in <paramref name="tx"/>, not yet committed) when it closes a
+    /// chain that brings the work of a delegation an administrator recorded on someone else's behalf to that
+    /// administrator (<see cref="ChainsToRecorderSql"/>): whoever adds the last link — the delegate naming the
+    /// administrator later, or another administrator — the delegator's work would reach the recorder as if they had
+    /// named themselves, which only the delegator decides; a recorder who could already do it all is exempt
+    /// (<see cref="CouldAlreadyDo"/>). Every writer of iam.delegations calls this in its transaction; the check runs under
+    /// one lock, so two halves of a chain written at once cannot pass each other. Refusals are audited.
+    /// </summary>
+    public async Task DemandNoChainToRecorder(UserContext who, Npgsql.NpgsqlTransaction tx, Guid linkId, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtext('raval.delegations.chain'))", null, ct));
+        var chains = await c.QueryAsync<(Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)>(
+            tx.Cmd(ChainsToRecorderSql, new { linkId, hops = Hops }, ct));
+        foreach (var x in chains)
+        {
+            if (await CouldAlreadyDo(x.Recorder, ct)) continue;
+            var link = await c.QueryFirstAsync<(Guid From, Guid To)>(tx.Cmd("select from_user, to_user from iam.delegations where id = @linkId", new { linkId }, ct));
+            // the refusal is recorded outside the transaction it rolls back
+            await audit.Log(who, "delegation.refused", "delegation", null, new
+            {
+                from = link.From, to = link.To, reason = "chain_reaches_recorder", recorder = x.Recorder, delegator = x.Delegator,
+            }, ct: ct);
+            throw ApiException.Forbidden(
+                $"با این جانشینی کارها و تأییدهای «{x.DelegatorName}» به «{x.RecorderName}» می‌رسد که جانشینی «{x.DelegatorName}» را از طرف او ثبت کرده است؛ " +
+                $"سپردن کار کسی به ثبت‌کنندهٔ جانشینی‌اش تصمیم خود اوست. جانشین دیگری انتخاب کنید یا از «{x.DelegatorName}» بخواهید جانشینی‌اش را خودش ثبت کند.");
+        }
     }
 
     public async Task<Guid> Create(UserContext who, DelegationInput input, bool admin, CancellationToken ct)
@@ -99,7 +152,7 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         // someone else's work is not routed to the administrator who records the delegation (directly or through the
         // delegate's own delegations): that is the delegator's decision, unless the administrator could already do it all
         var toActor = from != me.Id && await Reaches(input.ToUserId, me.Id, validFrom, validTo!.Value, ct);
-        if (toActor && !await CouldAlreadyDo(who, ct))
+        if (toActor && !await CouldAlreadyDo(me.Id, ct))
         {
             var direct = input.ToUserId == me.Id;
             await audit.Log(who, "delegation.refused", "delegation", null, new
@@ -140,6 +193,8 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
                 insert into iam.delegations (id, from_user, to_user, scope, valid_from, valid_to, reason, created_by)
                 values (@id, @from, @to, @scope, @validFrom, @validTo, @reason, @by)
                 """, new { id, from, to = input.ToUserId, scope = new Jsonb(scope), validFrom, validTo, reason = IdentityText.Trim(input.Reason), by = me.Id }, ct));
+            // nor does a link added later pass someone's work on to the administrator who recorded their delegation
+            await DemandNoChainToRecorder(who, tx, id, ct);
             await audit.Log(who, "delegation.created", "delegation", id.ToString(), new
             {
                 from, to = input.ToUserId, scope, validFrom, validTo, input.Reason, onBehalf = from != me.Id, toActor,

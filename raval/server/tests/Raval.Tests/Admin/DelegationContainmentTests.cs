@@ -1,5 +1,6 @@
 using Raval.Core.Access;
 using Raval.Core.Settings;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Admin;
@@ -62,6 +63,58 @@ public class DelegationContainmentTests(AdminApp app) : IClassFixture<AdminApp>
         var treasurerId = await app.User("dl_treasurer");
         Assert.Equal(200, await Delegate(hr, treasurerId, otherId));
         Assert.Equal(0, await app.Db.Scalar<long>("select count(*) from iam.delegations where to_user = @hrId and revoked_at is null and created_by = @hrId", new { hrId }));
+    }
+
+    [DbFact]
+    public async Task TheLastLinkOfAChainToTheRecorderIsRefusedWhoeverAddsIt()
+    {
+        var hrId = await app.User("dc_hr", levels: [BuiltinLevels.SecurityAdmin]);
+        var hr = await app.Login("dc_hr");
+        var bossId = await app.User("dc_boss", displayName: "رئیس خزانه");
+        var relayId = await app.User("dc_relay");
+        var relay = await app.Login("dc_relay");
+        var deputyId = await app.User("dc_deputy");
+        var deputy = await app.Login("dc_deputy");
+
+        // the administrator records the boss's delegation to a colleague who has no delegation yet: allowed
+        Assert.Equal(200, await Delegate(hr, bossId, relayId));
+        // the reported way: the colleague then names the administrator as their own delegate (their own form, or the kartable's)
+        var refused = await relay.Send(HttpMethod.Post, "/api/me/delegations", new { toUserId = hrId, validTo = Until });
+        Assert.Equal(403, refused.Status);
+        Assert.Contains("رئیس خزانه", refused.Body.Str("title"));
+        Assert.Equal(403, await relay.Status(HttpMethod.Post, "/api/kartable/delegations",
+            new { toUserId = hrId, validFrom = DateTime.UtcNow.AddMinutes(-5), validTo = Until, reason = "مرخصی" }));
+        Assert.Equal(0, await Live(relayId, hrId));
+        Assert.True(await app.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'delegation.refused' and actor_id = @relayId
+                          and details->>'reason' = 'chain_reaches_recorder' and details->>'recorder' = @hr)
+            """, new { relayId, hr = hrId.ToString() }));
+        // so the engine hands the boss's work to the colleague, not to the administrator who recorded it
+        var (to, from) = await app.Db.Tx(async (c, tx) =>
+            await AssignmentResolver.Delegate(tx, bossId, new ProcessRow { Id = Guid.NewGuid(), Key = "loan" }, default));
+        Assert.Equal((relayId, (Guid?)bossId), (to, from));
+
+        // nor further down the chain, as far as the engine follows it (boss → relay → deputy → hr)
+        Assert.Equal(200, await Mine(relay, deputyId));
+        Assert.Equal(403, await Mine(deputy, hrId));
+        // nor when another administrator adds the last link on the delegate's behalf
+        await app.User("dc_hr2", levels: [BuiltinLevels.SecurityAdmin]);
+        Assert.Equal(403, await Delegate(await app.Login("dc_hr2"), deputyId, hrId));
+        Assert.Equal(0, await Live(deputyId, hrId));
+        // a link that never runs at the same time as the recorded delegation closes nothing
+        Assert.Equal(200, await deputy.Status(HttpMethod.Post, "/api/me/delegations",
+            new { toUserId = hrId, validFrom = Until.AddDays(2), validTo = Until.AddDays(5) }));
+        // and once the boss's delegation is revoked the chain is gone
+        var recorded = await app.Db.Scalar<Guid>("select id from iam.delegations where from_user = @bossId and revoked_at is null", new { bossId });
+        Assert.Equal(200, await hr.Status(HttpMethod.Delete, $"/api/admin/delegations/{recorded}"));
+        Assert.Equal(200, await deputy.Status(HttpMethod.Post, "/api/me/delegations", new { toUserId = hrId, validTo = Until }));
+
+        // a system administrator who could already do the work stays exempt
+        var sysId = await app.User("dc_sys", admin: true);
+        var clerkId = await app.User("dc_clerk");
+        var aideId = await app.User("dc_aide");
+        Assert.Equal(200, await Delegate(await app.Login("dc_sys"), clerkId, aideId));
+        Assert.Equal(200, await Mine(await app.Login("dc_aide"), sysId));
     }
 
     [DbFact]
