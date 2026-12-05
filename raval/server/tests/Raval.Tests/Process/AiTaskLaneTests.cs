@@ -74,7 +74,7 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             app.Ai.Responder = _ =>
             {
                 // two AI-lane workers: while the model answers one job, a second job of the task (if any) runs too
-                if (Interlocked.Increment(ref asked) == 1) app.RunJobs().GetAwaiter().GetResult();
+                if (Interlocked.Increment(ref asked) == 1) Task.Run(() => app.RunJobs()).GetAwaiter().GetResult();
                 return "پرونده کامل است.";
             };
             await app.RunJobs(TimeSpan.FromMinutes(1));
@@ -97,7 +97,7 @@ public class AiTaskLaneTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         app.Ai.Responder = _ =>
         {
             // two AI-lane workers: while the model answers one job, the other runs too
-            if (Interlocked.Increment(ref asked) == 1) app.RunJobs().GetAwaiter().GetResult();
+            if (Interlocked.Increment(ref asked) == 1) Task.Run(() => app.RunJobs()).GetAwaiter().GetResult();
             return "پاسخ";
         };
         try
