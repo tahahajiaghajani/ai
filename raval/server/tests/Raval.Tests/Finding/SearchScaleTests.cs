@@ -57,6 +57,17 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
         ],"settings":{"numbering":{"prefix":"SC-","digits":4},"titleTemplate":"{{customer}}"}}
         """)!.AsObject();
 
+    /// <summary>The number of forms so far (tests of the class grow them, in any order).</summary>
+    private Task<int> FormCount() => app.Database.Db.Scalar<int>("select count(*)::int from forms.forms where key like 'scale\\_%'");
+
+    /// <summary><paramref name="more"/> forms after those so far; the number of forms then.</summary>
+    private async Task<int> Grow(Setup s, int more)
+    {
+        var before = await FormCount();
+        await Forms(s, before + 1, before + more);
+        return before + more;
+    }
+
     /// <summary>Forms <paramref name="from"/>…<paramref name="to"/> with <see cref="PerForm"/> records each, written at once.</summary>
     private async Task Forms(Setup s, int from, int to)
     {
@@ -102,7 +113,15 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
     private sealed record Run(int Statements, TimeSpan Took, JsonObject Result, List<string> Sql);
 
     /// <summary>One search as the reader, counting the statements it sends (Npgsql's activities of this flow only).</summary>
-    private async Task<Run> Search(Setup s, string q, SearchLimits? limits = null)
+    private Task<Run> Search(Setup s, string q, SearchLimits? limits = null) =>
+        Counted(sp => ActivatorUtilities.CreateInstance<SearchService>(sp, limits ?? SearchLimits.Default)
+            .Search(s.Who, q, SearchService.MaxLimit, CancellationToken.None));
+
+    /// <summary>The reader's «کارهای من», a whole page, counting the statements it sends.</summary>
+    private Task<Run> Mine(Setup s) =>
+        Counted(sp => sp.GetRequiredService<MyWork>().List(s.Who, "all", 1, MyWork.MaxPageSize, CancellationToken.None));
+
+    private async Task<Run> Counted(Func<IServiceProvider, Task<JsonObject>> call)
     {
         var sql = new List<string>();
         using var listener = new ActivityListener
@@ -117,12 +136,11 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
         };
         ActivitySource.AddActivityListener(listener);
         using var scope = app.Services.CreateScope();
-        var search = ActivatorUtilities.CreateInstance<SearchService>(scope.ServiceProvider, limits ?? SearchLimits.Default);
         Counting.Value = true;
         try
         {
             var clock = Stopwatch.StartNew();
-            var result = await search.Search(s.Who, q, SearchService.MaxLimit, CancellationToken.None);
+            var result = await call(scope.ServiceProvider);
             var took = clock.Elapsed;
             // as a client reads it
             return new Run(sql.Count, took, JsonNode.Parse(result.ToJsonString())!.AsObject(), sql);
@@ -131,12 +149,14 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>Right after a permission change (nothing cached), then again.</summary>
-    private async Task<(Run Cold, Run Warm)> ColdAndWarm(Setup s, string q)
+    private Task<(Run Cold, Run Warm)> ColdAndWarm(Setup s, string q) => ColdAndWarm(() => Search(s, q));
+
+    private async Task<(Run Cold, Run Warm)> ColdAndWarm(Func<Task<Run>> run)
     {
         var access = app.Services.GetRequiredService<AccessService>();
         access.InvalidateSecurables();
         access.InvalidatePrincipals();
-        return (await Search(s, q), await Search(s, q));
+        return (await run(), await run());
     }
 
     private static JsonNode Group(JsonObject result, string kind) => result["groups"]!.AsArray().Single(g => g!["kind"]!.GetValue<string>() == kind)!;
@@ -162,11 +182,11 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
         var s = await Init();
         var (smallCold, smallWarm) = await ColdAndWarm(s, "SC-1405-0001");
         Assert.True(smallCold.Statements > 0, "Npgsql reports no statements");
-        await Forms(s, Base + 1, Grown);
+        await Grow(s, Grown - Base);
         var (largeCold, largeWarm) = await ColdAndWarm(s, "SC-1405-0001");
 
-        // as many statements over 400 forms as over 40, right after a permission change and once cached; the versions of
-        // the 360 new forms read in one statement
+        // as many statements over 400 forms as over 40 (360 more), right after a permission change and once cached; the
+        // versions of the 360 new forms read in one statement
         Assert.True(Statements(smallCold) == Statements(largeCold), Explain(smallCold, largeCold));
         Assert.True(smallWarm.Statements == largeWarm.Statements, Explain(smallWarm, largeWarm));
         Assert.Equal(1, largeCold.Statements - Statements(largeCold));
@@ -207,7 +227,7 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
             select f.key, r.number from forms.records r {RecordSecurity.Join} join forms.forms f on f.id = r.form_id
             where r.deleted_at is null and f.key like 'scale\_%' and {readable}
             """, args)).Select(x => (G: int.Parse(x.Key["scale_".Length..]), N: int.Parse(x.Number["SC-1405-".Length..]))).ToHashSet();
-        var forms = await app.Database.Db.Scalar<int>("select count(*)::int from forms.forms where key like 'scale\\_%'");
+        var forms = await FormCount();
         var expected = (from g in Enumerable.Range(1, forms) from n in Enumerable.Range(1, PerForm) where Readable(g, n) select (G: g, N: n)).ToHashSet();
         Assert.True(expected.SetEquals(admitted),
             $"admitted but not readable: {string.Join(", ", admitted.Except(expected).Take(10))}; readable but not admitted: {string.Join(", ", expected.Except(admitted).Take(10))}");
@@ -243,5 +263,44 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
             Assert.True(Group(spent.Result, kind)["timedOut"]!.GetValue<bool>(), kind);
         // and with time, the records come again
         Assert.NotEmpty(Group((await Search(s, "فهرست")).Result, "records")["items"]!.AsArray());
+    }
+
+    [DbFact]
+    public async Task MyWorkSendsAsManyStatementsOverMoreFormsAndHoldsOnlyWhatThePersonReads()
+    {
+        var s = await Init();
+        // the reader watches records 3 (branch A) and 4 (branch B) of every form
+        async Task Watch() => await app.Database.Db.Exec("""
+            insert into forms.record_watchers (record_id, user_id, watching, reason)
+            select r.id, @reader, true, 'manual' from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key like 'scale\_%' and r.number in ('SC-1405-0003', 'SC-1405-0004')
+            on conflict do nothing
+            """, new { reader = s.Reader });
+        await Watch();
+        var (smallCold, smallWarm) = await ColdAndWarm(() => Mine(s));
+        Assert.True(smallCold.Statements > 0, "Npgsql reports no statements");
+        var forms = await Grow(s, 200);
+        await Watch();
+        var (largeCold, largeWarm) = await ColdAndWarm(() => Mine(s));
+        Assert.True(Statements(smallCold) == Statements(largeCold), Explain(smallCold, largeCold));
+        Assert.True(smallWarm.Statements == largeWarm.Statements, Explain(smallWarm, largeWarm));
+        Assert.True(largeWarm.Took < SearchLimits.Default.GroupBudget, $"«کارهای من» took {largeWarm.Took.TotalMilliseconds:0} ms");
+
+        // exactly the watched records the reader reads: counted, and the page holds none other
+        var expected = (from g in Enumerable.Range(1, forms) from n in new[] { 3, 4 } where Readable(g, n) select (g, n)).Count();
+        var result = largeWarm.Result;
+        Assert.Equal(expected, result["total"]!.GetValue<long>());
+        Assert.Equal(expected, result["counts"]!["watching"]!.GetValue<long>());
+        Assert.Equal(0, result["counts"]!["owned"]!.GetValue<long>());
+        var keys = (await app.Database.Db.Query<(Guid Id, string Key)>("select id, key from forms.forms where key like 'scale\\_%'"))
+            .ToDictionary(x => x.Id.ToString(), x => int.Parse(x.Key["scale_".Length..]));
+        var items = result["items"]!.AsArray();
+        Assert.Equal(MyWork.MaxPageSize, items.Count);
+        Assert.All(items, i =>
+        {
+            var (g, n) = (keys[i!["formId"]!.GetValue<string>()], int.Parse(i["number"]!.GetValue<string>()["SC-1405-".Length..]));
+            Assert.True(n is 3 or 4 && Readable(g, n), $"record {n} of form {g} is not the reader's");
+            Assert.Equal(["watching"], i["reasons"]!.AsArray().Select(r => r!.GetValue<string>()));
+        });
     }
 }

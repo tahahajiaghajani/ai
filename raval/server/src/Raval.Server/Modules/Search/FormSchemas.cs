@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Raval.Core.Data;
 using Raval.Modules.Forms.Model;
@@ -20,6 +21,39 @@ public sealed class FormSchemas(Db db, SchemaCache cache)
         var result = new List<(FormRow, ParsedSchema)>(published.Count);
         foreach (var f in published)
             if (versions.TryGetValue((f.Id, f.CurrentVersion!.Value), out var schema)) result.Add((f, schema));
+        return result;
+    }
+
+    private readonly ConcurrentDictionary<(Guid Form, int Version), string[]> _responsible = new();
+
+    /// <summary>
+    /// The keys of «مسئول» user fields (<c>responsible</c>, type user or users) of every version of the given forms, from
+    /// the stored schemas without parsing them — every one, nested ones too, so a few more than
+    /// <see cref="Collaboration.ResponsibleFields"/> may count: a superset, for finding the records a person is named in.
+    /// Versions not read before are read in one query.
+    /// </summary>
+    public async Task<Dictionary<(Guid Form, int Version), string[]>> ResponsibleKeys(IEnumerable<FormRow> forms, CancellationToken ct)
+    {
+        var result = new Dictionary<(Guid, int), string[]>();
+        var missing = new List<(Guid Form, int Version)>();
+        foreach (var f in forms)
+            for (var v = 1; v <= (f.CurrentVersion ?? 0); v++)
+                if (_responsible.TryGetValue((f.Id, v), out var keys)) result[(f.Id, v)] = keys;
+                else missing.Add((f.Id, v));
+        if (missing.Count == 0) return result;
+        var rows = await db.Query<(Guid FormId, int Version, string[] Keys)>("""
+            select v.form_id, v.version,
+                   array(select distinct x->>'key' from jsonb_path_query(v.schema, 'lax $.** ? (@.responsible == true && (@.type == "user" || @.type == "users"))') x
+                         where jsonb_typeof(x->'key') = 'string' order by 1) as keys
+            from forms.form_versions v
+            join unnest(@forms::uuid[], @versions::int[]) as m(form_id, version) on m.form_id = v.form_id and m.version = v.version
+            """, new { forms = missing.Select(m => m.Form).ToArray(), versions = missing.Select(m => m.Version).ToArray() }, ct);
+        foreach (var r in rows)
+        {
+            // read inside a transaction they are kept once that committed, as the parsed versions are
+            db.AfterCommit(() => _responsible[(r.FormId, r.Version)] = r.Keys);
+            result[(r.FormId, r.Version)] = r.Keys;
+        }
         return result;
     }
 

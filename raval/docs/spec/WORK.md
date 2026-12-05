@@ -126,10 +126,11 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   a record the viewer cannot read never shows its title.
 
 ## E. Finding work: the header search and «کارهای من» — owner: finding
-Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `SearchModule`) with
-`RecordSecurity.AcrossForms` and `AccessService.Warm`, migration `0130_finding_work.sql`; web
-`web/src/app/GlobalSearch.tsx` in the header of `AppShell.tsx`; tests `tests/Raval.Tests/Finding/**`,
-`web/src/app/GlobalSearch.test.tsx`.
+Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyWork`, `SearchModule`) with
+`RecordSecurity.AcrossForms` and `AccessService.Warm`, migrations `0130_finding_work.sql`, `0131_my_work.sql`; web
+`web/src/app/GlobalSearch.tsx` in the header of `AppShell.tsx`, `web/src/modules/home/` (`MyWorkPage`, `MyWorkWidget`,
+`myWork.tsx`); tests `tests/Raval.Tests/Finding/**`, `web/src/app/GlobalSearch.test.tsx`,
+`web/src/modules/home/MyWork.test.tsx`.
 
 - **Header search** (`GET /api/search?q=&limit=`; 2–200 characters, bidi marks of a copied number removed; `limit`
   per group, default 6, at most 20): one box — Ctrl/⌘+K or «/» puts the cursor in it, Enter opens the first result —
@@ -154,10 +155,36 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `Sea
   `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most
   2 s (`SearchLimits`); a group that does not finish in time has its statement cancelled and answers empty with
   `timedOut`, the others still come.
-- **Acceptance:** a record the person cannot read (row filter, unique permissions, a form they may not browse, own
-  records only, deny) is never found, by words nor by number; one number finds its record in every form the person
+- **Acceptance (search):** a record the person cannot read (row filter, unique permissions, a form they may not browse,
+  own records only, deny) is never found, by words nor by number; one number finds its record in every form the person
   reads; a sensitive value or a field hidden from someone finds nothing; over 400 forms the search sends as many
   statements as over 40 and answers within its bound.
+- **«کارهای من»** (`GET /api/me/work?tab=&page=&pageSize=` → `{ tab, page, pageSize, total, counts, items }`; page size
+  20 by default, at most 100; menu «کار من» › «کارهای من» at `/my-work`, home widget «کارهای من در فرم‌ها»): one list,
+  latest change first, of the records of every published form the person may browse that are theirs, with a tab and a
+  count for each reason — `owned` (they own it), `assigned` (named in a «مسئول» user/users field of the record's
+  version or the current one), `watching` (as the record's watchers list counts: their own choice or a comment, having
+  created or owning it, being in a «مسئول» field — minus an «unwatch»), `mentioned` (named in a comment not deleted).
+  Each form's row-level security is in the one WHERE clause (`RecordSecurity.AcrossForms`), so a record the person can
+  no longer read — row filter, unique permissions, deny, a form they may not browse — leaves the list and the counts at
+  once. Being named in a field hidden from the person, or a sensitive one without ViewSensitive on the record, is not
+  told as `assigned` (it would tell the value); they still watch the record, as its page says. Statements do not grow
+  with the forms (`FormSchemas.ResponsibleKeys` finds the forms with «مسئول» fields without parsing every version).
+  Each item: `id`, `formId`, `formTitle`, `workspaceName`, `number`, `title` (masked when saved), `status`,
+  `statusLabel`, `updatedAt`, `version`, `reasons`, `link`, `assign`.
+- **«به من بسپار»** (`POST /api/me/work/assign { formId, recordId, expectedVersion }`; an item's `assign` is
+  `{ field, label }` when there is something for the person to take, else null): the person goes into the record's
+  first «مسئول» field (the record's version's definition first) that is not hidden or read-only for them and whose value
+  they see — a users field keeps the people already in it — or, when the record's version has no «مسئول» field, becomes
+  its owner (list design rights, as `$owner` anywhere). Done through the record patch path (`RecordPatch`): 404 for a
+  record or form they may not read or browse, 403 without edit rights or when none of the record's «مسئول» fields is
+  theirs to change, the case's open step and the form's rules, validation, 409 `version_conflict` with the current
+  version, history, audit (`record.updated` / `record.owner_changed`) and automation (`record.updated` rules on the
+  field) as any change. The answer is the patch's (`id, readable, version, record`) with `field, label, changed`
+  (`changed: false` — already theirs — writes no new version).
+- **Acceptance («کارهای من»):** the list and its counts hold only records the person may read and lose one as soon as
+  they may not; being named in a field hidden or masked for them is not told; «به من بسپار» goes through edit rights,
+  the version seen (409), history, audit and automation, and refuses an owner change to who may not design the list.
 
 ---
 
