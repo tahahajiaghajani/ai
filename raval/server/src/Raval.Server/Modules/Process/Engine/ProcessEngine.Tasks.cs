@@ -30,19 +30,26 @@ public sealed partial class ProcessEngine
         }, ct);
     }
 
-    /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing).</summary>
+    /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing). Acting
+    /// on it, they have it open (<see cref="Opened"/>): a forward to them can no longer be recalled.</summary>
     private async Task<Acting> Holder(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
     {
         var acting = await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
         await DemandMakerChecker(run, inst, task, acting, ct);
+        await Opened(run, acting, task, ct);
         return acting;
     }
 
-    /// <summary>Actions a case manager may take too (forward, CC): the holder (maker-checker applied), else a manager of the case (null).</summary>
+    /// <summary>Actions a case manager may take too (forward, CC): the holder (maker-checker applied; they have it open, as in
+    /// <see cref="Holder"/>), else a manager of the case (null).</summary>
     private async Task<Acting?> HolderOrManager(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
     {
         var acting = await ActingFor(who, task, inst.Process, ct);
-        if (acting is not null && !await MakerCheckerExcludes(run, inst, task, acting, ct)) return acting;
+        if (acting is not null && !await MakerCheckerExcludes(run, inst, task, acting, ct))
+        {
+            await Opened(run, acting, task, ct);
+            return acting;
+        }
         if (await CanManage(who, inst.Row, inst.Process, ct)) return null;
         if (acting is not null) throw MakerCheckerError();
         throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
@@ -351,6 +358,7 @@ public sealed partial class ProcessEngine
             if (!await CanContribute(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden();
             if (taskId is { } tid && !await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.tasks where id = @tid and instance_id = @instanceId)", new { tid, instanceId }, ct)))
                 throw ApiException.NotFound("کار پیدا نشد.");
+            await MarkCaseOpened(who, inst.Row, inst.Process, ct, run);
             await run.AddComment(instanceId, taskId, me, body);
             await run.Participant(instanceId, me, "commenter");
             await AffectCase(run, instanceId, taskId, ct);
@@ -383,6 +391,7 @@ public sealed partial class ProcessEngine
             var blobs = (await run.C.QueryAsync<(Guid Id, string FileName)>(run.Tx.Cmd(
                 "select id, file_name from core.blobs where id = any(@blobIds) and created_by = @me and scan_status <> 'infected'", new { blobIds, me }, ct))).ToList();
             if (blobs.Count == 0) throw ApiException.BadRequest("فایل‌ها پیدا نشدند؛ دوباره بارگذاری کنید.");
+            await MarkCaseOpened(who, inst.Row, inst.Process, ct, run);
             foreach (var b in blobs)
                 await run.C.ExecuteAsync(run.Tx.Cmd("""
                     insert into bpm.attachments (id, instance_id, task_id, blob_id, name, uploaded_by, created_at) values (@id, @instanceId, @taskId, @blob, @name, @me, @now)

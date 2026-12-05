@@ -229,14 +229,43 @@ public sealed partial class ProcessEngine
         await db.Scalar<bool>($"select exists(select 1 from bpm.tasks t join bpm.instances i on i.id = t.instance_id where t.id = @taskId and i.status = 'active' and {RecallableSql("t", "me")})",
             new { taskId, me = userId }, ct);
 
-    /// <summary>The task page was opened by someone who holds the task (not the one who just handed it over): a forward can no
-    /// longer be recalled. Only the first opening is kept.</summary>
-    public async Task MarkOpened(Guid userId, Guid taskId, CancellationToken ct) =>
-        await db.Exec($"""
-            update bpm.tasks t set opened_at = now(), opened_by = @me
-            where t.id = @taskId and t.opened_at is null and t.status = 'open'
-              and not exists (select 1 from ({LastHandoverSql("t")}) lh where lh.actor_id = @me)
-            """, new { taskId, me = userId }, ct);
+    /// <summary>SQL: @me, who holds task @taskId (not the one who last handed it over), has it open: a forward of it can no
+    /// longer be recalled. Only the first opening since the last handover is kept.</summary>
+    private static readonly string OpenedSql = $"""
+        update bpm.tasks t set opened_at = now(), opened_by = @me
+        where t.id = @taskId and t.opened_at is null and t.status in ('open', 'waiting')
+          and not exists (select 1 from ({LastHandoverSql("t")}) lh where lh.actor_id = @me)
+        """;
+
+    /// <summary>A holder acts on the task (an initial, a signature, a draft, a CC, a request for information …): they have it
+    /// open, whether or not they opened its page (the kartable's bulk actions do not).</summary>
+    private static Task Opened(EngineRun run, Acting acting, TaskRow task, CancellationToken ct) =>
+        run.C.ExecuteAsync(run.Tx.Cmd(OpenedSql, new { taskId = task.Id, me = acting.UserId }, ct));
+
+    /// <summary>
+    /// <paramref name="who"/> read the case — a task page of it, its page, its printout, its summary — or wrote in it (a
+    /// comment, a file): every open task of the case forwarded to them (to them, to someone they act for, or to a queue they
+    /// are in) counts as opened, so the forward can no longer be recalled (<see cref="Recall"/>). The one who forwarded it
+    /// does not count. Inside an engine run (<paramref name="run"/>) in its transaction.
+    /// </summary>
+    public async Task MarkCaseOpened(UserContext who, InstanceRow inst, ProcessRow p, CancellationToken ct, EngineRun? run = null)
+    {
+        if (who.User is not { } u) return;
+        var sql = $"""
+            select {TaskRow.Columns} from bpm.tasks t
+            where t.instance_id = @id and t.status in ('open', 'waiting') and t.opened_at is null
+              and exists (select 1 from ({LastHandoverSql("t")}) lh where lh.action = 'forward' and lh.actor_id <> @me)
+            """;
+        var forwarded = run is null
+            ? await db.Query<TaskRow>(sql, new { id = inst.Id, me = u.Id }, ct)
+            : await run.C.QueryAsync<TaskRow>(run.Tx.Cmd(sql, new { id = inst.Id, me = u.Id }, ct));
+        foreach (var t in forwarded.ToList())
+        {
+            if (await ActingFor(who, t, p, ct) is null) continue;
+            if (run is null) await db.Exec(OpenedSql, new { taskId = t.Id, me = u.Id }, ct);
+            else await run.C.ExecuteAsync(run.Tx.Cmd(OpenedSql, new { taskId = t.Id, me = u.Id }, ct));
+        }
+    }
 
     /// <summary>What a forward replaces, kept with it so a recall can put it back.</summary>
     private static JsonObject HolderState(TaskRow t) => new()
@@ -254,8 +283,9 @@ public sealed partial class ProcessEngine
     private static Guid[] Ids(JsonNode? list) => list is JsonArray a ? a.Select(x => x.G()).Where(x => x is not null).Select(x => x!.Value).ToArray() : [];
 
     /// <summary>
-    /// The forwarder takes a forward back («بازپس‌گیری») while nobody it went to has opened or claimed the task, and nobody has
-    /// changed its holder since: the holders before the forward get it again; the receiver is told.
+    /// The forwarder takes a forward back («بازپس‌گیری») while nobody it went to has opened, acted on or claimed the task, nor
+    /// read or written in its case (<see cref="MarkCaseOpened"/>), and nobody has changed its holder since: the holders before
+    /// the forward get it again; the receiver is told.
     /// </summary>
     public Task Recall(UserContext who, Guid taskId, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
@@ -271,7 +301,7 @@ public sealed partial class ProcessEngine
         var opened = await run.C.ExecuteScalarAsync<DateTime?>(run.Tx.Cmd("select opened_at from bpm.tasks where id = @id", new { id = task.Id }, ct));
         var targetType = forward["targetType"].S() ?? "user";
         if (opened is not null || (targetType != "user" && task.AssigneeId is not null))
-            throw ApiException.Conflict("گیرنده کار را باز کرده یا برداشته است؛ ارجاع دیگر پس گرفته نمی‌شود.", "opened");
+            throw ApiException.Conflict("گیرنده کار یا پروندهٔ آن را باز کرده، روی آن اقدامی کرده یا کار را برداشته است؛ ارجاع دیگر پس گرفته نمی‌شود.", "opened");
         var assignee = before["assigneeId"].G();
         if (assignee is { } back)
         {

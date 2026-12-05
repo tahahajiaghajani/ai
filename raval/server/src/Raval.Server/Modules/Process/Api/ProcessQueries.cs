@@ -616,8 +616,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var model = await models.Get(inst.VersionId, ct: ct);
         var contribute = rights.View;
 
-        // a holder opening the page has seen the task: a forward to them can no longer be recalled
-        if (acting is not null && task.Status == "open") await engine.MarkOpened(me, task.Id, ct);
+        // the page shows the case: a forward of this task (or of another of the case) to the reader can no longer be recalled
+        await engine.MarkCaseOpened(who, inst, p, ct);
 
         // form: schema + field states + data. Every viewer of the case reaches this page (CC, candidates, monitors): the data
         // is read the way the record page reads it (sensitive values masked without ViewSensitive, fields hidden for the
@@ -728,11 +728,12 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     /// The case file to print («نسخهٔ چاپی پرونده»), for anyone who may see the case: its header, the form data as the person
     /// reads it on the given step's page (else on the latest step with a form; monitors without one get the case data as the
     /// case page shows it to them), the steps, the history, every initial and signature (person, time, step, seal) and the
-    /// files. Printing is audited.
+    /// files. Printing is audited; a forward to the reader can no longer be recalled (<see cref="ProcessEngine.MarkCaseOpened"/>).
     /// </summary>
     public async Task<object> CaseFile(UserContext who, Guid id, Guid? taskId, AuditService audit, CancellationToken ct)
     {
         var (inst, p, rights) = await Instance(who, id, ct);
+        await engine.MarkCaseOpened(who, inst, p, ct);
         var formTask = taskId is { } tid
             ? await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @tid and instance_id = @id", new { tid, id }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.")
             : await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id = @id and form_key is not null and kind <> 'info' order by created_at desc, id desc limit 1", new { id }, ct);
@@ -793,6 +794,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     public async Task<object> InstanceDetail(UserContext who, Guid id, CancellationToken ct)
     {
         var (inst, p, rights) = await Instance(who, id, ct);
+        // the reader sees the whole case: a forward of a task of it to them can no longer be recalled
+        await engine.MarkCaseOpened(who, inst, p, ct);
         var version = await db.One<(int Version, string Xml)>("select version, bpmn_xml from bpm.process_versions where id = @v", new { v = inst.VersionId }, ct);
         version.Xml = await XmlFor(who, access, p, inst.VersionId, version.Xml, ct);
         var activity = (await db.Query<(string NodeId, bool Ended, string? Outcome)>("""

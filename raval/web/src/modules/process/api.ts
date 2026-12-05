@@ -134,7 +134,8 @@ export interface IncidentBulkResult {
   failed: number;
 }
 
-/** A case of the follow-up folder; recallTaskId is a forward of mine its receiver has not opened or claimed yet. */
+/** A case of the follow-up folder; recallTaskId is a forward of mine its receiver has not opened, acted on or claimed yet,
+ *  nor read or written in its case. */
 export interface FollowUpItem {
   instanceId: string;
   number?: string;

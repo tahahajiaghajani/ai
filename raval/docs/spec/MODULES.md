@@ -101,8 +101,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   count toward the account's lockout). **Bulk** complete (one outcome the selected steps share), forward (one
   receiver and margin note) and initial over up to 100 selected tasks, each through the same engine call and
   checks as the single action, with a result per task (`process.tasks_bulk` audits the whole). **Recall** of a
-  forward while its receiver (or a member of the queue it went to) has not opened or claimed it
-  (`bpm.tasks.opened_at`), back to the holder it replaced. **Printable case file**: letterhead, Jalali dates, the
+  forward while its receiver (or a member of the queue it went to) has not opened, acted on (a bulk initial too)
+  or claimed it, nor read the case (its page, printout or summary) or written in it (`bpm.tasks.opened_at`,
+  `ProcessEngine.MarkCaseOpened`), back to the holder it replaced. **Printable case file**: letterhead, Jalali dates, the
   step's form, the steps, initials and signatures with their seals, the history and the files; every opening
   is audited (`process.case_printed`).
 - **SLA risk where the work is done:** each open task of the current and group folders, and the task page, carries

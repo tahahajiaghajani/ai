@@ -327,6 +327,73 @@ public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
         Assert.Equal(member, (await app.OneTask(r.InstanceId)).AssigneeId);
     }
 
+    /// <summary>
+    /// The receiver need not open the task page to have the forward in hand: an act on the task from the kartable (a bulk
+    /// initial), reading the case anywhere — its page, its printout, its summary — and writing in it (a comment) each stop the
+    /// recall, for the receiver and for a member of the queue it went to. The forwarder's own reading and a monitor's do not.
+    /// </summary>
+    [DbFact]
+    public async Task AForwardIsNotRecalledOnceItsReceiverActedOnItOrReadTheCase()
+    {
+        var holder = await app.CreateUser(Uniq("ro_holder"));
+        var receiverName = Uniq("ro_rec");
+        var receiver = await app.CreateUser(receiverName);
+        var memberName = Uniq("ro_member");
+        var member = await app.CreateUser(memberName);
+        var team = await app.CreateGroup(Uniq("ro_team"), member);
+        var monitor = await app.CreateUser(Uniq("ro_mon"));
+        var init = await app.CreateUser(Uniq("ro_init"));
+        var p = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s1", B.UserTask(holder))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}"""));
+        await app.Grant(p.SecurableId, "user", monitor, Raval.Core.Access.BuiltinLevels.Monitor.Id);
+        var rc = await app.Login(receiverName);
+        var mc = await app.Login(memberName);
+
+        async Task<TaskRow> Forwarded(Guid to, string type)
+        {
+            var r = await app.Start(p, init, new { customer = "حساب ۱۲۳" });
+            var t = await app.OneTask(r.InstanceId);
+            await app.Engine(e => e.Forward(Ctx(holder), t.Id, new ForwardInput(to, type, "بررسی شود"), default));
+            await Q(q => q.InstanceDetail(Ctx(holder), r.InstanceId, default));
+            await Q(q => q.InstanceDetail(Ctx(monitor), r.InstanceId, default));
+            Assert.True((await Detail(holder, t.Id))["actions"]!["recall"]!.GetValue<bool>());
+            return t;
+        }
+        async Task Kept(TaskRow t, Guid? with, string how)
+        {
+            Assert.False((await Detail(holder, t.Id))["actions"]!["recall"]!.GetValue<bool>(), how);
+            var refused = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Recall(Ctx(holder), t.Id, default)));
+            Assert.Equal("opened", refused.Code);
+            Assert.Equal(with, (await app.OneTask(t.InstanceId)).AssigneeId);
+        }
+
+        var bulk = await Forwarded(receiver, "user");
+        var (status, body) = await Post(rc, "/api/tasks/bulk", new { action = "paraf", taskIds = new[] { bulk.Id } });
+        Assert.Equal(200, status);
+        Assert.Equal(1, body!["done"]!.GetValue<int>());
+        await Kept(bulk, receiver, "bulk initial");
+
+        var page = await Forwarded(receiver, "user");
+        Assert.Equal(HttpStatusCode.OK, (await rc.GetAsync($"/api/instances/{page.InstanceId}")).StatusCode);
+        await Kept(page, receiver, "case page");
+
+        var print = await Forwarded(receiver, "user");
+        Assert.Equal(HttpStatusCode.OK, (await rc.GetAsync($"/api/instances/{print.InstanceId}/print")).StatusCode);
+        await Kept(print, receiver, "printout");
+
+        var summary = await Forwarded(receiver, "user");
+        Assert.Equal(HttpStatusCode.OK, (await rc.PostAsJsonAsync($"/api/instances/{summary.InstanceId}/ai/summary", new { })).StatusCode);
+        await Kept(summary, receiver, "summary");
+
+        var comment = await Forwarded(receiver, "user");
+        await app.Engine(e => e.Comment(Ctx(receiver), comment.InstanceId, null, "مدارک را دیدم", default));
+        await Kept(comment, receiver, "comment");
+
+        // a forward to a queue: a member reading the case has it in hand, though nobody claimed it
+        var queue = await Forwarded(team, "group");
+        Assert.Equal(HttpStatusCode.OK, (await mc.GetAsync($"/api/instances/{queue.InstanceId}")).StatusCode);
+        await Kept(queue, null, "queue member's case page");
+    }
+
     [DbFact]
     public async Task ATaskReturnsToAnyEarlierStepOfTheCasesPath()
     {
