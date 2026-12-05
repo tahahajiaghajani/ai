@@ -194,6 +194,8 @@
       { "condition": { "field": "at", "op": "eq", "value": ["1404/07/01"] }, "matches": [] },
       { "condition": { "field": "at", "op": "between", "value": [["1404/06/31"], "1404/07/01"] }, "matches": [] },
       { "condition": { "field": "at", "op": "eq", "value": "abc" }, "matches": [] },
+      { "condition": { "field": "at", "op": "ne", "value": ["1404/07/01"] }, "matches": [0, 1, 2, 3, 4, 5, 6] },
+      { "condition": { "field": "at", "op": "ne", "value": "abc" }, "matches": [0, 1, 2, 3, 4, 5, 6] },
       { "condition": { "field": "at", "op": "in", "value": [] }, "matches": [] },
       { "condition": { "field": "at", "op": "nin", "value": [] }, "matches": [0, 1, 2, 3, 4, 5, 6] },
       { "condition": { "field": "at", "op": "eq", "value": "" }, "matches": [6] },

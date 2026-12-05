@@ -22,6 +22,7 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         new() { ["amount"] = 1500, ["city"] = "تهران", ["tags"] = new JsonArray("a", "b"), ["owner"] = "11111111-1111-1111-1111-111111111111" },
         new() { ["amount"] = "۲۰۰", ["city"] = "شيراز", ["tags"] = new JsonArray("c") },
         new() { ["amount"] = 50, ["city"] = "" },
+        new() { ["city"] = "  " },
     ];
 
     public static TheoryData<string> Conditions() =>
@@ -36,6 +37,8 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         """{"field":"city","op":"in","value":["تهران","مشهد"]}""",
         """{"field":"tags","op":"contains","value":"b"}""",
         """{"field":"owner","op":"isMe"}""",
+        // a missing number differs from a value a number column cannot read
+        """{"field":"amount","op":"ne","value":"abc"}""",
     ];
 
     [Theory]

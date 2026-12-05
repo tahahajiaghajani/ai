@@ -737,11 +737,12 @@ public sealed class ConditionSql
                 return $"(right(core.fa_normalize({col}::text), length(core.fa_normalize({P(ConditionEvaluator.Str(right))}))) = core.fa_normalize({P(ConditionEvaluator.Str(right))}))";
             case "eq":
                 return Equal(right);
+            // the negation of eq, as the evaluator's !Equal: a missing value differs from every value — also from one the
+            // column's type cannot read (an array, or text that is no date on a Date column), which Typed makes null and
+            // "is distinct from" would find equal to a missing value
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
-                if (isArray) return "true";
-                if (Special(right) || kind == FieldKind.Text && LikeArray(right)) return $"(({Equal(right)}) is not true)";
-                return $"({lhs} is distinct from {Typed(right)})";
+                return $"(({Equal(right)}) is not true)";
             case "gt": return Ordered(">", right);
             case "gte": return Ordered(">=", right);
             case "lt": return Ordered("<", right);
