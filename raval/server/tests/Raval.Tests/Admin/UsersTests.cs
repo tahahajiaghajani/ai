@@ -237,6 +237,50 @@ public class UsersTests(AdminApp app) : IClassFixture<AdminApp>
             """, new { plain = plainId.ToString() }));
     }
 
+    /// <summary>A unit is named by its code or by a name only one unit has: a name several units share is refused, not
+    /// guessed (the import used to put the user in whichever of them came first) — unless it names the unit an updated user
+    /// is in already, as an export writes a unit without a code.</summary>
+    [DbFact]
+    public async Task AUnitNameSeveralUnitsShareIsRefusedNotGuessed()
+    {
+        var tag = Guid.NewGuid().ToString("N")[..6];
+        await app.User("impu_" + tag, admin: true);
+        var admin = await app.Login("impu_" + tag);
+        var name = "شعبه مرکزی " + tag;
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        foreach (var id in new[] { first, second })
+            await app.Db.Exec("insert into iam.org_units (id, parent_id, name, kind) values (@id, '00000000-0000-0000-0003-000000000001', @name, 'branch')", new { id, name });
+        var inSecond = await app.User("impu_in_" + tag, orgUnitId: second);
+        await app.User("impu_out_" + tag);
+
+        async Task<JsonNode> Preview(string mode, params string[] lines)
+        {
+            var csv = new StringBuilder("نام کاربری,نام نمایشی,کد واحد\n");
+            foreach (var line in lines) csv.Append(line).Append('\n');
+            using var form = new MultipartFormDataContent();
+            form.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(csv.ToString())), "file", "users.csv");
+            return await (await admin.PostAsync($"/api/admin/users/import/preview?mode={mode}", form)).Json();
+        }
+        static string[] Errors(JsonNode row) => row["errors"]!.AsArray().Select(e => e!.GetValue<string>()).ToArray();
+
+        // a new user, or one in another unit: refused, with what to write instead
+        var refused = await Preview("upsert", $"impu_new_{tag},کاربر تازه,{name}", $"impu_out_{tag},کاربر بیرون,{name}");
+        foreach (var row in refused["rows"]!.AsArray())
+        {
+            Assert.Equal("error", row!.Str("action"));
+            Assert.Contains(Errors(row), e => e.Contains($"«{name}»") && e.Contains("کد واحد"));
+        }
+        // the user already in one of them keeps it
+        var kept = await Preview("upsert", $"impu_in_{tag},کاربر درون,{name}");
+        var keptRow = kept["rows"]![0]!;
+        Assert.Equal("update", keptRow.Str("action"));
+        await admin.PostJson("/api/admin/users/import", new { rows = new[] { keptRow["data"] }, mode = "upsert", source = "local" });
+        Assert.Equal(second, await app.Db.Scalar<Guid?>("select org_unit_id from iam.users where id = @inSecond", new { inSecond }));
+        Assert.Equal("کاربر درون", await app.Db.Scalar<string>("select display_name from iam.users where id = @inSecond", new { inSecond }));
+        Assert.Null(await app.Db.Scalar<Guid?>("select id from iam.users where username = @u", new { u = "impu_new_" + tag }));
+    }
+
     [DbFact]
     public async Task ImportPreviewCommitAndExport()
     {
