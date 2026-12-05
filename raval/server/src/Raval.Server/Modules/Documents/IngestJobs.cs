@@ -263,7 +263,8 @@ public sealed class EmbedJob(Db db, IAiGateway ai, VectorIndexes vectors, Settin
 
 /// <summary>docs.embed-sweep (recurring, and queued when a library's AI is turned on): makes sure the active model has
 /// its vector index, queues chunks that were never embedded (model was down, the library's AI was off) and re-embeds
-/// chunks of an older model (Bulk), then drops unused indexes. Chunks of libraries whose AI is off are left alone.</summary>
+/// chunks of an older model (Bulk), then drops unused indexes. Chunks of libraries whose AI is off are not embedded; their
+/// vectors of an older model are dropped (those of the active model are kept, unused, for when it is turned on again).</summary>
 public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIndexes vectors) : IJobHandler
 {
     public const string KindName = "docs.embed-sweep";
@@ -279,6 +280,13 @@ public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIn
         await vectors.Ensure(model, ai.EmbeddingDimensions, ct);
         var old = (await db.Query<string>("select distinct model from docs.vector_indexes where model <> @model", new { model }, ct)).ToArray();
         var open = LibrarySettings.AiOpenSql("l");
+        // vectors of an older model in a library whose AI is off are never used nor made again (its AI turned on, the
+        // missing ones are made with the active model): dropped, so the older model's index can go
+        var dropped = old.Length == 0 ? 0 : await db.Exec($"""
+            update docs.chunks set embedding = null, embed_model = null
+            where id in (select c.id from docs.chunks c join docs.documents d on d.id = c.document_id join docs.libraries l on l.id = d.library_id
+                         where c.embed_model = any(@old) and not {open} limit 5000)
+            """, new { old }, ct);
         var stale = old.Length == 0 ? [] : (await db.Query<Guid>($"""
             select distinct c.version_id from docs.chunks c join docs.documents d on d.id = c.document_id and d.deleted_at is null
             join docs.libraries l on l.id = d.library_id
@@ -294,7 +302,7 @@ public sealed class EmbedSweepJob(Db db, IAiGateway ai, JobQueue queue, VectorIn
         foreach (var v in stale)
             await queue.Enqueue(Lanes.Ingest, EmbedJob.KindName, new { versionId = v, bulk = true }, new EnqueueOptions(-10, DedupeKey: "docs.embed:" + v), ct: ct);
         await vectors.DropUnused(model, ct);
-        return new JsonObject { ["missing"] = missing.Count, ["stale"] = stale.Count };
+        return new JsonObject { ["missing"] = missing.Count, ["stale"] = stale.Count, ["dropped"] = dropped };
     }
 }
 

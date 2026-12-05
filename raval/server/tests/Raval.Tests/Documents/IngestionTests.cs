@@ -50,16 +50,19 @@ public class IngestionTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task AChangedEmbeddingModelIsReEmbeddedAndItsOldIndexDropped()
     {
-        var (admin, _, lib) = await Setup("remb", new { aiEnabled = true }); // only a library whose AI is on is embedded
+        var (admin, ws, lib) = await Setup("remb", new { aiEnabled = true }); // only a library whose AI is on is embedded
         var doc = await UploadId(admin, lib, "متن.txt", "متن آزمایشی برای بردارسازی دوباره با مدل تازه.");
+        // a library whose AI is off, with vectors of the old model (made while it was on)
+        var off = await UploadId(admin, await Library(admin, ws, "remb-off-lib"), "خاموش.txt", "متن کتابخانه‌ای که هوش مصنوعی آن خاموش است.");
         await WaitJobs(app);
         var vectors = app.Services.GetRequiredService<VectorIndexes>();
-        Guid versionId;
+        Guid versionId, offVersionId;
         await using (var c = await app.Database.Db.OpenAsync())
         {
             // as if an older three-dimensional model had embedded the chunks
-            await c.ExecuteAsync("update docs.chunks set embedding = '[1,0,0]'::vector, embed_model = 'old-model' where document_id = @doc", new { doc });
+            await c.ExecuteAsync("update docs.chunks set embedding = '[1,0,0]'::vector, embed_model = 'old-model' where document_id = any(@ids)", new { ids = new[] { doc, off } });
             versionId = await c.ExecuteScalarAsync<Guid>("select current_version_id from docs.documents where id = @doc", new { doc });
+            offVersionId = await c.ExecuteScalarAsync<Guid>("select current_version_id from docs.documents where id = @off", new { off });
         }
         await vectors.Ensure("old-model", 3);
         var oldIndex = VectorIndexes.Name("old-model", 3);
@@ -69,9 +72,15 @@ public class IngestionTests(TestApp app) : IClassFixture<TestApp>
         var r = await sweep.Sweep();
         Assert.Equal(1, r["stale"]!.GetValue<int>());
         await using (var c = await app.Database.Db.OpenAsync())
+        {
             Assert.True(await c.ExecuteScalarAsync<bool>("""
                 select exists(select 1 from core.jobs where kind = 'docs.embed' and priority = -10 and payload->>'versionId' = @v and (payload->>'bulk')::boolean)
                 """, new { v = versionId.ToString() }));
+            // the library whose AI is off is not embedded again; its vectors of the old model, never to be used, are dropped
+            Assert.False(await c.ExecuteScalarAsync<bool>("select exists(select 1 from core.jobs where kind = 'docs.embed' and payload->>'versionId' = @v)",
+                new { v = offVersionId.ToString() }));
+            Assert.Equal(0, await c.ExecuteScalarAsync<long>("select count(*) from docs.chunks where document_id = @off and (embedding is not null or embed_model is not null)", new { off }));
+        }
 
         // bulk work waits for off-peak hours; run the queued step here
         var handler = scope.ServiceProvider.GetRequiredService<EmbedJob>();
