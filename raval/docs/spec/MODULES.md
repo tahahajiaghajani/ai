@@ -159,8 +159,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   pins; versions published before 0241 were pinned to the table's version at the upgrade). Each decision records
   on its step (`bpm.activity_log.data.decision`, shown in the case history) the table, its version, the hit
   policy and the matched rules (numbered from 1) — never input or output values. The table page lists the
-  process versions deciding with it (`usedBy`). Deleting a table the current version of a live process decides
-  with is refused (409 `in_use`); otherwise it is soft-deleted (gone from lists, pickers and new models, key
+  process versions deciding with it (`usedBy`, trimmed like the process list). Deleting a table the current version
+  of a live process decides with is refused (409 `in_use`, naming the processes as `usedBy` does and only counting
+  those the person may not see); otherwise it is soft-deleted (gone from lists, pickers and new models, key
   free again) and kept with its versions for the older process versions pinned to it (`keptFor`); the database
   refuses to remove a pinned table version.
 - **Kartable (Persian inbox):** folders current (assigned or claimable by me/my groups/units/roles), follow-up

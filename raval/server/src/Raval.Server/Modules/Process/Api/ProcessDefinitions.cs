@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dapper;
@@ -8,6 +9,7 @@ using Raval.Core.Data;
 using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
+using Raval.Core.Persian;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
@@ -329,14 +331,27 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
             // locked first: a version being published with the table finishes (and is counted) before the check
             if (await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select id from bpm.decisions where id = @id and deleted_at is null for update", new { id }, ct)) is null)
                 throw ApiException.NotFound("جدول تصمیم پیدا نشد.");
-            var live = (await c.QueryAsync<string>(tx.Cmd("""
-                select distinct p.name from bpm.process_decisions pd
+            var live = (await c.QueryAsync<(string Name, Guid SecurableId)>(tx.Cmd("""
+                select distinct p.name, p.securable_id from bpm.process_decisions pd
                 join bpm.process_versions v on v.id = pd.version_id
                 join bpm.processes p on p.id = v.process_id and p.current_version = v.version
                 where pd.decision_id = @id and p.deleted_at is null order by p.name
                 """, new { id }, ct))).ToList();
             if (live.Count > 0)
-                throw ApiException.Conflict($"نسخهٔ جاری فرایند «{string.Join("، ", live)}» با این جدول تصمیم می‌گیرد؛ نخست نسخه‌ای بی این جدول منتشر کنید.", "in_use");
+            {
+                // named as the table's «usedBy» names them (trimmed like the process list); the others only counted
+                var named = new List<string>();
+                foreach (var l in live)
+                {
+                    var pp = await access.Effective(who, l.SecurableId, ct);
+                    if (pp.Has(Perm.BrowseStructure) || pp.Has(Perm.DesignProcess)) named.Add(l.Name);
+                }
+                var hidden = PersianText.ToPersianDigits((live.Count - named.Count).ToString(CultureInfo.InvariantCulture));
+                var which = named.Count == 0 ? $"{hidden} فرایند که به آن دسترسی ندارید"
+                    : named.Count == live.Count ? $"فرایند «{string.Join("، ", named)}»"
+                    : $"فرایند «{string.Join("، ", named)}» و {hidden} فرایند دیگر که به آن دسترسی ندارید";
+                throw ApiException.Conflict($"نسخهٔ جاری {which} با این جدول تصمیم می‌گیرد؛ نخست نسخه‌ای بی این جدول منتشر کنید.", "in_use");
+            }
             kept = await c.ExecuteScalarAsync<int>(tx.Cmd("select count(distinct version_id)::int from bpm.process_decisions where decision_id = @id", new { id }, ct));
             await c.ExecuteAsync(tx.Cmd("update bpm.decisions set deleted_at = now(), updated_at = now() where id = @id", new { id }, ct));
             await audit.Write(who, "decision.deleted", "decision", id.ToString(), new { key = row.Key, keptFor = kept }, row.WorkspaceId, tx, ct);

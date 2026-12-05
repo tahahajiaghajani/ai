@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using Raval.Core.Access;
 using Raval.Core.Data;
 using Raval.Core.Seed;
 using Raval.Modules.Bpm.Api;
@@ -210,6 +211,51 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, drop.SqlState);
         // and the key is free again in the workspace
         Assert.NotEqual(id, await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix()));
+    }
+
+    /// <summary>The refusal names the processes as the table's «usedBy» does — those the designer may see — and only
+    /// counts the others.</summary>
+    [DbFact]
+    public async Task TheDeleteRefusalNamesOnlyTheProcessesTheDesignerMaySee()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_hid"));
+        var designerName = Uniq("dg_des");
+        var designer = await app.CreateUser(designerName);
+        var key = Uniq("authority");
+        var ws = (await c.PostJson("/api/workspaces", new { name = "فضای " + key, key = Uniq("hidden") }))["id"]!.GetValue<Guid>();
+        await app.Grant((await c.GetJson($"/api/workspaces/{ws}"))["securableId"]!.GetValue<Guid>(), "user", designer, BuiltinLevels.Design.Id);
+        var id = await CreateTable(c, ws, key, Matrix());
+        async Task<ProcessRow> Deciding(string name)
+        {
+            var pid = (await c.PostJson("/api/processes", new { workspaceId = ws, key = Uniq("dgp"), name }))["id"]!.GetValue<Guid>();
+            await c.PostJson($"/api/processes/{pid}/publish", new { xml = RuleAfterAPerson(u, key) });
+            return await Current(pid);
+        }
+        var seen = await Deciding("فرایند دیدنی " + key);
+        var hidden = await Deciding("فرایند محرمانهٔ " + key);
+        await c.PostJson($"/api/securables/{hidden.SecurableId}/inheritance", new { action = "break", copy = false });
+        var d = await app.Login(designerName);
+        Assert.Equal([seen.Id], (await d.GetJson($"/api/decisions/{id}"))["usedBy"]!.AsArray().Select(x => x!["processId"]!.GetValue<Guid>()));
+
+        async Task<string> Refusal()
+        {
+            var r = await d.DeleteAsync($"/api/decisions/{id}");
+            Assert.Equal(HttpStatusCode.Conflict, r.StatusCode);
+            return JsonNode.Parse(await r.Content.ReadAsStringAsync())!["title"]!.GetValue<string>();
+        }
+        var both = await Refusal();
+        Assert.Contains($"«{seen.Name}»", both);
+        Assert.Contains("۱ فرایند دیگر", both);
+        Assert.DoesNotContain(hidden.Name, both);
+        // only the hidden one left: counted, never named
+        await Publish(seen.Id, WithoutRule(u));
+        var one = await Refusal();
+        Assert.Contains("۱ فرایند", one);
+        Assert.DoesNotContain(hidden.Name, one);
+        Assert.DoesNotContain(seen.Name, one);
+        // the administrator sees both
+        Assert.Contains(hidden.Name, JsonNode.Parse(await (await c.DeleteAsync($"/api/decisions/{id}")).Content.ReadAsStringAsync())!["title"]!.GetValue<string>());
     }
 
     [DbFact]
