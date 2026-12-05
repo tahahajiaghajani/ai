@@ -66,10 +66,11 @@ const eq = (a: unknown, b: unknown) => {
   if ((typeof a === "number" || typeof b === "number") && x !== null && y !== null) return x === y;
   return normalize(str(a)) === normalize(str(b));
 };
-// eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value — it equals none, only a
-// blank one while it is empty (contains asks what it holds); ordering needs one value on each side
-const equal = (left: unknown, right: unknown) => !(Array.isArray(left) && left.length > 0) && eq(left, right);
-const orderable = (left: unknown, right: unknown) => !blank(left) && !blank(right) && !Array.isArray(left);
+// eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text that is the
+// JSON of a non-empty array — it equals none, an empty array only a blank value (contains asks what it holds); ordering
+// needs one value on each side
+const equal = (left: unknown, right: unknown) => !several(left) && eq(left, right);
+const orderable = (left: unknown, right: unknown) => !blank(left) && !blank(right) && !several(left);
 
 // ---------------------------------------------------------------- rows (ConditionEvaluator.Row, Holds, SameJson)
 
@@ -167,14 +168,24 @@ function holds(elements: unknown[], value: unknown): boolean {
   });
 }
 
-/** The elements of a text that is the JSON of an array, when the value is a row (a process variable the server's SQL reads
- * as text holds rows as the array does); null for other texts and values. */
-function arrayInText(text: unknown, value: unknown): unknown[] | null {
-  if (typeof text !== "string" || !row(value)) return null;
+/** The elements of a text that is the JSON of an array jsonb can hold, as the server reads such a text (a process variable
+ * its SQL reads as text); null for other values. */
+function arrayText(text: unknown): unknown[] | null {
+  if (typeof text !== "string" || !text.includes("[")) return null;
   const t = normalize(text);
   if (!/^[ \t\r\n]*\[/.test(t)) return null;
   const parsed = parseJson(t);
   return Array.isArray(parsed) && storable(normalized(parsed)) ? parsed : null;
+}
+
+/** Several values: a non-empty array, or a text that is the JSON of one (ConditionEvaluator.Several). */
+function several(v: unknown): boolean {
+  return Array.isArray(v) ? v.length > 0 : (arrayText(v)?.length ?? 0) > 0;
+}
+
+/** A text that is the JSON of an array holds a row as the array does; other values it holds as any text (null). */
+function arrayInText(text: unknown, value: unknown): unknown[] | null {
+  return row(value) ? arrayText(text) : null;
 }
 
 const cmp = (a: unknown, b: unknown) => {

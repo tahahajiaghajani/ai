@@ -48,6 +48,8 @@ describe("parity with the server's ConditionEvaluator", () => {
 interface Shared {
   records: { items?: unknown[]; tags?: string[] }[];
   cases: { condition: { field: string; op: string; value?: unknown }; matches: number[] }[];
+  /** a process variable (or a text field) holding an array or the JSON text of one */
+  variables: { records: { items?: unknown }[]; cases: { condition: Condition; matches: number[] }[] };
 }
 
 // the test file's own location when it is a file: URL, else the project folder vitest runs in (raval/web)
@@ -77,5 +79,13 @@ describe("arrays and a grid's rows, as the server reads them", () => {
       // a row looked for in the JSON text of an array (a process variable the server's SQL reads as text)
       if (condition.field === "items" && (condition.op === "contains" || condition.op === "ncontains") && isRowValue(condition.value))
         expect(selected(c, (r, k) => (k === "items" && r.items ? "[" + r.items.map(asText).join(",") + "]" : undefined))).toEqual(matches);
+    });
+});
+
+describe("a variable holding an array or the JSON text of one, as the server reads it", () => {
+  const { records, cases } = shared.variables;
+  for (const { condition, matches } of cases)
+    it(JSON.stringify(condition), () => {
+      expect(records.map((r, i) => (evaluate(condition, (k) => (r as Record<string, unknown>)[k]) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
     });
 });

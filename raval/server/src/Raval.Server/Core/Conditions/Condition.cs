@@ -20,9 +20,10 @@ namespace Raval.Core.Conditions;
 /// Refs: user.id, user.username, user.title, user.employeeNo, user.managerId, user.orgUnitId, user.orgUnitPath, user.groups, user.roles, user.attributes.X,
 /// env.now, env.today, env.hour, env.weekday (0 = Saturday), env.ip.
 /// Arrays (tags, multi-selects, a grid's rows): contains/ncontains ask what they hold — a row (an object, or its JSON text: a
-/// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none); a text that
-/// is the JSON of an array (a process variable SQL reads as text) holds rows alike. An array is no single value: eq, in,
-/// ordering and the date operators never hold for it (ne and nin always), except that an empty one equals a blank value.
+/// grid's row) as a JSON value, numbers exactly, as jsonb compares them (a row jsonb cannot hold is held by none). An array is
+/// no single value: eq, in, ordering and the date operators never hold for it (ne and nin always), except that an empty one
+/// equals a blank value. A text that is the JSON of an array (a process variable SQL reads as text) holds rows as the array
+/// does and, when the array is not empty, is no single value either.
 /// <see cref="ConditionEvaluator"/> evaluates it in memory and <see cref="ConditionSql"/> compiles it to SQL;
 /// tests keep both equal (tests/ConditionTests.cs). The web app has the same evaluator (web/src/lib/conditions.ts).
 /// </summary>
@@ -160,8 +161,8 @@ public static class ConditionEvaluator
             case "endsWith": return Norm(left).EndsWith(Norm(right), StringComparison.Ordinal);
             case "eq": return Equal(left, right);
             case "ne": return !Equal(left, right);
-            // ordering needs one value on each side: a missing or empty value, or an array, is neither smaller nor larger
-            // (as in SQL and the browser)
+            // ordering needs one value on each side: a missing or empty value, or several (an array, or the JSON text of
+            // one), is neither smaller nor larger (as in SQL and the browser)
             case "gt": return Orderable(left, right) && Compare(left, right) > 0;
             case "gte": return Orderable(left, right) && Compare(left, right) >= 0;
             case "lt": return Orderable(left, right) && Compare(left, right) < 0;
@@ -228,13 +229,20 @@ public static class ConditionEvaluator
         return string.Equals(Norm(a), Norm(b), StringComparison.Ordinal);
     }
 
-    /// <summary>eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value — it equals
-    /// none, only a blank one while it is empty (contains asks what it holds); anything else as <see cref="EqualsLoose"/>
-    /// has it. ConditionSql compiles these to constants for array columns (text[] = text would fail).</summary>
-    private static bool Equal(JsonNode? left, JsonNode? right) => left is not JsonArray { Count: > 0 } && EqualsLoose(left, right);
+    /// <summary>eq and in: an array (tags, a multi-select, a grid's rows) holds values but is no single value, nor is a text
+    /// that is the JSON of a non-empty array (<see cref="Several"/>) — it equals none, an empty array only a blank value
+    /// (contains asks what it holds); anything else as <see cref="EqualsLoose"/> has it. ConditionSql compiles these to
+    /// constants for array columns (text[] = text would fail) and leaves such texts out of text comparisons.</summary>
+    private static bool Equal(JsonNode? left, JsonNode? right) => !Several(left) && EqualsLoose(left, right);
 
-    /// <summary>Ordering needs one value on each side: a missing or blank value, or an array, is neither smaller nor larger.</summary>
-    private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && left is not JsonArray;
+    /// <summary>Ordering needs one value on each side: a missing or blank value, or several (<see cref="Several"/>), is
+    /// neither smaller nor larger.</summary>
+    private static bool Orderable(JsonNode? left, JsonNode? right) => !IsBlank(left) && !IsBlank(right) && !Several(left);
+
+    /// <summary>Several values: a non-empty array, or a text that is the JSON of one (<see cref="ArrayText"/>). A process's
+    /// variable holding an array reaches memory as the array (ProcessEngine.InstanceField) and SQL as its JSON text
+    /// (ProcessQueries.InstanceColumn); both are several values.</summary>
+    private static bool Several(JsonNode? n) => n is JsonArray { Count: > 0 } || ArrayText(n) is { Count: > 0 };
 
     /// <summary>
     /// Whether an array holds <paramref name="value"/>. A row — an object, or its JSON text — is held when an element is the
@@ -249,19 +257,23 @@ public static class ConditionEvaluator
             : elements.Any(x => EqualsLoose(x, value));
 
     /// <summary>
-    /// The elements of a text that is the JSON of an array, when <paramref name="value"/> is a row: such a text holds rows
-    /// as the array does. A process's variables reach SQL as their JSON text (ProcessQueries.InstanceColumn) and memory as
-    /// JSON (ProcessEngine.InstanceField); ConditionSql reads the text alike. Null for any other text or value, and for JSON
-    /// jsonb cannot hold, which SQL reads as text.
+    /// The elements of a text that is the JSON of an array, as ConditionSql reads such a text (normalised, then as jsonb): a
+    /// process's variables reach SQL as their JSON text (ProcessQueries.InstanceColumn) and memory as JSON
+    /// (ProcessEngine.InstanceField). Null for any other value, and for JSON jsonb cannot hold, which SQL reads as text.
     /// </summary>
-    private static JsonArray? ArrayInText(JsonNode? text, JsonNode? value)
+    private static JsonArray? ArrayText(JsonNode? text)
     {
-        if (text is not JsonValue v || v.GetValueKind() != JsonValueKind.String || Row(value) is null) return null;
+        // normalising never makes a '[': most texts are known not to be one without it
+        if (text is not JsonValue v || v.GetValueKind() != JsonValueKind.String || !v.GetValue<string>().Contains('[')) return null;
         var normalized = PersianText.Normalize(v.GetValue<string>());
         if (!normalized.AsSpan().TrimStart(" \t\r\n").StartsWith("[")) return null;
         try { return JsonNode.Parse(normalized) is JsonArray a && Storable(a) ? a : null; }
         catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException) { return null; }
     }
+
+    /// <summary>A text that is the JSON of an array holds a row (<paramref name="value"/>) as the array does
+    /// (<see cref="ArrayText"/>); other values it holds as any text, by its words (null).</summary>
+    private static JsonArray? ArrayInText(JsonNode? text, JsonNode? value) => Row(value) is null ? null : ArrayText(text);
 
     /// <summary>
     /// A grid's row as conditions compare it: a JSON object, given as one or as its JSON text, with its names and texts
@@ -465,13 +477,22 @@ public sealed class ConditionSql
         // blank one while empty), orders against none and is no date, as ConditionEvaluator.Equal and Orderable have it
         var isArray = kind is FieldKind.TextArray or FieldKind.UuidArray;
         var emptyArray = $"coalesce(cardinality({col}), 0) = 0";
+        // nor is a text that is the JSON of a non-empty array (a process variable, read as text; ConditionEvaluator.Several):
+        // text comparisons leave it out — those with a value that could be such a text (eq, in) and every ordering
+        string NotSeveral()
+        {
+            var t = $"core.fa_normalize({col}::text)";
+            return $"(case when ltrim({t}, ' ' || chr(9) || chr(10) || chr(13)) like '[%' and pg_input_is_valid({t}, 'jsonb') " +
+                   $"then (case when jsonb_typeof({t}::jsonb) = 'array' then jsonb_array_length({t}::jsonb) = 0 else true end) else true end)";
+        }
+        static bool LikeArray(JsonNode? v) => PersianText.Normalize(ConditionEvaluator.Str(v)).AsSpan().TrimStart(" \t\r\n").StartsWith("[");
         // ordering as the evaluator does it: a blank value on either side never compares; text holding numbers compares
         // as numbers, other text by code points (collate "C" is the evaluator's ordinal order, whatever the database's collation)
         string Ordered(string cmp, JsonNode? v)
         {
             if (ConditionEvaluator.IsBlank(v) || isArray) return "false";
             if (kind != FieldKind.Text) return $"({lhs} {cmp} {Typed(v)})";
-            var present = $"coalesce({col}::text ~ '[^[:space:]]', false)";
+            var present = $"(coalesce({col}::text ~ '[^[:space:]]', false) and {NotSeveral()})";
             var text = $"(core.fa_normalize({col}) collate \"C\" {cmp} core.fa_normalize({P(ConditionEvaluator.Str(v))}) collate \"C\")";
             return ConditionEvaluator.Num(v) is { } n
                 ? $"({present} and case when core.try_numeric({col}::text) is not null then core.try_numeric({col}::text) {cmp} {P(n)}::numeric else {text} end)"
@@ -524,6 +545,7 @@ public sealed class ConditionSql
                         _ => P(items.Select(x => PersianText.Normalize(ConditionEvaluator.Str(x))).ToArray()) + "::text[]",
                     };
                     expr = $"{lhs} = any({list})";
+                    if (kind == FieldKind.Text && items.Any(LikeArray)) expr = $"({expr}) and {NotSeveral()}";
                 }
                 return op == "in" ? $"({expr})" : $"(({expr}) is not true)";
             }
@@ -564,10 +586,12 @@ public sealed class ConditionSql
             case "eq":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "empty" });
                 if (isArray) return "false";
+                if (kind == FieldKind.Text && LikeArray(right)) return $"(({lhs} = {Typed(right)}) and {NotSeveral()})";
                 return $"({lhs} = {Typed(right)})";
             case "ne":
                 if (ConditionEvaluator.IsBlank(right)) return Compile(new JsonObject { ["field"] = name, ["op"] = "notEmpty" });
                 if (isArray) return "true";
+                if (kind == FieldKind.Text && LikeArray(right)) return $"(({lhs} is distinct from {Typed(right)}) or not {NotSeveral()})";
                 return $"({lhs} is distinct from {Typed(right)})";
             case "gt": return Ordered(">", right);
             case "gte": return Ordered(">=", right);

@@ -213,6 +213,34 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
         Assert.True(problems.Count == 0, string.Join("\n", problems));
     }
 
+    /// <summary>
+    /// A process's variable or a text field holding an array, or the JSON text of one (condition-cases.json "variables", which
+    /// the browser runs too): memory reads the variable as JSON (ProcessEngine.InstanceField), the case lists and record
+    /// lists as its text (ProcessQueries.InstanceColumn, a text column). Either way it holds rows as an array does and, when
+    /// not empty, is no single value — eq, in and ordering leave it out; other text compares as text.
+    /// </summary>
+    [DbFact]
+    public async Task VariablesHoldingArraysAgreeInMemoryAndInSql()
+    {
+        var set = RowCases.Value["variables"]!;
+        var records = set["records"]!.AsArray().Select(r => r!.DeepClone().AsObject()).ToArray();
+        string InMemory(JsonNode condition, Func<JsonObject, string, JsonNode?> field) =>
+            "[" + string.Join(",", records.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(condition, n => field(x.r, n), Ctx)).Select(x => x.i)) + "]";
+        var problems = new List<string>();
+        foreach (var c in set["cases"]!.AsArray())
+        {
+            var condition = c!["condition"]!;
+            var expected = "[" + string.Join(",", c["matches"]!.AsArray().Select(x => x!.GetValue<int>())) + "]";
+            var oneCase = InMemory(condition, (r, n) => ProcessEngine.InstanceField(new InstanceRow { Variables = r }, n));
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n, []), "variables");
+            var field = InMemory(condition, (r, n) => r[n]?.DeepClone());
+            var list = await SelectInSql(condition, records, f => (ConditionSql.JsonField("t.data", f, FieldKind.Text), FieldKind.Text), "data");
+            if (oneCase != expected || caseLists != expected || field != expected || list != expected)
+                problems.Add($"{condition.ToJsonString(Readable)}: one case {oneCase}, case lists {caseLists}, a text field in memory {field}, in SQL {list}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
     /// <summary>A text that is the JSON of an array holds rows as the array does — spacing, order of cells, escaped letters
     /// and rows given as text alike — in memory and in SQL; other text, and JSON jsonb cannot hold, holds the row's text
     /// as any text does. A process's variable holding such a text is read the same way.</summary>

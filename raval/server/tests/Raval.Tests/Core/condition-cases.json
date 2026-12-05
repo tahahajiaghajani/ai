@@ -70,5 +70,31 @@
     { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":0e-16384}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
     { "condition": { "field": "items", "op": "ncontains", "value": "{\"price\":1e131071}" }, "matches": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
     { "condition": { "field": "items", "op": "contains", "value": "{\"price\":1.5e-16382}" }, "matches": [] }
-  ]
+  ],
+  "variables": {
+    "about": "A process variable or a text field holding an array, or the JSON text of one: memory reads it as JSON, SQL as its text (ConditionTests.VariablesHoldingArraysAgreeInMemoryAndInSql).",
+    "records": [
+      { "items": [{ "price": 1, "title": "قلم" }] },
+      { "items": [1, 2] },
+      { "items": ["الف"] },
+      { "items": "[abc" },
+      { "items": "متن" },
+      { "items": "[]" },
+      { "items": "[{\"price\": 1, \"title\": \"قلم\"}]" }
+    ],
+    "cases": [
+      { "condition": { "field": "items", "op": "lt", "value": "z" }, "matches": [3, 5] },
+      { "condition": { "field": "items", "op": "gte", "value": "[" }, "matches": [3, 4, 5] },
+      { "condition": { "field": "items", "op": "between", "value": ["[", "z"] }, "matches": [3, 5] },
+      { "condition": { "field": "items", "op": "eq", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [] },
+      { "condition": { "field": "items", "op": "ne", "value": "[{\"price\": 1, \"title\": \"قلم\"}]" }, "matches": [0, 1, 2, 3, 4, 5, 6] },
+      { "condition": { "field": "items", "op": "in", "value": ["[1, 2]", "متن"] }, "matches": [4] },
+      { "condition": { "field": "items", "op": "nin", "value": ["[1, 2]", "متن"] }, "matches": [0, 1, 2, 3, 5, 6] },
+      { "condition": { "field": "items", "op": "eq", "value": "[abc" }, "matches": [3] },
+      { "condition": { "field": "items", "op": "eq", "value": "[]" }, "matches": [5] },
+      { "condition": { "field": "items", "op": "contains", "value": { "title": "قلم", "price": 1 } }, "matches": [0, 6] },
+      { "condition": { "field": "items", "op": "ncontains", "value": { "title": "قلم", "price": 1 } }, "matches": [1, 2, 3, 4, 5] },
+      { "condition": { "field": "items", "op": "contains", "value": "الف" }, "matches": [2] }
+    ]
+  }
 }
