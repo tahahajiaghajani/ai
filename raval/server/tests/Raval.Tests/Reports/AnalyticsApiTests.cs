@@ -4,6 +4,7 @@ using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Jobs;
 using Raval.Modules.Analytics;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Reports;
@@ -84,44 +85,54 @@ public class AnalyticsApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         Assert.Equal(HttpStatusCode.OK, (await monitor.GetAsync($"/api/analytics/anomalies?processId={S.Process}&days=30")).StatusCode);
     }
 
+    /// <summary>The engine's clock (the SLA risk's "now") frozen at <paramref name="utc"/> until the result is disposed.</summary>
+    private IDisposable ClockAt(DateTime utc)
+    {
+        var clock = fx.App.Services.GetRequiredService<ProcessClock>();
+        var (frozen, offset) = (clock.Frozen, clock.Offset);
+        clock.Frozen = utc;
+        return new Restore(() => (clock.Frozen, clock.Offset) = (frozen, offset));
+    }
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
     [DbFact]
     public async Task SlaRiskForTheKartable()
     {
-        // working time is the whole week here: the seed places its tasks relative to now, so with office hours the history of
-        // the step reads as no working time at all at some hours of the week (night and weekend tasks), and the fresh task's
-        // risk depended on when the tests ran
-        var settings = fx.App.Services.GetRequiredService<Raval.Core.Settings.SettingsService>();
-        var calendar = await settings.Get<Raval.Core.Settings.CalendarSettings>();
-        await settings.Set(new Raval.Core.Settings.CalendarSettings { WorkDays = [0, 1, 2, 3, 4, 5, 6], WorkStart = "00:00", WorkEnd = "23:59" }, null);
-        try
-        {
-            // a fresh task next to the old overdue ones
-            var instance = S.Instances.First(i => i.Variant == "open").Id;
-            var fresh = Guid.CreateVersion7();
-            await fx.App.Database.Db.Exec("""
-                insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
-                values (@fresh, @instance, @p, 'review', 'بررسی کارشناس', @clerk, 'open', now() - interval '10 minutes', now() + interval '10 days')
-                """, new { fresh, instance, p = S.Process, clerk = S.Clerk2 });
-            var old = await fx.App.Database.Db.Scalar<Guid>("select id from bpm.tasks where status = 'open' and id <> @fresh order by created_at limit 1", new { fresh });
+        // the office hours of the default calendar, the clock frozen at the working time the seed's cases hang off: the history
+        // of the step (half of it in office hours, half at night and on Thursday) is the same whenever the tests run
+        using var _ = ClockAt(S.ProcessNow);
+        // a fresh task next to the old overdue ones
+        var instance = S.Instances.First(i => i.Variant == "open").Id;
+        var fresh = Guid.CreateVersion7();
+        await fx.App.Database.Db.Exec("""
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+            values (@fresh, @instance, @p, 'review', 'بررسی کارشناس', @clerk, 'open', @created, @due)
+            """, new { fresh, instance, p = S.Process, clerk = S.Clerk2, created = S.ProcessNow.AddMinutes(-10), due = S.ProcessNow.AddDays(10) });
+        var old = await fx.App.Database.Db.Scalar<Guid>("select id from bpm.tasks where status = 'open' and id <> @fresh order by created_at limit 1", new { fresh });
 
-            var clerk2 = await fx.App.Login("rpt_clerk2");
-            var risks = await clerk2.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old},{Guid.NewGuid()}");
-            Assert.Equal(2, risks.AsArray().Count);
-            Assert.Equal(fresh.ToString(), risks[0]!["taskId"]!.ToString()); // the caller's order
-            Assert.Equal("low", risks[0]!["level"]!.ToString());
-            Assert.Equal("ریسک کم", risks[0]!["levelLabel"]!.ToString());
-            Assert.Equal("breached", risks[1]!["level"]!.ToString());
-            Assert.Null(risks[0]!["samples"]); // history size only for monitors
+        var clerk2 = await fx.App.Login("rpt_clerk2");
+        var risks = await clerk2.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old},{Guid.NewGuid()}");
+        Assert.Equal(2, risks.AsArray().Count);
+        Assert.Equal(fresh.ToString(), risks[0]!["taskId"]!.ToString()); // the caller's order
+        Assert.Equal("low", risks[0]!["level"]!.ToString());
+        Assert.Equal("ریسک کم", risks[0]!["levelLabel"]!.ToString());
+        Assert.Equal(1 / 6.0, risks[0]!["elapsedHours"]!.GetValue<double>(), 2); // ten working minutes
+        Assert.Equal("breached", risks[1]!["level"]!.ToString());
+        Assert.Null(risks[0]!["samples"]); // history size only for monitors
 
-            var monitor = await fx.App.Login("rpt_monitor");
-            var open = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
-            Assert.Equal("breached", open[0]!["level"]!.ToString());
-            Assert.NotNull(open.AsArray().First(r => r!["taskId"]!.ToString() == fresh.ToString())!["samples"]);
+        var monitor = await fx.App.Login("rpt_monitor");
+        var open = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
+        Assert.Equal("breached", open[0]!["level"]!.ToString());
+        var mine = open.AsArray().First(r => r!["taskId"]!.ToString() == fresh.ToString())!;
+        Assert.Equal(48, mine["samples"]!.GetValue<int>()); // every review of the seed's cases
+        Assert.Equal("step", mine["basis"]!.ToString());
 
-            var nobody = await fx.App.Login("rpt_nobody");
-            Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
-        }
-        finally { await settings.Set(calendar, null); }
+        var nobody = await fx.App.Login("rpt_nobody");
+        Assert.Empty((await nobody.GetJson($"/api/analytics/sla-risk?taskIds={fresh},{old}")).AsArray());
     }
 
     [DbFact]

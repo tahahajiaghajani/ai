@@ -29,12 +29,14 @@ public sealed class BusinessCalendar
 
     public static BusinessCalendar Default { get; } = new([0, 1, 2, 3, 4], new TimeSpan(7, 30, 0), new TimeSpan(15, 30, 0));
 
-    public static async Task<BusinessCalendar> Load(SettingsService settings, Db db, CancellationToken ct)
+    /// <param name="now">the instant the calendar serves (the engine's clock): holidays three years before it to two after</param>
+    public static async Task<BusinessCalendar> Load(SettingsService settings, Db db, DateTime now, CancellationToken ct)
     {
         var s = await settings.Get<CalendarSettings>(ct);
         static TimeSpan Parse(string? v, TimeSpan fallback) =>
             TimeOnly.TryParse(PersianText.ToLatinDigits(v ?? ""), CultureInfo.InvariantCulture, out var t) ? t.ToTimeSpan() : fallback;
-        var holidays = await db.Query<DateTime>("select day::timestamp from core.holidays where day > now() - interval '3 years' and day < now() + interval '2 years'", ct: ct);
+        var holidays = await db.Query<DateTime>(
+            "select day::timestamp from core.holidays where day > @now - interval '3 years' and day < @now + interval '2 years'", new { now }, ct);
         return new BusinessCalendar(s.WorkDays, Parse(s.WorkStart, new TimeSpan(7, 30, 0)), Parse(s.WorkEnd, new TimeSpan(15, 30, 0)),
             holidays.Select(DateOnly.FromDateTime));
     }

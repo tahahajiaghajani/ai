@@ -6,6 +6,7 @@ using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Settings;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Reports;
 
 namespace Raval.Modules.Analytics;
@@ -27,9 +28,10 @@ public sealed record TaskRisk(Guid TaskId, string Level, string LevelLabel, doub
 /// <summary>
 /// Analytics on the engine's real data, always under the person's process row security: event log and mining,
 /// daily/monthly series and forecasts, SLA-breach risk of open tasks (empirical working-time distribution of the
-/// same step), workload and assignment suggestions, robust anomalies of daily metrics.
+/// same step), workload and assignment suggestions, robust anomalies of daily metrics. The SLA risk reads "now" from
+/// the engine's clock (<see cref="ProcessClock"/>), as the engine decides breaches.
 /// </summary>
-public sealed class AnalyticsService(Db db, SettingsService settings)
+public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClock clock)
 {
     public static Task<Scope> Scope(ScopeContext sc, CancellationToken ct) => sc.Memo("process-scope", () => SystemDatasets.ProcessScope(sc, ct));
 
@@ -241,10 +243,11 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
         null => "none", < 0.3 => "low", < 0.6 => "medium", _ => "high",
     };
 
-    private async Task<List<TaskRisk>> Risks(ScopeContext sc, List<OpenTask> tasks, CancellationToken ct)
+    /// <param name="now">the engine's clock (<see cref="ProcessClock"/>), read once for the whole answer</param>
+    private async Task<List<TaskRisk>> Risks(ScopeContext sc, List<OpenTask> tasks, DateTime now, CancellationToken ct)
     {
-        var cal = await BusinessCalendar.Load(settings, db, ct);
-        var now = DateTime.UtcNow;
+        var cal = await BusinessCalendar.Load(settings, db, now, ct);
+        var since = now.AddDays(-365);
         var cache = new Dictionary<(Guid, string?), List<double>>();
         async Task<List<double>> History(Guid process, string? node)
         {
@@ -252,9 +255,9 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
             var rows = await db.Query<(DateTime CreatedAt, DateTime CompletedAt)>("""
                 select created_at, completed_at from bpm.tasks
                 where process_id = @process and (@node::text is null or node_id = @node) and status = 'completed' and completed_at is not null
-                  and completed_at > now() - interval '365 days'
+                  and completed_at > @since
                 order by completed_at desc limit 500
-                """, new { process, node }, ct);
+                """, new { process, node, since }, ct);
             h = rows.Select(r => cal.WorkingMinutes(r.CreatedAt, r.CompletedAt) / 60).ToList();
             cache[(process, node)] = h;
             return h;
@@ -307,19 +310,21 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     /// </summary>
     public async Task<(int Open, int Breached, int High)> RiskCounts(ScopeContext sc, Guid processId, CancellationToken ct)
     {
+        var now = clock.UtcNow;
         var scope = await Scope(sc, ct);
         var ps = new SqlParams("rc");
         ps.Merge(scope.Args);
         var pid = ps.Add(processId);
+        var at = ps.Add(now);
         // a statement of its own: no connection is held while the tasks and their risks are read below (each takes one)
         var (open, breached) = await db.One<(long Open, long Breached)>($"""
-            select count(*), count(*) filter (where t.due_at < now())
+            select count(*), count(*) filter (where t.due_at < {at})
             from bpm.tasks t join bpm.instances i on i.id = t.instance_id
             where t.status = 'open' and t.process_id = {pid} and ({scope.Predicate})
             """, ps.ToDapper(), ct);
         // only tasks whose due time is still ahead can be at high risk (Level: past due is "breached", no due time "none")
-        var ahead = await VisibleTasks(sc, "t.process_id = @rcProcess and t.due_at >= now()", new { rcProcess = processId }, null, ct);
-        var high = (await Risks(sc, ahead, ct)).Count(r => r.Level == "high");
+        var ahead = await VisibleTasks(sc, "t.process_id = @rcProcess and t.due_at >= @rcNow", new { rcProcess = processId, rcNow = now }, null, ct);
+        var high = (await Risks(sc, ahead, now, ct)).Count(r => r.Level == "high");
         return ((int)open, (int)breached, high);
     }
 
@@ -328,7 +333,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     {
         if (taskIds.Count == 0) return [];
         var tasks = await VisibleTasks(sc, "t.id = any(@ids)", new { ids = taskIds.Distinct().Take(500).ToArray() }, 500, ct);
-        var risks = await Risks(sc, tasks, ct);
+        var risks = await Risks(sc, tasks, clock.UtcNow, ct);
         var order = taskIds.Select((id, i) => (id, i)).GroupBy(x => x.id).ToDictionary(g => g.Key, g => g.First().i);
         return risks.OrderBy(r => order.GetValueOrDefault(r.TaskId, int.MaxValue)).ToList();
     }
@@ -337,7 +342,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings)
     public async Task<List<TaskRisk>> OpenRisks(ScopeContext sc, Guid? processId, int limit, CancellationToken ct)
     {
         var tasks = await VisibleTasks(sc, "(@pid::uuid is null or t.process_id = @pid)", new { pid = processId }, 2000, ct);
-        var risks = await Risks(sc, tasks, ct);
+        var risks = await Risks(sc, tasks, clock.UtcNow, ct);
         return risks.OrderByDescending(r => r.Level == "breached").ThenByDescending(r => r.Risk ?? -1).Take(Math.Clamp(limit, 1, 500)).ToList();
     }
 
