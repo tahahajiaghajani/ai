@@ -175,11 +175,18 @@ const MAX = micros(9999, 12, 31, 23, 59, 59) + 999999n;
 
 const STORED = /^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(Z|[-+][0-9]{2}(?::?[0-9]{2})?)?)?$/;
 
+/** Minutes fromTehran takes from a Tehran wall-clock time given in microseconds as if it were UTC (lib/jalali). */
+function wallOffset(wall: bigint): number {
+  const ms = Number(wall >= 0n ? wall / 1000n : -((-wall + 999n) / 1000n));
+  return (ms - fromTehran(ms)) / 60_000;
+}
+
 /**
- * A value as date fields store it — an ISO date (UTC midnight) or instant of the Gregorian calendar: 2025-10-07,
- * 2025-10-07T10:00, 2025-10-07 10:00:00.1234567Z, …+03:30, …+0330, …+03 — as its instant: a real day of its month, hours
- * 00–23, minutes and seconds 00–59, an offset up to 14:59, a time without one in UTC, a second's fraction cut to
- * microseconds. A year of 1200–1600 is the Jalali calendar's. Null for anything else (server: StoredDate; SQL core.cond_date).
+ * A value as date fields store it — an ISO date or instant of the Gregorian calendar: 2025-10-07, 2025-10-07T10:00,
+ * 2025-10-07 10:00:00.1234567Z, …+03:30, …+0330, …+03 — as its instant: a real day of its month, hours 00–23, minutes and
+ * seconds 00–59, an offset up to 14:59, a second's fraction cut to microseconds; a date or time without an offset is
+ * Tehran's wall clock (a date alone its Tehran midnight, as lib/jalali's parseInstant reads text). A year of 1200–1600 is
+ * the Jalali calendar's. Null for anything else (server: StoredDate; SQL core.cond_date).
  */
 function storedDate(v: unknown): bigint | null {
   if (typeof v !== "string") return null;
@@ -187,20 +194,23 @@ function storedDate(v: unknown): bigint | null {
   if (!m) return null;
   const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
   if (y === 0 || (y >= 1200 && y <= 1600) || mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo)) return null;
-  let hh = 0, mi = 0, ss = 0, us = 0, offset = 0;
+  let hh = 0, mi = 0, ss = 0, us = 0;
+  let offset: number | null = null;
   if (m[4] !== undefined) {
     hh = Number(m[4]);
     mi = Number(m[5]);
     ss = m[6] !== undefined ? Number(m[6]) : 0;
     if (hh > 23 || mi > 59 || ss > 59) return null;
     if (m[7] !== undefined) us = Number(m[7].padEnd(6, "0").slice(0, 6));
-    if (m[8] !== undefined && m[8] !== "Z") {
+    if (m[8] === "Z") offset = 0;
+    else if (m[8] !== undefined) {
       const z = m[8], oh = Number(z.slice(1, 3)), om = z.length > 3 ? Number(z.replace(":", "").slice(3)) : 0;
       if (oh > 14 || om > 59) return null;
       offset = (z[0] === "-" ? -1 : 1) * (oh * 60 + om);
     }
   }
-  const t = micros(y, mo, d, hh, mi, ss) + BigInt(us) - BigInt(offset) * 60000000n;
+  const wall = micros(y, mo, d, hh, mi, ss) + BigInt(us);
+  const t = wall - BigInt(offset ?? wallOffset(wall)) * 60000000n;
   return t < MIN || t > MAX ? null : t;
 }
 

@@ -1,12 +1,17 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Dapper;
+using Raval.Core.Conditions;
 using Raval.Core.Expressions;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Documents;
 using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
 using Raval.Modules.Forms.Validation;
+using Raval.Tests.Infrastructure;
 using Periods = Raval.Modules.Reports.Periods;
 
 namespace Raval.Tests.Core;
@@ -204,6 +209,80 @@ public class DateTextSystemZoneTests
         {
             Environment.SetEnvironmentVariable("TZ", tz);
             TimeZoneInfo.ClearCachedData();
+        }
+    }
+}
+
+/// <summary>
+/// SQL reads the texts as the cases say whatever the session's TimeZone (UTC on the bundled cluster): core.try_timestamptz —
+/// rpt.ts of reports, the days of record lists, calendars and timelines (RecordQuery), date filters (RecordSecurity.FieldSql)
+/// — and core.cond_date, which conditions read text holding a date with, as the server's ConditionEvaluator.StoredDate.
+/// </summary>
+public class DateTextSqlTests(TestDb fx) : IClassFixture<TestDb>
+{
+    private static readonly Regex ReportText = new(@"^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}(?:$|[T ][0-9]{2}:[0-9]{2})", RegexOptions.CultureInvariant);
+
+    private static DateTime? Ms(DateTime? x) => x is { } v ? DateTextCases.Ms(v) : null;
+
+    [DbFact]
+    public async Task SqlReadsTheCasesTextsInEverySessionZone()
+    {
+        var instants = DateTextCases.Instants;
+        var texts = instants.Select(x => x.Text).Concat(DateTextCases.NotInstants).ToArray();
+        var wrong = new List<string>();
+        await using var c = await fx.Db.OpenAsync();
+        try
+        {
+            foreach (var zone in new[] { "UTC", "Asia/Tehran", "America/Los_Angeles", "Pacific/Kiritimati", "Asia/Kabul" })
+            {
+                await c.ExecuteAsync($"set timezone = '{zone}'");
+                var rows = (await c.QueryAsync<(string T, DateTime? Try, DateTime? Report, DateTime? Cond)>(
+                    "select t, core.try_timestamptz(t), rpt.ts(t), core.cond_date(t) from unnest(@t::text[]) with ordinality u(t, i) order by i",
+                    new { t = texts })).ToList();
+                for (var i = 0; i < texts.Length; i++)
+                {
+                    var (text, tried, report, cond) = rows[i];
+                    DateTime? at = i < instants.Count ? instants[i].At : null;
+                    if (Ms(tried) != at) wrong.Add($"{zone}: core.try_timestamptz('{text}') = {tried:O}, the cases {at:O}");
+                    var reported = ReportText.IsMatch(text) ? at : null;
+                    if (Ms(report) != reported) wrong.Add($"{zone}: rpt.ts('{text}') = {report:O}, the cases {reported:O}");
+                    // a stored date by the conditions' grammar (no white space around it), to the microsecond as the server reads it
+                    var stored = ConditionEvaluator.StoredDate(JsonValue.Create(text));
+                    if (cond != stored) wrong.Add($"{zone}: core.cond_date('{text}') = {cond:O}, the server {stored:O}");
+                    var storedAt = text == text.Trim() ? at : null;
+                    if (Ms(stored) != storedAt) wrong.Add($"StoredDate('{text}') = {stored:O}, the cases {storedAt:O}");
+                }
+            }
+        }
+        finally
+        {
+            await c.ExecuteAsync("reset timezone");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} readings:\n" + string.Join("\n", wrong.Take(40)));
+    }
+
+    /// <summary>A record list's day of a «تاریخ و ساعت» value (RecordQuery: core.tehran_time of core.try_timestamptz) and a
+    /// date filter on a «تاریخ» field (RecordSecurity.FieldSql) read Tehran time in a session whose zone is UTC:
+    /// 2026-03-20T22:00 is the day 1404/12/29, the date 2026-03-21 starts at 2026-03-20T20:30Z.</summary>
+    [DbFact]
+    public async Task ListDaysAndDateFiltersReadTehranTime()
+    {
+        var at = RecordSecurity.FieldSql(new FieldDef { Key = "at", Type = "datetime", Label = "at" }, "r.data").Sql;
+        var due = RecordSecurity.FieldSql(new FieldDef { Key = "due", Type = "date", Label = "due" }, "r.data").Sql;
+        await using var c = await fx.Db.OpenAsync();
+        try
+        {
+            await c.ExecuteAsync("set timezone = 'UTC'");
+            var (day, jalali, start) = await c.QuerySingleAsync<(DateTime Day, string Jalali, DateTime Start)>(
+                $"select core.tehran_time({at})::date, core.jalali_date({at}), {due} " +
+                """from (select '{"at":"2026-03-20T22:00","due":"2026-03-21"}'::jsonb data) r""");
+            Assert.Equal(new DateTime(2026, 3, 20), day);
+            Assert.Equal("1404-12-29", jalali);
+            Assert.Equal(new DateTime(2026, 3, 20, 20, 30, 0, DateTimeKind.Utc), start);
+        }
+        finally
+        {
+            await c.ExecuteAsync("reset timezone");
         }
     }
 }

@@ -172,8 +172,8 @@ public sealed class RecordSecurity(Db db, AccessService access)
             "grid" => (Arr("x::text"), FieldKind.TextArray),
             "file" or "image" or "signature" => ($"({col}->{k}->>'name')", FieldKind.Text),
             "lookup" => ($"(case when jsonb_typeof({col}->{k}) = 'object' then {col}->{k}->>'value' else {col}->>{k} end)", FieldKind.Text),
-            // date-only values are UTC midnight, as ConditionEvaluator.StoredDate reads "yyyy-mm-dd"
-            "date" => ($"core.try_timestamptz(case when length({col}->>{k}) = 10 then ({col}->>{k}) || 'T00:00:00Z' else {col}->>{k} end)", FieldKind.Date),
+            // date-only values are Tehran midnight (core.try_timestamptz), as ConditionEvaluator.StoredDate reads "yyyy-mm-dd"
+            "date" => ($"core.try_timestamptz({col}->>{k})", FieldKind.Date),
             _ => (ConditionSql.JsonField(col, f.Key, FieldTypes.Kind(f.Type)), FieldTypes.Kind(f.Type)),
         };
     }

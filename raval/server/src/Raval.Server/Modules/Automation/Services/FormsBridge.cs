@@ -148,7 +148,7 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
             case "grid":
                 return v is JsonArray rows ? new JsonArray(rows.Select(r => (JsonNode?)JsonValue.Create(r?.ToJsonString())).ToArray()) : null;
             default:
-                // dates stay "yyyy-mm-dd": the evaluator reads them as UTC midnight, as the SQL side does
+                // dates stay "yyyy-mm-dd": the evaluator reads them as Tehran midnight, as the SQL side does
                 return v?.DeepClone();
         }
     }

@@ -529,12 +529,14 @@ public static class ConditionEvaluator
         RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// A value as date fields store it — an ISO date (UTC midnight) or instant of the Gregorian calendar: 2025-10-07,
-    /// 2025-10-07T10:00, 2025-10-07 10:00:00.1234567Z, …+03:30, …+0330, …+03 — as its instant: a real day of its month,
-    /// hours 00–23, minutes and seconds 00–59, an offset up to 14:59, a time without one in UTC, fractions of a second cut to
-    /// microseconds (as PostgreSQL keeps them). A year of 1200–1600 is the Jalali calendar's, never a stored date. Null for
-    /// anything else — other text (2025/10/07, 10/7/2025, "Oct 7, 2025"), a number, an array. ConditionSql reads text the same
-    /// way (core.cond_date), web/src/lib/conditions.ts too (storedDate).
+    /// A value as date fields store it — an ISO date or instant of the Gregorian calendar: 2025-10-07, 2025-10-07T10:00,
+    /// 2025-10-07 10:00:00.1234567Z, …+03:30, …+0330, …+03 — as its instant: a real day of its month, hours 00–23, minutes and
+    /// seconds 00–59, an offset up to 14:59, fractions of a second cut to microseconds (as PostgreSQL keeps them); a date or
+    /// time without an offset is Tehran's wall clock (<see cref="TehranClock.FromTehran"/>: a date alone is its Tehran
+    /// midnight, the start of the Jalali day it is — 2025-09-23 and 2025-09-23T00:00 are one instant, as everywhere text is
+    /// read: <see cref="TehranClock.TryParseInstant"/>). A year of 1200–1600 is the Jalali calendar's, never a stored date.
+    /// Null for anything else — other text (2025/10/07, 10/7/2025, "Oct 7, 2025"), a number, an array. ConditionSql reads
+    /// text the same way (core.cond_date), web/src/lib/conditions.ts too (storedDate).
     /// </summary>
     public static DateTime? StoredDate(JsonNode? n) =>
         n is JsonValue v && v.GetValueKind() == JsonValueKind.String ? StoredDate(v.GetValue<string>()) : null;
@@ -546,13 +548,15 @@ public static class ConditionEvaluator
         int Part(int g) => int.Parse(m.Groups[g].ValueSpan, CultureInfo.InvariantCulture);
         int y = Part(1), mo = Part(2), d = Part(3);
         if (y == 0 || y is >= 1200 and <= 1600 || mo is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo)) return null;
-        int hh = 0, mi = 0, ss = 0, us = 0, offset = 0;
+        int hh = 0, mi = 0, ss = 0, us = 0;
+        int? offset = null;
         if (m.Groups[4].Success)
         {
             hh = Part(4); mi = Part(5); ss = m.Groups[6].Success ? Part(6) : 0;
             if (hh > 23 || mi > 59 || ss > 59) return null;
             if (m.Groups[7].Success) us = int.Parse(m.Groups[7].Value.PadRight(6, '0')[..6], CultureInfo.InvariantCulture);
-            if (m.Groups[8].Success && m.Groups[8].Value != "Z")
+            if (m.Groups[8].Value == "Z") offset = 0;
+            else if (m.Groups[8].Success)
             {
                 var z = m.Groups[8].Value;
                 int oh = int.Parse(z.AsSpan(1, 2), CultureInfo.InvariantCulture), om = z.Length > 3 ? int.Parse(z.Replace(":", "").AsSpan(3), CultureInfo.InvariantCulture) : 0;
@@ -560,13 +564,14 @@ public static class ConditionEvaluator
                 offset = (z[0] == '-' ? -1 : 1) * (oh * 60 + om);
             }
         }
-        var local = new DateTime(y, mo, d, hh, mi, ss, DateTimeKind.Utc).AddTicks(us * 10L);
-        var ticks = local.Ticks - offset * TimeSpan.TicksPerMinute;
+        var local = new DateTime(y, mo, d, hh, mi, ss).AddTicks(us * 10L);
+        // without an offset Tehran's wall clock, its range kept here (FromTehran would clamp it to DateTime's)
+        var ticks = local.Ticks - (offset ?? TehranClock.WallOffsetMinutes(local)) * TimeSpan.TicksPerMinute;
         return ticks is < 0 || ticks > DateTime.MaxValue.Ticks ? null : new DateTime(ticks, DateTimeKind.Utc);
     }
 
     /// <summary>A literal (or a ref's value) as a date: a Jalali day or time (<see cref="JalaliDate"/>), or an ISO date or
-    /// instant as <see cref="StoredDate"/> reads it (a date alone is its UTC midnight, as date fields read it), its digits
+    /// instant as <see cref="StoredDate"/> reads it (a date alone is its Tehran midnight, as date fields read it), its digits
     /// Persian or Latin; null when it is no date.</summary>
     public static ConditionDate? DateLiteral(JsonNode? n)
     {
