@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using Dapper;
+using Npgsql;
 using Raval.App;
 using Raval.Core.Auth;
 using Raval.Core.Data;
@@ -69,20 +70,26 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
             if (scan == "infected") throw ApiException.BadRequest("ضدویروس این فایل را آلوده تشخیص داد.", "infected");
             var rel = Path.Combine(sha[..2], sha[2..4], sha);
             var final = Path.Combine(options.BlobsDir, rel);
-            if (!File.Exists(final))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(final)!);
-                File.Move(tmp, final);
-            }
             var info = new BlobInfo
             {
                 Id = Guid.CreateVersion7(), Sha256 = sha, Size = size, ContentType = Mime(ext),
                 FileName = fileName, StoragePath = rel, ScanStatus = scan, CreatedBy = userId, CreatedAt = DateTime.UtcNow,
             };
-            await db.Exec("""
-                insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, scan_status, created_by)
-                values (@Id, @Sha256, @Size, @ContentType, @FileName, @StoragePath, @ScanStatus, @CreatedBy)
-                """, info, ct);
+            // the file is put in place and its row written under the content's lock, which Collect takes as well: a file
+            // collected meanwhile is never left missing behind a new row
+            await db.Tx(async (c, tx) =>
+            {
+                await LockContent(tx, sha, ct);
+                if (!File.Exists(final))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(final)!);
+                    File.Move(tmp, final);
+                }
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, scan_status, created_by)
+                    values (@Id, @Sha256, @Size, @ContentType, @FileName, @StoragePath, @ScanStatus, @CreatedBy)
+                    """, info, ct));
+            }, ct);
             return info;
         }
         finally
@@ -90,6 +97,67 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
     }
+
+    /// <summary>
+    /// Deletes these blobs once nothing refers to them any more — called after the rows that used them were deleted for
+    /// good (purged documents, removed versions). A blob a row still points at (a document version, a form's file, a
+    /// process attachment: their foreign keys refuse the delete) stays; the file on disk goes with the last blob of its
+    /// content. Returns how many files were removed.
+    /// </summary>
+    public async Task<int> Collect(IEnumerable<Guid> blobIds, CancellationToken ct = default)
+    {
+        var removed = 0;
+        foreach (var id in blobIds.Distinct())
+        {
+            string? file = null, aside = null;
+            try
+            {
+                await db.Tx(async (c, tx) =>
+                {
+                    var sha = await c.ExecuteScalarAsync<string?>(tx.Cmd("select sha256 from core.blobs where id = @id", new { id }, ct));
+                    if (sha is null) return;
+                    await LockContent(tx, sha, ct);
+                    var b = await c.QueryFirstOrDefaultAsync<BlobInfo>(tx.Cmd("delete from core.blobs where id = @id returning *", new { id }, ct));
+                    if (b is null || await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from core.blobs where sha256 = @sha)", new { sha }, ct))) return;
+                    file = PathOf(b);
+                    if (!File.Exists(file)) return;
+                    // set aside while the lock is held (an upload of the same content waits for it), deleted after the commit
+                    aside = file + ".collected-" + Guid.NewGuid().ToString("N");
+                    File.Move(file, aside);
+                }, ct);
+            }
+            catch (Exception e) when (aside is not null)
+            {
+                // the row stays (the transaction failed after the file was set aside): the file goes back
+                try { if (File.Exists(file)) File.Delete(aside); else File.Move(aside, file!); }
+                catch (IOException io) { log.LogWarning(io, "could not put back the collected file {File}", file); }
+                log.LogWarning(e, "collecting blob {Id} failed", id);
+                continue;
+            }
+            catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.ForeignKeyViolation)
+            {
+                continue; // still in use
+            }
+            catch (IOException e)
+            {
+                // the file is open elsewhere (Windows): the blob stays, nothing is lost
+                log.LogWarning(e, "could not collect blob {Id}", id);
+                continue;
+            }
+            if (aside is null) continue;
+            try
+            {
+                File.Delete(aside);
+                removed++;
+            }
+            catch (IOException e) { log.LogWarning(e, "could not delete the collected file {File}", aside); }
+        }
+        return removed;
+    }
+
+    /// <summary>One lock per content (transaction-scoped): saving a file and collecting it never interleave.</summary>
+    private static Task LockContent(NpgsqlTransaction tx, string sha256, CancellationToken ct) =>
+        tx.Connection!.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended('core.blobs:' || @sha256, 0))", new { sha256 }, ct));
 
     public Task<BlobInfo?> Get(Guid id, CancellationToken ct = default) =>
         db.One<BlobInfo>("select * from core.blobs where id = @id", new { id }, ct);

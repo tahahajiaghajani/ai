@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using Dapper;
+using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
@@ -349,8 +350,9 @@ public sealed class SummaryJob(Db db, IAiGateway ai) : IJobHandler
     }
 }
 
-/// <summary>docs.purge (daily, lane system): recycle-bin items older than the retention period are deleted for good.</summary>
-public sealed class RecyclePurgeJob(Db db, SettingsService settings, AuditService audit) : IJobHandler
+/// <summary>docs.purge (daily, lane system): recycle-bin items older than the retention period are deleted for good,
+/// in either stage, with the files nothing else uses; deleted libraries that old are handed to their purge job.</summary>
+public sealed class RecyclePurgeJob(Db db, SettingsService settings, AuditService audit, BlobStore blobs, JobQueue queue, AccessService access) : IJobHandler
 {
     public const string KindName = "docs.purge";
     public string Kind => KindName;
@@ -361,19 +363,78 @@ public sealed class RecyclePurgeJob(Db db, SettingsService settings, AuditServic
         var days = (await settings.Get<DocumentSettings>(ct)).RecycleBinDays;
         if (days <= 0) return JobOutcome.Done(new JsonObject { ["skipped"] = "kept forever" });
         var cutoff = DateTime.UtcNow.AddDays(-days);
-        var batches = (await db.Query<Guid>("select distinct delete_batch from docs.folders where deleted_at < @cutoff and delete_batch is not null", new { cutoff }, ct)).ToList();
+        // deleted libraries: their documents go with them, a batch at a time (LibraryPurgeJob)
+        var libraries = (await db.Query<Guid>("select id from docs.libraries where deleted_at < @cutoff and purge_requested_at is null", new { cutoff }, ct)).ToList();
+        foreach (var l in libraries)
+            await db.Tx(async (c, tx) =>
+            {
+                await c.ExecuteAsync(tx.Cmd("update docs.libraries set purge_requested_at = now() where id = @l", new { l }, ct));
+                await LibraryService.QueueLibraryPurge(queue, tx, l, null, ct);
+            }, ct);
+        var batches = (await db.Query<Guid>("""
+            select distinct f.delete_batch from docs.folders f join docs.libraries l on l.id = f.library_id
+            where f.deleted_at < @cutoff and f.delete_batch is not null and l.deleted_at is null
+            """, new { cutoff }, ct)).ToList();
         var kept = new List<Guid>();
+        var files = new List<Guid>();
         foreach (var b in batches)
         {
             // a deleted tree that still holds something live is left for a person to sort out (PurgeBatch says what)
-            try { await db.Tx(async (_, tx) => await LibraryService.PurgeBatch(tx, b, ct), ct); }
+            try { files.AddRange(await db.Tx(async (_, tx) => await LibraryService.PurgeBatch(tx, b, ct), ct)); }
             catch (ApiException e) when (e.Status == 409) { kept.Add(b); }
         }
-        var docs = (await db.Query<Guid>("select id from docs.documents where deleted_at < @cutoff", new { cutoff }, ct)).ToArray();
-        foreach (var part in docs.Chunk(200)) await db.Tx(async (_, tx) => await LibraryService.PurgeDocuments(tx, part, ct), ct);
+        var docs = (await db.Query<Guid>("""
+            select d.id from docs.documents d join docs.libraries l on l.id = d.library_id where d.deleted_at < @cutoff and l.deleted_at is null
+            """, new { cutoff }, ct)).ToArray();
+        foreach (var part in docs.Chunk(200)) files.AddRange(await db.Tx(async (_, tx) => await LibraryService.PurgeDocuments(tx, part, ct), ct));
+        var removed = await blobs.Collect(files, ct);
+        access.InvalidateSecurables();
         var purged = batches.Count - kept.Count;
-        if (purged + docs.Length > 0 || kept.Count > 0)
-            await audit.Write(UserContext.System(), "documents.recycle_purged", "library", null, new { folders = purged, documents = docs.Length, days, kept }, ct: ct);
-        return JobOutcome.Done(new JsonObject { ["folders"] = purged, ["documents"] = docs.Length, ["kept"] = kept.Count });
+        if (purged + docs.Length + libraries.Count > 0 || kept.Count > 0)
+            await audit.Write(UserContext.System(), "documents.recycle_purged", "library", null,
+                new { folders = purged, documents = docs.Length, libraries = libraries.Count, files = removed, days, kept }, ct: ct);
+        return JobOutcome.Done(new JsonObject { ["folders"] = purged, ["documents"] = docs.Length, ["libraries"] = libraries.Count, ["files"] = removed, ["kept"] = kept.Count });
+    }
+}
+
+/// <summary>
+/// docs.library_purge (lane system): deletes a deleted library for good — a batch of documents per step (their
+/// versions, chunks, unique securables and the files nothing else uses), so a large library never holds one long
+/// transaction — then its folders, its securables and itself. Queued by the workspace's recycle bin or the daily
+/// docs.purge; the library is marked purge_requested_at and no longer restored.
+/// </summary>
+public sealed class LibraryPurgeJob(Db db, BlobStore blobs, AuditService audit, AccessService access) : IJobHandler
+{
+    public const string KindName = "docs.library_purge";
+    public string Kind => KindName;
+    public string Lane => Lanes.System;
+    private const int BatchSize = 200;
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        var libraryId = job.Get<Guid>("libraryId");
+        var lib = await db.One<LibraryRow>("select * from docs.libraries where id = @libraryId", new { libraryId }, ct);
+        if (lib is null) return JobOutcome.Done(new JsonObject { ["skipped"] = "gone" });
+        if (lib.DeletedAt is null || lib.PurgeRequestedAt is null) return JobOutcome.Done(new JsonObject { ["skipped"] = "not deleted" });
+        var ids = (await db.Query<Guid>("select id from docs.documents where library_id = @libraryId limit @n", new { libraryId, n = BatchSize }, ct)).ToArray();
+        if (ids.Length > 0)
+        {
+            var files = await db.Tx(async (_, tx) => await LibraryService.PurgeDocuments(tx, ids, ct, anyState: true), ct);
+            await blobs.Collect(files, ct);
+            access.InvalidateSecurables();
+            return JobOutcome.Continue(TimeSpan.Zero, job.Payload);
+        }
+        await db.Tx(async (c, tx) =>
+        {
+            var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.folders where library_id = @libraryId and securable_id is not null",
+                new { libraryId }, ct))).Append(lib.SecurableId).ToArray();
+            // the folders go with the library (on delete cascade), then its securables (with their grants)
+            await c.ExecuteAsync(tx.Cmd("delete from docs.libraries where id = @libraryId", new { libraryId }, ct));
+            await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
+            await audit.Write(UserContext.System(), "documents.library_purged", "library", libraryId.ToString(),
+                new { lib.Key, lib.Name, requestedBy = job.OwnerId, lib.DeletedAt, lib.DeletedBy }, lib.WorkspaceId, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+        return JobOutcome.Done(new JsonObject { ["purged"] = libraryId.ToString() });
     }
 }

@@ -37,7 +37,7 @@ public sealed record ListQuery(Guid? FolderId, bool Recursive = false, string? Q
 /// check-in, content approval (draft → pending → published), metadata and tags, move/rename, recycle, unique
 /// permissions on demand, and permission-trimmed lists. Every new version is queued for indexing.</summary>
 public sealed class DocumentService(Db db, AccessService access, Securables securables, DocAccess docAccess, LibraryService libraries,
-    AuditService audit, JobQueue queue, Notifier notifier, SettingsService settings)
+    AuditService audit, JobQueue queue, Notifier notifier, SettingsService settings, BlobStore blobs)
 {
     public const string IngestKind = "docs.ingest";
 
@@ -227,7 +227,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             throw ApiException.BadRequest($"بارگذاری فایل «{Path.GetExtension(blob.FileName)}» در این کتابخانه مجاز نیست.", "type_not_allowed");
         var s = lib.Parsed;
         VersionRow? created = null;
-        var pruned = new List<Guid>();
+        var pruned = new List<(Guid Id, Guid Blob)>();
         await db.Tx(async (c, tx) =>
         {
             var d = await c.QueryFirstAsync<DocumentRow>(tx.Cmd("select * from docs.documents where id = @documentId for update", new { documentId }, ct));
@@ -249,9 +249,11 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             pruned = await Prune(tx, documentId, s, vid, published, ct);
             await Enqueue(tx, vid, who, false, ct);
             await audit.Write(who, restoredFrom is null ? "documents.version_added" : "documents.version_restored", "document", documentId.ToString(),
-                new { version = Label(M, m), status, comment, restoredFrom, blob = blob.Id, blob.Sha256, pruned }, lib.WorkspaceId, tx, ct);
+                new { version = Label(M, m), status, comment, restoredFrom, blob = blob.Id, blob.Sha256, pruned = pruned.Select(p => p.Id) }, lib.WorkspaceId, tx, ct);
             created = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @vid", new { vid }, ct));
         }, ct);
+        // the files of the versions the library's limit removed, unless something else still uses them
+        if (pruned.Count > 0) await blobs.Collect(pruned.Select(p => p.Blob), ct);
         return created!;
     }
 
@@ -268,8 +270,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     }
 
     /// <summary>Keeps the library's version limit (never the current or published version); with versioning off only
-    /// those two stay. Chunks of removed versions go too.</summary>
-    private static async Task<List<Guid>> Prune(NpgsqlTransaction tx, Guid documentId, LibrarySettings s, Guid current, Guid? published, CancellationToken ct)
+    /// those two stay. Chunks of removed versions go too; returns the removed versions and their files.</summary>
+    private static async Task<List<(Guid Id, Guid Blob)>> Prune(NpgsqlTransaction tx, Guid documentId, LibrarySettings s, Guid current, Guid? published, CancellationToken ct)
     {
         var c = tx.Connection!;
         List<Guid> remove;
@@ -283,10 +285,10 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                 where rk > @max and id <> @current and id is distinct from @published
                 """, new { documentId, max = s.MaxVersions, current, published }, ct))).ToList();
         else return [];
-        if (remove.Count == 0) return remove;
+        if (remove.Count == 0) return [];
         await c.ExecuteAsync(tx.Cmd("delete from docs.chunks where version_id = any(@remove)", new { remove = remove.ToArray() }, ct));
-        await c.ExecuteAsync(tx.Cmd("delete from docs.document_versions where id = any(@remove)", new { remove = remove.ToArray() }, ct));
-        return remove;
+        return (await c.QueryAsync<(Guid, Guid)>(tx.Cmd("delete from docs.document_versions where id = any(@remove) returning id, blob_id",
+            new { remove = remove.ToArray() }, ct))).ToList();
     }
 
     public async Task<List<JsonObject>> Versions(UserContext who, Guid documentId, CancellationToken ct = default)
@@ -335,13 +337,18 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var (doc, lib, _) = await OpenVersion(who, documentId, versionId, ct);
         await docAccess.Demand(who, doc, lib, Perm.DeleteVersions, ct, "دسترسی «حذف نسخه‌ها» را ندارید.");
         if (versionId == doc.CurrentVersionId || versionId == doc.PublishedVersionId) throw ApiException.BadRequest("نسخهٔ جاری یا منتشرشده را نمی‌توان حذف کرد.");
-        await db.Tx(async (c, tx) =>
+        var file = await db.Tx(async (c, tx) =>
         {
-            var label = await c.ExecuteScalarAsync<string?>(tx.Cmd("delete from docs.document_versions where id = @versionId and document_id = @documentId returning label",
-                new { versionId, documentId }, ct)) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
+            var (label, blob) = await c.QueryFirstOrDefaultAsync<(string?, Guid)>(tx.Cmd("""
+                delete from docs.document_versions where id = @versionId and document_id = @documentId returning label, blob_id
+                """, new { versionId, documentId }, ct));
+            if (label is null) throw ApiException.NotFound("نسخه پیدا نشد.");
             await c.ExecuteAsync(tx.Cmd("delete from docs.chunks where version_id = @versionId", new { versionId }, ct));
             await audit.Write(who, "documents.version_deleted", "document", documentId.ToString(), new { version = label }, lib.WorkspaceId, tx, ct);
+            return blob;
         }, ct);
+        // its file, unless another version (a restore) or anything else still uses it
+        await blobs.Collect([file], ct);
     }
 
     // ------------------------------------------------------------------------------------------ check-out / check-in

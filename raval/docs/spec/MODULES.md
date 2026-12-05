@@ -157,7 +157,17 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   column) without it, only a draft never published may lack it), metadata entered on upload (the `metadata` field,
   applied to every new document of that upload), bulk edit of columns and tags (`PATCH /api/documents/bulk`, each
   document checked and saved on its own, the refused ones reported with status and reason),
-  tags, recycle bin (soft delete + restore), upload (single/multi/zip), preview (PDF in browser, text, images),
+  tags, recycle bin in two stages (SharePoint style): a deleted document or folder waits in its library's bin, where
+  its people restore it; emptying it there moves it to the **workspace's bin**, which only the holders of «مدیریت
+  فضای کاری» (`ManageWorkspace`) see, restore (back to the library's bin) or delete for good. A library is deleted
+  only by them, who type its name (`DELETE /api/libraries/{id}?confirm=<name>`, compared like search text), and
+  waits in the workspace's bin (`GET /api/libraries/recycle-bin?workspaceId=`, `POST …/recycle-bin/restore|purge`);
+  a library restored after its key was reused comes back under a free one. Deleting for good removes the rows,
+  securables, chunks and the files on disk nothing else uses (`BlobStore.Collect`: a blob another row still points
+  at stays, the file goes with the last blob of its content); a library is deleted for good in batches by the
+  `docs.library_purge` job, and the daily `docs.purge` job empties both stages after the retention period. Old
+  versions removed by the library's version limit or by hand take their files too.
+  Upload (single/multi/zip), preview (PDF in browser, text, images),
   download (audited; `ExportData`). Document files are served only by the documents endpoints (`/preview`,
   `/download`, which apply the document's own access and audit), never through `/api/files`.
 - **Ingestion (lane `ingest`, job per document version):** text extraction — PDF (PdfPig; Persian RTL word order
@@ -177,8 +187,8 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   per-library AI switch, summaries of documents (Background), "ask this document".
   Without embeddings (no model): full-text + trigram only, still with citations.
 - **API** `/api/libraries`, `/api/documents`, `/api/rag` (search, ask SSE, conversations).
-- **Web:** workspace tab «اسناد», library page (folders, list, upload, metadata, versions, check-out,
-  permissions), document page (preview, versions, metadata, summary, ask), nav «پرسش از اسناد» (insights) chat
+- **Web:** workspace tab «اسناد» (with the workspace's recycle bin for its administrators), library page (folders,
+  list, upload, metadata, versions, check-out, permissions, the library's recycle bin), document page (preview, versions, metadata, summary, ask), nav «پرسش از اسناد» (insights) chat
   page with citations that open the document.
 
 ## 5. Reports, dashboards & analytics — owner: reports

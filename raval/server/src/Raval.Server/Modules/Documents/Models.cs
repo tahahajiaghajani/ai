@@ -97,6 +97,9 @@ public sealed class LibraryRow
     public Guid? CreatedBy { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime? DeletedAt { get; set; }
+    public Guid? DeletedBy { get; set; }
+    /// <summary>Set when its purge job was queued: the deleted library is no longer restored.</summary>
+    public DateTime? PurgeRequestedAt { get; set; }
 
     private LibrarySettings? _parsed;
     public LibrarySettings Parsed => _parsed ??= LibrarySettings.From(Settings);
@@ -115,6 +118,9 @@ public sealed class FolderRow
     public DateTime? DeletedAt { get; set; }
     public Guid? DeletedBy { get; set; }
     public Guid? DeleteBatch { get; set; }
+    /// <summary>Emptied from the library's recycle bin: waits in the workspace's bin (the second stage).</summary>
+    public DateTime? PurgedAt { get; set; }
+    public Guid? PurgedBy { get; set; }
 }
 
 public sealed class DocumentRow
@@ -148,6 +154,9 @@ public sealed class DocumentRow
     public DateTime? DeletedAt { get; set; }
     public Guid? DeletedBy { get; set; }
     public Guid? DeleteBatch { get; set; }
+    /// <summary>Emptied from the library's recycle bin: waits in the workspace's bin (the second stage).</summary>
+    public DateTime? PurgedAt { get; set; }
+    public Guid? PurgedBy { get; set; }
 }
 
 public sealed class VersionRow

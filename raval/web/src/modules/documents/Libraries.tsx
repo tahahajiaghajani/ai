@@ -1,15 +1,18 @@
-// Workspace tab «اسناد» (libraries of a workspace) and the library settings form with its metadata columns.
-import { useState } from "react";
+// Workspace tab «اسناد» (libraries of a workspace, the workspace's recycle bin) and the library settings form with its
+// metadata columns.
+import { useState, type Key } from "react";
 import { Button, Card, Col, Divider, Drawer, Empty, Form, Input, InputNumber, Modal, Popconfirm, Radio, Row, Select, Space, Spin, Switch, Table, Tag, Typography, message } from "antd";
-import { DeleteOutlined, FolderOpenOutlined, PlusOutlined } from "@ant-design/icons";
+import { DeleteOutlined, FolderOpenOutlined, PlusOutlined, RestOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import type { Workspace } from "@/app/modules";
 import { api, errorMessage } from "@/app/api";
 import { FIELD_TYPE_LABELS } from "@/components/forms/schema";
-import { faNum } from "@/lib/persian";
+import { formatJalali } from "@/lib/jalali";
+import { faNum, normalize } from "@/lib/persian";
+import { FileIcon } from "./bits";
 import { ColumnInput, isBlankValue } from "./MetadataEditor";
-import { COLUMN_TYPES, type ColumnDef, type Library, type LibrarySettings } from "./types";
+import { COLUMN_TYPES, fileSize, type ColumnDef, type Library, type LibrarySettings } from "./types";
 
 export const DEFAULT_SETTINGS: LibrarySettings = {
   versioning: "major",
@@ -164,18 +167,124 @@ export function LibrarySettingsDrawer({ library, open, onClose }: { library: Lib
         }}>
           <Button>نمایه‌سازی دوباره</Button>
         </Popconfirm>
-        <Popconfirm title="کتابخانه حذف شود؟ اسناد آن دیگر نمایش داده نمی‌شوند." okButtonProps={{ danger: true }} onConfirm={async () => {
-          try {
-            await api.del(`/libraries/${library.id}`);
-            await qc.invalidateQueries({ queryKey: ["libraries"] });
-            nav(`/workspaces/${library.workspaceId}`);
-          } catch (e) {
-            message.error(errorMessage(e));
-          }
-        }}>
-          <Button danger icon={<DeleteOutlined />}>حذف کتابخانه</Button>
-        </Popconfirm>
+        {library.permissions.includes("manage_workspace") && <DeleteLibrary library={library} />}
       </Space>
+    </Drawer>
+  );
+}
+
+/** Deleting a library: the workspace's administrators only, who type its name; it waits in the workspace's recycle bin. */
+function DeleteLibrary({ library }: { library: Library }) {
+  const qc = useQueryClient();
+  const nav = useNavigate();
+  const [open, setOpen] = useState(false);
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState(false);
+  // the server compares the same way: «ك»/«ي» of an Arabic keyboard, spaces around it
+  const matches = typed.trim() !== "" && normalize(typed.trim()) === normalize(library.name.trim());
+  const remove = async () => {
+    if (!matches) return;
+    setBusy(true);
+    try {
+      await api.del(`/libraries/${library.id}`, { confirm: typed });
+      message.success("کتابخانه به سطل بازیافت فضای کاری رفت");
+      setOpen(false);
+      await qc.invalidateQueries({ queryKey: ["libraries"] });
+      nav(`/workspaces/${library.workspaceId}`);
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Button danger icon={<DeleteOutlined />} onClick={() => { setTyped(""); setOpen(true); }}>حذف کتابخانه</Button>
+      <Modal title={`حذف «${library.name}»`} open={open} onCancel={() => setOpen(false)} onOk={remove} okText="حذف"
+        okButtonProps={{ danger: true, disabled: !matches, loading: busy }} destroyOnHidden>
+        <Typography.Paragraph>
+          کتابخانه با همهٔ اسنادش به سطل بازیافت فضای کاری می‌رود و مدیران فضای کاری تا پایان مهلت نگهداری می‌توانند آن را بازگردانند.
+          برای حذف، نام کتابخانه را بنویسید.
+        </Typography.Paragraph>
+        <Input aria-label="نام کتابخانه" value={typed} placeholder={library.name} onChange={(e) => setTyped(e.target.value)} onPressEnter={remove} />
+      </Modal>
+    </>
+  );
+}
+
+/** An entry of the workspace's recycle bin: a deleted library, or what a library's own bin emptied. */
+interface WorkspaceBinEntry {
+  type: "library" | "folder" | "document";
+  id: string;
+  name: string;
+  deletedAt: string;
+  deletedByName?: string | null;
+  purgedAt?: string | null;
+  purgedByName?: string | null;
+  /** a library being deleted for good (in the background) */
+  purging?: boolean;
+  documents?: number;
+  size?: number | null;
+  library?: { id: string; name: string };
+}
+
+/** The workspace's recycle bin, for its administrators: deleted libraries and what the libraries' bins emptied, to
+ * restore or delete for good. */
+export function WorkspaceRecycleBin({ ws, open, onClose }: { ws: Workspace; open: boolean; onClose: () => void }) {
+  const qc = useQueryClient();
+  const bin = useQuery({
+    queryKey: ["workspace-bin", ws.id], enabled: open,
+    queryFn: () => api.get<WorkspaceBinEntry[]>("/libraries/recycle-bin", { workspaceId: ws.id }),
+  });
+  const [selected, setSelected] = useState<Key[]>([]);
+  const keyOf = (x: WorkspaceBinEntry) => `${x.type}:${x.id}`;
+  const chosen = () => (bin.data ?? []).filter((x) => selected.includes(keyOf(x)));
+  const act = async (what: "restore" | "purge") => {
+    const items = chosen();
+    try {
+      await api.post(`/libraries/recycle-bin/${what}`, { items: items.map((x) => ({ type: x.type, id: x.id })) });
+      message.success(what === "restore" ? "بازگردانده شد"
+        : items.some((x) => x.type === "library") ? "حذف همیشگی آغاز شد" : "برای همیشه حذف شد");
+      setSelected([]);
+      await qc.invalidateQueries({ queryKey: ["libraries"] });
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+    await bin.refetch();
+  };
+  return (
+    <Drawer title="سطل بازیافت فضای کاری" open={open} onClose={onClose} size="large" destroyOnHidden
+      extra={
+        <Space>
+          <Button disabled={selected.length === 0} onClick={() => act("restore")}>بازگرداندن</Button>
+          <Popconfirm title="موارد انتخاب‌شده برای همیشه حذف شوند؟" description="اسناد، نسخه‌ها و فایل‌های آن‌ها پاک می‌شوند و بازگرداندنی نیستند."
+            okButtonProps={{ danger: true }} onConfirm={() => act("purge")}>
+            <Button danger disabled={selected.length === 0}>حذف همیشگی</Button>
+          </Popconfirm>
+        </Space>
+      }>
+      <Table size="small" rowKey={keyOf} loading={bin.isLoading} dataSource={bin.data ?? []} pagination={false}
+        rowSelection={{ selectedRowKeys: selected, onChange: setSelected, getCheckboxProps: (x: WorkspaceBinEntry) => ({ disabled: !!x.purging }) }}
+        locale={{ emptyText: "سطل بازیافت فضای کاری خالی است" }}
+        columns={[
+          {
+            title: "نام",
+            render: (_, x: WorkspaceBinEntry) => (
+              <Space wrap>
+                {x.type === "library" ? <FolderOpenOutlined style={{ color: "#1f4e8c" }} />
+                  : <FileIcon folder={x.type === "folder"} extension={x.type === "folder" ? null : "." + String(x.name).split(".").pop()} />}
+                {x.name}
+                {x.type === "library" && <Tag>کتابخانه</Tag>}
+                {x.type !== "document" && <span className="muted">({faNum(x.documents ?? 0)} سند)</span>}
+                {x.purging && <Tag color="red">در حال حذف</Tag>}
+              </Space>
+            ),
+          },
+          { title: "کتابخانه", render: (_, x: WorkspaceBinEntry) => x.library?.name ?? "—" },
+          { title: "حجم", render: (_, x: WorkspaceBinEntry) => (x.size ? fileSize(x.size) : "") },
+          { title: "حذف‌کننده", render: (_, x: WorkspaceBinEntry) => x.deletedByName ?? "" },
+          { title: "زمان حذف", render: (_, x: WorkspaceBinEntry) => formatJalali(x.deletedAt, true) },
+        ]} />
     </Drawer>
   );
 }
@@ -188,7 +297,9 @@ export function LibrariesTab({ ws }: { ws: Workspace }) {
   const [open, setOpen] = useState(false);
   const [form] = Form.useForm();
   const [settings, setSettings] = useState<LibrarySettings>(DEFAULT_SETTINGS);
+  const [binOpen, setBinOpen] = useState(false);
   const canCreate = ws.permissions.includes("manage_lists");
+  const administers = ws.permissions.includes("manage_workspace");
 
   const create = async () => {
     try {
@@ -205,11 +316,15 @@ export function LibrariesTab({ ws }: { ws: Workspace }) {
 
   return (
     <div>
-      {canCreate && (
-        <div style={{ marginBottom: 12 }}>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setSettings(DEFAULT_SETTINGS); setOpen(true); }}>کتابخانهٔ جدید</Button>
-        </div>
+      {(canCreate || administers) && (
+        <Space style={{ marginBottom: 12 }}>
+          {canCreate && (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setSettings(DEFAULT_SETTINGS); setOpen(true); }}>کتابخانهٔ جدید</Button>
+          )}
+          {administers && <Button icon={<RestOutlined />} onClick={() => setBinOpen(true)}>سطل بازیافت</Button>}
+        </Space>
       )}
+      {administers && <WorkspaceRecycleBin ws={ws} open={binOpen} onClose={() => setBinOpen(false)} />}
       {libs.isLoading ? <Spin /> : (libs.data ?? []).length === 0 ? <Empty description="کتابخانه‌ای در این فضای کاری نیست" /> : (
         <Row gutter={[16, 16]}>
           {libs.data!.map((l) => (

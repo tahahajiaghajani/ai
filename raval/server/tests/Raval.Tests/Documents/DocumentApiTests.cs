@@ -101,7 +101,9 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(200, (int)(await admin.GetAsync($"/api/documents/{inner}")).StatusCode);
 
         (await admin.DeleteAsync($"/api/documents/{inner}")).EnsureSuccessStatusCode();
+        // emptied from the library's bin into the workspace's, then deleted there for good
         await admin.PostJson($"/api/libraries/{lib}/recycle-bin/purge", new { items = new[] { new { type = "document", id = inner } } });
+        await admin.PostJson("/api/libraries/recycle-bin/purge", new { items = new[] { new { type = "document", id = inner } } });
         await using var c = await app.Database.Db.OpenAsync();
         Assert.False(await c.ExecuteScalarAsync<bool>("select exists(select 1 from docs.documents where id = @inner)", new { inner }));
         Assert.True(await c.ExecuteScalarAsync<bool>("select exists(select 1 from core.audit_log where action = 'documents.purged' and object_id = @id)", new { id = inner.ToString() }));

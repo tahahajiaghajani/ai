@@ -88,7 +88,11 @@ public class RecycleBinTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(404, (int)(await admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/purge", Items("folder", secret))).StatusCode);
         Assert.Equal(404, (int)(await admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/restore", Items("folder", secret))).StatusCode);
         Assert.True(await Exists(inside));
+        // emptied from the library's bin, the tree waits in the workspace's bin; deleting it there for good needs the same
         await admin.PostJson($"/api/libraries/{lib}/recycle-bin/purge", Items("folder", office));
+        Assert.True(await Exists(inside));
+        Assert.Equal(403, (int)(await user.PostAsJsonAsync("/api/libraries/recycle-bin/purge", Items("folder", office))).StatusCode);
+        await admin.PostJson("/api/libraries/recycle-bin/purge", Items("folder", office));
         Assert.False(await Exists(inside));
 
         // a row filter on «حذف» keeps the other documents out of a folder delete

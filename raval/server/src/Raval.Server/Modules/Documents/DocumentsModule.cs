@@ -30,6 +30,7 @@ public sealed class DocumentsModule : IModule
         services.AddJobHandler<EmbedSweepJob>();
         services.AddJobHandler<SummaryJob>();
         services.AddJobHandler<RecyclePurgeJob>();
+        services.AddJobHandler<LibraryPurgeJob>();
         services.AddRecurringJob(EmbedSweepJob.KindName, Lanes.Ingest, TimeSpan.FromMinutes(10));
         services.AddDailyJob(RecyclePurgeJob.KindName, Lanes.System, _ => Task.FromResult<string?>("03:20"));
     }

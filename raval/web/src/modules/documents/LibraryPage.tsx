@@ -212,7 +212,7 @@ function RecycleBin({ library, open, onClose, onChanged }: { library: Library; o
   const act = async (what: "restore" | "purge") => {
     try {
       await api.post(`/libraries/${library.id}/recycle-bin/${what}`, { items: items() });
-      message.success(what === "restore" ? "بازگردانده شد" : "برای همیشه حذف شد");
+      message.success(what === "restore" ? "بازگردانده شد" : "از سطل حذف شد");
       setSelected([]);
       await bin.refetch();
       onChanged();
@@ -225,8 +225,9 @@ function RecycleBin({ library, open, onClose, onChanged }: { library: Library; o
       extra={
         <Space>
           <Button disabled={selected.length === 0} onClick={() => act("restore")}>بازگرداندن</Button>
-          <Popconfirm title="موارد انتخاب‌شده برای همیشه حذف شوند؟" okButtonProps={{ danger: true }} onConfirm={() => act("purge")}>
-            <Button danger disabled={selected.length === 0}>حذف همیشگی</Button>
+          <Popconfirm title="موارد انتخاب‌شده از سطل حذف شوند؟" description="تا پایان مهلت نگهداری، مدیران فضای کاری می‌توانند آن‌ها را بازگردانند."
+            okButtonProps={{ danger: true }} onConfirm={() => act("purge")}>
+            <Button danger disabled={selected.length === 0}>حذف از سطل</Button>
           </Popconfirm>
         </Space>
       }>

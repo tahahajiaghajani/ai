@@ -67,9 +67,26 @@ internal static class LibraryEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        g.MapDelete("/{id:guid}", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
+        // only the workspace's administrators, who type the library's name («confirm»): it waits in the workspace's bin
+        g.MapDelete("/{id:guid}", async (Guid id, string? confirm, UserContext who, LibraryService libraries, CancellationToken ct) =>
         {
-            await libraries.DeleteLibrary(who, id, ct);
+            await libraries.DeleteLibrary(who, id, confirm, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        // the workspace's recycle bin (its administrators): deleted libraries and what the libraries' bins emptied
+        g.MapGet("/recycle-bin", async (Guid workspaceId, UserContext who, LibraryService libraries, CancellationToken ct) =>
+            Results.Ok(await libraries.WorkspaceBin(who, workspaceId, ct)));
+
+        g.MapPost("/recycle-bin/restore", async (RecycleRequest req, UserContext who, LibraryService libraries, CancellationToken ct) =>
+        {
+            await libraries.WorkspaceRestore(who, req, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapPost("/recycle-bin/purge", async (RecycleRequest req, UserContext who, LibraryService libraries, CancellationToken ct) =>
+        {
+            await libraries.WorkspacePurge(who, req, ct);
             return Results.Ok(new { ok = true });
         });
 
@@ -106,6 +123,7 @@ internal static class LibraryEndpoints
             return Results.Ok(new { ok = true });
         });
 
+        // emptied from the library's bin: to the workspace's bin (the second stage)
         g.MapPost("/{id:guid}/recycle-bin/purge", async (Guid id, RecycleRequest req, UserContext who, LibraryService libraries, CancellationToken ct) =>
         {
             await libraries.Purge(who, id, req, ct);
