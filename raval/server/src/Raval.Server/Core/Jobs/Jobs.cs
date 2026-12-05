@@ -134,11 +134,11 @@ public sealed class JobQueue(Db db, Backlog backlog)
         options ??= new();
         if (options.Admit && options.OwnerId is { } owner)
         {
-            if (tx is not null) await backlog.Admit(tx.Connection!, tx, lane, owner, ct);
+            if (tx is not null) await backlog.Admit(tx.Connection!, tx, lane, owner, options.Priority, ct);
             else
             {
                 await using var c = await db.OpenAsync(ct);
-                await backlog.Admit(c, null, lane, owner, ct);
+                await backlog.Admit(c, null, lane, owner, options.Priority, ct);
             }
         }
         var id = Guid.CreateVersion7();

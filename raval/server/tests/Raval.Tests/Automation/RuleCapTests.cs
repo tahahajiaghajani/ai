@@ -233,10 +233,11 @@ public class RuleCapTests(AutomationTestApp app) : IClassFixture<AutomationTestA
         {
             var form = await w.Loan("backlog");
             var rule = await Create(w.Designer, CommentRule(w.Workspace, form, "دفتر صف", "ثبت شد."));
-            // ten jobs of the designer wait in the engine lane (for a day: no worker takes them)
+            // ten jobs of the designer are due and wait in the engine lane (paused in these tests: no worker takes them);
+            // work not due yet would not count (Backlog counts what waits for a worker now)
             await app.Database.Db.Exec("""
                 insert into core.jobs (id, lane, kind, owner_id, run_at)
-                select gen_random_uuid(), 'engine', 'test.backlog', @owner, now() + interval '1 day' from generate_series(1, 10)
+                select gen_random_uuid(), 'engine', 'test.backlog', @owner, now() from generate_series(1, 10)
                 """, new { owner = w.DesignerId });
             var record = await AutomationWorld.Record(w.Clerk, form, new { customer = "مشتری صف" });
             await app.Automate();
