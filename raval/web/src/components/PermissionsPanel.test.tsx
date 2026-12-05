@@ -2,7 +2,7 @@
 // — the form offers a unit and «and sub-units» for a role and sends them, and the list shows the scope of each grant.
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PermissionsPanel, principalOf } from "./PermissionsPanel";
+import { PermissionsPanel, principalOf, shareTypes, tehranDay } from "./PermissionsPanel";
 import { button, click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
 
 const role = { type: "role" as const, id: "r1", name: "رئیس شعبه" };
@@ -32,6 +32,70 @@ describe("what the add form sends", () => {
     expect(principalOf({ principal: { type: "user", id: "p1", name: "علی" }, scope: fars, includeDescendants: true }))
       .toEqual({ principalType: "user", principalId: "p1", scopeUnitId: null, includeDescendants: false });
     expect(principalOf({})).toEqual({ principalType: "everyone", principalId: null, scopeUnitId: null, includeDescendants: false });
+  });
+
+  it("offers a sharer only whom the policy allows, and ends shares on Tehran days", () => {
+    expect(shareTypes({ allowEveryone: false, maxGroupSize: 0 })).toEqual(["user"]);
+    expect(shareTypes({ allowEveryone: false, maxGroupSize: 50 })).toEqual(["user", "group", "org_unit", "role"]);
+    expect(shareTypes({ allowEveryone: true, maxGroupSize: null })).toContain("everyone");
+    // 21:00 UTC on 5 December is already the 6th in Tehran (+03:30)
+    expect(tehranDay(0, Date.UTC(2026, 11, 5, 21, 0))).toBe("2026-12-06");
+    expect(tehranDay(90, Date.UTC(2026, 11, 5, 10, 0))).toBe("2027-03-05");
+  });
+});
+
+describe("sharing from the permissions panel", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  it("lets a holder of «share» share within the policy and take back what they shared", async () => {
+    const calls = fakeApi({
+      "GET /securables/r1/permissions": () => ({
+        securable: { id: "r1", type: "record", inherits: true, title: "پروندهٔ وام", sensitivity: "internal" },
+        effectiveSensitivity: "internal",
+        inheritedFrom: { id: "f1", type: "form", title: "فرم وام" },
+        canManage: false,
+        canShare: true,
+        mine: ["view_items", "share"],
+        assignments: [{
+          id: "a1", principal: { type: "user", id: "p2", name: "همکار" }, levelId: "l1", levelName: "خواندن", effect: "allow", shared: true,
+          includeDescendants: false, validTo: "2027-03-05T20:29:59Z", grantedAt: "2026-12-01T10:00:00Z", grantedByName: "ویرایشگر",
+        }],
+        shareLevels: [{ id: "l1", code: "read", name: "خواندن" }],
+        sharing: { allowEveryone: false, maxGroupSize: 0, defaultDays: 90, maxDays: 365 },
+      }),
+      "GET /permission-levels": () => [],
+      "GET /permission-levels/catalog": () => [],
+      "GET /directory/search": () => [{ type: "user", id: "p1", name: "علی" }],
+      "POST /securables/r1/permissions": () => ({ id: "a2" }),
+      "DELETE /securables/r1/permissions/a1": () => ({ ok: true }),
+    });
+    const page = await renderRoutes([{ path: "/", element: <PermissionsPanel securableId="r1" open onClose={() => {}} /> }], "/");
+    await waitFor(() => !!document.querySelector('tr[data-row-key="a1"]'), "the person's shares");
+    expect(document.body.textContent).toContain("اشتراک‌های شما");
+    expect([...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "افزودن دسترسی")).toBe(false);
+
+    await click(button(document.body, "اشتراک‌گذاری"));
+    const share = () => [...document.querySelectorAll<HTMLElement>(".ant-drawer")].find((d) => d.querySelector(".ant-drawer-title")?.textContent === "اشتراک‌گذاری");
+    await waitFor(() => !!share()?.querySelector("form"), "the share form");
+    expect(share()!.textContent).toContain("فرم وام"); // sharing copies the inherited permissions first
+    await pick(field(share()!, "با")!.querySelector(".ant-select")!, "علی");
+    // only people: the policy allows no groups
+    expect(calls.filter((c) => c.path === "/directory/search").every((c) => c.query.get("types") === "user")).toBe(true);
+    await pick(field(share()!, "سطح دسترسی")!.querySelector(".ant-select")!, "خواندن");
+    await click(button(share()!.querySelector(".ant-drawer-header")!, "اشتراک‌گذاری"));
+    await waitFor(() => calls.some((c) => c.method === "POST"), "the share");
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({
+      principalType: "user", principalId: "p1", permissionLevelId: "l1", effect: "allow", validTo: tehranDay(90), breakInheritance: true,
+    });
+
+    await click(button(document.querySelector('tr[data-row-key="a1"]')!, "لغو اشتراک"));
+    await waitFor(() => !!document.querySelector(".ant-popconfirm-buttons .ant-btn-primary"), "the confirmation");
+    await click(document.querySelector<HTMLElement>(".ant-popconfirm-buttons .ant-btn-primary")!);
+    await waitFor(() => calls.some((c) => c.method === "DELETE" && c.path === "/securables/r1/permissions/a1"), "taking the share back");
+    await page.unmount();
   });
 });
 

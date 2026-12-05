@@ -19,6 +19,7 @@ namespace Raval.Core;
 
 public sealed record PermissionLevelInput(string Code, string Name, string? Description, List<string> Permissions, string Scope = "object");
 public sealed record InheritanceRequest(string Action, bool Copy = true);
+public sealed record SensitivityInput(string? Sensitivity);
 
 /// <summary>Endpoints of the platform core: permissions of any securable, permission levels, directory pickers,
 /// files, notifications, settings, queue, resources and audit.</summary>
@@ -41,20 +42,39 @@ public sealed class CoreModule : IModule
     {
         var g = api.Group("/securables", "access");
 
-        g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, CancellationToken ct) =>
+        g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, Db db, CancellationToken ct) =>
         {
             var mine = await access.Effective(who, id, ct);
             var canManage = Securables.CanManageAcl(mine, id);
-            if (!mine.Has(Perm.BrowseStructure) && !canManage) throw ApiException.Forbidden();
             var s = await access.Securable(id, ct) ?? throw ApiException.NotFound();
+            // a holder of «share» on an item (SharePoint «Share»): shares within their own rights under the sharing
+            // policy, and sees and takes back the shares they made there (the item's own ACL), nothing else of the ACL
+            var sharer = !canManage && mine.Has(Perm.ShareItems) && Securables.ItemTypes.Contains(s.Type);
+            if (!mine.Has(Perm.BrowseStructure) && !canManage && !sharer) throw ApiException.Forbidden();
+            var refusal = sharer ? await securables.SharingRefusal(who, s, ct) : null;
             return Results.Ok(new
             {
                 securable = new { s.Id, s.Type, s.Title, s.Inherits, s.AclId, s.ParentId, s.Sensitivity },
+                // the classification the item carries: the highest of its own and its containers'
+                effectiveSensitivity = await Sensitivity.Effective(db, id, ct),
                 inheritedFrom = s.Inherits ? await access.Securable(s.AclId, ct) is { } src ? new { src.Id, src.Type, src.Title } : null : null,
                 canManage,
+                canShare = sharer && refusal is null,
+                shareRefusal = refusal,
                 mine = Perms.Codes(mine),
-                assignments = canManage ? await securables.List(s.AclId, ct) : [],
+                assignments = canManage ? await securables.List(s.AclId, ct)
+                    : sharer && s.AclId == s.Id ? (await securables.List(s.AclId, ct)).Where(a => a.Shared && a.GrantedBy == who.Id).ToList()
+                    : [],
+                shareLevels = sharer && refusal is null ? await securables.ShareLevels(mine, ct) : [],
+                sharing = sharer && refusal is null ? await securables.ShareRules(ct) : null,
             });
+        });
+
+        // classification (public, internal, confidential, secret): the sharing policy may keep items of a class unshared
+        g.MapPut("/{id:guid}/sensitivity", async (Guid id, SensitivityInput input, UserContext who, Securables securables, CancellationToken ct) =>
+        {
+            await securables.SetSensitivity(who, id, input.Sensitivity ?? "", ct);
+            return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/permissions", async (Guid id, AssignmentInput input, UserContext who, Securables securables, CancellationToken ct) =>

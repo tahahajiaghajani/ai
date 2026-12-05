@@ -18,6 +18,7 @@ const ACTIONS: Record<string, string> = {
   "user.imported": "ورود گروهی کاربران", "user.exported": "خروجی کاربران",
   "group.created": "ساخت گروه", "group.members_added": "افزودن عضو", "group.member_removed": "حذف عضو", "group.deleted": "حذف گروه",
   "permissions.granted": "دادن دسترسی", "permissions.revoked": "گرفتن دسترسی", "permissions.inheritance_broken": "قطع وراثت", "permissions.inheritance_restored": "بازگرداندن وراثت",
+  "permissions.shared": "اشتراک‌گذاری مورد", "permissions.share_revoked": "لغو اشتراک", "permissions.sensitivity_changed": "تغییر طبقه‌بندی",
   "access_request.created": "درخواست دسترسی", "access_request.approved": "تأیید درخواست دسترسی", "access_request.rejected": "رد درخواست دسترسی",
   "access_review.created": "ساخت بازبینی", "access_review.completed": "پایان بازبینی", "delegation.created": "جانشینی", "delegation.revoked": "لغو جانشینی",
   "delegation.refused": "جانشینی ردشده",

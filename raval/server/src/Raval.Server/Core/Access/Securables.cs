@@ -28,10 +28,10 @@ public sealed record PrincipalRef(string Type, Guid? Id, string Name, string? De
 public sealed record AssignmentView(
     Guid Id, PrincipalRef Principal, Guid LevelId, string LevelCode, string LevelName, string Effect, Guid? ScopeUnitId, string? ScopeUnitName,
     bool IncludeDescendants, JsonNode? Condition, JsonNode? RowFilter, DateTime? ValidFrom, DateTime? ValidTo,
-    Guid? GrantedBy, string? GrantedByName, DateTime GrantedAt, string? Reason);
+    Guid? GrantedBy, string? GrantedByName, DateTime GrantedAt, string? Reason, bool Shared = false);
 
 /// <summary>Creates securables and manages their ACLs (inheritance, assignments). Every change is audited.</summary>
-public sealed class Securables(Db db, AccessService access, AuditService audit)
+public sealed class Securables(Db db, AccessService access, AuditService audit, IEnumerable<ISharingPolicy> sharing)
 {
     /// <summary>Creates a securable inheriting from <paramref name="parentId"/> (default: the system root).</summary>
     public async Task<Guid> Create(NpgsqlTransaction tx, string type, Guid? parentId, string? title, Guid? ownerId, Guid? workspaceId, Guid? id = null, CancellationToken ct = default)
@@ -71,9 +71,9 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
         if (copy)
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.role_assignments (id, securable_id, principal_type, principal_id, scope_unit_id, include_descendants,
-                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, granted_at, reason)
+                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, granted_at, reason, shared)
                 select gen_random_uuid(), @id, principal_type, principal_id, scope_unit_id, include_descendants,
-                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, granted_at, reason
+                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, granted_at, reason, shared
                 from iam.role_assignments where securable_id = @acl
                 """, new { id, acl = s.AclId }, ct));
         await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false where id = @id", new { id }, ct));
@@ -146,14 +146,19 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
             "select id, permissions, scope, code from iam.permission_levels where id = @id", new { id = input.PermissionLevelId }, ct);
         if (level.Id == Guid.Empty) throw ApiException.BadRequest("سطح دسترسی پیدا نشد.");
         var levelPerms = (Perm)level.Permissions;
-        if (!CanManageAcl(mine, securableId))
+        var share = !CanManageAcl(mine, securableId);
+        if (share)
         {
-            // sharing: only allow, only levels within the person's own rights, only on items
+            // sharing: only allow, only levels within the person's own rights, only on items, under the sharing policy
             if (!mine.Has(Perm.ShareItems) || input.Effect != "allow" || (levelPerms & ~mine) != Perm.None || !ItemTypes.Contains(target.Type))
                 throw ApiException.Forbidden("برای این اشتراک‌گذاری دسترسی کافی ندارید.");
+            if (await SharingRefusal(who, target, ct) is { } why) throw ApiException.Forbidden(why);
         }
         GuardRootLevel(who, securableId, mine, levelPerms);
         input = input with { ValidFrom = NormalizeValidity(input.ValidFrom, endOfDay: false), ValidTo = NormalizeValidity(input.ValidTo, endOfDay: true) };
+        if (share)
+            foreach (var policy in sharing)
+                input = await policy.Check(who, target, input, ct);
         if (input.ValidFrom is { } vf && input.ValidTo is { } vt && vt <= vf) throw ApiException.BadRequest("پایان اعتبار باید بعد از آغاز آن باشد.");
         if (input.ValidTo is { } end && end <= DateTime.UtcNow) throw ApiException.BadRequest("پایان اعتبار گذشته است؛ این دسترسی هرگز برقرار نمی‌شد.");
         if (level.Scope == "global" && securableId != WellKnown.SystemSecurable)
@@ -185,15 +190,15 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
             }
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.role_assignments (id, securable_id, principal_type, principal_id, scope_unit_id, include_descendants,
-                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, reason)
-                values (@id, @securableId, @pt, @pid, @scope, @desc, @level, @effect, @cond, @rf, @vf, @vt, @by, @reason)
+                  permission_level_id, effect, condition, row_filter, valid_from, valid_to, granted_by, reason, shared)
+                values (@id, @securableId, @pt, @pid, @scope, @desc, @level, @effect, @cond, @rf, @vf, @vt, @by, @reason, @share)
                 """, new
             {
                 id, securableId, pt = input.PrincipalType, pid = input.PrincipalId, scope = input.ScopeUnitId, desc = input.IncludeDescendants,
                 level = input.PermissionLevelId, effect = input.Effect, cond = new Jsonb(input.Condition), rf = new Jsonb(input.RowFilter),
-                vf = input.ValidFrom, vt = input.ValidTo, by = who.User!.Id, reason = input.Reason,
+                vf = input.ValidFrom, vt = input.ValidTo, by = who.User!.Id, reason = input.Reason, share,
             }, ct));
-            await audit.Write(who, "permissions.granted", s.Type, securableId.ToString(),
+            await audit.Write(who, share ? "permissions.shared" : "permissions.granted", s.Type, securableId.ToString(),
                 new { assignment = id, input.PrincipalType, input.PrincipalId, input.ScopeUnitId, input.IncludeDescendants, level = level.Code, input.Effect, input.ValidTo, input.Reason, title = s.Title }, s.WorkspaceId, tx, ct);
         }, ct);
         access.InvalidateSecurables();
@@ -204,19 +209,109 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
     {
         who.Require();
         var mine = await access.Effective(who, securableId, ct);
-        if (!CanManageAcl(mine, securableId)) throw ApiException.Forbidden();
-        var levelPerms = (Perm)await db.Scalar<long>("""
-            select pl.permissions from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
+        var row = await db.One<(Guid Id, long Permissions, Guid? GrantedBy, bool Shared)>("""
+            select ra.id, pl.permissions, ra.granted_by, ra.shared from iam.role_assignments ra join iam.permission_levels pl on pl.id = ra.permission_level_id
             where ra.id = @assignmentId and ra.securable_id = @securableId
             """, new { assignmentId, securableId }, ct);
-        GuardRootLevel(who, securableId, mine, levelPerms);
+        // whoever shared an item takes back what they shared, also once they no longer hold «share» there
+        var unshare = !CanManageAcl(mine, securableId);
+        if (unshare && (row.Id == Guid.Empty || !row.Shared || row.GrantedBy != who.User?.Id)) throw ApiException.Forbidden();
+        GuardRootLevel(who, securableId, mine, (Perm)row.Permissions);
         await db.Tx(async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId", new { securableId }, ct))
                 ?? throw ApiException.NotFound();
-            var n = await c.ExecuteAsync(tx.Cmd("delete from iam.role_assignments where id = @assignmentId and securable_id = @securableId", new { assignmentId, securableId }, ct));
-            if (n == 0) throw ApiException.NotFound();
-            await audit.Write(who, "permissions.revoked", s.Type, securableId.ToString(), new { assignment = assignmentId, title = s.Title }, s.WorkspaceId, tx, ct);
+            var gone = await c.QueryFirstOrDefaultAsync<(string PrincipalType, Guid? PrincipalId, string Level, string Effect)?>(tx.Cmd("""
+                delete from iam.role_assignments ra using iam.permission_levels pl
+                where ra.id = @assignmentId and ra.securable_id = @securableId and pl.id = ra.permission_level_id
+                returning ra.principal_type, ra.principal_id, pl.code, ra.effect
+                """, new { assignmentId, securableId }, ct)) ?? throw ApiException.NotFound();
+            await audit.Write(who, unshare ? "permissions.share_revoked" : "permissions.revoked", s.Type, securableId.ToString(),
+                new { assignment = assignmentId, gone.PrincipalType, gone.PrincipalId, level = gone.Level, gone.Effect, title = s.Title }, s.WorkspaceId, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+    }
+
+    // ------------------------------------------------------------------ sharing and classification
+
+    /// <summary>Why the person may not share the item under the sharing policy, or null.</summary>
+    public async Task<string?> SharingRefusal(UserContext who, SecurableRow item, CancellationToken ct = default)
+    {
+        foreach (var policy in sharing)
+            if (await policy.Refusal(who, item, ct) is { } why) return why;
+        return null;
+    }
+
+    /// <summary>The rules the share form offers (<see cref="SharingRules.Open"/> without a policy).</summary>
+    public async Task<SharingRules> ShareRules(CancellationToken ct = default) =>
+        sharing.FirstOrDefault() is { } policy ? await policy.Rules(ct) : SharingRules.Open;
+
+    public sealed record ShareLevel(Guid Id, string Code, string Name);
+
+    /// <summary>The object levels someone holding <paramref name="mine"/> may share: those within their own rights.</summary>
+    public async Task<List<ShareLevel>> ShareLevels(Perm mine, CancellationToken ct = default) =>
+        (await db.Query<(Guid Id, string Code, string Name, long Permissions)>(
+            "select id, code, name, permissions from iam.permission_levels where scope = 'object' order by sort, name", ct: ct))
+        .Where(l => l.Permissions != 0 && ((Perm)l.Permissions & ~mine) == Perm.None)
+        .Select(l => new ShareLevel(l.Id, l.Code, l.Name)).ToList();
+
+    public sealed record ShareView(Guid Id, Guid SecurableId, string Type, string? Title, PrincipalRef Principal, string LevelName,
+        DateTime? ValidTo, DateTime GrantedAt);
+
+    /// <summary>The shares the person made, newest first. An item they may no longer read shows no title.</summary>
+    public async Task<List<ShareView>> SharesBy(UserContext who, CancellationToken ct = default)
+    {
+        var rows = await db.Query<ShareRow>("""
+            select ra.id, ra.securable_id, s.type, s.title, ra.principal_type, ra.principal_id, pl.name as level_name, ra.valid_to, ra.granted_at,
+                   coalesce(u.display_name, g.name, ou.name, r.name, 'همه') as principal_name
+            from iam.role_assignments ra
+            join iam.securables s on s.id = ra.securable_id
+            join iam.permission_levels pl on pl.id = ra.permission_level_id
+            left join iam.users u on ra.principal_type = 'user' and u.id = ra.principal_id
+            left join iam.groups g on ra.principal_type = 'group' and g.id = ra.principal_id
+            left join iam.org_units ou on ra.principal_type = 'org_unit' and ou.id = ra.principal_id
+            left join iam.roles r on ra.principal_type = 'role' and r.id = ra.principal_id
+            where ra.shared and ra.granted_by = @me
+            order by ra.granted_at desc
+            limit 500
+            """, new { me = who.Id }, ct);
+        var list = new List<ShareView>();
+        foreach (var r in rows)
+            list.Add(new ShareView(r.Id, r.SecurableId, r.Type, await access.Has(who, r.SecurableId, Perm.ViewItems, ct) ? r.Title : null,
+                new PrincipalRef(r.PrincipalType, r.PrincipalId, r.PrincipalName, null), r.LevelName, r.ValidTo, r.GrantedAt));
+        return list;
+    }
+
+    private sealed class ShareRow
+    {
+        public Guid Id { get; set; }
+        public Guid SecurableId { get; set; }
+        public string Type { get; set; } = "";
+        public string? Title { get; set; }
+        public string PrincipalType { get; set; } = "";
+        public Guid? PrincipalId { get; set; }
+        public string PrincipalName { get; set; } = "";
+        public string LevelName { get; set; } = "";
+        public DateTime? ValidTo { get; set; }
+        public DateTime GrantedAt { get; set; }
+    }
+
+    /// <summary>Sets the classification of a securable (whoever manages its permissions); its items carry at least it.</summary>
+    public async Task SetSensitivity(UserContext who, Guid securableId, string sensitivity, CancellationToken ct = default)
+    {
+        who.Require();
+        if (!Sensitivity.Levels.Contains(sensitivity)) throw ApiException.BadRequest("طبقه‌بندی باید عمومی، داخلی، محرمانه یا سری باشد.");
+        if (securableId == WellKnown.SystemSecurable) throw ApiException.BadRequest("ریشهٔ سامانه طبقه‌بندی ندارد.");
+        if (!CanManageAcl(await access.Effective(who, securableId, ct), securableId))
+            throw ApiException.Forbidden("طبقه‌بندی را مدیر دسترسی‌های این مورد تعیین می‌کند.");
+        await db.Tx(async (c, tx) =>
+        {
+            var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId for update", new { securableId }, ct))
+                ?? throw ApiException.NotFound();
+            if (s.Sensitivity == sensitivity) return;
+            await c.ExecuteAsync(tx.Cmd("update iam.securables set sensitivity = @sensitivity where id = @securableId", new { securableId, sensitivity }, ct));
+            await audit.Write(who, "permissions.sensitivity_changed", s.Type, securableId.ToString(),
+                new { before = s.Sensitivity, after = sensitivity, title = s.Title }, s.WorkspaceId, tx, ct);
         }, ct);
         access.InvalidateSecurables();
     }
@@ -225,7 +320,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
         (await db.Query<AssignmentViewRow>("""
             select ra.id, ra.principal_type, ra.principal_id, ra.permission_level_id as level_id, pl.code as level_code, pl.name as level_name,
                    ra.effect, ra.scope_unit_id, su.name as scope_unit_name, ra.include_descendants, ra.condition, ra.row_filter,
-                   ra.valid_from, ra.valid_to, ra.granted_by, gb.display_name as granted_by_name, ra.granted_at, ra.reason,
+                   ra.valid_from, ra.valid_to, ra.granted_by, gb.display_name as granted_by_name, ra.granted_at, ra.reason, ra.shared,
                    coalesce(u.display_name, g.name, ou.name, r.name, 'همه') as principal_name,
                    coalesce(u.username::text, g.kind, ou.kind, r.code) as principal_detail
             from iam.role_assignments ra
@@ -241,7 +336,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
             """, new { aclId }, ct))
         .Select(r => new AssignmentView(r.Id, new PrincipalRef(r.PrincipalType, r.PrincipalId, r.PrincipalName, r.PrincipalDetail),
             r.LevelId, r.LevelCode, r.LevelName, r.Effect, r.ScopeUnitId, r.ScopeUnitName, r.IncludeDescendants, r.Condition, r.RowFilter,
-            r.ValidFrom, r.ValidTo, r.GrantedBy, r.GrantedByName, r.GrantedAt, r.Reason)).ToList();
+            r.ValidFrom, r.ValidTo, r.GrantedBy, r.GrantedByName, r.GrantedAt, r.Reason, r.Shared)).ToList();
 
     private sealed class AssignmentViewRow
     {
@@ -265,5 +360,6 @@ public sealed class Securables(Db db, AccessService access, AuditService audit)
         public string? GrantedByName { get; set; }
         public DateTime GrantedAt { get; set; }
         public string? Reason { get; set; }
+        public bool Shared { get; set; }
     }
 }

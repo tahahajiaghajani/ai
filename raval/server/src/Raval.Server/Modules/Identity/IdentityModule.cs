@@ -24,6 +24,7 @@ public sealed class IdentityModule : IModule
     {
         services.AddSingleton<PrincipalDirectory>();
         services.AddSingleton<SodService>();
+        services.AddSingleton<Core.Access.ISharingPolicy, SharingPolicy>();
         services.AddScoped<UserService>();
         services.AddScoped<UserImportService>();
         services.AddScoped<GroupService>();
@@ -60,6 +61,7 @@ public sealed class IdentityModule : IModule
         ApiTokenService.Map(api);
         SessionAdmin.Map(api);
         SodService.Map(api);
+        SharingPolicy.Map(api);
         DirectoryService.Map(api);
     }
 }

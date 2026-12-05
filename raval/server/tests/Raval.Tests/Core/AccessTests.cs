@@ -186,9 +186,11 @@ public class AccessRulesTests(TestApp app) : IClassFixture<TestApp>
             Assert.Equal(403, e.Status);
         }
         Assert.True((await access.Securable(library))!.Inherits);
-        // items: a record and a document may be shared within the person's own rights
-        await securables.AddAssignment(editor, record, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id));
-        await securables.AddAssignment(editor, document, new AssignmentInput("everyone", null, BuiltinLevels.ReadLevel.Id));
+        // items: a record and a document may be shared within the person's own rights (with a person: the default sharing
+        // policy never opens an item to everyone, SharingTests)
+        var friendId = await app.CreateUser("share_friend");
+        await securables.AddAssignment(editor, record, new AssignmentInput("user", friendId, BuiltinLevels.ReadLevel.Id));
+        await securables.AddAssignment(editor, document, new AssignmentInput("user", friendId, BuiltinLevels.ReadLevel.Id));
     }
 
     [DbFact]

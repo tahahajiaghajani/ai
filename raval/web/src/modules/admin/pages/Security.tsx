@@ -9,6 +9,7 @@ import { api, type Paged } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
+import { SENSITIVITY } from "@/components/PermissionsPanel";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { faNum } from "@/lib/persian";
 import { ErrorAlert, JsonView, OrgUnitSelect, SecretInput, SettingsForm, When, run, showSecret, useRefresh } from "../shared";
@@ -81,7 +82,38 @@ function Policy() {
           <Form.Item name="apiTokenMaxDays" label="بیشترین عمر توکن (روز، ۰ = بی‌پایان مجاز)"><InputNumber min={0} /></Form.Item>
         </Space>
       </SettingsForm>
+      <SharingPolicy />
     </>
+  );
+}
+
+/** Who may share items (SharePoint «Share») and with whom, for how long, and which classifications are never shared. */
+function SharingPolicy() {
+  const { can } = useAuth();
+  const groups = useQuery({
+    queryKey: ["admin-groups-options-all"],
+    queryFn: () => api.get<Paged<any>>("/admin/groups", { pageSize: 500 }),
+    enabled: can("manage_groups"),
+  });
+  return (
+    <SettingsForm section="sharing" title="اشتراک‌گذاری موارد">
+      <Form.Item name="enabled" valuePropName="checked">
+        <Checkbox>دارندگان دسترسی «اشتراک‌گذاری» موارد (رکورد، سند، پوشه، پرونده) را به اشتراک می‌گذارند</Checkbox>
+      </Form.Item>
+      <Form.Item name="sharersGroupId" label="فقط اعضای این گروه (خالی = همهٔ دارندگان)">
+        <Select allowClear showSearch optionFilterProp="label" loading={groups.isLoading} style={{ maxWidth: 360 }}
+          options={(groups.data?.items ?? []).map((g: any) => ({ value: g.id, label: g.name }))} />
+      </Form.Item>
+      <Form.Item name="allowEveryone" valuePropName="checked"><Checkbox>اشتراک با «همه» مجاز است</Checkbox></Form.Item>
+      <Space wrap>
+        <Form.Item name="maxGroupSize" label="بزرگ‌ترین گروه، واحد یا سمت (نفر؛ ۰ = فقط افراد)"><InputNumber min={0} /></Form.Item>
+        <Form.Item name="defaultDays" label="مدت پیش‌فرض اشتراک (روز؛ ۰ = بی‌پایان)"><InputNumber min={0} /></Form.Item>
+        <Form.Item name="maxDays" label="بیشترین مدت اشتراک (روز؛ ۰ = بی‌سقف)"><InputNumber min={0} /></Form.Item>
+      </Space>
+      <Form.Item name="blockedSensitivities" label="طبقه‌بندی‌هایی که به اشتراک گذاشته نمی‌شوند (مورد یا یکی از والدهایش)">
+        <Checkbox.Group options={Object.entries(SENSITIVITY).map(([value, label]) => ({ value, label }))} />
+      </Form.Item>
+    </SettingsForm>
   );
 }
 

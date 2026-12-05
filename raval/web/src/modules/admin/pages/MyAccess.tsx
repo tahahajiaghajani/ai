@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
-import { Alert, Badge, Button, Card, Col, Empty, Row, Switch, Table, Tabs, Tag, Typography } from "antd";
+import { Alert, Badge, Button, Card, Col, Empty, Popconfirm, Row, Switch, Table, Tabs, Tag, Typography } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
+import { PrincipalCell } from "@/components/PermissionsPanel";
 import { DelegationForm, DelegationList, RequestsTable, ReviewDrawer, ReviewsTable } from "../components/Workflows";
 import { GroupMembers } from "./Groups";
 import { TokenForm, TokensTable } from "./Security";
-import { ErrorAlert, run, useRefresh } from "../shared";
+import { ErrorAlert, When, run, useRefresh } from "../shared";
 
 /** A person's own access: out-of-office delegations, access requests (mine and to decide), reviews, notification channels, API tokens, groups they own. */
 export default function MyAccessPage() {
@@ -24,6 +25,7 @@ export default function MyAccessPage() {
   const items = [
     { key: "delegations", label: "جانشینی", children: <MyDelegations me={me.user.id} /> },
     { key: "requests", label: "درخواست‌های من", children: <MyRequests onNew={() => nav("/access/request")} /> },
+    { key: "shares", label: "اشتراک‌های من", children: <MyShares /> },
     { key: "approvals", label: <Badge count={approvals.data?.length ?? 0} size="small" offset={[-6, 0]}>در انتظار تصمیم من&nbsp;&nbsp;</Badge>, children: <Approvals /> },
     { key: "reviews", label: <Badge count={openReviews} size="small" offset={[-6, 0]}>بازبینی‌ها&nbsp;&nbsp;</Badge>, children: <MyReviews initial={params.get("review")} /> },
     { key: "notifications", label: "اعلان‌ها", children: <Preferences /> },
@@ -61,6 +63,37 @@ function MyDelegations({ me }: { me: string }) {
       )}
       <ErrorAlert error={q.error} />
       <DelegationList rows={q.data ?? []} loading={q.isLoading} me={me} onRevoke={(id) => run(() => api.del(`/me/delegations/${id}`), "جانشینی لغو شد.", () => refresh("my-delegations"))} />
+    </>
+  );
+}
+
+const ITEM_TYPE: Record<string, string> = { record: "رکورد", document: "سند", folder: "پوشه", instance: "پرونده" };
+
+/** The items a person shared (SharePoint «Share»): with whom, at what level, until when — and taking a share back. */
+export function MyShares() {
+  const q = useQuery({ queryKey: ["my-shares"], queryFn: () => api.get<any[]>("/sharing/mine") });
+  const refresh = useRefresh();
+  return (
+    <>
+      <ErrorAlert error={q.error} />
+      <Table size="small" rowKey="id" loading={q.isLoading} dataSource={q.data ?? []} pagination={{ pageSize: 30, hideOnSinglePage: true }}
+        locale={{ emptyText: "چیزی را به اشتراک نگذاشته‌اید" }}
+        columns={[
+          { title: "مورد", render: (_, s: any) => <><Tag>{ITEM_TYPE[s.type] ?? s.type}</Tag>{s.title ?? <Typography.Text type="secondary">موردی که اکنون به آن دسترسی ندارید</Typography.Text>}</> },
+          { title: "با", render: (_, s: any) => <PrincipalCell a={s} /> },
+          { title: "سطح", dataIndex: "levelName" },
+          { title: "تا", render: (_, s: any) => (s.validTo ? <When value={s.validTo} time={false} /> : "بی‌پایان") },
+          { title: "از", render: (_, s: any) => <When value={s.grantedAt} time={false} /> },
+          {
+            title: "",
+            width: 110,
+            render: (_, s: any) => (
+              <Popconfirm title="این اشتراک لغو شود؟" onConfirm={() => run(() => api.del(`/securables/${s.securableId}/permissions/${s.id}`), "اشتراک لغو شد.", () => refresh("my-shares"))}>
+                <Button size="small" type="link" danger>لغو اشتراک</Button>
+              </Popconfirm>
+            ),
+          },
+        ]} />
     </>
   );
 }

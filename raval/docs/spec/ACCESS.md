@@ -58,6 +58,16 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   four-eyes rule (`SecuritySettings.MakerChecker`) the author of the pending version keeps «approve» (it also lets them
   discard a lock) but does not decide on that version: the page and the row carry `makerChecker` (the server's
   message) instead of offering «تأیید»/«رد».
+- **Sharing** (SharePoint «Share»): a holder of «share» (`ShareItems`, in «ویرایش» and «طراحی») on an item (record,
+  document, folder, case) who does not manage its permissions shares it — allow only, a level within their own rights —
+  under the sharing policy (`SharingSettings`, section «sharing», Security → policy, `ISharingPolicy`): sharing on or
+  off, only members of a group, never «همه» unless allowed, groups, units and roles of at most `MaxGroupSize` people
+  (0: people only), a default end (`DefaultDays`) and a latest one (`MaxDays`), and classifications never shared
+  (`BlockedSensitivities`, default secret). An item is as sensitive as the most sensitive of itself and its containers
+  (`Sensitivity.Effective`); whoever manages a securable classifies it (`PUT /api/securables/{id}/sensitivity`, audited
+  `permissions.sensitivity_changed`). Shares are marked `role_assignments.shared` and audited `permissions.shared`; the
+  sharer sees only their own shares on the item's panel and in «اشتراک‌های من» (`GET /api/sharing/mine`) and takes them
+  back (`permissions.share_revoked`), also once they lost «share». Whoever manages the item is not bound by the policy.
 - **Security trimming everywhere:** list endpoints, counts, search, RAG retrieval (inside the SQL), reports
   (dataset row security), notifications and links never reveal items a person cannot read.
 - "Check permissions": `GET /api/securables/{id}/effective?userId=` explains every assignment (matched / why not).
