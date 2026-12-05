@@ -85,6 +85,11 @@ public class CallTreeReadingTests(TestApp app) : IClassFixture<TestApp>
         var adminPrompt = await Prompt(admin, childCase);
         Assert.Contains(Note, adminPrompt);
         Assert.DoesNotContain(Nid, adminPrompt);
+        // and the child's case page shows the monitor the variables as the parent's form lets them read them
+        var variables = (await monitor.GetJson($"/api/instances/{childCase}"))["variables"]!.AsObject();
+        Assert.Equal("شرکت بتا", variables["customer"]!.GetValue<string>());
+        Assert.NotEqual(Nid, variables["nid"]!.GetValue<string>());
+        Assert.False(variables.ContainsKey("note"));
     }
 
     [DbFact]

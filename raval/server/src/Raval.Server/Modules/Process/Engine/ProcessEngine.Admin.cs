@@ -115,11 +115,24 @@ public sealed partial class ProcessEngine
         }, ct);
 
     /// <summary>Sets or removes process variables (the change is audited by key; values are not copied into the audit log).</summary>
+    /// <summary>Sets and removes case variables. A person changes only the case data they read
+    /// (<see cref="ReadCase"/>, as the case page shows it to them): not a variable a form of the case hides from them, nor
+    /// one they read masked (sensitive without ViewSensitive) — they would overwrite or delete a value they cannot see.</summary>
     public async Task SetVariables(UserContext who, Guid instanceId, JsonObject? set, string[]? remove, CancellationToken ct) =>
         await InRun(who, instanceId, async run =>
         {
             var inst = await run.Load(instanceId);
             if (inst.Row.Ended) throw ApiException.Conflict("این پرونده بسته شده است.");
+            if (!who.IsSystem)
+            {
+                // the new values join the case data for the reading: a key a form hides from them stays out also when new
+                var probe = (JsonObject)inst.Vars.DeepClone();
+                foreach (var (k, v) in set ?? []) if (!probe.ContainsKey(k)) probe[k] = v?.DeepClone() ?? "";
+                var reading = await ReadCase(who, inst.Row, probe, ct);
+                foreach (var k in (set?.Select(x => x.Key) ?? []).Concat(remove ?? []))
+                    if (probe.ContainsKey(k) && (!reading.Data.ContainsKey(k) || (inst.Vars.ContainsKey(k) && reading.Masked.Contains(k))))
+                        throw ApiException.Forbidden($"دادهٔ «{k}» برای شما پنهان یا محرمانه است و تغییر آن ممکن نیست.");
+            }
             var keys = new List<string>();
             if (set is not null) foreach (var (k, v) in set) { inst.Vars[k] = v?.DeepClone(); keys.Add(k); }
             foreach (var k in remove ?? []) if (inst.Vars.Remove(k)) keys.Add(k);

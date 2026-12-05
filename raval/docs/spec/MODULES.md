@@ -99,7 +99,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
   history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
-  field states + data), task actions, decisions CRUD + test.
+  field states + data), task actions, decisions CRUD + test. The case page gives monitors the variables as the
+  case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
+  sets or removes only variables they read.
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
   (nav «کارتابل», group work, with counts), task page, instance page (BPMN viewer with active/completed node
   highlight, timeline), monitoring list, decision table editor, a home widget «کارهای من».

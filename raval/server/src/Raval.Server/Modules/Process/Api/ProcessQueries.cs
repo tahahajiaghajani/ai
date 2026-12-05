@@ -619,6 +619,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             : null;
         var versions = await db.Query<int>("select version from bpm.process_versions where process_id = @p order by version", new { p = p.Id }, ct);
         var initiator = inst.InitiatorId is { } ini ? await db.Scalar<string?>("select display_name from iam.users where id = @ini", new { ini }, ct) : null;
+        // monitors see the variables as the forms the case's data went through let them read it (ProcessEngine.ReadCase):
+        // without the fields those forms hide from them, sensitive values masked without ViewSensitive
+        var reading = rights.Monitor ? await engine.ReadCase(who, inst, inst.Variables, ct) : null;
         return new
         {
             instance = new
@@ -632,7 +635,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             activeNodes = inst.CurrentNodes,
             completedNodes = activity.Where(a => a.Ended && a.Outcome != "cancelled").Select(a => a.NodeId).Distinct(),
             incidentNodes = incidents.Where(x => x["resolvedAt"] is null).Select(x => x["nodeId"]?.GetValue<string>()).Distinct(),
-            variables = rights.Monitor ? inst.Variables : null,
+            variables = reading?.Data,
+            maskedVariables = reading?.Masked.Order(StringComparer.Ordinal),
             tokens = rights.Monitor ? tokens : null,
             tasks,
             timers,

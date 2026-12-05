@@ -4,6 +4,7 @@ import type { FormSchema } from "@/components/forms/schema";
 import type { TaskListItem, TimelineEntry } from "./api";
 import { draftTitle } from "./StartPage";
 import { CasesPage } from "./CasesPage";
+import { Variables } from "./InstancePage";
 import { KartablePage } from "./KartablePage";
 import { CaseNumber, CaseTimeline, ltrText } from "./shared";
 import { click, fakeApi, renderRoutes, waitFor } from "./testing";
@@ -114,4 +115,24 @@ describe("«پرونده‌ها» filters", () => {
     expect(statusSelect.textContent).not.toContain("در جریان");
     await page.unmount();
   }, 30_000);
+});
+
+describe("the case page's variables", () => {
+  it("a value read masked (sensitive) is marked and never edited or removed: the value shown is not the value", async () => {
+    const edits: (string | null)[] = [];
+    const removes: string[] = [];
+    const page = await renderRoutes([{
+      path: "/", element: <Variables vars={{ customer: "شرکت گاما", nid: "••••5678", tasks: {} }} masked={["nid"]} editable
+        onEdit={(k) => edits.push(k)} onRemove={(k) => removes.push(k)} />,
+    }], "/");
+    const row = (key: string) => [...page.div.querySelectorAll("tbody tr")].find((r) => r.querySelector("td")?.textContent === key)!;
+    expect(row("nid").textContent).toContain("محرمانه");
+    expect(row("nid").querySelectorAll("button")).toHaveLength(0);
+    expect(row("customer").textContent).not.toContain("محرمانه");
+    expect(row("customer").querySelectorAll("button")).toHaveLength(2);
+    await click(row("customer").querySelector("button")!);
+    expect(edits).toEqual(["customer"]);
+    expect(removes).toEqual([]);
+    await page.unmount();
+  });
 });
