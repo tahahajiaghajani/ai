@@ -503,6 +503,21 @@ public class MetricsTests(TestApp app) : IClassFixture<TestApp>
         Assert.Matches("raval_info\\{version=\"[^\"]+\",machine=\"[^\"]+\",tier=\"[a-z]+\"\\} 1\n", text);
         foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(l => !l.StartsWith('#')))
             Assert.Matches(Sample, line);
+        // every family in one group, its HELP and TYPE first (the format says so; OpenMetrics readers refuse it otherwise)
+        var family = "";
+        var families = new List<string>();
+        foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith("# TYPE "))
+            {
+                family = line.Split(' ')[2];
+                Assert.DoesNotContain(family, families);
+                families.Add(family);
+            }
+            else if (!line.StartsWith('#'))
+                Assert.Equal(family, line[..line.IndexOfAny(['{', ' '])]);
+        }
+        Assert.Contains("raval_jobs_due", families);
 
         // a monitoring tool reads them with an API token (read-only, administration area)
         var created = await admin.PostJson("/api/me/api-tokens", new { name = "Prometheus", scopes = new[] { "read", "admin" } });
@@ -525,5 +540,25 @@ public class MetricsTests(TestApp app) : IClassFixture<TestApp>
         Assert.Throws<ArgumentException>(() => new PrometheusWriter().Gauge("bad-name", "h", 1));
         Assert.Equal("+Inf", PrometheusWriter.Number(double.PositiveInfinity));
         Assert.Equal("1E-07", PrometheusWriter.Number(1e-7));
+    }
+
+    /// <summary>Samples written lane by lane (each lane's metrics in turn) still come out family by family: all lines of
+    /// a metric in one group after its HELP and TYPE, the families in the order they first came.</summary>
+    [Fact]
+    public void EachFamilyIsWrittenInOneGroupWhateverTheOrderOfItsSamples()
+    {
+        var w = new PrometheusWriter();
+        foreach (var lane in new[] { "engine", "ai" })
+        {
+            w.Gauge("x_jobs", "Jobs.", 1, ("lane", lane));
+            w.Gauge("x_due", "Due.", 2, ("lane", lane));
+            w.Counter("x_done_total", "Done.", 3, ("lane", lane));
+        }
+        w.Gauge("x_jobs", "Jobs.", 4, ("lane", "notify"));
+        Assert.Equal("# HELP x_jobs Jobs.\n# TYPE x_jobs gauge\nx_jobs{lane=\"engine\"} 1\nx_jobs{lane=\"ai\"} 1\nx_jobs{lane=\"notify\"} 4\n"
+            + "# HELP x_due Due.\n# TYPE x_due gauge\nx_due{lane=\"engine\"} 2\nx_due{lane=\"ai\"} 2\n"
+            + "# HELP x_done_total Done.\n# TYPE x_done_total counter\nx_done_total{lane=\"engine\"} 3\nx_done_total{lane=\"ai\"} 3\n", w.ToString());
+        // one family has one type
+        Assert.Throws<ArgumentException>(() => w.Counter("x_jobs", "Jobs.", 5));
     }
 }
