@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -40,8 +41,10 @@ public sealed record EmergencyAccountInput(Guid? UserId);
 /// <see cref="SecuritySettings.EmergencySessionMinutes"/>; it has no API tokens; its password does not age. The password
 /// is made by the server and shown once, to be printed and sealed: any other way of setting it breaks the seal
 /// (migration 0522), and the page says so. Only system administrators, in a session, designate, seal and release emergency
-/// accounts, and each of these is alerted too. Two-step sign-in and the lockout still apply. The command line's emergency
-/// verbs are announced the same way by <see cref="BreakGlassAnnouncer"/>.
+/// accounts, and each of these is alerted too. Two-step sign-in applies; the lockout counts only what comes from where the
+/// policy lets people in — from where it refuses everyone else the account gets past with its password only, a wrong one is
+/// answered as any other name and counts nothing (<see cref="GuessedFromOutside"/>), so an outsider neither finds nor locks
+/// it. The command line's emergency verbs are announced the same way by <see cref="BreakGlassAnnouncer"/>.
 /// </summary>
 public static class EmergencyAccess
 {
@@ -106,6 +109,46 @@ public static class EmergencyAccess
     }
 
     private static string Fa(long n) => PersianText.ToPersianDigits(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    /// <summary>When each emergency account's guesses from outside were last told (once per lockout window and server).</summary>
+    private static readonly ConcurrentDictionary<Guid, DateTime> GuessesTold = new();
+
+    /// <summary>
+    /// A wrong password for an emergency account from where the network policy refuses it (<paramref name="refusal"/>):
+    /// audited as a guess of it but not counted toward the lockout — from there it is answered as any other name, and an
+    /// outsider who could lock it would keep it shut the day it is needed (the sealed password is too long to guess, and
+    /// sign-ins per address are limited). Once the guesses of the lockout's minutes reach its threshold, the security
+    /// officers are told, once per window.
+    /// </summary>
+    public static async Task GuessedFromOutside(IServiceProvider sp, UserContext who, Guid userId, string username, string? ip, NetworkRefusal refusal,
+        SecuritySettings s, CancellationToken ct)
+    {
+        await sp.GetRequiredService<AuditService>().Write(who, "auth.login_failed", "user", userId.ToString(),
+            new { username, reason = "bad_password", outside = true, rule = refusal.Rule?.Name, ip }, ct: ct);
+        var minutes = Math.Max(1, s.LockoutMinutes);
+        var guesses = await sp.GetRequiredService<Db>().Scalar<int>("""
+            select count(*)::int from core.audit_log
+            where object_type = 'user' and object_id = @id and action = 'auth.login_failed' and details->>'outside' = 'true'
+              and at > now() - make_interval(mins => @minutes)
+            """, new { id = userId.ToString(), minutes }, ct);
+        if (guesses < Math.Max(1, s.LockoutThreshold) || !FirstIn(GuessesTold, userId, TimeSpan.FromMinutes(minutes))) return;
+        await Alert(sp, new SecurityAlert($"حساب اضطراری «{username}» از بیرون شبکه‌های مجاز حدس زده می‌شود",
+            $"در {Fa(minutes)} دقیقهٔ گذشته {Fa(guesses)} گذرواژهٔ نادرست برای حساب اضطراری «{username}» از نشانی‌هایی رسید که سیاست شبکه راه نمی‌دهد " +
+            $"(آخرین از {ip ?? "نشانی نامعلوم"}). از آنجا به این تلاش‌ها مانند هر نام دیگری پاسخ داده می‌شود و حساب قفل نمی‌شود تا روزی که لازم است بسته نماند؛ " +
+            "اگر کسی از شما با آن کار نمی‌کرد، کسی گذرواژه‌اش را حدس می‌زند: آن نشانی‌ها را بررسی کنید."), ct);
+    }
+
+    /// <summary>True for the first caller in <paramref name="window"/> for <paramref name="key"/> (atomic).</summary>
+    private static bool FirstIn(ConcurrentDictionary<Guid, DateTime> told, Guid key, TimeSpan window)
+    {
+        var now = DateTime.UtcNow;
+        while (true)
+        {
+            if (!told.TryGetValue(key, out var at)) { if (told.TryAdd(key, now)) return true; }
+            else if (now - at < window) return false;
+            else if (told.TryUpdate(key, now, at)) return true;
+        }
+    }
 
     /// <summary>Designating, sealing and releasing: a system administrator in a session (an API token never gets a sealed
     /// password, whatever its scopes).</summary>

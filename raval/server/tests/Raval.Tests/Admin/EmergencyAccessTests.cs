@@ -264,9 +264,10 @@ public class EmergencyAccessTests(AdminApp app) : IClassFixture<AdminApp>
         finally { await app.Get<SettingsService>().Set(before, null); }
     }
 
-    /// <summary>The lockout still holds for the account that signs in from anywhere, and its lock is told at once.</summary>
+    /// <summary>From where the policy lets people in, the lockout holds for the account that signs in from anywhere as for
+    /// any other, and its lock is told at once.</summary>
     [DbFact]
-    public async Task GuessingTheEmergencyAccountLocksItAndSaysSo()
+    public async Task GuessingTheEmergencyAccountWhereThePolicyLetsPeopleInLocksItAndSaysSo()
     {
         await app.User("eg_sys5", admin: true);
         var sec = await app.User("eg_sec5", levels: [BuiltinLevels.SecurityAdmin]);
@@ -274,12 +275,77 @@ public class EmergencyAccessTests(AdminApp app) : IClassFixture<AdminApp>
         var sys = await app.Login("eg_sys5", from: Office);
         Assert.Equal(200, await sys.Status(HttpMethod.Post, "/api/admin/emergency", new { userId = glass }));
         var s = await app.Get<SettingsService>().Get<SecuritySettings>();
+        Assert.Empty(s.IpAllowList);
         for (var i = 0; i < s.LockoutThreshold; i++)
             Assert.Equal(401, (await SignIn("eg_glass5", "Wrong-Guess-" + i, Outside)).Status);
         Assert.Equal(423, (await SignIn("eg_glass5", "Wrong-Guess-x", Outside)).Status);
         Assert.Equal(1, await Alerts(sec, "حساب اضطراری «eg_glass5» قفل شد"));
         Assert.Contains("10.99.0.9", await app.Db.Scalar<string>(
             "select body from core.notifications where user_id = @sec and title like '%eg_glass5» قفل شد%'", new { sec }));
+    }
+
+    /// <summary>
+    /// From where the policy refuses everyone else (the allow list, or a rule that names the account), the emergency
+    /// account gets in with its password only: a wrong or missing one is answered exactly as for any other name — 403
+    /// network_not_allowed, as for a person, an administrator the rule names, a name nobody has — and counts nothing, so an
+    /// outsider can neither pick the break-glass account out of all the names nor keep it locked. The security officers
+    /// hear that it is being guessed, once the guesses reach the lockout threshold; the sealed password still works.
+    /// </summary>
+    [DbFact]
+    public async Task FromWhereThePolicyRefusesItTheEmergencyAccountIsNeitherFoundNorLocked()
+    {
+        await app.User("eg_sys6", admin: true);
+        var sec = await app.User("eg_sec6", levels: [BuiltinLevels.SecurityAdmin]);
+        var glass = await app.User("eg_glass6", admin: true);
+        await app.User("eg_plain6");
+        await app.User("eg_admin6", admin: true);
+        var sys = await app.Login("eg_sys6", from: Office);
+        Assert.Equal(200, await sys.Status(HttpMethod.Post, "/api/admin/emergency", new { userId = glass }));
+        var password = (await sys.PostJson($"/api/admin/emergency/{glass}/seal", new { })).Str("password");
+        var before = await app.Get<SettingsService>().Get<SecuritySettings>();
+        var threshold = before.LockoutThreshold;
+        async Task<string> Answer(string username, string? guess)
+        {
+            var (status, body, _) = await SignIn(username, guess!, Outside);
+            return $"{status} {body.Str("code")} {body.Str("title")}";
+        }
+        try
+        {
+            // the allow list leaves the outside out; then a rule keeps every administrator in the office instead
+            foreach (var policy in new Action<SecuritySettings>[]
+            {
+                s => s.IpAllowList = ["10.20.0.0/16"],
+                s => { s.IpAllowList = []; s.NetworkRules = [new NetworkRule { Name = "مدیران از دفتر", PrincipalType = "admins", Networks = ["10.20.0.0/16"] }]; },
+            })
+            {
+                await SignInKit.Security(app, policy);
+                var refused = await Answer("eg_admin6", "Wrong-Guess-0");
+                Assert.StartsWith("403 network_not_allowed ", refused);
+                for (var i = 0; i <= threshold; i++)
+                    Assert.Equal(refused, await Answer("eg_glass6", "Wrong-Guess-" + i));
+                Assert.Equal(await Answer("eg_admin6", ""), await Answer("eg_glass6", ""));
+                Assert.Equal((0, (DateTime?)null), await app.Db.One<(int, DateTime?)>("select failed_logins, locked_until from iam.users where id = @glass", new { glass }));
+            }
+            await SignInKit.Security(app, s => s.IpAllowList = ["10.20.0.0/16"]);
+            Assert.StartsWith("403 network_not_allowed ", await Answer("eg_plain6", "Wrong-Guess-0"));
+            Assert.Equal(await Answer("eg_nobody6", "Wrong-Guess-0"), await Answer("eg_glass6", "Wrong-Guess-x"));
+
+            // audited as guesses of it, and told to the security officers once (not at every guess)
+            Assert.True(await app.Db.Scalar<int>("""
+                select count(*)::int from core.audit_log
+                where action = 'auth.login_failed' and object_id = @id and details->>'reason' = 'bad_password' and details->>'outside' = 'true'
+                """, new { id = glass.ToString() }) >= 2 * threshold);
+            Assert.Equal(1, await Alerts(sec, "حساب اضطراری «eg_glass6» از بیرون شبکه‌های مجاز حدس زده می‌شود"));
+            Assert.Contains("10.99.0.9", await app.Db.Scalar<string>(
+                "select body from core.notifications where user_id = @sec and title like '%eg_glass6» از بیرون%'", new { sec }));
+
+            // the day it is needed, its sealed password signs it in, from there and from the office
+            var (status, body, glassClient) = await SignIn("eg_glass6", password, Outside);
+            Assert.True(status == 200, body?.ToJsonString());
+            Assert.Equal(200, await glassClient.Status(HttpMethod.Get, "/api/auth/me"));
+            Assert.Equal(200, (await SignIn("eg_glass6", password, Office)).Status);
+        }
+        finally { await app.Get<SettingsService>().Set(before, null); }
     }
 
     [DbFact]

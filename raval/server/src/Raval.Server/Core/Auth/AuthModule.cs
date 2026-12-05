@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Dapper;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Raval.App;
@@ -105,6 +106,7 @@ public sealed class AuthModule : IModule
     private static async Task<IResult> Login(LoginRequest req, HttpContext http, Db db, SessionStore sessions, SettingsService settings,
         AuditService audit, UserContext who, IServiceProvider sp, CancellationToken ct)
     {
+        var started = Stopwatch.GetTimestamp();
         var s = await settings.Get<SecuritySettings>(ct);
         var client = ClientAddress.Of(http);
         var ip = client.Address?.ToString();
@@ -115,17 +117,34 @@ public sealed class AuthModule : IModule
         async Task<ApiException> NetworkRefused(Guid? uid, NetworkRefusal refusal)
         {
             await audit.Write(who, "auth.login_failed", "user", uid?.ToString(), new { username, reason = "network", rule = refusal.Rule?.Name, ip }, ct: ct);
-            return new ApiException(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
+            await RefusalPause(started, ct);
+            return NetworkNotAllowed();
         }
         var u = username.Length == 0 ? null : await db.One<LoginRow>($"{LoginRow.Select} where username = @username and deleted_at is null", new { username }, ct);
         // an emergency account signs in wherever the policy shuts everyone else out (EmergencyAccess): every sign-in of it
-        // is alerted, and its session is short
+        // is alerted, and its session is short. From there it gets past the policy with its password only: anything else is
+        // answered exactly as for any other name (the same refusal, in the same time) and counts nothing toward the lockout,
+        // so an outsider can neither pick it out of all the names nor keep it locked; its guesses are audited and, once they
+        // reach the lockout threshold, told to the security officers
         var emergency = u is { Emergency: true, Source: "local" };
-        if (!emergency && !NetworkPolicy.ListAllows(s, client)) throw await NetworkRefused(null, new NetworkRefusal(null));
+        var passwordChecked = false;
+        async Task PastThePolicy(Guid? uid, NetworkRefusal refusal)
+        {
+            if (!emergency || string.IsNullOrEmpty(req.Password)) throw await NetworkRefused(uid, refusal);
+            if (await PasswordHasher.VerifyAsync(req.Password, u!.PasswordHash, ct))
+            {
+                passwordChecked = true;
+                return;
+            }
+            await EmergencyAccess.GuessedFromOutside(sp, who, u.Id, u.Username, ip, refusal, s, ct);
+            await RefusalPause(started, ct);
+            throw NetworkNotAllowed();
+        }
+        if (!NetworkPolicy.ListAllows(s, client)) await PastThePolicy(null, new NetworkRefusal(null));
         if (username.Length == 0 || string.IsNullOrEmpty(req.Password)) throw ApiException.BadRequest("نام کاربری و گذرواژه را وارد کنید.");
 
         var network = sp.GetRequiredService<NetworkPolicy>();
-        if (u is not null && !emergency && await network.Refusal(s, u.Id, client, ct) is { } refused) throw await NetworkRefused(u.Id, refused);
+        if (u is not null && !passwordChecked && await network.Refusal(s, u.Id, client, ct) is { } refused) await PastThePolicy(u.Id, refused);
 
         // the generic answer hides which part was wrong; once the password was accepted (the first step said so by asking
         // for the code) a wrong code is called one, so people do not retype a right password
@@ -152,7 +171,7 @@ public sealed class AuthModule : IModule
         if (u is { Source: "local" })
         {
             if (!s.AllowLocalLogin && !u.IsSystemAdmin && !emergency) return await Fail("local_disabled", u.Id);
-            if (!await PasswordHasher.VerifyAsync(req.Password, u.PasswordHash, ct)) return await Fail("bad_password", u.Id);
+            if (!passwordChecked && !await PasswordHasher.VerifyAsync(req.Password, u.PasswordHash, ct)) return await Fail("bad_password", u.Id);
             userId = u.Id;
         }
         else if (sp.GetService<IDirectoryAuthenticator>() is { } dir && await dir.Enabled(ct))
@@ -198,6 +217,16 @@ public sealed class AuthModule : IModule
     }
 
     private static ApiException Locked() => new(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
+
+    private static ApiException NetworkNotAllowed() => new(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
+
+    /// <summary>A sign-in the network policy refuses is answered a random 300–800 ms after it arrived, whatever was checked
+    /// before (an emergency account's password from outside): the time of the answer tells no name from another.</summary>
+    private static async Task RefusalPause(long started, CancellationToken ct)
+    {
+        var wait = TimeSpan.FromMilliseconds(Random.Shared.Next(300, 800)) - Stopwatch.GetElapsedTime(started);
+        if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+    }
 
     /// <summary>
     /// Checks a two-step code and takes its time step, once: a code that was already used (or an older one of the
