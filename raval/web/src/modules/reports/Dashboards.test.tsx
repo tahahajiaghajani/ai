@@ -137,7 +137,8 @@ describe("«افزودن بخش»", () => {
       await waitFor(() => !!dialog(), "the dialog");
       const titleInput = dialog()!.querySelector<HTMLInputElement>("input#title")!;
       expect(titleInput.value).toBe(""); // nothing left from the widget added before
-      const reportSelect = dialog()!.querySelector(".ant-form-item .ant-select")!;
+      const reportSelect = [...dialog()!.querySelectorAll(".ant-form-item")]
+        .find((item) => item.querySelector("label")?.textContent === "گزارش")!.querySelector(".ant-select")!;
       expect(reportSelect.textContent).not.toContain("میانگین");
       await pick(reportSelect, report);
       if (title) await act(async () => typeInto(titleInput, title));

@@ -242,13 +242,22 @@ export interface SavedReport {
 
 export interface Widget {
   id: string;
-  type: "report" | "kpi" | "text" | "narrative";
+  /** an infographic's numbers (infographic.ts): stat «عدد با نماد», pictogram «نمادنگار», compare «مقایسهٔ دوتایی», callout «متن با عدد» */
+  type: "report" | "kpi" | "text" | "narrative" | "stat" | "pictogram" | "compare" | "callout";
   reportId?: string;
   span: number;
   title?: string | null;
   height?: number | null;
+  /** a text's, or a callout's with its placeholders */
   text?: string | null;
   chart?: string | null;
+  /** of a number: its measure (the key; else the report's first), the group it reads (else the total), a pair's second
+   * group (else the compared period), a stat's or pictogram's icon, a pictogram's count of icons */
+  measure?: string | null;
+  row?: string | null;
+  other?: string | null;
+  icon?: string | null;
+  icons?: number | null;
 }
 
 export interface DashboardFilter {
@@ -268,7 +277,8 @@ export interface Dashboard {
   kind: "dashboard" | "infographic";
   layout: Widget[];
   filters: DashboardFilter[];
-  settings: { theme?: string; subtitle?: string };
+  /** an infographic's colours, subtitle and page (`canvas`: infographic.ts CANVASES; none: as wide as the screen) */
+  settings: { theme?: string; subtitle?: string; canvas?: string | null };
   updatedAt: string;
   reports: { id: string; title: string; visual: Visual; dataset: string }[];
   permissions: string[];

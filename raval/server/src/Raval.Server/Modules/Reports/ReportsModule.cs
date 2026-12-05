@@ -340,8 +340,9 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
-                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles)
-                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart);
+                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles, an infographic's
+                    // numbers as theirs: its groups and their total)
+                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" || Infographic.Is(w.Str("type")) ? "kpi" : w.Str("chart") ?? r.Chart);
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));
@@ -371,7 +372,9 @@ public sealed class ReportsModule : IModule
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
                     var drawn = w.Str("chart") ?? r.Chart;
                     var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
+                    // an infographic's number says its sentence, with the numbers of the one who exports it
+                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec),
+                        Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), drawn));
                 }
                 catch (ApiException) { /* widget not available to this person */ }
             }

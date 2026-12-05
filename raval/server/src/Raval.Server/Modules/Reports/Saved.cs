@@ -336,7 +336,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         foreach (var w in src.OfType<JsonObject>().Take(60))
         {
             var type = w.Str("type") ?? "report";
-            if (type is not ("report" or "text" or "kpi" or "narrative")) continue;
+            if (type is not ("report" or "text" or "kpi" or "narrative") && !Infographic.Is(type)) continue;
             var span = w["span"] is JsonValue sv && sv.TryGetValue<int>(out var s) ? Math.Clamp(s, 3, 24) : 12;
             var o = new JsonObject
             {
@@ -345,12 +345,14 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 ["height"] = w["height"] is JsonValue hv && hv.TryGetValue<int>(out var h) ? Math.Clamp(h, 120, 900) : null,
                 ["chart"] = w.Str("chart"),
             };
-            if (type is "report" or "kpi" or "narrative")
+            if (type is "report" or "kpi" or "narrative" || Infographic.Is(type))
             {
                 if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
                 o["reportId"] = rid.ToString();
             }
             if (type == "text") o["text"] = (w.Str("text") ?? "") is var text && text.Length > 4000 ? text[..4000] : w.Str("text");
+            // an infographic's numbers: what of its report each reads (a callout whose text types a number is refused)
+            if (Infographic.Is(type)) Infographic.Clean(w, o, type);
             list.Add(o);
         }
         return list;
@@ -373,7 +375,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 """, new
             {
                 id, ws = ws.Id, sid, title, desc = input.Description, kind = input.Kind == "infographic" ? "infographic" : "dashboard",
-                layout = new Jsonb(Widgets(input.Layout)), filters = new Jsonb(GlobalFilters(input.Filters)), settings = new Jsonb(input.Settings as JsonObject ?? new JsonObject()), by = who.Id,
+                layout = new Jsonb(Widgets(input.Layout)), filters = new Jsonb(GlobalFilters(input.Filters)), settings = new Jsonb(Infographic.Settings(input.Settings as JsonObject)), by = who.Id,
             }, ct));
             await audit.Write(who, "dashboard.created", "dashboard", id.ToString(), new { title }, ws.Id, tx, ct);
         }, ct);
@@ -394,7 +396,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
             {
                 id, title, desc = input.Description, kind = input.Kind == "infographic" ? "infographic" : input.Kind == "dashboard" ? "dashboard" : d.Kind,
                 layout = new Jsonb(input.Layout is null ? d.Layout : Widgets(input.Layout)), filters = new Jsonb(input.Filters is null ? d.Filters : GlobalFilters(input.Filters)),
-                settings = new Jsonb(input.Settings as JsonObject ?? d.Settings),
+                settings = new Jsonb(input.Settings is JsonObject sent ? Infographic.Settings(sent) : d.Settings),
             }, ct));
             if (title != d.Title) await securables.Rename(tx, d.SecurableId, title, ct);
             await audit.Write(who, "dashboard.updated", "dashboard", id.ToString(), new { title }, d.WorkspaceId, tx, ct);
@@ -663,7 +665,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
                         var drawn = w.Str("chart") ?? rep.Chart;
                         var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
+                        // an infographic's number says its sentence, with the recipient's numbers
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec),
+                            Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), drawn));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }

@@ -370,7 +370,26 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   pivot says, on screen as in Excel, that it lists its first rows and its totals count every record. Excel draws the same layout (header rows, bold group lines
   with their inner lines outlined under them) when the report is drawn as a pivot: the saved visual's type, or
   the chart on screen (`GET /api/reports/{id}/export?chart=`; the ad hoc export's `spec.chart`).
-  **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
+  **Infographic** mode: KPI tiles + charts + narrative blocks, and numbers of its own — `stat` «عدد با نماد» (a big
+  number with one of 34 bundled icons, and its change against the compared period), `pictogram` «نمادنگار» (10, 20, 50
+  or 100 icons, a group's share of a count's or sum's total — or a percentage's own — coloured), `compare` «مقایسهٔ
+  دوتایی» (two groups, or this period and the compared one, with how the first stands to the second) and `callout`
+  «متن با عدد» (a sentence whose numbers are placeholders: `{value}`, `{total}`, `{share}`, `{prev}`, `{change}`,
+  `{period}`, `{prevPeriod}`, `{count}`, `{top}`/`{bottom}` and their `.value`; `{value:تهران}` and share, prev, change
+  of another group). Each reads one measure (`measure`, else the report's first) of its saved report at one group
+  (`row`, by its label however typed; else the total) from the result as the one who sees it gets it — the dashboard's
+  run for its viewer (`chart: kpi`), each recipient's own run for a scheduled delivery — so their scope and masks: a
+  group their result has not is «—», never a number. No number is typed: the server refuses a callout's text with digits
+  outside its placeholders, or a placeholder it does not know (422, with the reason the editor shows too). The rules
+  are `Infographic` (`Modules/Reports`) ↔ web `modules/reports/infographic.ts`, both reading
+  `tests/Reports/infographic-cases.json`; the dashboard's Excel file and the email of a scheduled delivery say each
+  number widget's sentence (`Infographic.Sentence`) with the numbers of the one who gets it. The editor picks the
+  measure and groups from the report's own result as the editor sees it and shows the widget before it is added. An
+  infographic may lie on a fixed **canvas** (`settings.canvas`: `a4-portrait`, `a4-landscape`, `wide` 16:9; none: as
+  wide as the screen): the page is drawn at that size (96 CSS pixels an inch, what does not fit is cut and the editor
+  warns), printed on a page of that size without margins (`@page`, so «چاپ / PDF» saves a PDF of the page) and its image
+  is that page at three times its size. A server-drawn PDF takes the page from `Infographic.CanvasOf` (millimetres) and
+  the numbers from `Infographic.StatOf`/`PictogramOf`/`CompareOf`/`Fill`. Export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
 - **Scheduled delivery by email** (`ScheduleRunJob` → `report.scheduled` notification → `notify.deliver`): each
