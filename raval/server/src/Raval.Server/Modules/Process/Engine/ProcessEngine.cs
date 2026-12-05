@@ -651,20 +651,13 @@ public sealed partial class ProcessEngine(
         return JobOutcome.Done(new JsonObject { ["result"] = final });
     }
 
-    /// <summary>Variables never sent to a model: process config sensitiveVariables + the fields the forms of the process mark
-    /// sensitive in their current version or in any older one (<see cref="IFormRecords.SensitiveKeys"/>: a case's data may
-    /// have been captured under any of them). Read on every call, never kept: a newer form version or a change of the
-    /// process settings applies to the next summary or AI task at once.</summary>
-    public async Task<HashSet<string>> SensitiveKeys(InstanceState inst, CancellationToken ct)
-    {
-        var keys = new HashSet<string>();
-        foreach (var k in inst.Model.Config["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
-        foreach (var k in inst.Process.Settings["sensitiveVariables"] as JsonArray ?? []) if (k.S() is { } s) keys.Add(s);
-        if (Forms is { } forms)
-            foreach (var key in inst.Model.Nodes.Values.Select(n => n.Obj("form")?["key"].S()).OfType<string>().Distinct())
-                keys.UnionWith(await forms.SensitiveKeys(key, ct));
-        return keys;
-    }
+    /// <summary>Variables never sent to a model: the «sensitiveVariables» of the processes of the case's call tree and the
+    /// fields the forms its data went through mark sensitive in their current version or in any older one
+    /// (<see cref="ReadCase"/>: a case's data may have been captured under any of them, or in another case of the tree). Read
+    /// on every call, never kept: a newer form version or a change of the process settings applies to the next summary or
+    /// AI task at once.</summary>
+    public async Task<HashSet<string>> SensitiveKeys(InstanceState inst, CancellationToken ct) =>
+        [.. (await ReadCase(UserContext.System(), inst.Row, [], ct)).Sensitive];
 
     public async Task<JobOutcome> DeliverMessageJob(JsonObject payload, int attempt, CancellationToken ct)
     {

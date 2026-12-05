@@ -432,6 +432,9 @@ internal static class DocumentEndpoints
             : new JsonArray();
         var codes = await docAccess.Codes(who, d, lib, ct);
         json["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
+        // the author of the pending version may hold «تأیید محتوا» and still not decide on it (DocumentService.MakerChecker)
+        json["makerChecker"] = codes.Contains("approve") && seesCurrent
+            ? await documents.MakerChecker(who, d.Status, Guid.TryParse(version?["createdBy"]?.ToString(), out var author) ? author : null, ct) : null;
         json["effectiveSecurableId"] = DocAccess.EffectiveSecurable(d, lib);
         json["uniquePermissions"] = d.SecurableId is { } s && await access.Securable(s, ct) is { Inherits: false };
         var preview = PreviewKind((d.Extension ?? "").ToLowerInvariant());

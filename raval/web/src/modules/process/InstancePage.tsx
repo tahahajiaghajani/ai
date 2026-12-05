@@ -135,7 +135,7 @@ export function InstancePage() {
                 },
                 ...(d.variables ? [{
                   key: "vars", label: "داده‌ها", children: (
-                    <Variables vars={d.variables} editable={d.rights.manage && live} onEdit={(k) => setDialog({ variable: k })}
+                    <Variables vars={d.variables} masked={d.maskedVariables ?? []} editable={d.rights.manage && live} onEdit={(k) => setDialog({ variable: k })}
                       onRemove={(k) => run(() => api.put(`/instances/${id}/variables`, { remove: [k] }), "حذف شد.")} />
                   ),
                 }] : []),
@@ -228,17 +228,27 @@ export function InstancePage() {
   );
 }
 
-function Variables({ vars, editable, onEdit, onRemove }: { vars: Record<string, any>; editable: boolean; onEdit: (k: string | null) => void; onRemove: (k: string) => void }) {
-  const rows = Object.entries(vars).filter(([k]) => k !== "tasks").map(([key, value]) => ({ key, value }));
+// a value shown masked (sensitive, without «دیدن داده‌های حساس») is not the value: it is never edited or removed here
+export function Variables({ vars, masked, editable, onEdit, onRemove }: {
+  vars: Record<string, any>; masked: string[]; editable: boolean; onEdit: (k: string | null) => void; onRemove: (k: string) => void;
+}) {
+  const rows = Object.entries(vars).filter(([k]) => k !== "tasks").map(([key, value]) => ({ key, value, masked: masked.includes(key) }));
   return (
     <>
       {editable && <Button size="small" icon={<PlusOutlined />} style={{ marginBottom: 8 }} onClick={() => onEdit(null)}>داده‌ی تازه</Button>}
       <Table size="small" rowKey="key" dataSource={rows} pagination={false} locale={{ emptyText: <Empty description="داده‌ای ندارد" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
         columns={[
           { title: "نام", dataIndex: "key", render: (k: string) => <span className="ltr">{k}</span> },
-          { title: "مقدار", dataIndex: "value", render: (v: any) => <span className="ltr" style={{ wordBreak: "break-all" }}>{json(v)?.slice(0, 300)}</span> },
+          {
+            title: "مقدار", key: "value", render: (r: { value: any; masked: boolean }) => (
+              <>
+                <span className="ltr" style={{ wordBreak: "break-all" }}>{json(r.value)?.slice(0, 300)}</span>
+                {r.masked && <Tag icon={<LockOutlined />} style={{ marginInlineStart: 8 }}>محرمانه</Tag>}
+              </>
+            ),
+          },
           ...(editable ? [{
-            title: "", key: "x", width: 90, render: (r: any) => (
+            title: "", key: "x", width: 90, render: (r: { key: string; masked: boolean }) => r.masked ? null : (
               <Space>
                 <Button size="small" type="text" icon={<EditOutlined />} onClick={() => onEdit(r.key)} />
                 <Popconfirm title="این داده حذف شود؟" onConfirm={() => onRemove(r.key)}><Button size="small" type="text" danger icon={<DeleteOutlined />} /></Popconfirm>

@@ -308,7 +308,8 @@ export function DocumentPage() {
       />
       {d.status === "pending_approval" && d.seesCurrent !== false && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="این نسخه در انتظار تأیید است و خوانندگان هنوز نسخهٔ منتشرشدهٔ پیشین را می‌بینند."
-          action={can(p, "approve") && (
+          description={can(p, "approve") && d.makerChecker ? d.makerChecker : undefined}
+          action={can(p, "approve") && !d.makerChecker && (
             <Space>
               <Button size="small" type="primary" onClick={() => commentAction("تأیید و انتشار سند", `/documents/${d.id}/approve`, refresh, { versionId: d.visibleVersionId })}>تأیید</Button>
               <Button size="small" danger onClick={() => commentAction("رد سند", `/documents/${d.id}/reject`, refresh, { required: true, versionId: d.visibleVersionId })}>رد</Button>

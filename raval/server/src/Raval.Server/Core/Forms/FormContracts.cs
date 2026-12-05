@@ -31,6 +31,18 @@ public sealed record RecordSaveResult(Guid RecordId, string? Number, int Version
 public sealed record FormField(string Key, string Label, string Type, bool Sensitive, bool Multiple, IReadOnlyList<(string Value, string Label)> Options);
 
 /// <summary>
+/// A form some data went through outside its own records (a process case's variables): a step's form by
+/// <see cref="FormId"/>, or a form a process names by <see cref="FormKey"/> — then every form with that key. The data is
+/// read by <see cref="Version"/> (the current one when null), or by the version <see cref="RecordId"/> was saved under when
+/// that record is the form's; the current version's rules apply as well, as on the record page.
+/// </summary>
+public sealed record FormRead(Guid? FormId, string? FormKey, int? Version = null, Guid? RecordId = null);
+
+/// <summary>Data read through several forms (<see cref="IFormRecords.ReadThrough"/>): what the person may read of it, the
+/// keys they read masked, and the keys whose values never go to a model, whoever asks.</summary>
+public sealed record FormReading(JsonObject Data, IReadOnlySet<string> Masked, IReadOnlySet<string> Sensitive);
+
+/// <summary>
 /// Records of forms, as other modules see them (implemented by Modules/Forms). The process engine saves task
 /// forms through <see cref="Save"/> inside its own transaction so a task completes atomically with its data.
 /// </summary>
@@ -55,9 +67,19 @@ public interface IFormRecords
 
     /// <summary>Keys of a form's fields whose values never go to a model (case summaries, AI tasks): marked sensitive — or, for
     /// a grid, with a sensitive cell — in its current version or in any older one, since data captured under an older version
-    /// keeps that version's rule (its record masks it). Empty when no published form has the key. Read afresh on every call,
-    /// so a publish applies at once.</summary>
+    /// keeps that version's rule (its record masks it); of every form that had the key, a deleted one too. Empty when no
+    /// published form had the key. Read afresh on every call, so a publish applies at once.</summary>
     Task<IReadOnlySet<string>> SensitiveKeys(string formKey, CancellationToken ct = default);
+
+    /// <summary>
+    /// Data that went through several forms — a process case's variables, which the forms of its steps, of its record and
+    /// of the cases its call tree shares data with showed or captured — as this person may read it: each form's reading
+    /// applied in turn, as on its record page (<see cref="ForReader"/>: fields hidden for them removed, sensitive values
+    /// masked without ViewSensitive), so the strictest of them holds; and the keys sensitive in any version of any of these
+    /// forms (<see cref="SensitiveKeys"/>), which never go to a model. Deleted forms count: their data keeps their rules.
+    /// The system reads everything. Read afresh on every call.
+    /// </summary>
+    Task<FormReading> ReadThrough(UserContext who, IReadOnlyCollection<FormRead> forms, JsonObject data, CancellationToken ct = default);
 
     /// <summary>Validation only: field key → messages (empty = valid).</summary>
     IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates);

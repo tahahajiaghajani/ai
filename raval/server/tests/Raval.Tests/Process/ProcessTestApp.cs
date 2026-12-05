@@ -417,6 +417,26 @@ public sealed class FakeFormRecords : IFormRecords
         return Task.FromResult(keys);
     }
 
+    /// <summary>Every form read in turn, as <see cref="ForReader"/> reads one (no field access rules here).</summary>
+    public Task<FormReading> ReadThrough(UserContext who, IReadOnlyCollection<FormRead> forms, JsonObject data, CancellationToken ct = default)
+    {
+        List<FormDefinition> defs;
+        lock (_forms)
+            defs = forms.Select(r => r.FormId is { } id ? _forms.Values.FirstOrDefault(f => f.Id == id) : r.FormKey is { } key ? _forms.GetValueOrDefault(key) : null)
+                .OfType<FormDefinition>().DistinctBy(f => f.Id).ToList();
+        var sensitive = defs.SelectMany(d => Fields(d.Schema)).Where(f => f.Sensitive).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+        var o = (JsonObject)data.DeepClone();
+        var masked = new HashSet<string>(StringComparer.Ordinal);
+        if (!ViewsSensitive(who))
+            foreach (var k in sensitive)
+                if (o[k] is { } v && Raval.Modules.Bpm.Connectors.Templates.Text(v) is { Length: > 0 } s)
+                {
+                    o[k] = s.Length <= 4 ? "••••" : "••••" + s[^4..];
+                    masked.Add(k);
+                }
+        return Task.FromResult(new FormReading(o, masked, sensitive));
+    }
+
     public IReadOnlyDictionary<string, string[]> Validate(JsonObject schema, JsonObject data, IReadOnlyDictionary<string, string>? fieldStates)
     {
         var errors = new Dictionary<string, string[]>();

@@ -62,6 +62,16 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     public Task<FormRow?> GetByKey(string key, CancellationToken ct = default) =>
         db.One<FormRow>($"select {Columns} from forms.forms f join core.workspaces w on w.id = f.workspace_id where f.key = @key and f.deleted_at is null", new { key }, ct);
 
+    /// <summary>The forms with any of these ids, and every form with any of these keys: what the rules of data that went
+    /// through them are read from (<see cref="RecordStore.ReadThrough"/>). Deleted forms too: data a form captured keeps
+    /// its sensitive and hidden fields after the form is deleted (a process may still hold it, and a form's key may be
+    /// given to a new form afterwards).</summary>
+    public async Task<List<FormRow>> RulesOf(IReadOnlyCollection<Guid> ids, IReadOnlyCollection<string> keys, CancellationToken ct = default) =>
+        ids.Count == 0 && keys.Count == 0 ? [] : (await db.Query<FormRow>($"""
+            select {Columns} from forms.forms f join core.workspaces w on w.id = f.workspace_id
+            where f.id = any(@ids) or f.key = any(@keys)
+            """, new { ids = ids.ToArray(), keys = keys.ToArray() }, ct)).ToList();
+
     public async Task<FormRow> Require(Guid id, CancellationToken ct = default) => await Get(id, ct) ?? throw ApiException.NotFound("فرم پیدا نشد.");
 
     /// <summary>A published version's schema (cached; versions never change).</summary>

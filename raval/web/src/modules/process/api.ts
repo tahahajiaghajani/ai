@@ -198,7 +198,10 @@ export interface InstanceDetail {
   activeNodes: string[];
   completedNodes: string[];
   incidentNodes: string[];
+  /** Monitors only: the case data as the case's forms let them read it (hidden fields left out, sensitive ones masked). */
   variables?: Record<string, any> | null;
+  /** The variables they read masked: never edited or removed from here (the value shown is not the value). */
+  maskedVariables?: string[] | null;
   tokens?: any[] | null;
   tasks: {
     id: string; name: string; kind: string; status: string; nodeId: string; createdAt: string; completedAt?: string; dueAt?: string;

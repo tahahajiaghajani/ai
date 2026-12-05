@@ -321,9 +321,11 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         return await AddVersion(who, documentId, blob, $"بازگردانی نسخهٔ {DocText.Fa(v.Label)}", null, v.Id, false, ct);
     }
 
+    /// <summary>Deletes an old version: one the person may open (<see cref="OpenVersion"/>: their version history shows
+    /// it, drafts and rejected versions only to those who see drafts), never the current or the published one.</summary>
     public async Task DeleteVersion(UserContext who, Guid documentId, Guid versionId, CancellationToken ct = default)
     {
-        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, _) = await OpenVersion(who, documentId, versionId, ct);
         await docAccess.Demand(who, doc, lib, Perm.DeleteVersions, ct, "دسترسی «حذف نسخه‌ها» را ندارید.");
         if (versionId == doc.CurrentVersionId || versionId == doc.PublishedVersionId) throw ApiException.BadRequest("نسخهٔ جاری یا منتشرشده را نمی‌توان حذف کرد.");
         await db.Tx(async (c, tx) =>
@@ -387,9 +389,10 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     /// a newer one saved meanwhile is not published in its place.</summary>
     public async Task Submit(UserContext who, Guid documentId, Guid? versionId, string? comment, CancellationToken ct = default)
     {
-        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct);
         var reviewed = ReviewedVersion(versionId);
+        ReadsCurrent(doc, visible, reviewed, "نسخه‌ای را که منتشر می‌شود نمی‌توانید ببینید؛ فقط نسخه‌ای را می‌توان منتشر کرد که آن را می‌بینید.");
         var s = lib.Parsed;
         await db.Tx(async (c, tx) =>
         {
@@ -413,12 +416,14 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
     }
 
     /// <summary>Approves (publishes) or rejects the pending version <paramref name="versionId"/>, the one the approver
-    /// reviewed: if another version became current meanwhile, nothing is decided (409).</summary>
+    /// reviewed and reads (403 for someone who reads only the published version): if another version became current
+    /// meanwhile, nothing is decided (409).</summary>
     public async Task Approve(UserContext who, Guid documentId, bool approve, Guid? versionId, string? comment, CancellationToken ct = default)
     {
-        var (doc, lib, _) = await LoadVisible(who, documentId, ct);
+        var (doc, lib, visible) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.ApproveItems, ct, "دسترسی «تأیید محتوا» را ندارید.");
         var reviewed = ReviewedVersion(versionId);
+        ReadsCurrent(doc, visible, reviewed, "نسخهٔ در انتظار تأیید را نمی‌توانید ببینید؛ فقط نسخه‌ای را می‌توان تأیید یا رد کرد که آن را می‌بینید.");
         if (!approve && string.IsNullOrWhiteSpace(comment)) throw ApiException.Validation(new Dictionary<string, string[]> { ["comment"] = ["دلیل رد را بنویسید."] });
         await db.Tx(async (c, tx) =>
         {
@@ -426,8 +431,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             SameVersion(d, reviewed);
             if (d.Status != DocStatus.Pending) throw ApiException.BadRequest("این سند در انتظار تأیید نیست.");
             var cur = await c.QueryFirstAsync<VersionRow>(tx.Cmd("select * from docs.document_versions where id = @id", new { id = d.CurrentVersionId }, ct));
-            if (cur.CreatedBy == who.User?.Id && (await settings.Get<SecuritySettings>(ct)).MakerChecker)
-                throw ApiException.Forbidden("تأییدکننده نمی‌تواند نویسندهٔ همین نسخه باشد (اصل چهار چشم).");
+            if (await MakerChecker(who, d.Status, cur.CreatedBy, ct) is { } fourEyes) throw ApiException.Forbidden(fourEyes);
             var status = approve ? DocStatus.Published : DocStatus.Rejected;
             await c.ExecuteAsync(tx.Cmd("""
                 update docs.document_versions set status = @status, approved_by = @me, approved_at = now(), approval_comment = @comment where id = @id
@@ -446,8 +450,34 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         }, ct);
     }
 
+    public const string MakerCheckerMessage = "تأییدکننده نمی‌تواند نویسندهٔ همین نسخه باشد (اصل چهار چشم).";
+
+    /// <summary>
+    /// The four-eyes rule (<c>SecuritySettings.MakerChecker</c>): the author of the pending version neither approves nor
+    /// rejects it. The message the server refuses them with, or null when the rule lets the person decide — whether they
+    /// hold «تأیید محتوا» is the rights codes' business (<see cref="DocAccess.Codes(UserContext, DocumentRow, LibraryRow, CancellationToken)"/>),
+    /// which keep it: it also lets them discard someone else's lock. The document page and the list rows carry it as
+    /// «makerChecker», so neither offers the decision the server refuses.
+    /// </summary>
+    /// <param name="pendingAuthor">the author of the document's current version, when that is the version the person reads</param>
+    public async Task<string?> MakerChecker(UserContext who, string status, Guid? pendingAuthor, CancellationToken ct = default) =>
+        status == DocStatus.Pending && pendingAuthor is { } author && author == who.User?.Id && (await settings.Get<SecuritySettings>(ct)).MakerChecker
+            ? MakerCheckerMessage : null;
+
     private static Guid ReviewedVersion(Guid? versionId) =>
         versionId ?? throw ApiException.Validation(new Dictionary<string, string[]> { ["versionId"] = ["نسخه‌ای را که بررسی کردید مشخص کنید."] });
+
+    /// <summary>
+    /// A person decides only on a version they read (docs/spec/ACCESS.md): the current version — the draft or pending one
+    /// that would be published — is the one they see (<see cref="LoadVisible"/>; not only the published version while a
+    /// newer one waits), and the one they reviewed. Checked again under the lock (<see cref="SameVersion"/>), so the
+    /// version decided on is the one they read.
+    /// </summary>
+    private static void ReadsCurrent(DocumentRow d, Guid visible, Guid reviewed, string message)
+    {
+        if (visible != d.CurrentVersionId) throw ApiException.Forbidden(message);
+        SameVersion(d, reviewed);
+    }
 
     /// <summary>Inside the locked transaction: the version acted on is still the current one.</summary>
     private static void SameVersion(DocumentRow d, Guid reviewed)
@@ -758,6 +788,24 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             limit @limit offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from docs.documents d {scope.Joins} where {sqlWhere}", args, ct);
+        // each row's rights codes, decided as the server decides each action on that document (DocAccess.Codes: row
+        // filters over the version the person reads for the rights used on it, over the document itself for the others) -
+        // the row's menu offers what the document page offers
+        var ids = items.Select(it => Guid.Parse(it["id"]!.ToString())).ToArray();
+        var docs = ids.Length == 0 ? [] : (await db.Query<DocumentRow>("select * from docs.documents where id = any(@ids)", new { ids }, ct)).ToDictionary(x => x.Id);
+        var readIds = items.Select(it => it["visibleVersionId"]?.ToString()).OfType<string>().Select(Guid.Parse).Distinct().ToArray();
+        var reads = readIds.Length == 0 ? [] : (await db.Query<(Guid Id, string? Status, long? Size, string? ContentType, DateTime? CreatedAt, Guid? CreatedBy)>("""
+            select id, status, size, content_type, created_at, created_by from docs.document_versions where id = any(@readIds)
+            """, new { readIds }, ct)).ToDictionary(x => x.Id, x => new DocAccess.ReadVersion(x.Id, x.Status, x.Size, x.ContentType, x.CreatedAt, x.CreatedBy));
+        foreach (var it in items)
+        {
+            var d = docs[Guid.Parse(it["id"]!.ToString())];
+            var read = it["visibleVersionId"]?.ToString() is { } vid ? reads.GetValueOrDefault(Guid.Parse(vid)) : null;
+            var codes = await docAccess.Codes(who, d, lib, () => Task.FromResult(DocAccess.VersionReadOf(d, read)), ct);
+            it["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
+            it["makerChecker"] = codes.Contains("approve") && it["seesCurrent"]?.GetValue<bool>() == true
+                ? await MakerChecker(who, d.Status, read?.CreatedBy, ct) : null;
+        }
         // readers who see the published version get its label, status, file and author's time (not the draft's)
         string[] versionFields = ["visibleSize", "visibleContentType", "visibleIndexStatus", "visibleCreatedAt", "visibleCreatedBy", "visibleCreatedByName"];
         foreach (var it in items)

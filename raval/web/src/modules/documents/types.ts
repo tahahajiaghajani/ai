@@ -79,6 +79,10 @@ export interface DocItem {
   /** the version the person sees (what submit / approve / reject name) */
   visibleVersionId?: string;
   securableId?: string | null;
+  /** the person's rights codes on this document, decided per document with the row filters (what its menu offers) */
+  permissions?: string[];
+  /** set when the person holds «approve» yet may not decide on the pending version: they wrote it (four-eyes rule) */
+  makerChecker?: string | null;
 }
 
 export interface VersionInfo {

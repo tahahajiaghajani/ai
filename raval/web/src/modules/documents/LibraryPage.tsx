@@ -79,7 +79,8 @@ export function VersionDialog({ doc, mode, minor, open, onClose, onDone }: {
   );
 }
 
-/** The actions on one document as a menu (the server checks every permission again). */
+/** The actions on one document as a menu, offered by the document's own rights codes (its list row's, decided as the
+ * document page and the server decide them: row filters included); the server checks every permission again. */
 export function useDocumentActions(lib: Library | undefined, refresh: () => void) {
   const { me } = useAuth();
   const nav = useNavigate();
@@ -97,7 +98,7 @@ export function useDocumentActions(lib: Library | undefined, refresh: () => void
   };
 
   const items = (d: DocItem): MenuProps["items"] => {
-    const p = lib?.permissions ?? [];
+    const p = d.permissions ?? [];
     const mine = d.checkedOutBy === me.user.id;
     const list: MenuProps["items"] = [{ key: "open", label: "باز کردن", onClick: () => nav(`/documents/${d.id}`) }];
     if (can(p, "export")) list.push({ key: "download", label: "دریافت فایل", onClick: () => window.open(`/api/documents/${d.id}/download`, "_blank") });
@@ -112,7 +113,8 @@ export function useDocumentActions(lib: Library | undefined, refresh: () => void
     }
     if (d.checkedOutBy && (mine || can(p, "approve") || can(p, "manage_lists")))
       list.push({ key: "discard", label: "لغو قفل", onClick: () => run(() => api.post(`/documents/${d.id}/discard-checkout`), "قفل لغو شد") });
-    if (can(p, "approve") && d.status === "pending_approval") {
+    // the author of the pending version does not decide on it (four-eyes rule): the server refuses, so neither is offered
+    if (can(p, "approve") && d.status === "pending_approval" && !d.makerChecker) {
       list.push({ type: "divider" });
       list.push({ key: "approve", label: "تأیید و انتشار", onClick: () => commentAction("تأیید و انتشار سند", `/documents/${d.id}/approve`, refresh, { versionId: d.visibleVersionId }) });
       list.push({ key: "reject", label: "رد", danger: true, onClick: () => commentAction("رد سند", `/documents/${d.id}/reject`, refresh, { required: true, versionId: d.visibleVersionId }) });
