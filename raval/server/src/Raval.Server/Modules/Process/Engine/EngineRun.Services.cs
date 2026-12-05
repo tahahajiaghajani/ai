@@ -215,17 +215,38 @@ public sealed partial class EngineRun
     /// The table is the one the case's process version was published with, at the version it had then (bpm.process_decisions,
     /// <see cref="DecisionPins"/>): an edit of the table reaches versions published after it, never a running case. The step
     /// records the table, that version and the rules that matched (numbered from 1) in its activity row.
+    /// A version published before tables were pinned whose table was gone at the upgrade (0241 pins only the tables it
+    /// finds) is pinned when it first decides once the table is back, to its version then — as the upgrade pinned the
+    /// others: a table of the process's workspace first. Versions published since are pinned at publish (or not published).
     /// </summary>
     private async Task<JsonObject> Decide(InstanceState inst, TokenRow t, string? key, string? resultVariable, bool spread)
     {
         if (string.IsNullOrWhiteSpace(key)) throw new EngineFault("جدول تصمیم مشخص نیست.", "decision");
-        var table = await C.QueryFirstOrDefaultAsync<(Guid Id, string Name, int Version, string Definition)>(Tx.Cmd("""
+        var versionId = inst.Row.VersionId;
+        Task<(Guid Id, string Name, int Version, string Definition)> Pinned() => C.QueryFirstOrDefaultAsync<(Guid Id, string Name, int Version, string Definition)>(Tx.Cmd("""
             select d.id, d.name, v.version, v.definition::text
             from bpm.process_decisions pd
             join bpm.decision_versions v on v.decision_id = pd.decision_id and v.version = pd.decision_version
             join bpm.decisions d on d.id = pd.decision_id
             where pd.version_id = @versionId and pd.decision_key = @key
-            """, new { versionId = inst.Row.VersionId, key }, Ct));
+            """, new { versionId, key }, Ct));
+        var table = await Pinned();
+        if (table.Id == Guid.Empty)
+        {
+            // the table row is share-locked until the run commits: an edit or a delete at the same time waits, then sees the pin
+            await C.ExecuteAsync(Tx.Cmd("""
+                with d as (
+                  select id, version from bpm.decisions
+                  where key = @key and deleted_at is null
+                  order by (workspace_id = @workspaceId) desc nulls last, updated_at desc
+                  limit 1 for share
+                )
+                insert into bpm.process_decisions (version_id, decision_key, decision_id, decision_version)
+                select @versionId, @key, id, version from d
+                on conflict do nothing
+                """, new { versionId, key, workspaceId = inst.Process.WorkspaceId }, Ct));
+            table = await Pinned();
+        }
         if (table.Id == Guid.Empty) throw new EngineFault($"جدول تصمیم «{key}» برای این نسخهٔ فرایند ثبت نشده است.", "decision");
         var def = DecisionDefinition.From(JsonNode.Parse(table.Definition));
         var result = DecisionEngine.Evaluate(def, VarsFor(inst, t), _e.Expressions);

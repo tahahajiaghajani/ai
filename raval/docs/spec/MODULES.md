@@ -156,7 +156,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   version pins each table it names at its version then (`bpm.process_decisions`, listed in the
   `process.published` audit), and the engine decides only with the pinned version — editing a table reaches
   versions published afterwards, never a running case (case migration to another version takes that version's
-  pins; versions published before 0241 were pinned to the table's version at the upgrade). Each decision records
+  pins; versions published before 0241 were pinned to the table's version at the upgrade, and one whose table was
+  gone then is pinned to the table of that key — of its workspace first — when it first decides once the table is
+  back). Each decision records
   on its step (`bpm.activity_log.data.decision`, shown in the case history) the table, its version, the hit
   policy and the matched rules (numbered from 1) — never input or output values. The table page lists the
   process versions deciding with it (`usedBy`, trimmed like the process list). Deleting a table the current version

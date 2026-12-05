@@ -258,6 +258,46 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         Assert.Contains(hidden.Name, JsonNode.Parse(await (await c.DeleteAsync($"/api/decisions/{id}")).Content.ReadAsStringAsync())!["title"]!.GetValue<string>());
     }
 
+    /// <summary>A version published before the upgrade whose table was gone then got no pin (0241 pins only tables it
+    /// finds): once the table is back, the version is pinned to it as it is when the version first decides again — as the
+    /// upgrade pinned the others — and keeps that table version.</summary>
+    [DbFact]
+    public async Task AVersionTheUpgradeCouldNotPinDecidesAgainOnceItsTableIsBack()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_back"));
+        var key = Uniq("authority");
+        var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix());
+        var p = await app.Deploy(RuleAfterAPerson(u, key));
+        var running = await app.Start(p, u, Loan);
+        // the state before the upgrade: the table had been deleted (a hard delete then), so the upgrade finds none to pin
+        var versionId = await app.Database.Db.Scalar<Guid>("select id from bpm.process_versions where process_id = @id", new { id = p.Id });
+        await app.Database.Db.Exec("delete from bpm.process_decisions where version_id = @versionId", new { versionId });
+        await app.Database.Db.Exec("update bpm.decisions set deleted_at = now() where id = @id", new { id });
+        await app.Database.Db.Exec(Migrator.Embedded().Single(m => m.Name == "0241_decision_governance.sql").Sql);
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.process_decisions where version_id = @versionId", new { versionId }));
+
+        // without a table the case stops at the rule
+        await app.Complete(u, (await app.OneTask(running.InstanceId, "first")).Id);
+        Assert.Contains(await app.Incidents(running.InstanceId), i => i.Node == "authority");
+
+        // the table is put back (now sending 2,000,000,000 to the board) and the step retried: it decides with it
+        var back = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Matrix(d => d.Rules[1].Outputs = ["\"board\""]));
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        await app.Engine(e => e.RetryIncidents(admin, running.InstanceId, null, default));
+        await app.RunJobs();
+        Assert.Empty(await app.Incidents(running.InstanceId));
+        Assert.Equal("board", await Level(running.InstanceId));
+        Assert.Equal("board", (await app.Instance(running.InstanceId)).Variables["level2"]!.GetValue<string>());
+        Assert.Equal((back, 1), await app.Database.Db.One<(Guid, int)>(
+            "select decision_id, decision_version from bpm.process_decisions where version_id = @versionId and decision_key = @key", new { versionId, key }));
+        Assert.Equal(1, (await Record(running.InstanceId))["version"]!.GetValue<int>());
+
+        // from then on the version keeps that table version, however the table is edited
+        await c.PutJson($"/api/decisions/{back}", new { key, name = "ماتریس اختیارات", definition = Matrix() });
+        Assert.Equal("board", await Level(await Decided(p, u)));
+    }
+
     [DbFact]
     public async Task VersionsPublishedBeforeTheUpgradeKeepDecidingWithTheTableTheyUsedThen()
     {
