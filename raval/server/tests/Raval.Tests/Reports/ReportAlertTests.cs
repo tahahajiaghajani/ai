@@ -431,6 +431,79 @@ public class ReportAlertTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(["report.alert_created", "report.alert_created", "report.alert_updated", "report.alert_deleted"], actions);
     }
 
+    /// <summary>
+    /// Nobody's alerts take another's room: a person keeps at most <see cref="AlertRule.MaxPerPerson"/> alerts on a report (on or
+    /// off), so a reader who fills theirs, even with alerts that are off, locks out nobody else. What is checked is bounded too —
+    /// the alerts on of one report (everyone's) and of one person (on every report) —, an alert that is off takes no room in
+    /// those, and turning one on is counted as setting it. Each refusal names the limit it hit.
+    /// </summary>
+    [DbFact]
+    public async Task NobodysAlertsTakeAnothersRoom()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var reader = await fx.Client("rpt_tehran");
+        object On(int value) => new { measure = "m0", op = "gt", value };
+        object Off(int value) => new { measure = "m0", op = "gt", value, enabled = false };
+        static async Task<string> Refusal(HttpResponseMessage response)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            var problem = (await response.Content.ReadFromJsonAsync<JsonObject>())!;
+            return $"{problem["code"]}: {problem["title"]}";
+        }
+        var reports = new List<string>();
+        async Task<string> NewReport(string title)
+        {
+            reports.Add(await Report(analyst, title, Count()));
+            return reports[^1];
+        }
+        // alerts already there, on: of people who have left (nobody's) or of someone
+        Task Fill(string report, int n, Guid? by) => Db.Exec("""
+            insert into rpt.alerts (id, report_id, condition, recipients, enabled, created_by)
+            select gen_random_uuid(), @report::uuid, '{"measure":"m0","op":"gt","value":1,"on":"total"}'::jsonb, '[]'::jsonb, true, @by
+            from generate_series(1, @n)
+            """, new { report, n, by });
+
+        try
+        {
+            // a reader fills their own room on a report, with alerts that are off ...
+            var report = await NewReport("گزارش پرهشدار");
+            for (var i = 0; i < AlertRule.MaxPerPerson; i++)
+                Assert.Equal(HttpStatusCode.OK, (await reader.PostAsJsonAsync($"/api/reports/{report}/alerts", Off(i))).StatusCode);
+            Assert.Equal($"too_many_alerts: هر نفر روی هر گزارش حداکثر {Periods.Fa(AlertRule.MaxPerPerson)} هشدار (فعال یا خاموش) دارد؛ یکی از هشدارهای خود را حذف کنید.",
+                await Refusal(await reader.PostAsJsonAsync($"/api/reports/{report}/alerts", Off(99))));
+            // ... and nobody else's: the manager still sets one
+            Assert.Equal(HttpStatusCode.OK, (await analyst.PostAsJsonAsync($"/api/reports/{report}/alerts", On(1))).StatusCode);
+
+            // the alerts on of one report, everyone's together, are bounded; one that is off takes no room, and turning it on does
+            var busy = await NewReport("گزارش پرکار");
+            await Fill(busy, AlertRule.MaxOnPerReport, by: null);
+            var full = $"report_alerts_full: هر گزارش حداکثر {Periods.Fa(AlertRule.MaxOnPerReport)} هشدار فعال دارد و این گزارش به این حد رسیده است؛ " +
+                "هشدار را خاموش ذخیره کنید یا مدیر گزارش هشدارهای بی‌استفاده را حذف کند.";
+            Assert.Equal(full, await Refusal(await reader.PostAsJsonAsync($"/api/reports/{busy}/alerts", On(1))));
+            var waiting = (await reader.PostJson($"/api/reports/{busy}/alerts", Off(1)))["id"]!.ToString();
+            Assert.Equal(full, await Refusal(await reader.PutAsJsonAsync($"/api/reports/alerts/{waiting}", On(1))));
+            // the manager deletes one of them: room again
+            var stale = await Db.Scalar<Guid>("select id from rpt.alerts where report_id = @busy::uuid and created_by is null limit 1", new { busy });
+            Assert.Equal(HttpStatusCode.OK, (await analyst.DeleteAsync($"/api/reports/alerts/{stale}")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await reader.PutAsJsonAsync($"/api/reports/alerts/{waiting}", On(1))).StatusCode);
+
+            // so are one person's alerts on, on every report together: whoever turns one on, it counts as its creator's
+            var on = await Db.Scalar<int>("select count(*)::int from rpt.alerts where created_by = @me and enabled", new { me = S.TehranReader });
+            await Fill(await NewReport("گزارش هشدارهای خواننده"), AlertRule.MaxOnPerPerson - on, by: S.TehranReader);
+            var another = await NewReport("گزارش دیگر");
+            Assert.Equal($"too_many_enabled_alerts: هر نفر روی همهٔ گزارش‌ها روی‌هم حداکثر {Periods.Fa(AlertRule.MaxOnPerPerson)} هشدار فعال دارد؛ " +
+                "یکی از هشدارهای فعال خود را خاموش یا حذف کنید.", await Refusal(await reader.PostAsJsonAsync($"/api/reports/{another}/alerts", On(1))));
+            var later = (await reader.PostJson($"/api/reports/{another}/alerts", Off(1)))["id"]!.ToString();
+            Assert.Equal($"too_many_enabled_alerts: سازندهٔ این هشدار {Periods.Fa(AlertRule.MaxOnPerPerson)} هشدار فعال دارد، حداکثر هر نفر روی همهٔ گزارش‌ها؛ " +
+                "این هشدار را خاموش ذخیره کنید.", await Refusal(await analyst.PutAsJsonAsync($"/api/reports/alerts/{later}", On(1))));
+            Assert.False(await Db.Scalar<bool>("select enabled from rpt.alerts where id = @later::uuid", new { later }));
+        }
+        finally
+        {
+            await Db.Exec("delete from rpt.alerts where report_id = any(@reports::uuid[])", new { reports = reports.ToArray() });
+        }
+    }
+
     [DbFact]
     public async Task AlertsFollowTheirMeasuresWhenTheReportChanges()
     {

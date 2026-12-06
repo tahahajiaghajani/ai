@@ -420,7 +420,12 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
   again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
   need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
-  do not see it. Changes are audited (`report.alert_created|updated|deleted|checked`), each alert sent as the
+  do not see it. Nobody's alerts take another's room: a person keeps at most 20 alerts on a report, on or off
+  (`AlertRule.MaxPerPerson`), and what is checked is bounded — 100 alerts on of one person on every report together
+  (`MaxOnPerPerson`, counted as the creator's whoever turns one on) and 1000 of one report, everyone's
+  (`MaxOnPerReport`); an alert that is off takes no room in those, and turning one on is counted as setting it. Each
+  refusal (409 `too_many_alerts` | `too_many_enabled_alerts` | `report_alerts_full`) names the limit it hit; advisory
+  locks on the report and the creator keep two saves at once from both taking the last place. Changes are audited (`report.alert_created|updated|deleted|checked`), each alert sent as the
   recipient's `report.alert_sent`; an archived workspace refuses changes (409) and its alerts are not checked. When
   the report's measures change, an alert follows its measure (`Visuals.Moves`) or stops with the reason; a deleted
   report's alerts stop.

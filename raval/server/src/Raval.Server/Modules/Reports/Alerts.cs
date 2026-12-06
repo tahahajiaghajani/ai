@@ -67,7 +67,12 @@ public static partial class AlertRule
     public static readonly int[] Frequencies = [15, 60, 240, 1440];
     public const int MinCooldown = 15;
     public const int MaxCooldown = 30 * 1440;
-    public const int MaxPerReport = 50;
+    /// <summary>The alerts one person keeps on one report, on or off: a person's alerts take only their own room.</summary>
+    public const int MaxPerPerson = 20;
+    /// <summary>The alerts on (checked) of one person, on every report together: what one person's alerts may cost the reports lane.</summary>
+    public const int MaxOnPerPerson = 100;
+    /// <summary>The alerts on (checked) of one report, everyone's together: what one report's alerts may cost the reports lane.</summary>
+    public const int MaxOnPerReport = 1000;
     /// <summary>The largest change an alert waits for (ten thousand percent).</summary>
     public const double MaxChange = 100;
     private const int Listed = 5;
@@ -229,7 +234,8 @@ public static partial class AlertRule
 /// Data alerts of saved reports. Whoever may open a report may set one for themself; one sent to others (people, groups, units)
 /// needs «مدیریت گزارش» on the report, as its schedules do. An alert is changed by its creator or by whoever manages the report;
 /// the others who open the report do not see it. A check runs the report as each recipient (<see cref="AlertCheckJob"/>), so
-/// nobody is told a number they could not see. Changes are audited and refused in an archived workspace.
+/// nobody is told a number they could not see. Nobody's alerts take another's room (<see cref="Room"/>). Changes are audited
+/// and refused in an archived workspace.
 /// </summary>
 public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, AuditService audit, JobQueue queue)
 {
@@ -308,6 +314,46 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
         return list;
     }
 
+    /// <summary>
+    /// Room for an alert, inside the transaction that sets it or turns it on, so that nobody's alerts take another's: a person
+    /// keeps at most <see cref="AlertRule.MaxPerPerson"/> alerts on a report, on or off (counted when one is set). An alert on is
+    /// checked, so it also counts against what one person may have checked on every report together
+    /// (<see cref="AlertRule.MaxOnPerPerson"/>, as its creator's, whoever turns it on) and one report, everyone's together
+    /// (<see cref="AlertRule.MaxOnPerReport"/>); one that is off takes no room in those. The report's lock and then the
+    /// creator's keep two saves at once from both taking the last place. Each refusal names the limit it hit.
+    /// </summary>
+    /// <param name="creator">whose the alert is (null: someone who has left)</param>
+    /// <param name="set">a new alert, which takes a place among its creator's on the report</param>
+    /// <param name="on">it is checked once saved</param>
+    private static async Task Room(NpgsqlConnection c, NpgsqlTransaction tx, UserContext who, Guid reportId, Guid? creator, bool set, bool on, CancellationToken ct)
+    {
+        Task Lock(string key) => c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@key, 0))", new { key }, ct));
+        await Lock($"rpt.alerts.report:{reportId}");
+        if (creator is { } person) await Lock($"rpt.alerts.person:{person}");
+        if (set && creator is { } mine)
+        {
+            var kept = await c.ExecuteScalarAsync<int>(tx.Cmd(
+                "select count(*)::int from rpt.alerts where report_id = @reportId and created_by = @mine", new { reportId, mine }, ct));
+            if (kept >= AlertRule.MaxPerPerson)
+                throw ApiException.Conflict($"هر نفر روی هر گزارش حداکثر {Periods.Fa(AlertRule.MaxPerPerson)} هشدار (فعال یا خاموش) دارد؛ " +
+                    "یکی از هشدارهای خود را حذف کنید.", "too_many_alerts");
+        }
+        if (!on) return;
+        var onReport = await c.ExecuteScalarAsync<int>(tx.Cmd(
+            "select count(*)::int from rpt.alerts where report_id = @reportId and enabled", new { reportId }, ct));
+        if (onReport >= AlertRule.MaxOnPerReport)
+            throw ApiException.Conflict($"هر گزارش حداکثر {Periods.Fa(AlertRule.MaxOnPerReport)} هشدار فعال دارد و این گزارش به این حد رسیده است؛ " +
+                "هشدار را خاموش ذخیره کنید یا مدیر گزارش هشدارهای بی‌استفاده را حذف کند.", "report_alerts_full");
+        if (creator is not { } owner) return;
+        var onOwner = await c.ExecuteScalarAsync<int>(tx.Cmd(
+            "select count(*)::int from rpt.alerts where created_by = @owner and enabled", new { owner }, ct));
+        if (onOwner >= AlertRule.MaxOnPerPerson)
+            throw ApiException.Conflict(owner == who.Id
+                ? $"هر نفر روی همهٔ گزارش‌ها روی‌هم حداکثر {Periods.Fa(AlertRule.MaxOnPerPerson)} هشدار فعال دارد؛ یکی از هشدارهای فعال خود را خاموش یا حذف کنید."
+                : $"سازندهٔ این هشدار {Periods.Fa(AlertRule.MaxOnPerPerson)} هشدار فعال دارد، حداکثر هر نفر روی همهٔ گزارش‌ها؛ این هشدار را خاموش ذخیره کنید.",
+                "too_many_enabled_alerts");
+    }
+
     public async Task<Guid> Create(UserContext who, Guid reportId, AlertInput input, CancellationToken ct)
     {
         var (r, p) = await reports.ReportFor(who, reportId, Perm.ViewReports, ct);
@@ -321,8 +367,7 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
         await db.Tx(async (c, tx) =>
         {
             if (r.WorkspaceId is { } ws) await WorkspaceGuard.RequireWritable(tx, ws, ct);
-            var count = await c.ExecuteScalarAsync<int>(tx.Cmd("select count(*)::int from rpt.alerts where report_id = @reportId", new { reportId }, ct));
-            if (count >= AlertRule.MaxPerReport) throw ApiException.Conflict($"هر گزارش حداکثر {Periods.Fa(AlertRule.MaxPerReport)} هشدار دارد.", "too_many_alerts");
+            await Room(c, tx, who, reportId, who.Require().Id, set: true, on: enabled, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into rpt.alerts (id, report_id, title, condition, recipients, every_minutes, cooldown_minutes, enabled, next_check_at, created_by)
                 values (@id, @reportId, @title, @condition, @recipients, @every, @cooldown, @enabled, @next, @by)
@@ -345,6 +390,8 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
         await db.Tx(async (c, tx) =>
         {
             if (r.WorkspaceId is { } ws) await WorkspaceGuard.RequireWritable(tx, ws, ct);
+            // turned on, it is checked again: room as for a new one (one that stays on keeps its own)
+            if (enabled && !a.Enabled) await Room(c, tx, who, r.Id, a.CreatedBy, set: false, on: true, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update rpt.alerts set title = @title, condition = @condition, recipients = @recipients, every_minutes = @every, cooldown_minutes = @cooldown,
                   enabled = @enabled, next_check_at = @next, updated_at = now()
