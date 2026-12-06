@@ -686,10 +686,12 @@ public sealed partial class RecordStore(
         // a person only sees options (and labels of given values) of records they may read; saving checks existence only
         if (reader is not null)
             where.Add(await security.Predicate(reader, form, schema, Perm.ViewItems, args, ct));
+        // r.id breaks ties: of records sharing a value (and label) the same one is the first every time, so the record a save
+        // reads a lookup's fill from (ReadSource) is the record ResolveReferences stores
         var sql = $"""
             select r.id as record_id, {valueSql} as value, {labelSql} as label from forms.records r {RecordSecurity.Join}
             where {string.Join(" and ", where)}
-            order by {labelSql} {AsText} nulls last
+            order by {labelSql} {AsText} nulls last, r.id
             {(limit > 0 ? "limit " + limit : "")}
             """;
         IEnumerable<(Guid RecordId, string Value, JsonNode? Label)> rows = tx is not null
