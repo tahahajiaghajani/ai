@@ -330,7 +330,10 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   initial one), taken by someone it allows (no `who`/`whoFields`: anyone who may edit the record and change the field;
   the system identity passes), whose condition holds, and with its required fields filled in the record as saved.
   Who and the condition are decided on the **stored** record, so nobody names themselves the reviewer and approves in
-  the same save. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
+  the same save; the condition must hold for the record as the save leaves it as well (`RecordWorkflow.Saved`: the
+  values it saves, the status it leaves in the status field), so a value changed with the transition — raising the
+  amount in the approving save of «مبلغ < ۱٬۰۰۰٬۰۰۰» — is refused («شرط «…» با مقدارهای تازهٔ این رکورد برقرار نیست.»)
+  as two saves would be. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
   required field: that field) — the bulk report, the import's row errors and a rule run's error carry the same text.
   The current published version's workflow applies to records of every version; a field closed (sensitive/hidden)
   in the record's version reads as empty there.

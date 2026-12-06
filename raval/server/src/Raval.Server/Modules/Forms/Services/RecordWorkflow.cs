@@ -27,7 +27,9 @@ public sealed record WorkflowStep(WorkflowTransition? Transition, bool? Resolved
 /// <item>Entering a status of the «انجام‌شده» category sets $resolvedAt, leaving it clears it.</item>
 /// </list>
 /// Who and the condition are decided on the stored record (the values before this save): whoever saves cannot make
-/// themselves the reviewer and approve in the same save. They never read values the person may not: the linter keeps
+/// themselves the reviewer and approve in the same save. The condition holds for the record as the save leaves it too
+/// (<see cref="Saved"/>): a value changed with the transition never passes a condition the saved record fails. They never
+/// read values the person may not: the linter keeps
 /// sensitive and hidden fields out of conditions and who-fields, and on the records of older versions a field that was
 /// sensitive or hidden for someone there reads as empty. The record page and the board ask the same evaluation which
 /// transitions a person may take now (<see cref="Evaluator"/>); the actions after a transition are the automation
@@ -45,7 +47,7 @@ public static class RecordWorkflow
     /// (the refusal's message), or what the save does (null: nothing to do — no workflow, or the status unchanged). For a
     /// new record an empty status field is given the initial status in <paramref name="final"/>.</summary>
     public static async Task<(WorkflowStep? Step, string? Refusal)> Check(Db db, AccessService access, UserContext who, ParsedSchema current,
-        ParsedSchema schema, RecordRow? existing, JsonObject final, Dictionary<string, string[]> errors, CancellationToken ct)
+        ParsedSchema schema, RecordRow? existing, JsonObject final, Dictionary<string, string[]> errors, CancellationToken ct, string? recordStatus = null)
     {
         if (current.Workflow is not { } wf || schema.Field(wf.Field) is null) return (null, null);
         var key = wf.Field;
@@ -77,6 +79,10 @@ public static class RecordWorkflow
             return (null, Refuse($"گذار از «{wf.Label(from)}» به «{target.Label}» در گردش کار این فرم تعریف نشده است."));
         var eval = (await Evaluator.For(db, access, who, current, ct))!;
         if (eval.Refusal(t, existing, schema) is { } why) return (null, Refuse(why));
+        // the condition holds for the record the transition moves as well: the values this save gives it (the status it
+        // leaves stays), so a value changed in the same save — a PUT, a board's PATCH, a bulk change, a rule — never
+        // passes a condition the record it saves fails («مبلغ < ۱٬۰۰۰٬۰۰۰» with the amount raised in the approving save)
+        if (eval.ConditionRefusal(t, Saved(existing, final, key, recordStatus), schema, saved: true) is { } after) return (null, Refuse(after));
         string? first = null;
         foreach (var r in t.Require)
         {
@@ -89,6 +95,24 @@ public static class RecordWorkflow
         var wasDone = wf.Status(from)?.Category == "done";
         var isDone = target.Category == "done";
         return (new WorkflowStep(t, wasDone == isDone ? null : isDone), null);
+    }
+
+    /// <summary>The record as a save leaves it, for a transition's condition: the values it saves, its record status, and
+    /// in the status field the status it leaves (the transition changes that one itself; a condition naming it reads the
+    /// status the record is in, as on the stored record).</summary>
+    public static RecordRow Saved(RecordRow existing, JsonObject final, string statusField, string? recordStatus = null)
+    {
+        var data = FormValidator.Clone(final);
+        if (existing.Data.TryGetPropertyValue(statusField, out var stored)) data[statusField] = stored?.DeepClone();
+        else data.Remove(statusField);
+        return new RecordRow
+        {
+            Id = existing.Id, FormId = existing.FormId, FormVersion = existing.FormVersion, Number = existing.Number, Data = data,
+            Status = recordStatus ?? existing.Status, SecurableId = existing.SecurableId, OwnerId = existing.OwnerId, OrgUnitId = existing.OrgUnitId,
+            ProcessInstanceId = existing.ProcessInstanceId, CreatedBy = existing.CreatedBy, CreatedAt = existing.CreatedAt, UpdatedBy = existing.UpdatedBy,
+            UpdatedAt = existing.UpdatedAt, Version = existing.Version, DeletedAt = existing.DeletedAt, Title = existing.Title,
+            SubmittedAt = existing.SubmittedAt, ResolvedAt = existing.ResolvedAt,
+        };
     }
 
     /// <summary>What publishing a schema finds wrong in its workflow beyond the linter: the people, groups and units its RQL
@@ -181,13 +205,17 @@ public static class RecordWorkflow
         public string? Refusal(WorkflowTransition t, RecordRow row, ParsedSchema schema)
         {
             if (t.Restricted && !_who.IsSystem && !Allowed(t, row, schema)) return $"انجام «{t.Label}» برای شما مجاز نیست.";
-            if (_conditions.TryGetValue(t.Id, out var c))
-            {
-                if (c.Error is not null) return c.Error;
-                if (c.Condition is not null && !ConditionEvaluator.Evaluate(c.Condition, name => Value(row, schema, name), _context))
-                    return $"شرط «{t.Label}» برای این رکورد برقرار نیست.";
-            }
-            return null;
+            return ConditionRefusal(t, row, schema);
+        }
+
+        /// <summary>Why the condition of <paramref name="t"/> does not hold on <paramref name="row"/> (null: it holds, or
+        /// there is none). <paramref name="saved"/>: the row is the record as a save would leave it (<see cref="Saved"/>).</summary>
+        public string? ConditionRefusal(WorkflowTransition t, RecordRow row, ParsedSchema schema, bool saved = false)
+        {
+            if (!_conditions.TryGetValue(t.Id, out var c)) return null;
+            if (c.Error is not null) return c.Error;
+            if (c.Condition is null || ConditionEvaluator.Evaluate(c.Condition, name => Value(row, schema, name), _context)) return null;
+            return saved ? $"شرط «{t.Label}» با مقدارهای تازهٔ این رکورد برقرار نیست." : $"شرط «{t.Label}» برای این رکورد برقرار نیست.";
         }
 
         /// <summary>The transitions the person may take now on a record they may edit: none when the status field is hidden

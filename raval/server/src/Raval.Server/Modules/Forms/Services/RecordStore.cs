@@ -297,7 +297,7 @@ public sealed partial class RecordStore(
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
         if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
         // the form's workflow (its current version's): the status field moves only along a transition the person may take
-        var (flow, refusal) = await RecordWorkflow.Check(db, access, who, current, schema, existing, final, errors, ct);
+        var (flow, refusal) = await RecordWorkflow.Check(db, access, who, current, schema, existing, final, errors, ct, status);
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
