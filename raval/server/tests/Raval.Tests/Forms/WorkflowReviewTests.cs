@@ -404,4 +404,45 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         Assert.Equal("contract.pdf", Str(data["contract"]!["name"]));
         Assert.Equal("سفته", Str(data["guarantees"]![0]!["kind"]));
     }
+
+    // ------------------------------------------------------------------------------------------ 7. records saved before the workflow
+
+    [DbFact]
+    public async Task TheActionsAfterATransitionRunForRecordsSavedBeforeTheWorkflow()
+    {
+        var w = await World();
+        var approvers = await app.CreateGroup("تأییدکنندگان " + Guid.NewGuid().ToString("N")[..6], w.DesignerId);
+        var withWorkflow = JsonNode.Parse(Schema(approvers, extraTransitions:
+            """,{"id":"fast","label":"تأیید سریع","from":["registered"],"to":"approved","actions":[{"type":"comment","body":"تأیید سریع انجام شد."}]}"""))!;
+        // version 1: the form without a workflow, its status field with an option «در انتظار» version 2 no longer has
+        var before = withWorkflow.DeepClone().AsObject();
+        before.Remove("workflow");
+        before["components"]!.AsArray().Single(c => Str(c!["key"]) == "state")!["options"]!.AsArray()
+            .Add(JsonNode.Parse("""{"value":"pending","label":"در انتظار"}"""));
+        var form = await FormsKit.Form(w.Admin, w.Workspace, $"wfl_{Guid.NewGuid().ToString("N")[..8]}", before.ToJsonString());
+        var empty = await AutomationWorld.Record(w.Clerk, form, new { title = "بی‌وضعیت", amount = 10 });
+        var pending = await AutomationWorld.Record(w.Clerk, form, new { title = "در انتظار", amount = 10, state = "pending" });
+        // version 2 adds the workflow, with an action after «تأیید سریع»
+        await Republish(w.Admin, form, withWorkflow);
+        var ruleId = Guid.Parse(Str(Assert.Single((await w.Admin.GetJson($"/api/automation/rules?formId={form}")).AsArray())!["id"])!);
+        var fresh = await AutomationWorld.Record(w.Clerk, form, new { title = "تازه", amount = 10 });
+
+        // all three are in «ثبت‌شده» for the workflow and take «تأیید سریع»: its actions run for each
+        foreach (var record in new[] { empty, pending, fresh }) await AutomationWorld.Update(w.Clerk, form, record, new { state = "approved" });
+        await app.Automate();
+        await app.Automate();
+        var runs = (await app.Runs(ruleId)).Select(r => r.RecordId).ToList();
+        Assert.Equal(3, runs.Count);
+        Assert.Contains(empty, runs);
+        Assert.Contains(pending, runs);
+        Assert.Contains(fresh, runs);
+        // the history keeps the stored value and names the status the record left beside it
+        async Task<JsonNode> Change(Guid record) => JsonNode.Parse(await app.Database.Db.Scalar<string>(
+            "select changes::text from forms.record_history where record_id = @record order by id desc limit 1", new { record }))!["state"]!;
+        var change = await Change(empty);
+        Assert.Null(change["from"]);
+        Assert.Equal("registered", Str(change["fromStatus"]));
+        Assert.Equal(("pending", "registered"), (Str((await Change(pending))["from"]), Str((await Change(pending))["fromStatus"])));
+        Assert.Null((await Change(fresh))["fromStatus"]);
+    }
 }

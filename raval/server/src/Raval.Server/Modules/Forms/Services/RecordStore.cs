@@ -359,6 +359,12 @@ public sealed partial class RecordStore(
         // ---- history and audit
         var changes = Diff(existing?.Data, final);
         if (existing is not null && existing.Status != status) changes["$status"] = new JsonObject { ["from"] = existing.Status, ["to"] = status };
+        // a transition from a stored value that is none of the workflow's statuses (a record saved before it, or with an
+        // option the field no longer has) leaves the initial status: the history row says so beside the stored value, so
+        // the actions after the transition (status rules, TriggerMatch) run for it as for any record
+        if (flow is { Transition: not null, From: { } left } && current.Workflow is { } workflow && changes[workflow.Field] is JsonObject moved
+            && J.Text(moved["from"]) != left)
+            moved["fromStatus"] = left;
         if (existing is null || changes.Count > 0)
         {
             var action = existing is null ? "create" : changes.Count == 1 && changes.ContainsKey("$status") ? "status" : "update";

@@ -374,9 +374,10 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   runs them once. The rules page shows them read-only (`workflowTransition`; changing, switching off or deleting one
   is refused: they change in the designer and with the next publish); a transition that loses its actions loses its
   rule. They follow the automation switch and the rules' own limits; a webhook's secret header is not kept in a form
-  schema (refused — a keyed webhook is an ordinary rule). A record saved before the workflow existed without a status
-  reads as the initial one but its history has no `from`, so its first transition does not fire actions that name a
-  source status.
+  schema (refused — a keyed webhook is an ordinary rule). A record saved before the workflow existed — without a
+  status, or with an option the field no longer has — reads as the initial one: the history row of its first
+  transition keeps the stored `from` and names the status it left beside it (`fromStatus`), which status triggers
+  read (`TriggerMatch`), so the actions after the transition run for it as for any record.
 - **Screens** (web `modules/forms/workflow`, pure logic in `model.ts` with its tests): the designer's «گردش کار» tab
   (`WorkflowEditor`, full width) chooses the status field and the initial status (the field's default follows it), sets
   each status's category and colour, lists the transitions (order = order of the buttons) and draws the state diagram

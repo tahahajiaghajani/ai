@@ -9,9 +9,10 @@ using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Forms.Services;
 
-/// <summary>What a save does to the workflow: the transition it takes (null: none — a new record in the initial status) and
-/// $resolvedAt (true: set now, false: cleared, null: kept as it is).</summary>
-public sealed record WorkflowStep(WorkflowTransition? Transition, bool? Resolved);
+/// <summary>What a save does to the workflow: the transition it takes (null: none — a new record in the initial status),
+/// $resolvedAt (true: set now, false: cleared, null: kept as it is) and the status the transition leaves (the initial one
+/// for a record whose stored value is none of the statuses: <see cref="WorkflowDef.Effective"/>).</summary>
+public sealed record WorkflowStep(WorkflowTransition? Transition, bool? Resolved, string? From = null);
 
 /// <summary>A transition a person may take now on a record (<see cref="RecordWorkflow.Evaluator.Available"/>), with the
 /// fields of its screen and its required fields they may not fill in the state it leaves the record in (hidden or
@@ -104,7 +105,7 @@ public static class RecordWorkflow
         if (first is not null) return (null, first);
         var wasDone = wf.Status(from)?.Category == "done";
         var isDone = target.Category == "done";
-        return (new WorkflowStep(t, wasDone == isDone ? null : isDone), null);
+        return (new WorkflowStep(t, wasDone == isDone ? null : isDone, from), null);
     }
 
     /// <summary>Whether the status field of a record's version can hold a status: one of its options there (a status a

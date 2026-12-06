@@ -30,7 +30,10 @@ public static class TriggerMatch
             {
                 if (creation || action is not ("update" or "status")) return false;
                 if (Change(changes, t.StatusField) is not { } ch) return false;
-                return (t.From.Count == 0 || t.From.Contains(ch.From ?? "")) && (t.To.Count == 0 || t.To.Contains(ch.To ?? ""));
+                // a form workflow's transition from a stored value that is none of its statuses names the status it left
+                // (the initial one: RecordStore writes it as fromStatus)
+                var from = Js.Text(changes![t.StatusField]!["fromStatus"]) ?? ch.From;
+                return (t.From.Count == 0 || t.From.Contains(from ?? "")) && (t.To.Count == 0 || t.To.Contains(ch.To ?? ""));
             }
             default:
                 return false;
