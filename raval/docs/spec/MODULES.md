@@ -21,14 +21,15 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   `workspace.archived` / `workspace.restored`). The list has a «بایگانی‌شده» filter (`GET /api/workspaces?archived=true`).
 - **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records,
   processes and document libraries are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
-  restore, owner, Excel/CSV import and its preview), record comments, links (from either end), form design and
-  publishing, process design, publishing and archiving, decision tables, case comments and files, case starts by
+  restore, owner, Excel/CSV import and its preview), record comments, links (from either end), form design (its print
+  templates too) and publishing, process design, publishing and archiving, decision tables, case comments and files, case starts by
   hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation, and
   in its libraries uploads (refused before the file is read; a file sent through `POST /api/documents` names the
   refusal on its line), new versions, check-out and check-in, publishing and approval, metadata, moves, summaries,
   deletes, version restore and removal, folders, the recycle bin (restore, purge), library settings and removal, and
   new libraries (`LibraryService.RequireWritable`).
-  What is the reader's own stays open: saved views, watching a record, permissions (`PermissionsPanel`); re-indexing
+  What is the reader's own stays open: saved views, watching a record, exporting and printing records (a print kept in
+  `forms.record_prints` is the log of a read, as its audit is), permissions (`PermissionsPanel`); re-indexing
   a library or a document and the recycle bin's retention purge (`docs.purge`) keep running.
   Each write asks inside its own transaction (`FormStore.RequireWritable(form, tx)`, `WorkspaceGuard.RequireWritable(tx, ids)`:
   the workspace row key-share locked until it commits; archiving takes it for update, so an archive waits for the writes
@@ -100,8 +101,9 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   decodes it a row at a time, so a small file cannot make the server inflate gigabytes. A saved
   template is checked block by block (422 keyed `name`, `blocks[2].text` …); its preview draws labels in place of
   values (no record, nothing kept). A print shows what the person printing may read — fields hidden for them left out,
-  sensitive values masked without «دیدن داده‌های حساس» — and needs «خروجی و چاپ» on the record or owning it; an
-  archived workspace takes none (409). Every print is kept with the record (`forms.record_prints`: the file, the record
+  sensitive values masked without «دیدن داده‌های حساس» — and needs «خروجی و چاپ» on the record or owning it; a record of
+  an archived workspace prints too (a print is a read: it changes nothing there), its templates are frozen with its forms
+  (409 `workspace_archived`). Every print is kept with the record (`forms.record_prints`: the file, the record
   version, the fields shown and those masked) and audited `record.printed`; its file goes later only to those who may
   print the record and see everything it shows (`PrintBlobAccess`; every read of it, shown in the browser or saved, audited
   `record.print_downloaded` on the record by `PrintReadAudit`), a print of an earlier version of the record only to

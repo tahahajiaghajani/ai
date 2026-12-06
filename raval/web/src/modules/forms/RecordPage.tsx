@@ -134,7 +134,7 @@ export function RecordPage() {
               {!deleted && <WatchButton formId={id!} recordId={rid!} />}
               {p.edit && <Button type="primary" icon={<EditOutlined />} onClick={() => setEditing(true)}>ویرایش</Button>}
               {!deleted && (
-                <PrintMenu formId={id!} recordId={rid!} ownerId={r.ownerId} canExport={p.export} frozen={!!v.form.archived}>
+                <PrintMenu formId={id!} recordId={rid!} ownerId={r.ownerId} canExport={p.export}>
                   <Button icon={<PrinterOutlined />}>چاپ</Button>
                 </PrintMenu>
               )}

@@ -24,8 +24,8 @@ namespace Raval.Tests.Forms;
 /// Prints of records (Modules/Forms/Print): a PDF the server draws of what the reader may see of the record — masked as they
 /// see it, without the fields hidden from them — in Persian with Jalali dates; print templates with placeholders and blocks
 /// repeated over a grid's rows; the right of «خروجی و چاپ» or owning the record; every print kept with the record and
-/// audited, its file only for who may see all it shows; the verification QR checked by anyone without revealing data; an
-/// archived workspace takes none.
+/// audited, its file only for who may see all it shows; the verification QR checked by anyone without revealing data; the
+/// records of an archived workspace print as they read, its templates frozen with its forms.
 /// </summary>
 public class PrintTests(TestApp app) : IClassFixture<TestApp>
 {
@@ -627,24 +627,40 @@ public class PrintTests(TestApp app) : IClassFixture<TestApp>
     // ------------------------------------------------------------------------------------------------ archived workspaces
 
     [DbFact]
-    public async Task ArchivedWorkspaceTakesNoPrintsNorTemplates()
+    public async Task ArchivedWorkspacePrintsItsRecordsButTakesNoTemplates()
     {
         var s = await Init();
         var ws = await FormsKit.Workspace(s.Admin, "prints_old");
         var formId = await NewForm(s.Admin, ws, "old_loans", """{"components":[{"type":"text","key":"customer","label":"نام مشتری"}]}""");
         var rid = Guid.Parse((await FormsKit.Create(s.Admin, formId, new { customer = "شرکت دلتا" }))["id"]!.GetValue<string>());
-        var (bytes, _) = await Print(s.Admin, formId, rid);
+        var url = $"/api/forms/{formId}/print-templates";
+        var tid = Guid.Parse((await s.Admin.PostJson(url, new { name = "رسید بایگانی", body = Body("""{"type":"heading","text":"رسید {{customer}}"}""") }))["id"]!.GetValue<string>());
+        var (before, _) = await Print(s.Admin, formId, rid);
         Assert.Equal(HttpStatusCode.OK, (await s.Admin.PostAsync($"/api/workspaces/{ws}/archive", null)).StatusCode);
 
-        var refused = await TryPrint(s.Admin, formId, rid);
-        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-        Assert.Equal(WorkspaceGuard.Code, (await FormsKit.ErrorBody(refused))["code"]!.GetValue<string>());
-        var template = await s.Admin.PostAsJsonAsync($"/api/forms/{formId}/print-templates", new { name = "قالب", body = Body("""{"type":"fields"}""") });
-        Assert.Equal(HttpStatusCode.Conflict, template.StatusCode);
-        // what was printed stays: listed, and its QR still checks
-        Assert.Single((await s.Admin.GetJson($"/api/forms/{formId}/records/{rid}/prints")).AsArray());
-        Assert.Equal(1, await Count("select count(*) from forms.record_prints where record_id = @rid", new { rid }));
-        Assert.True((await Verify(TokenOf(QrUrl(bytes))))["valid"]!.GetValue<bool>());
+        // a record of an archived workspace stays readable, and so printable — by the form's templates, or every field: a print
+        // changes nothing of the workspace (the print kept is the log of a read, as its audit is)
+        var (bytes, row) = await Print(s.Admin, formId, rid);
+        Has(PdfText.All(bytes), "شرکت دلتا");
+        var (byTemplate, _) = await Print(s.Admin, formId, rid, tid);
+        Has(PdfText.All(byTemplate), "رسید شرکت دلتا");
+        Assert.Equal(3, (await s.Admin.GetJson($"/api/forms/{formId}/records/{rid}/prints")).AsArray().Count);
+        Assert.Equal(3, await Count("select count(*) from core.audit_log where action = 'record.printed' and object_id = @rid", new { rid = rid.ToString() }));
+        Assert.Equal(1, row.RecordVersion);
+        foreach (var print in new[] { before, bytes }) Assert.True((await Verify(TokenOf(QrUrl(print))))["valid"]!.GetValue<bool>());
+
+        // its templates are its form's design: frozen with it
+        foreach (var refused in new[]
+                 {
+                     await s.Admin.PostAsJsonAsync(url, new { name = "قالب", body = Body("""{"type":"fields"}""") }),
+                     await s.Admin.PutAsJsonAsync($"{url}/{tid}", new { name = "رسید", body = Body("""{"type":"fields"}""") }),
+                     await s.Admin.DeleteAsync($"{url}/{tid}"),
+                 })
+        {
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Equal(WorkspaceGuard.Code, (await FormsKit.ErrorBody(refused))["code"]!.GetValue<string>());
+        }
+        Assert.Equal("رسید بایگانی", Assert.Single((await s.Admin.GetJson(url)).AsArray())!["name"]!.GetValue<string>());
     }
 
     // ------------------------------------------------------------------------------------------------ the seal (no database)

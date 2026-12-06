@@ -37,11 +37,12 @@ public sealed class PrintTemplateRow
 /// layout), drawn for the person who prints it — what they may read of it, masked as they see it — with a verification QR
 /// carrying the keyed hash of the record version (<see cref="PrintSeal"/>). Printing needs «خروجی و چاپ» on the record, or
 /// owning it, as before; every print is kept with the record (<c>forms.record_prints</c>, its file in core.blobs) and audited
-/// <c>record.printed</c>; a frozen workspace takes none. The file goes later only to those who may print the record and see
-/// everything it shows (<see cref="Downloadable"/>, <see cref="PrintBlobAccess"/>) — of an earlier version of the record,
-/// only to those who may read its history (<see cref="VersionReadable"/>) —, and every read of it is audited
-/// <c>record.print_downloaded</c> (<see cref="PrintReadAudit"/>). Templates are designed with «طراحی فرم و
-/// فهرست» and audited <c>form.print_template_*</c>; their preview shows labels, never a record.
+/// <c>record.printed</c> — in an archived workspace too: a print is a read of the record, it changes nothing there. The file
+/// goes later only to those who may print the record and see everything it shows (<see cref="Downloadable"/>,
+/// <see cref="PrintBlobAccess"/>) — of an earlier version of the record, only to those who may read its history
+/// (<see cref="VersionReadable"/>) —, and every read of it is audited <c>record.print_downloaded</c> (<see cref="PrintReadAudit"/>).
+/// Templates are designed with «طراحی فرم و فهرست» and audited <c>form.print_template_*</c>, frozen with the form in an
+/// archived workspace; their preview shows labels, never a record.
 /// </summary>
 public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, RecordSecurity security, FormValidator validator, BlobStore blobs,
     SettingsService settings, AuditService audit, PrintSeal seal)
@@ -79,8 +80,8 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
         var (row, schema, _) = await records.Readable(who, form, recordId, ct: ct);
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (!CanPrint(who, row.OwnerId, perms)) throw AccessService.Refusal(row.SecurableId ?? form.SecurableId, NoPrint);
-        // a frozen workspace keeps no new print: refused before the work, and again inside the transaction that keeps it
-        await forms.RequireWritable(form, ct: ct);
+        // no FormStore.RequireWritable: a record of an archived workspace stays readable, and so printable — the print kept is
+        // the log of a read (as its audit is), it changes nothing of the workspace; its templates are frozen with the form
         var (layout, template) = await Layout(form, templateId, ct);
 
         var current = (await forms.Current(form, ct)).Parsed;
@@ -123,7 +124,6 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
         var maskedShown = masked.Where(values.Shown.Contains).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         await db.Tx(async (c, tx) =>
         {
-            await forms.RequireWritable(form, tx, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 insert into forms.record_prints (id, record_id, form_id, form_version, record_version, template_id, template_name, content_hash, key_id,
                                                  blob_id, shown, masked, printed_by, printed_at)

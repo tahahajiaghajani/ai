@@ -1,6 +1,6 @@
 // Prints of records: «چاپ» on a record asks the server for the PDF (the form's default template, or one chosen) and saves
-// the file it names — for whoever has «خروجی و چاپ» or owns the record, never in an archived workspace — and lists the
-// prints kept, each file only where the server allows it; the designer's «قالب‌های چاپ» makes, checks, previews and deletes
+// the file it names — for whoever has «خروجی و چاپ» or owns the record, in an archived workspace too (a print is a read) —
+// and lists the prints kept, each file only where the server allows it; the designer's «قالب‌های چاپ» makes, checks, previews and deletes
 // templates; the page a print's QR opens checks it without the session's cookie and shows no value of the record.
 // Run: npx vitest run src/modules/forms/print
 import { act } from "react";
@@ -119,17 +119,17 @@ describe("a record's «چاپ»", () => {
     await page.unmount();
   });
 
-  it("lists the prints kept, each file only where the server allows it; an archived workspace prints no more", async () => {
+  it("lists the prints kept, each file only where the server allows it", async () => {
     const prints: RecordPrint[] = [
       { id: "p2", templateName: "نامهٔ تأیید", recordVersion: 3, current: true, printedAt: "2026-12-01T06:30:00Z", printedByName: "کارشناس", canDownload: true, blobId: "b2" },
       { id: "p1", templateName: null, recordVersion: 1, current: false, printedAt: "2026-11-01T06:30:00Z", printedByName: "مدیر سامانه", canDownload: false, blobId: null },
     ];
     const calls = fakeApi({ "GET /forms/f1/print-templates": () => templates, "GET /forms/f1/records/r1/prints": () => prints });
-    const page = await renderRoutes([{ path: "/", element: menu({ frozen: true }) }], "/");
+    const page = await renderRoutes([{ path: "/", element: menu() }], "/");
+    await waitFor(() => calls.some((c) => c.path === "/forms/f1/print-templates"), "the templates");
     await openMenu(page.div, "چاپ");
-    expect(menuItems().map((i) => i.textContent)).toEqual(["چاپ‌های پیشین"]);
-    // frozen: not even the templates are asked for
-    expect(calls.some((c) => c.path === "/forms/f1/print-templates")).toBe(false);
+    await waitFor(() => !!menuItem("چاپ با «نامهٔ تأیید»"), "the templates in the menu");
+    expect(menuItems().map((i) => i.textContent)).toEqual(["چاپ با «نامهٔ تأیید»", "چاپ با «رسید»", "چاپ‌های پیشین"]);
     await click(menuItem("چاپ‌های پیشین")!);
     const rows = () => [...document.querySelectorAll<HTMLElement>(".ant-drawer .ant-list-item")];
     await waitFor(() => rows().length === 2, "the prints");
